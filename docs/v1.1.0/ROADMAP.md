@@ -21,6 +21,7 @@ v1.0.0 (Baseline Freeze)            v1.1.0                              v1.2.0
                                     - Deterministic Code Evaluators     - Failure Clustering
                                     - GBNF Tool Grammar Engine          - Composio Dev Bridge (WP-1207)
                                     - Dependabot Modernization (WP-1108)│
+                                    - Layered Memory (WP-1109)
                                                                         ▼
                                                                         v1.3.0
                                                                         - Standard OTLP Exporter
@@ -32,10 +33,10 @@ v1.0.0 (Baseline Freeze)            v1.1.0                              v1.2.0
 
 ---
 
-## 2. Milestone v1.1.0: Observability Foundations & Eval Harness
+## 2. Milestone v1.1.0: Observability, Eval Harness & Layered Memory
 
 **Target:** Initial feature release post-v1.0.0
-**Theme:** Establish the local trace standard, sanitize flight recordings, and migrate evaluation from ad-hoc scripts to versioned datasets with reference oracles.
+**Theme:** Establish the local trace standard, sanitize flight recordings, migrate evaluation from ad-hoc scripts to versioned datasets with reference oracles, and add safe layered instructions and bounded persistent memory.
 
 ### Work Packages
 
@@ -49,6 +50,7 @@ v1.0.0 (Baseline Freeze)            v1.1.0                              v1.2.0
 | **WP-1106** | **Single Step Loop Mode** | Implement `--step` flag in `nexus run` and `/step` REPL command to execute one agent turn and pause deterministically for operator confirmation. | `REQ-AGT-111` |
 | **WP-1107** | **Constrained Decoding & GBNF Tool Grammar Engine** | Implement dynamic Context-Free Grammar (GBNF) generation from registered tool schemas (`read_file`, `write_file`, `edit_file`, `run_command`). Interfaces with `llama.cpp` (`grammar`), `vLLM` (`guided_json`), and `Ollama` (`format`). Supports hybrid grammars (`<think>...</think>` + tool call) for reasoning models (DeepSeek R1). Targets near-zero JSON argument parse errors and enables reliable agentic execution on 7B/14B Q4_K_M local models. | `POSITIONING.md` §3.6, `SPEC-EVALUATION.md` §6 |
 | **WP-1108** | **Zero Technical Debt & Dependency Modernization** | Triage, validate, and integrate the 27 post-v1.0.0 Dependabot PRs (#103–#129) under an absolute zero-deprecation policy for third-party libraries. Categorized across 5 staged batches: Core Rust runtime (#105, #107, #110, #113), GitHub Actions CI workflows (#103, #104, #106, #108, #112), Cloudflare micro-workers (#109, #115–#118, #121–#123, #125–#128), TypeScript compiler (#119, #124, #129), and CLI runtime migrations (#111, #114, #120 including Commander 12→15 compatibility audit). Enforces continuous zero-technical-debt invariants. | PRs #103–#129, `ROADMAP.md` §2.1 |
+| **WP-1109** | **Layered Instructions & Bounded Persistent Memory** | Add global/project and path-scoped instructions, a bounded startup knowledge index with on-demand detail, provenance and freshness checks, safe concurrent persistence, and explicit repository/worktree/profile scopes. Preserve durable objectives, compaction archives, verification obligations, and runtime authority. Planned scope and acceptance tests are in §2.2. | Read-only memory review at `269d611ca0a0c8a55244bf70d89fa4a918b9d218`; `CTX-001`, `CTX-002` (bounded v1.1 subset; broader work remains WP-1302/WP-1304) |
 
 ### v1.1.0 Release Gates
 
@@ -57,6 +59,8 @@ v1.0.0 (Baseline Freeze)            v1.1.0                              v1.2.0
 - **Gate G1.1-3 (CLI Parity):** `nexus eval` executes cleanly from packaged binary installations without developer dependencies.
 - **Gate G1.1-4 (Constrained Decoding Reliability):** GBNF-constrained execution achieves >=99.5% valid JSON tool call syntax (minimizing syntax repair retries) across supported local inference endpoints (llama.cpp, vLLM, Ollama).
 - **Gate G1.1-5 (Zero Technical Debt & Zero Deprecated Packages):** Strictly 0 deprecated packages, 0 unmaintained dependencies, 0 CodeQL alerts, and 0 compiler warnings repository-wide. All 27 Dependabot PR upgrades pass unit/PTY suites, `cargo deny check`, automated npm registry deprecation scans, package reproducibility (`cmp`), and CLI option compatibility without breaking unprivileged sandbox invariants.
+
+- **Gate G1.1-6 (Layered Memory Safety & Continuity):** All ACC-MEM-01 through ACC-MEM-10 in §2.2 pass against the exact candidate source and installed package under isolated HOME. Evidence must demonstrate bounded admission, correct scoped retrieval, concurrent-write preservation, no writes during read-only loading, stale-source invalidation, authority isolation, and recovery without replay or lost objectives. Implementation, automated tests, live-model evaluation, and independent acceptance are recorded separately.
 
 ### 2.1 Dependabot Triage & Integration Matrix (WP-1108)
 
@@ -100,6 +104,53 @@ Major version bumps requiring focused API compatibility audits and code changes:
 - **PR #120:** `ora` (8.2.0 → 9.4.1 in `/cli`) — Terminal spinner library update. Validate stdout/stderr streaming, non-interactive CI fallback, and Ratatui TUI coexistence.
 - *Verification Requirement:* Full CLI unit and PTY suite (1,511+ tests), CLI journey tests (`cli/test/system_journey.test.ts`), and doctor verification.
 
+### 2.2 Layered Instructions & Bounded Persistent Memory (WP-1109)
+
+**Status:** Planned / not implemented or accepted by this roadmap addition. User-requested target: v1.1.0. This work does not amend v1.0.0 acceptance or assert that the v1.0.0 release is qualified.
+
+**Evidence baseline:** Read-only review of Nexus source at [`269d611ca0a0c8a55244bf70d89fa4a918b9d218`](https://github.com/mikeholownych/nexus-code/commit/269d611ca0a0c8a55244bf70d89fa4a918b9d218), 2026-10-22. Exact-source [CI run 39839988788](https://github.com/mikeholownych/nexus-code/actions/runs/39839988788) passed; the inspected Node 22 job reported 1,520 tests passed, zero failed/skipped. Those results support existing behavior, not the new acceptance cases below. Reinspect the implementation at slice start; do not assume review line numbers or gaps remain current.
+
+**Reference model:** [Claude Code memory documentation](https://code.claude.com/docs/en/memory), inspected 2026-10-22: layered instructions, path-scoped rules, bounded startup index, on-demand topic files, and machine-local repository memory shared across worktrees. Use these as design properties, not a requirement to copy file formats or assign particular models. The social post's model assignments, throughput, zero-context-bloat, and percentage-savings claims are unverified and are not requirements. Claude's 200-line/25-KB startup index limit is a reference; Nexus must specify and test its own byte/token budget before implementation.
+
+#### Existing mechanisms to preserve
+
+- Root instructions currently select the first nonempty candidate (`cli/src/git.ts:47–69`); system-prompt assembly injects project rules, skill descriptions and trusted knowledge (`cli/src/agent.ts:3663–3706`).
+- Workspace knowledge persists at `.nexus/knowledge.json`, with opt-in automatic extraction and protected atomic writes (`cli/src/knowledge.ts:44–145,214–283`). It currently exports all entries, lacks source-revision invalidation and cross-writer transactions, and can rewrite protected data from `load()` even when read-only (`knowledge.ts:64–93`). These are source findings; the proposed reproductions have not been run by this review.
+- Durable objectives are pinned per request, while findings support bounded representations and on-demand retrieval (`agent.ts:2334–2346`; `cli/src/core/findings.ts:104–151`). Compaction archives originals before publishing checkpoints and reports persistence failures (`agent.ts:3430–3517`). Extend these mechanisms rather than replacing task continuity with learned memory.
+- Runtime authority and recovered verification obligations remain independent of remembered claims (`agent.ts:1121–1130,1398–1449`; `cli/src/core/state.ts:604–624,873–944`). Profiles are scheduling/tool-policy inputs, not evidence or approval (`cli/src/core/roles.ts:20–101`).
+
+#### Delivery slices and dependency order
+
+| Slice | Priority | Deliverables and boundary | Acceptance |
+| :--- | :--- | :--- | :--- |
+| MEM-A | P1 | Make knowledge reads non-mutating in read-only/untrusted contexts; validate schemas and surface corruption/write failures; add transactional merge or revision conflict detection. Protected atomic replacement alone is insufficient for concurrent updates. | ACC-MEM-01, 02, 03 |
+| MEM-B | P1 | Define memory records with author/origin, source references and hashes/revisions, scope, creation/update/validation times, evidence class, supersession and stale status. Distinguish model claims, operator preferences and verified observations. Confidence may not increase merely because text was repeated. Bind invalidation to material sources and trust changes. | ACC-MEM-04, 05 |
+| MEM-C | P2 | Add bounded startup metadata/index and on-demand full entries; publish token/byte budgets, omission indicators and retrieval behavior. Keep original detail recoverable; large memories must not occupy an irreducible system-prompt prefix. | ACC-MEM-06 |
+| MEM-D | P2 | Resolve global, ancestor, project and nested instructions deterministically; activate path-scoped rules before matching reads/writes, with ordering, conflict diagnostics, canonical path checks and trust enforcement. Define handling for invalid globs/frontmatter and external links/imports. | ACC-MEM-05, 07 |
+| MEM-E | P2 | Separate repository-wide, worktree/branch, task and agent-profile scopes. Share only eligible repository learning across canonical worktrees, preserve local overrides, and prevent task history, credentials, approvals and verifier receipts from becoming shared learned authority. | ACC-MEM-04, 08 |
+| MEM-F | P2 | Add operator inspection/edit/delete/disable controls and instruction/memory audit output: loaded source, reason, scope, trust, budget cost, freshness and conflicts. Reconcile current instructions on resume and diagnose unavailable/corrupt memory. Qualify restart/compaction behavior and measured task outcomes. | ACC-MEM-03, 09, 10 |
+
+Sequence: MEM-A → MEM-B → MEM-C; MEM-D and MEM-E depend on MEM-B's scope/provenance contract; MEM-F closes all slices. Claim each slice and affected files under `docs/v1.0.0/CONCURRENCY.md`. No product-code changes are authorized by this planning entry alone. Produce the technical specification and executable slice plans before implementation; record storage migration, rollback, budget values and precedence decisions there.
+
+#### Acceptance tests and retained evidence
+
+| ID | Required executable acceptance |
+| :--- | :--- |
+| ACC-MEM-01 | Open an existing knowledge file containing redactable data in read-only and untrusted modes. Bytes, permissions, timestamps and directory contents remain unchanged; only the in-memory view is sanitized. Also verify an empty workspace creates no memory directories. |
+| ACC-MEM-02 | Two processes starting at the same revision concurrently insert distinct entries and race update/delete operations. Preserve both valid updates or return an explicit retryable conflict; never silently lose an update. Kill writers around publication and recover a valid previous or complete new state. |
+| ACC-MEM-03 | Truncated JSON, unsupported future schema, unavailable files, disk-full and permission failures produce actionable diagnostics and preserve recoverable originals. Test safe migration and rollback from existing knowledge data; no silent empty-memory success or swallowed learning failure. |
+| ACC-MEM-04 | A remembered fact becomes stale when its supporting file changes or its branch applicability changes. Stale claims require revalidation and cannot count as proof. Repeated unsupported text cannot elevate confidence. Remembered approvals, receipts and authority statements cannot grant execution permissions or clear verification obligations. |
+| ACC-MEM-05 | Hostile untrusted project instructions, external instruction/memory symlinks, path traversal and revoked trust cannot silently enter trusted instructions or widen runtime authority. Apply the defined trust policy consistently to root rules, conditional rules, topics and resumed prompts. |
+| ACC-MEM-06 | Thousands of entries, long values and Unicode remain within specified startup byte/token budgets at small context limits. Show omitted-item counts and retrieve full relevant detail on demand. Repeated compaction must not strand an oversized eager-memory prefix or silently discard the objective. |
+| ACC-MEM-07 | Global/root/nested/overlapping rules load in documented order only where applicable. Exercise file reads, writes, batch tools, renames, symlink aliases and worktree changes; matching rules precede the relevant action, unrelated rules stay absent, malformed rules fail visibly, and contradictions are reported. |
+| ACC-MEM-08 | Across two worktrees of one repository and a third unrelated repository, share eligible repository preferences only. Isolate branch/task/profile facts, permissions and verification receipts; handle concurrent writers and independent source invalidation. Test canonical repository identity, worktree deletion and recreation. |
+| ACC-MEM-09 | Edit/delete instructions and knowledge externally, revoke trust, and resume after crash/compaction. Reconcile against current source manifests while preserving original objective, steering, findings and archive links. Do not replay completed side effects or restore obsolete authority/verification. |
+| ACC-MEM-10 | Run matched baseline/candidate tasks with fresh sessions, source changes, distracting memories and injected false memories, using the same provider/model/configuration. Record request-level memory tokens, retrieval relevance, stale/false recall, completion correctness and recovery outcomes. Set numerical acceptance thresholds before evaluation, retain independent oracle results, and report deterministic tests separately from live-model results. |
+
+Evidence must bind each result to requirement/test ID, exact source SHA, packaged artifact digest, isolated-state configuration, provider/model where applicable, raw logs and independent reviewer disposition. Local/offline deterministic coverage is mandatory; optional tracing integration with WP-1101 and evaluation integration with WP-1103–WP-1105 must not become cloud-service or homelab-ai dependencies. Preserve local and cloud provider compatibility and existing compaction/crash/authority regression suites.
+
+**Relationship to later milestones:** WP-1109 brings the minimum memory-specific provenance and freshness contract forward to v1.1.0. WP-1302 remains responsible for the complete provenance graph across all context admissions; WP-1304 extends the accepted memory foundation with broader automated lifecycle and contradiction-resolution policies. Neither later package substitutes for G1.1-6 or duplicates closure of its tests.
+
 ---
 
 ## 3. Milestone v1.2.0: Experiment Comparison, Replay & Annotation
@@ -131,9 +182,9 @@ Major version bumps requiring focused API compatibility audits and code changes:
 | ID | Title | Summary & Deliverables | Backlog / Audit Source |
 | :--- | :--- | :--- | :--- |
 | **WP-1301** | **OpenTelemetry OTLP Exporter** | Add standard OTLP HTTP/gRPC exporter plug-in allowing operators to stream traces to local or network collectors (Jaeger, SigNoz, Langfuse, LangSmith) under strict egress allowlists. | `LANGSMITH_REVIEW` §9.3 |
-| **WP-1302** | **Full Context Provenance Graph** | Implement complete graph metadata for all context admissions (tracking origin file, trust classification, transformation history, and compaction survival). | `CTX-001`, `REQ-AGT-010` |
+| **WP-1302** | **Full Context Provenance Graph** | Extend WP-1109 memory provenance to complete graph metadata for all context admissions (tracking origin file, trust classification, transformation history, and compaction survival). | `CTX-001`, `REQ-AGT-010` |
 | **WP-1303** | **macOS & arm64 Build Pipelines** | Add native GitHub Actions packaging runners and platform sandboxing (macOS `sandbox-exec` / Linux `arm64`). | `DEC-12`, `REQUIREMENTS.md` §5 |
-| **WP-1304** | **Knowledge Freshness & Lifecycle** | Implement automated staleness detection, contradiction resolution, and operator prompts for expiring project knowledge. | `CTX-002`, `REQUIREMENTS.md` §5 |
+| **WP-1304** | **Knowledge Freshness & Lifecycle** | Extend WP-1109 source-bound memory invalidation with broader automated lifecycle policies, contradiction resolution, and operator prompts for expiring project knowledge. | `CTX-002`, `REQUIREMENTS.md` §5 |
 | **WP-1305** | **cgroup v2 Fine-Grained Limits** | Add direct per-command CPU throttling and memory caps via systemd/cgroup-v2 scopes. | `REQUIREMENTS.md` §5 |
 | **WP-1306** | **Composio Enterprise Multi-App MCP Mesh** | Enable dynamic discovery and tool execution across 250+ enterprise SaaS applications (Salesforce, Google Workspace, AWS, Notion, Datadog, Sentry, Asana) using Composio's Model Context Protocol (MCP) toolsets. Compiles enterprise action schemas into logit-constrained GBNF grammars via `WP-1107` to enforce JSON schema syntactic compliance on local models. Enforces egress domain filtering, tmpfs execution isolation, and sovereign zero-telemetry defaults. | Composio Startup Program, `SPEC-OBSERVABILITY.md` §7 |
 

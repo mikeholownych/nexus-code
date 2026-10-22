@@ -95,6 +95,12 @@ A foundational directive established during the initial v1.0.0 architecture and 
   - **Platform Expansion:** macOS and arm64 build pipelines (DEC-12).
   - **Toolchain & Dependency Modernization (WP-1108):** Structured triage, testing, and migration of the 27 post-v1 Dependabot updates (#103–#129) across Rust core, CI workflows, and CLI runtime packages.
 
+### Layered Instructions & Bounded Persistent Memory (WP-1109, v1.1.0)
+- Adds global/project and path-scoped instructions, a bounded startup memory index, on-demand detail, and explicit repository/worktree/task/profile scopes.
+- Prioritizes read-only loading, safe concurrent persistence, source provenance, stale-memory invalidation and runtime authority isolation before retrieval features.
+- Preserves durable objectives, compaction archives and recovered verification obligations. Memory claims never become permissions or independent proof.
+- Scope is **planned**, with six delivery slices and ten acceptance tests in [ROADMAP.md §2.2](./ROADMAP.md#22-layered-instructions--bounded-persistent-memory-wp-1109), gated by G1.1-6. The complete context graph and broader lifecycle automation remain WP-1302/WP-1304.
+
 ### Pillar 6: Ecosystem Tool Mesh & Managed Integrations (Composio Bridge)
 - Bridges Nexus Code with 250+ enterprise and developer platforms (GitHub, Linear, Jira, Slack, Notion, Sentry, Salesforce) via an opt-in Composio bridge (leveraging the Composio Startup Program Pro tier).
 - Provides managed OAuth and automated issue synchronization: eval failure clusters (`WP-1205`) and human annotation findings (`WP-1204`) map automatically into structured Linear and Jira tickets.
