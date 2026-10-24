@@ -1291,10 +1291,13 @@ export interface RepairOptions extends DoctorOptions {
 export async function runRepairs(report: DoctorReport, options: RepairOptions): Promise<DoctorReport> {
   const plans = planRepairs(report);
   const result = (status: RepairResult["status"], detail: string) => plans.map((p): RepairResult => ({ id: p.id, findingId: p.findingId, description: p.description, status, detail }));
+  const cancelled = () => ({ ...report, cancelled: true, repairs: result("refused", "Cancelled; no change was made.") });
   if (!plans.length) return { ...report, repairs: [] };
+  if (report.cancelled || options.signal?.aborted) return cancelled();
   if (options.readOnly) return { ...report, repairs: result("refused", "Read-only policy is in effect; no change was made.") };
   const proposals = plans.map(({ id, findingId, description }) => ({ id, findingId, description }));
   if (!(await options.confirm(proposals))) return { ...report, repairs: result("declined", "Not confirmed; no change was made.") };
+  if (options.signal?.aborted) return cancelled();
 
   const home = options.home ?? credentialStorageHome();
   const nexusDir = path.join(home, ".nexus");
@@ -1314,6 +1317,7 @@ export async function runRepairs(report: DoctorReport, options: RepairOptions): 
   if (!lockIdentity) return { ...report, repairs: result("skipped", `Another doctor --fix holds ${lock}; no change was made.`) };
   const repairs: RepairResult[] = [];
   try {
+    if (options.signal?.aborted) return cancelled();
     const backupDir = path.join(nexusDir, "doctor-backups");
     const manifest = path.join(backupDir, `${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}.json`);
     const backups = plans.filter((p) => p.previousMode !== undefined).map((p) => ({ path: p.target, previousMode: p.previousMode!.toString(8), repair: p.id }));
@@ -1327,7 +1331,11 @@ export async function runRepairs(report: DoctorReport, options: RepairOptions): 
         return { ...report, repairs };
       }
     }
-    for (const plan of plans) {
+    for (const [index, plan] of plans.entries()) {
+      if (options.signal?.aborted) {
+        repairs.push(...plans.slice(index).map((p): RepairResult => ({ id: p.id, findingId: p.findingId, description: p.description, status: "refused", detail: "Cancelled; no change was made to this repair target." })));
+        return { ...report, cancelled: true, repairs };
+      }
       try {
         plan.apply(home);
         repairs.push({ id: plan.id, findingId: plan.findingId, description: plan.description, status: "applied", detail: backups.some((b) => b.path === plan.target) ? `Previous mode recorded in ${manifest}.` : "Applied." });
@@ -1425,6 +1433,7 @@ export function renderDoctorText(report: DoctorReport): string {
 }
 
 export function doctorExitCode(report: DoctorReport): number {
+  if (report.cancelled) return DOCTOR_EXIT.error;
   if (report.findings.some((item) => item.status === "fail")) return DOCTOR_EXIT.failures;
   if (report.findings.some((item) => item.status === "warn")) return DOCTOR_EXIT.warnings;
   return DOCTOR_EXIT.healthy;

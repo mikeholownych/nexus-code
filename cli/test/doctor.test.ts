@@ -535,6 +535,8 @@ describe("output contract", () => {
     assert.equal(doctorExitCode(withStatus("skip")), 0);
     assert.equal(doctorExitCode(withStatus("warn")), 1);
     assert.equal(doctorExitCode(withStatus("fail")), 2);
+    assert.equal(doctorExitCode({ ...withStatus("pass"), cancelled: true }), DOCTOR_EXIT.error);
+    assert.equal(doctorExitCode({ ...withStatus("fail"), cancelled: true }), DOCTOR_EXIT.error);
   });
 
   test("secrets never appear in any output field or exception path", async () => {
@@ -580,6 +582,37 @@ describe("controlled repairs", () => {
       assert.equal(mode(sessions), 0o777);
     } finally {
       fs.rmSync(h, { recursive: true, force: true });
+    }
+  });
+
+  test("cancelled reports and signals refuse repairs before confirmation or mutation", async () => {
+    for (const scenario of ["report", "signal", "confirmation"] as const) {
+      const { h, sessions } = prepared();
+      const controller = new AbortController();
+      let confirmations = 0;
+      try {
+        const report = await runDoctor({ home: h, config: cfg() });
+        if (scenario === "report") report.cancelled = true;
+        if (scenario === "signal") controller.abort();
+        const repaired = await runRepairs(report, {
+          home: h,
+          config: cfg(),
+          signal: controller.signal,
+          confirm: async () => {
+            confirmations++;
+            if (scenario === "confirmation") controller.abort();
+            return true;
+          },
+        });
+
+        assert.equal(repaired.cancelled, true, scenario);
+        assert.ok(repaired.repairs!.every((repair) => repair.status === "refused" && /cancelled/i.test(repair.detail)), scenario);
+        assert.equal(confirmations, scenario === "confirmation" ? 1 : 0, scenario);
+        assert.equal(mode(sessions), 0o777, scenario);
+        assert.equal(fs.existsSync(path.join(h, ".nexus", "doctor.lock")), false, scenario);
+      } finally {
+        fs.rmSync(h, { recursive: true, force: true });
+      }
     }
   });
 
@@ -839,6 +872,41 @@ describe("entry points share one engine", () => {
       assert.deepEqual(alias.findings.map((f: any) => f.id).sort(), report.findings.map((f: any) => f.id).sort(), "check is the same engine");
     } finally {
       await m.close();
+    }
+  });
+
+  test("SIGINT returns an incomplete-report error and does not apply pending repairs", { timeout: 15_000 }, async () => {
+    const m = await mock({ hang: true });
+    const h = tmp("nexus-doctor-cancel-cli-");
+    const sessions = path.join(h, ".nexus", "sessions");
+    fs.mkdirSync(sessions, { recursive: true });
+    fs.chmodSync(sessions, 0o777);
+    try {
+      const res = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+        const child = spawn("bash", [LAUNCHER, "doctor", "--json", "--fix", "--yes", "-e", m.url, "-m", "m", "-w", workspace, "--timeout", "10000"], {
+          env: { ...process.env, HOME: h, XDG_CONFIG_HOME: path.join(h, ".config") },
+        });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (c) => (out += c));
+        child.stderr.on("data", (c) => (err += c));
+        child.on("close", (code) => resolve({ code, out, err }));
+        const started = Date.now();
+        const signal = () => {
+          if (m.paths.some((entry) => entry.includes("/models"))) child.kill("SIGINT");
+          else if (Date.now() - started < 5000) setTimeout(signal, 10);
+        };
+        signal();
+      });
+      const report = JSON.parse(res.out);
+      assert.equal(res.code, DOCTOR_EXIT.error, res.err);
+      assert.equal(report.cancelled, true);
+      assert.ok(report.repairs.length > 0);
+      assert.ok(report.repairs.every((repair: any) => repair.status === "refused" && /cancelled/i.test(repair.detail)));
+      assert.equal(fs.statSync(sessions).mode & 0o777, 0o777);
+    } finally {
+      await m.close();
+      fs.rmSync(h, { recursive: true, force: true });
     }
   });
 
