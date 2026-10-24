@@ -586,7 +586,7 @@ describe("controlled repairs", () => {
   });
 
   test("cancelled reports and signals refuse repairs before confirmation or mutation", async () => {
-    for (const scenario of ["report", "signal", "confirmation"] as const) {
+    for (const scenario of ["report", "signal", "confirmation", "decline"] as const) {
       const { h, sessions } = prepared();
       const controller = new AbortController();
       let confirmations = 0;
@@ -600,19 +600,36 @@ describe("controlled repairs", () => {
           signal: controller.signal,
           confirm: async () => {
             confirmations++;
-            if (scenario === "confirmation") controller.abort();
-            return true;
+            if (scenario === "confirmation" || scenario === "decline") controller.abort();
+            return scenario !== "decline";
           },
         });
 
         assert.equal(repaired.cancelled, true, scenario);
         assert.ok(repaired.repairs!.every((repair) => repair.status === "refused" && /cancelled/i.test(repair.detail)), scenario);
-        assert.equal(confirmations, scenario === "confirmation" ? 1 : 0, scenario);
+        assert.equal(confirmations, scenario === "confirmation" || scenario === "decline" ? 1 : 0, scenario);
         assert.equal(mode(sessions), 0o777, scenario);
         assert.equal(fs.existsSync(path.join(h, ".nexus", "doctor.lock")), false, scenario);
       } finally {
         fs.rmSync(h, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("an aborted signal is reported even when no repairs are needed", async () => {
+    const { h } = prepared();
+    const controller = new AbortController();
+    try {
+      const report = await runDoctor({ home: h, config: cfg() });
+      const healthy = await runRepairs(report, { home: h, config: cfg(), confirm: async () => true });
+      controller.abort();
+      const repaired = await runRepairs(healthy, { home: h, config: cfg(), signal: controller.signal, confirm: async () => true });
+
+      assert.equal(repaired.cancelled, true);
+      assert.deepEqual(repaired.repairs, []);
+      assert.equal(doctorExitCode(repaired), DOCTOR_EXIT.error);
+    } finally {
+      fs.rmSync(h, { recursive: true, force: true });
     }
   });
 

@@ -1292,12 +1292,13 @@ export async function runRepairs(report: DoctorReport, options: RepairOptions): 
   const plans = planRepairs(report);
   const result = (status: RepairResult["status"], detail: string) => plans.map((p): RepairResult => ({ id: p.id, findingId: p.findingId, description: p.description, status, detail }));
   const cancelled = () => ({ ...report, cancelled: true, repairs: result("refused", "Cancelled; no change was made.") });
-  if (!plans.length) return { ...report, repairs: [] };
   if (report.cancelled || options.signal?.aborted) return cancelled();
+  if (!plans.length) return { ...report, repairs: [] };
   if (options.readOnly) return { ...report, repairs: result("refused", "Read-only policy is in effect; no change was made.") };
   const proposals = plans.map(({ id, findingId, description }) => ({ id, findingId, description }));
-  if (!(await options.confirm(proposals))) return { ...report, repairs: result("declined", "Not confirmed; no change was made.") };
+  const confirmed = await options.confirm(proposals);
   if (options.signal?.aborted) return cancelled();
+  if (!confirmed) return { ...report, repairs: result("declined", "Not confirmed; no change was made.") };
 
   const home = options.home ?? credentialStorageHome();
   const nexusDir = path.join(home, ".nexus");
