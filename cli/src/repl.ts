@@ -223,6 +223,7 @@ export class InteractiveRepl {
   private saveCurrentSession(titlePrompt?: string, turn?: TurnResult): void {
     const messages = this.agent.getMessages();
     if (messages.length <= 1) return;
+    const durableState = this.app.getTaskState();
     this.sessionManager.saveSession({
       id: this.currentSessionId,
       title: titlePrompt ? titlePrompt.slice(0, 60).replace(/\n/g, " ") : "Active Session",
@@ -236,6 +237,9 @@ export class InteractiveRepl {
       activePlan: this.agent.getActivePlan(),
       objective: this.agent.getObjective() ?? null,
       findings: this.agent.getFindings(),
+      providerRecovery: durableState.providerRecovery,
+      operation: durableState.operation,
+      changeBaseline: durableState.changeBaseline,
       history: this.agent.getHistoryCompleteness(),
       ...(turn ? { status: lifecycleStatusForTurn(turn), lastTurn: turn } : {}),
     }, this.agent.getWorkspacePathIdentity());

@@ -863,6 +863,7 @@ export class SidecarServer {
     const config = this.app.getConfig();
     const now = new Date().toISOString();
     const manager = this.app.getSessionManager();
+    const durableState = this.app.getTaskState();
     // Originals compaction replaced are archived beside the session by the agent's archive sink before this record
     // (which names the committed compactions in `history`) is written.
     const receipt = this.app.getActiveValidationReceipt();
@@ -884,6 +885,9 @@ export class SidecarServer {
         validationReceipts: receipt ? [receipt] : [],
         objective: agent.getObjective() ?? null,
         findings: agent.getFindings(),
+        providerRecovery: durableState.providerRecovery,
+        operation: durableState.operation,
+        changeBaseline: durableState.changeBaseline,
         history: agent.getHistoryCompleteness(),
         ...(turn ? { status: lifecycleStatusForTurn(turn) } : {}),
         ...(lastTurn ? { lastTurn } : {}),
