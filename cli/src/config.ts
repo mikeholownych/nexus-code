@@ -58,6 +58,10 @@ export function loadEnvironment(): void {
     loadDotenv({ path: globalConfig, override: true });
     userConfigFile = parseDotenv(fs.readFileSync(globalConfig));
   }
+  const configuredHome = process.env.HOME || os.homedir();
+  if (path.resolve(configuredHome) !== path.resolve(operatorHome)) {
+    throw new Error("config.env may not change HOME; use NEXUS_STATE_DIR for task/session state and restart Nexus for restore recovery");
+  }
   // A provenance setting chosen in the operator's shell outranks config.env, which was applied with override above:
   // config.env NEXUS_VERIFY_ATTESTATION=0 must not defeat an explicit NEXUS_VERIFY_ATTESTATION=1 for this run.
   for (const key of SHELL_PRECEDENCE_KEYS) {
