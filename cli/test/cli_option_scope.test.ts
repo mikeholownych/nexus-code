@@ -25,6 +25,30 @@ test("a subcommand receives its own --provider and -m", { skip: fs.existsSync(CL
   assert.doesNotMatch(out, /no-such-provider/);
 });
 
+test("explicit repl options override conflicting global options without starting inference", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-optscope-repl-"));
+  const record = path.join(home, "repl.log");
+  const r = spawnSync(process.execPath, [CLI, "-m", "global", "repl", "-m", "local"], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NEXUS_TEST_RECORD_REPL: record },
+    timeout: 30_000,
+  });
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.equal(fs.readFileSync(record, "utf8").trim(), "repl -m local");
+});
+
+test("global-only repl options are preserved without starting inference", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-optscope-global-repl-"));
+  const record = path.join(home, "repl.log");
+  const r = spawnSync(process.execPath, [CLI, "-m", "global", "repl"], {
+    encoding: "utf8",
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NEXUS_TEST_RECORD_REPL: record },
+    timeout: 30_000,
+  });
+  assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);
+  assert.equal(fs.readFileSync(record, "utf8").trim(), "repl -m global");
+});
+
 test("top-level options before a subcommand are still accepted", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, () => {
   const r = nexus("--provider", "openrouter", "providers", "--help");
   assert.equal(r.status, 0, `${r.stdout}${r.stderr}`);

@@ -358,6 +358,11 @@ program
   .option("-r, --resume [id]", "Resume previous session (defaults to latest if id omitted)")
   .action(async (_options: any, cmd: Command) => {
     const options = cmd.optsWithGlobals();
+    for (const option of cmd.options) {
+      const name = option.attributeName();
+      const source = cmd.getOptionValueSource(name);
+      if (source && source !== "default") options[name] = _options[name];
+    }
     await startRepl(options);
   });
 
