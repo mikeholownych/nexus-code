@@ -32,6 +32,30 @@ describe("config", () => {
     }
   });
 
+  test("config.env cannot re-home state or split credential and restore authority", () => {
+    const cliDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-config-reload-"));
+    const original = path.join(root, "original"), selected = path.join(root, "selected");
+    try {
+      fs.mkdirSync(path.join(original, ".config/nexus"), { recursive: true });
+      fs.mkdirSync(path.join(selected, ".config/nexus"), { recursive: true });
+      fs.writeFileSync(path.join(original, ".config/nexus/config.env"), `HOME=${selected}\nLOCAL_LLM_MODEL=original\n`);
+      const run = spawnSync(process.execPath, [
+        "--import", "tsx", "--input-type=module", "-e",
+        `const { setCredentialAuthority, credentialStorageHome } = await import("./src/client.ts");
+         const { loadEnvironment } = await import("./src/config.ts");
+         setCredentialAuthority({}, ${JSON.stringify(original)});
+         try { loadEnvironment(); }
+         catch (error) { console.error(error.message); process.stdout.write(credentialStorageHome()); process.exit(7); }`,
+      ], { cwd: cliDir, env: { PATH: process.env.PATH, HOME: original }, encoding: "utf8" });
+      assert.equal(run.status, 7, run.stderr);
+      assert.match(run.stderr, /may not change HOME|NEXUS_STATE_DIR/);
+      assert.equal(run.stdout, original);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("workspace trust does not select the tool approval mode", () => {
     const previousTrustOverride = process.env.NEXUS_TRUST_WORKSPACE;
     const previousApprovalMode = process.env.NEXUS_APPROVAL_MODE;
