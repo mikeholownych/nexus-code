@@ -410,7 +410,8 @@ program
     const options = cmd.optsWithGlobals();
     for (const option of cmd.options) {
       const name = option.attributeName();
-      if (cmd.getOptionValueSource(name) !== "default") options[name] = _options[name];
+      const source = cmd.getOptionValueSource(name);
+      if (source && source !== "default") options[name] = _options[name];
     }
     let prompt = promptParts.join(" ").trim();
     const config = buildConfig(options);

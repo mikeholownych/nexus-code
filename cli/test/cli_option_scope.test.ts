@@ -8,7 +8,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 
 const CLI = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/index.js");
@@ -17,12 +19,63 @@ const nexus = (...args: string[]) => {
   return spawnSync(process.execPath, [CLI, ...args], { encoding: "utf8", env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") }, timeout: 30_000 });
 };
 
+async function runWithMockModel(args: string[]): Promise<string[]> {
+  const models: string[] = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => { raw += chunk; });
+    req.on("end", () => {
+      if (req.url?.endsWith("/models")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "server-model" }] }));
+        return;
+      }
+      if (req.url?.endsWith("/chat/completions")) {
+        const body = JSON.parse(raw);
+        models.push(body.model);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end('data: {"choices":[{"index":0,"delta":{"content":"done","finish_reason":"stop"}}]}\n\ndata: [DONE]\n\n');
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-optscope-run-"));
+  const child = spawn(process.execPath, [CLI, ...args, "-e", `${url}/v1`, "-s", "1", "--no-continuation", "--mode", "read-only", "synthetic option probe"], {
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NEXUS_TRUST_WORKSPACE: "1", NO_COLOR: "1" },
+    timeout: 30_000,
+  });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const status = await new Promise<number | null>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", resolve);
+  });
+  await new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); });
+  assert.equal(status, 0, `${stdout}${stderr}`);
+  return models;
+}
+
 test("a subcommand receives its own --provider and -m", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, () => {
   const r = nexus("providers", "verify", "--provider", "no-such-provider", "-m", "m");
   const out = `${r.stdout}${r.stderr}`;
   assert.doesNotMatch(out, /required option '--provider <id>' not specified/);
   assert.match(out, /Unknown provider '\(unrecognized provider\)'/, out);
   assert.doesNotMatch(out, /no-such-provider/);
+});
+
+test("explicit run options override conflicting global options", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, async () => {
+  assert.deepEqual(await runWithMockModel(["-m", "global", "run", "-m", "local"]), ["local"]);
+});
+
+test("global-only run options are preserved", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, async () => {
+  assert.deepEqual(await runWithMockModel(["-m", "global", "run"]), ["global"]);
 });
 
 test("explicit repl options override conflicting global options without starting inference", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, () => {
