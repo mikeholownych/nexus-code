@@ -62,6 +62,38 @@ async function runWithMockModel(args: string[]): Promise<string[]> {
   return models;
 }
 
+async function callWithMockModels(args: string[]): Promise<{ stdout: string; paths: string[]; status: number | null }> {
+  const paths: string[] = [];
+  const server = http.createServer((req, res) => {
+    paths.push(req.url ?? "");
+    if (req.url?.endsWith("/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "server-model" }] }));
+    } else {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end("{}");
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-optscope-models-"));
+  const child = spawn(process.execPath, [CLI, ...args.map((arg) => arg === "LOCAL" ? `${url}/v1` : arg)], {
+    env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NEXUS_TRUST_WORKSPACE: "1", NO_COLOR: "1" },
+    timeout: 30_000,
+  });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  const status = await new Promise<number | null>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", resolve);
+  });
+  await new Promise<void>((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); });
+  return { stdout, paths, status };
+}
+
 test("a subcommand receives its own --provider and -m", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, () => {
   const r = nexus("providers", "verify", "--provider", "no-such-provider", "-m", "m");
   const out = `${r.stdout}${r.stderr}`;
@@ -76,6 +108,35 @@ test("explicit run options override conflicting global options", { skip: fs.exis
 
 test("global-only run options are preserved", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, async () => {
   assert.deepEqual(await runWithMockModel(["-m", "global", "run"]), ["global"]);
+});
+
+test("models uses the local endpoint when global and local endpoints conflict", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, async () => {
+  const result = await callWithMockModels(["-e", "http://127.0.0.1:9/v1", "models", "-e", "LOCAL"]);
+  assert.equal(result.status, 0, result.stdout);
+  assert.match(result.stdout, /server-model/);
+  assert.deepEqual(result.paths, ["/v1/models"]);
+});
+
+test("models preserves a global-only endpoint", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, async () => {
+  const result = await callWithMockModels(["-e", "LOCAL", "models"]);
+  assert.equal(result.status, 0, result.stdout);
+  assert.match(result.stdout, /server-model/);
+  assert.deepEqual(result.paths, ["/v1/models"]);
+});
+
+test("doctor uses the local model when global and local models conflict", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, async () => {
+  const result = await callWithMockModels(["-m", "global", "doctor", "-m", "local", "--json", "-e", "LOCAL", "--timeout", "1000"]);
+  assert.ok(result.status === 0 || result.status === 1, result.stdout);
+  const config = JSON.parse(result.stdout).findings.find((finding: any) => finding.id === "config.valid");
+  assert.match(config.evidence.join(" "), /model local/);
+  assert.doesNotMatch(config.evidence.join(" "), /model global/);
+});
+
+test("doctor preserves a global-only model", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, async () => {
+  const result = await callWithMockModels(["-m", "global", "doctor", "--json", "-e", "LOCAL", "--timeout", "1000"]);
+  assert.ok(result.status === 0 || result.status === 1, result.stdout);
+  const config = JSON.parse(result.stdout).findings.find((finding: any) => finding.id === "config.valid");
+  assert.match(config.evidence.join(" "), /model global/);
 });
 
 test("explicit repl options override conflicting global options without starting inference", { skip: fs.existsSync(CLI) ? false : "cli/dist is not built" }, () => {
