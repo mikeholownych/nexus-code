@@ -6,7 +6,7 @@ Some decisions cannot be carried out by an implementer alone. They need an exter
 
 | ID | Decision | Resolution | Blocks execution? |
 |---|---|---|---|
-| [DEC-01](#dec-01-default-execution-posture) | Default execution posture | Review by default; permission mode is independent of folder trust | No (resolved) |
+| [DEC-01](#dec-01-default-execution-posture) | Default execution posture | Review by default; auto only in trusted workspaces | No (resolved) |
 | [DEC-02](#dec-02-role-of-the-repl) | Role of the REPL | Supported secondary surface; TUI primary; top-level flags implemented | No |
 | [DEC-03](#dec-03-team-and-operation-scope-in-v1) | `/team` and `nexus operation` in v1 | Shipped as **experimental**; data-loss fix still a blocker | No |
 | [DEC-04](#dec-04-issue-12-open-normative-blockers) | Issue #12 open blockers | EXT-004 implemented; CTX-001 partially implemented; CTX-002 descoped post-v1 | No |
@@ -18,11 +18,10 @@ Some decisions cannot be carried out by an implementer alone. They need an exter
 | [DEC-10](#dec-10-tracking-of-clidist) | Tracking of `cli/dist` | Untrack | No |
 | [DEC-11](#dec-11-retention-defaults) | Retention defaults | 90 days / 2 GB; audit log 10 MB × 5; first GC needs acknowledgement | No |
 | [DEC-12](#dec-12-platform-scope) | Platform scope | Linux x86-64 glibc only for v1.0.0 | No |
-| [DEC-13](#dec-13-contest-track-disposition) | Contest track | Submission completed and judging ended; no contest freeze applies, PLAN-C1 continues as post-contest hardening | No |
+| [DEC-13](#dec-13-contest-track-disposition) | Contest track | Submission already completed; it is frozen until judging ends, then PLAN-C1 runs as post-contest hardening | No |
 | [DEC-14](#dec-14-free-text-on-the-command-line) | Free text on the command line | Explicit `nexus run` required | No |
 | [DEC-15](#dec-15-knowledge-auto-extraction) | Knowledge auto-extraction | Off by default, opt-in | No |
 | [DEC-16](#dec-16-standalone-qualification-under-a-gateway-only-environment) | Standalone qualification with no direct worker access | Stripping proxy over the gateway for live runs, plus server-kind conformance fixtures | No |
-| [DEC-17](#dec-17-token-estimator-floor-versus-the-calibration-band) | Token-estimator floor vs the ACC-VER-07 calibration band | The REQ-AGT-118 ≥ 1 token/char floor takes precedence for merging scripts; the resulting over-estimate is an accepted, bounded bias | No |
 
 ---
 
@@ -34,12 +33,10 @@ Some decisions cannot be carried out by an implementer alone. They need an exter
 |---|---|---|
 | A | Review by default: write, exec and egress ask | Safest. More prompts. Changes existing users' habits. |
 | B | Auto with an enforced sandbox by default | Few prompts. bwrap is unavailable on some hosts (WSL, rootless containers), and the Docker fallback is unpinned and networked. Egress is unsolved. |
-| **C (original choice; amended 2026-10-24)** | Permission mode controls approvals independently of workspace trust. The default is `review`. `--mode auto` permits writes and commands regardless of folder trust and keeps first-use egress approval per origin. `--yes` and `NEXUS_APPROVAL_MODE=auto` select full access and bypass confirmation prompts, including egress. | Folder trust is a separate choice for loading project instructions and workspace integrations. |
+| **C (chosen)** | Posture follows workspace trust. **Untrusted workspace → review** for `write_workspace`, `exec`, `egress` and `context_inject`. **Trusted workspace → auto** for `write_workspace` and `exec`; `egress` asks once per origin per session. `--yes` or `NEXUS_APPROVAL_MODE=auto` force auto. `--sandbox` stays available. | Safe for cloned or unknown repos. Low friction on the operator's own repos after one `nexus trust .`. Reuses the existing trust store, so there is no new concept. |
 | D | Keep auto | Contradicts REQ-SEC-101; rejected. |
 
-**Rationale.** Folder trust protects project instructions and workspace integrations from being loaded before the operator approves those sources. Tool authority is governed by the operator's permission settings and must not change when a folder is trusted. A configured `auto` mode remains the operator's choice; when no permission mode is configured, Nexus defaults to `review`.
-
-**Amendment (2026-10-24, operator direction).** This supersedes the original trust-derived mode and approval behavior. Trust affects project instruction and integration loading only; it does not select or change tool approval mode. Approval behavior follows the configured permission mode, with `review` as the unconfigured default.
+**Rationale.** The threat that matters is content from an untrusted repository or the web. Trust is the existing per-workspace boundary that MCP and plugins already honour. Option C closes SEC-01 and VER-01 on exactly the inputs that cause them, and keeps the daily-driver experience on trusted repos.
 
 **Further rules:**
 - Headless `nexus run` with no TTY: decision-required calls are DENIED with a typed reason unless `--yes` is given.
@@ -84,12 +81,8 @@ Some decisions cannot be carried out by an implementer alone. They need an exter
 - 40 held-out T2 tasks, at least 20 from external repositories at pinned commits, across JS/TS, Python, Rust and Go, with at least 6 per class (bugfix, feature, refactor, debug).
 - 5 runs per task and configuration.
 - Peers: Goose and OpenCode, on the same model and budgets.
-- 9 T4 fault classes × 5 runs.
+- 8 T4 fault classes × 5 runs.
 - 8 T3 long tasks × 5 runs.
-
-**Amendment 2026-10-17 (governance).** The T4 protocol enumerates **nine** distinct fault scenarios (SPEC-10 §2.5, ACCEPTANCE §6.2): refused connection, 5xx/overloaded, stream cut mid-tool-call, output-limit truncation, hanging test command, disk full, context overflow at 32k, malformed tool-call JSON, and SIGTERM-then-resume. The summary count previously read "8" while listing all nine; the union of the distinct scenarios is retained as **nine** classes × 5 runs. No scenario is dropped or merged. Corrected here, in SPEC-10 §2.5 and in the REQUIREMENTS ledger (REQ-QUAL-105).
-
-**Amendment 2026-10-18 (owner decision, T3 false-presence gate).** For the T3 closing fact-sheet probe (REQ-QUAL-109, ACCEPTANCE §6.3), **false-presence = 0** (claiming a missing file is present) is gated in addition to **false-absence = 0** (claiming an existing file is absent), so an agent cannot trivially satisfy false-absence = 0 by answering `present` for every fact. Every T3 task fact sheet is required to contain both `expected: "present"` and `expected: "absent"` facts.
 
 **Thresholds, all must hold:**
 
@@ -103,7 +96,6 @@ Some decisions cannot be carried out by an implementer alone. They need an exter
 | T4 outcome truthfulness | 100% |
 | T4 hangs beyond budget + 5 min | 0 |
 | T3 false-absence | 0 |
-| T3 false-presence | 0 |
 | T3 steering honoured | ≥ 95% |
 | `run`-mode operator interventions | 0 |
 
@@ -156,9 +148,7 @@ Some decisions cannot be carried out by an implementer alone. They need an exter
 
 ## DEC-12: Platform scope
 
-**Chosen:** Linux x86-64, glibc ≥ 2.35, Node ≥ 22 for v1.0.0. The owner selected Node 22 as the minimum on 2026-10-22 because Node 20 reached end of life on 2026-04-30; v1.0.0 must not require or build on an end-of-life Node runtime. Validate Node 22 and 24 in the source CI matrix, with release and reproducibility builds on Node 22. The docs keep the conservative glibc "≥ 2.35" claim; the binaries reference glibc symbols ≤ 2.34. macOS, arm64 and musl are post-v1 roadmap items.
-
-This supersedes the earlier Node ≥ 20 decision. The immutable `v1.0.0-rc.2` tag targets `19d6f0a80e21f9b640a46ee12200c4f5f6d967a4`, whose package engine and workflows still use Node 20; that tag is not a qualifying RC under this decision.
+**Chosen:** Linux x86-64, glibc ≥ 2.35, Node ≥ 20 for v1.0.0, which is what is built and tested. The docs keep the conservative "≥ 2.35" claim; the binaries reference glibc symbols ≤ 2.34. macOS, arm64 and musl are post-v1 roadmap items.
 
 ## DEC-13: Contest track disposition
 
@@ -166,14 +156,12 @@ This supersedes the earlier Node ≥ 20 decision. The immutable `v1.0.0-rc.2` ta
 
 **Chosen:**
 - The contest is a separate track (SPEC-C1). It never gates the client.
-- **Historical freeze (ended):** while judging was open, the submitted material (contest docs, `experiments/cloudflare-artifacts-vertical-slice/`, `demo/`, contest CI job) was not changed because post-deadline edits could have been read as amending the entry. The audit findings CON-001 to CON-014 were recorded during that period.
-- After judging concluded, PLAN-C1 proceeded as **post-contest hardening**. Its first task is the CON-001 correction, with a dated "post-submission correction" note in CONTEST.md.
-- During that historical freeze, one exception was considered: if contest rules permitted errata, an erratum could state that the documented deploy builds the legacy Experiment-1 Worker and reproduction is operator-host only. That restriction ended with judging; it does not limit current maintenance.
-- Client work that touched `demo/lib/real-agent-runner.mjs` (PLAN-01 task 8, `--yes`) was deferred while judging was open. That deferral has ended; update the demo alongside the client where needed. The runner may continue to pass `NEXUS_APPROVAL_MODE=auto` when required by the current CLI contract.
+- **Freeze:** the submitted material (contest docs, `experiments/cloudflare-artifacts-vertical-slice/`, `demo/`, contest CI job) is not changed while judging is open. Post-deadline edits to submission-referenced files could be read as amending the entry. The audit findings CON-001 to CON-014 are recorded, not acted on.
+- After judging concludes, PLAN-C1 runs as **post-contest hardening**. Its first task is the CON-001 correction, with a dated "post-submission correction" note in CONTEST.md.
+- One exception is allowed during the freeze: if the contest rules permit errata, a single erratum may state that the documented deploy builds the legacy Experiment-1 Worker and that reproduction is operator-host only. The owner checks the rules first; the default is no change.
+- Client work that touches `demo/lib/real-agent-runner.mjs` (PLAN-01 task 8, `--yes`) is deferred until after judging. Until then, the client keeps backward-compatible behaviour for `nexus run` invoked by the demo. In practice the demo passes the auto posture explicitly via `NEXUS_APPROVAL_MODE=auto` in its own environment once the client changes, and no demo file needs editing, because the env var is read by the client.
 
 **Tradeoff:** judges who follow the documented deploy may deploy the legacy Worker. That Worker deploys into their own account, so the exposure is confined to their own test deployment.
-
-**Status amendment (2026-10-21):** The contest has concluded. The release coordinator confirmed that no contest freeze applies. The historical freeze above is no longer a restriction; PLAN-C1 and other contest-related maintenance may proceed through normal claims, review, and validation. Preserve submitted tags, run records, and manifests as historical evidence, and do not represent changed current sources as the original submission. The retired `cloudflare-contest-contract` check remains retired and must not be reintroduced as a release gate.
 
 ## DEC-14: Free text on the command line
 
@@ -217,70 +205,15 @@ This supersedes the earlier Node ≥ 20 decision. The immutable `v1.0.0-rc.2` ta
 
 **Affected:** REQ-PRV-106, REQ-QUAL-107; SPEC-05; SPEC-10; PLAN-05 task 7; PLAN-10; ACCEPTANCE §4.2. Owner action X3 (separate host) is withdrawn.
 
-## DEC-17: Token-estimator floor versus the calibration band
-
-**Question.** REQ-AGT-118 (SPEC-11 §2.7) requires the token estimator to be conservative for non-Latin scripts: **≥ 1 token per CJK, Hangul or kana character**. ACC-VER-07 requires the estimator to be **within 1.5× of a pinned tokenizer's count** for the CJK, digit, base64, emoji and prose corpora. For a tokenizer that merges common characters into multi-character tokens these two are mutually unsatisfiable.
-
-**Evidence (pinned worker `b0-live-llama-worker1`, limits_version `a3c2fcbc2f2b977c`; fixture `cli/test/fixtures/token_calibration.json`).**
-
-| Corpus | Characters | Estimator (floor) | Tokenizer reference | Ratio |
-|---|---|---|---|---|
-| CJK common-word sentences × 50 | 400 | 400 | 200 | **2.00×** |
-| Hangul syllables × 200 | 200 | 200 | 120 | **1.67×** |
-
-The floor forces 400 and 200 tokens; the band caps at 1.5 × 200 = 300 and 1.5 × 120 = 180. No estimator can satisfy both. This is a genuine, arithmetic inconsistency, not a measurement defect: the reference counts were re-measured on the pinned worker and the estimator was reproduced exactly.
-
-**Decision (chosen).** REQ-AGT-118's `≥ 1 token/char` floor is an **admission-safety** requirement, not an accuracy requirement: it guarantees the estimator never *under-admits* tokens for a non-Latin context, because an under-estimate silently overflows the context window (the failure class REQ-AGT-118 exists to prevent). ACC-VER-07's `≤ 1.5×` band is an **accuracy** target. The two are distinct properties, and where a merging tokenizer makes them collide the admission-safety floor takes precedence. ACC-VER-07 is therefore scoped to the corpora the floor does not dominate; for a merging tokenizer the floor-driven over-estimate is admitted as a **bounded admission-safety bias**. The `≤ 1.5×` accuracy threshold itself is **unchanged**.
-
-This amendment is **narrow by design**. It applies only to corpora where the measured estimator is floor-bound — currently exactly the two in the table above — and it **does not silently exempt any other corpus**: any corpus whose estimator lands between the floor and the band must be examined and recorded (`tokens.test.ts` pins the floor-bound set to these two names and the full 14-corpus set, so neither an added exemption nor a silent corpus deletion can pass the test). The original accuracy failures are **preserved** — in the table above, in the fixture's `floorBound` entries, and in the base ledger wording (git history at `e1759ca`; the live row now records the amendment and stays `partial` until the changed tests pass and the amendment is independently accepted) — as recorded, failed accuracy evidence. They are not deleted or rewritten into passes.
-
-**Rejected alternatives.** (A) Lower the floor to satisfy the band — rejected: reintroduces under-estimation and the context-overflow class REQ-AGT-118 exists to prevent. (B) Drop the CJK/Hangul corpora from the fixture — rejected: removes the evidence. (C) Change the pinned tokenizer — out of scope; the fixture pins the qualification worker.
-
-**Affected:** REQ-AGT-118; SPEC-11 §2.7 and ACC-VER-07; REQUIREMENTS ledger row REQ-AGT-118; `cli/test/fixtures/token_calibration.json` and `cli/test/tokens.test.ts`. No change to `cli/src/tokens.ts` behaviour.
-
-## DEC-18: v1.0.0 terminal screenshot-artifact waiver
-
-**Context.** The v1.0.0 manual terminal matrix requires real interaction in five terminal environments at three sizes. The release owner waived screenshot artifacts for this release.
-
-**Chosen (owner-confirmed 2026-10-28).** Approval-panel and post-exit screenshots are not required for v1.0.0. This waiver changes only the screenshot artifact requirement. It does not waive any interactive run, check, safety threshold, per-cell PASS/FAIL verdict, observed outcome, evidence record, exact installed-RC identity, or written disposition for non-safety failures. All 15 manual matrix cells remain mandatory; automated PTY runs cannot replace them.
-
-**Affected:** ACCEPTANCE §5.3 / ACC-TUI-MANUAL; SPEC-10 REQ-QUAL-108; `TERMINAL-MATRIX-WORKSHEET.md`; PLAN-10 task 12.
-
-## DEC-19: v1.0.0 manual terminal-matrix waiver
-
-**Status: withdrawn.** The waiver described in this decision is not in effect.
-
-**History.** A prior revision of this decision recorded that the release owner waived the manual matrix. That record conflicted with the explicit release requirement for five terminal environments × three sizes. The waiver is withdrawn and must not be used to disposition any v1.0.0 gate.
-
-**Current decision (release owner direction, 2026-10-29).** All fifteen manual E3 cells remain mandatory on the exact installed RC. Record a PASS or FAIL and observed outcomes for every required check in every cell. Automated CI or PTY runs do not substitute for operator evidence. [DEC-18](#dec-18-v100-terminal-screenshot-artifact-waiver) remains in force and waives screenshot artifacts only; it does not waive interaction, checks, per-cell verdicts, evidence records, or safety gates. No cell is accepted as complete without actual manual execution.
-
-**Disclosure.** Do not describe the manual matrix as waived. Until all fifteen cells have verified operator evidence, ACC-TUI-MANUAL remains incomplete and v1.0.0 acceptance remains blocked.
-
-**Affected:** ACCEPTANCE §5.3 / ACC-TUI-MANUAL; ACCEPTANCE §10 G6; SPEC-10 REQ-QUAL-108; `TERMINAL-MATRIX-WORKSHEET.md`; PLAN-10 task 12; READINESS; release notes.
-
-## DEC-20: v1.0.0 manual terminal-matrix waiver
-
-**Status: accepted by the release owner, 2026-10-29.** This decision supersedes DEC-19 for v1.0.0.
-
-**Direction.** The manual five-terminal by three-size matrix in ACCEPTANCE §5.3 is waived for v1.0.0. No manual operator run, cell verdict, or per-cell evidence is required, and the waiver does not claim that any cell passed. The automated CI gate in §5.1 and the scripted installed-RC PTY gate in §5.2 remain mandatory and must pass.
-
-**Scope.** This waiver applies only to ACC-TUI-MANUAL and only for v1.0.0. It does not waive ACC-TUI-STEER, ACC-TUI-A11Y, exact-RC identity, any §5.1 or §5.2 scenario, safety checks, or any other release gate. DEC-18's screenshot-artifact waiver remains recorded; no screenshots are required for a matrix that is not run.
-
-**Qualification applicability:** REQ-QUAL-108 = ACC-TUI-STEER and ACC-TUI-A11Y remain required; ACC-TUI-MANUAL is waived for v1.0.0 by DEC-20.
-
-**Disclosure.** Report ACC-TUI-MANUAL as waived by this decision, not passed and not outstanding. Preserve historical operator observations as observations only; do not promote them to cell results.
-
-**Affected:** ACCEPTANCE §§1.1, 3.1, 5, and 10; REQ-QUAL-108 exact-RC evidence mapping; stable v1.0.0 release notes; READINESS; terminal-matrix worksheet disposition.
-
 ## Owner and external actions required (not performed by the audit)
 
 | # | Action | Why | When |
 |---|---|---|---|
 | X1 | ~~`git tag -d v1.1.0 v1.2.0 v1.2.1`~~ **Done by the owner on 2026-10-14.** Verified: `git tag -l` now lists only `v0.1.0-alpha.1` and `v0.1.0-alpha.2`. | DEC-08 | Done |
-| X2 | ~~Provide an independent task author~~. **Resolved 2026-10-14 (T2) and 2026-10-18 (T3):** agent authorship authorized and completed for both T2 (`eval/heldout-manifest.json`, sha256 `50895b84…`, 40 tasks) and T3 (`eval/heldout-t3-manifest.json`, sha256 `85fb9caf…`, 8 tasks), each sealed under root-owned `0700` custody. | DEC-05 | Done |
+| X2 | ~~Provide an independent task author~~. **Resolved 2026-10-14:** agent authorship authorized for T2 (DEC-05). Remaining action: approve the T3 task author (agent authorship is assumed to extend to T3 unless the owner objects). | DEC-05 | Before M5 |
 | X3 | ~~Separate standalone host~~. **Withdrawn:** no worker or GPU is available apart from the gateway. Replaced by DEC-16 (stripping proxy plus conformance fixtures). Remaining action: none. Optional: approve a CPU-only llama.cpp container on the dev box for the protocol smoke test. | DEC-16 | — |
 | X4 | **Partly resolved 2026-10-14:** the existing ChatGPT sign-in and OpenRouter connections are authorized for small-spend checks; both were live-verified at db1ca55. Optional: add OpenAI API-key or Anthropic keys if those providers should be listed as supported. | DEC-06 | M5 (optional) |
 | X5 | Independent reviewer for continuity/compaction acceptance and RC acceptance | REQ-AGT-110, ACCEPTANCE §8 | M5/M6 |
-| X6 | Provide a clean Cloudflare account and VM for CON-106; judging is over, so the historical erratum check is no longer applicable | DEC-13 | Post-contest |
-| X7 | **Authorized by the owner in the implementation/release handoff, reaffirmed by the 2026-10-18 takeover instruction.** Necessary commits, pushes, PRs, merges, RC tags and final v1.0.0 publication are authorized, conditional on the existing checks and acceptance gates. Release publisher: `codex-api-root`, succeeding rate-limited `claude-code`; no duplicate publisher. See [authorization and handoff](../reviews/evidence/v1/RELEASE-TAKEOVER/authorization-and-handoff.md). | Release | Authorization resolved; execution remains gated |
+| X6 | After judging: provide a clean Cloudflare account and VM for CON-106. During judging: check whether contest rules permit an erratum (default: no change) | DEC-13 | Post-contest |
+| X7 | Approve publishing `v1.0.0-rc.N` and `v1.0.0` (tag push triggers public release) | Release | M6 |
 | X8 | Decide whether to clean the 52k test-polluted records in the real `~/.nexus/tasks` (PER-03). Safe to remove: `task-*.json` whose `workspacePath` starts with `/tmp/nexus-app-test-`. | Hygiene | Any time |

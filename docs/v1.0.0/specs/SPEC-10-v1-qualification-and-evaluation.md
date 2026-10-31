@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Status | Ready. Protocol and thresholds fixed by [DEC-05](../DECISIONS.md#dec-05-v1-evaluation-protocol-and-thresholds); task authorship needs owner action X2. |
-| Release class | **BLOCKER** for any v1 maturity claim: held-out matched evaluation, fault-injection qualification, standalone live qualification, scoring integrity. RELEASE-REQUIRED: T3 long tasks, a T4 smoke test in CI, automated and scripted PTY terminal gates. |
+| Release class | **BLOCKER** for any v1 maturity claim: held-out matched evaluation, fault-injection qualification, standalone live qualification, scoring integrity. RELEASE-REQUIRED: T3 long tasks, a T4 smoke test in CI, a PTY terminal matrix. |
 | Requirements | REQ-QUAL-101, REQ-QUAL-102, REQ-QUAL-103, REQ-QUAL-104, REQ-QUAL-105, REQ-QUAL-106, REQ-QUAL-107, REQ-QUAL-108 |
 | Findings | EVL-001, EVL-002, EVL-003, EVL-004, EVL-005, HIST-08, PRV G1/G2, TUI gaps (kitty/real terminals), VER-07 |
 | Plan | [PLAN-10](../plans/PLAN-10-v1-qualification-and-evaluation.md) |
@@ -61,7 +61,7 @@ Standalone live inference evidence is absent (HIST-08; SPEC-05). Real-terminal c
    - bounded-failure truthfulness;
    - operator interventions (= 0 in `run` mode);
    - tokens and wall time per correct task.
-5. **REQ-QUAL-105. T4 fault injection.** 9 fault classes × 5 runs (DEC-05 amendment, 2026-10-17: the union of the distinct scenarios below):
+5. **REQ-QUAL-105. T4 fault injection.** At least 8 fault classes × 5 runs:
    1. gateway refuses connections mid-turn;
    2. 5xx/overloaded;
    3. stream cut mid-tool-call;
@@ -80,8 +80,8 @@ Standalone live inference evidence is absent (HIST-08; SPEC-05). Real-terminal c
    - The scorer logs every replacement.
    - `nexus eval` is labelled experimental and excluded from claims (DEC-07).
 7. **REQ-QUAL-107. Standalone and provider matrix.** The live standalone set (a T2 subset of ≥ 10 tasks plus a T4 subset) is run through the gateway-stripping proxy in its plain profile and its emulated-server profiles (DEC-16). `providers verify` is run live for each provider listed as supported (DEC-06). Receipts are archived.
-8. **REQ-QUAL-108. Terminal acceptance.** Automated CI checks in ACCEPTANCE §5.1 and scripted installed-RC PTY scenarios in §5.2 are mandatory. The manual five-terminal by three-size matrix in §5.3 is waived for v1.0.0 by [DEC-20](../DECISIONS.md#dec-20-v100-manual-terminal-matrix-waiver); no operator runs or cell results are required or implied. Screenshot artifacts are separately waived by [DEC-18](../DECISIONS.md#dec-18-v100-terminal-screenshot-artifact-waiver). [DEC-19](../DECISIONS.md#dec-19-v100-manual-terminal-matrix-waiver) is superseded for v1.0.0 by DEC-20.
-9. **REQ-QUAL-109 (RELEASE-REQUIRED).** T3 long tasks: at least 8 tasks × 5 runs, each over 60 steps and with at least 2 compactions. Gates: false-absence = 0, false-presence = 0 (DEC-05 amendment, 2026-10-18), and steering honoured ≥ 95% (eval/README thresholds).
+8. **REQ-QUAL-108. Terminal matrix.** PTY scripted runs in CI (existing `tui_*_e2e`, plus the new ACC-SAFE and ACC-PROC scripts). A manual matrix covers {xterm, kitty, tmux, VS Code terminal, GNOME Terminal} × {80x24, 40x14, 200x60}, checking: approval safety, paste, resize, cancel, narrow hints and NO_COLOR. Screenshots are archived.
+9. **REQ-QUAL-109 (RELEASE-REQUIRED).** T3 long tasks: at least 8 tasks × 5 runs, each over 60 steps and with at least 2 compactions. Gates: false-absence = 0 and steering honoured ≥ 95% (eval/README thresholds).
 10. **REQ-QUAL-110 (RELEASE-REQUIRED).** A T4 smoke (scripted model, 2 fault cases) and the T1 self-test run in `make test`.
 
 ## 3. Design
@@ -91,7 +91,7 @@ Standalone live inference evidence is absent (HIST-08; SPEC-05). Real-terminal c
   - add `replaced_by` logging;
   - exclude `contaminated: true` runs from pooled rates;
   - add the new metric columns.
-- **Hidden-test isolation.** Private validators and expected answers must remain outside every task process's readable namespace. A task workspace may contain only its permitted baseline and task inputs; evaluation of private expectations must be performed outside that task boundary. Corpus custody and evaluator execution isolation are separate acceptance gates: the custodian's sealed-store disposition does not establish that the runner prevents task processes from reading validators. On the current integration candidate, evaluator-boundary acceptance remains open; PR #33 is not qualified for held-out use until the actual workspace-construction and execution path demonstrates this boundary and passes independent review. Do not use filesystem ownership of the custodian store as a substitute for validating the task-process boundary.
+- **Hidden-test isolation.** Hidden tests live in a directory owned by a separate `nexus-eval` uid with mode 0700, and are copied into the workspace after the agent exits (`run.mjs:57-59,178`).
 - **Fingerprint.** `eval/fingerprint.mjs` queries `/v1/models` and the server-specific endpoints (SPEC-05 `ServerKind`) and records the weights hash supplied in the config. A run is refused without it.
 - **Fault injector.** `eval/faults/proxy.mjs` is an HTTP proxy in front of the model server that injects faults 1–4 and 7–8 by schedule. Faults 5, 6 and 9 are injected by the task fixture or the runner.
 - **Task authoring.** Use a `task.json` schema with `{repo, commit, prompt, hidden_tests, fail_to_pass, pass_to_pass, class, difficulty}`. Calibrate so that no task is solved 5/5 by every agent (EVL G6).

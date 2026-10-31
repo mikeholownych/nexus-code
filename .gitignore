@@ -64,3 +64,21 @@ docs/reviews/evidence/nexus_maturity_2026-10-11_verification/baseline_57c070d_se
 # Built TypeScript distribution
 cli/dist/
 .aider*
+# Generated session files
+nexus-session-*.json
+# Agent checkin scripts (temporary)
+check_agents.py
+checkin-agents.md
+checkin.py
+check_in_agents.py
+# Generated validation output
+nexus-continuity-validation/
+# Review notes (generated)
+docs/codebase-review-enhancements.md
+docs/enhancement-opportunities.md
+# Temporary snippets
+send_message_snippet.txt
+# npm lock file (generated)
+package-lock.json
+# Review evidence directories (generated)
+docs/reviews/evidence/v1-qualification/rc-2026-10-21/

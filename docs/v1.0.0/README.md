@@ -2,14 +2,13 @@
 
 This package is the evidence-based path from `v0.1.0-alpha.2` (audited at `db1ca55`, 2026-10-14) to v1.0.0.
 
-**Historical verdict: v1.0.0 readiness was BLOCKED at the 2026-10-16 source-suite checkpoint.** Candidate source revision `6151a231e9179c109cfbe8cff87e0a4148587b6a` passed an isolated `make build` and full `make test` run on 2026-10-16 (Rust 281/281; CLI 1087/1087; zero skipped). This is source-suite evidence, not RC qualification. At that checkpoint, held-out task quality, T3/T4 qualification, standalone/provider qualification, the manual terminal matrix, package/install matrix on the RC, and independent RC acceptance remained incomplete. For v1.0.0, the manual matrix was later waived by DEC-20; see [the current readiness reconciliation](READINESS.md) for the current disposition and remaining gates. The contest entry remains a separate track; judging has concluded and no contest freeze applies.
+**Verdict: v1.0.0 readiness is BLOCKED.** There are 31 blocker requirements, none of them met. Task-quality, standalone and real-terminal qualification are **unverified**: no qualifying evidence exists yet. The contest entry was submitted, is frozen, and is tracked separately.
 
 ## How to read it
 
 | If you want to… | Read |
 |---|---|
 | Understand what Nexus is today, what was examined, and what is wrong | [AUDIT.md](AUDIT.md) |
-| See current release readiness and remaining actions | [READINESS.md](READINESS.md) |
 | See every requirement (historical and new), its status, blocker class, and how it is accepted | [REQUIREMENTS.md](REQUIREMENTS.md) |
 | Know the order of work, the effort, and the critical path | [ROADMAP.md](ROADMAP.md) |
 | Implement a workstream | Its spec in [specs/](specs/), then its plan in [plans/](plans/) |
@@ -33,9 +32,7 @@ This package is the evidence-based path from `v0.1.0-alpha.2` (audited at `db1ca
 | 09 | Requirements governance and documentation truth | [SPEC-09](specs/SPEC-09-requirements-governance-and-docs.md) | [PLAN-09](plans/PLAN-09-requirements-governance-and-docs.md) | M0/M6 | OPS-101, 103 |
 | 10 | v1 qualification and evaluation | [SPEC-10](specs/SPEC-10-v1-qualification-and-evaluation.md) | [PLAN-10](plans/PLAN-10-v1-qualification-and-evaluation.md) | M3/M5 | QUAL-101 to 107 |
 | 11 | Verification and tool-call integrity | [SPEC-11](specs/SPEC-11-verification-and-tool-call-integrity.md) | [PLAN-11](plans/PLAN-11-verification-and-tool-call-integrity.md) | M1/M3 | AGT-112, 113, 114 |
-| 12 | In-place CLI and TUI upgrade | [SPEC-12](specs/SPEC-12-cli-and-tui-upgrade.md) | [PLAN-12](plans/PLAN-12-cli-and-tui-upgrade.md) | M2 | REL-115 |
-| C1 | Contest (separate product; post-contest maintenance; no freeze applies) | [SPEC-C1](specs/SPEC-C1-contest-submission-track.md) | [PLAN-C1](plans/PLAN-C1-contest-submission-track.md) | post-contest | — (not a client gate) |
-
+| C1 | Contest (separate product; frozen until judging ends) | [SPEC-C1](specs/SPEC-C1-contest-submission-track.md) | [PLAN-C1](plans/PLAN-C1-contest-submission-track.md) | post-contest | — (not a client gate) |
 
 ## How to execute
 
