@@ -1861,6 +1861,11 @@ export class LocalLlmClient {
     if (streamed && result.finish === "incomplete") {
       throw new InferenceError("stream_incomplete", "transport", "Inference stream ended without a finish_reason or [DONE]; response is incomplete.", { requestId, partialText: result.text });
     }
+    // The provider withheld or cut the answer; what remains is not the model's answer. Not retried or failed over: another
+    // endpoint would be asked the same question, and a filtered answer is not an outage.
+    if (result.finishReason === "content_filter") {
+      throw new InferenceError("protocol_error", "provider", `Provider withheld the ${streamed ? "stream" : "response"} (finish_reason=content_filter); refusing to treat it as a complete answer.`, { requestId, partialText: result.text, failoverEligible: false });
+    }
     if (result.finish === "length") {
       throw new InferenceError(
         "output_truncated",
