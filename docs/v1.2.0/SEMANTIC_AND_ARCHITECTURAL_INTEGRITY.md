@@ -1,6 +1,6 @@
 # Semantic and Architectural Integrity: workstream plan (post-v1.1.4)
 
-Status: PLAN. SI-1 is implemented on branch `v1/semantic-reviewer-failclosed`; everything else is not started.
+Status: SI-1, SI-2, SI-3, SI-4, SI-6 and SI-7 are implemented and released in v1.2.0 (`docs/releases/v1.2.0.md`); SI-5 (operator-declared boundary rules) is deferred to a v1.2.x release. The rules the acceptance gates enforce, with their tests, are indexed in `docs/INVARIANTS.md`. Line references below are from the audited revision and have moved; use the symbol names.
 Audited revision: `origin/main` `01150f1b` (v1.1.4-rc.1 = `072b8bfd`). Evidence: two read-only code audits, 2026-11-14.
 This file extends, and does not replace, the v1.1.4 ledger. It adds no requirements registry, acceptance engine or evidence store: every unit below extends the Objective Ledger (`cli/src/core/objective.ts`), the independent review gate (`cli/src/core/independent_review.ts`) or CERI (`cli/src/ceri/`).
 

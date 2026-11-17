@@ -1,6 +1,6 @@
 # Execution convergence: one lifecycle for autonomous work
 
-Branch `fix/inference-transport-cause`, baseline 9f103ee. Code references are to `cli/src`.
+Describes the execution spine and the operation lifecycle. Code references are to `cli/src`; the rules enforced on this path, with their tests, are indexed in `docs/INVARIANTS.md`.
 
 ```
 user workflow/command (/team [experimental], nexus operation [experimental])

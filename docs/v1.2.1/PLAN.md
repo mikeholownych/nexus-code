@@ -156,6 +156,20 @@ Order: PR-1, PR-2, PR-3, PR-9, PR-11 first; then PR-4, PR-5, PR-12; then the nat
 | PC-6 | Dependency hygiene: `commander` major bump if safe, review the two Dependabot PRs, keep the no-deprecated gate | gate green | S | P2 |
 | PC-7 | Flaky `eval_integrity` scanner test: `Python black-box oracle uses only pinned offline Go and Rust toolchains, or fails preflight` (the "more than 128 disjoint system roots" case) failed once on a loaded runner with `inventory enumeration_exit_batch_1_signal_sigterm` and passed on re-run; find what ends the enumeration (a time bound, a runner limit) and make the test independent of load, or give it a justified bound | passes 10 consecutive runs under artificial CPU load; any bound is documented in the test | S | P2 |
 
+### EI: engineering invariants (follow-up to the 2026-11-17 audit; rules in `docs/INVARIANTS.md`)
+
+Implemented on `v1/invariants-impl`: I-LIFE-1, I-EFFECT-1 to 4, I-AUTH-1 to 3, I-ACCEPT-1/2, I-PROVIDER-1/2, I-CHANGE-1/2. What remains:
+
+| Unit | What | Accept | Size | Pri |
+|---|---|---|---|---|
+| EI-1 | Decide the intent-record failure policy: today a failed write-ahead write lets the call proceed (pinned by `durable_continuity.test.ts`); either keep it with a loud receipt field or fail closed | owner decision recorded in `docs/INVARIANTS.md`; the pinning test changes with it | S | P1 |
+| EI-2 | Measure `fsync` on the start record of a call; adopt it if the cost is small | a benchmark in the PR; power-loss claim stated only if proven | S | P2 |
+| EI-3 | Reproduce, then fix or close: OAuth rotating-refresh race, plugin args mutated after approval, checkpoint restore not journaled | each has a failing test first, or is closed as not reproducible with the evidence | M | P2 |
+| EI-4 | Durable atomic writers for `credentials.ts`, `workspace_trust.ts`, `models_refresh.ts` (`writePrivateFile`); upgrade-lock liveness by host, boot id and age instead of pid alone; `doctor` lock acquisition through `FileGuard` | write and reclaim tests; no behaviour change on the happy path | M | P2 |
+| EI-5 | Run the change-cost scenarios (A to H) against a live model through `eval/`, real and fixture results reported separately | a result file with the model, date and counts; no claim from the mechanism-level scenarios alone | M | P1 |
+| EI-6 | Review `browser_click` classification (non-mutating today) and the tools-ignored server case (observed behaviour flag) | owner-reviewed table of effect classes; tests for each reclassified tool | S | P2 |
+| EI-7 | Wire the spine production hooks (`processLifecycle`, `contextAdmission`, `evidenceEmission` default to no-ops) or delete them; add `assertNever` to the scheduler switches and validate persisted decision action kinds at load | no hook that is declared but unwired; corrupt action kind quarantined | M | P2 |
+
 ### MT: maintainability
 
 | Unit | What | Accept | Size | Pri |
