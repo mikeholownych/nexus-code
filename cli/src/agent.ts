@@ -7531,7 +7531,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       if (this.flightRecorder) {
         this.flightRecorder.recordSessionEnd(
           `${summarizeTurn(result).heading}: ${summarizeTurn(result).line}`,
-          result.execution === "COMPLETED" && (result.outcome === "VERIFIED" || result.outcome === "NOT_REQUIRED"),
+          turnSucceeded(result),
           this.totalTokens
         );
       }
@@ -7928,7 +7928,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     const remaining = [...openRequirements(ledger), ...blockedRequirements(ledger)].map((r) => `${r.id} [${r.status}] ${r.text}`);
     const lastFailure = [...ledger.verification].reverse().find((a) => !a.requirementId && (a.status === "FAILED" || a.status === "TIMED_OUT"));
     const failedCheck = turn.verification?.status === "FAILED" || turn.verification?.status === "TIMED_OUT" ? lastFailure?.failedCheck : undefined;
-    const done = turn.execution === "COMPLETED" && (turn.outcome === "VERIFIED" || turn.outcome === "NOT_REQUIRED") && remaining.length === 0;
+    const done = turnSucceeded(turn) && remaining.length === 0;
     const blocked = blockedRequirements(ledger).length > 0 || turn.execution === "BLOCKED";
     let nextAction = ledger.nextAction;
     if (!done && !nextAction) {
@@ -8066,7 +8066,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           const tdd = await this.synthesizer.runAutonomousTdd(this, taskPrompt);
           // The TDD workflow is several turns; report the last turn, downgraded if the workflow itself did not succeed.
           const last = this.lastTurnResult;
-          if (last && !tdd.success && last.execution === "COMPLETED" && (last.outcome === "VERIFIED" || last.outcome === "NOT_REQUIRED")) {
+          if (last && !tdd.success && turnSucceeded(last)) {
             turnResult = deepFreezeTurn(assertTurnResultInvariants({
               ...last, outcome: "NOT_ESTABLISHED", reason: "VERIFIER_FAILED", detail: `TDD workflow: ${tdd.summary}`, verification: last.verification,
             }));
@@ -8157,6 +8157,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       const requestId = randomUUID();
       const { client: activeClient } = this.selectCognitiveClient(currentStep, this.messages);
       try {
+        // A helper sizes its requests from its own connection's advertised limits (discovered once; the depth guard in
+        // refreshCapabilities keeps later steps from re-reading), not from the 64k fallback (audit P2).
+        await this.refreshCapabilities(activeClient, "subagent step", false, signal);
         await this.admitWithFindings(activeClient, currentStep, requestId, signal);
         await this.measureAdmission(activeClient, currentStep, requestId, signal);
         const policy = this.recoveryPolicy ?? recoveryPolicyFromEnv();

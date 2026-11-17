@@ -1,6 +1,6 @@
 import pc from "picocolors";
 import ora, { Ora } from "ora";
-import { TurnResult, summarizeTurn } from "./core/turn.js";
+import { TurnResult, summarizeTurn, turnSucceeded } from "./core/turn.js";
 import { highlightDiff, highlightCode } from "./syntax.js";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { visibleControls } from "./file_diff.js";
@@ -165,7 +165,7 @@ export class TerminalUI {
   /** Terminal projection of a TurnResult. Reads the structured result; adds no semantics of its own. */
   turnSummary(result: TurnResult, modelSummary?: { summary: string; notes?: string }): void {
     const { heading, line } = summarizeTurn(result);
-    const verified = result.execution === "COMPLETED" && (result.outcome === "VERIFIED" || result.outcome === "NOT_REQUIRED");
+    const verified = turnSucceeded(result);
     // A failing or timed-out verifier is a failure; an operator's cancel or a budget stop is not (same as the live TUI).
     const verifierFailed = result.execution === "COMPLETED" && (result.reason === "VERIFIER_FAILED" || result.reason === "VERIFIER_TIMED_OUT");
     const caution = !verifierFailed && (result.execution === "COMPLETED" || result.execution === "INTERRUPTED" || result.execution === "LIMIT_REACHED");
