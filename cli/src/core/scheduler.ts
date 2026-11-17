@@ -501,6 +501,12 @@ export class ConvergenceScheduler {
         break;
       case "cancel_operation":
         break;
+      default: {
+        // Compile-time exhaustiveness; at run time a persisted kind this build does not know was refused at load, so this
+        // is only reachable through a code path that bypassed validation.
+        const unhandled: never = action;
+        throw new DecisionRejected(`Unknown decision action '${String((unhandled as { kind?: unknown }).kind)}'.`);
+      }
     }
     if (action.kind !== "drop" && action.kind !== "cancel_operation" && action.kind !== "accept_no_change") {
       u.pendingDecision = { label: option.label, ...(text ? { note: text } : {}), ...(action.kind === "retry" && action.restart ? { restart: true } : {}) };

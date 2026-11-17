@@ -18,7 +18,7 @@
  * reviewer can diff a migrated record against a v1.0.0 one and see only `schemaVersion`. The store writes a
  * `.pre-migration-v1` copy of the whole record before the first v2 write (see `OperationStore.save`).
  */
-import type { DurableOperationState, OperationPolicy, WorkUnit } from "./operation.js";
+import { DECISION_ACTION_KINDS, type DurableOperationState, type OperationPolicy, type WorkUnit } from "./operation.js";
 import { specialistInputsProblem } from "./specialist_profiles.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
@@ -119,6 +119,16 @@ export function validateOperationState(state: DurableOperationState): void {
     }
     if (unit.contextBudget !== undefined && (!Number.isInteger(unit.contextBudget) || unit.contextBudget <= 0)) {
       throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}' has an invalid contextBudget (${String(unit.contextBudget)}); expected a positive integer`);
+    }
+    for (const option of [...(unit.blocked?.decision?.options ?? []), ...(state.blocked?.decisions ?? []).filter((d) => d.unitId === unit.id).flatMap((d) => d.options ?? [])]) {
+      if (!option || typeof option.action?.kind !== "string" || !(DECISION_ACTION_KINDS as readonly string[]).includes(option.action.kind)) {
+        throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}' has a decision option with an unknown action kind '${String(option?.action?.kind)}'`);
+      }
+    }
+    for (const applied of unit.decisions ?? []) {
+      if (typeof applied?.action?.kind !== "string" || !(DECISION_ACTION_KINDS as readonly string[]).includes(applied.action.kind)) {
+        throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}' has an applied decision with an unknown action kind '${String(applied?.action?.kind)}'`);
+      }
     }
     if (unit.inputs !== undefined) {
       const problem = specialistInputsProblem(unit.inputs);

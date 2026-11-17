@@ -96,6 +96,11 @@ export type DecisionAction =
   | { kind: "cancel_operation" }
   | { kind: "accept_no_change" };
 
+/** Every action kind a decision option may carry. A record naming another kind is invalid, not "unknown but harmless". */
+export const DECISION_ACTION_KINDS = [
+  "retry", "keep_waiting", "assign", "revise", "replace_task", "set_inputs", "lift_context_budget", "drop", "cancel_operation", "accept_no_change",
+] as const satisfies readonly DecisionAction["kind"][];
+
 export interface DecisionOption {
   id: string;
   label: string;

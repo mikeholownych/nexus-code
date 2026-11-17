@@ -42,7 +42,7 @@ Rule applied: each change needs a stated problem + test; no line-count/dedup-onl
 
 | ID | Class | Finding (auditor-reported unless marked OBSERVED) | Sev | Action |
 |---|---|---|---|---|
-| R1 | VERIFIED_DEFECT (OBSERVED independent_review.ts:283-287,412) | review truncates diff at 20000 chars; :412 branch is subsumed by the earlier `verifierExitCode` rejects, so a >20000-char diff with a passing verifier can be ACCEPTed after the reviewer saw only the prefix | M | truncated diff => cannot ACCEPT (reason recorded); one named constant; test |
+| R1 | WITHDRAWN (re-read) | independent_review.ts:412 is redundant with earlier verifier rejects, but the prompt states the policy (truncated diff => verifier evidence required; scope detection runs on the FULL diff), so behaviour matches intent; not a defect. At most: name the 20000 constant | - | no behaviour change |
 | R2 | ARCH_DEBT | review verdict/prompt has no criteria for hidden side effects, abstraction justification, behaviour change inside refactor, rationale loss; `unresolvedAssumptions` stored but never rendered | M | extend existing verdict schema minimally (`changeRisk` findings, deterministic where possible: diff_boundary), render unresolvedAssumptions; reviewer ACCEPT stays evidence only |
 | R3 | ARCH_DEBT | implementer prompt/AGENTS.md lack scope-discipline / no-unneeded-abstraction / preserve-rationale rules; no task-kind classification | M | add short rules to the existing system prompt + AGENTS.md; kind classification only as a recorded field, not a new gate |
 | D1 | VERIFIED_DEFECT? (static; reproduce first) | MCP/plugin tools offered to the model but not in CapabilityRegistry => spine returns FAIL-001 (agent.ts:1411-1416, spine.ts:309) | M-H | reproduce at runtime; if true register extension capabilities with explicit effect class; test tools/call end to end |
@@ -66,8 +66,14 @@ Not found/credited: reviewer cannot self-accept; failover authorization per endp
 1 U1,U2(+D5),U3,U4 (side effects/unknown outcome)  2 L1,L2,L3,E1 (state integrity)  3 R1,D6,D3,D2,D1 (acceptance + authorization)  4 P1..P4 (providers)  5 R2,R3 (review/agent guidance, existing contracts)  6 A1,A2,A4/A5,E2,E3,E4,D4 (invariant/consolidation with tests)  7 scenarios A..H in CERI fixture + diff_boundary eval tasks  8 INVARIANTS/rationale doc (code<->test<->rationale table, checked by a script like check_requirements) + roadmap rows + CHANGELOG  9 regression vs baseline, tsc, node 22/24 note.
 Scenario plan (follow-up §11): A..H become CERI `multi_file_refactoring`/`scoped_implementation` fixture entries driven deterministically (diff_boundary + test commands on fixture repos); real-Nexus runs only if the gateway claim is available (reported separately from fixture-only results).
 
-## Review
-(filled at the end)
+## Review (measured 2026-11-17; nothing pushed or merged)
+Branch `v1/invariants-impl` (merged forward into `v1/invariants-audit`), based on origin/main 65c76b28; origin/main has since moved (e.g. #582), so a merge needs the owner's rebase/conflict pass (CHANGELOG, PLAN.md, agent.ts are the likely overlaps).
+Full CLI suite on the final tree before the last three small commits: 4071 tests, 4055 pass, 15 skipped, 1 fail. The one failure (`eval_version_probe_storage`) needs `NEXUS_EVAL_TEST_WORKSPACE_ROOT`, which only CI sets; the file is untouched. The pre-change baseline run ended earlier (one `compaction_continuity` timeout under load; the `v` line in its log is an inner fixture's own output), so it is not a like-for-like diff; the targeted related suites were run after every slice. After the full run: E4 (`unitOutcome`), D4 (decision kinds), A2 (durable writers) were tested individually plus the related suites, not in a second full run. `tsc` clean. Node 22/24 matrix not run locally (CI).
+Done (rule ids in `docs/INVARIANTS.md`): U1 I-EFFECT-1; U2/D5 I-EFFECT-2; U3/U4 I-EFFECT-3; L1/L2/L3/E1/D4 I-LIFE-1; D3 I-AUTH-1; D1 I-AUTH-2 (reproduced at runtime first: every MCP call returned FAIL-001); A4 I-AUTH-3; D6 I-ACCEPT-1; E4 I-ACCEPT-2; P2 I-PROVIDER-1; P3 I-PROVIDER-2; D2 I-EFFECT-4; R2 I-CHANGE-2; R3 I-CHANGE-1; E3 one success predicate; A2 durable private writers; scenarios A-H (mechanism-level); INVARIANTS.md + checker + CI step; AGENTS.md; roadmap rows EI-1..7; CHANGELOG; stale doc headers (D7).
+Withdrawn/reclassified: R1 withdrawn (behaviour matches stated policy); P1 by design (probe means "serving"; 401 must surface, not be waited out).
+Not done, recorded as residual risk with roadmap rows: intent-write fail-open (EI-1), start-record fsync (EI-2), X1 (EI-3), lock liveness A1 (EI-4), A5 duplicate Copilot headers (unverified), P4 tools-ignored flag and browser_click class (EI-6), spine production hooks / E2 guards (EI-7), live-model runs of the change-cost scenarios (EI-5; no real-Nexus run was made, fixture/mechanism only).
+Lessons: see `tasks/lessons.md` (process liveness via pgrep). A prompt addition changed context-budget tests: a 150-token rule broke `context_convergence`; shortened rather than retuned.
+
 
 ---
 (previous content of this file follows)

@@ -103,3 +103,15 @@ describe("operation record lifecycle validation", () => {
 function fresh0() {
   return newOperation("op-v", "o", [{ id: "u1", title: "u1", prompt: "u1" }], [resource], Date.now(), {});
 }
+
+test("a persisted decision option with an unknown action kind is rejected at load", () => {
+  const op = fresh0() as any;
+  op.units[0].status = "BLOCKED";
+  op.units[0].blocked = { since: "t", reason: "r", decision: { id: "d1", unitId: "u1", cause: "EXECUTION_FAILED", question: "q", options: [{ id: "o1", label: "x", action: { kind: "retry" } }] } };
+  assert.doesNotThrow(() => migrateOperationState(structuredClone(op)));
+  op.units[0].blocked.decision.options[0].action.kind = "format_disk";
+  assert.throws(() => migrateOperationState(op), /unknown action kind 'format_disk'/);
+  const applied = fresh0() as any;
+  applied.units[0].decisions = [{ decisionId: "d", optionId: "o", label: "l", action: { kind: "nope" }, at: "t" }];
+  assert.throws(() => migrateOperationState(applied), /applied decision with an unknown action kind/);
+});

@@ -195,6 +195,17 @@ function unsubmittedMessages(history: ChatMessage[], messages?: OperationMessage
  * durable task, so a parked or rerouted unit resumes from its history (tools already run are not repeated) on
  * whichever qualified resource the scheduler picks next.
  */
+/**
+ * The outcome a work unit records for a successful turn. It is the turn's own outcome, with one deliberate exception: a
+ * tester whose turn is NOT_REQUIRED (it changed no workspace file, so the turn needed no verification) but who ran a
+ * passing verifier during that turn reports VERIFIED, because running the check is the tester's work product. This is
+ * the only place a unit outcome differs from the turn outcome; it never turns anything but NOT_REQUIRED into VERIFIED and
+ * never for another role, and it needs the run to have happened this turn (`testerVerifiedThisTurn`).
+ */
+export function unitOutcome(unit: Pick<WorkUnit, "role">, turn: Pick<TurnResult, "outcome">, testerVerifiedThisTurn: boolean): TurnResult["outcome"] {
+  return unit.role === "tester" && turn.outcome === "NOT_REQUIRED" && testerVerifiedThisTurn ? "VERIFIED" : turn.outcome;
+}
+
 export class AgentWorkUnitExecutor implements WorkUnitExecutor {
   constructor(private readonly opts: AgentExecutorOptions) {}
 
@@ -912,7 +923,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       return {
         kind: "completed",
         summary: summary ?? turn.detail ?? "completed",
-        outcome: unit.role === "tester" && turn.outcome === "NOT_REQUIRED" && testerVerifiedThisTurn ? "VERIFIED" : turn.outcome,
+        outcome: unitOutcome(unit, turn, testerVerifiedThisTurn),
       };
     }
     const f = turn.inferenceFailure;
