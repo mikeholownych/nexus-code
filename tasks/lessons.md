@@ -49,3 +49,8 @@
   dead code, a behavioural test for behaviour). Also: after `mkdir` on a claim, re-read `owner.json` before editing; a
   second agent overwrote my PR_446 claim and worked in the same worktree, so check `git status` for foreign edits and
   `git log origin/<branch>` before every commit and push.
+
+- 2026-11-17 invariants audit: I declared a running suite dead because `ps | grep` output was filtered by the rtk rewrite, then
+  launched two more overlapping runs that contaminated all three. Rule: to check whether a run is alive use `pgrep -f` (and
+  read the log's `exit=` line); never infer "dead" from a piped ps/grep, and never start a second run until the first is
+  confirmed stopped by PID.

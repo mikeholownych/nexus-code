@@ -1,3 +1,77 @@
+# Engineering invariants audit (2026-11-17, branch v1/invariants-audit from origin/main 65c76b28)
+
+Worktree `~/nexus-wt/invariants`. `~/nexus-code` (owner checkout, 856 commits behind, foreign uncommitted edits) is untouched.
+Mandate: lifecycle integrity, authority, side-effect semantics, unknown-outcome recovery, provider contracts, durable invariants.
+Evidence tags: OBSERVED = read in code / run; INFERRED = reasoning. Auditor claims were re-read before being acted on.
+
+## Gap analysis (classification; file:line in cli/src)
+| ID | Class | Finding | Sev |
+|---|---|---|---|
+| U1 | VERIFIED_DEFECT (OBSERVED) | `mcp.ts:339-351` HTTP/SSE `tools/call` re-POSTs the same payload to a second URL on ANY fetch failure (timeout, reset after server receipt): duplicate non-idempotent effect | M |
+| U2 | VERIFIED_CONTROL_GAP (OBSERVED) | `core/spine.ts:597-614` drops `ExecutionResult.timedOut/cancelled`; receipt/`recordOperationEnd` say plain `failed`; RPC disconnect (`tools.ts:830`) reads as failure -> model retries. Unknown outcome is indistinguishable from confirmed failure | M |
+| U3 | VERIFIED_CONTROL_GAP (OBSERVED app.ts:199) | plain `run --resume`/REPL resume discards `recovered.interrupted`; only prose guards re-issue of a non-idempotent `run_command`/MCP call in auto mode | M |
+| U4 | VERIFIED_CONTROL_GAP | write-ahead record: no args hash, start record not fsynced, written before baseline capture (not-started vs dispatched collapse); fail-open on write error is pinned by durable_continuity.test.ts:1000 (documented, not changed) | M |
+| L1 | VERIFIED_DEFECT (reported, re-verify) | `operation resume`/`decide` load state before `acquire` (operation_cli.ts:298): stale snapshot can overwrite a COMPLETE record | M |
+| L2 | VERIFIED_DEFECT (reported, re-verify) | `operation run` with explicit existing `spec.id` overwrites the stored operation | L-M |
+| L3 | VERIFIED_CONTROL_GAP | no executable transition table; operation doc status not validated at load (`operation_schema.ts`) | L-M |
+| P1 | VERIFIED_CONTROL_GAP | failover probe treats 401/403/404 as available and never checks capabilities (client.ts:1670) | M |
+| P2 | VERIFIED_DEFECT (reported) | subagents never run capability discovery (agent.ts runSubagent) -> 64k default window | M |
+| P3 | VERIFIED_CONTROL_GAP | openai-chat `finish_reason=content_filter` treated as complete answer | L-M |
+| P4 | VERIFIED_CONTROL_GAP | server that ignores `tools` is silently usable; `toolCall` snapshot flag is dead data | M |
+| X1 | reported | OAuth rotating-refresh race (client.ts:1044); plugin can mutate approved args (agent.ts:5860); checkpoint restore not journaled | L-M |
+| A1..A5 | ALREADY_ENFORCED (credited) | reviewer cannot self-accept (independent_review.ts); TurnResult invariants+frozen; upgrade journal recovery; operation lock + merge reconcile; per-endpoint egress/credential binding on failover; task-state atomic write; EXECUTION_UNKNOWN blocks replay for runner units |  |
+NOT_APPLICABLE: paused session executing tools (only --step ends turn); acceptance state never set by code.
+
+## Plan (dependency order; red test first; one concern per commit)
+- [ ] 0. Baseline: `run_tests.mjs` on untouched tree under SUITE claim (log in scratchpad); record pre-existing failures
+- [ ] 1. U1 MCP: `tools/call` never replayed after ambiguous failure; fall back only on definitive 404/405/501 from `/message`; ambiguous -> outcome-unknown error. Test: stub HTTP server counts deliveries (reset-after-receive, timeout, 404)
+- [ ] 2. U2 structured unknown outcome: `outcomeUnknown` carried tools.ts -> spine -> receipt/recordOperationEnd -> tool message; RPC disconnect/timeout/cancel for effectful tools = unknown, not failed. Tests with fake core / bridge hooks
+- [ ] 3. U3+U4: record `argsHash` (sha256 of canonical args, no secrets) + fsync start record; on resume with interrupted op, an identical re-issue (tool+argsHash) is refused without an explicit approval, even in auto mode. Test: SIGKILL child at dispatch->ack seam, resume, assert no silent re-dispatch; compat: old records without hash still load
+- [ ] 4. L1/L2: load-after-acquire in resume/decide; refuse `run` over existing id. Tests: stale-snapshot race, duplicate id
+- [ ] 5. L3: transition guard for unit/operation status writes (single assertTransition used by scheduler writers); doc status validated at load
+- [ ] 6. P1..P4 provider: probe requires 2xx/known-capability for failover; subagent capability refresh; content_filter -> refused finish; tools-ignored detection surfaced
+- [ ] 7. Scenarios: add invariant scenarios to `cli/test/fixtures/ceri/semantic_integrity.scenarios.json` (+sha256 manifest) with explicit state/trigger/invariant/evidence fields; driver cases; no second framework
+- [ ] 8. Docs: AGENTS.md short "Invariants" section (pointers, not prose copies); docs/INVARIANTS.md table (invariant -> enforcing code -> test); roadmap rows in docs/v1.2.1/PLAN.md (VC-11 etc.); CHANGELOG [Unreleased]
+- [ ] 9. Full regression: cli suite, tsc, cargo (core untouched unless needed), diff failing set vs baseline; Node 22+24 note
+- [ ] 10. Commit on v1/invariants-audit; NOT pushed/merged (AGENTS.md: owner authority)
+Not done by design: X1 (OAuth/plugin/checkpoint) and fail-open->fail-closed on intent-write failure are recorded as residual risk with roadmap rows unless time permits.
+
+## Follow-up workstream: change-cost and architectural integrity (same branch; merged plan)
+Prior-workstream state verified 2026-11-17 07:06: branch has 0 commits ahead of origin/main; only this plan exists. No prior guarantee is implemented yet; all are reported as unimplemented, not credited.
+Rule applied: each change needs a stated problem + test; no line-count/dedup-only changes. Justified duplication KEPT: repeated_calls.callKey vs execution_tracking.actionIdentity (different jobs), the two upgrade/operation acquire loops (only the liveness verdict is shared), optional v1.1 `?? []` reads (documented), FileGuard users, `dispatchToolCall` wrapper (instrumentation), protocols openai-chat lambdas (compat shim).
+
+| ID | Class | Finding (auditor-reported unless marked OBSERVED) | Sev | Action |
+|---|---|---|---|---|
+| R1 | VERIFIED_DEFECT (OBSERVED independent_review.ts:283-287,412) | review truncates diff at 20000 chars; :412 branch is subsumed by the earlier `verifierExitCode` rejects, so a >20000-char diff with a passing verifier can be ACCEPTed after the reviewer saw only the prefix | M | truncated diff => cannot ACCEPT (reason recorded); one named constant; test |
+| R2 | ARCH_DEBT | review verdict/prompt has no criteria for hidden side effects, abstraction justification, behaviour change inside refactor, rationale loss; `unresolvedAssumptions` stored but never rendered | M | extend existing verdict schema minimally (`changeRisk` findings, deterministic where possible: diff_boundary), render unresolvedAssumptions; reviewer ACCEPT stays evidence only |
+| R3 | ARCH_DEBT | implementer prompt/AGENTS.md lack scope-discipline / no-unneeded-abstraction / preserve-rationale rules; no task-kind classification | M | add short rules to the existing system prompt + AGENTS.md; kind classification only as a recorded field, not a new gate |
+| D1 | VERIFIED_DEFECT? (static; reproduce first) | MCP/plugin tools offered to the model but not in CapabilityRegistry => spine returns FAIL-001 (agent.ts:1411-1416, spine.ts:309) | M-H | reproduce at runtime; if true register extension capabilities with explicit effect class; test tools/call end to end |
+| D2 | DEFECT (static) | dry-run simulates only 4 file tools + run_command; fetch_web/browser/manage_knowledge run for real with receipt `simulated:true` | M | short-circuit by effect class in spine |
+| D3 | DEFECT (static) | repo `.nexus-security.json` `verificationPaths.mode:"off"` honoured in untrusted workspaces (security.ts:246-262) | M | accept mode/allow only from operator config or trusted workspace |
+| D4 | DEBT | spine production hooks default to no-ops (processLifecycle/contextAdmission/evidenceEmission unwired => no receipts persisted); 9 direct bridge run_command sites bypass spine; switches in scheduler.ts:448,568 lack assertNever; persisted decision action kinds unvalidated | M | assertNever + validate action kinds (cheap, testable); document the bypass sites; do not rewire evidence in this pass |
+| D5 | DEFECT (static) | failed/timed-out mutating call => candidateMutated=false, unverified-change latch never set (spine.ts:577) | M | unknown/timeout on a mutating tool counts as mutated (pairs with U2) |
+| D6 | DEFECT (static) | task_completed receipt hard-codes exitCode 0 / constant stdoutHash; receipt persist failure leaves verifiedWorktreeCompletion true (agent.ts ~5083) | M | hash real verifier output; clear flag on persist failure |
+| E1 | DEFECT | validateOperationState admits missing dependsOn/requires/status enum etc.; ~12 sites throw TypeError on resume (operation_schema.ts:120) | L-M | validate at load (quarantine), then drop `?? []` at :120; test with corrupt record |
+| E2 | DEBT | task-state arrays not normalised on v>=1 load; redundant downstream guards (agent.ts:1795-1802, state.ts:1032-1034) | L | normalise in load path; delete only the guards proven redundant |
+| E3 | DEBT | `turnSucceeded` predicate re-spelled at agent.ts:7493,7890,8028, ui.ts:168 | L | call turnSucceeded; test |
+| E4 | DEBT | tester NOT_REQUIRED->VERIFIED rewrite in operation_runner_execution.ts:874-915 outside assertTurnResultInvariants | M | one named function + test (do not move into agent without evidence) |
+| A1 | DEFECT | upgrade.ts/upgrade_journal.ts lock liveness = pid-only (reboot + pid reuse wedges); doctor.ts:1506 acquireLock has no reclaim guard (empty-pid window steals live lock) | L-M | share liveness verdict only (host+boot+age); doctor uses FileGuard; tests |
+| A2 | DEBT | hand-rolled atomic writers skip fsync/cleanup: credentials.ts:176, workspace_trust.ts:74, models_refresh.ts:96 (+ceri evidence_store) | L-M | use writePrivateFile durable; add write tests |
+| A4/A5 | DEBT/DEFECT | provider headers duplicated (Copilot headers sent twice); config.providerBaseUrl accepts cleartext public http + query/fragment while validateBaseUrl is strict | L | route providerBaseUrl through validateBaseUrl; dedupe headers; tests |
+| F1 | DEBT | forwarders: core/app.ts getX accessors, registerWithCapabilities (no caller), executeSlashCommand dead cases | L | delete only proven-dead code (registerWithCapabilities); leave app.ts accessors (public API, compat) |
+| D7 | DOC | SEMANTIC_AND_ARCHITECTURAL_INTEGRITY.md header/line cites stale; ARCHITECTURE.md Rust file list stale; EXECUTION_CONVERGENCE.md header stale | L | correct; no append-only history |
+Not found/credited: reviewer cannot self-accept; failover authorization per endpoint; cancellation path; slash/protocol dispatch rejects unknown.
+
+### Merged execution order (correctness first; style last)
+1 U1,U2(+D5),U3,U4 (side effects/unknown outcome)  2 L1,L2,L3,E1 (state integrity)  3 R1,D6,D3,D2,D1 (acceptance + authorization)  4 P1..P4 (providers)  5 R2,R3 (review/agent guidance, existing contracts)  6 A1,A2,A4/A5,E2,E3,E4,D4 (invariant/consolidation with tests)  7 scenarios A..H in CERI fixture + diff_boundary eval tasks  8 INVARIANTS/rationale doc (code<->test<->rationale table, checked by a script like check_requirements) + roadmap rows + CHANGELOG  9 regression vs baseline, tsc, node 22/24 note.
+Scenario plan (follow-up §11): A..H become CERI `multi_file_refactoring`/`scoped_implementation` fixture entries driven deterministically (diff_boundary + test commands on fixture repos); real-Nexus runs only if the gateway claim is available (reported separately from fixture-only results).
+
+## Review
+(filled at the end)
+
+---
+(previous content of this file follows)
+
 # Compaction and task-continuity hardening (2026-10-13)
 
 Worktree `/home/mike/nexus-cc`, branch `feat/compaction-continuity` from `origin/main` a58f860.
