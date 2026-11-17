@@ -113,6 +113,11 @@ export interface ExecutionReceipt {
   output: string;
   /** Error message if failed or denied */
   error?: string;
+  /**
+   * The executor gave no answer (timeout, cancel, lost connection), so the effect may have happened. Distinct from a
+   * confirmed failure: callers must reconcile before any retry (docs/INVARIANTS.md I-EFFECT-2).
+   */
+  outcomeUnknown?: boolean;
   /** Execution duration in milliseconds */
   durationMs: number;
   /** Whether candidate state was mutated by operation (CAND-001) */
@@ -574,9 +579,17 @@ export class ExecutionSpine {
     }
 
     // Stage 6: Post-Execution Evidence & Receipt Generation
+    // No answer from the executor (timeout, cancel, lost connection) is an UNKNOWN outcome, not a confirmed failure:
+    // the effect may have happened. A mutating tool in that state counts as possibly mutated, so the unverified-change
+    // obligation is raised instead of being skipped because `success` is false.
+    const outcomeUnknown = !result.success && !result.denialReason
+      && Boolean(result.outcomeUnknown || result.timedOut || result.cancelled);
     const candidateMutated = Boolean(
-      result.success && changesWorkspace(capability) && !context.dryRun
+      (result.success || outcomeUnknown) && changesWorkspace(capability) && !context.dryRun
     );
+    const reportedError = outcomeUnknown && !/outcome unknown/i.test(result.error ?? "")
+      ? `OUTCOME UNKNOWN: ${result.error ?? "no answer from the executor"}. The effect may have happened; check it before retrying, do not assume it failed.`
+      : result.error;
 
     if (candidateMutated) {
       try {
@@ -604,7 +617,8 @@ export class ExecutionSpine {
       targetResources,
       success: result.success,
       output: result.output || "",
-      error: result.error,
+      error: reportedError,
+      ...(outcomeUnknown ? { outcomeUnknown: true } : {}),
       durationMs,
       candidateMutated,
       status: result.success ? "COMPLETED" : result.denialReason ? "DENIED" : "FAILED",

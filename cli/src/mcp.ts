@@ -77,6 +77,21 @@ export function buildMcpEnvironment(customEnv?: Record<string, string>): Record<
   return env;
 }
 
+/**
+ * A `tools/call` whose delivery is ambiguous: the request was (or may have been) sent and no answer arrived. The server
+ * may already have performed the effect, so this is reported as an UNKNOWN outcome and the call is never re-sent
+ * (docs/INVARIANTS.md I-EFFECT-1). Reads (initialize, tools/list, ...) are idempotent and keep their retry behaviour.
+ */
+export class McpOutcomeUnknownError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "McpOutcomeUnknownError";
+  }
+}
+
+/** HTTP statuses that prove the request was not processed: the route does not exist, so trying another URL is safe. */
+const ROUTE_ABSENT = new Set([404, 405, 501]);
+
 export class McpConnection {
   public serverName: string;
   public config: McpServerConfig;
@@ -318,7 +333,8 @@ export class McpConnection {
       return new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
           this.pendingRequests.delete(id);
-          reject(new Error(`MCP WS request '${method}' timed out`));
+          const msg = `MCP WS request '${method}' timed out`;
+          reject(method === "tools/call" ? new McpOutcomeUnknownError(msg) : new Error(msg));
         }, timeoutMs);
         this.pendingRequests.set(id, {
           resolve: (val) => {
@@ -336,19 +352,35 @@ export class McpConnection {
 
     if ((this.transport === "sse" || this.transport === "http") && this.config.url) {
       const cleanUrl = this.config.url.replace(/\/+$/, "");
-      const res = await fetch(`${cleanUrl}/message`, {
+      const post = (target: string) => fetch(target, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: payload,
         signal: AbortSignal.timeout(timeoutMs),
-      }).catch(async () => {
-        return await fetch(cleanUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: payload,
-          signal: AbortSignal.timeout(timeoutMs),
-        });
       });
+      let res: Response;
+      if (method === "tools/call") {
+        // Not idempotent. A network failure or timeout here is ambiguous (the server may have received the request),
+        // so it is never re-sent. Only an HTTP answer that says the route is absent lets the legacy URL be tried.
+        let first: Response;
+        try {
+          first = await post(`${cleanUrl}/message`);
+        } catch (err: any) {
+          throw new McpOutcomeUnknownError(`tools/call to '${this.serverName}' got no answer (${err?.message ?? err})`);
+        }
+        if (ROUTE_ABSENT.has(first.status)) {
+          try {
+            res = await post(cleanUrl);
+          } catch (err: any) {
+            throw new McpOutcomeUnknownError(`tools/call to '${this.serverName}' got no answer (${err?.message ?? err})`);
+          }
+        } else {
+          res = first;
+        }
+      } else {
+        // Idempotent reads: try the legacy base URL after any failure of /message.
+        res = await post(`${cleanUrl}/message`).catch(async () => await post(cleanUrl));
+      }
 
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}: ${res.statusText}`);
@@ -368,7 +400,8 @@ export class McpConnection {
       const timeout = setTimeout(() => {
         if (this.pendingRequests.has(id)) {
           this.pendingRequests.delete(id);
-          reject(new Error(`MCP request '${method}' timed out after ${timeoutMs}ms`));
+          const msg = `MCP request '${method}' timed out after ${timeoutMs}ms`;
+          reject(method === "tools/call" ? new McpOutcomeUnknownError(msg) : new Error(msg));
         }
       }, timeoutMs);
 
@@ -444,12 +477,12 @@ export class McpConnection {
     };
   }
 
-  public async callTool(toolName: string, args: Record<string, any>): Promise<ExecutionResult> {
+  public async callTool(toolName: string, args: Record<string, any>, timeoutMs?: number): Promise<ExecutionResult> {
     try {
       const res = await this.sendRequest("tools/call", {
         name: toolName,
         arguments: args,
-      });
+      }, timeoutMs);
 
       if (!res) {
         return { success: false, output: "", error: "No response from MCP tool call" };
@@ -477,6 +510,14 @@ export class McpConnection {
         ...(isError ? { error: textOutput } : {}),
       };
     } catch (err: any) {
+      if (err instanceof McpOutcomeUnknownError) {
+        return {
+          success: false,
+          output: "",
+          outcomeUnknown: true,
+          error: `MCP call outcome unknown: ${err.message}. The tool may have run; check its effect before retrying, do not assume it failed.`,
+        };
+      }
       return {
         success: false,
         output: "",

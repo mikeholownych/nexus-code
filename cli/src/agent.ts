@@ -65,6 +65,7 @@ import { homeDir } from "./worktrunk/core.js";
 import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js";
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
+import { argsFingerprint } from "./core/operation_identity.js";
 import { isSandboxAvailable, sandboxNetworkNotice } from "./sandbox.js";
 import { runTestSuiteWithExecutor, discoverTypecheck, runTypecheck, typecheckMode, discoverVerifier, describeVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand, verifierTimeoutSecs } from "./tester.js";
 import { ENABLE_TOOLS_CAPABILITY, TOOL_GROUPS, groupsTriggeredBy, toolGroupOf } from "./core/tool_groups.js";
@@ -993,6 +994,8 @@ export class AutonomousAgent {
    */
   private recoveredUnboundVerifier?: { command: string; reason: string };
   private recoveredOperation?: DurableTaskState["operation"];
+  /** The tool call a crash left with an unknown outcome (from recovery); an identical call needs an operator decision. */
+  private interruptedCall?: { toolName: string; argsHash: string };
   private extensionPosture?: { workspace: string; readOnly: boolean };
   /** Full-access intent captured at construction; effective only while the mode permits it and read-only is off. */
   private configuredFullAccess: boolean = false;
@@ -1807,6 +1810,8 @@ export class AutonomousAgent {
     if (this.objective?.execution) this.objective.execution = normalizeTracking(this.objective.execution);
     this.activeProviderRecovery = state.providerRecovery ?? null;
     this.recoveredOperation = state.operation;
+    const interruptedOp = recoveryResult.interruptedOperation;
+    this.interruptedCall = interruptedOp?.argsHash ? { toolName: interruptedOp.toolName, argsHash: interruptedOp.argsHash } : undefined;
     this.rememberResumedProviderWait(state.lastTurn);
     this.adoptRecordedModel(state.model, state.endpoint);
     // Durable task state is writable by the same local user who can run candidate
@@ -5732,7 +5737,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         shouldExit: false,
       };
     }
-    const askOperator = this.approvalPolicy.requiresDecision(effect, policyContext) || verificationEdit?.action === "ask";
+    // A call identical to the one a crash left with an unknown outcome may be a duplicate of an effect that already
+    // happened. Whatever the approval mode, it needs an explicit operator decision (headless: refused). Unknown is
+    // not failed, so it is never silently retried (docs/INVARIANTS.md I-EFFECT-3).
+    const reissuesInterrupted = this.interruptedCall !== undefined
+      && this.interruptedCall.toolName === toolName
+      && this.interruptedCall.argsHash === argsFingerprint(toolName, args);
+    const askOperator = this.approvalPolicy.requiresDecision(effect, policyContext) || verificationEdit?.action === "ask" || reissuesInterrupted;
 
     if (toolName === "activate_skill") {
       const skillName = args?.name;
@@ -5766,7 +5777,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         const approvalGuidance = effect === "egress"
           ? "Run with --yes to explicitly allow egress without an operator prompt."
           : "Run with --yes or --mode auto to explicitly select automatic approvals.";
-        const cancelMsg = `Error: Tool '${toolName}' requires operator approval (${effect}), but no operator is present (headless execution). ${approvalGuidance}`;
+        const cancelMsg = reissuesInterrupted
+          ? `Error: this '${toolName}' call is identical to one that was interrupted with an unknown outcome and may already have taken effect. It is not repeated without an operator decision; check its effect first, then continue with a different step.`
+          : `Error: Tool '${toolName}' requires operator approval (${effect}), but no operator is present (headless execution). ${approvalGuidance}`;
         const receipt: ExecutionReceipt = {
           invocationId: call.id,
           taskId: this.activeWorktree?.taskId || this.currentTaskId,
@@ -5807,7 +5820,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         const networkNotice = sandboxNetworkNotice(String(args?.command ?? ""), Boolean(this.config.sandbox) && this.config.sandbox !== "none");
         if (networkNotice) console.log(`⚠️ ${networkNotice}`);
       }
+      if (reissuesInterrupted) console.log(`⚠️ ${toolName} repeats a call that was interrupted with an unknown outcome; it may already have taken effect.`);
       const approved = await onConfirm(toolName, args);
+      if (approved && reissuesInterrupted) this.interruptedCall = undefined;
       if (verificationEdit?.action === "ask") {
         if (approved) verificationAuthority.approved = { path: verificationEdit.path };
         else {
@@ -5906,6 +5921,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           toolName,
           targetResources: args.path ? [args.path] : (args.target_file ? [args.target_file] : undefined),
           argsSummary: JSON.stringify(args).slice(0, 200),
+          argsHash: argsFingerprint(toolName, args),
         });
       } catch (err: any) {
         this.reportPersistenceFailure("operation_start", err);

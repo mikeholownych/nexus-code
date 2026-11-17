@@ -830,7 +830,8 @@ export class RustCoreBridge {
       pending.resolve({
         success: false,
         output: "",
-        error: "Rust core RPC daemon disconnected",
+        error: "Rust core RPC daemon disconnected (outcome unknown: the core may have completed the request)",
+        outcomeUnknown: true,
       });
     }
     this.pendingRequests.clear();
@@ -1068,6 +1069,7 @@ export class RustCoreBridge {
             output: "",
             error: `RPC request for '${toolName}' timed out after ${timeoutMs / 1000}s without an answer from the command runner (result unknown); the command was told to stop`,
             timedOut: true,
+            outcomeUnknown: true,
           });
         }
       }, timeoutMs);
