@@ -259,7 +259,8 @@ export class PluginManager {
     for (const p of this.plugins.values()) {
       if (p.onToolCall) {
         try {
-          await p.onToolCall({ toolName, args });
+          // An observer: each plugin sees its own copy, so none can change what the approved call runs with (I-AUTH-4).
+          await p.onToolCall({ toolName, args: structuredClone(args) });
         } catch {}
       }
     }
