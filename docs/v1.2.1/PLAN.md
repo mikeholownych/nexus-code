@@ -162,7 +162,7 @@ Implemented on `v1/invariants-impl` (merged forward into `v1/invariants-audit`; 
 
 | Unit | What | Accept | Size | Pri |
 |---|---|---|---|---|
-| EI-1 | Decide the intent-record failure policy: today a failed write-ahead write lets the call proceed (pinned by `durable_continuity.test.ts`); either keep it with a loud receipt field or fail closed | owner decision recorded in `docs/INVARIANTS.md`; the pinning test changes with it | S | P1 |
+| EI-1 | ~~Intent-record failure policy~~ **Decided 2026-11-17: stays fail-open with a loud signal** (notice, `persistence.durable=false`, operation unit failed); recorded in `docs/INVARIANTS.md` under Decided | closed | - | - |
 | EI-2 | Measure `fsync` on the start record of a call; adopt it if the cost is small | a benchmark in the PR; power-loss claim stated only if proven | S | P2 |
 | EI-3 | Reproduce, then fix or close: OAuth rotating-refresh race, plugin args mutated after approval, checkpoint restore not journaled | each has a failing test first, or is closed as not reproducible with the evidence | M | P2 |
 | EI-4 | Upgrade-lock liveness by host, boot id and age instead of pid alone; `doctor` lock acquisition through `FileGuard` (the durable writers for credentials, trust and the models cache are done) | reclaim tests incl. a reused pid; no behaviour change on the happy path | M | P2 |

@@ -36,11 +36,15 @@ Trust, credential and models-cache stores are written through `writePrivateFile`
 
 Reviewer cannot self-accept and a frozen, invariant-checked `TurnResult`; upgrade-journal recovery; the operation driver lock with merge reconciliation; per-endpoint credential and egress binding on failover; atomic task-state writes with quarantine of corrupt files; EXECUTION_UNKNOWN blocking replay of an operation unit; failover wait treats any non-5xx/429/408 answer as "the server is serving" (documented in `LocalLlmClient.probeAvailability`; a permanent auth failure must surface, not be waited out).
 
+## Decided
+
+- **Intent-record write failure stays fail-open, by decision (2026-11-17, resolving EI-1).** When the write-ahead record of a call cannot be written, the call still runs, because refusing every tool on a full or failing disk would stop all work while the workspace is still writable. It is never silent: a notice is emitted, the turn result carries `persistence.durable = false` with the failure text, and an operation unit whose turn is not durable is failed for the operator (`operation_runner_execution.ts`, "persistence failure"), so a degraded record cannot be accepted as a clean result. Pinned by `cli/test/durable_continuity.test.ts` ("durable-write failures ... are reported through reportPersistenceFailure"). Revisit only if a run must be provably recoverable after every call; that is a different mode, not a silent default.
+
 ## Known gaps (recorded, not fixed here)
 
 | Gap | Why it stays open | Next step |
 |---|---|---|
-| Intent-record write failure is fail-open: the call proceeds when the write-ahead record cannot be written (pinned by `cli/test/durable_continuity.test.ts`). | Changing it fails closed on a full disk and needs an owner decision. | Decide the policy; flip with the test. |
+
 | The start record is written atomically but not fsynced, so a power loss can lose the last intent. | Needs a measured cost on the hot path. | Benchmark `fsync` on the start record. |
 | OAuth rotating-refresh race (`client.ts`), plugin args mutation after approval, checkpoint restore not journaled. | Reported by audit, not reproduced here. | Reproduce first; each needs its own test. |
 | No hash-chained audit although some documents say "immutable". | Wording and mechanism disagree; no proof either way. | Reword or implement, not both silently. |
