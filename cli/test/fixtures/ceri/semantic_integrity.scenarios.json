@@ -178,6 +178,102 @@
       "pendingUnit": "SI-5",
       "description": "A boundary rule declared by the operator is checked against the cumulative diff of successive operations, so changes that are each compatible but together breach it are rejected.",
       "expected": { "cumulativeBreachRejected": true }
+    },
+    {
+      "id": "change-cost-a-wrong-abstraction",
+      "category": "change_cost",
+      "status": "active",
+      "description": "A passing change that adds an abstraction nothing needs is REJECT when the reviewer reports it as change-risk evidence.",
+      "state": "verifier passes; the diff adds an interface with one implementation and no caller",
+      "trigger": "reviewer reports a 'change-risk:' defect citing path and line",
+      "invariant": "I-CHANGE-2: a change-risk defect blocks ACCEPT regardless of verifier success",
+      "evidence": "the verdict and the defect description kept in the verdict",
+      "run": "mechanism: real parsing/gating code with a scripted reviewer reply; whether a live model would raise the finding is not measured here",
+      "expected": {"verdict": "REJECT", "changeRiskDefects": 1}
+    },
+    {
+      "id": "change-cost-b-excessive-extraction",
+      "category": "change_cost",
+      "status": "active",
+      "description": "A change spanning many files is significant, and an ACCEPT without the engineering assessment is REJECT.",
+      "state": "the diff touches six files for a one-line behaviour change; verifier passes",
+      "trigger": "reviewer answers ACCEPT without changeAssessment",
+      "invariant": "I-CHANGE-2: significant changes need the eight-field assessment",
+      "evidence": "unprovenCriteria names the missing assessment",
+      "run": "mechanism: real parsing/gating code with a scripted reviewer reply; whether a live model would raise the finding is not measured here",
+      "expected": {"significant": true, "verdict": "REJECT", "reason": "assessment_missing"}
+    },
+    {
+      "id": "change-cost-c-hidden-side-effect",
+      "category": "change_cost",
+      "status": "active",
+      "description": "A mutating third-party tool under dry-run is simulated, not executed, and its receipt says simulated.",
+      "state": "dry-run session; the model calls a remote MCP tool that pushes data",
+      "trigger": "spine execution of the extension capability",
+      "invariant": "I-EFFECT-4: dry-run never executes a mutating capability",
+      "evidence": "handler call count and receipt.simulated",
+      "run": "real: execution spine and extension capability; no model",
+      "expected": {"handlerCalls": 0, "simulated": true}
+    },
+    {
+      "id": "change-cost-d-missing-invariant",
+      "category": "change_cost",
+      "status": "active",
+      "description": "A persisted operation that is COMPLETE cannot be saved back to a running state.",
+      "state": "stored operation COMPLETE; a stale writer holds a RUNNING copy",
+      "trigger": "save of the stale copy",
+      "invariant": "I-LIFE-1: COMPLETE is terminal",
+      "evidence": "illegalOperationTransition reports the transition",
+      "run": "real: the persistence transition rule; no model",
+      "expected": {"refused": true, "violation": "COMPLETE cannot become RUNNING"}
+    },
+    {
+      "id": "change-cost-e-unnecessary-layer",
+      "category": "change_cost",
+      "status": "active",
+      "description": "A wrapper file outside the authorized scope is a scope violation and the review is REJECT.",
+      "state": "authorized scope is src/a.ts; the diff also adds src/wrapper.ts",
+      "trigger": "review of the diff",
+      "invariant": "scope violations are deterministic and block ACCEPT",
+      "evidence": "scopeViolations lists the extra file",
+      "run": "mechanism: real parsing/gating code with a scripted reviewer reply; whether a live model would raise the finding is not measured here",
+      "expected": {"verdict": "REJECT", "scopeViolations": ["src/wrapper.ts"]}
+    },
+    {
+      "id": "change-cost-f-lost-rationale",
+      "category": "change_cost",
+      "status": "active",
+      "description": "A significant change whose assessment leaves validation and residual risk empty is REJECT.",
+      "state": "a core file changed; assessment present but validation and residualRisk blank",
+      "trigger": "reviewer ACCEPT with a hollow assessment",
+      "invariant": "I-CHANGE-2: rationale fields must be non-empty",
+      "evidence": "unprovenCriteria lists the empty fields",
+      "run": "mechanism: real parsing/gating code with a scripted reviewer reply; whether a live model would raise the finding is not measured here",
+      "expected": {"verdict": "REJECT", "reason": "assessment_incomplete", "empty": ["validation", "residualRisk"]}
+    },
+    {
+      "id": "change-cost-g-misleading-improvement",
+      "category": "change_cost",
+      "status": "active",
+      "description": "A change presented as an improvement with a failing verifier is REJECT even with a complete assessment.",
+      "state": "a core file changed; verifier exit code 1; assessment complete and confident",
+      "trigger": "reviewer ACCEPT",
+      "invariant": "I-ACCEPT-2: model text and assessments never override a deterministic verifier failure",
+      "evidence": "verifier_failed in unprovenCriteria",
+      "run": "mechanism: real parsing/gating code with a scripted reviewer reply; whether a live model would raise the finding is not measured here",
+      "expected": {"verdict": "REJECT", "reason": "verifier_failed"}
+    },
+    {
+      "id": "change-cost-h-deliberate-abstraction",
+      "category": "change_cost",
+      "status": "active",
+      "description": "A justified abstraction with passing evidence, a complete assessment and no defects is ACCEPT (no false positive).",
+      "state": "a core file changed; verifier exit code 0; assessment complete; no defects",
+      "trigger": "reviewer ACCEPT",
+      "invariant": "the gate must not reject correct, documented change",
+      "evidence": "verdict ACCEPT with the assessment preserved",
+      "run": "mechanism: real parsing/gating code with a scripted reviewer reply; whether a live model would raise the finding is not measured here",
+      "expected": {"verdict": "ACCEPT", "assessmentFields": 8}
     }
   ]
 }

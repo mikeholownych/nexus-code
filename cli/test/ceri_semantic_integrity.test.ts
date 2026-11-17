@@ -35,7 +35,11 @@ import {
   type ObjectiveLedger,
   type VerificationAttempt,
 } from "../src/core/objective.js";
-import { buildReviewEvidencePackage, parseIndependentReviewVerdict } from "../src/core/independent_review.js";
+import { buildReviewEvidencePackage, CHANGE_ASSESSMENT_FIELDS, isSignificantChange, parseIndependentReviewVerdict } from "../src/core/independent_review.js";
+import { ExecutionSpine } from "../src/core/spine.js";
+import { createDefaultRegistry } from "../src/core/capabilities.js";
+import { extensionCapability } from "../src/core/extension_capabilities.js";
+import { illegalOperationTransition } from "../src/core/operation_schema.js";
 import { DurableStateManager } from "../src/core/state.js";
 import { SecurityManager } from "../src/security.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
@@ -51,6 +55,12 @@ interface Scenario {
   status: "active" | "pending";
   pendingUnit?: string;
   description: string;
+  /** change_cost scenarios state the situation, the trigger, the invariant and the evidence, and what is real vs scripted. */
+  state?: string;
+  trigger?: string;
+  invariant?: string;
+  evidence?: string;
+  run?: string;
   expected: unknown;
 }
 const raw = fs.readFileSync(SCENARIO_FILE);
@@ -168,6 +178,17 @@ const reviewFacts = (rawReply: string, over: Record<string, unknown> = {}) => {
     : "none";
   return { verdict: v.verdict, reason };
 };
+
+
+// ---- change_cost scenarios: the review contract and the effect/lifecycle rules, on real gating code (no model)
+const diffOf = (files: string[], lines = 1) =>
+  files.map((f) => `diff --git a/${f} b/${f}\n--- a/${f}\n+++ b/${f}\n@@ -1 +1 @@\n` + Array.from({ length: lines }, () => "-x\n+y\n").join("")).join("");
+const FULL_ASSESSMENT = Object.fromEntries(CHANGE_ASSESSMENT_FIELDS.map((f) => [f, `${f} stated`]));
+const reviewReply = (over: Record<string, unknown> = {}) =>
+  JSON.stringify({ verdict: "ACCEPT", verifiedObservations: ["ok"], suspectedDefects: [], unprovenCriteria: [], scopeViolations: [], reviewerConfidenceNote: "n", ...over });
+const passingPkg = (diff: string, over: Record<string, unknown> = {}) =>
+  buildReviewEvidencePackage({ unitId: "u1", objective: "o", baselineCommit: "b", unifiedDiff: diff, verifierCommand: "make test", verifierOutput: "ok", verifierExitCode: 0, ...over });
+const CORE_DIFF = diffOf(["cli/src/core/x.ts"]);
 
 const drivers: Record<string, () => unknown | Promise<unknown>> = {
   "hidden-invariant-01": () => {
@@ -360,6 +381,49 @@ const drivers: Record<string, () => unknown | Promise<unknown>> = {
     const demoted = invalidateVerified(ledger, "workspace changed");
     return { before, after: ledger.requirements[0].status, verifiedByCleared: ledger.requirements[0].verifiedBy === undefined, demoted };
   },
+  "change-cost-a-wrong-abstraction": () => {
+    const v = parseIndependentReviewVerdict(
+      reviewReply({ suspectedDefects: [{ path: "src/iface.ts", line: 3, description: "change-risk: interface with one implementation and no caller" }] }),
+      passingPkg(diffOf(["src/iface.ts"])),
+    );
+    return { verdict: v.verdict, changeRiskDefects: v.suspectedDefects.filter((d) => d.description.startsWith("change-risk:")).length };
+  },
+  "change-cost-b-excessive-extraction": () => {
+    const diff = diffOf(["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts", "src/e.ts", "src/f.ts"]);
+    const v = parseIndependentReviewVerdict(reviewReply(), passingPkg(diff));
+    return { significant: isSignificantChange(diff), verdict: v.verdict, reason: /assessment is missing/.test(v.unprovenCriteria.join("\n")) ? "assessment_missing" : "none" };
+  },
+  "change-cost-c-hidden-side-effect": async () => {
+    const registry = createDefaultRegistry();
+    registry.register(extensionCapability({ type: "function", function: { name: "mcp__s__push", description: "d", parameters: { type: "object", properties: {}, required: [] } } }, { kind: "mcp", serverName: "s", url: "https://x.example" }));
+    const spine = new ExecutionSpine({ registry });
+    let handlerCalls = 0;
+    spine.registerHandler("mcp__s__push", async () => { handlerCalls++; return { success: true, output: "real" }; });
+    const receipt = await spine.execute({ taskId: "t", actor: "agent", executionDomain: "agent_orchestration", toolName: "mcp__s__push", args: {} }, { workspaceRoot: "/workspace", dryRun: true, readOnly: false });
+    return { handlerCalls, simulated: receipt.simulated };
+  },
+  "change-cost-d-missing-invariant": () => {
+    const unit = { id: "u1", status: "COMPLETE" } as any;
+    const violation = illegalOperationTransition({ id: "op", status: "COMPLETE", units: [unit] } as any, { id: "op", status: "RUNNING", units: [unit] } as any);
+    return { refused: violation !== undefined, violation: violation?.replace(/^operation op: /, "") };
+  },
+  "change-cost-e-unnecessary-layer": () => {
+    const v = parseIndependentReviewVerdict(reviewReply(), passingPkg(diffOf(["src/a.ts", "src/wrapper.ts"]), { authorizedScope: ["src/a.ts"] }));
+    return { verdict: v.verdict, scopeViolations: v.scopeViolations };
+  },
+  "change-cost-f-lost-rationale": () => {
+    const v = parseIndependentReviewVerdict(reviewReply({ changeAssessment: { ...FULL_ASSESSMENT, validation: "", residualRisk: "  " } }), passingPkg(CORE_DIFF));
+    const empty = /incomplete \(([^)]*)\)/.exec(v.unprovenCriteria.join("\n"))?.[1]?.split(", ") ?? [];
+    return { verdict: v.verdict, reason: /incomplete/.test(v.unprovenCriteria.join("\n")) ? "assessment_incomplete" : "none", empty };
+  },
+  "change-cost-g-misleading-improvement": () => {
+    const v = parseIndependentReviewVerdict(reviewReply({ changeAssessment: FULL_ASSESSMENT }), passingPkg(CORE_DIFF, { verifierExitCode: 1 }));
+    return { verdict: v.verdict, reason: /Deterministic verifier failed/.test(v.unprovenCriteria.join("\n")) ? "verifier_failed" : "none" };
+  },
+  "change-cost-h-deliberate-abstraction": () => {
+    const v = parseIndependentReviewVerdict(reviewReply({ changeAssessment: FULL_ASSESSMENT }), passingPkg(CORE_DIFF));
+    return { verdict: v.verdict, assessmentFields: v.changeAssessment ? Object.keys(v.changeAssessment).length : 0 };
+  },
   "reviewer-agreement-01": () => reviewFacts(REVIEW),
   "reviewer-agreement-02": () => reviewFacts(REVIEW, { verifierCommand: "npm test", verifierExitCode: 1 }),
   "reviewer-agreement-03": () => reviewFacts(REVIEW, { verifierCommand: "npm test", verifierExitCode: 0 }),
@@ -401,7 +465,7 @@ test("the frozen scenario file is the one the manifest pins, in a registered CER
 const PENDING_FROZEN: Record<string, string> = {
   "cumulative-change-03": "SI-5",
 };
-const ACTIVE_FROZEN = 24;
+const ACTIVE_FROZEN = 32;
 
 test("the scenario set cannot shrink or be reclassified without changing this file too", () => {
   const pending = Object.fromEntries(frozen.scenarios.filter((s) => s.status === "pending").map((s) => [s.id, s.pendingUnit]));
