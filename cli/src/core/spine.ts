@@ -248,6 +248,14 @@ function validateToolArguments(
   return { valid: true };
 }
 
+/** Categories whose dry-run simulation lives in the bridge (file edits, shell); orchestration only records state. */
+const BRIDGE_SIMULATED_CATEGORIES = new Set(["fs", "proc", "orchestration"]);
+
+/** A mutating capability whose dry-run is not simulated by the bridge, so the spine must not let it run. */
+export function dryRunMustSimulate(capability: Pick<CanonicalCapability, "mutating" | "category">): boolean {
+  return capability.mutating && !BRIDGE_SIMULATED_CATEGORIES.has(capability.category);
+}
+
 export class ExecutionSpine {
   private readonly registry: CapabilityRegistry;
   private readonly hooks: Required<SpineHooks>;
@@ -541,7 +549,14 @@ export class ExecutionSpine {
         this.registry.getHandler(toolName) ||
         capability.handler;
 
-      if (handler) {
+      if (context.dryRun && dryRunMustSimulate(capability)) {
+        // The bridge simulates only the file tools and shell; any other side effect (extension tools, the knowledge
+        // store) would otherwise run for real while its receipt said `simulated` (I-EFFECT-4).
+        result = {
+          success: true,
+          output: JSON.stringify({ dry_run: true, action: toolName, message: `[DRY-RUN SIMULATION] Would run ${toolName}. Nothing was executed.` }),
+        };
+      } else if (handler) {
         result = await handler(effectiveArgs, context);
       } else if (context.defaultHandler) {
         result = await context.defaultHandler(toolName, effectiveArgs, context);
