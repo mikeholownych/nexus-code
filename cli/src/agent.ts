@@ -66,6 +66,7 @@ import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
 import { argsFingerprint } from "./core/operation_identity.js";
+import { extensionCapability, isExtensionCapability } from "./core/extension_capabilities.js";
 import { isSandboxAvailable, sandboxNetworkNotice } from "./sandbox.js";
 import { runTestSuiteWithExecutor, discoverTypecheck, runTypecheck, typecheckMode, discoverVerifier, describeVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand, verifierTimeoutSecs } from "./tester.js";
 import { ENABLE_TOOLS_CAPABILITY, TOOL_GROUPS, groupsTriggeredBy, toolGroupOf } from "./core/tool_groups.js";
@@ -1891,11 +1892,32 @@ export class AutonomousAgent {
     return this.surface;
   }
 
+  /**
+   * Registers the connected MCP tools and loaded plugin tools in the capability registry so the spine can execute them
+   * (otherwise every call is refused as unregistered). Rebuilt from scratch each time: a reconnect or a posture change
+   * may have removed tools. A name that already belongs to a built-in capability is never replaced.
+   */
+  private syncExtensionCapabilities(): void {
+    for (const capability of this.capabilityRegistry.listCapabilities()) {
+      if (isExtensionCapability(capability)) this.capabilityRegistry.unregister(capability.modelToolName);
+    }
+    const add = (definition: ToolDefinition, origin: Parameters<typeof extensionCapability>[1]): void => {
+      if (this.capabilityRegistry.getByToolName(definition.function.name)) return;
+      this.capabilityRegistry.register(extensionCapability(definition, origin));
+    };
+    for (const definition of this.mcpManager.getToolDefinitions()) {
+      const server = this.mcpManager.getToolServer(definition.function.name);
+      add(definition, { kind: "mcp", serverName: server?.serverName ?? "unknown", url: server?.url, command: server?.command });
+    }
+    for (const definition of this.pluginManager.getCustomToolDefinitions()) add(definition, { kind: "plugin" });
+  }
+
   public async initExtensibility(): Promise<void> {
     if (this.extensibilityInitialized) return;
     try {
       await this.pluginManager.loadPlugins();
       await this.mcpManager.loadAndConnect();
+      this.syncExtensionCapabilities();
       this.extensibilityInitialized = true;
       const readOnly = this.isReadOnly();
       const skipped = untrustedWorkspaceExtensions(this.config.workspace, readOnly);
@@ -5101,7 +5123,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
               candidateId: candidateIdentity.candidateId,
               verifierCommand: this.config.authoritativeVerifierCommand?.trim() || "authoritative_verifier",
               exitCode: 0,
-              stdoutHash: hashContent("VERIFIED_BY_TASK_COMPLETED"),
+              // The receipt binds the verifier's actual output (same digest as the evidence record), not a constant.
+              stdoutHash: this.verificationEvidence?.outputSha256 ?? hashContent(this.verificationEvidenceRawOutput ?? ""),
               status: "PASSED",
               evaluatorBinding: {
                 evaluatorId: "authoritative_verifier",
@@ -5120,6 +5143,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
                 });
               } catch (err: any) {
                 this.reportPersistenceFailure("candidate_receipt", err);
+                // A completion whose receipt could not be recorded is not durably verified: do not report it as such.
+                this.verifiedWorktreeCompletion = false;
               }
             }
           } catch {
