@@ -102,12 +102,21 @@ export function validateOperationState(state: DurableOperationState): void {
     throw new InvalidOperationStateError(`operation ${state.id}: policy is not an object`);
   }
 
+  if (!OPERATION_STATUSES.includes(state.status)) {
+    throw new InvalidOperationStateError(`operation ${state.id}: status '${String(state.status)}' is not a known operation status`);
+  }
   const ids = new Set<string>();
   for (const unit of state.units) {
     if (!unit || typeof unit !== "object") throw new InvalidOperationStateError(`operation ${state.id}: a work unit is not an object`);
     if (typeof unit.id !== "string" || !unit.id) throw new InvalidOperationStateError(`operation ${state.id}: a work unit has no id`);
     if (ids.has(unit.id)) throw new InvalidOperationStateError(`operation ${state.id}: duplicate work unit id '${unit.id}'`);
     ids.add(unit.id);
+    if (!UNIT_STATUSES.includes(unit.status)) {
+      throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}' has unknown status '${String(unit.status)}'`);
+    }
+    if (!Array.isArray(unit.dependsOn)) {
+      throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}' has no dependsOn array`);
+    }
     if (unit.contextBudget !== undefined && (!Number.isInteger(unit.contextBudget) || unit.contextBudget <= 0)) {
       throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}' has an invalid contextBudget (${String(unit.contextBudget)}); expected a positive integer`);
     }
@@ -117,7 +126,7 @@ export function validateOperationState(state: DurableOperationState): void {
     }
   }
   for (const unit of state.units) {
-    for (const dependency of unit.dependsOn ?? []) {
+    for (const dependency of unit.dependsOn) {
       if (!ids.has(dependency)) {
         throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}' depends on unknown unit '${dependency}'`);
       }
@@ -154,6 +163,29 @@ export function validateOperationState(state: DurableOperationState): void {
       }
     }
   }
+}
+
+const UNIT_STATUSES: readonly string[] = ["RUNNABLE", "RUNNING", "PARKED", "WAITING_ON_DEPENDENCY", "COMPLETE", "BLOCKED"];
+const OPERATION_STATUSES: readonly string[] = ["RUNNING", "WAITING", "BLOCKED", "COMPLETE", "CANCELLED"];
+
+/**
+ * Executable lifecycle rule for the persisted record (I-LIFE-1). The scheduler may make several transitions between two
+ * saves, so the rule is stated on what may never happen between any two persisted states rather than as an edge list:
+ * a COMPLETE unit never leaves COMPLETE (its verified result would be silently re-run or discarded), and a COMPLETE
+ * operation never leaves COMPLETE. Everything else is a decision the scheduler owns.
+ * Returns the first violation, or undefined.
+ */
+export function illegalOperationTransition(prev: Pick<DurableOperationState, "status" | "units" | "id">, next: Pick<DurableOperationState, "status" | "units" | "id">): string | undefined {
+  if (prev.status === "COMPLETE" && next.status !== "COMPLETE") {
+    return `operation ${next.id}: COMPLETE cannot become ${next.status}`;
+  }
+  const before = new Map(prev.units.map((u) => [u.id, u.status]));
+  for (const unit of next.units) {
+    if (before.get(unit.id) === "COMPLETE" && unit.status !== "COMPLETE") {
+      return `operation ${next.id}: unit '${unit.id}' is COMPLETE and cannot become ${unit.status}`;
+    }
+  }
+  return undefined;
 }
 
 function validateConcurrency(operationId: string, field: string, value: unknown): void {

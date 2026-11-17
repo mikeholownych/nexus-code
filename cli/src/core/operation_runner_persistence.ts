@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { credentialStorageHome } from "../client.js";
 import { AccountIdentityError, createOperationAccountIdentity, isLegacyCredentialFingerprint, type OperationAccountIdentity } from "./account_identity.js";
 import type { DurableOperationState } from "./operation.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError } from "./operation_schema.js";
+import { CURRENT_OPERATION_SCHEMA_VERSION, illegalOperationTransition, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError } from "./operation_schema.js";
 import { writePrivateFile } from "./durable_file.js";
 import { CURRENT_STATE_SCHEMA_VERSION, DurableStateManager, type DurableTaskState, UnsupportedSchemaVersionError } from "./state.js";
 import { WorkspacePath } from "./workspace_path.js";
@@ -61,6 +61,10 @@ export class OperationStore {
     // A v1.0.0 operation document is upgraded by this write. Keep the record this build cannot re-create, once,
     // before the first v2 write, so an operator can diff or restore it. The envelope's own migration backup is a
     // different file and a different concern.
+    if (existing?.operation && typeof onDisk === "number" && onDisk === CURRENT_OPERATION_SCHEMA_VERSION) {
+      const violation = illegalOperationTransition(existing.operation, op);
+      if (violation) throw new InvalidOperationStateError(`refusing to persist an illegal lifecycle transition: ${violation}`);
+    }
     if (existing?.operation && needsMigrationBackup(onDisk)) {
       this.backupBeforeMigration(op.id, typeof onDisk === "number" ? onDisk : LEGACY_OPERATION_SCHEMA_VERSION);
     }
