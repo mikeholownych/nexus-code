@@ -30,6 +30,41 @@ export interface ReviewEvidencePackage {
   verifierOutput?: string;
   verifierExitCode?: number;
   unresolvedAssumptions?: readonly string[];
+  /** Set when the diff is a significant change (see isSignificantChange): the verdict must then carry a change assessment. */
+  significant?: boolean;
+}
+
+/**
+ * The engineering review contract for a significant change: eight short answers a maintainer needs to judge it later.
+ * Evidence only: it never turns a REJECT into an ACCEPT. A missing or empty answer on a significant change is an unproven
+ * criterion, because "this was reviewed" cannot be shown without it.
+ */
+export const CHANGE_ASSESSMENT_FIELDS = [
+  "purpose",
+  "evidence",
+  "boundaryImpact",
+  "invariantImpact",
+  "failureBehaviour",
+  "maintainabilityImpact",
+  "validation",
+  "residualRisk",
+] as const;
+export type ChangeAssessment = Record<(typeof CHANGE_ASSESSMENT_FIELDS)[number], string>;
+
+/**
+ * A deterministic, deliberately simple size/boundary test for "significant": five or more files, 300 or more changed
+ * lines, or any file under the core directories (execution, state, security and provider logic live there). Small,
+ * local changes are not asked for the full assessment; the thresholds are a cost bound, not a claim about risk.
+ */
+export function isSignificantChange(unifiedDiff: string): boolean {
+  const files = extractModifiedFilesFromDiff(unifiedDiff);
+  if (files.length >= 5) return true;
+  if (files.some((f) => f.startsWith("cli/src/core/") || f.startsWith("core/src/"))) return true;
+  let changed = 0;
+  for (const line of unifiedDiff.split("\n")) {
+    if ((line.startsWith("+") && !line.startsWith("+++")) || (line.startsWith("-") && !line.startsWith("---"))) changed++;
+  }
+  return changed >= 300;
 }
 
 export interface ReviewDefect {
@@ -45,6 +80,8 @@ export interface IndependentReviewVerdict {
   unprovenCriteria: string[];
   scopeViolations: string[];
   reviewerConfidenceNote: string;
+  /** Present when the reviewer supplied one (required for a significant change). */
+  changeAssessment?: ChangeAssessment;
 }
 
 /**
@@ -250,6 +287,7 @@ export function buildReviewEvidencePackage(params: {
     unresolvedAssumptions: params.unresolvedAssumptions
       ? Object.freeze([...params.unresolvedAssumptions])
       : undefined,
+    ...(params.diffError ? {} : { significant: isSignificantChange(params.unifiedDiff) }),
   };
 }
 
@@ -308,7 +346,7 @@ Verifier Execution Evidence:
 ${formatVerifierOutput(pkg.verifierOutput)}
 \`\`\`
 
-Candidate Unified Diff:
+${pkg.unresolvedAssumptions?.length ? `Unresolved Assumptions (from the work; unverified, treat as claims):\n${pkg.unresolvedAssumptions.map((a) => `- ${a}`).join("\n")}\n\n` : ""}Candidate Unified Diff:
 \`\`\`diff
 ${diffContent}
 \`\`\`
@@ -318,7 +356,9 @@ INSTRUCTIONS FOR INDEPENDENT REVIEWER:
 2. Evaluate the code diff against the objective requirements${pkg.authorizedScope ? " and authorized scope" : ""}.
 3. Check for regressions, unhandled edge cases, security boundaries, and incomplete logic.
 4. "unprovenCriteria" lists every requirement you could not confirm from the evidence above. Any entry makes the verdict REJECT, so answer ACCEPT only with an empty list.
-5. You MUST respond with a JSON block adhering strictly to this schema:
+5. Change risk. Report as a "suspectedDefects" entry whose description starts with "change-risk:" (cite path and line) only what the diff itself shows: a side effect the task did not ask for (network, files, processes, state outside the task); an abstraction, layer or file that nothing in this change needs; a behaviour change inside a change presented as a refactor; code removed or rewritten whose rationale (comment, test, doc) is lost or now false; a new failure mode with no stated behaviour. Do not report taste or speculation; say what you could not judge in "unprovenCriteria".
+6. ${pkg.significant ? 'This is a SIGNIFICANT change: "changeAssessment" is required, with every field a non-empty string.' : '"changeAssessment" is optional for a small change; omit it unless it helps.'} Fields: purpose (the problem this solves), evidence (what shows it), boundaryImpact (modules, interfaces, data or trust boundaries touched), invariantImpact (rules kept or changed, and where enforced), failureBehaviour (what happens when it fails or the outcome is unknown), maintainabilityImpact (cost to the next change), validation (what was run or would show a break), residualRisk (what remains uncertain).
+7. You MUST respond with a JSON block adhering strictly to this schema:
 \`\`\`json
 {
   "verdict": "ACCEPT" | "REJECT",
@@ -326,7 +366,8 @@ INSTRUCTIONS FOR INDEPENDENT REVIEWER:
   "suspectedDefects": [{"path": "string", "line": 0, "description": "string"}],
   "unprovenCriteria": ["string"],
   "scopeViolations": ["string"],
-  "reviewerConfidenceNote": "string"
+  "reviewerConfidenceNote": "string",
+  "changeAssessment": {"purpose": "string", "evidence": "string", "boundaryImpact": "string", "invariantImpact": "string", "failureBehaviour": "string", "maintainabilityImpact": "string", "validation": "string", "residualRisk": "string"}
 }
 \`\`\`
 `;
@@ -386,6 +427,18 @@ export function parseIndependentReviewVerdict(
       return { path: entry.path, line: typeof entry.line === "number" ? entry.line : undefined, description: entry.description };
     });
 
+    let changeAssessment: ChangeAssessment | undefined;
+    if (parsed.changeAssessment !== undefined) {
+      const raw = parsed.changeAssessment as Record<string, unknown> | null;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`"changeAssessment" must be an object`);
+      const assessment = {} as Record<string, string>;
+      for (const field of CHANGE_ASSESSMENT_FIELDS) {
+        if (typeof raw[field] !== "string") throw new Error(`"changeAssessment.${field}" must be a string`);
+        assessment[field] = raw[field] as string;
+      }
+      changeAssessment = assessment as ChangeAssessment;
+    }
+
     // Deterministic gate enforcement: If verifier explicitly failed (exitCode !== 0)
     // or deterministic scope violations exist, model ACCEPT cannot override objective failure.
     let finalVerdict = verdict;
@@ -409,6 +462,13 @@ export function parseIndependentReviewVerdict(
       if (scopeViolations.length > 0) {
         finalVerdict = "REJECT";
       }
+      if (pkg.significant) {
+        const empty = changeAssessment ? CHANGE_ASSESSMENT_FIELDS.filter((f) => !changeAssessment![f].trim()) : [...CHANGE_ASSESSMENT_FIELDS];
+        if (empty.length > 0) {
+          finalVerdict = "REJECT";
+          unprovenCriteria.push(`Significant change: the engineering assessment is ${changeAssessment ? "incomplete" : "missing"} (${empty.join(", ")}); a review without it cannot be shown to have covered boundary, invariant and failure behaviour`);
+        }
+      }
       if (pkg.unifiedDiff.length > 20000 && pkg.verifierExitCode !== 0) {
         finalVerdict = "REJECT";
         unprovenCriteria.push(
@@ -431,6 +491,7 @@ export function parseIndependentReviewVerdict(
       unprovenCriteria,
       scopeViolations,
       reviewerConfidenceNote: parsed.reviewerConfidenceNote,
+      ...(changeAssessment ? { changeAssessment } : {}),
     };
   } catch (err) {
     // Fail-closed as REJECT on any parse failure

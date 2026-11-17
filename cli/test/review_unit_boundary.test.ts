@@ -229,8 +229,14 @@ test("a dependency that ran no verifier forwards none; a large diff then has no 
   const none = build();
   assert.ok(none.unifiedDiff.length > 20000);
   assert.equal(parseIndependentReviewVerdict(verdict(), none).verdict, "REJECT");
-  assert.equal(parseIndependentReviewVerdict(verdict(), build({ command: "make test", status: "PASSED", hasExecutedTests: true })).verdict, "ACCEPT");
-  assert.equal(parseIndependentReviewVerdict(verdict(), build({ command: "make test", status: "FAILED", hasExecutedTests: true })).verdict, "REJECT");
+  // A 4000-line diff is a significant change (I-CHANGE-2): ACCEPT also needs the engineering assessment.
+  const assessment = Object.fromEntries(["purpose", "evidence", "boundaryImpact", "invariantImpact", "failureBehaviour", "maintainabilityImpact", "validation", "residualRisk"].map((f) => [f, `${f} stated`]));
+  const passed = { command: "make test", status: "PASSED", hasExecutedTests: true };
+  const withoutAssessment = parseIndependentReviewVerdict(verdict(), build(passed));
+  assert.equal(withoutAssessment.verdict, "REJECT");
+  assert.match(withoutAssessment.unprovenCriteria.join("\n"), /engineering assessment is missing/);
+  assert.equal(parseIndependentReviewVerdict(verdict({ changeAssessment: assessment }), build(passed)).verdict, "ACCEPT");
+  assert.equal(parseIndependentReviewVerdict(verdict({ changeAssessment: assessment }), build({ command: "make test", status: "FAILED", hasExecutedTests: true })).verdict, "REJECT");
 });
 
 // ---------------------------------------------------------------- end to end: a real reviewer unit through the executor
