@@ -48,3 +48,10 @@ test("a configured provider base URL with embedded credentials is refused", asyn
   assert.throws(() => providerBaseUrl("compatible", "https://user:secret@api.example.com/v1"), /must not contain credentials/);
   assert.equal(providerBaseUrl("compatible", "https://api.example.com/v1/"), "https://api.example.com/v1");
 });
+
+test("an operator base-URL override gets the same scheme and fragment rules as a provider file (I-AUTH-3)", async () => {
+  const { providerBaseUrl } = await import("../src/config.js");
+  assert.throws(() => providerBaseUrl("compatible", "http://api.example.com/v1"), /http is allowed only for local destinations/);
+  assert.throws(() => providerBaseUrl("compatible", "https://api.example.com/v1#frag"), /fragment/);
+  assert.equal(providerBaseUrl("compatible", "http://127.0.0.1:8080/v1/"), "http://127.0.0.1:8080/v1");
+});

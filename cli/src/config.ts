@@ -6,6 +6,7 @@ import { config as loadDotenv, parse as parseDotenv } from "dotenv";
 import { credentialOriginOf, credentialStorageHome, environmentCredential, LocalLlmClient, operatorSetting, setCredentialAuthority } from "./client.js";
 import { baseUrlSetting, originOf, parseOriginList, providerDefinition, providerIds, setOperatorProviders } from "./providers.js";
 import { readProvidersFile } from "./provider_file.js";
+import { validateBaseUrl } from "./provider_safety.js";
 import { parseLocalOrigins } from "./core/egress.js";
 import { providerApiKey } from "./credentials.js";
 import { validateBranchName } from "./worktrunk/paths.js";
@@ -342,7 +343,9 @@ export function providerBaseUrl(id: string, flag?: string): string {
   }
   const parsed = new URL(url.trim());
   if (parsed.username || parsed.password) throw new Error(`Provider '${id}' base URL must not contain credentials; the key is sent as a header.`);
-  return url.trim().replace(/\/+$/, "");
+  // The provider key is sent to this URL: the same rules as a provider file's baseUrl (no cleartext public http, no
+  // fragment) apply to an operator override too (I-AUTH-3).
+  return validateBaseUrl(url, `Provider '${id}' base URL`, parseLocalOrigins(operatorSetting("NEXUS_LOCAL_ORIGINS") ?? process.env.NEXUS_LOCAL_ORIGINS));
 }
 
 /**
