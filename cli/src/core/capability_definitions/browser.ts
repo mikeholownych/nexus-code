@@ -59,9 +59,10 @@ export const browserClickCapability: CanonicalCapability = {
   "id": "browser_interact",
   "modelToolName": "browser_click",
   "category": "browser",
-  "mutating": false,
+  "mutating": true,
   "effect": "egress",
-  "sideEffectContract": "Simulate mouse click on DOM selector element",
+  "changesWorkspace": false,
+  "sideEffectContract": "Simulate mouse click on DOM selector element (can submit a form or trigger an action, so it is treated as mutating, like browser_type)",
   "backend": "ts_native",
   "toolDefinition": {
     "type": "function",

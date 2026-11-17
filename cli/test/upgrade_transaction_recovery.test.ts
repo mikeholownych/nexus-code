@@ -8,7 +8,7 @@ import * as os from "node:os";
 import { spawnSync, spawn } from "node:child_process";
 import { CURRENT_STATE_SCHEMA_VERSION } from "../src/core/state.js";
 import { verifyInstalledRuntime } from "../src/upgrade_health.js";
-import { writeJournal, readJournal, recoverUpgrade, createPreMigrationBackup, restoreConfigBackup, acquireReclaimGuard, UpgradeJournalEntry, RecoveryOutcome } from "../src/upgrade_journal.js";
+import { writeJournal, readJournal, recoverUpgrade, createPreMigrationBackup, restoreConfigBackup, acquireReclaimGuard, upgradeLockHolderLive, UpgradeJournalEntry, RecoveryOutcome } from "../src/upgrade_journal.js";
 import * as http from "node:http";
 import * as crypto from "node:crypto";
 import { generateCompatibilityMetadata } from "../src/compatibility.js";
@@ -189,6 +189,23 @@ describe("durable same-version transaction recovery",()=>{
     assert.equal(fs.existsSync(path.join(libRoot,".upgrade.lock")),false);
     assert.equal(fs.existsSync(path.join(libRoot,".upgrade.lock.guard")),true);
     assert.equal(readJournal(prefix)?.state,"rolled_back");
+  });
+  it("a lock from another boot or older than any upgrade is stale even when its pid is alive (I-LIFE-3)",()=>{
+    const live={pid:process.pid===1?2:1};
+    assert.equal(upgradeLockHolderLive(live,Date.now(),"boot-a"),true,"a live pid with no boot/age fields is still live");
+    assert.equal(upgradeLockHolderLive({...live,boot:"boot-a"},Date.now(),"boot-a"),true);
+    assert.equal(upgradeLockHolderLive({...live,boot:"boot-old"},Date.now(),"boot-a"),false,"another boot");
+    assert.equal(upgradeLockHolderLive({...live,boot:"boot-a",at:Date.now()-7*3600*1000},Date.now(),"boot-a"),false,"older than the longest upgrade");
+    assert.equal(upgradeLockHolderLive({...live,boot:"boot-a",at:Date.now()-60_000},Date.now(),"boot-a"),true,"recent, same boot, live");
+    assert.equal(upgradeLockHolderLive({pid:999999},Date.now(),"boot-a"),false,"dead pid");
+  });
+  it("recovery reclaims a lock left by a previous boot whose pid is now an unrelated live process",()=>{
+    writeJournal(prefix,entry);
+    const libRoot=path.join(prefix,"lib/nexus");
+    fs.writeFileSync(path.join(libRoot,".upgrade.lock"),JSON.stringify({pid:process.ppid,token:"old",boot:"a-previous-boot",at:Date.now()-1000}),{mode:0o600});
+    const result=recoverUpgrade(prefix);
+    assert.equal(result.recovered,true,result.details);
+    assert.equal(result.action,"rolled_back");
   });
   it("reports the guard path and stays back while a live reclaimer holds the kernel guard",async()=>{
     writeJournal(prefix,entry);

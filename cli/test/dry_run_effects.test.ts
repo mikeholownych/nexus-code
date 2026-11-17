@@ -46,3 +46,17 @@ test("a read capability still runs under dry-run", async () => {
   assert.deepEqual(ran, ["fetch_web"], JSON.stringify(receipt));
   assert.equal(receipt.output, "real");
 });
+
+test("browser_click is mutating like browser_type, so read-only refuses it and dry-run simulates it (EI-6)", async () => {
+  const registry = createDefaultRegistry();
+  assert.equal(registry.getByToolName("browser_click")?.mutating, true);
+  assert.equal(registry.getByToolName("browser_type")?.mutating, true);
+  assert.equal(registry.getByToolName("browser_navigate")?.mutating, false);
+  assert.equal(registry.getByToolName("browser_click")?.changesWorkspace, false, "a click acts on a page, not on the workspace");
+  const ran: string[] = [];
+  const spine = new ExecutionSpine({ registry });
+  spine.registerHandler("browser_click", async () => { ran.push("click"); return { success: true, output: "real" }; });
+  const receipt = await spine.execute({ taskId: "t", actor: "agent", executionDomain: "agent_orchestration", toolName: "browser_click", args: { selector: "#go" } }, dry);
+  assert.deepEqual(ran, []);
+  assert.equal(receipt.simulated, true);
+});

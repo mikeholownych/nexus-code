@@ -389,6 +389,27 @@ export function releaseReclaimGuard(guard: ReclaimGuard | null): void {
 /**
  * Idempotent crash recovery: inspects journal and restores working installation or finalizes transition.
  */
+/** Longest an upgrade transaction can plausibly hold its lock; a lock older than this belongs to a process that no longer is the upgrader. */
+const UPGRADE_LOCK_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
+/** Identifies this boot of the machine (Linux), so a lock left before a reboot is not mistaken for a live one. */
+function currentBootId(): string | undefined {
+  try { return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined; } catch { return undefined; }
+}
+
+/**
+ * Whether the process that wrote the lock can still be the upgrader. A live pid alone is not enough: after a reboot or a
+ * long time the pid can belong to an unrelated process, and treating it as the upgrader wedges every later recovery
+ * (I-LIFE-3). A lock from another boot, or older than the longest plausible upgrade, is stale whatever its pid is doing.
+ * Locks written before these fields existed fall back to the pid check.
+ */
+export function upgradeLockHolderLive(holder: { pid: number; boot?: unknown; at?: unknown }, now = Date.now(), boot = currentBootId()): boolean {
+  if (typeof holder.boot === "string" && boot && holder.boot !== boot) return false;
+  if (typeof holder.at === "number" && now - holder.at > UPGRADE_LOCK_MAX_AGE_MS) return false;
+  try { process.kill(holder.pid, 0); return true; }
+  catch (error: any) { if (error.code === "EPERM") return true; if (error.code !== "ESRCH") throw error; return false; }
+}
+
 export function recoverUpgrade(prefix: string, options: { forceRollback?: boolean; timeoutMs?: number; lockHeld?: boolean; onStaleLockObserved?: () => void } = {}): RecoveryOutcome {
   const journalPath = getJournalPath(prefix);
   const journal = readJournal(prefix);
@@ -400,7 +421,7 @@ export function recoverUpgrade(prefix: string, options: { forceRollback?: boolea
   const inProgress: RecoveryOutcome = { recovered:false, action:"upgrade_in_progress", details:"An upgrade transaction is currently in progress." };
   const acquire = () => {
     const fd = fs.openSync(lock, "wx", 0o600);
-    try { fs.writeFileSync(fd, JSON.stringify({ pid:process.pid, token })); fs.fsyncSync(fd); ownedIno = fs.fstatSync(fd).ino; }
+    try { fs.writeFileSync(fd, JSON.stringify({ pid:process.pid, token, boot:currentBootId(), at:Date.now() })); fs.fsyncSync(fd); ownedIno = fs.fstatSync(fd).ino; }
     finally { fs.closeSync(fd); }
     owned = true;
   };
@@ -412,8 +433,7 @@ export function recoverUpgrade(prefix: string, options: { forceRollback?: boolea
       if (!Number.isSafeInteger(holder.pid) || holder.pid < 1) throw new Error("Upgrade lock is invalid");
       if (holder.pid === process.pid && !options.lockHeld) return inProgress;
       if (holder.pid !== process.pid) {
-        try { process.kill(holder.pid, 0); return inProgress; }
-        catch (error:any) { if (error.code === "EPERM") return inProgress; if (error.code !== "ESRCH") throw error; }
+        if (upgradeLockHolderLive(holder)) return inProgress;
         options.onStaleLockObserved?.();
         const guardPath = `${lock}.guard`;
         let guard = acquireReclaimGuard(guardPath);

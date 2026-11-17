@@ -158,16 +158,16 @@ Order: PR-1, PR-2, PR-3, PR-9, PR-11 first; then PR-4, PR-5, PR-12; then the nat
 
 ### EI: engineering invariants (follow-up to the 2026-11-17 audit; rules in `docs/INVARIANTS.md`)
 
-Implemented on `v1/invariants-impl` (merged forward into `v1/invariants-audit`; not pushed): I-LIFE-1, I-EFFECT-1 to 4, I-AUTH-1 to 5, I-ACCEPT-1/2, I-PROVIDER-1/2, I-CHANGE-1/2. What remains:
+Implemented on `v1/invariants-impl` (merged forward into `v1/invariants-audit`; not pushed): I-LIFE-1, I-LIFE-3, I-EFFECT-1 to 4, I-AUTH-1 to 5, I-ACCEPT-1/2, I-PROVIDER-1/2, I-CHANGE-1/2. What remains:
 
 | Unit | What | Accept | Size | Pri |
 |---|---|---|---|---|
 | EI-1 | ~~Intent-record failure policy~~ **Decided 2026-11-17: stays fail-open with a loud signal** (notice, `persistence.durable=false`, operation unit failed); recorded in `docs/INVARIANTS.md` under Decided | closed | - | - |
 | EI-2 | ~~fsync on the start record~~ **Closed 2026-11-17: already fsynced** (file and directory, on every state write); measured ~3 ms vs 0.4 ms; pinned by `start_record_durability.test.ts` | closed | - | - |
 | EI-3 | Plugin args mutation (reproduced, fixed: I-AUTH-4) and the in-process OAuth refresh race (reproduced, fixed: I-AUTH-5) are done. Left: cross-process OAuth refresh (needs a file guard on the credential store) and checkpoint restore not journaled (reproduce first) | each has a failing test first, or is closed as not reproducible with the evidence | M | P2 |
-| EI-4 | Upgrade-lock liveness by host, boot id and age instead of pid alone; `doctor` lock acquisition through `FileGuard` (the durable writers for credentials, trust and the models cache are done) | reclaim tests incl. a reused pid; no behaviour change on the happy path | M | P2 |
+| EI-4 | Upgrade-lock liveness is done (boot id and age, I-LIFE-3). Left: `doctor` lock acquisition through `FileGuard` | reclaim test for the doctor lock | S | P2 |
 | EI-5 | Run the change-cost scenarios (A to H) against a live model through `eval/`, real and fixture results reported separately | a result file with the model, date and counts; no claim from the mechanism-level scenarios alone | M | P1 |
-| EI-6 | Review `browser_click` classification (non-mutating today) and the tools-ignored server case (observed behaviour flag) | owner-reviewed table of effect classes; tests for each reclassified tool | S | P2 |
+| EI-6 | `browser_click` is now mutating (like `browser_type`; read-only refuses it, dry-run simulates it). Left: a server that ignores `tools` is not flagged from observed behaviour | a capability flag derived from replies, with tests | S | P2 |
 | EI-7 | Wire the spine production hooks (`processLifecycle`, `contextAdmission`, `evidenceEmission` default to no-ops) or delete them; normalise task-state arrays on load and drop the guards that become redundant | no hook that is declared but unwired | M | P2 |
 
 ### MT: maintainability
