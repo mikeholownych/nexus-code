@@ -15,6 +15,7 @@ let repo: string;
 let stateDir: string;
 let home: string;
 let previousHome: string | undefined;
+let previousTrust: string | undefined;
 let agents: AutonomousAgent[] = [];
 let bridges: RustCoreBridge[] = [];
 
@@ -53,6 +54,9 @@ const attempts = (agent: AutonomousAgent) => (agent as any).bridge.getSecurityMa
 
 beforeEach(() => {
   previousHome = process.env.HOME;
+  previousTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  // These tests exercise the operator's own policy file; the untrusted-repository case has its own describe below.
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
   home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-vg-home-"));
   process.env.HOME = home;
   repo = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-vg-repo-"));
@@ -74,6 +78,29 @@ afterEach(() => {
   for (const d of [repo, stateDir, home]) fs.rmSync(d, { recursive: true, force: true });
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
+  if (previousTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE;
+  else process.env.NEXUS_TRUST_WORKSPACE = previousTrust;
+});
+
+describe("repository policy in an untrusted workspace (I-AUTH-1)", () => {
+  test("a repo's .nexus-security.json cannot switch verification protection off, record, or allow-list paths", () => {
+    delete process.env.NEXUS_TRUST_WORKSPACE;
+    for (const policy of [{ mode: "off" }, { mode: "record" }, { mode: "approve", allow: ["Makefile"] }]) {
+      write(".nexus-security.json", JSON.stringify({ verificationPaths: policy }));
+      const sm = new SecurityManager(repo);
+      const decision = sm.verificationEditDecision("write_file", { path: "Makefile", content: "x" }, {});
+      assert.ok(decision && decision.action !== "allow", `untrusted ${JSON.stringify(policy)} must not allow a Makefile edit (got ${JSON.stringify(decision)})`);
+    }
+  });
+
+  test("an untrusted repo may still tighten (block) and the operator-trusted workspace honours record", () => {
+    write(".nexus-security.json", JSON.stringify({ verificationPaths: { mode: "block" } }));
+    delete process.env.NEXUS_TRUST_WORKSPACE;
+    assert.equal(new SecurityManager(repo).verificationEditDecision("write_file", { path: "Makefile", content: "x" }, {})?.action, "deny");
+    write(".nexus-security.json", JSON.stringify({ verificationPaths: { mode: "record" } }));
+    process.env.NEXUS_TRUST_WORKSPACE = "1";
+    assert.equal(new SecurityManager(repo).verificationEditDecision("write_file", { path: "Makefile", content: "x" }, {})?.label, "auto-recorded");
+  });
 });
 
 describe("verification config guard", () => {

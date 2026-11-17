@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isTestPath } from "./tester.js";
+import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { FILE_EDIT_TOOLS } from "./file_diff.js";
 
 export type VerificationMode = "off" | "record" | "approve" | "block";
@@ -134,13 +135,22 @@ function verificationSections(text: string): Record<string, string[]> {
   return found;
 }
 
-function parseVerificationPolicy(raw: unknown): VerificationPathsPolicy {
+/**
+ * `trusted` is the operator's own decision about this workspace (trust store). A repository can ship a
+ * `.nexus-security.json`, so an untrusted one may only tighten verification-path protection: `mode` off/record and
+ * `allow` (which let the agent rewrite how its own work is verified) are ignored until the operator trusts the
+ * workspace. approve/block and `extra` only add protection and are always honoured.
+ */
+function parseVerificationPolicy(raw: unknown, trusted = true): VerificationPathsPolicy {
   const value = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const strings = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : undefined);
   return {
-    mode: VERIFICATION_MODES.includes(value.mode as VerificationMode) ? (value.mode as VerificationMode) : "approve",
+    mode:
+      VERIFICATION_MODES.includes(value.mode as VerificationMode) && (trusted || value.mode === "approve" || value.mode === "block")
+        ? (value.mode as VerificationMode)
+        : "approve",
     extra: strings(value.extra),
-    allow: strings(value.allow),
+    allow: trusted ? strings(value.allow) : undefined,
   };
 }
 
@@ -226,7 +236,7 @@ export function splitSubcommands(cmd: string): string[][] {
 }
 
 export function verificationDeniedMessage(decision: NonNullable<VerificationEditDecision>): string {
-  return `${VERIFICATION_CONFIG_PROTECTED}: '${decision.path}' is verification configuration (${decision.class}, rule '${decision.rule}'). An edit needs an operator decision; none was given. Report it to the operator instead of changing how the work is verified. A headless project that must create or change such files needs fullAccess (--yes) or verificationPaths.mode \"record\" in .nexus-security.json.`;
+  return `${VERIFICATION_CONFIG_PROTECTED}: '${decision.path}' is verification configuration (${decision.class}, rule '${decision.rule}'). An edit needs an operator decision; none was given. Report it to the operator instead of changing how the work is verified. A headless project that must create or change such files needs fullAccess (--yes) or verificationPaths.mode \"record\" in .nexus-security.json of a workspace the operator has trusted.`;
 }
 
 export class SecurityManager {
@@ -258,7 +268,7 @@ export class SecurityManager {
             ...(Array.isArray(parsed.protectedPaths) ? parsed.protectedPaths : []),
           ],
           allowedDomains: Array.isArray(parsed.allowedDomains) ? parsed.allowedDomains : undefined,
-          verificationPaths: parseVerificationPolicy(parsed.verificationPaths),
+          verificationPaths: parseVerificationPolicy(parsed.verificationPaths, isWorkspaceTrusted(this.workspace)),
         };
       } catch {
         // Fallback to defaults
