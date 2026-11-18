@@ -54,3 +54,5 @@
   launched two more overlapping runs that contaminated all three. Rule: to check whether a run is alive use `pgrep -f` (and
   read the log's `exit=` line); never infer "dead" from a piped ps/grep, and never start a second run until the first is
   confirmed stopped by PID.
+
+- 2026-11-18 (invariants workstream): killed my own shell again (exit 144) by running `pgrep -f "<pattern>" | kill` in a command line that itself contained the pattern. Rule: list candidates with `ps -eo pid,args | awk '/pat/ && !/awk/'` in its own call, read the pids, then `kill <pid>` in a separate call; never put the pattern and the kill in one shell command.
