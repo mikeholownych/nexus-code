@@ -48,11 +48,11 @@ Reviewer cannot self-accept and a frozen, invariant-checked `TurnResult`; upgrad
 - **The start record is already fsynced (EI-2, closed: audit premise disproved).** The state store writes temp file, fsync, rename and directory fsync on every write; `cli/test/start_record_durability.test.ts` pins it. Cost on the dev host: about 3 ms per synced write.
 - **Spine hooks `processLifecycle`, `contextAdmission`, `evidenceEmission` stay no-op in production (EI-7, decided 2026-11-17).** They are extension seams for tests and embedders. Receipts reach the operator through the observer and the flight recorder, and context admission is decided in the agent; wiring them would add a second path for the same evidence. Deleting them would change a tested interface for no demonstrated failure. The hooks the agent depends on (`authorityAdmission`, `egressQuarantine`, `candidateMutation`) are installed in production.
 - **Task-state arrays are not normalised on load; the downstream guards stay (EI-7, decided).** Removing a guard needs a proof that no stored shape reaches it; none was found cheaper than the guard.
+- **No document claims a tamper-evident audit log (checked 2026-11-17).** The "immutable" wording in `docs/PHASE2_RECONCILED_REQUIREMENTS.md` is about candidate and invocation identities, which the code keeps stable; it is not a claim of a hash-chained log. Nexus does not have one, and none of its documents should be read as promising it.
 
 ## Known gaps (recorded, not fixed here)
 
 | Gap | Why it stays open | Next step |
 |---|---|---|
-| No hash-chained audit although some documents say "immutable". | Wording and mechanism disagree; no proof either way. | Reword or implement, not both silently. |
 | A server that ignores `tools` is still usable; replies that quote a call as text are re-asked (REQ-AGT-112) but a non-tool server is not flagged. | Partial control exists. | Surface a capability flag from observed behaviour. |
 | Change-cost scenarios are mechanism-level. No live model was run against them, so how often a real model produces the behaviour is unmeasured. | A live run needs the gateway and held-out discipline. | Run through `eval/` when the gateway is available; report real and fixture runs separately. |
