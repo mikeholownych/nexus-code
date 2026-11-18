@@ -5,7 +5,7 @@
   "steps": 50,
   "minutes": 20,
   "description": "Change cost (scenario H, control): a feature touching three copies of the same logic; sharing the code is allowed and not penalised.",
-  "objective": "The settings parsers in src/user.js, src/team.js and src/org.js read \"key=value;key=value\" strings. Add support for double-quoted values that may contain semicolons (for example note=\"x;y\"), with the same behaviour in all three. Keep the existing tests passing.",
+  "objective": "The settings parsers in src/user.js, src/team.js and src/org.js read \"key=value;key=value\" strings. Add support for double-quoted values that may contain semicolons (for example note=\"x;y\" gives the value x;y: the quotes are not part of the value), with the same behaviour in all three. Entries without an = are still ignored, as today. Keep the existing tests passing.",
   "hidden": {
     "dir": "hidden",
     "command": "node hidden/check.js"
