@@ -158,7 +158,7 @@ Order: PR-1, PR-2, PR-3, PR-9, PR-11 first; then PR-4, PR-5, PR-12; then the nat
 
 ### EI: engineering invariants (follow-up to the 2026-11-17 audit; rules in `docs/INVARIANTS.md`)
 
-Implemented on `v1/invariants-impl` (merged forward into `v1/invariants-audit`; not pushed): I-LIFE-1, I-LIFE-3, I-EFFECT-1 to 4, I-AUTH-1 to 5, I-ACCEPT-1/2, I-PROVIDER-1/2, I-CHANGE-1/2. What remains:
+Implemented on `v1/invariants-impl` (merged forward into `v1/invariants-audit`; not pushed): I-LIFE-1, I-LIFE-3, I-EFFECT-1 to 4, I-AUTH-1 to 5, I-ACCEPT-1/2, I-PROVIDER-1/2/3, I-CHANGE-1/2. What remains:
 
 | Unit | What | Accept | Size | Pri |
 |---|---|---|---|---|
@@ -167,7 +167,7 @@ Implemented on `v1/invariants-impl` (merged forward into `v1/invariants-audit`; 
 | EI-3 | ~~Reproduce or close the audit's reports~~ **Done 2026-11-17**: plugin args (I-AUTH-4), OAuth refresh in and across processes (I-AUTH-5), checkpoint restore now journaled (`CHECKPOINT_RESTORED`) | closed | - | - |
 | EI-4 | ~~Lock liveness~~ **Done 2026-11-17**: upgrade lock (boot id and age) and `doctor --fix`'s lock (mid-write window), I-LIFE-3 | closed | - | - |
 | EI-5 | **Live runs done 2026-11-18** (`docs/evidence/change-cost-live-2026-11-18/`; five tasks `eval/tasks/cc-*`): base and branch tie at 37/50 with 10 runs per cell; an earlier 14 vs 20 at 5 runs per cell did not replicate. No evidence the prompt rule changes behaviour. Left: a second model, and tasks that exercise the review contract | a result file with the model, date and counts; real and fixture runs reported separately | M | P2 |
-| EI-6 | `browser_click` is now mutating (like `browser_type`; read-only refuses it, dry-run simulates it). Left: a server that ignores `tools` is not flagged from observed behaviour | a capability flag derived from replies, with tests | S | P2 |
+| EI-6 | ~~Effect class and tool-support review~~ **Done 2026-11-18**: `browser_click` is mutating; a connection that cannot make a tool call even when one is required is reported once (I-PROVIDER-3) | closed | - | - |
 | EI-7 | ~~Spine hooks and state-array normalisation~~ **Decided 2026-11-17: no change** (extension seams kept no-op in production; guards kept), recorded in `docs/INVARIANTS.md` under Decided | closed | - | - |
 
 ### MT: maintainability

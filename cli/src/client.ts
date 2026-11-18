@@ -1731,7 +1731,7 @@ export class LocalLlmClient {
     this.emitDiagnostic("error", pc.dim(`[nexus] ${this.conn.label} answered a tool request with the call as text; telling it so and asking again.`));
     const noted = await ask("auto");
     if (!noted) return finish(response);
-    if (noted.tool_calls?.length) return finish({ ...noted, toolCallSource: "feedback" });
+    if (noted.tool_calls?.length) { this.observedToolCalls = "native"; return finish({ ...noted, toolCallSource: "feedback" }); }
     if (!isContentCallReply(noted, tools, messages)) {
       if (typeof noted.content !== "string" || !noted.content.trim()) return finish(response);
       onToken?.(`\n\n${noted.content}`);
@@ -1745,7 +1745,20 @@ export class LocalLlmClient {
     }
     this.emitDiagnostic("error", pc.dim(`[nexus] ${this.conn.label} wrote the call as text again; asking once more with tool_choice=required.`));
     const forced = await ask("required");
-    return finish(forced?.tool_calls?.length ? { ...forced, toolCallSource: "required" } : response);
+    if (forced?.tool_calls?.length) { this.observedToolCalls = "native"; return finish({ ...forced, toolCallSource: "required" }); }
+    // Asked three ways and still no native call: this connection demonstrably does not make tool calls. Its text is
+    // never executed, so the turn cannot act; say so once instead of leaving a silently tool-less session (I-PROVIDER-3).
+    if (forced && this.observedToolCalls !== "text_only") {
+      this.observedToolCalls = "text_only";
+      this.emitDiagnostic("warn", pc.yellow(`[nexus] ${this.conn.label} (${this.model}) did not make a tool call even when one was required; it writes calls as text, which Nexus does not run. Use a model or server with tool-call support.`));
+    }
+    return finish(response);
+  }
+
+  /** What this connection has shown about tool calls: "native" once any reply carried one, "text_only" after a forced request still wrote the call as text. */
+  private observedToolCalls: "unknown" | "native" | "text_only" = "unknown";
+  public getObservedToolCalls(): "unknown" | "native" | "text_only" {
+    return this.observedToolCalls;
   }
 
   private async chatCompletionOnce(messages: ChatMessage[], tools: ToolDefinition[], requestId: string, signal?: AbortSignal, toolChoice: "auto" | "required" = "auto"): Promise<ChatMessage> {
