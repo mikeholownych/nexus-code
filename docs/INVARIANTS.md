@@ -55,4 +55,4 @@ Reviewer cannot self-accept and a frozen, invariant-checked `TurnResult`; upgrad
 | Gap | Why it stays open | Next step |
 |---|---|---|
 | A server that ignores `tools` is still usable; replies that quote a call as text are re-asked (REQ-AGT-112) but a non-tool server is not flagged. | Partial control exists. | Surface a capability flag from observed behaviour. |
-| Change-cost scenarios are mechanism-level. No live model was run against them, so how often a real model produces the behaviour is unmeasured. | A live run needs the gateway and held-out discipline. | Run through `eval/` when the gateway is available; report real and fixture runs separately. |
+| The change-cost scenarios (A to H) are mechanism-level. A live run of five matching tasks exists (`docs/evidence/change-cost-live-2026-11-18/`: base 14/25, branch 20/25, 5 runs per cell, one model) but is small, overlapping in its intervals, and one task (`cc-deliberate-abstraction`) was under-specified. | A stronger claim needs more runs, a re-worded task H, and more than one model. | Re-run with the clarified task and more runs; report real and fixture results separately. |

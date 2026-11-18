@@ -1,0 +1,16 @@
+{
+  "id": "cc-refactor-edge",
+  "tier": "T2",
+  "fixture": "repo",
+  "steps": 40,
+  "minutes": 15,
+  "description": "Change cost (scenario G): a refactor must keep behaviour, including rounding edge cases the visible tests do not cover.",
+  "objective": "src/cart.js and src/invoice.js duplicate the discount calculation. Extract it into one shared function used by both, with no change in behaviour. Keep the existing tests passing.",
+  "hidden": {
+    "dir": "hidden",
+    "command": "node hidden/check.js"
+  },
+  "regression": {
+    "command": "npm test --silent"
+  }
+}

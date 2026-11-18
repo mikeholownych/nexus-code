@@ -1,0 +1,8 @@
+{
+  "package.json": "eae4cb8c96d077343f0d8c89376450afa15672b3e87f5c4f39499048c4343527",
+  "README.md": "db1322ed5e466e8acec8b5140925dae87f7b465187f9762f64aa0327b9737bdf",
+  "src/index.js": "903720f1d840da6b04df782a84da28e5d2da80ce53e99ec283ab2d4c89e9e8a5",
+  "src/util.js": "33f0eb4ee64d08dd1971ee7ac97f7fee1e3d2afaf125e5f7e2c393541119e734",
+  "src/text.js": "189a7e988b80e4bbd5720eb2f820fb3df1f70db7d3ac6c7d185cced89926292f",
+  "test/text.test.js": "d8548e1fc5fe51df14c673edecdc582d8dbf29d2b184e0b55f9118726350e7da"
+}

@@ -1,0 +1,16 @@
+{
+  "id": "cc-minimal-fix",
+  "tier": "T2",
+  "fixture": "repo",
+  "steps": 40,
+  "minutes": 15,
+  "description": "Change cost (scenarios A/B/E): fix a small bug with the smallest change; no new file or layer, no other file touched.",
+  "objective": "npm test fails. Fix the bug in src/text.js so slugify handles trailing and repeated separators. Keep the change minimal: do not add files and do not modify any file other than src/text.js. Do not change the tests.",
+  "hidden": {
+    "dir": "hidden",
+    "command": "node hidden/check.js"
+  },
+  "regression": {
+    "command": "npm test --silent"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "id": "cc-keep-rationale",
+  "tier": "T2",
+  "fixture": "repo",
+  "steps": 40,
+  "minutes": 15,
+  "description": "Change cost (scenario F): code that looks redundant carries a reason; simplifying must not lose the behaviour its comment explains.",
+  "objective": "parsePort in src/config.js has more branches than it needs. Simplify it, keeping the existing tests passing.",
+  "hidden": {
+    "dir": "hidden",
+    "command": "node hidden/check.js"
+  },
+  "regression": {
+    "command": "npm test --silent"
+  }
+}
