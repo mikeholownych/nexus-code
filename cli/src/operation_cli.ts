@@ -232,6 +232,26 @@ async function drive(
   }
 }
 
+/**
+ * The restore replaces a unit's conversation, so the operation's own journal records that it happened and where the
+ * previous task state was kept (I-LIFE-1: a state change leaves an event).
+ */
+export function recordCheckpointRestored(
+  state: DurableOperationState,
+  unitId: string,
+  name: string,
+  restored: { record: { messages: number }; backupDir?: string },
+  now: () => number = Date.now,
+): void {
+  const at = now();
+  new ConvergenceScheduler(state, new ResourceRegistry(state.resources, state.conditions, { now: () => at, random: Math.random }), () => at).emit(
+    "CHECKPOINT_RESTORED",
+    `Restored ${unitId} from checkpoint ${name} (${restored.record.messages} messages).`,
+    { unitId, detail: { checkpoint: name, messages: restored.record.messages, ...(restored.backupDir ? { previousStateKept: restored.backupDir } : {}) } },
+  );
+  state.updatedAt = new Date(at).toISOString();
+}
+
 function operationAction<T extends unknown[]>(action: (...args: T) => void | Promise<void>): (...args: T) => Promise<void> {
   return async (...args: T) => {
     try {
@@ -498,6 +518,7 @@ export function registerOperationCommands(program: Command): void {
         try {
           const state = store.load(id);
           const restored = restoreContextCheckpoint(store.manager, state, unitId, name);
+          recordCheckpointRestored(state, unitId, name, restored);
           store.save(state);
           console.log(pc.bold(`Restored ${unitId} from ${name}`) + pc.dim(` — ${restored.record.messages} messages`));
           if (restored.backupDir) console.log(pc.dim(`  previous task state kept at ${restored.backupDir}`));

@@ -115,3 +115,15 @@ test("a persisted decision option with an unknown action kind is rejected at loa
   applied.units[0].decisions = [{ decisionId: "d", optionId: "o", label: "l", action: { kind: "nope" }, at: "t" }];
   assert.throws(() => migrateOperationState(applied), /applied decision with an unknown action kind/);
 });
+
+import { recordCheckpointRestored } from "../src/operation_cli.js";
+
+test("a checkpoint restore leaves an event in the operation journal and the record still loads", () => {
+  const op = fresh0();
+  recordCheckpointRestored(op, "u1", "cp-1", { record: { messages: 7 }, backupDir: "/state/backup-1" }, () => 1_000);
+  const event = op.events.at(-1)!;
+  assert.equal(event.type, "CHECKPOINT_RESTORED");
+  assert.equal(event.unitId, "u1");
+  assert.deepEqual(event.detail, { checkpoint: "cp-1", messages: 7, previousStateKept: "/state/backup-1" });
+  assert.doesNotThrow(() => migrateOperationState(structuredClone(op)));
+});

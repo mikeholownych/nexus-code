@@ -1503,7 +1503,9 @@ export async function runRepairs(report: DoctorReport, options: RepairOptions): 
  * that no longer exists is taken over. Returns the lock's identity (for a verified removal), or undefined when a live
  * process holds it.
  */
-function acquireLock(home: string, lock: string): Identity | undefined {
+const DOCTOR_LOCK_WRITE_WINDOW_MS = 5_000;
+
+export function acquireLock(home: string, lock: string): Identity | undefined {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       return writeExclusiveVerified(home, lock, String(process.pid));
@@ -1518,6 +1520,12 @@ function acquireLock(home: string, lock: string): Identity | undefined {
         }
       } catch {}
       if (alive) return undefined;
+      // The writer creates the file and then writes its pid: an empty or unreadable pid on a recent file is a live
+      // writer mid-write, not a stale lock. Only a file older than the write window is taken over (I-LIFE-3).
+      if (!(pid > 0)) {
+        const age = Date.now() - (fs.lstatSync(lock, { throwIfNoEntry: false })?.mtimeMs ?? 0);
+        if (age < DOCTOR_LOCK_WRITE_WINDOW_MS) return undefined;
+      }
       const stale = identityOf(lock);
       if (stale) unlinkVerified(home, lock, stale);
     }

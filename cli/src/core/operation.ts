@@ -229,7 +229,8 @@ export type OperationEventType =
   | "OPERATION_MESSAGE"
   | "OPERATION_MESSAGE_DROPPED"
   | "WORK_INTEGRATED"
-  | "WORKTREE_RETAINED";
+  | "WORKTREE_RETAINED"
+  | "CHECKPOINT_RESTORED";
 
 export interface OperationEvent {
   type: OperationEventType;
