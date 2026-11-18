@@ -10,7 +10,7 @@
   "caFile": "~/.config/nexus/t5820-gateway-ca.crt",
   "limits": {
     "context": 65536,
-    "output": 8192
+    "output": 12288
   },
   "runs": 5,
   "args": [
