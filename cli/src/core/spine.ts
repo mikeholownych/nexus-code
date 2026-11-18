@@ -184,6 +184,13 @@ export interface SpineOptions {
   hooks?: SpineHooks;
 }
 
+/**
+ * Production leaves `processLifecycle`, `contextAdmission` and `evidenceEmission` as these no-ops on purpose: they are
+ * extension seams that tests and embedders replace (see spine.test.ts). Receipts reach the operator through the
+ * observer and the flight recorder, and context admission is decided in the agent before a request, so wiring these
+ * here would be a second path for the same evidence. `authorityAdmission`, `egressQuarantine` and `candidateMutation`
+ * are the ones the agent installs. (docs/INVARIANTS.md, "Decided".)
+ */
 export const DEFAULT_SPINE_HOOKS: Required<SpineHooks> = {
   authorityAdmission: async () => ({ admitted: true }),
   resourceConfinement: async () => ({ confined: true }),

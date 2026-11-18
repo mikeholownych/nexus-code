@@ -46,14 +46,13 @@ Reviewer cannot self-accept and a frozen, invariant-checked `TurnResult`; upgrad
 - **Intent-record write failure stays fail-open, by decision (2026-11-17, resolving EI-1).** When the write-ahead record of a call cannot be written, the call still runs, because refusing every tool on a full or failing disk would stop all work while the workspace is still writable. It is never silent: a notice is emitted, the turn result carries `persistence.durable = false` with the failure text, and an operation unit whose turn is not durable is failed for the operator (`operation_runner_execution.ts`, "persistence failure"), so a degraded record cannot be accepted as a clean result. Pinned by `cli/test/durable_continuity.test.ts` ("durable-write failures ... are reported through reportPersistenceFailure"). Revisit only if a run must be provably recoverable after every call; that is a different mode, not a silent default.
 
 - **The start record is already fsynced (EI-2, closed: audit premise disproved).** The state store writes temp file, fsync, rename and directory fsync on every write; `cli/test/start_record_durability.test.ts` pins it. Cost on the dev host: about 3 ms per synced write.
+- **Spine hooks `processLifecycle`, `contextAdmission`, `evidenceEmission` stay no-op in production (EI-7, decided 2026-11-17).** They are extension seams for tests and embedders. Receipts reach the operator through the observer and the flight recorder, and context admission is decided in the agent; wiring them would add a second path for the same evidence. Deleting them would change a tested interface for no demonstrated failure. The hooks the agent depends on (`authorityAdmission`, `egressQuarantine`, `candidateMutation`) are installed in production.
+- **Task-state arrays are not normalised on load; the downstream guards stay (EI-7, decided).** Removing a guard needs a proof that no stored shape reaches it; none was found cheaper than the guard.
 
 ## Known gaps (recorded, not fixed here)
 
 | Gap | Why it stays open | Next step |
 |---|---|---|
-
 | No hash-chained audit although some documents say "immutable". | Wording and mechanism disagree; no proof either way. | Reword or implement, not both silently. |
 | A server that ignores `tools` is still usable; replies that quote a call as text are re-asked (REQ-AGT-112) but a non-tool server is not flagged. | Partial control exists. | Surface a capability flag from observed behaviour. |
-| 
-| spine hooks (`processLifecycle`, `contextAdmission`, `evidenceEmission`) default to no-ops in production; task-state arrays are not normalised on load, so some downstream guards stay. | Debt, not a demonstrated failure. | Separate changes with their own tests (EI-4, EI-7). |
 | Change-cost scenarios are mechanism-level. No live model was run against them, so how often a real model produces the behaviour is unmeasured. | A live run needs the gateway and held-out discipline. | Run through `eval/` when the gateway is available; report real and fixture runs separately. |

@@ -168,7 +168,7 @@ Implemented on `v1/invariants-impl` (merged forward into `v1/invariants-audit`; 
 | EI-4 | ~~Lock liveness~~ **Done 2026-11-17**: upgrade lock (boot id and age) and `doctor --fix`'s lock (mid-write window), I-LIFE-3 | closed | - | - |
 | EI-5 | Run the change-cost scenarios (A to H) against a live model through `eval/`, real and fixture results reported separately | a result file with the model, date and counts; no claim from the mechanism-level scenarios alone | M | P1 |
 | EI-6 | `browser_click` is now mutating (like `browser_type`; read-only refuses it, dry-run simulates it). Left: a server that ignores `tools` is not flagged from observed behaviour | a capability flag derived from replies, with tests | S | P2 |
-| EI-7 | Wire the spine production hooks (`processLifecycle`, `contextAdmission`, `evidenceEmission` default to no-ops) or delete them; normalise task-state arrays on load and drop the guards that become redundant | no hook that is declared but unwired | M | P2 |
+| EI-7 | ~~Spine hooks and state-array normalisation~~ **Decided 2026-11-17: no change** (extension seams kept no-op in production; guards kept), recorded in `docs/INVARIANTS.md` under Decided | closed | - | - |
 
 ### MT: maintainability
 
