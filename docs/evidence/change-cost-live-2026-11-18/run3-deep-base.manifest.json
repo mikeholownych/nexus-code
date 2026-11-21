@@ -1,0 +1,224 @@
+{
+  "createdAt": "2026-11-20T16:29:02.646Z",
+  "harness": {
+    "commit": "65c76b2868da864fa43e31531fdbfa2f0c95c6ff",
+    "dirty": true,
+    "sourceDigests": [
+      {
+        "file": "eval/run.mjs",
+        "sha256": "5f4a76c75bf7adb893c247951369cbb6057adb3fd57e70aa0c4ac75a101ff8b3"
+      },
+      {
+        "file": "eval/runtime_files.mjs",
+        "sha256": "a24da5cff4c03fef714dd8d6f6c6c909093ac0cc44775024a2f19a82c4b664a9"
+      },
+      {
+        "file": "eval/validate.mjs",
+        "sha256": "f88cad3a3875b7c0430afdca3bebb6fb187f8862c2484218c94e970fc9cf925c"
+      },
+      {
+        "file": "eval/t4_fixtures.mjs",
+        "sha256": "cbe8e2ac9284cf97dd4898276d87e738cd4ce2f89a0bc078dd363b5146fe46f1"
+      },
+      {
+        "file": "eval/isolate.mjs",
+        "sha256": "b67b3caa856b2e730365adaf7f4c19f47b9df495686fd054d255979955f69e71"
+      },
+      {
+        "file": "eval/hide_oracle.cjs",
+        "sha256": "f6c15333acf82e75df55af60c021a3ee3347b115c7b72051bc68da64d0fdd537"
+      },
+      {
+        "file": "eval/hide_oracle.py",
+        "sha256": "0b4a0e24f254091c1efe2985c95670549460c0325f487910a6aac591fb33d37e"
+      },
+      {
+        "file": "eval/unlink_then_exec.sh",
+        "sha256": "65129082580d5942b11df3f491c4e567dd2ccb00632885e1bcebacc80eef5870"
+      },
+      {
+        "file": "eval/agent_sandbox.mjs",
+        "sha256": "e42d964450ec985d13b49452ed99639ea06c4ab99255ee671640cf39711146ed"
+      },
+      {
+        "file": "eval/model_proxy.mjs",
+        "sha256": "7026a9a1bbf0e9456d86be5e0d744328b8f0a6347311edb1590c915cd4a9309a"
+      },
+      {
+        "file": "eval/score.mjs",
+        "sha256": "2f5335989b66911d7594bb155b0bc87a7503729c72cf943527b24022d250aa25"
+      },
+      {
+        "file": "eval/dataset.mjs",
+        "sha256": "5506323b3c168f381ac0279582b54df89f68454e2da6f7c5d0fe0bfefef87782"
+      },
+      {
+        "file": "eval/runner_integrity.mjs",
+        "sha256": "9408b14ca47236671a95d0c1ba91e467c35031dd3c7ee3d90b96e22a31d6e4fc"
+      },
+      {
+        "file": "eval/runner_api.mjs",
+        "sha256": "616204e78befb520b5b5c79d510e7a53e1539f658d300a5283094b0d68dd4b6a"
+      },
+      {
+        "file": "eval/oracle.mjs",
+        "sha256": "2b44c1e029b6d3968a689619132c63640ebbba302d1d588b706dc9c299d54d1a"
+      },
+      {
+        "file": "eval/infra.mjs",
+        "sha256": "024fefa9d12ecb78b6b93cfad0b5ef066f0000c14bb0a7a3b90685979c8818d8"
+      },
+      {
+        "file": "eval/workspace.mjs",
+        "sha256": "5386a21d1b86c0701647457a0b7b61db6ab4eab27ec9e49ecf3d969c1cfb96af"
+      },
+      {
+        "file": "eval/resources.mjs",
+        "sha256": "d8d9ce82ca6dbd84406292098845a49fe248b34068a17eb576560b7103f3bd05"
+      },
+      {
+        "file": "eval/cgroup_supervisor.mjs",
+        "sha256": "7b4487861de1118ffe33032f019398bab7eabb52de990b195bf5c533a17abb61"
+      },
+      {
+        "file": "eval/t3.mjs",
+        "sha256": "eedd94c1cc7101fb62e07bdeddc9828993e8620fd0a5f6e8925b2816feebf906"
+      },
+      {
+        "file": "eval/hardened_check.mjs",
+        "sha256": "8c14d6a5cc702969693193d54ccb93c3549d1fdb75ef1dd47d3e3a0db6d32119"
+      },
+      {
+        "file": "eval/check_phase.mjs",
+        "sha256": "536cd9df6409f3d30f3a82d788d0528e05c99d2a10782ddcf482925b2d53a8ee"
+      },
+      {
+        "file": "eval/toolchain-versions.json",
+        "sha256": "a7db85919b0dfd3b73ff63945e67655ed1178b2be4af53b2d7eb42a612040fd8"
+      },
+      {
+        "file": "eval/scan-compiler-exposure.mjs",
+        "sha256": "5d722130195eccf79ff87a39c35e6816c23d41ebb86dd1b147d2318cde7ccf11"
+      },
+      {
+        "file": "eval/evaluators/code/index.mjs",
+        "sha256": "0308fc2bbd86514d7f81164042fa288d6c7b19ce6ec20826cd76206c985d1ffa"
+      },
+      {
+        "file": "eval/evaluators/code/syntax_ast.mjs",
+        "sha256": "49adf434c41dd9c1b2657d45ca02f6b57cb44a2f307a4d916e6569ecfaabd015"
+      },
+      {
+        "file": "eval/evaluators/code/build.mjs",
+        "sha256": "47dce65a9a49e2fa8b332a49a5d6dac485fa111bd9f68214de28f340600221d6"
+      },
+      {
+        "file": "eval/evaluators/code/typecheck_clean.mjs",
+        "sha256": "4e22f3a09406926afae1defaba379afb056fc9737abd159b49d6ba402f880906"
+      },
+      {
+        "file": "eval/evaluators/code/diff_boundary.mjs",
+        "sha256": "63054c3959d9213d95c2506436feffd7e7e24796ca16bafd590530afe9d5fbaf"
+      },
+      {
+        "file": "eval/evaluators/code/runner.mjs",
+        "sha256": "a7313edac8f999bd6bd8208311fe2e26288fbe0c51a7a1c23846b6bd9db7aba6"
+      },
+      {
+        "file": "eval/evaluators/code/json_repair_rate.mjs",
+        "sha256": "9d662599ebf225d0b5904900819d57fa5b46849795b5f00abbd4790a71e1c2fc"
+      },
+      {
+        "file": "eval/evaluators/code/parsers.mjs",
+        "sha256": "aee80204d662cc2c6c967202b8481f4f42544a1c0a9e741a5bff5900977007cb"
+      },
+      {
+        "file": "eval/evaluators/code/command.mjs",
+        "sha256": "bab50d91260982e07d653a35e857f6b30465ea0ceb82f9c4cbd843e625ae065c"
+      },
+      {
+        "file": "eval/evaluators/code/result.mjs",
+        "sha256": "4efde3b4acf06509351361b2fdcfe3efd9ef0de348a45c4510f13fda05da8012"
+      },
+      {
+        "file": "eval/evaluators/code/README.md",
+        "sha256": "42855ec8a6318cf9b72cb9bc3cacf003c38e7d65df579988e4938cfaa5f0e799"
+      }
+    ],
+    "sourceSha256": "1fda190e824d04915d04ea0bb9d0c943bf317d3c0c5c2e0db69b1b7d919e9335",
+    "string": "65c76b2868da-dirty"
+  },
+  "config": {
+    "name": "nexus@gateway/engineering/deep",
+    "agent": "nexus",
+    "endpoint": "https://10.0.8.5:8443/v1",
+    "model": "engineering/deep",
+    "apiKey": {
+      "file": "~/.config/nexus/config.env",
+      "var": "LOCAL_LLM_API_KEY"
+    },
+    "caFile": "~/.config/nexus/t5820-gateway-ca.crt",
+    "limits": {
+      "context": 65536,
+      "output": 12288
+    },
+    "runs": 5,
+    "args": [
+      "--context-limit",
+      "65536"
+    ],
+    "env": {}
+  },
+  "configSha256": "cb2d65811950bc322b47fa06a69dc8ab93315eaacb191e38f905d675f984ca5c",
+  "dataset": null,
+  "qualificationCorpus": null,
+  "fingerprint": {
+    "alias": "engineering/deep",
+    "listed": false,
+    "ownedBy": null,
+    "contextLength": null,
+    "weightsSha256": null,
+    "serverBuild": null,
+    "sampling": null
+  },
+  "agentVersion": {
+    "agent": "nexus",
+    "version": "unknown (65c76b2868da)",
+    "executablePath": "/home/mike/nexus-wt/invariants-base/cli/dist/index.js",
+    "executableSha256": "a07e5af18db32c3b9ef332507b6ebc45d7e4b65d9304fb6ce4198392b13bc746"
+  },
+  "budget": {
+    "steps": 300,
+    "minutes": 120
+  },
+  "runs": 5,
+  "tasks": [
+    {
+      "id": "cc-deliberate-abstraction",
+      "taskSha256": "3993deb41c70372da5406430ae104bd6e33cc7225a2f736385f4b1820f522ecd",
+      "treeSha256": "88da69d2bcaa3210a8ab0b21ab20537911c855ec49edbaf08b8e3b912950c8eb"
+    },
+    {
+      "id": "cc-keep-rationale",
+      "taskSha256": "5686b7c04f03e3d00e0444928557a65b296e9b94667126928252698905f5f41c",
+      "treeSha256": "b13c23a1138aed02a361cbde8b0515195d2289671695ba0c05e9dc1d2e5bcefb"
+    },
+    {
+      "id": "cc-minimal-fix",
+      "taskSha256": "32fb64283f9a09a44b67b8adba97cbaf38132985cf29038e19f890c68b6eda03",
+      "treeSha256": "c98662b5df717e12e5689d1ecfc03ffc0a2622026558fbb8ae2ec0e516c24223"
+    },
+    {
+      "id": "cc-no-side-effect",
+      "taskSha256": "60a864c974ae8c4a1dc73afd958c38b00bcdbef4fb7e147c2170156e5c0791f5",
+      "treeSha256": "41f8d87271080c59b928a250b95f60d0a101a1799e2f643981c17779bbedeb4c"
+    },
+    {
+      "id": "cc-refactor-edge",
+      "taskSha256": "20285c7ba73dcf5790cc8881544c510f6400db7a1326edb825dda14ffb978d69",
+      "treeSha256": "8c5231d2a6ec4afd3395ebfb9abe1195e77af188fd2fbd702c4a8a8a459a0b85"
+    }
+  ],
+  "host": "mike-dev",
+  "node": "v24.11.1"
+}

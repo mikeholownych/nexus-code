@@ -1,4 +1,4 @@
-# Change-cost live runs, 2026-11-18 (second-model attempt 2026-11-20)
+# Change-cost live runs, 2026-11-18 (second model 2026-11-20)
 
 What this is: five small tasks (`eval/tasks/cc-*`) that each target a change-cost failure from the follow-up assignment, run
 against the live gateway model with the **branch build** (`v1/invariants-impl`) and the **base build** (`65c76b28`), same
@@ -39,12 +39,11 @@ entries without `=` are still ignored). No crashes, no harness errors, no contam
 - An invalid first base attempt is excluded: its worktree had no built Rust core, every tool call failed ("Rust core RPC daemon
   is disconnected") and it scored 5/25 for infrastructure reasons. The valid runs used the same core binary for both builds
   (`core/` is unchanged by the branch).
-- **Second model: attempted 2026-11-20, not feasible.** The gateway serves two models: `engineering/b0` (the ids `engineering/lead`,
-  `engineering/lead-reasoning` and `engineering/interactive` all answer as `engineering/b0`) and `engineering/deep`. One
-  `engineering/deep` run of the simplest task (`cc-no-side-effect`, five steps) passed but took 654 s
-  (`deep-smoke-b8e218f3.results.jsonl`); a 16-token reply took 10 to 38 s. The other tasks need 11 to 20 steps and have 15 to
-  20 minute budgets, so a full run would mostly record timeouts rather than behaviour. No second-model comparison was made;
-  `eval/configs/pilot-nexus-deep.json` is kept (output limit 12288, the model's advertised value) for when the model is faster.
+- **Second model: no comparison completed.** A prior `engineering/deep` smoke attempt ran the simplest task, `cc-no-side-effect`, in
+  654 seconds; its 16-token reply took 10 to 38 seconds. The remaining tasks need 11 to 20 steps with 15 to 20 minute budgets,
+  so the attempt did not provide a useful comparison. The raw smoke result is omitted from this evidence package; these timings
+  are recorded from the prior run and have not been independently reproduced. No live model-efficacy claim follows from them.
+  Paid inference or benchmark services are out of scope for v1.2.x and future work unless capacity is donated.
 - Not tested: tasks that drive the reviewer (where the review contract could matter).
 
 Reproduce: build `cli/` in a worktree with the Rust core present, then
