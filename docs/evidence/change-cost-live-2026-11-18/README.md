@@ -39,11 +39,11 @@ entries without `=` are still ignored). No crashes, no harness errors, no contam
 - An invalid first base attempt is excluded: its worktree had no built Rust core, every tool call failed ("Rust core RPC daemon
   is disconnected") and it scored 5/25 for infrastructure reasons. The valid runs used the same core binary for both builds
   (`core/` is unchanged by the branch).
-- **Second model: no comparison completed.** A prior `engineering/deep` smoke attempt ran the simplest task, `cc-no-side-effect`, in
-  654 seconds; its 16-token reply took 10 to 38 seconds. The remaining tasks need 11 to 20 steps with 15 to 20 minute budgets,
-  so the attempt did not provide a useful comparison. The raw smoke result is omitted from this evidence package; these timings
-  are recorded from the prior run and have not been independently reproduced. No live model-efficacy claim follows from them.
-  Paid inference or benchmark services are out of scope for v1.2.x and future work unless capacity is donated.
+- **Second model (`engineering/deep`):** Run 3 completed on 2026-11-21 with 5 runs per cell. Base and branch each scored 25/25,
+  at the ceiling. The earlier smoke attempt took 654 seconds on the simplest task; the later run supersedes its conclusion that
+  a full comparison was infeasible. A ceiling result cannot establish a relative model or prompt effect. See
+  `run3-deep-base.*` and `run3-deep-branch.*` for the result rows and manifests. Paid inference or benchmark services are out of
+  scope for v1.2.x and future work unless capacity is donated.
 - Not tested: tasks that drive the reviewer (where the review contract could matter).
 
 Reproduce: build `cli/` in a worktree with the Rust core present, then
