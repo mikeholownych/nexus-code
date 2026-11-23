@@ -76,7 +76,7 @@ XERJ retrieval on `nexus-cli` located the existing context admission/token-accou
 
 ## Verification evidence
 
-Implementation worktree: `codex/context-maturity-v130`. The feature branch began from `origin/release/v1.3.0` at `ab7af749b9dd2b6547bd265142d946848d938856` and was rebased after PR #739 onto `cebb31ac62752e8b1260f35cd5f19e507e8db7eb`; changes remain local, with no push or PR publication.
+Implementation worktree: `codex/context-maturity-v130`. The feature branch began from `origin/release/v1.3.0` at `ab7af749b9dd2b6547bd265142d946848d938856`, was rebased after PR #739 onto `cebb31ac62752e8b1260f35cd5f19e507e8db7eb`, and was rebased after PR #742 onto `a57c6c24`; changes remain local, with no push or PR publication.
 
 | Check | Result | Scope |
 |---|---|---|
@@ -89,13 +89,16 @@ Implementation worktree: `codex/context-maturity-v130`. The feature branch began
 | `node --import tsx --test test/session_export_escaping.test.ts` | 5 passed, 0 failed | Existing export escaping regressions. |
 | `node --import tsx --test test/harness.test.ts` | 90 passed, 0 failed | Agent execution, context budgeting/compaction, provider recovery fixtures, workspace behavior, cancellation, and worktree isolation. This is one test file, not the full repository suite. |
 | `node --import tsx --test test/provider_wire_matrix.test.ts` | 90 passed, 0 failed | Local mock wire fixtures across OpenAI-compatible, Anthropic-compatible, and other adapters; no live inference or provider modification. |
+| `make test` (detached snapshot `48bb93f2`, before runtime build outputs were placed in expected worktree paths) | Failed overall: Rust core 53 passed, TUI 406 passed, CLI 1,796 completed with 117 failures and 2 timeouts; scope fixtures and security gates passed. | The run reported `harness-core is not built`, `cli/dist is not built`, and repeated core RPC handshake failures. This establishes an invalid/incomplete test setup for affected CLI cases, but does not attribute every CLI failure to that setup. |
+| `node --import tsx --test test/turn_semantics.test.ts` (snapshot `48bb93f2`, after `make build` and expected worktree binary placement) | 37 passed, 0 failed | Repeated the full turn-semantics file with the Rust core and CLI build outputs available at the locations used by the CLI test harness. |
+| `node --import tsx --test --test-name-pattern='progressing task runs past 30 steps' test/step_loop.test.ts` (snapshot `48bb93f2`, after runtime build outputs were placed) | 1 passed, 0 failed | Focused rerun of a step-loop case that had failed in the incomplete full-suite setup. |
 | Focused re-audit (`npm run build`; `node --import tsx --test test/context_inventory.test.ts`) | Build passed; 11 passed, 0 failed | Rechecked command inspection against persisted inference manifests and removed the obsolete claim that per-inference capture was unavailable. |
 | Workspace freshness invalidation (`npm run build`; `node --import tsx --test test/context_inventory.test.ts`) | Build passed; 14 passed, 0 failed | Bounded agent candidate identity changes when tracked content changes; changed-state comparison, invalidated repository references, unavailable-state fallback, legacy snapshots, and session persistence are covered. |
 | `git diff --check` | Passed after documentation and implementation changes | Whitespace/error check on the implementation worktree. |
 
-All TypeScript test commands used Node 24.11.1, one file at a time, with isolated `HOME` and `XDG_CONFIG_HOME`. The full repository suite was not run. No inference provider was modified or contacted by this feature.
+All TypeScript test commands used Node 24.11.1, one file at a time, with isolated `HOME` and `XDG_CONFIG_HOME`. `make build` passed in the detached snapshot with an isolated Cargo target directory; its runtime outputs were copied into that snapshot's ignored `core/target/release` directory because the test harness resolves binaries there. The full repository suite was attempted but did not pass, and it was not rerun after correcting the build-output locations. No inference provider was modified or contacted by this feature.
 
-After rebasing onto PR #739, focused checks passed on the rebased source: context inventory 14/14, provider wire matrix 90/90, agent harness 90/90, slash router 39/39, knowledge controls 3/3, session durable fields 4/4, and persistence protection 27/27. The CLI build passed. The full repository suite remains unrun.
+After rebasing onto PR #739, focused checks passed on the rebased source: context inventory 14/14, provider wire matrix 90/90, agent harness 90/90, slash router 39/39, knowledge controls 3/3, session durable fields 4/4, and persistence protection 27/27. The CLI build passed. On snapshot `48bb93f2` (based on `cebb31ac`, before PR #742), the full turn-semantics suite passed 37/37 and the focused long-step case passed 1/1 after the runtime binaries were placed where the CLI resolves them. After rebasing onto PR #742 at `a57c6c24`, exact-current-source checks passed on `b588d970`: CLI build, context inventory 14/14, knowledge controls 3/3, and provider wire matrix 90/90. The aggregate repository suite remains failed/unqualified; the 117 CLI failures were not all triaged individually, and a full-suite run has not been repeated on the current rebased HEAD.
 
 ### Remaining acceptance gaps
 
@@ -103,4 +106,4 @@ After rebasing onto PR #739, focused checks passed on the rebased source: contex
 - No source deadline exists; synchronous source failures and partial outcomes are visible, but this implementation does not guarantee timeout handling.
 - Freshness compares bounded repository candidate fingerprints for saved session inventories, but does not cover ignored environment inputs, tool policy, provider-side context, or individual memory provenance; invalidation latency has not been measured. The candidate scan is bounded by 4,096 manifest entries and 16 MiB of changed content, with Git's configured timeout; failures produce unknown freshness and partial coverage. No retrieval-latency SLO or cache instrumentation exists.
 - Operator-only memory promotion now carries metadata and expiry enforcement, but no held-out task-quality evaluation establishes that durable memories improve results. Existing schema-1 records are migrated additively when a writable load occurs; read-only loads label them in memory without rewriting their files.
-- No independent review or full-suite run has been completed; qualification remains pending.
+- No independent review has been completed. The full-suite attempt failed and its CLI failures have not all been triaged; aggregate qualification remains pending.
