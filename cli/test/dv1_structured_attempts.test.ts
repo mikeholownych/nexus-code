@@ -52,6 +52,16 @@ describe("DV-1 classification", () => {
     assert.equal(priorAttempt(ledger, "make test", same), undefined, "a rerun after the environment is fixed must run");
   });
 
+  test("GNU Make's nested make[1] missing-command failure is ENVIRONMENT even when make exits 2", () => {
+    const output = [
+      "make[1]: nosuchtool-dv1: No such file or directory",
+      "make[1]: *** [Makefile:2: test] Error 127",
+      "make: *** [Makefile:2: test] Error 2",
+    ].join("\n");
+    assert.equal(attemptEvidence(output, 2).classification, "ENVIRONMENT");
+    assert.equal(attemptEvidence(`${output}\nnot ok 1 - a test failed\nℹ tests 1`, 2).classification, "CANDIDATE_FAILED");
+  });
+
   test("a real test failure records exit code, failing test names and a redacted excerpt", () => {
     const out = "not ok 1 - adds numbers\n✖ subtracts numbers (1.2ms)\nAPI_KEY=supersecretvalue123\nuse ghp_abcdefghijklmnopqrstuvwxyz0123456789\n";
     const ev = attemptEvidence(out, 1);
