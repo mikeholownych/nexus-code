@@ -130,7 +130,7 @@ The context inventory previously labeled every skill catalog item `profile` scop
 
 ### Validation update — 2026-11-23, release rebase
 
-After `release/v1.3.0` advanced to `7ed39059`, the implementation branch rebased cleanly. This release update adds workflow/cache CI changes and a workflow parity test; the source feature changes are unchanged. The pre-rebase typecheck result above does not establish exact-rebased-head typecheck or tests. At 2026-11-23 16:11 UTC, the AC-2 claim owner PID and all processes referencing its worktree were absent; its mock gateway had also exited. The claim is still less than 24 hours old, so the repository stale-claim condition is not met. No test was started under that reservation. Exact-rebased-head typecheck and targeted tests remain pending.
+After `release/v1.3.0` advanced to `7ed39059`, the implementation branch rebased cleanly. This release update adds workflow/cache CI changes and a workflow parity test; the source feature changes are unchanged. On detached exact-source snapshot `049a6077`, `npm --prefix cli run typecheck` and `make build` passed with isolated `HOME`, `XDG_CONFIG_HOME`, and `CARGO_TARGET_DIR`; Rust release and CLI builds completed. At 2026-11-23 16:11 UTC, the AC-2 claim owner PID and all processes referencing its worktree were absent; its mock gateway had also exited. The claim was still less than 24 hours old, so it was not broken. The `SUITE` claim was taken after it disappeared. Another process began a sequence of isolated CLI tests before our test reservation; the new skill-scope regression and full `make test` are waiting until that process finishes, to keep tests serial. No test result is inferred from the build.
 
 ## Validation update — 2026-11-23
 
