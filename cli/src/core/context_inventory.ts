@@ -23,6 +23,8 @@ export interface ContextInventoryItem {
   observedAt: string;
   freshness: ContextFreshness;
   freshnessRule?: string;
+  /** Content-free source version marker for comparing current records with saved inventories. */
+  sourceVersion?: string;
   trust: ContextTrust;
   retention: string;
   inclusionReason: string;
@@ -209,6 +211,7 @@ export interface ContextSourceItemInput {
   retrievalMethod: string;
   freshness?: ContextFreshness;
   freshnessRule?: string;
+  sourceVersion?: string;
   sourceRefs?: string[];
 }
 
@@ -275,6 +278,7 @@ export function buildContextInventory(input: ContextInventoryInput): ContextInve
         observedAt: capturedAt,
         freshness,
         ...(item.freshnessRule ? { freshnessRule: metadataText(item.freshnessRule) } : {}),
+        ...(item.sourceVersion ? { sourceVersion: metadataText(item.sourceVersion, 200) } : {}),
         trust: item.trust,
         retention: metadataText(item.retention, 120),
         inclusionReason: metadataText(item.inclusionReason),
@@ -551,7 +555,7 @@ export function isContextInventorySnapshot(value: unknown): value is ContextInve
     (snapshot.workspaceState === undefined || (snapshot.workspaceState && Object.keys(snapshot.workspaceState).every((key) => ["fingerprint", "comparison", "invalidatedRepositoryItemIds"].includes(key)) && (snapshot.workspaceState.fingerprint === undefined || /^[a-f0-9]{64}$/.test(snapshot.workspaceState.fingerprint)) && workspaceComparisons.includes(snapshot.workspaceState.comparison) && Array.isArray(snapshot.workspaceState.invalidatedRepositoryItemIds) && snapshot.workspaceState.invalidatedRepositoryItemIds.length <= DEFAULT_MAX_ITEMS && snapshot.workspaceState.invalidatedRepositoryItemIds.every((id) => safeText(id, 80)) && (snapshot.workspaceState.comparison === "unavailable" ? snapshot.workspaceState.fingerprint === undefined && snapshot.workspaceState.invalidatedRepositoryItemIds.length === 0 : Boolean(snapshot.workspaceState.fingerprint)) && (["unchanged", "no_previous_capture"].includes(snapshot.workspaceState.comparison) ? snapshot.workspaceState.invalidatedRepositoryItemIds.length === 0 : true))) &&
     (snapshot.coverage === "complete" || snapshot.coverage === "partial") &&
     Array.isArray(snapshot.coverageGaps) && snapshot.coverageGaps.length <= 100 && snapshot.coverageGaps.every((gap) => safeText(gap)) &&
-    Array.isArray(snapshot.items) && snapshot.items.length <= DEFAULT_MAX_ITEMS && snapshot.items.every((item) => item && safeText(item.id, 80) && safeText(item.sourceType, 80) && safeText(item.sourceLocation) && scopes.includes(item.scope) && safeText(item.observedAt, 80) && freshness.includes(item.freshness) && (item.freshnessRule === undefined || safeText(item.freshnessRule)) && (item.freshness === "unknown" || safeText(item.freshnessRule)) && trust.includes(item.trust) && safeText(item.retention) && safeText(item.inclusionReason) && safeText(item.retrievalMethod, 100) && Number.isFinite(item.estimatedTokens) && item.estimatedTokens >= 0 && (item.sourceRefs === undefined || (Array.isArray(item.sourceRefs) && item.sourceRefs.length <= 100 && item.sourceRefs.every((ref) => safeText(ref, 200))))) &&
+    Array.isArray(snapshot.items) && snapshot.items.length <= DEFAULT_MAX_ITEMS && snapshot.items.every((item) => item && safeText(item.id, 80) && safeText(item.sourceType, 80) && safeText(item.sourceLocation) && scopes.includes(item.scope) && safeText(item.observedAt, 80) && freshness.includes(item.freshness) && (item.freshnessRule === undefined || safeText(item.freshnessRule)) && (item.freshness === "unknown" || safeText(item.freshnessRule)) && (item.sourceVersion === undefined || safeText(item.sourceVersion, 200)) && trust.includes(item.trust) && safeText(item.retention) && safeText(item.inclusionReason) && safeText(item.retrievalMethod, 100) && Number.isFinite(item.estimatedTokens) && item.estimatedTokens >= 0 && (item.sourceRefs === undefined || (Array.isArray(item.sourceRefs) && item.sourceRefs.length <= 100 && item.sourceRefs.every((ref) => safeText(ref, 200))))) &&
     Array.isArray(snapshot.sourceMeasurements) && snapshot.sourceMeasurements.length <= 100 && snapshot.sourceMeasurements.every((source) => source && safeText(source.source, 100) && ["ok", "partial", "failed"].includes(source.status) && (source.durationMeasured === undefined || typeof source.durationMeasured === "boolean") && (source.outcome === undefined || (source.status === "failed" && ["timed_out", "cancelled"].includes(source.outcome))) && Number.isFinite(source.durationMs) && source.durationMs >= 0 && Number.isFinite(source.itemCount) && source.itemCount >= 0 && Number.isFinite(source.includedItemCount) && source.includedItemCount >= 0 && Number.isFinite(source.omittedItemCount) && source.omittedItemCount >= 0 && Number.isFinite(source.estimatedTokens) && source.estimatedTokens >= 0 && (source.detail === undefined || safeText(source.detail, MAX_SOURCE_DETAIL))) &&
     Boolean(snapshot.metrics && (snapshot.metrics.assemblyDurationMeasured === undefined || typeof snapshot.metrics.assemblyDurationMeasured === "boolean") && Number.isFinite(snapshot.metrics.assemblyDurationMs) && snapshot.metrics.assemblyDurationMs >= 0 && Number.isFinite(snapshot.metrics.estimatedTokens) && snapshot.metrics.estimatedTokens >= 0 && Number.isFinite(snapshot.metrics.includedItems) && snapshot.metrics.includedItems >= 0 && Number.isFinite(snapshot.metrics.omittedItems) && snapshot.metrics.omittedItems >= 0 && snapshot.metrics.tokenSource === "client_estimate" && ["within_budget", "over_budget", "unknown"].includes(snapshot.metrics.budgetStatus) && (snapshot.metrics.contextLimit === undefined || (Number.isFinite(snapshot.metrics.contextLimit) && snapshot.metrics.contextLimit > 0)) && (snapshot.metrics.lastRequestTokens === undefined || (Number.isFinite(snapshot.metrics.lastRequestTokens) && snapshot.metrics.lastRequestTokens >= 0)));
 }
@@ -658,7 +662,7 @@ export function renderContextInventoryText(snapshot: ContextInventorySnapshot): 
     "",
     ...snapshot.sourceMeasurements.map((source) => `Source ${source.source}: ${source.status}${source.outcome ? ` (${source.outcome})` : ""}, ${source.includedItemCount}/${source.itemCount} item(s) included (${source.omittedItemCount} omitted), ${source.estimatedTokens} estimated tokens, ${source.durationMs} ms${source.detail ? ` — ${source.detail}` : ""}`),
     "",
-    ...snapshot.items.map((item) => `${item.id} ${item.sourceType} @ ${item.sourceLocation} [${item.scope}; ${item.freshness}${item.freshnessRule ? ` (${item.freshnessRule})` : ""}; ${item.trust}] ${item.estimatedTokens} est. tokens; via ${item.retrievalMethod}`),
+    ...snapshot.items.map((item) => `${item.id} ${item.sourceType} @ ${item.sourceLocation} [${item.scope}; ${item.freshness}${item.freshnessRule ? ` (${item.freshnessRule})` : ""}${item.sourceVersion ? `; source-version=${encodeURIComponent(item.sourceVersion)}` : ""}; ${item.trust}] ${item.estimatedTokens} est. tokens; via ${item.retrievalMethod}`),
     ...(snapshot.coverageGaps.length ? ["", "Coverage gaps:", ...snapshot.coverageGaps.map((gap) => `- ${gap}`)] : []),
   ];
   return lines.join("\n");
