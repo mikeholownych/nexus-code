@@ -908,7 +908,7 @@
       "type": "function",
       "function": {
         "name": "manage_knowledge",
-        "description": "Query or record persistent project idioms, rules, dependencies, and architectural decisions.",
+        "description": "Retrieve or delete existing project knowledge. Durable knowledge promotion is available only through an explicit operator command.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -916,7 +916,6 @@
               "type": "string",
               "enum": [
                 "get",
-                "set",
                 "list",
                 "delete",
                 "query"
@@ -1193,14 +1192,14 @@
     "main/group=knowledge": {
       "count": 25,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,manage_knowledge,enable_tools,read_findings,read_archive",
-      "bytes": 13096,
-      "sha256": "f378dc45f733d9912efae00f7f01f15572fc264c230e9c33d0a91702b90de59c"
+      "bytes": 13128,
+      "sha256": "940269dc13c5762051067c1f647613f9350526561f90967cec0f6423ba8d14bf"
     },
     "main/groups=all": {
       "count": 37,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive",
-      "bytes": 17926,
-      "sha256": "301b1b19ca1db06ee866443fd008468d1521bd2d713496d4a61e71f089f92069"
+      "bytes": 17958,
+      "sha256": "62bc3ea005e94a9162d95379306861fb21777c3909da5d7ac59ac22e75a060e9"
     },
     "main/objective": {
       "count": 25,
@@ -1235,14 +1234,14 @@
     "main/everything": {
       "count": 43,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 21734,
-      "sha256": "a3af67f7a2191d64c41cfb3b18503a1ac13f64308668b2ab2ef4e41334bbc1b6"
+      "bytes": 21766,
+      "sha256": "6d66c664f95995b7897733aac210b44f861f8d03f6d7087a837146d46d7eee4d"
     },
     "main/everything,mode=read-only": {
       "count": 43,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 21734,
-      "sha256": "a3af67f7a2191d64c41cfb3b18503a1ac13f64308668b2ab2ef4e41334bbc1b6"
+      "bytes": 21766,
+      "sha256": "6d66c664f95995b7897733aac210b44f861f8d03f6d7087a837146d46d7eee4d"
     },
     "main/delegated=read_file,run_command,enable_tools,mcp,no_such_tool": {
       "count": 3,
@@ -1259,8 +1258,8 @@
     "subagent/everything": {
       "count": 41,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 19156,
-      "sha256": "7f4b405351362008f486f5f77549f6ea7b310fd1a4fc62f1f01baa7918918955"
+      "bytes": 19188,
+      "sha256": "502a030250ff70a946f677abcb3d25d6c9c2c243610a5b2da0badcb2e07bf33d"
     },
     "subagent/delegated=read_file,search_code,task_completed": {
       "count": 3,
@@ -1283,14 +1282,14 @@
     "main/role=architect,everything": {
       "count": 43,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 21734,
-      "sha256": "a3af67f7a2191d64c41cfb3b18503a1ac13f64308668b2ab2ef4e41334bbc1b6"
+      "bytes": 21766,
+      "sha256": "6d66c664f95995b7897733aac210b44f861f8d03f6d7087a837146d46d7eee4d"
     },
     "subagent/role=architect,everything": {
       "count": 41,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 19156,
-      "sha256": "7f4b405351362008f486f5f77549f6ea7b310fd1a4fc62f1f01baa7918918955"
+      "bytes": 19188,
+      "sha256": "502a030250ff70a946f677abcb3d25d6c9c2c243610a5b2da0badcb2e07bf33d"
     },
     "main/role=implementer,everything": {
       "count": 37,
@@ -1393,8 +1392,8 @@
     "harnessTools": {
       "count": 36,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge",
-      "bytes": 17511,
-      "sha256": "491719e955a704a81898ff5e40d5bacd24d41ad3ef279807997ced7ab8384fe5"
+      "bytes": 17543,
+      "sha256": "e02fb7ad43974852af0d7bd0280a6af9787a04756e437549b433d2f8b41f8339"
     },
     "parserKnownToolNames": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,lsp_hover,lsp_definition,lsp_diagnostics,fetch_web,search_web,cst_symbols,trigram_search,hybrid_search,manage_knowledge,update_requirements,activate_skill,mcp__demo__echo,custom__stamp,mcp__other__tool,custom__other",
     "parserUnknownToolNames": "enable_tools,read_findings,read_archive,read_objective,read_tool_output,no_such_tool,git_commit,git_stage,checkpoint_restore,nexus_verify,verifier",
@@ -1402,8 +1401,8 @@
     "serveMcpTools": {
       "count": 35,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,nexus_verify",
-      "bytes": 15666,
-      "sha256": "906a9600b729d16f297f4273cb8e1710593c7fd56ebbb30a8649158911d183f9"
+      "bytes": 15698,
+      "sha256": "398e32a168d4d65231ab5c491de513905f1ea5064b7e699c0ca5a6f840988ea7"
     },
     "acpToolKinds": {
       "read_file": "read",
