@@ -80,3 +80,22 @@ The following requested scenarios are explicitly not represented as passes: an i
 ## 4. Reproduction notes
 
 From a clean checkout of the audited revision, install CLI dependencies with `npm ci --prefix cli`; use a throwaway `HOME` and XDG directories for tests; for Rust, set a worktree-local `CARGO_TARGET_DIR`. `npm --prefix cli test` was interrupted after exceeding 45 minutes without an aggregate summary (exit 130). The stream included failures and skips; do not treat the partial suite as green. The repository directs evaluation/resource tests to `make test-ci` with a dedicated `NEXUS_EVAL_TEST_WORKSPACE_ROOT`; that setup was not available in this audit environment. The no-ceiling behavior is reproducible from `DEFAULT_CONTINUATION` and loop guards cited in AT-06; an empirical reset test should use the repository’s `startGateway` fixture and should preserve its source/output transcript outside the main checkout.
+
+## 5. Follow-up: durable candidate receipt failure (2026-11-25)
+
+**Source revision:** `e578571baad494108527ec3e0db5e8e383b2b4fa` (`main` after PR #832). This is a follow-up experiment; it does not change the original audit baseline above.
+
+**Hypothesis:** If persistence of the candidate identity and its validation receipt fails, a passing verifier must not produce `VERIFIED`.
+
+**Setup:** Disposable detached worktree at the source revision above; the regression test from `cli/test/p10_receipt_persistence.test.ts` was copied into that snapshot. The Rust core was built in the snapshot with `cargo build --release --manifest-path core/Cargo.toml`. Test execution used Node.js 24.11.1, Rust 1.95.0, a throwaway `HOME`, and a local fixture gateway; no live provider or user workspace was used.
+
+**Command:** From the snapshot's `cli/` directory:
+
+```sh
+P10_HOME=$(mktemp -d)
+HOME="$P10_HOME" XDG_CONFIG_HOME="$P10_HOME/.config" node --import tsx --test test/p10_receipt_persistence.test.ts
+```
+
+**Observed:** The injected `recordCandidateAndReceipt` failure was attempted and reported as `persistence.durable=false` (the first two assertions passed), but the turn result still had `outcome="VERIFIED"`. The test exited 1 at its assertion on line 76 (`actual: "VERIFIED"`, expected not to be `VERIFIED`). **Status: FAIL — acceptance-integrity violation reproduced.**
+
+**Source evidence at the tested revision:** `cli/src/core/spine_handlers.ts:468-477` sets `verifiedWorktreeCompletion=true` before attempting the durable write and only reports the caught persistence error; `cli/src/core/run_turn.ts:1445` exposes persistence failure on the result, while `:1675` still constructs `outcome="VERIFIED"` from verifier evidence. Regression setup and assertions are at `cli/test/p10_receipt_persistence.test.ts:64-77` (test commit `296d6dc39`). The source handling files are actively claimed by the context-maturity worktree; no production implementation was changed in this experiment.
