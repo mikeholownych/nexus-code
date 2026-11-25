@@ -117,6 +117,25 @@
       "operational_impact": "Static diagnostics may regress between local review and merge without a required CI signal.",
       "recommended_action": "Add Clippy to protected CI after baseline confirmation; maintain strict TS build and introduce only targeted complexity diagnostics for critical functions.",
       "priority": "P2"
+    },
+    {
+      "id": "P10-007",
+      "source_rule": "Nexus adaptation AI-C/AI-D",
+      "subsystem": "acceptance_and_persistence",
+      "severity": "high",
+      "maturity": "M2",
+      "status": "confirmed",
+      "description": "On current main, failure to persist the candidate identity and validation receipt is reported as persistence.durable=false but does not prevent the turn outcome from being VERIFIED.",
+      "source_locations": [
+        "cli/src/core/spine_handlers.ts:468-477@e578571baad494108527ec3e0db5e8e383b2b4fa",
+        "cli/src/core/run_turn.ts:1445,1675@e578571baad494108527ec3e0db5e8e383b2b4fa"
+      ],
+      "test_evidence": [
+        "cli/test/p10_receipt_persistence.test.ts:64-77@test commit 296d6dc39; run on detached main e578571baad494108527ec3e0db5e8e383b2b4fa with Node 24.11.1: persistenceAttempted=true and persistence.durable=false assertions passed, then assertion rejecting VERIFIED failed with actual VERIFIED"
+      ],
+      "operational_impact": "Nexus can report verified completion without durable acceptance evidence; after a crash the candidate and verifier receipt may not be recoverable, so the success claim cannot be independently reconstructed.",
+      "recommended_action": "Make successful durable persistence a precondition for VERIFIED and worktree completion; persistence failure must produce an explicit non-success result and block acceptance until the receipt is durably written.",
+      "priority": "P1"
     }
   ]
 }
