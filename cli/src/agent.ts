@@ -9,8 +9,8 @@ import { RustCoreBridge } from "./tools.js";
 import { ToolRegistry, createToolRegistry } from "./core/tool_registry.js";
 import { CapabilityRegistry, changesWorkspace, type EffectClass } from "./core/capabilities.js";
 import { fenceSuspected, scanForInjection } from "./core/injection_scanner.js";
-import { ApprovalPolicy, defaultApprovalPolicy, ApprovalMode } from "./core/approval_policy.js";
-import { ExecutionSpine, ExecutionReceipt } from "./core/spine.js";
+import { ApprovalPolicy, defaultApprovalPolicy, ApprovalMode, type PolicyContext } from "./core/approval_policy.js";
+import { ExecutionSpine, ExecutionReceipt, extractTargetResources } from "./core/spine.js";
 import { HookRegistry } from "./core/hooks.js";
 import { extensionCapability } from "./core/extension_capabilities.js";
 import { SkillActivationRegistry } from "./core/skill_activation.js";
@@ -26,7 +26,7 @@ import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { SkillManager, skillCatalogBudget, skillNoteBudget, formatSkillNote, findCatalogSpan, MAX_SKILL_MATCHES, isSkillNote } from "./skills.js";
 import { McpClientManager } from "./mcp.js";
 import { PluginManager } from "./plugins.js";
-import { SecurityManager } from "./security.js";
+import { SecurityManager, VERIFICATION_CONFIG_PROTECTED, type VerificationEditContext } from "./security.js";
 import { calculateContextBudget, countTokens, isContextAdmissible, isContextPressureHigh, TokenBudget } from "./tokens.js";
 import { selectRelevantFewShots } from "./fewshots.js";
 import { FlightRecorder } from "./flight.js";
@@ -38,7 +38,7 @@ import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
 import { argsFingerprint } from "./core/operation_identity.js";
-import { isSandboxAvailable } from "./sandbox.js";
+import { isSandboxAvailable, sandboxNetworkNotice } from "./sandbox.js";
 import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
 import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy } from "./core/tool_groups.js";
 import { snapshotTests, snapshotVerifierDefinition, type ChangeBaseline, type Independence } from "./core/independent_check.js";
@@ -70,12 +70,13 @@ import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
 import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
 import { setupSpineHandlersImpl } from "./core/spine_handlers.js";
-import { NO_COMMAND_RULES, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
-import { clampRuntimeApprovalMode } from "./core/managed_policy.js";
-import { managedPolicy } from "./core/policy_runtime.js";
+import { NO_COMMAND_RULES, readCommandRulesFile, decideCommand, type CommandRuleDecision, type CommandRuleSet, type CommandVerdict, describePrefix } from "./core/command_rules.js";
+import { clampRuntimeApprovalMode, type EffectivePolicy, type ManagedCommandDecision, describeSource, permitsEgressHost } from "./core/managed_policy.js";
+import { managedPolicy, type HumanRequirement, approvalDecisionSource } from "./core/policy_runtime.js";
 import { buildTurnResultImpl, runTurnImpl } from "./core/run_turn.js";
 import { dispatchToolCallImpl } from "./core/dispatch_tool_call.js";
-import type { NeedsInputOption, NeedsInputQuestion } from "./core/needs_input.js";
+import { ToolApproval } from "./core/tool_approval.js";
+import { buildNeedsInput, type NeedsInputOption, type NeedsInputQuestion } from "./core/needs_input.js";
 import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
 export { DEFAULT_VERIFIER_TIMEOUT_SECS, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, foldVoluminousOutput } from "./core/agent_support.js";
 export type { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome } from "./core/agent_support.js";
@@ -4043,6 +4044,56 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     onConfirm?: ConfirmHandler
   ): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
     return dispatchToolCallImpl.call(this, call, currentStep, actor, onConfirm);
+  }
+
+  /**
+   * MT-2 slice 3: the "approve" stage of approve → sandbox → run → hooks.
+   * Encapsulates managed policy, command rules, verification edits, and operator prompts
+   * as a single decision procedure. Extracted from dispatch_tool_call.ts.
+   */
+  private async approveToolCall(
+    toolName: string,
+    args: Record<string, any>,
+    effect: EffectClass,
+    policyContext: PolicyContext,
+    askedContext: PolicyContext,
+    managed: EffectivePolicy,
+    human: HumanRequirement | undefined,
+    managedCommand: ManagedCommandDecision | null,
+    currentStep: number,
+    onConfirm: ConfirmHandler | undefined,
+    subject: string,
+    egressOrigin: string | undefined,
+    invocationId: string,
+    taskId: string,
+    actor: "agent" | "subagent",
+    callId: string,
+  ): Promise<{ approved: boolean; receipt?: ExecutionReceipt; verificationApprovedPath?: string; verificationAuthority?: VerificationEditContext }> {
+    const toolApproval = new ToolApproval({
+      capabilityId: (name) => this.capabilityRegistry.getByToolName(name)?.id,
+      flightRecorder: this.flightRecorder,
+      observer: this.observer,
+      getSecurityManager: () => this.getSecurityManager(),
+      commandRules: this.commandRules,
+      commandRuleDecisions: this.commandRuleDecisions,
+      approvalPolicy: this.approvalPolicy,
+      askedContext: askedContext,
+      skillManager: this.skillManager,
+      approvedEgressOrigins: this.approvedEgressOrigins,
+      interruptedCall: this.interruptedCall,
+      suspectedInjection: this.suspectedInjection,
+      injectionApprovalNeeded: (eff, step) => this.injectionApprovalNeeded(eff, step),
+      headlessDecision: (q) => this.headlessDecision(q),
+      operatorAnswers: this.operatorAnswers,
+      incTurnDenials: () => { this.turnDenials++; },
+      activity: (kind, payload) => this.activity(kind, payload),
+      sandboxNetworkNotice: (cmd, sandboxed) => sandboxNetworkNotice(cmd, sandboxed),
+      syncVerificationAttempts: () => this.syncVerificationAttempts(),
+      role: this.role,
+      dryRun: Boolean(this.config.dryRun),
+      depth: this.depth,
+    });
+    return toolApproval.approve(toolName, args, effect, policyContext, askedContext, managed, human, managedCommand, currentStep, onConfirm, subject, egressOrigin, invocationId, taskId, actor, callId);
   }
 
   private workspaceAvailableBytes(): number | null {

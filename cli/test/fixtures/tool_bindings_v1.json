@@ -429,7 +429,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "denialReason,error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied"
     },
     {
       "tools": "run_command,run_tests,lsp_hover,lsp_definition,lsp_diagnostics,custom__stamp",
@@ -442,7 +442,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "denialReason,error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied"
     },
     {
       "tools": "fetch_web,search_web,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,mcp__demo__echo",
@@ -455,7 +455,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "denialReason,error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied"
     },
     {
       "tools": "task_completed",
@@ -686,13 +686,13 @@
       "tools": "write_file,edit_file,run_command,delete_file,fetch_web,patch_file,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,mcp__demo__echo,custom__stamp",
       "asked": "asked",
       "status": "DENIED",
-      "denialReason": null,
+      "denialReason": "Rejected by user",
       "error": "Error: Execution was rejected by the user. Ask the user for clarification or proceed with an alternative approach.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "extraReceiptKeys": "error",
+      "extraReceiptKeys": "denialReason,error",
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied"
     },
     {
@@ -773,7 +773,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "denialReason,error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied"
     },
     {
       "tools": "run_command,run_tests,lsp_hover,lsp_definition,lsp_diagnostics,custom__stamp",
@@ -786,7 +786,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "denialReason,error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied"
     },
     {
       "tools": "fetch_web,search_web,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,mcp__demo__echo",
@@ -799,7 +799,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "denialReason,error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied"
     },
     {
       "tools": "task_completed",
@@ -905,7 +905,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "denialReason,error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied"
     },
     {
       "tools": "task_completed",
@@ -1581,7 +1581,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied",
       "extraReceiptKeys": "denialReason,error"
     },
     "unknown tool: review, operator approves": {
@@ -2076,7 +2076,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied",
       "extraReceiptKeys": "denialReason,error"
     },
     "command rule prompt: auto, operator approves": {
@@ -2136,7 +2136,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied",
       "extraReceiptKeys": "denialReason,error"
     },
     "managed require_human(exec): auto, no operator": {
@@ -2151,7 +2151,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied",
       "extraReceiptKeys": "denialReason,error"
     },
     "managed require_human(exec): auto, operator approves": {
@@ -2181,7 +2181,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied",
       "extraReceiptKeys": "denialReason,error"
     },
     "managed require_human(exec): a command-rule allow does not remove it": {
@@ -2196,7 +2196,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied",
       "extraReceiptKeys": "denialReason,error"
     },
     "managed require_human(exec): a read is not asked": {
@@ -2241,7 +2241,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:DECISION_REQUIRED_NO_OPERATOR > observer.toolEnd:failed:denied",
       "extraReceiptKeys": "denialReason,error"
     },
     "managed commands.prompt: auto, full access, operator approves": {
@@ -2340,14 +2340,14 @@
       "status": "DENIED",
       "success": false,
       "capabilityId": "fs_write",
-      "denialReason": null,
+      "denialReason": "Rejected by user",
       "error": "Error: Execution was rejected by the user. Ask the user for clarification or proceed with an alternative approach.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied",
-      "extraReceiptKeys": "error"
+      "extraReceiptKeys": "denialReason,error"
     },
     "verification path: write the project policy file, auto, full access, no operator": {
       "call": "write_file {\"path\":\".nexus-security.json\",\"content\":\"{}\"}",
