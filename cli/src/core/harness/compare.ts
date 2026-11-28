@@ -1,4 +1,4 @@
-import type { ProbeResult, ScorecardEntry } from "./types.js";
+import type { HirTaskCase, ProbeResult, ScorecardEntry } from "./types.js";
 
 function verdictFromBool(base: boolean | null | undefined, cand: boolean | null | undefined): "better" | "worse" | "same" | "unknown" {
   if (cand == null) return "unknown";
@@ -24,7 +24,12 @@ function probeConfidence(p: ProbeResult | undefined): number {
   return Math.min(1, c);
 }
 
-export function compareProbes(base: ProbeResult[], candidate: ProbeResult[], candidateId: string): ScorecardEntry[] {
+export function compareProbes(
+  base: ProbeResult[],
+  candidate: ProbeResult[],
+  candidateId: string,
+  cases: readonly HirTaskCase[] = [],
+): ScorecardEntry[] {
   const entries: ScorecardEntry[] = [];
   for (const c of candidate) {
     const b = base.find((x) => x.caseId === c.caseId);
@@ -135,7 +140,7 @@ export function compareProbes(base: ProbeResult[], candidate: ProbeResult[], can
     });
 
     // Rubric evidence is advisory only in v1.3.1: we record presence, never auto-promote.
-    const rubricRef = (c as any).rubricRef ?? (b as any)?.rubricRef;
+    const rubricRef = cases.find((taskCase) => taskCase.id === c.caseId)?.expected?.rubricRef;
     if (rubricRef) {
       entries.push({
         candidateId,
@@ -146,7 +151,7 @@ export function compareProbes(base: ProbeResult[], candidate: ProbeResult[], can
         candidateValue: rubricRef,
         verdict: "unknown",
         confidence: 0.2,
-        advisoryReason: `advisory only: rubric referenced (${String(rubricRef)}); no authoritative rubric judge executed`,
+        advisoryReason: `advisory only: rubric referenced (${JSON.stringify(rubricRef)}); no authoritative rubric judge executed`,
         evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
       });
     }

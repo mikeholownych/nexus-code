@@ -362,7 +362,10 @@ export class HarnessOrchestrator {
         continue;
       }
 
-      const probeConcurrency = Math.max(1, Math.min(run.budgets.maxConcurrentProbes ?? 1, 4));
+      // Nexus agent probes temporarily replace process-wide HOME and state paths.
+      const probeConcurrency = adapter instanceof NexusAgentProbeAdapter
+        ? 1
+        : Math.max(1, Math.min(run.budgets.maxConcurrentProbes ?? 1, 4));
       const reserveProbe = (caseId: string): boolean => {
         if (run.status === "BLOCKED" || run.status === "CANCELLED" || opts.signal?.aborted || store.cancellationRequested(runId)) return false;
         if (run.actualUsage.probes >= run.budgets.maxProbes) {
@@ -450,7 +453,7 @@ export class HarnessOrchestrator {
           }
           if ((run.status as string) === "BLOCKED") break;
         }
-        const scorecard = compareProbes(baseProbes, candProbes, candidate.id);
+        const scorecard = compareProbes(baseProbes, candProbes, candidate.id, suite.cases);
         roundRecord.scorecard.push(...scorecard);
         allScorecards.push(...scorecard);
         const decision = composeDecision(candidate.id, scorecard);

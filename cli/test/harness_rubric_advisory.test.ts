@@ -1,34 +1,42 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compareProbes } from "../src/core/harness/compare.js";
-import type { ProbeResult } from "../src/core/harness/types.js";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { HarnessOrchestrator } from "../src/core/harness/orchestrator.js";
+import { HarnessStore } from "../src/core/harness/store.js";
 
-function probe(overrides: Partial<ProbeResult> = {}): ProbeResult {
-  return {
+test("task suite rubric reference reaches the report as advisory evidence", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-rubric-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = path.join(root, "base");
+  fs.mkdirSync(base);
+  fs.writeFileSync(path.join(base, "artifact.txt"), "fixture");
+  const suite = path.join(root, "suite.json");
+  fs.writeFileSync(suite, JSON.stringify({
     schemaVersion: 1,
-    id: "p1",
-    runId: "r1",
-    candidateId: "c1",
-    caseId: "case1",
-    status: "SUCCEEDED",
-    startedAt: new Date().toISOString(),
-    endedAt: new Date().toISOString(),
-    metrics: { wallClockMs: 10, tokens: 1, toolErrors: 0, verifierPass: true, score: 1 },
-    artifacts: {},
-    observations: [],
-    ...overrides,
-  } as ProbeResult;
-}
-
-test("rubric reference yields advisory non-authoritative scorecard entry", () => {
-  const base = probe({ id: "b", candidateId: "base" });
-  const cand = probe({ id: "c", candidateId: "cand" });
-  (cand as any).rubricRef = "rubrics/foo.md";
-  const entries = compareProbes([base], [cand], "cand");
+    id: "suite",
+    cases: [{
+      id: "case1",
+      description: "Artifact case with a rubric",
+      prompt: "Check the artifact",
+      expected: { artifactPath: "artifact.txt", rubricRef: "rubrics/foo.md" },
+    }],
+  }));
+  const store = new HarnessStore({ rootDir: path.join(root, "state") });
+  const orchestrator = new HarnessOrchestrator(store);
+  const run = await orchestrator.init({ taskSuitePath: suite, basePath: base, store });
+  const result = await orchestrator.run(run.id, { store, mock: true });
+  assert.equal(result.status, "COMPLETED");
+  const report = store.loadReport(run.id);
+  assert.ok(report);
+  const entries = report.scorecard;
   const rubric = entries.find((e) => e.dimension === "behavioral_quality" && String(e.advisoryReason ?? "").includes("rubric referenced"));
   assert.ok(rubric, "expected rubric advisory entry");
-  assert.equal(rubric?.label, "advisory");
-  assert.equal(rubric?.verdict, "unknown");
-  assert.ok((rubric?.confidence ?? 1) < 0.5);
-  assert.match(String(rubric?.advisoryReason), /non-authoritative|advisory only/i);
+  assert.equal(rubric.candidateValue, "rubrics/foo.md");
+  assert.equal(rubric.evidenceIds.length, 2);
+  assert.equal(rubric.label, "advisory");
+  assert.equal(rubric.verdict, "unknown");
+  assert.ok((rubric.confidence ?? 1) < 0.5);
+  assert.match(String(rubric.advisoryReason), /non-authoritative|advisory only/i);
 });
