@@ -79,10 +79,14 @@ describe("nexus harness CLI", () => {
 
   it("init/status/show/report/cancel work with --json", () => {
     const { base, suite, state } = mk();
-    const init = spawnSync(process.execPath, [cliBin(), "harness", "init", "--task-suite", suite, "--base", base, "--state-dir", state, "--json"], { encoding: "utf8" });
+    const init = spawnSync(process.execPath, [cliBin(), "harness", "init", "--task-suite", suite, "--base", base, "--state-dir", state, "--max-wall-clock-ms", "45000", "--max-probe-wall-clock-ms", "12000", "--max-concurrent-probes", "2", "--max-tokens", "10000", "--json"], { encoding: "utf8" });
     assert.equal(init.status, 0, init.stderr + init.stdout);
     const run = JSON.parse(init.stdout);
     assert.equal(run.status, "CREATED");
+    assert.equal(run.budgets.maxWallClockMs, 45000);
+    assert.equal(run.budgets.maxProbeWallClockMs, 12000);
+    assert.equal(run.budgets.maxConcurrentProbes, 2);
+    assert.equal(run.budgets.maxTokens, 10000);
 
     const status = spawnSync(process.execPath, [cliBin(), "harness", "status", run.id, "--state-dir", state, "--json"], { encoding: "utf8" });
     assert.equal(status.status, 0, status.stderr);

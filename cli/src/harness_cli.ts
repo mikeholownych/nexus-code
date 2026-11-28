@@ -48,6 +48,9 @@ export function registerHarnessCommands(program: Command): void {
     .option("--max-candidates-per-round <n>", "Maximum candidates per round (default 4)", (v) => parseInt(v, 10))
     .option("--max-tokens <n>", "Maximum reserved inference tokens across probes and proposals", Number)
     .option("--max-probes <n>", "Maximum probes (default 8)", (v) => parseInt(v, 10))
+    .option("--max-wall-clock-ms <n>", "Maximum run time in milliseconds (default 60000)", Number)
+    .option("--max-probe-wall-clock-ms <n>", "Maximum time per probe in milliseconds (default 30000)", Number)
+    .option("--max-concurrent-probes <n>", "Maximum simultaneous probes (1–4, default 1; Nexus-agent probes run serially)", Number)
     .option("--state-dir <path>", "Harness state root (defaults to NEXUS_STATE_DIR/harness or ~/.nexus/harness)")
     .option("--json", "Emit JSON")
     .action(async (opts) => {
@@ -61,6 +64,9 @@ export function registerHarnessCommands(program: Command): void {
         maxRounds: Number.isFinite(opts.maxRounds) ? opts.maxRounds : undefined,
         maxCandidatesPerRound: Number.isFinite(opts.maxCandidatesPerRound) ? opts.maxCandidatesPerRound : undefined,
         maxTokens: opts.maxTokens,
+        maxWallClockMs: opts.maxWallClockMs,
+        maxProbeWallClockMs: opts.maxProbeWallClockMs,
+        maxConcurrentProbes: opts.maxConcurrentProbes,
         maxProbes: Number.isFinite(opts.maxProbes) ? opts.maxProbes : undefined,
       });
       out(opts.json ? run : `Created ${statusLine(run)}\n${run.nextAction ?? ""}`.trim(), opts.json);

@@ -36,6 +36,7 @@ export interface HirInitOptions {
   maxTokens?: number;
   maxWallClockMs?: number;
   maxProbeWallClockMs?: number;
+  maxConcurrentProbes?: number;
   maxCandidatesPerRound?: number;
 }
 
@@ -65,7 +66,7 @@ function defaultBudgets(opts: HirInitOptions) {
     maxProbes: Math.max(1, opts.maxProbes ?? 8),
     maxWallClockMs: Math.max(1, opts.maxWallClockMs ?? 60_000),
     maxProbeWallClockMs: Math.max(1, opts.maxProbeWallClockMs ?? 30_000),
-    maxConcurrentProbes: 1,
+    maxConcurrentProbes: opts.maxConcurrentProbes ?? 1,
     maxTokens: opts.maxTokens,
   };
 }
