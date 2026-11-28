@@ -212,6 +212,17 @@ export class HarnessOrchestrator {
     const baseManifest = store.loadBaseManifest(run.baseHarnessId);
     const suite = store.loadTaskSuite(run.taskSuiteRef);
     const started = Date.now();
+    const deadline = started + run.budgets.maxWallClockMs - run.actualUsage.wallClockMs;
+    const remainingWallClockMs = (): number => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0 && run.status !== "BLOCKED") {
+        run.status = "BLOCKED";
+        run.reason = "HIR wall-clock budget exhausted";
+        run.nextAction = "Increase maxWallClockMs or reduce suite/candidates/rounds.";
+        recordEvent(store, run.id, "hir.blocked", run.reason);
+      }
+      return remaining;
+    };
     if (opts.dryRun) {
       const baseTree = path.join(store.baseDir(baseManifest.id), "tree");
       const candidateInputs = (opts.candidatePaths && opts.candidatePaths.length > 0)
@@ -366,8 +377,10 @@ export class HarnessOrchestrator {
       const probeConcurrency = adapter instanceof NexusAgentProbeAdapter
         ? 1
         : Math.max(1, Math.min(run.budgets.maxConcurrentProbes ?? 1, 4));
-      const reserveProbe = (caseId: string): boolean => {
-        if (run.status === "BLOCKED" || run.status === "CANCELLED" || opts.signal?.aborted || store.cancellationRequested(runId)) return false;
+      const reserveProbe = (caseId: string): number | undefined => {
+        if (run.status === "BLOCKED" || run.status === "CANCELLED" || opts.signal?.aborted || store.cancellationRequested(runId)) return undefined;
+        const remaining = remainingWallClockMs();
+        if (remaining <= 0) return undefined;
         if (run.actualUsage.probes >= run.budgets.maxProbes) {
           run.status = "BLOCKED";
           run.reason = "HIR probe budget exhausted";
@@ -375,23 +388,23 @@ export class HarnessOrchestrator {
           run.updatedAt = nowIso();
           store.saveRun(run);
           recordEvent(store, run.id, "hir.blocked", run.reason, { caseId, maxProbes: run.budgets.maxProbes });
-          return false;
+          return undefined;
         }
         // Reserve and persist synchronously before dispatch. Concurrent callbacks
         // share this run object, so each observes the previous reservation.
         run.actualUsage.probes += 1;
         run.updatedAt = nowIso();
         store.saveRun(run);
-        return !opts.signal?.aborted && !store.cancellationRequested(runId);
+        if (opts.signal?.aborted || store.cancellationRequested(runId)) return undefined;
+        const dispatchTime = remainingWallClockMs();
+        return dispatchTime > 0 ? Math.min(dispatchTime, run.budgets.maxProbeWallClockMs) : undefined;
       };
-      const ensureBaseline = async (c: import("./types.js").HirTaskCase): Promise<ProbeResult | "BLOCKED" | "BUDGET"> => {
+      const ensureBaseline = async (c: import("./types.js").HirTaskCase): Promise<ProbeResult | "BLOCKED"> => {
         const existing = baseProbeByCase.get(c.id);
         if (existing) return existing;
-        if (Date.now() - started > run.budgets.maxWallClockMs) {
-          run.status = "BLOCKED"; run.reason = "HIR wall-clock budget exhausted"; run.nextAction = "Increase maxWallClockMs or reduce suite/candidates/rounds."; return "BLOCKED";
-        }
-        if (!reserveProbe(c.id)) return run.status === "BLOCKED" ? "BUDGET" : "BLOCKED";
-        const b = await adapter.run({ runId: run.id, candidateId: "base", candidatePath: baseTree, case: c, timeoutMs: run.budgets.maxProbeWallClockMs, store, signal: opts.signal });
+        const timeoutMs = reserveProbe(c.id);
+        if (timeoutMs === undefined) return "BLOCKED";
+        const b = await adapter.run({ runId: run.id, candidateId: "base", candidatePath: baseTree, case: c, timeoutMs, store, signal: opts.signal });
         store.saveProbe(b);
         run.probeIds.push(b.id);
         roundRecord.probeIds.push(b.id);
@@ -421,13 +434,11 @@ export class HarnessOrchestrator {
           const batch = suite.cases.slice(i, i + probeConcurrency);
           const results = await Promise.all(batch.map(async (c) => {
             if ((run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
-            if (Date.now() - started > run.budgets.maxWallClockMs) {
-              run.status = "BLOCKED"; run.reason = "HIR wall-clock budget exhausted"; run.nextAction = "Increase maxWallClockMs or reduce suite/candidates/rounds."; return { c, b: undefined, p: undefined };
-            }
             const b = await ensureBaseline(c);
-            if (b === "BLOCKED" || b === "BUDGET" || (run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
-            if (!reserveProbe(c.id)) return { c, b, p: undefined };
-            const p = await adapter.run({ runId: run.id, candidateId: candidate.id, candidatePath: candidateTree, case: c, timeoutMs: run.budgets.maxProbeWallClockMs, store, signal: opts.signal });
+            if (b === "BLOCKED" || (run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
+            const timeoutMs = reserveProbe(c.id);
+            if (timeoutMs === undefined) return { c, b, p: undefined };
+            const p = await adapter.run({ runId: run.id, candidateId: candidate.id, candidatePath: candidateTree, case: c, timeoutMs, store, signal: opts.signal });
             return { c, b, p };
           }));
           for (const r of results) {
@@ -451,7 +462,7 @@ export class HarnessOrchestrator {
               return run;
             }
           }
-          if ((run.status as string) === "BLOCKED") break;
+          if (remainingWallClockMs() <= 0 || (run.status as string) === "BLOCKED") break;
         }
         const scorecard = compareProbes(baseProbes, candProbes, candidate.id, suite.cases);
         roundRecord.scorecard.push(...scorecard);
@@ -478,6 +489,7 @@ export class HarnessOrchestrator {
     }
 
     if (opts.signal?.aborted || store.cancellationRequested(runId)) return this.cancelInStore(runId, store);
+    remainingWallClockMs();
     // A blocked baseline or exhausted run budget is not a promotion result. In
     // particular, do not persist a READY_FOR_REVIEW report from partial probes.
     if ((run.status as string) === "BLOCKED") {

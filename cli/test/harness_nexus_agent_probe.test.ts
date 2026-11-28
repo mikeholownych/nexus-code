@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { NexusAgentProbeAdapter } from "../src/core/harness/nexus_agent_probe_adapter.js";
 import { HarnessStore } from "../src/core/harness/store.js";
 
@@ -27,6 +28,28 @@ describe("nexus agent probe adapter", () => {
       if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
       if (prevNexusHome === undefined) delete process.env.NEXUS_HOME; else process.env.NEXUS_HOME = prevNexusHome;
     }
+  });
+
+  it("times out the agent turn before grading its artifact", async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "hir-nexus-deadline-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(base, "artifact.txt"), "fixture");
+    const adapter = new NexusAgentProbeAdapter({
+      createAgent: () => ({
+        run: async (_prompt, signal) => {
+          await delay(100, undefined, { signal });
+          throw new Error("expected the probe deadline to abort the turn");
+        },
+      }),
+    });
+
+    const result = await adapter.run({
+      runId: "r1", candidateId: "c1", candidatePath: base, timeoutMs: 25,
+      case: { id: "case", description: "d", prompt: "p", expected: { artifactPath: "artifact.txt" } },
+    });
+
+    assert.equal(result.status, "TIMED_OUT");
+    assert.equal(result.metrics.verifierPass, null);
   });
 
   it("runs injected agent, captures trajectory, and grades deterministic verifier", async () => {
