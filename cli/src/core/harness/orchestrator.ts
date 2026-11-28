@@ -260,7 +260,12 @@ export class HarnessOrchestrator {
       }
       let roundInputs = round === 1 ? uniqueRequested : [baseTree];
       if (round > 1) {
-        const libraryEntries = retrieveRelevantLibraryEntries(store, { baseHarnessId: baseManifest.id, limit: 5, statuses: ["accepted", "draft"] });
+        const libraryQuery = [
+          ...suite.cases.map((c) => `${c.id} ${c.description} ${c.prompt}`),
+          ...allReflections.flatMap((r) => r.weaknesses ?? []),
+        ].join(" ").slice(0, 4000);
+        const libraryEntries = retrieveRelevantLibraryEntries(store, { baseHarnessId: baseManifest.id, limit: 5, statuses: ["accepted", "draft"], query: libraryQuery });
+        recordEvent(store, run.id, "hir.library.retrieved", `Round ${round} retrieved ${libraryEntries.length} library entries`, { round, entryIds: libraryEntries.map((e) => e.id), statuses: libraryEntries.map((e) => e.status) });
         const proposals = await proposalAdapter.propose({
           signal: opts.signal,
           run,
