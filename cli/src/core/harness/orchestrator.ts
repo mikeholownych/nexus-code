@@ -458,12 +458,12 @@ export class HarnessOrchestrator {
         const dispatchTime = remainingWallClockMs();
         return dispatchTime > 0 ? Math.min(dispatchTime, run.budgets.maxProbeWallClockMs) : undefined;
       };
-      const ensureBaseline = async (c: import("./types.js").HirTaskCase): Promise<ProbeResult | "BLOCKED"> => {
+      const ensureBaseline = async (c: import("./types.js").HirTaskCase, signal: AbortSignal): Promise<ProbeResult | "BLOCKED"> => {
         const existing = baseProbeByCase.get(c.id);
         if (existing) return existing;
         const timeoutMs = reserveProbe(c.id);
         if (timeoutMs === undefined) return "BLOCKED";
-        const b = await adapter.run({ runId: run.id, candidateId: "base", candidatePath: baseTree, case: c, timeoutMs, store, signal: opts.signal });
+        const b = await adapter.run({ runId: run.id, candidateId: "base", candidatePath: baseTree, case: c, timeoutMs, store, signal });
         store.saveProbe(b);
         run.probeIds.push(b.id);
         roundRecord.probeIds.push(b.id);
@@ -492,16 +492,27 @@ export class HarnessOrchestrator {
         for (let i = 0; i < suite.cases.length; i += probeConcurrency) {
           if ((run.status as string) === "BLOCKED") break;
           const batch = suite.cases.slice(i, i + probeConcurrency);
-          const results = await Promise.all(batch.map(async (c) => {
-            if ((run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
-            const b = await ensureBaseline(c);
-            if (b === "BLOCKED" || (run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
-            const timeoutMs = reserveProbe(c.id);
-            if (timeoutMs === undefined) return { c, b, p: undefined };
-            const p = await adapter.run({ runId: run.id, candidateId: candidate.id, candidatePath: candidateTree, case: c, timeoutMs, store, signal: opts.signal });
-            return { c, b, p };
+          const batchFailure = new AbortController();
+          const signal = opts.signal ? AbortSignal.any([opts.signal, batchFailure.signal]) : batchFailure.signal;
+          const results = await Promise.allSettled(batch.map(async (c) => {
+            try {
+              if (signal.aborted || (run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
+              const b = await ensureBaseline(c, signal);
+              if (signal.aborted || b === "BLOCKED" || (run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
+              const timeoutMs = reserveProbe(c.id);
+              if (timeoutMs === undefined) return { c, b, p: undefined };
+              const p = await adapter.run({ runId: run.id, candidateId: candidate.id, candidatePath: candidateTree, case: c, timeoutMs, store, signal });
+              return { c, b, p };
+            } catch (error) {
+              batchFailure.abort(error);
+              throw error;
+            }
           }));
-          for (const r of results) {
+          // Keep the run lock until every in-flight adapter has stopped using the store and its inference scope.
+          if (batchFailure.signal.aborted) throw batchFailure.signal.reason;
+          for (const result of results) {
+            if (result.status === "rejected") throw result.reason;
+            const r = result.value;
             if (!r.b || !r.p) continue;
             candProbes.push(r.p);
             baseProbes.push(r.b);

@@ -184,6 +184,38 @@ describe("HIR concurrent probe budget reservations", () => {
     assert.throws(() => f.store.saveRun(invalid), /invalid budgets\.maxConcurrentProbes/);
   });
 
+  it("keeps the run lock until an aborted parallel probe settles", async (t) => {
+    const f = await fixture(8);
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const adapter = new CountingAdapter();
+    const drive = new HarnessOrchestrator(f.store);
+    const running = drive.run(f.run.id, {
+      store: f.store,
+      adapter: { async run(input) {
+        if (input.case.id === "case1") {
+          await entered.promise;
+          throw new Error("parallel probe failed");
+        }
+        input.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+        entered.resolve();
+        await release.promise;
+        return adapter.run(input);
+      } },
+    });
+    const rejected = assert.rejects(running, /parallel probe failed/);
+    try {
+      await aborted.promise;
+      await assert.rejects(drive.run(f.run.id, { store: f.store, mock: true }), /already being driven/);
+    } finally {
+      release.resolve();
+    }
+    await rejected;
+    assert.equal(f.store.loadReport(f.run.id), undefined);
+  });
+
   it("does not dispatch when persisting a probe reservation fails", async () => {
     const f = await fixture(4);
     const adapter = new CountingAdapter();
