@@ -61,3 +61,12 @@ A separate live CLI run at that head used the installed Nexus gateway model and 
 Local receipt: `/tmp/nexus-hir-configured-live.fdpZEd/authenticated-run.json`. Promotion report: `hprom_c841c618-b0f4-4f86-9f87-8066337e79db`. Release-branch integration and current-head CI for the follow-up are pending.
 
 The documented fixture workflow ran against the built CLI at `183c02ca`. Its run completed with two mock probes and returned a `READY_FOR_REVIEW` report. The npm package dry run (`npm pack --dry-run --ignore-scripts --json`) listed 540 entries for `@nexus-code-ai/nexus-code@1.3.1`, including `dist/index.js`. This covers package contents from the local build. Registry publish and audit gates are separate.
+
+## Local release checks at `c163adb0`
+
+- Rust release build passed. Rust tests passed 471 cases, and the terminal-scope fixtures passed.
+- A targeted Node 24 run passed 220 tests covering protocol and ACP conformance, audit export and bundle verification, goal and loop lifecycle, operation release acceptance, and hostile schedule inputs.
+- The evaluator fixture run passed 35 of 44 tests. The same nine tests failed with the same names on the unchanged release baseline. The local evaluator gate is red. The raw results are retained in `/tmp/nexus-v131-local-regression.mGek8W/evaluator-fixtures.log` and `release-base-evaluator.log`.
+- The security lifecycle script passed after adding the installed Rust scanner to PATH. Cargo audit reported one allowed warning, RUSTSEC-2026-0486. The production npm audit reported zero vulnerabilities.
+- npm publish dry-run exited successfully. npm warned about manifest normalization and registry login. A locally packed tarball retained the `harness` entry point, installed into a temporary directory, and completed the documented HIR fixture with two probes and a review report. This does not verify registry credentials or a published package.
+- GitHub issues #1, #800, and #807 were closed when checked. Release-branch CodeQL alerts #86, #90, #91, and #92 remained open.
