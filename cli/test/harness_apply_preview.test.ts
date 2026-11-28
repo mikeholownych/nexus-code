@@ -36,5 +36,15 @@ describe("harness apply preview", () => {
     assert.ok(json.rollbackPlan.some((r: string) => /reverting that reviewed commit\/PR/i.test(r)));
     assert.deepEqual(preview.rollbackPlan, json.rollbackPlan);
     assert.equal(json.noApplyWarning, preview.noApplyWarning);
+
+    // Simulate a diff saved by a previous release before protected persistence.
+    const candidate = store.loadCandidate(done.candidateIds[0]);
+    const fixtureToken = "ghp_" + "aB3".repeat(12);
+    fs.appendFileSync(candidate.diffRef, `+ token=${fixtureToken}\n`);
+    const rebuilt = buildApplyPreview(store, done.id);
+    const diff = fs.readFileSync(path.join(rebuilt.previewDir, `${candidate.id}.diff.txt`), "utf8");
+    assert.equal(diff.includes(fixtureToken), false);
+    assert.match(diff, /REDACTED/);
+    assert.ok(fs.readFileSync(candidate.diffRef, "utf8").includes(fixtureToken));
   });
 });

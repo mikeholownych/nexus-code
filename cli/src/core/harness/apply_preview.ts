@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { ensurePrivateDir, writeFileDurably } from "../durable_file.js";
+import { ensurePrivateDir } from "../durable_file.js";
+import { writeProtectedTextFile } from "../persistence_protection.js";
 import { HarnessStore } from "./store.js";
 import type { HarnessCandidate, PromotionReport } from "./types.js";
 
@@ -17,7 +18,7 @@ export interface ApplyPreviewResult {
 }
 
 function safeDiff(base: string, cand: string): string {
-  const r = spawnSync("git", ["--no-pager", "diff", "--no-index", "--binary", "--", base, cand], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+  const r = spawnSync("git", ["--no-pager", "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--", base, cand], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
   if (r.status === 0) return "";
   if (r.status === 1) return (r.stdout ?? "").slice(0, 2 * 1024 * 1024);
   return `# diff unavailable\n# status=${String(r.status)}\n${(r.stderr ?? "").slice(0, 20000)}`;
@@ -57,19 +58,19 @@ export function buildApplyPreview(store: HarnessStore, runId: string): ApplyPrev
     summary.candidateDiffRefs.push({ candidateId: cid, diffRef: cand.diffRef, gateStatus: cand.gate.status });
     if (cand.diffRef && fs.existsSync(cand.diffRef)) {
       const target = path.join(previewDir, `${cid}.diff.txt`);
-      fs.copyFileSync(cand.diffRef, target);
+      writeProtectedTextFile(target, fs.readFileSync(cand.diffRef, "utf8"));
       files.push(target);
     } else if (cand.treeRef && fs.existsSync(cand.treeRef)) {
       const baseTree = path.join(store.baseDir(run.baseHarnessId), "tree");
       const diff = safeDiff(baseTree, cand.treeRef);
       const target = path.join(previewDir, `${cid}.diff.txt`);
-      writeFileDurably(target, diff, 0o600);
+      writeProtectedTextFile(target, diff);
       files.push(target);
     }
   }
 
   const jsonPath = path.join(previewDir, "preview.json");
-  writeFileDurably(jsonPath, JSON.stringify(summary, null, 2) + "\n", 0o600);
+  writeProtectedTextFile(jsonPath, JSON.stringify(summary, null, 2) + "\n");
   files.push(jsonPath);
   const md = [
     `# HIR Apply Preview ${runId}`,
@@ -97,7 +98,7 @@ export function buildApplyPreview(store: HarnessStore, runId: string): ApplyPrev
     "- If rolled back, revert the reviewed commit/PR and keep HIR evidence artifacts for audit.",
   ].join("\n") + "\n";
   const mdPath = path.join(previewDir, "preview.md");
-  writeFileDurably(mdPath, md, 0o600);
+  writeProtectedTextFile(mdPath, md);
   files.push(mdPath);
 
   return { runId, reportId: report.id, candidateId, createdAt, previewDir, files, noApplyWarning: summary.noApplyWarning, rollbackPlan };
