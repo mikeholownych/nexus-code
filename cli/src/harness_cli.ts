@@ -2,6 +2,7 @@ import type { Command } from "commander";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import pc from "picocolors";
+import { buildConfig } from "./config.js";
 import { HarnessOrchestrator } from "./core/harness/orchestrator.js";
 import { HarnessStore } from "./core/harness/store.js";
 import { setLibraryEntryStatus } from "./core/harness/library.js";
@@ -85,16 +86,24 @@ export function registerHarnessCommands(program: Command): void {
       const store = storeFrom(opts);
       const orch = new HarnessOrchestrator(store);
       const candidatePaths = Array.isArray(opts.candidate) ? opts.candidate.filter(Boolean) : (opts.candidate ? [opts.candidate] : []);
-      const nexusAgentConfig = opts.nexusAgent ? {
-        model: opts.nexusModel || process.env.NEXUS_MODEL || "gpt-4o-mini",
-        endpoint: opts.nexusEndpoint || process.env.NEXUS_ENDPOINT || process.env.OPENAI_BASE_URL || "http://127.0.0.1:11434/v1",
+      const connection = opts.nexusAgent || opts.nexusPropose ? buildConfig({
+        appliance: true,
+        model: opts.nexusModel || process.env.NEXUS_MODEL,
+        endpoint: opts.nexusEndpoint || process.env.NEXUS_ENDPOINT || process.env.OPENAI_BASE_URL,
         apiKey: opts.nexusApiKey || process.env.NEXUS_API_KEY || process.env.OPENAI_API_KEY,
+      }) : undefined;
+      const nexusAgentConfig = opts.nexusAgent && connection ? {
+        model: connection.model,
+        endpoint: connection.endpoint,
+        apiKey: connection.apiKey,
+        credentialOrigin: connection.credentialOrigin,
         maxSteps: Number.isFinite(opts.nexusMaxSteps) ? opts.nexusMaxSteps : undefined,
       } : undefined;
-      const nexusProposalConfig = opts.nexusPropose ? {
-        model: opts.nexusProposeModel || opts.nexusModel || process.env.NEXUS_MODEL || "gpt-4o-mini",
-        endpoint: opts.nexusProposeEndpoint || opts.nexusEndpoint || process.env.NEXUS_ENDPOINT || process.env.OPENAI_BASE_URL || "http://127.0.0.1:11434/v1",
-        apiKey: opts.nexusProposeApiKey || opts.nexusApiKey || process.env.NEXUS_API_KEY || process.env.OPENAI_API_KEY,
+      const nexusProposalConfig = opts.nexusPropose && connection ? {
+        model: opts.nexusProposeModel || connection.model,
+        endpoint: opts.nexusProposeEndpoint || connection.endpoint,
+        apiKey: opts.nexusProposeApiKey || connection.apiKey,
+        credentialOrigin: opts.nexusProposeApiKey ? undefined : connection.credentialOrigin,
       } : undefined;
       const run = await withJsonStdout(!!opts.json, () => orch.run(id, {
         store,

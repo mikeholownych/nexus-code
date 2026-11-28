@@ -13,6 +13,7 @@ export interface NexusModelProposalOptions {
   model: string;
   endpoint: string;
   apiKey?: string;
+  credentialOrigin?: string;
   maxSteps?: number;
   temperature?: number;
   sandbox?: "auto" | "bwrap" | "docker" | "none";
@@ -47,6 +48,7 @@ export class NexusModelProposalAdapter implements ProposalAdapter {
         model: cfg?.model ?? "test-model",
         endpoint: cfg?.endpoint ?? "http://127.0.0.1:1/v1",
         apiKey: cfg?.apiKey,
+        credentialOrigin: cfg?.credentialOrigin,
         maxSteps: cfg?.maxSteps ?? 6,
         temperature: cfg?.temperature ?? 0,
         workspace: work,

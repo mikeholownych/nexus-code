@@ -4,7 +4,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { withJsonStdout } from "../src/harness_cli.js";
+import { Command } from "commander";
+import { HarnessOrchestrator } from "../src/core/harness/orchestrator.js";
+import { registerHarnessCommands, withJsonStdout } from "../src/harness_cli.js";
 
 function cliBin() { return path.resolve("dist/index.js"); }
 
@@ -19,6 +21,31 @@ function mk() {
 }
 
 describe("nexus harness CLI", () => {
+  it("uses the local Nexus connection for probes and proposals with credentials bound to their origin", async (t) => {
+    const { tmp, state } = mk();
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const endpoint = "http://127.0.0.1:12345/v1";
+    for (const [key, value] of Object.entries({
+      LOCAL_LLM_ENDPOINT: endpoint, LOCAL_LLM_MODEL: "fixture-model",
+      LOCAL_LLM_API_KEY: "fixture-credential", LOCAL_LLM_CREDENTIAL_ORIGIN: endpoint,
+    })) {
+      const previous = process.env[key];
+      process.env[key] = value;
+      t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    }
+    const run = t.mock.method(HarnessOrchestrator.prototype, "run", async () => ({ status: "COMPLETED" }));
+    const program = new Command();
+    registerHarnessCommands(program);
+    await program.parseAsync(["harness", "run", "run", "--state-dir", state,
+      "--nexus-agent", "--nexus-propose", "--nexus-propose-endpoint", "http://127.0.0.1:12346/v1", "--json"], { from: "user" });
+    const [, options] = run.mock.calls[0].arguments;
+    assert.equal(options.nexusAgentConfig.endpoint, endpoint);
+    assert.equal(options.nexusAgentConfig.model, "fixture-model");
+    assert.equal(options.nexusAgentConfig.credentialOrigin, "http://127.0.0.1:12345");
+    assert.equal(options.nexusProposalConfig.endpoint, "http://127.0.0.1:12346/v1");
+    assert.equal(options.nexusProposalConfig.credentialOrigin, options.nexusAgentConfig.credentialOrigin);
+  });
+
   it("keeps incidental run output on stderr and restores stdout for the JSON result", async () => {
     const originalStdoutWrite = process.stdout.write;
     const originalStderrWrite = process.stderr.write;

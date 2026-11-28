@@ -18,6 +18,7 @@ export interface NexusAgentProbeOptions {
   model: string;
   endpoint: string;
   apiKey?: string;
+  credentialOrigin?: string;
   maxSteps?: number;
   temperature?: number;
   sandbox?: "auto" | "bwrap" | "docker" | "none";
@@ -86,6 +87,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
         model: cfg?.model ?? "test-model",
         endpoint: cfg?.endpoint ?? "http://127.0.0.1:1/v1",
         apiKey: cfg?.apiKey,
+        credentialOrigin: cfg?.credentialOrigin,
         maxSteps: cfg?.maxSteps ?? 8,
         temperature: cfg?.temperature ?? 0,
         workspace: candidateWork,
