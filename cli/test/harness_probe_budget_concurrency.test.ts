@@ -104,6 +104,32 @@ describe("HIR concurrent probe budget reservations", () => {
   });
 
 
+  it("caps probe time by the remaining run budget and blocks a late final result", async (t) => {
+    const f = await fixture(8);
+    f.run.budgets.maxConcurrentProbes = 1;
+    f.run.actualUsage.wallClockMs = f.run.budgets.maxWallClockMs - 1000;
+    f.store.saveRun(f.run);
+
+    let clock = Date.now();
+    t.mock.method(Date, "now", () => clock);
+    class LateAdapter extends CountingAdapter {
+      override async run(input: ProbeInput): Promise<ProbeResult> {
+        const result = await super.run(input);
+        if (input.candidateId !== "base" && input.case.id === "case4") clock += 1001;
+        return result;
+      }
+    }
+
+    const adapter = new LateAdapter();
+    const result = await new HarnessOrchestrator(f.store).run(f.run.id, { store: f.store, adapter, candidatePath: f.base });
+
+    assert.equal(adapter.calls.length, 8);
+    assert.ok(adapter.calls.every((call) => call.timeoutMs === 1000));
+    assert.equal(result.status, "BLOCKED");
+    assert.match(result.reason ?? "", /wall-clock budget exhausted/);
+    assert.equal(result.promotionReportId, undefined);
+  });
+
   it("accepts the configured concurrency ceiling and rejects larger values", async () => {
     const f = await fixture(4);
     const invalid = f.store.loadRun(f.run.id);

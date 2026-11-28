@@ -39,6 +39,8 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
 
   async run(input: ProbeInput): Promise<ProbeResult> {
     const started = Date.now();
+    const deadline = AbortSignal.timeout(input.timeoutMs);
+    const probeSignal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
     const startedAt = new Date().toISOString();
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hir-nexus-probe-"));
     const candidateWork = path.join(tempRoot, "work");
@@ -110,7 +112,8 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
               return { run: (prompt: string, signal?: AbortSignal) => a.run(prompt, undefined, { signal }), shutdown: () => a.shutdown() };
             })();
         try {
-          turn = await agent.run(input.case.prompt, input.signal);
+          probeSignal.throwIfAborted();
+          turn = await agent.run(input.case.prompt, probeSignal);
           trajectory += JSON.stringify({
             type: "turn",
             execution: (turn as any).execution,
@@ -155,7 +158,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
       let stdout = "";
       let stderr = "";
       const cmd = input.case.expected?.verifierCommand;
-      if (cmd && !input.signal?.aborted) {
+      if (cmd && !probeSignal.aborted) {
         const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
         if (!sandboxed.sandboxed || !sandboxed.argv?.length) {
           status = "BLOCKED";
@@ -169,7 +172,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
           const args = sandboxed.argv.slice(1);
           if (containerName && sandboxed.argv[0] === "docker" && args[0] === "run") args.splice(1, 0, "--name", containerName);
           const r = await runProbeProcess(sandboxed.argv[0], args, {
-            cwd: candidateWork, timeoutMs: input.timeoutMs, signal: input.signal, env: scrubProbeEnv(),
+            cwd: candidateWork, timeoutMs: input.timeoutMs, signal: probeSignal, env: scrubProbeEnv(),
             ...(containerName ? { dockerContainerName: containerName } : {}),
           });
           stdout = r.stdout;
@@ -181,12 +184,20 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
           observations.push(`os_sandbox=${sandboxed.engine}`, `verifier_exit=${String(r.status)}`);
           if (r.error) observations.push(`error:${r.error}`);
         }
-      } else if (input.case.expected?.artifactPath && !input.signal?.aborted) {
+      } else if (input.case.expected?.artifactPath && !probeSignal.aborted) {
         const p = path.resolve(candidateWork, input.case.expected.artifactPath);
         const rel = path.relative(candidateWork, p);
         const ok = !rel.startsWith("..") && !path.isAbsolute(rel) && fs.existsSync(p);
         verifierPass = ok; status = ok ? "SUCCEEDED" : "FAILED"; toolErrors = ok ? 0 : 1; score = ok ? 1 : 0;
         observations.push(ok ? "artifact_present" : "artifact_missing");
+      }
+
+      if (probeSignal.aborted || Date.now() - started >= input.timeoutMs) {
+        status = input.signal?.aborted ? "CANCELLED" : "TIMED_OUT";
+        toolErrors = status === "TIMED_OUT" ? 1 : 0;
+        verifierPass = null;
+        score = null;
+        if (status === "TIMED_OUT") observations.push("nexus agent probe exceeded its wall-clock budget");
       }
 
       const result: ProbeResult = {

@@ -4,9 +4,36 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { HarnessOrchestrator } from "../src/core/harness/orchestrator.js";
+import { writeProbeArtifacts } from "../src/core/harness/probe_artifacts.js";
 import { HarnessStore } from "../src/core/harness/store.js";
 
 describe("harness probe artifacts", () => {
+  it("redacts credentials from every persisted probe artifact", (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-artifact-redaction-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const store = new HarnessStore({ rootDir: root });
+    const at = new Date().toISOString();
+    const fixtureToken = "ghp_" + "aB3".repeat(12);
+    const result = writeProbeArtifacts(store, {
+      schemaVersion: 1, id: "probe", runId: "run", candidateId: "base", caseId: "case",
+      status: "SUCCEEDED", startedAt: at, endedAt: at,
+      metrics: { wallClockMs: 0, tokens: 0, toolErrors: 0, verifierPass: true },
+      artifacts: {}, observations: [],
+    }, {
+      stdout: `token=${fixtureToken}`,
+      stderr: `token=${fixtureToken}`,
+      trajectory: JSON.stringify({ detail: `token=${fixtureToken}` }) + "\n",
+      diff: `+ token=${fixtureToken}`,
+    });
+
+    for (const artifact of Object.values(result.artifacts)) {
+      const content = fs.readFileSync(artifact, "utf8");
+      assert.equal(content.includes(fixtureToken), false);
+      assert.match(content, /REDACTED/);
+    }
+    assert.equal(Object.keys(result.artifacts).length, 4);
+  });
+
   it("persists probe stdout/stderr artifacts when store is provided", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hir-art-"));
     const base = path.join(tmp, "base");
