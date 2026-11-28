@@ -27,10 +27,14 @@ describe("harness apply preview", () => {
     assert.match(md, /review-only/i);
     assert.match(md, /Rollback \/ safety/);
     assert.match(md, /reverting that reviewed commit\/PR/);
+    assert.match(md, /Live mutation: false/);
+    assert.match(md, /Recommended action:/);
+    assert.match(md, /do not apply to live harness\/profile state/i);
     const json = JSON.parse(fs.readFileSync(path.join(preview.previewDir, "preview.json"), "utf8"));
     assert.equal(json.liveMutation, false);
     assert.ok(Array.isArray(json.rollbackPlan));
     assert.ok(json.rollbackPlan.some((r: string) => /reverting that reviewed commit\/PR/i.test(r)));
     assert.deepEqual(preview.rollbackPlan, json.rollbackPlan);
+    assert.equal(json.noApplyWarning, preview.noApplyWarning);
   });
 });
