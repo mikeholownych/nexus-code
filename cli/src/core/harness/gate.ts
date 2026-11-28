@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { assertNoSensitivePersistenceContent, SensitivePersistenceError } from "../persistence_protection.js";
 import type { HarnessManifest, HirPolicy } from "./types.js";
 
 export interface GateFinding { severity: "info" | "warn" | "error"; code: string; message: string; path?: string }
@@ -63,6 +64,13 @@ export async function gateCandidateTree(opts: { baseManifest: HarnessManifest; c
       findings.push({ severity: "error", code: "path_escape", message: "path escapes candidate root", path: full });
       continue;
     }
+    try {
+      assertNoSensitivePersistenceContent(rel, "HIR candidate snapshot");
+    } catch (error) {
+      if (!(error instanceof SensitivePersistenceError)) throw error;
+      findings.push({ severity: "error", code: "secret_material", message: error.message });
+      continue;
+    }
     if (lst.isSymbolicLink()) {
       const real = await fs.promises.realpath(full).catch(() => "");
       if (!real || !isWithin(rootReal, real)) findings.push({ severity: "error", code: "symlink_escape", message: "symlink escapes candidate root", path: rel });
@@ -73,6 +81,12 @@ export async function gateCandidateTree(opts: { baseManifest: HarnessManifest; c
     if (lst.size > 256 * 1024) findings.push({ severity: "error", code: "too_large", message: "component exceeds 256KiB", path: rel });
     const buf = await fs.promises.readFile(full);
     const text = buf.toString("utf8");
+    try {
+      assertNoSensitivePersistenceContent(text, "HIR candidate snapshot");
+    } catch (error) {
+      if (!(error instanceof SensitivePersistenceError)) throw error;
+      findings.push({ severity: "error", code: "secret_material", message: error.message });
+    }
     for (const pat of SECRET_PATTERNS) if (pat.test(text)) findings.push({ severity: "error", code: "secret_material", message: `potential secret matches ${pat}`, path: rel });
     for (const pat of WEAKENING_PATTERNS) if (pat.test(text)) findings.push({ severity: "error", code: "policy_weakening", message: `policy weakening pattern: ${pat}`, path: rel });
   }

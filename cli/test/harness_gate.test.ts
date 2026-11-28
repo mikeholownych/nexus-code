@@ -23,6 +23,30 @@ describe("harness gate", () => {
     assert.ok(result.findings.some((f) => f.code === "secret_material"));
   });
 
+  it("blocks credentials detected by the shared persistence classifier", async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-gate-credential-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const base = path.join(root, "base");
+    const candidate = path.join(root, "candidate");
+    fs.mkdirSync(base);
+    fs.mkdirSync(candidate);
+    fs.writeFileSync(path.join(base, "SYSTEM.md"), "safe");
+    const fixtureToken = "xoxb-" + "aB3".repeat(8);
+    fs.writeFileSync(path.join(candidate, "SYSTEM.md"), fixtureToken);
+    const store = new HarnessStore({ rootDir: path.join(root, "state") });
+    const baseManifest = await snapshotHarnessFromPath({
+      sourcePath: base, store, id: "harn_base", sourceKind: "path", sourceRef: base,
+    });
+
+    const result = await gateCandidateTree({
+      baseManifest, candidatePath: candidate,
+      policy: { allowLiveProfileMutation: false, allowRepoMutation: false, allowNetwork: false, redactSecrets: true, approvalModePinned: "pinned" },
+    });
+    assert.equal(result.status, "FAIL");
+    assert.ok(result.findings.some((finding) => finding.code === "secret_material"));
+    assert.equal(JSON.stringify(result).includes(fixtureToken), false);
+  });
+
   it("fails symlink escape", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hir-gate-"));
     const base = path.join(tmp, "base");
