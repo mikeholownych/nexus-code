@@ -20,7 +20,7 @@ test("task suite rubric reference reaches the report as advisory evidence", asyn
       id: "case1",
       description: "Artifact case with a rubric",
       prompt: "Check the artifact",
-      expected: { artifactPath: "artifact.txt", rubricRef: "rubrics/foo.md" },
+      expected: { artifactPath: "artifact.txt", rubricRef: "rubrics/foo.md", rubricCriteria: [{ metric: "toolErrors", maximum: 0 }] },
     }],
   }));
   const store = new HarnessStore({ rootDir: path.join(root, "state") });
@@ -39,4 +39,11 @@ test("task suite rubric reference reaches the report as advisory evidence", asyn
   assert.equal(rubric.verdict, "unknown");
   assert.ok((rubric.confidence ?? 1) < 0.5);
   assert.match(String(rubric.advisoryReason), /non-authoritative|advisory only/i);
+  const criterion = entries.find((e) => e.advisoryReason?.includes("criterion toolErrors <= 0"));
+  assert.ok(criterion);
+  assert.equal(criterion.label, "advisory");
+  assert.equal(criterion.baseValue, 0);
+  assert.equal(criterion.candidateValue, 0);
+  assert.equal(criterion.verdict, "same");
+  assert.deepEqual(criterion.evidenceIds, rubric.evidenceIds);
 });

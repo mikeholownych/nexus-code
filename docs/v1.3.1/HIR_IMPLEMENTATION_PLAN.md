@@ -52,6 +52,8 @@ Unverified/excluded: "10x better" marketing claim.
 9. **Verifier boundary**: task-suite verifier commands are untrusted shell input. Mock and real probes require an OS sandbox with networking disabled; only the separately gated real-probe override may run unsandboxed.
 10. **Cancellation and incomplete evidence**: operator cancellation reaches active verifier processes and is durable across CLI processes. A cancelled, blocked, or timed-out required probe cannot produce a completed run or promotion report.
 
+Task cases may provide `expected.rubricCriteria` with a maximum for `wallClockMs` or `toolErrors`, such as `[{"metric":"toolErrors","maximum":0}]`. Reports compare measured base and candidate values against each threshold and cite both probes. These entries are advisory. `expected.rubricRef` identifies a rubric for operator review.
+
 ## 5. Architecture
 
 Dedicated HIR domain with operation-compatible persistence patterns. No new scheduler; no changes to goal/loop completion semantics.
