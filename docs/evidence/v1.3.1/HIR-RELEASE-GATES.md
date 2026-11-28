@@ -1,0 +1,52 @@
+# v1.3.1 HIR and Release Gate Evidence (measured)
+
+Snapshot date: 2026-11-28 (UTC). Release branch: `release/v1.3.1`.
+
+## Release-branch CI (measured)
+
+- Latest release-branch head observed: `a05c35970d6a518f9d4dff8e3569dd8696589d09` (`Merge pull request #946 ...`).
+  - CI: https://github.com/mikeholownych/nexus-code/actions/runs/46163431388 — **completed/success**.
+  - CodeQL: https://github.com/mikeholownych/nexus-code/actions/runs/46163431338 — **completed/success**.
+
+## Merged HIR/release PRs (measured)
+
+- PR #929 `feat(harness): harden apply-preview rollback guidance` merged into `release/v1.3.1`.
+  - PR: https://github.com/mikeholownych/nexus-code/pull/929
+  - head `ab4262fb34e36f1300b27ec1dde68e54e78fe4f9`, merge `2077f00e21cd0208e511771905882a3d3a212e38` @ 2026-11-28T02:39:40Z.
+  - Required checks at exact head: `test-matrix (22)`, `test-matrix (24)`, `linux-x86_64` SUCCESS.
+  - Post-merge release CI 46099167041 for `2077f00e` **failed** (`test-shard (22,2)` ENOENT in `acquirePtyLock`); fixed by PR #931.
+- PR #931 `test(cli): harden PTY lock takeover against concurrent removal` merged into `release/v1.3.1`.
+  - PR: https://github.com/mikeholownych/nexus-code/pull/931
+  - head `f411c6a8414ee0e70198dc9abaffa0d90142d0a4`, merge `688e29a402b71dcfe2243fec466afe36fc963b56` @ 2026-11-28T06:50:00Z.
+  - Required checks at exact head: `test-matrix (22)`, `test-matrix (24)`, `linux-x86_64` SUCCESS.
+  - Post-merge release CI: https://github.com/mikeholownych/nexus-code/actions/runs/46118426918 — **completed/success**.
+- PR #928 `docs(assurance): specify plugin execution containment` merged into `release/v1.3.1` (head `6ed05cf49c6927a0857780796c1e35a009aef64e`, required CI checks green). Disposition: docs-only assurance artifact; no runtime behavior change.
+
+## HIR implementation status (measured, code on release branch)
+
+Code present on `release/v1.3.1` includes:
+- Rollback guidance in apply preview (`cli/src/core/harness/apply_preview.ts`, tests/docs).
+- Advisory rubric evidence labeled non-authoritative (`cli/src/core/harness/compare.ts`).
+- Confidence calibration/cost-latency scorecard dimensions and report calibration summaries (`compare.ts`, `report.ts`, `compose.ts`).
+- Bounded parallel probes/budget enforcement (`orchestrator.ts`, run schema/budgets).
+- Library retrieval ranking/dedupe (`library.ts`).
+
+Remaining HIR hardening requires measured gap assessment before claiming "full functionality complete": richer rubric judges beyond advisory references, stronger confidence calibration follow-ups as needed, deeper parallel/budget hardening across adapters, stronger library injection/ranking, apply-preview/rollback polish follow-ups if needed, UX/schema/TUI/docs hardening. Any claim must cite tests/CI and explicit behavior.
+
+## CodeQL status (measured)
+
+- `refs/heads/main` open alerts requested for disposition: #69 `js/regex-injection`, #70 `js/bad-code-sanitization`, #78 `js/bad-code-sanitization`, #79 `js/shell-command-injection-from-environment`, #81 `js/shell-command-injection-from-environment`, #82 `js/incomplete-url-substring-sanitization`, #83 `js/incomplete-url-substring-sanitization` — all **open** (no dismissal) as of 2026-11-28.
+- `refs/heads/release/v1.3.1` open alerts (API, 2026-11-28): #86 `js/shell-command-injection-from-environment`, #87 `js/bad-code-sanitization`, #90 `js/shell-command-injection-from-environment`, #91 `js/bad-code-sanitization`, #92 `js/bad-code-sanitization`. Disposition/fix propagation to main remains required before release claim.
+
+## Release gates requiring owner/external action
+
+- **npm publish**: `@nexus-code-ai/nexus-code@1.3.1` manual first publish and OIDC Trusted Publishing setup. Owner-authorized only after all release work is completed and validated. No publish performed.
+- **Release tagging/main ancestry**: `release/v1.3.1 -> main` merge-commit PR, version-only stable commit as required, immutable tag ancestor-of-main per `docs/RELEASE_PROCESS.md`. Owner-authorized push/tag required.
+- **WP/issue reconciliation**: requires owner/repo maintainer agreement for closures/dispositions; evidence must be recorded.
+
+## Not claimed
+
+- No external/frontier-grade qualification.
+- No npm publication.
+- No release tag.
+- No claim that all HIR "full functionality" gaps are closed without targeted evidence per gap.
