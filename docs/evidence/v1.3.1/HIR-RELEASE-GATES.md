@@ -4,9 +4,10 @@ Snapshot date: 2026-11-28 (UTC). Release branch: `release/v1.3.1`.
 
 ## Release-branch CI (measured)
 
-- Latest release-branch head observed: `a05c35970d6a518f9d4dff8e3569dd8696589d09` (`Merge pull request #946 ...`).
-  - CI: https://github.com/mikeholownych/nexus-code/actions/runs/46163431388 — **completed/success**.
-  - CodeQL: https://github.com/mikeholownych/nexus-code/actions/runs/46163431338 — **completed/success**.
+- Latest release-branch head observed: `e891c9b99c0385d105bbc98a28e8b0ec788f35a6` (`Merge pull request #947 ...`, 2026-11-28).
+  - CI: https://github.com/mikeholownych/nexus-code/actions/runs/46170479176 — **completed/success**.
+  - CodeQL: https://github.com/mikeholownych/nexus-code/actions/runs/46170479140 — check separately (status not captured in this note).
+- Previous head: `a05c35970d6a518f9d4dff8e3569dd8696589d09` had CI 46163431388 success and CodeQL 46163431338 success.
 
 ## Merged HIR/release PRs (measured)
 
