@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { HarnessOrchestrator } from "../src/core/harness/orchestrator.js";
 import { HarnessStore } from "../src/core/harness/store.js";
-import { setLibraryEntryStatus } from "../src/core/harness/library.js";
+import { retrieveRelevantLibraryEntries, setLibraryEntryStatus } from "../src/core/harness/library.js";
 
 describe("harness library", () => {
   it("drafts entries from report and supports accept/reject without live mutation", async () => {
@@ -27,5 +27,24 @@ describe("harness library", () => {
     assert.equal(rejected.status, "rejected");
     // no live mutation: base still same
     assert.equal(fs.readFileSync(path.join(base, "SYSTEM.md"), "utf8"), "base");
+  });
+
+  it("ranks by query relevance and dedupes near-identical statements", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hir-lib-rank-"));
+    const store = new HarnessStore({ rootDir: path.join(tmp, "state") });
+    const now = new Date().toISOString();
+    const mk = (id: string, statement: string, status: "draft" | "accepted" = "accepted", extra: any = {}) => ({
+      schemaVersion: 1, id, runId: "run1", createdAt: now, updatedAt: now, status,
+      scope: { baseHarnessId: "base1", ...(extra.scope ?? {}) },
+      statement, evidenceIds: extra.evidenceIds ?? ["e1"], confidence: extra.confidence ?? "medium",
+      recommendation: extra.recommendation ?? "review",
+    } as any);
+    store.saveLibraryEntry(mk("l1", "Fix sandbox denial handling in shell probes", "accepted"));
+    store.saveLibraryEntry(mk("l2", "Improve prompt formatting for docs", "accepted"));
+    store.saveLibraryEntry(mk("l3", "Fix sandbox denial handling in shell probes", "draft")); // dup statement
+    const ranked = retrieveRelevantLibraryEntries(store, { baseHarnessId: "base1", statuses: ["accepted", "draft"], query: "shell sandbox denial probe", limit: 5 });
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].id, "l1"); // relevant + accepted
+    assert.ok(ranked.every((e, i) => ranked.findIndex((x) => x.statement.toLowerCase().replace(/\s+/g, " ").trim() === e.statement.toLowerCase().replace(/\s+/g, " ").trim()) === i));
   });
 });
