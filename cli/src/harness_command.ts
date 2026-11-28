@@ -1,6 +1,7 @@
 import type { HarnessConfig } from "./types.js";
 import { HarnessOrchestrator } from "./core/harness/orchestrator.js";
 import { HarnessStore } from "./core/harness/store.js";
+import { nexusRubricRequest } from "./core/harness/rubric_judge.js";
 import { buildApplyPreview } from "./core/harness/apply_preview.js";
 import { setLibraryEntryStatus } from "./core/harness/library.js";
 
@@ -9,7 +10,7 @@ export interface HarnessCommandResult { success: boolean; output: string }
 const USAGE = [
   "Usage: /harness init --task-suite <path> --base <path> [--base-kind path|profile|fixture]",
   "       init budgets: --max-tokens <n> --max-wall-clock-ms <n> --max-probe-wall-clock-ms <n> --max-concurrent-probes <n>",
-  "       /harness run <id> [--mock|--real] [--allow-unsandboxed-real-probe] [--candidate <path>]",
+  "       /harness run <id> [--mock|--real] [--nexus-judge] [--allow-unsandboxed-real-probe] [--candidate <path>]",
   "       /harness status [id] | show <id> | report <id> | apply-preview <id> | cancel <id>",
   "       /harness library list|show <id>|accept <id>|reject <id>",
   "Note: HIR never mutates live harness/profile state; promotion reports are review-only.",
@@ -36,7 +37,7 @@ function numericFlag(parts: string[], name: string): number | undefined {
   return Number(value);
 }
 
-export async function executeHarnessSlashCommand(args: string, _config: HarnessConfig, signal: AbortSignal): Promise<HarnessCommandResult> {
+export async function executeHarnessSlashCommand(args: string, config: HarnessConfig, signal: AbortSignal): Promise<HarnessCommandResult> {
   const parts = parseArgs(args.trim());
   if (parts.length === 0) return { success: false, output: USAGE };
   const stateDir = getFlag(parts, "--state-dir") ?? (process.env.NEXUS_STATE_DIR ? `${process.env.NEXUS_STATE_DIR}/harness` : undefined);
@@ -74,7 +75,10 @@ export async function executeHarnessSlashCommand(args: string, _config: HarnessC
       for (let i = 0; i < rest.length; i++) {
         if (rest[i] === "--candidate" && rest[i + 1]) { candidatePaths.push(rest[i + 1]); i++; }
       }
-      const run = await orch.run(id, { store, mock, real, candidatePath: candidatePaths[0], candidatePaths, allowUnsandboxedRealProbe, signal });
+      const run = await orch.run(id, {
+        store, mock, real, candidatePath: candidatePaths[0], candidatePaths, allowUnsandboxedRealProbe, signal,
+        rubricRequest: rest.includes("--nexus-judge") ? nexusRubricRequest(config) : undefined,
+      });
       return { success: run.status === "COMPLETED", output: JSON.stringify(run, null, 2) };
     }
     if (sub === "status") {
