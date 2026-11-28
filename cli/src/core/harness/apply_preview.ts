@@ -79,17 +79,22 @@ export function buildApplyPreview(store: HarnessStore, runId: string): ApplyPrev
     `- Run: ${runId}`,
     `- Report: ${report.id}`,
     `- Recommended candidate: ${candidateId ?? "(none)"}`,
+    `- Recommended action: ${summary.recommendedAction}`,
+    `- Live mutation: false`,
     "",
     "## Candidate diffs",
-    ...summary.candidateDiffRefs.map((c) => `- ${c.candidateId}: gate=${c.gateStatus} diff=${c.diffRef || "(generated)"}`),
+    ...(summary.candidateDiffRefs.length > 0
+      ? summary.candidateDiffRefs.map((c) => `- ${c.candidateId}: gate=${c.gateStatus} diff=${c.diffRef || "(generated)"}`)
+      : ["- (no candidate diffs)"]),
     "",
     "## Rollback / safety",
     ...rollbackPlan.map((r) => `- ${r}`),
     "",
     "## Manual apply (reviewed)",
-    "- Inspect preview.json and candidate diff files.",
-    "- Apply only approved changes in a separate reviewed commit/worktree.",
+    "- Inspect preview.json and candidate diff files before any human-reviewed apply.",
+    "- Apply only approved changes in a separate reviewed commit/worktree; do not apply to live harness/profile state.",
     "- Re-run deterministic verification and full required checks before merge/release.",
+    "- If rolled back, revert the reviewed commit/PR and keep HIR evidence artifacts for audit.",
   ].join("\n") + "\n";
   const mdPath = path.join(previewDir, "preview.md");
   writeFileDurably(mdPath, md, 0o600);
