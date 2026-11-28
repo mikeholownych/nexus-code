@@ -26,7 +26,7 @@ export interface NexusAgentProbeOptions {
 }
 
 export interface NexusAgentProbeAdapterOptions {
-  createAgent?: (config: HarnessConfig, workspace: string) => { run: (prompt: string, signal?: AbortSignal) => Promise<TurnResult>; shutdown?: () => void };
+  createAgent?: (config: HarnessConfig, workspace: string) => { run: (prompt: string, signal?: AbortSignal) => Promise<TurnResult>; getTokenStats?: AutonomousAgent["getTokenStats"]; shutdown?: () => void };
   resolveConfig?: (input: ProbeInput) => NexusAgentProbeOptions | undefined;
   resolveCoreBinary?: () => string | undefined;
 }
@@ -105,17 +105,19 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
       process.env.NEXUS_STATE_DIR = stateDir;
       let turn: TurnResult | undefined;
       let trajectory = "";
+      let tokenStats: ReturnType<AutonomousAgent["getTokenStats"]> | undefined;
       let agentErr: unknown;
       try {
         const agent = this.opts.createAgent
           ? this.opts.createAgent(agentCfg, candidateWork)
           : (() => {
               const a = new AutonomousAgent(agentCfg, 1, { durable: false });
-              return { run: (prompt: string, signal?: AbortSignal) => a.run(prompt, undefined, { signal }), shutdown: () => a.shutdown() };
+              return { run: (prompt: string, signal?: AbortSignal) => a.run(prompt, undefined, { signal }), getTokenStats: () => a.getTokenStats(), shutdown: () => a.shutdown() };
             })();
         try {
           probeSignal.throwIfAborted();
           turn = await agent.run(input.case.prompt, probeSignal);
+          tokenStats = agent.getTokenStats?.();
           trajectory += JSON.stringify({
             type: "turn",
             execution: (turn as any).execution,
@@ -125,7 +127,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
             steps: (turn as any).steps,
             continuation: (turn as any).continuation,
             capacity: (turn as any).capacity,
-            usage: (turn as any).usage,
+            usage: tokenStats ?? (turn as any).usage,
           }) + "\n";
         } finally {
           try { agent.shutdown?.(); } catch {}
@@ -150,7 +152,11 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
       }
       observations.push(`sandbox=${String((agentCfg as any).sandbox ?? "auto")}`, `network=${String((agentCfg as any).sandboxNetwork ?? false)}`);
 
-      const turnTokens = Number((turn as any)?.usage?.totalTokens ?? (turn as any)?.usage?.promptTokens ?? 0);
+      if (tokenStats) {
+        observations.push(`turn_reported_token_requests=${tokenStats.reportedRequests}`,
+          `turn_estimated_token_requests=${tokenStats.estimatedRequests}`);
+      }
+      const turnTokens = Number(tokenStats?.total ?? (turn as any)?.usage?.totalTokens ?? (turn as any)?.usage?.promptTokens ?? 0);
       const turnToolErrors = Number((turn as any)?.continuation?.toolInvocations != null && (turn as any)?.execution !== "COMPLETED" ? 1 : 0);
       let verifierPass: boolean | null = null;
       const turnOk = !!turn && (turn as any).execution === "COMPLETED";
@@ -205,7 +211,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
       const result: ProbeResult = {
         schemaVersion: 1, id: `hprobe_${randomUUID()}`, runId: input.runId, candidateId: input.candidateId, caseId: input.case.id,
         status, startedAt, endedAt: new Date().toISOString(),
-        metrics: { wallClockMs: Date.now() - started, tokens: Number.isFinite(turnTokens) ? turnTokens : 0, toolErrors, verifierPass, score },
+        metrics: { wallClockMs: Date.now() - started, tokens: Number.isSafeInteger(turnTokens) && turnTokens >= 0 ? turnTokens : 0, toolErrors, verifierPass, score },
         artifacts: {}, observations,
       };
       return input.store ? writeProbeArtifacts(input.store, result, { stdout, stderr, trajectory }) : result;
