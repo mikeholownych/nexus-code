@@ -70,3 +70,5 @@ The documented fixture workflow ran against the built CLI at `183c02ca`. Its run
 - The security lifecycle script passed after adding the installed Rust scanner to PATH. Cargo audit reported one allowed warning, RUSTSEC-2026-0486. The production npm audit reported zero vulnerabilities.
 - npm publish dry-run exited successfully. npm warned about manifest normalization and registry login. A locally packed tarball retained the `harness` entry point, installed into a temporary directory, and completed the documented HIR fixture with two probes and a review report. This does not verify registry credentials or a published package.
 - GitHub issues #1, #800, and #807 were closed when checked. Release-branch CodeQL alerts #86, #90, #91, and #92 remained open.
+
+Branch-scoped CodeQL inspection showed that #69, #70, #78, #79, #81, #82, and #83 are fixed on `release/v1.3.1` and remain open on `main`. Their main-branch dispositions must be rechecked after the authorized release-to-main merge and scan. Release alert #87 is fixed. The release branch still has four open alerts: #86, #90, #91, and #92.
