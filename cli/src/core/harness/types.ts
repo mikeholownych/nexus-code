@@ -98,6 +98,7 @@ export interface HirTaskCase {
     verifierCommand?: string;
     artifactPath?: string;
     rubricRef?: string;
+    rubricPrompt?: string;
     rubricCriteria?: Array<{ metric: "wallClockMs" | "toolErrors"; maximum: number }>;
   };
 }

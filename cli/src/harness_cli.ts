@@ -6,6 +6,7 @@ import { buildConfig } from "./config.js";
 import { HarnessOrchestrator } from "./core/harness/orchestrator.js";
 import { HarnessStore } from "./core/harness/store.js";
 import { setLibraryEntryStatus } from "./core/harness/library.js";
+import { nexusRubricRequest } from "./core/harness/rubric_judge.js";
 import { buildApplyPreview } from "./core/harness/apply_preview.js";
 
 function out(obj: unknown, json = false): void {
@@ -81,6 +82,7 @@ export function registerHarnessCommands(program: Command): void {
     .option("--nexus-endpoint <url>", "Endpoint for --nexus-agent")
     .option("--nexus-api-key <key>", "API key for --nexus-agent (prefer env/config; avoid in shell history)")
     .option("--nexus-max-steps <n>", "Max agent steps for --nexus-agent (default 8)", (v) => parseInt(v, 10))
+    .option("--nexus-judge", "Evaluate task-suite rubric prompts with advisory model judgments")
     .option("--nexus-propose", "Use Nexus model proposal adapter for round>1 candidate generation (isolated, no live mutation)")
     .option("--nexus-propose-model <id>", "Model for --nexus-propose (defaults to --nexus-model/NEXUS_MODEL)")
     .option("--nexus-propose-endpoint <url>", "Endpoint for --nexus-propose (defaults to --nexus-endpoint/NEXUS_ENDPOINT)")
@@ -94,7 +96,7 @@ export function registerHarnessCommands(program: Command): void {
       const store = storeFrom(opts);
       const orch = new HarnessOrchestrator(store);
       const candidatePaths = Array.isArray(opts.candidate) ? opts.candidate.filter(Boolean) : (opts.candidate ? [opts.candidate] : []);
-      const connection = opts.nexusAgent || opts.nexusPropose ? buildConfig({
+      const connection = opts.nexusAgent || opts.nexusPropose || opts.nexusJudge ? buildConfig({
         appliance: true,
         model: opts.nexusModel || process.env.NEXUS_MODEL,
         endpoint: opts.nexusEndpoint || process.env.NEXUS_ENDPOINT || process.env.OPENAI_BASE_URL,
@@ -119,6 +121,7 @@ export function registerHarnessCommands(program: Command): void {
         real: !!opts.real,
         nexusAgent: !!opts.nexusAgent,
         nexusPropose: !!opts.nexusPropose,
+        rubricRequest: opts.nexusJudge && connection ? nexusRubricRequest(connection) : undefined,
         nexusAgentConfig,
         nexusProposalConfig,
         dryRun: !!opts.dryRun,

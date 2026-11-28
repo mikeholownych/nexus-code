@@ -1,3 +1,4 @@
+import { judgeRubric, type HirRubricRequest } from "./rubric_judge.js";
 import { acquireFileGuard, releaseFileGuard } from "../file_guard.js";
 import { activateInferenceSubmissionAdmissionScope, OperationInferenceAdmissionError, withInferenceSubmissionAdmissionScope, type InferenceSubmissionAdmissionScope } from "../inference_admission.js";
 import * as fs from "node:fs";
@@ -51,6 +52,7 @@ export interface HirRunOptions {
   candidatePaths?: string[];
   adapter?: ProbeAdapter;
   proposalAdapter?: ProposalAdapter;
+  rubricRequest?: HirRubricRequest;
   allowUnsandboxedRealProbe?: boolean;
   signal?: AbortSignal;
   nexusAgentConfig?: { model: string; endpoint: string; apiKey?: string; maxSteps?: number; temperature?: number; sandbox?: "auto" | "bwrap" | "docker" | "none"; network?: boolean };
@@ -524,6 +526,19 @@ export class HarnessOrchestrator {
           if (remainingWallClockMs() <= 0 || (run.status as string) === "BLOCKED") break;
         }
         const scorecard = compareProbes(baseProbes, candProbes, candidate.id, suite.cases);
+        if (opts.rubricRequest && (run.status as string) !== "BLOCKED") {
+          for (const probe of candProbes) {
+            if (opts.signal?.aborted || store.cancellationRequested(runId)) return this.cancelInStore(runId, store);
+            const rubric = suite.cases.find((taskCase) => taskCase.id === probe.caseId)?.expected?.rubricPrompt;
+            const baseline = baseProbeByCase.get(probe.caseId);
+            const remainingMs = remainingWallClockMs();
+            if (remainingMs <= 0) break;
+            if (!rubric || !baseline) continue;
+            const timeout = AbortSignal.timeout(remainingMs);
+            const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+            scorecard.push(await judgeRubric(rubric, baseline, probe, opts.rubricRequest, signal));
+          }
+        }
         roundRecord.scorecard.push(...scorecard);
         allScorecards.push(...scorecard);
         const decision = composeDecision(candidate.id, scorecard);

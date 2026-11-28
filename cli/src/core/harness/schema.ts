@@ -62,6 +62,7 @@ export function validateHirTaskSuite(value: unknown): ValidationResult {
               errors.push(`case ${i} invalid rubricCriteria`);
             }
           }
+          if (e.rubricPrompt !== undefined && (!isString(e.rubricPrompt) || !e.rubricPrompt.trim() || e.rubricPrompt.length > 800)) errors.push(`case ${i} invalid rubricPrompt`);
           if (e.rubricRef !== undefined && !isString(e.rubricRef)) errors.push(`case ${i} invalid rubricRef`);
         }
       }
