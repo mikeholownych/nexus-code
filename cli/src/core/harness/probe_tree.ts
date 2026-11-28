@@ -7,6 +7,10 @@ function escapesRoot(root: string, target: string): boolean {
   return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
 }
 
+export function isExcludedProbePath(relative: string): boolean {
+  return relative.split(path.sep).some((part) => part === ".git" || part === "node_modules");
+}
+
 /** Copy a candidate tree without following links outside it or recursing through directory-link cycles. */
 export function copyProbeTree(src: string, dst: string): void {
   const root = fs.realpathSync(src);
@@ -27,13 +31,14 @@ export function copyProbeTree(src: string, dst: string): void {
     ensurePrivateDir(destination);
     try {
       for (const entry of fs.readdirSync(realSource, { withFileTypes: true })) {
-        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        if (isExcludedProbePath(entry.name)) continue;
         const childSource = path.join(realSource, entry.name);
         const childDestination = path.join(destination, entry.name);
         const childStat = fs.lstatSync(childSource);
         if (childStat.isSymbolicLink()) {
           const target = fs.realpathSync(childSource);
           if (escapesRoot(root, target)) throw new Error(`symlink escapes probe source: ${childSource}`);
+          if (isExcludedProbePath(path.relative(root, target))) throw new Error("Symlink targets an excluded probe path.");
           if (fs.statSync(target).isDirectory()) copy(target, childDestination);
           else {
             ensurePrivateDir(path.dirname(childDestination));
