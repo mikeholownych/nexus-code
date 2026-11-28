@@ -253,7 +253,7 @@ test("a real process crash after an MCP side effect resumes as unknown without r
 });
 
 type FileMutationCrashInput = {
-  toolName: "write_file" | "edit_file" | "delete_file";
+  toolName: "write_file" | "edit_file" | "patch_file" | "delete_file";
   toolArgs: Record<string, unknown>;
   initialFiles?: Record<string, string>;
   prompt: string;
@@ -372,6 +372,16 @@ test("an edit_file completed before process death remains unknown and is not aut
     initialFiles: { "written.txt": "before\n" },
     expectedContent: "after\n",
     prompt: "Replace before with after in written.txt.",
+  });
+});
+
+test("a patch_file completed before process death remains unknown and is not automatically replayed", { timeout: 60_000 }, async () => {
+  await recoverAfterFileMutationCrash({
+    toolName: "patch_file",
+    toolArgs: { path: "written.txt", patch: "@@ -1,1 +1,1 @@\n-before\n+after\n" },
+    initialFiles: { "written.txt": "before\n" },
+    expectedContent: "after\n",
+    prompt: "Patch written.txt from before to after.",
   });
 });
 
