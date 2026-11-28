@@ -1,7 +1,9 @@
+import { acquireFileGuard, releaseFileGuard } from "../file_guard.js";
+import { activateInferenceSubmissionAdmissionScope, OperationInferenceAdmissionError, withInferenceSubmissionAdmissionScope, type InferenceSubmissionAdmissionScope } from "../inference_admission.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { ensurePrivateDir, writeFileDurably } from "../durable_file.js";
+import { ensurePrivateDir, withDurableSync, writeFileDurably } from "../durable_file.js";
 import { HarnessStore } from "./store.js";
 import { snapshotHarnessFromPath } from "./snapshot.js";
 import { snapshotHarnessFromProfile } from "./profile_snapshot.js";
@@ -31,6 +33,7 @@ export interface HirInitOptions {
   baseHarnessId?: string;
   maxRounds?: number;
   maxProbes?: number;
+  maxTokens?: number;
   maxWallClockMs?: number;
   maxProbeWallClockMs?: number;
   maxCandidatesPerRound?: number;
@@ -63,6 +66,7 @@ function defaultBudgets(opts: HirInitOptions) {
     maxWallClockMs: Math.max(1, opts.maxWallClockMs ?? 60_000),
     maxProbeWallClockMs: Math.max(1, opts.maxProbeWallClockMs ?? 30_000),
     maxConcurrentProbes: 1,
+    maxTokens: opts.maxTokens,
   };
 }
 
@@ -155,7 +159,7 @@ export class HarnessOrchestrator {
       candidateIds: [],
       probeIds: [],
       evidenceIds: [],
-      actualUsage: { probes: 0, wallClockMs: 0, tokens: 0 },
+      actualUsage: { probes: 0, wallClockMs: 0, tokens: 0, ...(opts.maxTokens === undefined ? {} : { tokenReservations: 0 }) },
       nextAction: "Run `nexus harness run <id> --mock` to evaluate with deterministic mock probes.",
     };
     assertValid("run", run, validateHirRun);
@@ -168,6 +172,8 @@ export class HarnessOrchestrator {
 
   async run(runId: string, opts: HirRunOptions = {}): Promise<HarnessImprovementRun> {
     const store = opts.store ?? this.store;
+    const guard = acquireFileGuard(path.join(store.runDir(runId), "run.guard"), { label: "HIR run", waitMs: 0 });
+    if (!guard) throw new Error("This HIR run is already being driven.");
     const cancellation = new AbortController();
     const poll = setInterval(() => {
       if (store.cancellationRequested(runId)) cancellation.abort(new Error("HIR cancellation requested"));
@@ -175,13 +181,26 @@ export class HarnessOrchestrator {
     poll.unref?.();
     const signal = opts.signal ? AbortSignal.any([opts.signal, cancellation.signal]) : cancellation.signal;
     try {
-      return await this.runInternal(runId, { ...opts, store, signal });
+      return await withInferenceSubmissionAdmissionScope((scope) => this.runInternal(runId, { ...opts, store, signal }, scope));
+    } catch (error) {
+      if (error instanceof OperationInferenceAdmissionError && (error.failure === "token_budget_exhausted" || error.failure === "output_limit_unsupported")) {
+        const saved = store.loadRun(runId);
+        if (saved.status === "BLOCKED" || saved.status === "CANCELLED") return saved;
+        saved.status = "BLOCKED";
+        saved.reason = error.message;
+        saved.updatedAt = nowIso();
+        withDurableSync(() => store.saveRun(saved));
+        recordEvent(store, runId, "hir.blocked", error.message);
+        return saved;
+      }
+      throw error;
     } finally {
       clearInterval(poll);
+      releaseFileGuard(guard);
     }
   }
 
-  private async runInternal(runId: string, opts: HirRunOptions): Promise<HarnessImprovementRun> {
+  private async runInternal(runId: string, opts: HirRunOptions, scope: InferenceSubmissionAdmissionScope): Promise<HarnessImprovementRun> {
     const store = opts.store ?? this.store;
     const run = store.loadRun(runId);
     if (["COMPLETED", "CANCELLED", "FAILED"].includes(run.status)) return run;
@@ -243,6 +262,34 @@ export class HarnessOrchestrator {
       recordEvent(store, run.id, "hir.completed", run.reason, { dryRun: true, mock: !!opts.mock, real: !!opts.real, cases: suite.cases.length, candidates: uniqueCandidates.length, gates });
       return run;
     }
+    const tokenCap = run.budgets.maxTokens;
+    if (tokenCap !== undefined) {
+      if (run.actualUsage.tokenReservations === undefined && run.rounds.length === 0 && run.actualUsage.probes === 0) {
+        run.actualUsage.tokenReservations = 0;
+      }
+      activateInferenceSubmissionAdmissionScope(scope, (input, output) => {
+        const reserved = run.actualUsage.tokenReservations;
+        if (run.status === "BLOCKED" || input === undefined || !Number.isSafeInteger(input) || input < 1
+          || output === undefined || !Number.isSafeInteger(output) || output < 1
+          || reserved === undefined || tokenCap - reserved <= input) {
+          run.status = "BLOCKED";
+          run.reason = "HIR token budget cannot admit this provider request.";
+          run.nextAction = "Start a new HIR run with a sufficient token budget.";
+          run.updatedAt = nowIso();
+          withDurableSync(() => store.saveRun(run));
+          recordEvent(store, run.id, "hir.blocked", run.reason, { maxTokens: tokenCap });
+          throw new OperationInferenceAdmissionError("token_budget_exhausted", run.reason);
+        }
+        const limit = Math.min(output, tokenCap - reserved - input);
+        run.actualUsage.tokenReservations = reserved + input + limit;
+        run.updatedAt = nowIso();
+        withDurableSync(() => store.saveRun(run));
+        if (opts.signal?.aborted || store.cancellationRequested(runId)) {
+          throw new OperationInferenceAdmissionError("token_budget_exhausted", "HIR cancelled before provider dispatch.");
+        }
+        return limit;
+      }, { requireOutputTokenLimit: true });
+    }
     run.status = "PROBING";
     run.updatedAt = nowIso();
     store.saveRun(run);
@@ -290,6 +337,7 @@ export class HarnessOrchestrator {
           libraryEntries,
         });
         if (opts.signal?.aborted || store.cancellationRequested(runId)) return this.cancelInStore(runId, store);
+        if ((run.status as string) === "BLOCKED") break;
         if (proposals.length > 0) {
           roundInputs = proposals.map((p) => path.resolve(p.candidatePath));
           recordEvent(store, run.id, "hir.proposals", `Round ${round} received ${proposals.length} proposal(s)`, { round, proposals: proposals.map((p) => ({ candidatePath: p.candidatePath, source: p.source, rationale: p.rationale, targetWeaknesses: p.targetWeaknesses })) });
@@ -412,6 +460,7 @@ export class HarnessOrchestrator {
         run.actualUsage.tokens += b.metrics.tokens ?? 0;
         recordEvidence(store, run.id, { kind: "probe", subjectId: b.id, summary: `base ${c.id} ${b.status}`, refs: [b.id], confidence: "high", deterministic: b.metrics.verifierPass !== null });
         if (opts.signal?.aborted || store.cancellationRequested(runId) || b.status === "CANCELLED") return "BLOCKED";
+        if ((run.status as string) === "BLOCKED") return "BLOCKED";
         if (b.status === "BLOCKED" || b.status === "TIMED_OUT" || (b.status === "FAILED" && b.metrics.verifierPass === null)) {
           run.status = "BLOCKED";
           run.reason = `Required baseline probe ${b.id} did not complete with usable evidence (${b.status}).`;
@@ -451,6 +500,7 @@ export class HarnessOrchestrator {
             run.actualUsage.tokens += r.p.metrics.tokens ?? 0;
             recordEvidence(store, run.id, { kind: "probe", subjectId: r.p.id, summary: `candidate ${candidate.id} ${r.c.id} ${r.p.status}`, refs: [r.p.id], confidence: "high", deterministic: r.p.metrics.verifierPass !== null });
             if (opts.signal?.aborted || store.cancellationRequested(runId) || r.p.status === "CANCELLED") return this.cancelInStore(runId, store);
+            if ((run.status as string) === "BLOCKED") continue;
             if (r.p.status === "BLOCKED" || r.p.status === "TIMED_OUT" || (r.p.status === "FAILED" && r.p.metrics.verifierPass === null)) {
               run.status = "BLOCKED";
               run.reason = `Required candidate probe ${r.p.id} did not complete with usable evidence (${r.p.status}).`;

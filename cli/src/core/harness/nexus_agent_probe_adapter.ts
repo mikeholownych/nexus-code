@@ -160,7 +160,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
       let stdout = "";
       let stderr = "";
       const cmd = input.case.expected?.verifierCommand;
-      if (cmd && !probeSignal.aborted) {
+      if (turnOk && cmd && !probeSignal.aborted) {
         const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
         if (!sandboxed.sandboxed || !sandboxed.argv?.length) {
           status = "BLOCKED";
@@ -186,7 +186,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
           observations.push(`os_sandbox=${sandboxed.engine}`, `verifier_exit=${String(r.status)}`);
           if (r.error) observations.push(`error:${r.error}`);
         }
-      } else if (input.case.expected?.artifactPath && !probeSignal.aborted) {
+      } else if (turnOk && input.case.expected?.artifactPath && !probeSignal.aborted) {
         const p = path.resolve(candidateWork, input.case.expected.artifactPath);
         const rel = path.relative(candidateWork, p);
         const ok = !rel.startsWith("..") && !path.isAbsolute(rel) && fs.existsSync(p);

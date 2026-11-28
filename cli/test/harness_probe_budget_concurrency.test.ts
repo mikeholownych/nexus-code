@@ -1,3 +1,4 @@
+import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired } from "../src/core/inference_admission.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -103,6 +104,28 @@ describe("HIR concurrent probe budget reservations", () => {
     assert.equal(result.status, "BLOCKED");
   });
 
+
+  it("reserves a run-wide inference budget before dispatch and blocks incomplete results", async () => {
+    const f = await fixture(8);
+    f.run.budgets.maxTokens = 7;
+    f.run.budgets.maxConcurrentProbes = 1;
+    f.store.saveRun(f.run);
+    const allowances: number[] = [];
+    class InferenceAdapter extends CountingAdapter {
+      override async run(input: ProbeInput): Promise<ProbeResult> {
+        assert.equal(currentInferenceOutputTokenLimitRequired(), true);
+        const admission = beginCurrentInferenceSubmission(3, 10);
+        allowances.push(admission.outputTokenLimit!);
+        assert.equal(f.store.loadRun(f.run.id).actualUsage.tokenReservations, 7);
+        return super.run(input);
+      }
+    }
+    const result = await new HarnessOrchestrator(f.store).run(f.run.id, { store: f.store, adapter: new InferenceAdapter() });
+    assert.deepEqual(allowances, [4]);
+    assert.equal(result.status, "BLOCKED");
+    assert.match(result.reason ?? "", /token budget/);
+    assert.equal(result.promotionReportId, undefined);
+  });
 
   it("caps probe time by the remaining run budget and blocks a late final result", async (t) => {
     const f = await fixture(8);

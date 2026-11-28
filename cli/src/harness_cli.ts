@@ -46,6 +46,7 @@ export function registerHarnessCommands(program: Command): void {
     .option("--base-kind <kind>", "fixture|path|profile", "path")
     .option("--max-rounds <n>", "Maximum rounds (default 1)", (v) => parseInt(v, 10))
     .option("--max-candidates-per-round <n>", "Maximum candidates per round (default 4)", (v) => parseInt(v, 10))
+    .option("--max-tokens <n>", "Maximum reserved inference tokens across probes and proposals", Number)
     .option("--max-probes <n>", "Maximum probes (default 8)", (v) => parseInt(v, 10))
     .option("--state-dir <path>", "Harness state root (defaults to NEXUS_STATE_DIR/harness or ~/.nexus/harness)")
     .option("--json", "Emit JSON")
@@ -59,6 +60,7 @@ export function registerHarnessCommands(program: Command): void {
         store,
         maxRounds: Number.isFinite(opts.maxRounds) ? opts.maxRounds : undefined,
         maxCandidatesPerRound: Number.isFinite(opts.maxCandidatesPerRound) ? opts.maxCandidatesPerRound : undefined,
+        maxTokens: opts.maxTokens,
         maxProbes: Number.isFinite(opts.maxProbes) ? opts.maxProbes : undefined,
       });
       out(opts.json ? run : `Created ${statusLine(run)}\n${run.nextAction ?? ""}`.trim(), opts.json);

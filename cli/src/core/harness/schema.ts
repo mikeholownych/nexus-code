@@ -93,6 +93,7 @@ export function validateHirRun(value: unknown): ValidationResult {
   if (!isObject(r.actualUsage)) errors.push("invalid actualUsage");
   else {
     const u = r.actualUsage as any;
+    if (u.tokenReservations !== undefined && !isNonNegInt(u.tokenReservations)) errors.push("invalid actualUsage.tokenReservations");
     for (const k of ["probes", "wallClockMs", "tokens"]) if (!isNonNegInt(u[k])) errors.push(`invalid actualUsage.${k}`);
   }
   return { ok: errors.length === 0, errors };
