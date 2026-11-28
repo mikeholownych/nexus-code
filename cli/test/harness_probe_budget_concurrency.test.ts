@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired } from "../src/core/inference_admission.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -124,6 +125,29 @@ describe("HIR concurrent probe budget reservations", () => {
     assert.deepEqual(allowances, [4]);
     assert.equal(result.status, "BLOCKED");
     assert.match(result.reason ?? "", /token budget/);
+    assert.equal(result.promotionReportId, undefined);
+  });
+
+  it("aborts proposal generation when the remaining run budget expires", async (t) => {
+    const f = await fixture(16);
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    f.run.budgets.maxRounds = 2;
+    f.run.budgets.maxWallClockMs = 1000;
+    f.store.saveRun(f.run);
+    let proposalSignal: AbortSignal | undefined;
+    const result = await new HarnessOrchestrator(f.store).run(f.run.id, {
+      store: f.store, mock: true,
+      proposalAdapter: {
+        async propose({ signal }) {
+          proposalSignal = signal;
+          await delay(2000, undefined, { signal });
+          return [];
+        },
+      },
+    });
+    assert.equal(proposalSignal?.aborted, true);
+    assert.equal(result.status, "BLOCKED");
+    assert.match(result.reason ?? "", /wall-clock budget exhausted/);
     assert.equal(result.promotionReportId, undefined);
   });
 

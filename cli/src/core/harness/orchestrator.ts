@@ -324,8 +324,12 @@ export class HarnessOrchestrator {
         ].join(" ").slice(0, 4000);
         const libraryEntries = retrieveRelevantLibraryEntries(store, { baseHarnessId: baseManifest.id, limit: 5, statuses: ["accepted", "draft"], query: libraryQuery });
         recordEvent(store, run.id, "hir.library.retrieved", `Round ${round} retrieved ${libraryEntries.length} library entries`, { round, entryIds: libraryEntries.map((e) => e.id), statuses: libraryEntries.map((e) => e.status) });
+        const remainingMs = remainingWallClockMs();
+        if (remainingMs <= 0) break;
+        const proposalDeadline = AbortSignal.timeout(remainingMs);
+        const proposalSignal = opts.signal ? AbortSignal.any([opts.signal, proposalDeadline]) : proposalDeadline;
         const proposals = await proposalAdapter.propose({
-          signal: opts.signal,
+          signal: proposalSignal,
           run,
           suite,
           baseTree,
@@ -335,8 +339,12 @@ export class HarnessOrchestrator {
           priorScorecards: allScorecards,
           priorReflections: allReflections,
           libraryEntries,
+        }).catch((error: unknown) => {
+          if (!proposalSignal.aborted) throw error;
+          return [];
         });
         if (opts.signal?.aborted || store.cancellationRequested(runId)) return this.cancelInStore(runId, store);
+        if (remainingWallClockMs() <= 0) break;
         if ((run.status as string) === "BLOCKED") break;
         if (proposals.length > 0) {
           roundInputs = proposals.map((p) => path.resolve(p.candidatePath));
