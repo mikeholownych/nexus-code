@@ -41,3 +41,12 @@ test("composeDecision rejects when no deterministic improvement and advisory-onl
   assert.equal(decision.recommendation, "reject");
   assert.ok(decision.reasons.some((r) => /advisory-only improvements/i.test(r)));
 });
+
+test("repeated advisory entries cannot change the penalty for the same case", () => {
+  const baseline = [entry({}), entry({ caseId: "c2" })];
+  const risk = entry({ dimension: "behavioral_quality", label: "advisory", verdict: "worse" });
+  const same = entry({ dimension: "behavioral_quality", label: "advisory", verdict: "same" });
+  const confidence = (scorecard: ScorecardEntry[]) => composeDecision("hcand_1", scorecard).reasons[0];
+  assert.equal(confidence([...baseline, risk]), confidence([...baseline, risk, risk, same, same]));
+  assert.notEqual(confidence(baseline), confidence([...baseline, risk]));
+});
