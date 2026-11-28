@@ -51,3 +51,11 @@ Remaining HIR hardening requires measured gap assessment before claiming "full f
 - No npm publication.
 - No release tag.
 - No claim that all HIR "full functionality" gaps are closed without targeted evidence per gap.
+
+## HIR follow-up validation
+
+The local HIR follow-up at `11b32f0d` passed the TypeScript build and the focused HIR suite on Node 22 and 24. Each run passed 77 tests and skipped the environment-gated live test.
+
+A separate live CLI run at that head used the installed Nexus gateway model and connection configuration, with the configured private CA exported before Node startup. The first attempt, with the CA supplied only through Node's `--env-file`, failed certificate verification and produced a blocked baseline without a promotion report. The authenticated retry completed in 21,097 ms. Both probes succeeded with `verifierPass=true`. The advisory rubric threshold cited both probes, and the original fixture file was byte-for-byte unchanged. The run reserved 24,238 of 40,000 inference tokens under Nexus's estimate-based admission. The persisted usage field was zero, so this run does not establish provider-reported usage.
+
+Local receipt: `/tmp/nexus-hir-configured-live.fdpZEd/authenticated-run.json`. Promotion report: `hprom_c841c618-b0f4-4f86-9f87-8066337e79db`. Release-branch integration and current-head CI for the follow-up are pending.
