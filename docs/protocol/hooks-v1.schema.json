@@ -375,6 +375,13 @@
             }
           }
         },
+        "trusted_program_dirs": {
+          "description": "Extra trusted interpreter directories for project hooks, read only from the operator's file.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "version": {
           "const": 1
         }
