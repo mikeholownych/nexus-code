@@ -2,6 +2,21 @@
 
 Snapshot date: 2026-11-29 (UTC). Release branch: `release/v1.3.1`.
 
+## Current HIR readiness reconciliation (measured 2026-11-29)
+
+- The HIR implementation criteria in `docs/v1.3.1/HIR_IMPLEMENTATION_PLAN.md` are complete on the release branch. Advisory judgments remain non-authoritative; HIR stays review-only and does not mutate the live harness or auto-promote changes.
+- Release head `4b6eb681254b32229b1ca1ad06c7c62c2013232c` includes PR #954. Post-merge CI run [46257757199](https://github.com/mikeholownych/nexus-code/actions/runs/46257757199) and CodeQL run [46257757221](https://github.com/mikeholownych/nexus-code/actions/runs/46257757221) completed successfully on that exact head. CI passed all eight Node 22/24 shards, both matrix summaries, test gates, and Linux packaging.
+- On the release source before this candidate's regressions, Node 24 with a throwaway `HOME` passed **79 HIR tests, skipped 1 environment-gated live test, and failed 0** (`cd cli && node --import tsx --test test/harness_*.test.ts`). After adding the executable-contract regression, the same suite passed **80 tests, skipped 1, and failed 0**. TypeScript build and typecheck passed; the focused probe/executable-contract and plugin timeout suites passed 18/18.
+- The remaining local `test:cli` confidence question is resolved for release-source correctness by the exact-head CI run above. Earlier local reds came from a dirty pre-merge tree and host-only conditions (including missing pinned SBOM tools and absent provider configuration); they are retained in the historical sections below and are not evidence of a current release-source failure. This does not qualify the T2/T3 evaluator corpus or establish external/frontier-grade performance.
+- A follow-up candidate narrows verifier process launch to fixed `bash`, `bwrap`, `docker`, or current Node runtime identities, with adapter engine checked before launch. Its regression was observed red before implementation and green after; it is not counted as release-branch evidence until its PR checks and merge complete. The same candidate passes the plugin timeout tests after moving temporary marker paths out of dynamically constructed child code.
+
+### CodeQL and issue disposition
+
+- Latest release scan workflow is green, but a successful scan is not the same as zero open alerts. As of the latest branch-scoped API check, release alerts #86 (`hook_runner.ts`), #90 (`harness/probe_process.ts`), #91 and #92 (`plugin_execution_timeout.test.ts`) were still open; #87 is fixed. The follow-up candidate addresses #90's generic executable path and #91/#92's marker interpolation; the next CodeQL scan must confirm their disposition.
+- Main-branch alerts #69/#70/#78/#79/#81/#82/#83 remain open on `main` because the release fixes have not been forward-merged. Do not claim main dispositions from a release-branch scan.
+- WP-131-09 issue #833 is closed, but its historical closure predates the latest release alerts and does not by itself prove zero open findings. #86 still needs either a code fix or an owner-approved, evidence-specific false-positive disposition. No owner dismissal is recorded here.
+- The HIR implementation itself has no open code-completion acceptance item. Release-to-main/tag, npm first publish, held-out T2/T3 qualification, and the broader WP/issue ledger remain separate release-owner gates.
+
 ## Release-branch CI (measured)
 
 - Latest release-branch head observed: `e891c9b99c0385d105bbc98a28e8b0ec788f35a6` (`Merge pull request #947 ...`, 2026-11-28).

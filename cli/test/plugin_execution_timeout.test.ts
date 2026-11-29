@@ -277,13 +277,13 @@ test("manager loads file plugins in a separate worker and retires a timed-out cu
 
 test("timeout terminates a detached plugin descendant before its delayed marker", async () => {
   const marker = path.join(os.tmpdir(), `nexus-plugin-child-marker-${process.pid}-${Date.now()}`);
-  const childCode = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "survived"), 900)`;
+  const childCode = 'setTimeout(() => require("node:fs").writeFileSync(process.env.NEXUS_TEST_MARKER, "survived"), 900)';
   const { client } = await PluginProcessClient.start(fixture(`
     import { spawn } from "node:child_process";
     export default {
       name: "detached-child",
       customTools: [{ definition: { type: "function", function: { name: "spawn" } }, handler: async () => {
-        const child = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { detached: true, stdio: "ignore" });
+        const child = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { detached: true, stdio: "ignore", env: { ...process.env, NEXUS_TEST_MARKER: ${JSON.stringify(marker)} } });
         child.unref();
         await new Promise(() => {});
       } }]
@@ -301,13 +301,13 @@ test("timeout terminates a detached plugin descendant before its delayed marker"
 
 test("timeout terminates an ordinary plugin descendant before its delayed marker", async () => {
   const marker = path.join(os.tmpdir(), `nexus-plugin-child-marker-${process.pid}-${Date.now()}`);
-  const childCode = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "survived"), 900)`;
+  const childCode = 'setTimeout(() => require("node:fs").writeFileSync(process.env.NEXUS_TEST_MARKER, "survived"), 900)';
   const { client } = await PluginProcessClient.start(fixture(`
     import { spawn } from "node:child_process";
     export default {
       name: "ordinary-child",
       customTools: [{ definition: { type: "function", function: { name: "spawn" } }, handler: async () => {
-        const child = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { stdio: "ignore" });
+        const child = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { stdio: "ignore", env: { ...process.env, NEXUS_TEST_MARKER: ${JSON.stringify(marker)} } });
         await new Promise(() => {});
       } }]
     };
