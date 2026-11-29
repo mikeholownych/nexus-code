@@ -509,9 +509,16 @@ export class HarnessOrchestrator {
             }
           }));
           // Keep the run lock until every in-flight adapter has stopped using the store and its inference scope.
-          if (batchFailure.signal.aborted) throw batchFailure.signal.reason;
+          let batchFailed = false;
+          let batchError: unknown;
+          let sawCancelledProbe = false;
+          let blockedProbe: ProbeResult | undefined;
           for (const result of results) {
-            if (result.status === "rejected") throw result.reason;
+            if (result.status === "rejected") {
+              if (!batchFailed) batchError = result.reason;
+              batchFailed = true;
+              continue;
+            }
             const r = result.value;
             if (!r.b || !r.p) continue;
             candProbes.push(r.p);
@@ -521,18 +528,36 @@ export class HarnessOrchestrator {
             roundRecord.probeIds.push(r.p.id);
             run.actualUsage.tokens += r.p.metrics.tokens ?? 0;
             recordEvidence(store, run.id, { kind: "probe", subjectId: r.p.id, summary: `candidate ${candidate.id} ${r.c.id} ${r.p.status}`, refs: [r.p.id], confidence: "high", deterministic: r.p.metrics.verifierPass !== null });
-            if (opts.signal?.aborted || store.cancellationRequested(runId) || r.p.status === "CANCELLED") return this.cancelInStore(runId, store);
+            if (r.p.status === "CANCELLED") sawCancelledProbe = true;
             if ((run.status as string) === "BLOCKED") continue;
             if (r.p.status === "BLOCKED" || r.p.status === "TIMED_OUT" || (r.p.status === "FAILED" && r.p.metrics.verifierPass === null)) {
-              run.status = "BLOCKED";
-              run.reason = `Required candidate probe ${r.p.id} did not complete with usable evidence (${r.p.status}).`;
-              run.nextAction = "Resolve the probe failure or sandbox requirement, then start a new HIR run.";
-              run.actualUsage.wallClockMs += Date.now() - started;
-              run.updatedAt = nowIso();
-              store.saveRun(run);
-              recordEvent(store, run.id, "hir.blocked", run.reason, { probeId: r.p.id, probeStatus: r.p.status });
-              return run;
+              blockedProbe ??= r.p;
             }
+          }
+          if (opts.signal?.aborted || store.cancellationRequested(runId)) return this.cancelInStore(runId, store);
+          if (batchFailed) {
+            const message = batchError instanceof Error ? batchError.message : String(batchError ?? "unknown probe adapter error");
+            run.status = "FAILED";
+            run.reason = `Parallel probe batch failed: ${message}`;
+            run.nextAction = "Inspect the failed adapter and persisted probe results, then start a new HIR run.";
+            roundRecord.status = "FAILED";
+            roundRecord.completedAt = nowIso();
+            run.actualUsage.wallClockMs += Date.now() - started;
+            run.updatedAt = nowIso();
+            store.saveRun(run);
+            recordEvent(store, run.id, "hir.failed", run.reason, { candidateId: candidate.id, round, persistedProbeIds: roundRecord.probeIds });
+            throw batchError instanceof Error ? batchError : new Error(run.reason);
+          }
+          if (sawCancelledProbe) return this.cancelInStore(runId, store);
+          if (blockedProbe) {
+            run.status = "BLOCKED";
+            run.reason = `Required candidate probe ${blockedProbe.id} did not complete with usable evidence (${blockedProbe.status}).`;
+            run.nextAction = "Resolve the probe failure or sandbox requirement, then start a new HIR run.";
+            run.actualUsage.wallClockMs += Date.now() - started;
+            run.updatedAt = nowIso();
+            store.saveRun(run);
+            recordEvent(store, run.id, "hir.blocked", run.reason, { probeId: blockedProbe.id, probeStatus: blockedProbe.status });
+            return run;
           }
           if (remainingWallClockMs() <= 0 || (run.status as string) === "BLOCKED") break;
         }
