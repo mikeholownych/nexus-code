@@ -40,7 +40,7 @@ export class MockProbeAdapter implements ProbeAdapter {
 
       if (input.case.expected?.verifierCommand) {
         const sandboxed = wrapSandboxedCommand(input.case.expected.verifierCommand, work, { mode: "auto", network: false });
-        if (!sandboxed.sandboxed || !sandboxed.argv?.length) {
+        if (!sandboxed.sandboxed || !sandboxed.argv?.length || (sandboxed.engine !== "bwrap" && sandboxed.engine !== "docker")) {
           status = "BLOCKED";
           verifierPass = null;
           observations.push(`os_sandbox_unavailable:${sandboxed.warning ?? sandboxed.denial?.reason ?? "no sandbox engine"}`);
@@ -50,8 +50,8 @@ export class MockProbeAdapter implements ProbeAdapter {
           const probeId = `hprobe_${randomUUID()}`;
           const containerName = sandboxed.engine === "docker" ? `nexus-hir-${probeId.slice(-24)}` : undefined;
           const args = sandboxed.argv.slice(1);
-          if (containerName && sandboxed.argv[0] === "docker" && args[0] === "run") args.splice(1, 0, "--name", containerName);
-          const r = await runProbeProcess(sandboxed.argv[0], args, {
+          if (containerName && args[0] === "run") args.splice(1, 0, "--name", containerName);
+          const r = await runProbeProcess(sandboxed.engine, args, {
             cwd: work,
             timeoutMs: input.timeoutMs,
             signal: input.signal,

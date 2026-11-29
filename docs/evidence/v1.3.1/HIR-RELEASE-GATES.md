@@ -2,12 +2,28 @@
 
 Snapshot date: 2026-11-29 (UTC). Release branch: `release/v1.3.1`.
 
+## Current HIR readiness reconciliation (measured 2026-11-29 17:22 UTC)
+
+- The HIR implementation criteria in `docs/v1.3.1/HIR_IMPLEMENTATION_PLAN.md` are complete. Advisory judgments remain non-authoritative; HIR stays review-only and does not mutate the live harness or auto-promote changes.
+- Current release head is `4603d303173d82254ce21ce879cda3df604180e8`, the merge of PR #959. Post-merge CI run [46286415862](https://github.com/mikeholownych/nexus-code/actions/runs/46286415862) and CodeQL run [46286415894](https://github.com/mikeholownych/nexus-code/actions/runs/46286415894) completed successfully on that exact head. CI passed all eight Node 22/24 shards, both matrix summaries, test gates, and Linux packaging.
+- PR #958 is open against `release/v1.3.1` at head `c2478fce4138c37b17c5e14daf179a5ac7898ec7`, based on release head `4603d303173d82254ce21ce879cda3df604180e8`. Exact-head CI run [46289713246](https://github.com/mikeholownych/nexus-code/actions/runs/46289713246) completed successfully: all eight Node 22/24 shards, both test gates, and Linux packaging passed; typecheck and CodeQL run [46289713185](https://github.com/mikeholownych/nexus-code/actions/runs/46289713185) also passed. CodeQL alert #93 remains open on `refs/pull/958/merge` at `probe_process.ts:78`; merge awaits the owner disposition. Entire Gates failed and is not a required check.
+- PR #960 is open against `release/v1.3.1` at head `3a6f46caf139e7f05ca2b4f3476dd53a1b058f9a`, also based on the current release head. Its required checks passed: CI run [46288039622](https://github.com/mikeholownych/nexus-code/actions/runs/46288039622) passed all eight shards, both matrices, Linux packaging, typecheck, and test gates; CodeQL run [46288039660](https://github.com/mikeholownych/nexus-code/actions/runs/46288039660) passed with no alert on the PR merge ref. Its HIR test changes overlap PR #958 and will merge after that HIR slice is resolved. Entire Gates failed and is not required.
+- The cancellation-fixture correction uses the script-file argument positions Node actually supplies (including the script filename and `--` delimiter). On Node 24, `harness_assurance_controls.test.ts` passed 4/4, `plugin_execution_timeout.test.ts` passed 13/13, typecheck passed, and `git diff --check` passed on the PR #960 source before its green CI run.
+- The full local Node 24 CLI run recorded earlier passed **7,292, failed 0, skipped 21** on the pre-follow-up PR #958 source. The PR #958/#960 exact-head CI runs above provide current branch validation after the release branch advanced. Earlier local failures from dirty trees and missing pinned SBOM tools remain recorded below.
+- The historical evaluator fixture result of 35/44 remains unresolved; the raw logs were unavailable for a fresh rerun. Focused evaluator tests and CLI CI do not qualify that fixture corpus, T2/T3 held-out evaluation, or external/frontier-grade performance.
+
+### CodeQL and issue disposition
+
+- The latest release-branch CodeQL scan is green, but the branch-scoped API still reports #86 (`hook_runner.ts:139`), #90 (`harness/probe_process.ts:66`), #91 and #92 (`plugin_execution_timeout.test.ts:280,304`) open. Alert #87 is fixed. PR #960's scan is clean on its PR ref, but #91/#92 remain open on release until that slice merges and the branch is rescanned.
+- PR #958's verifier-launch restriction does not clear alert #93 at the PR launch sink. No CodeQL alert has been dismissed. Owner disposition is still needed for #93 and for the verified-copy root involved in release alert #86.
+- Main-branch alerts #69/#70/#78/#79/#81/#82/#83 remain open on `main`; release-branch fixes do not disposition them. Recheck after any authorized release-to-main merge and scan.
+- Issues #1, #800, #807, and #833 are closed. Dependabot PRs #827, #828, and release-line follow-up #859 are merged. Issue #833's historical closure does not by itself prove zero current release alerts.
+- The HIR implementation has no open code-completion acceptance item. Release-to-main/tag, npm first publish, held-out T2/T3 qualification, and the broader WP/issue ledger remain separate release-owner gates.
+
 ## Release-branch CI (measured)
 
-- Latest release-branch head observed: `e891c9b99c0385d105bbc98a28e8b0ec788f35a6` (`Merge pull request #947 ...`, 2026-11-28).
-  - CI: https://github.com/mikeholownych/nexus-code/actions/runs/46170479176 — **completed/success**.
-  - CodeQL: https://github.com/mikeholownych/nexus-code/actions/runs/46170479140 — check separately (status not captured in this note).
-- Previous head: `a05c35970d6a518f9d4dff8e3569dd8696589d09` had CI 46163431388 success and CodeQL 46163431338 success.
+- Latest release head `4603d303173d82254ce21ce879cda3df604180e8`: CI [46286415862](https://github.com/mikeholownych/nexus-code/actions/runs/46286415862) **completed/success**; CodeQL [46286415894](https://github.com/mikeholownych/nexus-code/actions/runs/46286415894) **completed/success**. The four open alert dispositions are recorded above.
+- Previous release head `4b6eb681254b32229b1ca1ad06c7c62c2013232c` (PR #954 merge): CI [46257757199](https://github.com/mikeholownych/nexus-code/actions/runs/46257757199) and CodeQL [46257757221](https://github.com/mikeholownych/nexus-code/actions/runs/46257757221) completed successfully.
 
 ## Merged HIR/release PRs (measured)
 
@@ -111,3 +127,12 @@ A live test of that tree ran `--nexus-agent --nexus-judge` using the configured 
 - On the full Node 24 `make test-ci` run, CLI shard A reported 4,024 passed and 0 failed; shard B reported 3,265 passed and 1 failed. The sole failure was the SBOM test because the local host lacked `cargo-cyclonedx`. The local CI-pinned tools were installed under `/tmp`; the focused SBOM test then passed and `scripts/security_gates.sh` passed all gates.
 - The earlier code failures were fixed with regression coverage: private Node/npm runtime staging for dropped-privilege Bubblewrap runs, environment classification for GNU Make recipe-level missing executables, and npm dependency alias collision handling. Targeted evaluator, DV-1/DV-2, and read-only sandbox regressions passed. The read-only sandbox file passed 36 tests with one environment skip; TypeScript build and typecheck passed.
 - PR [#954](https://github.com/mikeholownych/nexus-code/pull/954), head `0b9054179837317a1972a886c8993009acd963b8`, targets `release/v1.3.1`. GitHub run [46255509788](https://github.com/mikeholownych/nexus-code/actions/runs/46255509788) passed all eight Node 22/24 CLI shards, both test-matrix summaries, Linux packaging, and diff coverage. Typecheck run [46255509816](https://github.com/mikeholownych/nexus-code/actions/runs/46255509816) and CodeQL run [46255509816](https://github.com/mikeholownych/nexus-code/actions/runs/46255509816) passed. The release PR is awaiting merge; the separate Entire check is not a merge gate.
+
+## Final local Node 24 CLI validation for PR #958 (2026-11-29)
+
+- Built the release candidate with `make build` in the isolated `HIR_READINESS_FINAL` worktree. Node 24 is v24.22.3. The full `npm --prefix cli test` suite ran through `scripts/with-ci-fixtures.sh` with a throwaway `HOME` and the repository-pinned Bubblewrap and SBOM tools.
+- Both shards passed: 4,073 passed and 12 skipped (4,085 tests); 3,219 passed and 9 skipped (3,228 tests). Combined: **7,292 passed, 0 failed, 21 skipped**. The run exited 0. Log: `/tmp/nexus-hir-node24-clean.Kd0lpz.log`.
+- Before rerunning the complete suite, the evaluator-focused set passed **80/80** across integrity, hardening, T3, harness, and dataset tests. The prior complete run's evaluator reds were caused by the shared checkout's group-writable compiler scanner (`0664`); correcting the local mode to `0644` restored the scanner's intended fail-closed check. The SBOM failure was also host setup: supplying the CI-pinned CycloneDX binaries made its focused test pass. Neither issue required a source change.
+- This is local Node 24 evidence on PR #958's exact head `5ebd34f73fee47c8d35094ab5144d19d263d4d14`; GitHub CI on that same head also passed all required checks. The older failed local runs remain recorded above and are not erased by this clean rerun.
+- PR #958's remaining CodeQL alert #93 is open at `cli/src/core/harness/probe_process.ts:78` on `refs/pull/958/merge`. The finding is `js/shell-command-injection-from-environment`; it traces to the process-launch call despite the executable being selected from a fixed union and passed to `spawn` with argument arrays (no shell). It remains undispositioned pending the owner's decision. Required CI checks are green; the independent Entire Gates check is non-required and failed.
+- Disk cleanup removed the clean merged worktree `/home/mike/nexus-wt/HIR_GAPS5`. Dirty worktrees and active PR work were preserved. The host reports 25 GB available after cleanup.

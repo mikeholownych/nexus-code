@@ -3,6 +3,18 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 const KILL_GRACE_MS = 500;
 const OUTPUT_LIMIT = 1024 * 1024;
 
+export type ProbeProcessExecutable = "bash" | "bwrap" | "docker" | "node";
+
+function resolveProbeProcessExecutable(executable: ProbeProcessExecutable): string {
+  switch (executable) {
+    case "bash": return process.platform === "win32" ? "bash" : "/bin/bash";
+    case "bwrap": return "bwrap";
+    case "docker": return "docker";
+    case "node": return process.execPath;
+    default: throw new Error("unsupported probe process executable");
+  }
+}
+
 export function scrubProbeEnv(): NodeJS.ProcessEnv {
   const allow = new Set(["PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TMP", "TEMP", "NODE_ENV"]);
   const env: NodeJS.ProcessEnv = {};
@@ -52,7 +64,7 @@ function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
 
 /** Run a verifier in its own process group so cancellation and deadlines stop its shell descendants too. */
 export function runProbeProcess(
-  file: string,
+  executable: ProbeProcessExecutable,
   args: string[],
   options: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; dockerContainerName?: string; maxCombinedOutputBytes?: number },
 ): Promise<ProbeProcessResult> {
@@ -63,7 +75,7 @@ export function runProbeProcess(
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
-      child = spawn(file, args, {
+      child = spawn(resolveProbeProcessExecutable(executable), args, {
         cwd: options.cwd,
         detached: process.platform !== "win32",
         env: options.env ?? scrubProbeEnv(),
