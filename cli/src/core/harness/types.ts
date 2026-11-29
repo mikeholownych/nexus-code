@@ -144,7 +144,7 @@ export interface ProbeResult {
     toolErrors: number;
     verifierPass: boolean | null;
     score: number | null;
-    /** 0-1 deterministic confidence from available evidence; null when no evidence. */
+    /** 0-1 evidence support from available probe evidence; null when unmeasured. Not a probability estimate. */
     confidence?: number | null;
     /** Optional cost estimate in USD or abstract units; null when unavailable. */
     costUsd?: number | null;
@@ -205,7 +205,7 @@ export interface ScorecardEntry {
   candidateValue: unknown;
   delta?: string;
   verdict: "better" | "worse" | "same" | "unknown";
-  /** 0-1 confidence in this scorecard judgment. */
+  /** 0-1 evidence support for this scorecard judgment; not an empirically calibrated probability. */
   confidence?: number;
   /** For advisory judgments, a short non-authoritative reason. */
   advisoryReason?: string;

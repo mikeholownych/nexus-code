@@ -1,7 +1,7 @@
 import type { HirTaskCase, ProbeResult, ScorecardEntry } from "./types.js";
 
 function verdictFromBool(base: boolean | null | undefined, cand: boolean | null | undefined): "better" | "worse" | "same" | "unknown" {
-  if (cand == null) return "unknown";
+  if (base == null || cand == null) return "unknown";
   if (base === cand) return "same";
   if (cand === true && base !== true) return "better";
   if (cand === false && base !== false) return "worse";
@@ -15,13 +15,23 @@ function verdictFromNumber(base: number | null | undefined, cand: number | null 
   return cand > base ? "better" : "worse";
 }
 
-function probeConfidence(p: ProbeResult | undefined): number {
+function probeConfidence(p: ProbeResult | undefined, requireVerifier = false): number {
   if (!p) return 0;
+  const declared = p.metrics.confidence;
+  if (declared === null) return 0;
+  if (declared !== undefined && (typeof declared !== "number" || !Number.isFinite(declared) || declared < 0 || declared > 1)) return 0;
+  const hasTerminalResult = p.status === "SUCCEEDED" || p.status === "FAILED";
+  if (requireVerifier && !hasTerminalResult) return 0;
   let c = 0;
-  if (p.status === "SUCCEEDED" || p.status === "FAILED") c += 0.5;
-  if (p.metrics.verifierPass !== null) c += 0.4;
-  if (p.metrics.wallClockMs > 0) c += 0.1;
-  return Math.min(1, c);
+  if (hasTerminalResult) c += 0.5;
+  if (hasTerminalResult && p.metrics.verifierPass !== null) c += 0.4;
+  if (Number.isFinite(p.metrics.wallClockMs) && p.metrics.wallClockMs > 0) c += 0.1;
+  return Math.min(1, c, declared ?? 1);
+}
+
+function trustedVerifierResult(probe: ProbeResult | undefined): boolean | null {
+  if (!probe || (probe.status !== "SUCCEEDED" && probe.status !== "FAILED")) return null;
+  return probe.metrics.verifierPass;
 }
 
 export function compareProbes(
@@ -34,8 +44,9 @@ export function compareProbes(
   for (const c of candidate) {
     const b = base.find((x) => x.caseId === c.caseId);
     const conf = Math.min(probeConfidence(b), probeConfidence(c));
-    const bPass = b?.metrics.verifierPass;
-    const cPass = c.metrics.verifierPass;
+    const correctnessConf = Math.min(probeConfidence(b, true), probeConfidence(c, true));
+    const bPass = trustedVerifierResult(b);
+    const cPass = trustedVerifierResult(c);
     entries.push({
       candidateId,
       caseId: c.caseId,
@@ -44,7 +55,7 @@ export function compareProbes(
       baseValue: bPass,
       candidateValue: cPass,
       verdict: cPass === null ? "unknown" : verdictFromBool(bPass, cPass),
-      confidence: cPass === null ? 0.2 : conf,
+      confidence: cPass === null ? 0.2 : correctnessConf,
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
 

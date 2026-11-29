@@ -63,7 +63,7 @@ Snapshot date: 2026-11-29 (UTC). Release branch: `release/v1.3.1`.
 Code present on `release/v1.3.1` includes:
 - Rollback guidance in apply preview (`cli/src/core/harness/apply_preview.ts`, tests/docs).
 - Advisory rubric evidence labeled non-authoritative (`cli/src/core/harness/compare.ts`).
-- Confidence calibration/cost-latency scorecard dimensions and report calibration summaries (`compare.ts`, `report.ts`, `compose.ts`).
+- Evidence-support/cost-latency scorecard dimensions and report summaries (`compare.ts`, `report.ts`, `compose.ts`). The numeric support values are not empirically calibrated probabilities.
 - Bounded parallel probes/budget enforcement (`orchestrator.ts`, run schema/budgets).
 - Library retrieval ranking/dedupe (`library.ts`).
 
