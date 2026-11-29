@@ -270,8 +270,8 @@ test("nexus operation watch, status --replay and --dag show a killed driver as P
 test("a zombie driver (exited, not reaped) is gone: no start time, not running, its lock holder is not live", { skip: !linux && "driver identity needs /proc" }, async () => {
   const f = fixture();
   try {
-    // The shell backgrounds a child that exits at once, then becomes `sleep`, which never reaps it.
-    const parent = spawn("sh", ["-c", "sh -c 'exit 0' & echo $!; exec sleep 60"], { stdio: ["ignore", "pipe", "ignore"] });
+    // Keep the forking parent alive without a SIGCHLD handler so the exited child remains a zombie for inspection.
+    const parent = spawn("python3", ["-c", "import os,time; pid=os.fork(); os._exit(0) if pid == 0 else None; print(pid, flush=True); time.sleep(60)"], { stdio: ["ignore", "pipe", "ignore"] });
     f.children.push(parent);
     const zombie = await new Promise<number>((resolve) => parent.stdout!.once("data", (chunk) => resolve(Number(String(chunk).trim()))));
     const stat = (): string => { try { return fs.readFileSync(`/proc/${zombie}/stat`, "utf8"); } catch { return ""; } };
