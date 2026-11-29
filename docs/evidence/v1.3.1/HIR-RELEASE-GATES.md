@@ -7,8 +7,8 @@ Snapshot date: 2026-11-29 (UTC). Release branch: `release/v1.3.1`.
 - Source: release merge commit `c0be800afebbf9aa638fe855a7c2306003a7a78c` (PR #966); isolated HOME/state, private CA loaded before Node startup, and the configured local Nexus gateway. No credentials were written to the receipt or report.
 - Run `hir_a068955f-c708-43d9-b5e9-81d755500764` completed in 26,898 ms with two probes, a 180,000-token run budget, 17,548 reported actual tokens, and 49,524 reserved tokens. Both probes succeeded against the deterministic `READY.md` artifact oracle.
 - The `--nexus-judge` result is present in the final scorecard: advisory `behavioral_quality`, baseline 4, candidate 4, verdict `same`, confidence 0.35, citing baseline probe `hprobe_a0a5129b-b94f-4028-b0b6-1554db2edba4` and candidate probe `hprobe_d79bcb38-0b15-4eaf-8ff7-06833e37270b`. The judgment is advisory and did not change correctness or promotion policy.
-- An earlier run on this commit with an 80,000-token cap completed its probes but returned `null` rubric scores (`unknown`). The 180,000-token retry demonstrates a successful configured-gateway judge path with greater run budget; it does not establish that the smaller budget or all gateway responses will yield a score.
-- Sanitized run receipt: `/tmp/nexus-hir-judge-retry.f6HvXp/run.json`; CLI stderr: `/tmp/nexus-hir-judge-retry.f6HvXp/run.stderr`.
+- The earlier run `hir_3782ce5b-0357-4048-a162-6d6069f534ce` on this commit used an 80,000-token cap, completed two probes, reported 27,582 actual and 74,556 reserved tokens, and returned `null` rubric scores (`unknown`). Its scorecard is retained at `/tmp/nexus-hir-current-head.BAuTzh/state/runs/hir_3782ce5b-0357-4048-a162-6d6069f534ce/report.json`. The 180,000-token retry demonstrates a successful configured-gateway judge path with greater run budget; it does not establish that the smaller budget or all gateway responses will yield a score.
+- Sanitized retry receipt: `/tmp/nexus-hir-judge-retry.f6HvXp/run.json`; CLI stderr: `/tmp/nexus-hir-judge-retry.f6HvXp/run.stderr`.
 
 ## Current HIR readiness reconciliation (measured 2026-11-29 21:03 UTC)
 
