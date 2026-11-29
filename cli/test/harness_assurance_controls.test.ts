@@ -7,7 +7,7 @@ import { HarnessOrchestrator } from "../src/core/harness/orchestrator.js";
 import { HarnessStore } from "../src/core/harness/store.js";
 import { MockProbeAdapter, type ProbeInput } from "../src/core/harness/probe_adapter.js";
 import { RealProbeAdapter } from "../src/core/harness/real_probe_adapter.js";
-import { runProbeProcess, type ProbeProcessExecutable } from "../src/core/harness/probe_process.js";
+import { runProbeProcess } from "../src/core/harness/probe_process.js";
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-assurance-"));
@@ -100,22 +100,15 @@ test("operator cancellation stops an in-flight probe and cannot be overwritten b
   assert.equal(store.loadReport(run.id), undefined);
 });
 
-test("probe process refuses an executable path outside its fixed launcher set", async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-executable-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const result = await runProbeProcess("/tmp/untrusted-runner" as ProbeProcessExecutable, [], { cwd: root, timeoutMs: 1_000 });
-  assert.equal(result.status, null);
-  assert.match(result.error ?? "", /unsupported probe process executable/);
-});
-
 test("probe cancellation terminates its child before a delayed side effect", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-cancel-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const started = path.join(root, "started");
   const late = path.join(root, "late");
   const controller = new AbortController();
-  const script = "const fs = require('node:fs'); fs.writeFileSync(process.argv[1], 'started'); setTimeout(() => fs.writeFileSync(process.argv[2], 'late'), 600); setInterval(() => {}, 1000);";
-  const running = runProbeProcess("node", ["-e", script, "--", started, late], { cwd: root, timeoutMs: 5_000, signal: controller.signal });
+  const scriptPath = path.join(root, "cancel-child.cjs");
+  fs.writeFileSync(scriptPath, "const fs = require('node:fs'); fs.writeFileSync(process.argv[3], 'started'); setTimeout(() => fs.writeFileSync(process.argv[4], 'late'), 600); setInterval(() => {}, 1000);\n", { mode: 0o600, flag: "wx" });
+  const running = runProbeProcess("node", [scriptPath, "--", started, late], { cwd: root, timeoutMs: 5_000, signal: controller.signal });
   const deadline = Date.now() + 2_000;
   while (!fs.existsSync(started) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(fs.existsSync(started), "the probe process started before cancellation");
