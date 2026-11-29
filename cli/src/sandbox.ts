@@ -496,7 +496,7 @@ export function npmRuntimePlan(packageRoot: string): NpmRuntimePlan | undefined 
       if (isPathWithin(resolved, packageRoot)) {
         // System packages do not search npm's private node_modules directory. Give Node's ordinary
         // global module lookup a synthetic link to the exact bundled package when no system package exists.
-        if (!fs.existsSync(destination)) {
+        if (!fs.existsSync(destination) && !packageBinds.has(destination)) {
           const existing = aliases.get(destination);
           if (existing && existing !== resolved) {
             // A global link would silently choose one of multiple nested versions. Their owning packages resolve
@@ -511,7 +511,11 @@ export function npmRuntimePlan(packageRoot: string): NpmRuntimePlan | undefined 
         // Nested dependencies inside an already mounted global package are included by that exact package bind.
         // Only bind a package at its global lookup path when that path resolves to this same installation.
         try {
-          if (fs.realpathSync(destination) === resolved) packageBinds.set(destination, resolved);
+          if (fs.realpathSync(destination) === resolved) {
+            packageBinds.set(destination, resolved);
+            aliases.delete(destination);
+            ambiguousAliases.add(destination);
+          }
         } catch {
           // The nested package remains available through its parent package mount.
         }

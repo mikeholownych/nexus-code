@@ -596,9 +596,10 @@ test("npm runtime planning keeps working when nested dependencies have incompati
   };
   try {
     fs.mkdirSync(packageRoot, { recursive: true });
-    fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ name: "npm", version: "10.9.4", dependencies: { alpha: "1", beta: "1" } }));
+    fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ name: "npm", version: "10.9.4", dependencies: { alpha: "1", beta: "1", "supports-color": "1" } }));
     installDependency("alpha", "1.0.0", { shared: "1" });
     installDependency("beta", "1.0.0", { shared: "2" });
+    installDependency("supports-color", "1.0.0");
     for (const [parent, version] of [["alpha", "1.0.0"], ["beta", "2.0.0"]]) {
       const directory = path.join(packageRoot, "node_modules", parent, "node_modules", "shared");
       fs.mkdirSync(directory, { recursive: true });
@@ -608,6 +609,7 @@ test("npm runtime planning keeps working when nested dependencies have incompati
     const plan = npmRuntimePlan(packageRoot);
     assert.ok(plan, "ambiguous global aliases must not disable the npm runtime mount");
     assert.ok(!plan.aliases.some(({ link }) => link === path.join(root, "node_modules", "shared")), "a conflicting nested dependency must not be assigned an arbitrary global version");
+    assert.ok(plan.aliases.every(({ link }) => !plan.packageBinds.some(({ destination }) => destination === link)), "a global alias must not collide with an explicit package bind");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
