@@ -144,7 +144,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "simplify", usage: "/simplify <completed-operation-id>", summary: "Propose simplifications to a verified change", cancellable: true },
   { name: "btw", usage: "/btw <question>", summary: "Ask a side question outside the task conversation", cancellable: true },
   { name: "poll", usage: "/poll start operation:<id> --interval <duration> --timeout <duration> --max-calls <n> | status|resume|cancel <poll-id> | list", summary: "Monitor a local operation on a bounded schedule", cancellable: true },
-  { name: "harness", usage: "/harness init|run|status|show|report|cancel|library ...", summary: "Evidence-gated harness improvement runs (no live mutation)", cancellable: true },
+  { name: "harness", usage: "/harness init|run|status|show|report|apply-preview|cancel|library ...", summary: "Evidence-gated harness improvement runs (no live mutation)", cancellable: true },
   { name: "theme", usage: "/theme [name]", summary: "Show or save the colour theme" },
   { name: "recover", usage: "/recover [task-id]", summary: "Recover durable task state" },
   { name: "step", usage: "/step", summary: "Advance the active task by one single model/tool cycle and pause", cancellable: true },

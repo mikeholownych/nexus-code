@@ -1,5 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { assertNoSensitivePersistenceContent, SensitivePersistenceError } from "../persistence_protection.js";
+import { isExcludedProbePath } from "./probe_tree.js";
 import type { HarnessManifest, HirPolicy } from "./types.js";
 
 export interface GateFinding { severity: "info" | "warn" | "error"; code: string; message: string; path?: string }
@@ -10,22 +12,14 @@ function isWithin(root: string, target: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-async function walk(root: string, dir: string, out: string[]): Promise<void> {
+async function walk(dir: string, out: string[]): Promise<void> {
   const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-  for (const e of entries) {
-    if (e.name === ".git" || e.name === "node_modules") continue;
-    const full = path.join(dir, e.name);
-    const lst = await fs.promises.lstat(full);
-    if (lst.isSymbolicLink()) {
-      out.push(full);
-      const real = await fs.promises.realpath(full).catch(() => "");
-      if (!real || !isWithin(root, real)) {
-        // finding added by caller
-      }
-      continue;
-    }
-    if (e.isDirectory()) await walk(root, full, out);
-    else if (e.isFile()) out.push(full);
+  for (const entry of entries) {
+    if (isExcludedProbePath(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    const stat = await fs.promises.lstat(full);
+    if (stat.isDirectory()) await walk(full, out);
+    else if (stat.isFile() || stat.isSymbolicLink()) out.push(full);
   }
 }
 
@@ -55,7 +49,7 @@ export async function gateCandidateTree(opts: { baseManifest: HarnessManifest; c
   }
   const rootReal = await fs.promises.realpath(root);
   const files: string[] = [];
-  await walk(rootReal, rootReal, files);
+  await walk(rootReal, files);
   for (const full of files) {
     const lst = await fs.promises.lstat(full);
     const rel = path.relative(rootReal, full).split(path.sep).join("/");
@@ -63,9 +57,17 @@ export async function gateCandidateTree(opts: { baseManifest: HarnessManifest; c
       findings.push({ severity: "error", code: "path_escape", message: "path escapes candidate root", path: full });
       continue;
     }
+    try {
+      assertNoSensitivePersistenceContent(rel, "HIR candidate snapshot");
+    } catch (error) {
+      if (!(error instanceof SensitivePersistenceError)) throw error;
+      findings.push({ severity: "error", code: "secret_material", message: error.message });
+      continue;
+    }
     if (lst.isSymbolicLink()) {
       const real = await fs.promises.realpath(full).catch(() => "");
       if (!real || !isWithin(rootReal, real)) findings.push({ severity: "error", code: "symlink_escape", message: "symlink escapes candidate root", path: rel });
+      else if (isExcludedProbePath(path.relative(rootReal, real))) findings.push({ severity: "error", code: "symlink_excluded", message: "symlink targets an excluded candidate path", path: rel });
       else findings.push({ severity: "warn", code: "symlink", message: "symlink in candidate tree", path: rel });
       continue;
     }
@@ -73,6 +75,12 @@ export async function gateCandidateTree(opts: { baseManifest: HarnessManifest; c
     if (lst.size > 256 * 1024) findings.push({ severity: "error", code: "too_large", message: "component exceeds 256KiB", path: rel });
     const buf = await fs.promises.readFile(full);
     const text = buf.toString("utf8");
+    try {
+      assertNoSensitivePersistenceContent(text, "HIR candidate snapshot");
+    } catch (error) {
+      if (!(error instanceof SensitivePersistenceError)) throw error;
+      findings.push({ severity: "error", code: "secret_material", message: error.message });
+    }
     for (const pat of SECRET_PATTERNS) if (pat.test(text)) findings.push({ severity: "error", code: "secret_material", message: `potential secret matches ${pat}`, path: rel });
     for (const pat of WEAKENING_PATTERNS) if (pat.test(text)) findings.push({ severity: "error", code: "policy_weakening", message: `policy weakening pattern: ${pat}`, path: rel });
   }

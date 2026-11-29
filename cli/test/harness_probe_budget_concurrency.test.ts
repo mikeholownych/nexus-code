@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired } from "../src/core/inference_admission.js";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -104,6 +106,51 @@ describe("HIR concurrent probe budget reservations", () => {
   });
 
 
+  it("reserves a run-wide inference budget before dispatch and blocks incomplete results", async () => {
+    const f = await fixture(8);
+    f.run.budgets.maxTokens = 7;
+    f.run.budgets.maxConcurrentProbes = 1;
+    f.store.saveRun(f.run);
+    const allowances: number[] = [];
+    class InferenceAdapter extends CountingAdapter {
+      override async run(input: ProbeInput): Promise<ProbeResult> {
+        assert.equal(currentInferenceOutputTokenLimitRequired(), true);
+        const admission = beginCurrentInferenceSubmission(3, 10);
+        allowances.push(admission.outputTokenLimit!);
+        assert.equal(f.store.loadRun(f.run.id).actualUsage.tokenReservations, 7);
+        return super.run(input);
+      }
+    }
+    const result = await new HarnessOrchestrator(f.store).run(f.run.id, { store: f.store, adapter: new InferenceAdapter() });
+    assert.deepEqual(allowances, [4]);
+    assert.equal(result.status, "BLOCKED");
+    assert.match(result.reason ?? "", /token budget/);
+    assert.equal(result.promotionReportId, undefined);
+  });
+
+  it("aborts proposal generation when the remaining run budget expires", async (t) => {
+    const f = await fixture(16);
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    f.run.budgets.maxRounds = 2;
+    f.run.budgets.maxWallClockMs = 1000;
+    f.store.saveRun(f.run);
+    let proposalSignal: AbortSignal | undefined;
+    const result = await new HarnessOrchestrator(f.store).run(f.run.id, {
+      store: f.store, mock: true,
+      proposalAdapter: {
+        async propose({ signal }) {
+          proposalSignal = signal;
+          await delay(2000, undefined, { signal });
+          return [];
+        },
+      },
+    });
+    assert.equal(proposalSignal?.aborted, true);
+    assert.equal(result.status, "BLOCKED");
+    assert.match(result.reason ?? "", /wall-clock budget exhausted/);
+    assert.equal(result.promotionReportId, undefined);
+  });
+
   it("caps probe time by the remaining run budget and blocks a late final result", async (t) => {
     const f = await fixture(8);
     f.run.budgets.maxConcurrentProbes = 1;
@@ -135,6 +182,38 @@ describe("HIR concurrent probe budget reservations", () => {
     const invalid = f.store.loadRun(f.run.id);
     invalid.budgets.maxConcurrentProbes = 5;
     assert.throws(() => f.store.saveRun(invalid), /invalid budgets\.maxConcurrentProbes/);
+  });
+
+  it("keeps the run lock until an aborted parallel probe settles", async (t) => {
+    const f = await fixture(8);
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const aborted = Promise.withResolvers<void>();
+    const adapter = new CountingAdapter();
+    const drive = new HarnessOrchestrator(f.store);
+    const running = drive.run(f.run.id, {
+      store: f.store,
+      adapter: { async run(input) {
+        if (input.case.id === "case1") {
+          await entered.promise;
+          throw new Error("parallel probe failed");
+        }
+        input.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+        entered.resolve();
+        await release.promise;
+        return adapter.run(input);
+      } },
+    });
+    const rejected = assert.rejects(running, /parallel probe failed/);
+    try {
+      await aborted.promise;
+      await assert.rejects(drive.run(f.run.id, { store: f.store, mock: true }), /already being driven/);
+    } finally {
+      release.resolve();
+    }
+    await rejected;
+    assert.equal(f.store.loadReport(f.run.id), undefined);
   });
 
   it("does not dispatch when persisting a probe reservation fails", async () => {

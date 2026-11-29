@@ -52,6 +52,17 @@ export function validateHirTaskSuite(value: unknown): ValidationResult {
           const e = c.expected as any;
           if (e.verifierCommand !== undefined && (!isString(e.verifierCommand) || !e.verifierCommand.trim() || e.verifierCommand.length > 4096)) errors.push(`case ${i} invalid verifierCommand`);
           if (e.artifactPath !== undefined && (!isString(e.artifactPath) || !SAFE_REL_PATH.test(e.artifactPath))) errors.push(`case ${i} invalid artifactPath`);
+          if (e.rubricCriteria !== undefined) {
+            const criteria = e.rubricCriteria as unknown;
+            if (!Array.isArray(criteria) || criteria.length < 1 || criteria.length > 2
+              || !criteria.every((criterion: unknown) => isObject(criterion)
+                && (criterion.metric === "wallClockMs" || criterion.metric === "toolErrors")
+                && isNonNegInt(criterion.maximum))
+              || new Set(criteria.map((criterion) => criterion.metric)).size !== criteria.length) {
+              errors.push(`case ${i} invalid rubricCriteria`);
+            }
+          }
+          if (e.rubricPrompt !== undefined && (!isString(e.rubricPrompt) || !e.rubricPrompt.trim() || e.rubricPrompt.length > 800)) errors.push(`case ${i} invalid rubricPrompt`);
           if (e.rubricRef !== undefined && !isString(e.rubricRef)) errors.push(`case ${i} invalid rubricRef`);
         }
       }
@@ -93,6 +104,7 @@ export function validateHirRun(value: unknown): ValidationResult {
   if (!isObject(r.actualUsage)) errors.push("invalid actualUsage");
   else {
     const u = r.actualUsage as any;
+    if (u.tokenReservations !== undefined && !isNonNegInt(u.tokenReservations)) errors.push("invalid actualUsage.tokenReservations");
     for (const k of ["probes", "wallClockMs", "tokens"]) if (!isNonNegInt(u[k])) errors.push(`invalid actualUsage.${k}`);
   }
   return { ok: errors.length === 0, errors };

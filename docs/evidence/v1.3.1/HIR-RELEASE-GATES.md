@@ -51,3 +51,34 @@ Remaining HIR hardening requires measured gap assessment before claiming "full f
 - No npm publication.
 - No release tag.
 - No claim that all HIR "full functionality" gaps are closed without targeted evidence per gap.
+
+## HIR follow-up validation
+
+The local HIR follow-up at `11b32f0d` passed the TypeScript build and the focused HIR suite on Node 22 and 24. Each run passed 77 tests and skipped the environment-gated live test.
+
+A separate live CLI run at that head used the installed Nexus gateway model and connection configuration, with the configured private CA exported before Node startup. The first attempt, with the CA supplied only through Node's `--env-file`, failed certificate verification and produced a blocked baseline without a promotion report. The authenticated retry completed in 21,097 ms. Both probes succeeded with `verifierPass=true`. The advisory rubric threshold cited both probes, and the original fixture file was byte-for-byte unchanged. The run reserved 24,238 of 40,000 inference tokens under Nexus's estimate-based admission. The persisted usage field was zero, so this run does not establish provider-reported usage.
+
+Local receipt: `/tmp/nexus-hir-configured-live.fdpZEd/authenticated-run.json`. Promotion report: `hprom_c841c618-b0f4-4f86-9f87-8066337e79db`. Release-branch integration and current-head CI for the follow-up are pending.
+
+The documented fixture workflow ran against the built CLI at `183c02ca`. Its run completed with two mock probes and returned a `READY_FOR_REVIEW` report. The npm package dry run (`npm pack --dry-run --ignore-scripts --json`) listed 540 entries for `@nexus-code-ai/nexus-code@1.3.1`, including `dist/index.js`. This covers package contents from the local build. Registry publish and audit gates are separate.
+
+## Local release checks at `c163adb0`
+
+- Rust release build passed. Rust tests passed 471 cases, and the terminal-scope fixtures passed.
+- A targeted Node 24 run passed 220 tests covering protocol and ACP conformance, audit export and bundle verification, goal and loop lifecycle, operation release acceptance, and hostile schedule inputs.
+- The evaluator fixture run passed 35 of 44 tests. The same nine tests failed with the same names on the unchanged release baseline. The local evaluator gate is red. The raw results are retained in `/tmp/nexus-v131-local-regression.mGek8W/evaluator-fixtures.log` and `release-base-evaluator.log`.
+- The security lifecycle script passed after adding the installed Rust scanner to PATH. Cargo audit reported one allowed warning, RUSTSEC-2026-0486. The production npm audit reported zero vulnerabilities.
+- npm publish dry-run exited successfully. npm warned about manifest normalization and registry login. A locally packed tarball retained the `harness` entry point, installed into a temporary directory, and completed the documented HIR fixture with two probes and a review report. This does not verify registry credentials or a published package.
+- GitHub issues #1, #800, and #807 were closed when checked. Release-branch CodeQL alerts #86, #90, #91, and #92 remained open.
+
+Branch-scoped CodeQL inspection showed that #69, #70, #78, #79, #81, #82, and #83 are fixed on `release/v1.3.1` and remain open on `main`. Their main-branch dispositions must be rechecked after the authorized release-to-main merge and scan. Release alert #87 is fixed. The release branch still has four open alerts: #86, #90, #91, and #92.
+
+The full local Node 24 CLI run at `c163adb0` exited 1. Its first shard recorded 3,039 passes, 83 failures, and 11 skips across 3,133 tests. The other shard reported nine failures in 3,080 completed test cases and timed out after 300 seconds on `step_loop.test.ts`. The baseline rerun of that file completed with 17 passes and one failure. Its REPL fixture observed six model requests where it expected one. The baseline comparison establishes a failure in that file on this host, with a different symptom from the original timeout. It does not disposition the other CLI failures. Raw logs are under `/tmp/nexus-v131-local-regression.mGek8W/`.
+
+At `bb87ee76`, the local build and focused HIR suite passed on Node 22 and 24 (78 passed and one environment-gated test skipped on each). A separate live `--mock --nexus-judge` run through the configured gateway completed two deterministic fixture probes and one advisory model judgment in 5,328 ms. The judge scored the paired evidence 4/4 on both sides, cited both probe IDs, and reserved 756 inference tokens against a 12,000-token cap. This verifies the configured gateway judge path. `actualUsage.tokens` in this run tracks the two mock probes, which consumed zero model tokens. Local receipt: `/tmp/nexus-hir-live-judge.AVJ0x2/run.json`.
+
+## Combined follow-up validation
+
+A temporary merge tree (`e0ed7fa5a48095917cd076237d0fc7536ae9ffe0`) combined HIR `9f3a5b79` and the CodeQL and sandbox fixes at `726f2057` on release base `682d6501`. Git found no conflicts. The TypeScript build and combined HIR, plugin-timeout, hook-example, and sandbox-quoting suite passed with 100 tests and one environment-gated skip on each of Node 22 and 24. This is local integration evidence. The release branch still requires GitHub PR checks and post-merge CI.
+
+A live test of that tree ran `--nexus-agent --nexus-judge` using the configured gateway. It completed in 14,092 ms. Both probes passed their deterministic artifact check, and the advisory judge recorded 4/4 for both, citing each probe. The run recorded 8,700 estimated probe tokens and 25,090 reserved inference tokens against a 40,000-token cap. The input fixture remained byte-for-byte unchanged. Receipt: `/tmp/nexus-v131-combined-live.vG2M8L/run.json`.

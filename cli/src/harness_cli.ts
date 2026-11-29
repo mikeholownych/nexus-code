@@ -2,9 +2,11 @@ import type { Command } from "commander";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import pc from "picocolors";
+import { buildConfig } from "./config.js";
 import { HarnessOrchestrator } from "./core/harness/orchestrator.js";
 import { HarnessStore } from "./core/harness/store.js";
 import { setLibraryEntryStatus } from "./core/harness/library.js";
+import { nexusRubricRequest } from "./core/harness/rubric_judge.js";
 import { buildApplyPreview } from "./core/harness/apply_preview.js";
 
 function out(obj: unknown, json = false): void {
@@ -45,7 +47,11 @@ export function registerHarnessCommands(program: Command): void {
     .option("--base-kind <kind>", "fixture|path|profile", "path")
     .option("--max-rounds <n>", "Maximum rounds (default 1)", (v) => parseInt(v, 10))
     .option("--max-candidates-per-round <n>", "Maximum candidates per round (default 4)", (v) => parseInt(v, 10))
+    .option("--max-tokens <n>", "Maximum reserved inference tokens across probes and proposals", Number)
     .option("--max-probes <n>", "Maximum probes (default 8)", (v) => parseInt(v, 10))
+    .option("--max-wall-clock-ms <n>", "Maximum run time in milliseconds (default 60000)", Number)
+    .option("--max-probe-wall-clock-ms <n>", "Maximum time per probe in milliseconds (default 30000)", Number)
+    .option("--max-concurrent-probes <n>", "Maximum simultaneous probes (1–4, default 1; Nexus-agent probes run serially)", Number)
     .option("--state-dir <path>", "Harness state root (defaults to NEXUS_STATE_DIR/harness or ~/.nexus/harness)")
     .option("--json", "Emit JSON")
     .action(async (opts) => {
@@ -58,6 +64,10 @@ export function registerHarnessCommands(program: Command): void {
         store,
         maxRounds: Number.isFinite(opts.maxRounds) ? opts.maxRounds : undefined,
         maxCandidatesPerRound: Number.isFinite(opts.maxCandidatesPerRound) ? opts.maxCandidatesPerRound : undefined,
+        maxTokens: opts.maxTokens,
+        maxWallClockMs: opts.maxWallClockMs,
+        maxProbeWallClockMs: opts.maxProbeWallClockMs,
+        maxConcurrentProbes: opts.maxConcurrentProbes,
         maxProbes: Number.isFinite(opts.maxProbes) ? opts.maxProbes : undefined,
       });
       out(opts.json ? run : `Created ${statusLine(run)}\n${run.nextAction ?? ""}`.trim(), opts.json);
@@ -72,6 +82,7 @@ export function registerHarnessCommands(program: Command): void {
     .option("--nexus-endpoint <url>", "Endpoint for --nexus-agent")
     .option("--nexus-api-key <key>", "API key for --nexus-agent (prefer env/config; avoid in shell history)")
     .option("--nexus-max-steps <n>", "Max agent steps for --nexus-agent (default 8)", (v) => parseInt(v, 10))
+    .option("--nexus-judge", "Evaluate task-suite rubric prompts with advisory model judgments")
     .option("--nexus-propose", "Use Nexus model proposal adapter for round>1 candidate generation (isolated, no live mutation)")
     .option("--nexus-propose-model <id>", "Model for --nexus-propose (defaults to --nexus-model/NEXUS_MODEL)")
     .option("--nexus-propose-endpoint <url>", "Endpoint for --nexus-propose (defaults to --nexus-endpoint/NEXUS_ENDPOINT)")
@@ -85,16 +96,24 @@ export function registerHarnessCommands(program: Command): void {
       const store = storeFrom(opts);
       const orch = new HarnessOrchestrator(store);
       const candidatePaths = Array.isArray(opts.candidate) ? opts.candidate.filter(Boolean) : (opts.candidate ? [opts.candidate] : []);
-      const nexusAgentConfig = opts.nexusAgent ? {
-        model: opts.nexusModel || process.env.NEXUS_MODEL || "gpt-4o-mini",
-        endpoint: opts.nexusEndpoint || process.env.NEXUS_ENDPOINT || process.env.OPENAI_BASE_URL || "http://127.0.0.1:11434/v1",
+      const connection = opts.nexusAgent || opts.nexusPropose || opts.nexusJudge ? buildConfig({
+        appliance: true,
+        model: opts.nexusModel || process.env.NEXUS_MODEL,
+        endpoint: opts.nexusEndpoint || process.env.NEXUS_ENDPOINT || process.env.OPENAI_BASE_URL,
         apiKey: opts.nexusApiKey || process.env.NEXUS_API_KEY || process.env.OPENAI_API_KEY,
+      }) : undefined;
+      const nexusAgentConfig = opts.nexusAgent && connection ? {
+        model: connection.model,
+        endpoint: connection.endpoint,
+        apiKey: connection.apiKey,
+        credentialOrigin: connection.credentialOrigin,
         maxSteps: Number.isFinite(opts.nexusMaxSteps) ? opts.nexusMaxSteps : undefined,
       } : undefined;
-      const nexusProposalConfig = opts.nexusPropose ? {
-        model: opts.nexusProposeModel || opts.nexusModel || process.env.NEXUS_MODEL || "gpt-4o-mini",
-        endpoint: opts.nexusProposeEndpoint || opts.nexusEndpoint || process.env.NEXUS_ENDPOINT || process.env.OPENAI_BASE_URL || "http://127.0.0.1:11434/v1",
-        apiKey: opts.nexusProposeApiKey || opts.nexusApiKey || process.env.NEXUS_API_KEY || process.env.OPENAI_API_KEY,
+      const nexusProposalConfig = opts.nexusPropose && connection ? {
+        model: opts.nexusProposeModel || connection.model,
+        endpoint: opts.nexusProposeEndpoint || connection.endpoint,
+        apiKey: opts.nexusProposeApiKey || connection.apiKey,
+        credentialOrigin: opts.nexusProposeApiKey ? undefined : connection.credentialOrigin,
       } : undefined;
       const run = await withJsonStdout(!!opts.json, () => orch.run(id, {
         store,
@@ -102,6 +121,7 @@ export function registerHarnessCommands(program: Command): void {
         real: !!opts.real,
         nexusAgent: !!opts.nexusAgent,
         nexusPropose: !!opts.nexusPropose,
+        rubricRequest: opts.nexusJudge && connection ? nexusRubricRequest(connection) : undefined,
         nexusAgentConfig,
         nexusProposalConfig,
         dryRun: !!opts.dryRun,

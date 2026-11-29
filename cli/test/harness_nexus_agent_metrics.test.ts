@@ -16,8 +16,9 @@ describe("nexus agent probe metrics", () => {
         run: async () => ({
           execution: "COMPLETED", outcome: "NOT_REQUIRED", acceptance: "NOT_REQUESTED", modelStop: "FINAL_TEXT", finalOutputComplete: true,
           verification: null, interruption: null, inferenceFailure: null, steps: { used: 3, max: 8, limitReached: false },
-          continuation: { toolInvocations: 2 }, usage: { totalTokens: 123 }, unverifiedChangesPending: false, finishedAt: new Date().toISOString(),
+          continuation: { toolInvocations: 2 }, unverifiedChangesPending: false, finishedAt: new Date().toISOString(),
         } as any),
+        getTokenStats: () => ({ prompt: 100, completion: 23, total: 123, requests: 2, reportedRequests: 1, estimatedRequests: 1 }),
         shutdown: () => {},
       }),
     });
@@ -26,6 +27,8 @@ describe("nexus agent probe metrics", () => {
       case: { id: "c1", description: "d", prompt: "p", expected: { artifactPath: "artifact.txt" } },
     });
     assert.equal(result.metrics.tokens, 123);
+    assert.ok(result.observations.includes("turn_reported_token_requests=1"));
+    assert.ok(result.observations.includes("turn_estimated_token_requests=1"));
     assert.ok(result.observations.some((o) => o.includes("turn_steps=3")));
     assert.ok(result.observations.some((o) => o.includes("sandbox=")));
     assert.ok(result.observations.some((o) => o.includes("network=")));
