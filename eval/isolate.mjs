@@ -13,6 +13,20 @@ const FIND = "/usr/bin/find";
 // contains host-only, permission-restricted application data and is not a candidate runtime dependency.
 const SYSTEM_BINARIES = ["/usr/bin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/share/git-core/templates", "/usr/share/terminfo", "/usr/share/zoneinfo", "/lib", "/lib64", "/usr/local/lib"];
 const SYSTEM_ETC_FILES = ["/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/localtime"];
+// Debian's libnode externalizes these builtin implementations. Mount only the exact package files Node names,
+// rather than exposing the broader /usr/share/nodejs application module tree.
+const NODE_EXTERNALIZED_BUILTIN_FILES = [
+  "/usr/share/nodejs/acorn-walk/dist/walk.js",
+  "/usr/share/nodejs/acorn/dist/acorn.js",
+  "/usr/share/nodejs/cjs-module-lexer/dist/lexer.js",
+  "/usr/share/nodejs/cjs-module-lexer/lexer.js",
+  "/usr/share/nodejs/minimatch/dist/cjs/index.bundle.js",
+  "/usr/share/nodejs/undici/undici-fetch.js",
+];
+const stagedRuntimeDirectories = new Set();
+const stagedNodeRuntimeBySource = new Map();
+const stagedNpmRuntimeBySource = new Map();
+let removeStagedRuntimeDirectoriesOnExit = false;
 const SYSTEM_ETC_DIRS = ["/etc/alternatives"];
 // Hosted images expose large, host-only SDK trees under otherwise useful system roots.
 // They are not part of the candidate runtime contract. Hide them in the candidate namespace
@@ -473,6 +487,101 @@ function oracleToolchainsFingerprint(paths) {
   }
 }
 
+function npmRuntimeForNode(nodeRuntime) {
+  if (typeof nodeRuntime !== "string" || !path.isAbsolute(nodeRuntime)) return null;
+  for (const candidate of [path.resolve(path.dirname(nodeRuntime), "../lib/node_modules/npm"), "/usr/share/nodejs/npm"]) {
+    try { if (fs.statSync(candidate).isDirectory()) return fs.realpathSync(candidate); } catch {}
+  }
+  return null;
+}
+
+function trackStagedRuntime(directory) {
+  stagedRuntimeDirectories.add(directory);
+  if (removeStagedRuntimeDirectoriesOnExit) return;
+  removeStagedRuntimeDirectoriesOnExit = true;
+  process.once("exit", () => {
+    for (const item of stagedRuntimeDirectories) {
+      try { fs.rmSync(item, { recursive: true, force: true }); } catch {}
+    }
+  });
+}
+
+function pathTraversableByOther(source) {
+  let current = fs.realpathSync(source);
+  while (current !== path.dirname(current)) {
+    if ((fs.statSync(current).mode & 0o001) === 0) return false;
+    current = path.dirname(current);
+  }
+  return true;
+}
+
+function copyReadableTree(source, destination) {
+  const stat = fs.lstatSync(source);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(destination, { mode: 0o755 });
+    for (const name of fs.readdirSync(source)) copyReadableTree(path.join(source, name), path.join(destination, name));
+    fs.chmodSync(destination, 0o755);
+    return;
+  }
+  if (!stat.isFile()) throw new Error("trusted evaluator runtime contains a non-regular entry");
+  fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+  fs.chmodSync(destination, (stat.mode & 0o111) | 0o444);
+}
+
+function sandboxNpmRuntime(npmRuntime) {
+  if (!npmRuntime || pathTraversableByOther(npmRuntime)) return npmRuntime;
+  const resolved = fs.realpathSync(npmRuntime);
+  const cached = stagedNpmRuntimeBySource.get(resolved);
+  if (cached) return cached;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-eval-npm-runtime-"));
+  try {
+    const staged = path.join(directory, "npm");
+    copyReadableTree(resolved, staged);
+    fs.chmodSync(directory, 0o755);
+    trackStagedRuntime(directory);
+    stagedNpmRuntimeBySource.set(resolved, staged);
+    return staged;
+  } catch {
+    try { fs.rmSync(directory, { recursive: true, force: true }); } catch {}
+    return null;
+  }
+}
+
+/**
+ * Bubblewrap opens bind sources with the credentials of the caller. A qualification run may drop to a dedicated
+ * evaluator account before starting Bubblewrap, so a valid Node binary below a private home directory is not a
+ * usable mount source. Copy only that trusted executable to a private, immutable, world-traversable staging directory.
+ */
+function sandboxNodeRuntime(nodeRuntime) {
+  const resolved = fs.realpathSync(nodeRuntime);
+  const cached = stagedNodeRuntimeBySource.get(resolved);
+  if (cached) return cached;
+  let current = path.dirname(resolved);
+  let accessible = (fs.statSync(resolved).mode & 0o005) === 0o005;
+  while (accessible && current !== path.dirname(current)) {
+    accessible = (fs.statSync(current).mode & 0o001) !== 0;
+    current = path.dirname(current);
+  }
+  if (accessible) return resolved;
+
+  const source = fs.statSync(resolved);
+  if (!source.isFile() || (source.mode & 0o111) === 0) throw new Error("trusted evaluator Node.js runtime is unavailable");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-eval-node-runtime-"));
+  const staged = path.join(directory, "node");
+  try {
+    fs.copyFileSync(resolved, staged, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(staged, 0o555);
+    fs.chmodSync(directory, 0o555);
+    fs.chmodSync(directory, 0o755);
+    trackStagedRuntime(directory);
+    stagedNodeRuntimeBySource.set(resolved, staged);
+    return staged;
+  } catch (error) {
+    try { fs.chmodSync(directory, 0o755); fs.rmSync(directory, { recursive: true, force: true }); } catch {}
+    throw error;
+  }
+}
+
 /** Return the host paths that the candidate sandbox mounts, grouped by the bind logic. */
 export function candidateSandboxHostMountSources({ cwd, home, proxyDirectory, readOnlyPaths = [], nodeRuntime, supervisorPath } = {}) {
   if (!Array.isArray(readOnlyPaths)) throw new Error("candidate sandbox readOnlyPaths must be an array");
@@ -483,10 +592,11 @@ export function candidateSandboxHostMountSources({ cwd, home, proxyDirectory, re
       return kind === "directory" ? stat.isDirectory() : stat.isFile();
     } catch { return false; }
   });
-  const optional = (source, resolve = true) => source === undefined ? null : resolve ? fs.realpathSync(source) : source;
+  const optional = (source, resolve = true) => source == null ? null : resolve ? fs.realpathSync(source) : source;
   return {
     systemDirectories: existing(SYSTEM_BINARIES, "directory"),
     systemFiles: existing(SYSTEM_ETC_FILES, "file"),
+    nodeBuiltinFiles: existing(NODE_EXTERNALIZED_BUILTIN_FILES, "file"),
     systemEtcDirectories: existing(SYSTEM_ETC_DIRS, "directory"),
     toolchainRoots,
     toolchainDirectories: Object.values(toolchainRoots).filter(Boolean),
@@ -494,7 +604,8 @@ export function candidateSandboxHostMountSources({ cwd, home, proxyDirectory, re
       cwd: optional(cwd),
       home: optional(home),
       proxyDirectory: optional(proxyDirectory),
-      nodeRuntime: optional(nodeRuntime),
+      nodeRuntime: nodeRuntime === undefined ? null : optional(sandboxNodeRuntime(nodeRuntime)),
+      npmRuntime: optional(sandboxNpmRuntime(npmRuntimeForNode(nodeRuntime))),
       supervisorPath: optional(supervisorPath),
       readOnlyPaths: readOnlyPaths.map((source) => fs.realpathSync(source)),
     },
@@ -527,6 +638,7 @@ function candidateMountOverlapProblem(mountSources, protectedCorpusPaths) {
   return mountSourceOverlapProblem([
     ...mountSources.systemDirectories,
     ...mountSources.systemFiles,
+    ...mountSources.nodeBuiltinFiles,
     ...mountSources.systemEtcDirectories,
     ...mountSources.toolchainDirectories,
     ...Object.values(mountSources.runtimeSources).flatMap((value) => Array.isArray(value) ? value : value === null ? [] : [value]),
@@ -574,11 +686,12 @@ export function isolatedArgv({ cwd, home, command, timeoutSec = 300, readOnlySub
   const workspace = fs.realpathSync(cwd);
   const hiddenSources = hiddenSubpaths.map((relative) => confinedPath(workspace, relative));
   const readOnlySources = readOnlySubpaths.map((relative) => confinedPath(workspace, relative));
-  const mountSources = candidateSandboxHostMountSources({ cwd: workspace, readOnlyPaths: [...readOnlySources, ...hiddenSources] });
+  const nodeRuntime = process.execPath;
+  const mountSources = candidateSandboxHostMountSources({ cwd: workspace, readOnlyPaths: [...readOnlySources, ...hiddenSources], nodeRuntime });
   const protectedOverlap = candidateMountOverlapProblem(mountSources, protectedCorpusPaths);
   if (protectedOverlap) throw new Error(protectedOverlap);
   const maskedDirectories = maskedSystemDirectoryPaths(mountSources.systemDirectories);
-  const compilerExposure = scanOracleCompilerExposure(mountSources.systemDirectories, mountSources.systemEtcDirectories, [], mountSources.toolchainDirectories, maskedDirectories);
+  const compilerExposure = scanOracleCompilerExposure(mountSources.systemDirectories, mountSources.systemEtcDirectories, [...mountSources.nodeBuiltinFiles, mountSources.runtimeSources.nodeRuntime], mountSources.toolchainDirectories, maskedDirectories);
   if (compilerExposure.problem) throw new Error(compilerExposure.problem);
   if (!sandboxAvailable()) throw new Error("Bubblewrap is unavailable; refusing to execute task-controlled commands");
   const hiddenGuestPaths = hiddenSources.map((source) => path.posix.join("/workspace", path.relative(workspace, source).split(path.sep).join("/")));
@@ -607,12 +720,21 @@ export function isolatedArgv({ cwd, home, command, timeoutSec = 300, readOnlySub
       if (fs.statSync(source).isFile()) args.push("--ro-bind", source, source);
     } catch {}
   }
+  for (const source of NODE_EXTERNALIZED_BUILTIN_FILES) {
+    try { if (fs.statSync(source).isFile()) args.push("--ro-bind", source, source); } catch {}
+  }
   try { if (fs.statSync("/etc/alternatives").isDirectory()) args.push("--ro-bind", "/etc/alternatives", "/etc/alternatives"); } catch {}
   args.push(...compilerExposureMaskArgs(compilerExposure));
+  const nodeStat = fs.statSync(nodeRuntime);
+  if (!nodeStat.isFile() || (nodeStat.mode & 0o111) === 0) throw new Error("trusted evaluator Node.js runtime is unavailable");
+  args.push("--dir", "/runner", "--ro-bind", mountSources.runtimeSources.nodeRuntime, "/runner/node", "--dir", "/runner/bin", "--symlink", "/runner/node", "/runner/bin/node");
+  if (mountSources.runtimeSources.npmRuntime) {
+    args.push("--dir", "/runner/npm", "--ro-bind", mountSources.runtimeSources.npmRuntime, "/runner/npm", "--symlink", "/runner/npm/bin/npm-cli.js", "/runner/bin/npm");
+  }
   args.push("--bind", workspace, "/workspace", "--dir", "/home", "--dir", "/run");
   if (hiddenSubpaths.length) {
     const helperDir = path.dirname(fileURLToPath(import.meta.url));
-    args.push("--dir", "/runner", "--ro-bind", path.join(helperDir, "hide_oracle.cjs"), "/runner/hide_oracle.cjs");
+    args.push("--ro-bind", path.join(helperDir, "hide_oracle.cjs"), "/runner/hide_oracle.cjs");
     args.push("--ro-bind", path.join(helperDir, "hide_oracle.py"), "/runner/sitecustomize.py");
     args.push("--ro-bind", path.join(helperDir, "unlink_then_exec.sh"), "/runner/unlink_then_exec.sh");
   }
@@ -622,7 +744,7 @@ export function isolatedArgv({ cwd, home, command, timeoutSec = 300, readOnlySub
     args.push("--ro-bind", source, path.posix.join("/workspace", path.relative(workspace, source).split(path.sep).join("/")));
   }
   args.push("--symlink", "usr/bin", "/bin");
-  args.push("--chdir", "/workspace", "--clearenv", "--setenv", "PATH", "/usr/local/nexus-qual/rust/bin:/usr/local/go/bin:/usr/bin:/bin");
+  args.push("--chdir", "/workspace", "--clearenv", "--setenv", "PATH", "/runner/bin:/usr/local/nexus-qual/rust/bin:/usr/local/go/bin:/usr/bin:/bin");
   args.push("--setenv", "HOME", home ? "/home/eval" : "/tmp");
   args.push("--setenv", "CI", "1", "--setenv", "LANG", "C.UTF-8");
   if (hiddenSubpaths.length) {
@@ -704,7 +826,7 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
   const compilerExposure = scanOracleCompilerExposure(
     mountSources.systemDirectories,
     mountSources.systemEtcDirectories,
-    mountSources.runtimeSources.readOnlyPaths,
+    [...mountSources.runtimeSources.readOnlyPaths, ...mountSources.nodeBuiltinFiles],
     mountSources.toolchainDirectories,
     maskedDirectories,
   );
@@ -728,6 +850,7 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
   appendSystemDirectoryMasks(args, maskedDirectories);
   args.push(...candidateToolchainMountArgs(mountSources.toolchainRoots, mountSources.systemDirectories));
   for (const source of mountSources.systemFiles) args.push("--ro-bind", source, source);
+  for (const source of mountSources.nodeBuiltinFiles) args.push("--ro-bind", source, source);
   for (const source of mountSources.systemEtcDirectories) args.push("--ro-bind", source, source);
   const isolatedHome = mountSources.runtimeSources.home;
   args.push("--symlink", "usr/bin", "/bin", "--bind", workspace, "/workspace", "--tmpfs", "/home", "--dir", "/home/eval", "--bind", isolatedHome, "/home/eval", "--tmpfs", "/run");
@@ -782,6 +905,14 @@ export function isolatedProcessArgv({ cwd, command, argv = [], readOnlyPaths = [
       }
     } catch {}
   }
+  for (const source of NODE_EXTERNALIZED_BUILTIN_FILES) {
+    try { if (fs.statSync(source).isFile()) args.push("--ro-bind", source, source); } catch {}
+  }
+  const npmRuntime = sandboxNpmRuntime(npmRuntimeForNode(process.execPath));
+  const nodeRuntime = sandboxNodeRuntime(process.execPath);
+  if (!fs.statSync(nodeRuntime).isFile() || (fs.statSync(nodeRuntime).mode & 0o111) === 0) throw new Error("trusted evaluator Node.js runtime is unavailable");
+  args.push("--dir", "/runner", "--dir", "/runner/bin", "--ro-bind", nodeRuntime, "/runner/node", "--symlink", "/runner/node", "/runner/bin/node");
+  if (npmRuntime) args.push("--ro-bind", npmRuntime, "/runner/npm", "--symlink", "/runner/npm/bin/npm-cli.js", "/runner/bin/npm");
   appendSystemDirectoryMasks(args, maskedSystemDirectoryPaths(systemDirectories));
   if (oracleToolchains) {
     for (const { root } of PINNED_ORACLE_TOOLCHAINS) {
@@ -820,7 +951,8 @@ export function isolatedProcessArgv({ cwd, command, argv = [], readOnlyPaths = [
   const bindSources = args.flatMap((arg, i) => (arg === "--bind" || arg === "--ro-bind") ? [args[i + 1]] : []);
   const protectedOverlap = mountSourceOverlapProblem(bindSources, protectedCorpusPaths);
   if (protectedOverlap) throw new Error(protectedOverlap);
-  args.push("--chdir", "/workspace", "--clearenv", "--setenv", "PATH", oracleToolchains ? "/usr/local/go/bin:/usr/local/nexus-qual/rust/bin:/usr/bin:/bin" : "/usr/bin:/bin", "--setenv", "HOME", "/home/eval", "--setenv", "LANG", "C.UTF-8");
+  const commandPath = oracleToolchains ? "/usr/local/go/bin:/usr/local/nexus-qual/rust/bin:/usr/bin:/bin" : "/usr/bin:/bin";
+  args.push("--chdir", "/workspace", "--clearenv", "--setenv", "PATH", npmRuntime ? `/runner/bin:${commandPath}` : commandPath, "--setenv", "HOME", "/home/eval", "--setenv", "LANG", "C.UTF-8");
   if (oracleToolchains) {
     args.push("--setenv", "GOROOT", "/usr/local/go", "--setenv", "GOTOOLCHAIN", "local", "--setenv", "GOPROXY", "off", "--setenv", "GOCACHE", "/tmp/go-cache", "--setenv", "GOMODCACHE", "/tmp/go-mod-cache", "--setenv", "GOPATH", "/tmp/go-path", "--setenv", "CARGO_HOME", "/tmp/cargo-home", "--setenv", "CARGO_TARGET_DIR", "/tmp/cargo-target", "--setenv", "CARGO_NET_OFFLINE", "true", "--setenv", "TMPDIR", "/tmp");
   }

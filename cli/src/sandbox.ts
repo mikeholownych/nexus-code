@@ -420,47 +420,175 @@ function appendRuntimeFile(
   }
 }
 
-function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): void {
+interface NpmRuntimeDependency {
+  name: string;
+  path: string;
+}
+
+interface NpmRuntimePlan {
+  moduleRoot: string;
+  packageBinds: Array<{ source: string; destination: string }>;
+  aliases: Array<{ target: string; link: string }>;
+}
+
+const MAX_NPM_RUNTIME_PACKAGES = 512;
+const npmRuntimePlanCache = new Map<string, NpmRuntimePlan | null>();
+
+/** Resolve one dependency from an installed npm package, without searching arbitrary host roots. */
+function resolveNpmRuntimeDependency(packageRoot: string, moduleRoot: string, from: string, name: string): string | undefined {
+  if (!/^(?:@[A-Za-z0-9._-]+\/)?[A-Za-z0-9._-]+$/.test(name)) return undefined;
+  const packageParts = name.split("/");
+  const candidates: string[] = [];
+  let directory = from;
+  while (isPathWithin(directory, packageRoot) || isPathWithin(directory, moduleRoot)) {
+    candidates.push(path.join(directory, "node_modules", ...packageParts));
+    if (directory === packageRoot || directory === moduleRoot) break;
+    const parent = path.dirname(directory);
+    if (parent === directory) break;
+    directory = parent;
+  }
+  // npm's bundled dependencies also need to resolve from Debian's system npm modules.
+  candidates.push(path.join(packageRoot, "node_modules", ...packageParts));
+  candidates.push(path.join(moduleRoot, ...packageParts));
+  for (const candidate of candidates) {
+    try {
+      if (!fs.statSync(candidate).isDirectory()) continue;
+      const resolved = fs.realpathSync(candidate);
+      if (isPathWithin(resolved, packageRoot) || isPathWithin(resolved, moduleRoot)) return resolved;
+    } catch {
+      // An optional or platform-specific npm dependency may not be installed.
+    }
+  }
+  return undefined;
+}
+
+/** Build a bounded set of exact npm package mounts; never bind the global module tree itself. */
+function npmRuntimePlan(packageRoot: string): NpmRuntimePlan | undefined {
+  const moduleRoot = path.dirname(packageRoot);
+  const packageBinds = new Map<string, string>();
+  const aliases = new Map<string, string>();
+  const visited = new Set<string>();
+  const pending: NpmRuntimeDependency[] = [{ name: "npm", path: packageRoot }];
+  const supportsColor = resolveNpmRuntimeDependency(packageRoot, moduleRoot, moduleRoot, "supports-color");
+  if (supportsColor) {
+    packageBinds.set(path.join(moduleRoot, "supports-color"), supportsColor);
+    pending.push({ name: "supports-color", path: supportsColor });
+  }
+
+  while (pending.length > 0) {
+    const current = pending.pop()!;
+    if (visited.has(current.path)) continue;
+    visited.add(current.path);
+    if (visited.size > MAX_NPM_RUNTIME_PACKAGES) return undefined;
+    let metadata: { dependencies?: Record<string, unknown>; optionalDependencies?: Record<string, unknown> };
+    try {
+      metadata = JSON.parse(fs.readFileSync(path.join(current.path, "package.json"), "utf8")) as typeof metadata;
+    } catch {
+      continue;
+    }
+    const dependencies = { ...metadata.dependencies, ...metadata.optionalDependencies };
+    for (const name of Object.keys(dependencies)) {
+      const resolved = resolveNpmRuntimeDependency(packageRoot, moduleRoot, current.path, name);
+      if (!resolved) continue;
+      pending.push({ name, path: resolved });
+      const destination = path.join(moduleRoot, ...name.split("/"));
+      if (isPathWithin(resolved, packageRoot)) {
+        // System packages do not search npm's private node_modules directory. Give Node's ordinary
+        // global module lookup a synthetic link to the exact bundled package when no system package exists.
+        if (!fs.existsSync(destination)) {
+          const existing = aliases.get(destination);
+          if (existing && existing !== resolved) return undefined;
+          aliases.set(destination, resolved);
+        }
+      } else if (isPathWithin(resolved, moduleRoot)) {
+        // Nested dependencies inside an already mounted global package are included by that exact package bind.
+        // Only bind a package at its global lookup path when that path resolves to this same installation.
+        try {
+          if (fs.realpathSync(destination) === resolved) packageBinds.set(destination, resolved);
+        } catch {
+          // The nested package remains available through its parent package mount.
+        }
+      } else {
+        return undefined;
+      }
+    }
+  }
+
+  if (visited.size > MAX_NPM_RUNTIME_PACKAGES) return undefined;
+  return {
+    moduleRoot,
+    packageBinds: [...packageBinds].map(([destination, source]) => ({ source, destination })),
+    aliases: [...aliases].map(([link, target]) => ({ target, link })),
+  };
+}
+
+function appendNpmRuntime(args: string[], knownDirectories: Set<string>): string | undefined {
+  try {
+    const npmEntry = fs.realpathSync("/usr/bin/npm");
+    let packageRoot = path.dirname(npmEntry);
+    while (packageRoot !== path.dirname(packageRoot)) {
+      try {
+        const metadata = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+        if (metadata.name === "npm") {
+          let plan = npmRuntimePlanCache.get(packageRoot);
+          if (plan === undefined) {
+            plan = npmRuntimePlan(packageRoot) ?? null;
+            npmRuntimePlanCache.set(packageRoot, plan);
+          }
+          if (!plan) return undefined;
+          appendDirectoryTree(args, path.dirname(packageRoot), knownDirectories);
+          args.push("--ro-bind", packageRoot, packageRoot);
+          const npmLink = fs.readlinkSync("/usr/bin/npm");
+          appendDirectoryTree(args, path.dirname("/usr/bin/npm"), knownDirectories);
+          args.push("--symlink", npmLink, "/usr/bin/npm");
+          for (const item of plan.packageBinds) {
+            appendDirectoryTree(args, path.dirname(item.destination), knownDirectories);
+            args.push("--ro-bind", item.source, item.destination);
+          }
+          for (const item of plan.aliases) {
+            appendDirectoryTree(args, path.dirname(item.link), knownDirectories);
+            args.push("--symlink", item.target, item.link);
+          }
+          return `${path.join(packageRoot, "node_modules")}:${plan.moduleRoot}`;
+        }
+      } catch {
+        // Keep looking up from the npm entrypoint to its package root.
+      }
+      packageRoot = path.dirname(packageRoot);
+    }
+  } catch {
+    // npm is optional on minimal hosts.
+  }
+  return undefined;
+}
+
+function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): string | undefined {
   const mountedFiles = new Set<string>();
   for (const command of [
     "/usr/bin/bash", "/bin/bash", "/usr/bin/zsh", "/bin/zsh", "/usr/bin/sh", "/bin/sh",
     "/usr/bin/ls", "/usr/bin/dir", "/usr/bin/pwd", "/usr/bin/cat", "/usr/bin/head",
     "/usr/bin/tail", "/usr/bin/grep", "/usr/bin/rg", "/usr/bin/find", "/usr/bin/wc",
     "/usr/bin/which", "/usr/bin/git", "/usr/bin/node", "/usr/bin/env",
+    // Debian's Node binary externalizes part of its builtin implementation under /usr/share/nodejs.
+    // Mount only the exact files referenced by libnode; mounting that package tree would expose unrelated modules.
+    "/usr/share/nodejs/acorn-walk/dist/walk.js",
+    "/usr/share/nodejs/acorn/dist/acorn.js",
+    "/usr/share/nodejs/cjs-module-lexer/dist/lexer.js",
+    "/usr/share/nodejs/cjs-module-lexer/lexer.js",
+    "/usr/share/nodejs/minimatch/dist/cjs/index.bundle.js",
+    "/usr/share/nodejs/undici/undici-fetch.js",
   ]) {
     appendRuntimeFile(args, command, knownDirectories, mountedFiles);
   }
 
-  // npm is a script with package-local modules and data files, not a single ELF
-  // binary. Mount only its installed runtime package when the conventional npm
-  // entrypoint is present; do not expose the containing global node_modules tree.
-  try {
-    const npmEntry = fs.realpathSync("/usr/bin/npm");
-    let directory = path.dirname(npmEntry);
-    while (directory !== path.dirname(directory)) {
-      const packageJson = path.join(directory, "package.json");
-      try {
-        const metadata = JSON.parse(fs.readFileSync(packageJson, "utf8"));
-        if (metadata.name === "npm") {
-          appendDirectoryTree(args, path.dirname(directory), knownDirectories);
-          args.push("--ro-bind", directory, directory);
-          const npmLink = fs.readlinkSync("/usr/bin/npm");
-          appendDirectoryTree(args, path.dirname("/usr/bin/npm"), knownDirectories);
-          args.push("--symlink", npmLink, "/usr/bin/npm");
-          break;
-        }
-      } catch {
-        // Keep looking up from the npm entrypoint to its package root.
-      }
-      directory = path.dirname(directory);
-    }
-  } catch {
-    // npm is optional on minimal hosts.
-  }
+  // npm is a script with package-local modules and data files, not a single ELF binary. Mount its bounded
+  // dependency closure plus synthetic global links for bundled modules used by system packages.
+  const npmNodePath = appendNpmRuntime(args, knownDirectories);
 
   // The dynamic loader can use this cache, but mounting all of /etc would expose
   // unrelated host configuration through a workspace symlink race.
   appendRuntimeFile(args, "/etc/ld.so.cache", knownDirectories, mountedFiles);
+  return npmNodePath;
 }
 
 /** Exercise the actual mount boundary, not just the presence of a binary. */
@@ -865,7 +993,7 @@ export function wrapSandboxedCommand(
         appendDirectoryTree(bwrapArgs, absWorkspace, knownDirectories);
       }
 
-      appendReadOnlyRuntime(bwrapArgs, knownDirectories);
+      const npmNodePath = appendReadOnlyRuntime(bwrapArgs, knownDirectories);
       // Make the completed synthetic root read-only after creating its exact runtime mounts.
       bwrapArgs.push("--remount-ro", "/");
       bwrapArgs.push("--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp");
@@ -892,6 +1020,7 @@ export function wrapSandboxedCommand(
       bwrapArgs.push("--clearenv");
       bwrapArgs.push("--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
       bwrapArgs.push("--setenv", "HOME", "/tmp");
+      if (npmNodePath) bwrapArgs.push("--setenv", "NODE_PATH", npmNodePath);
     } else {
       // General worktree sandbox retains the host runtime read-only while allowing
       // writes only through its dedicated workspace bind.

@@ -771,8 +771,8 @@ const ENVIRONMENT_OUTPUT = [
   /\bcommand not found\b/i,
   /\bspawn \S+ ENOENT\b|\bENOENT\b.*\bspawn\b/i,
   /\bexecutable file not found\b/i,
-  /\b(?:sh|bash|zsh|dash|make): (?:line \d+: )?\S+: (?:Permission denied|No such file or directory)$/im,
-  /\bmake: \*\*\* .*\bError 12[67]\b/,
+  /\b(?:sh|bash|zsh|dash|make(?:\[\d+\])?): (?:line \d+: )?\S+: (?:Permission denied|No such file or directory)$/im,
+  /\bmake(?:\[\d+\])?: \*\*\* .*\bError 12[67]\b/,
   /\bsandbox (?:error|denied|violation|unavailable|failed)\b|\bbwrap:|\blandlock\b/i,
 ];
 /** A runner that started prints a count or summary; its absence is what makes output-only evidence of a start failure. */

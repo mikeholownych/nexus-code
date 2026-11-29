@@ -468,7 +468,7 @@ describe("read-only command path confinement", () => {
     const workspaceFd = openWorkspaceFd(ws);
     try {
       const wrapped = wrapSandboxedCommand(
-        "ls -1; grep workspace inside.txt; find . -maxdepth 1 -name inside.txt; node -v; which cat",
+        "ls -1; grep workspace inside.txt; find . -maxdepth 1 -name inside.txt; node -v; node -e 'process.stdout.write(\"node-runtime\\n\")'; which cat",
         ws,
         { mode: "bwrap", readOnlyHost: true, workspaceFd, network: false },
       );
@@ -478,6 +478,7 @@ describe("read-only command path confinement", () => {
       assert.match(result.stdout, /inside\.txt/);
       assert.match(result.stdout, /workspace content/);
       assert.match(result.stdout, /v\d+\./);
+      assert.match(result.stdout, /node-runtime/);
       assert.match(result.stdout, /\/usr\/bin\/cat/);
     } finally {
       fs.closeSync(workspaceFd);
@@ -516,6 +517,15 @@ describe("read-only command path confinement", () => {
         network: false,
       });
       assert.equal(wrapped.sandboxed, true);
+      assert.ok(wrapped.argv);
+      const npmNodePathIndex = wrapped.argv.indexOf("NODE_PATH");
+      assert.ok(npmNodePathIndex > 0, "the sandbox exposes only the installed npm module roots to Node");
+      assert.equal(wrapped.argv[npmNodePathIndex - 1], "--setenv");
+      for (let i = 0; i < wrapped.argv.length - 2; i += 1) {
+        if (wrapped.argv[i] === "--ro-bind" && wrapped.argv[i + 1] === "/usr/share/nodejs") {
+          assert.notEqual(wrapped.argv[i + 2], "/usr/share/nodejs", "the sandbox must not expose the full system module tree");
+        }
+      }
       const result = runPinnedSandbox(wrapped, workspaceFd);
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /sandbox-inspection-fixture@1\.0\.0/);
