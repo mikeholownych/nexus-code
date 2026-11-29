@@ -146,6 +146,8 @@ Use `--max-probe-wall-clock-ms` to cap each probe and `--max-concurrent-probes` 
 
 ## 9. Defaults
 
+The defaults below record the initial fallback scope. They were superseded by the owner decisions in §8 and the delivered follow-up scope in §3; §3 and the acceptance criteria in §7 describe the current release behavior.
+
 | ID | Decision | Default |
 |---|---|---|
 | HIR-D1 | Land in v1.3.1 | Phase 0-1 MVP only, feature-gated by explicit command use. |
