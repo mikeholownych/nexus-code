@@ -10,7 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
-import { isBwrapAvailable, wrapSandboxedCommand } from "../src/sandbox.js";
+import { isBwrapAvailable, npmRuntimePlan, wrapSandboxedCommand } from "../src/sandbox.js";
 
 function openWorkspaceFd(workspace: string): number {
   return fs.openSync(workspace, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
@@ -510,6 +510,20 @@ describe("read-only command path confinement", () => {
     fs.writeFileSync(path.join(npmWorkspace, "package.json"), JSON.stringify({ name: "sandbox-inspection-fixture", version: "1.0.0" }));
     const workspaceFd = openWorkspaceFd(npmWorkspace);
     try {
+      const npmEntry = fs.realpathSync("/usr/bin/npm");
+      let npmRoot = path.dirname(npmEntry);
+      let foundNpmRoot = false;
+      while (npmRoot !== path.dirname(npmRoot)) {
+        try {
+          if (JSON.parse(fs.readFileSync(path.join(npmRoot, "package.json"), "utf8")).name === "npm") {
+            foundNpmRoot = true;
+            break;
+          }
+        } catch { /* Walk up from npm's installed entry point to its package root. */ }
+        npmRoot = path.dirname(npmRoot);
+      }
+      assert.ok(foundNpmRoot, `the installed npm package root could not be located from ${npmEntry}`);
+      assert.ok(npmRuntimePlan(npmRoot), `the installed npm package has no bounded runtime plan: ${npmRoot}`);
       const wrapped = wrapSandboxedCommand("npm list --depth=0", npmWorkspace, {
         mode: "bwrap",
         readOnlyHost: true,
@@ -519,7 +533,7 @@ describe("read-only command path confinement", () => {
       assert.equal(wrapped.sandboxed, true);
       assert.ok(wrapped.argv);
       const npmNodePathIndex = wrapped.argv.indexOf("NODE_PATH");
-      assert.ok(npmNodePathIndex > 0, "the sandbox exposes only the installed npm module roots to Node");
+      assert.ok(npmNodePathIndex > 0, `the sandbox exposes only the installed npm module roots to Node: ${wrapped.argv.join(" ")}`);
       assert.equal(wrapped.argv[npmNodePathIndex - 1], "--setenv");
       for (let i = 0; i < wrapped.argv.length - 2; i += 1) {
         if (wrapped.argv[i] === "--ro-bind" && wrapped.argv[i + 1] === "/usr/share/nodejs") {
@@ -570,4 +584,31 @@ describe("read-only command path confinement", () => {
     assert.equal(isSafeReadOnlyCommand("rg -e root inside.txt", undefined, ws), true);
     assert.equal(isSafeReadOnlyCommand("git diff", undefined, ws), true);
   });
+});
+
+test("npm runtime planning keeps working when nested dependencies have incompatible versions", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-npm-runtime-plan-"));
+  const packageRoot = path.join(root, "node_modules", "npm");
+  const installDependency = (name: string, version: string, dependencies: Record<string, string> = {}) => {
+    const directory = path.join(packageRoot, "node_modules", name);
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify({ name, version, dependencies }));
+  };
+  try {
+    fs.mkdirSync(packageRoot, { recursive: true });
+    fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({ name: "npm", version: "10.9.4", dependencies: { alpha: "1", beta: "1" } }));
+    installDependency("alpha", "1.0.0", { shared: "1" });
+    installDependency("beta", "1.0.0", { shared: "2" });
+    for (const [parent, version] of [["alpha", "1.0.0"], ["beta", "2.0.0"]]) {
+      const directory = path.join(packageRoot, "node_modules", parent, "node_modules", "shared");
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, "package.json"), JSON.stringify({ name: "shared", version }));
+    }
+
+    const plan = npmRuntimePlan(packageRoot);
+    assert.ok(plan, "ambiguous global aliases must not disable the npm runtime mount");
+    assert.ok(!plan.aliases.some(({ link }) => link === path.join(root, "node_modules", "shared")), "a conflicting nested dependency must not be assigned an arbitrary global version");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

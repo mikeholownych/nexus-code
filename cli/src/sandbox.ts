@@ -463,10 +463,11 @@ function resolveNpmRuntimeDependency(packageRoot: string, moduleRoot: string, fr
 }
 
 /** Build a bounded set of exact npm package mounts; never bind the global module tree itself. */
-function npmRuntimePlan(packageRoot: string): NpmRuntimePlan | undefined {
+export function npmRuntimePlan(packageRoot: string): NpmRuntimePlan | undefined {
   const moduleRoot = path.dirname(packageRoot);
   const packageBinds = new Map<string, string>();
   const aliases = new Map<string, string>();
+  const ambiguousAliases = new Set<string>();
   const visited = new Set<string>();
   const pending: NpmRuntimeDependency[] = [{ name: "npm", path: packageRoot }];
   const supportsColor = resolveNpmRuntimeDependency(packageRoot, moduleRoot, moduleRoot, "supports-color");
@@ -497,8 +498,14 @@ function npmRuntimePlan(packageRoot: string): NpmRuntimePlan | undefined {
         // global module lookup a synthetic link to the exact bundled package when no system package exists.
         if (!fs.existsSync(destination)) {
           const existing = aliases.get(destination);
-          if (existing && existing !== resolved) return undefined;
-          aliases.set(destination, resolved);
+          if (existing && existing !== resolved) {
+            // A global link would silently choose one of multiple nested versions. Their owning packages resolve
+            // the correct nested copy themselves, so omit only this optional global alias instead of losing npm.
+            aliases.delete(destination);
+            ambiguousAliases.add(destination);
+          } else if (!ambiguousAliases.has(destination)) {
+            aliases.set(destination, resolved);
+          }
         }
       } else if (isPathWithin(resolved, moduleRoot)) {
         // Nested dependencies inside an already mounted global package are included by that exact package bind.
