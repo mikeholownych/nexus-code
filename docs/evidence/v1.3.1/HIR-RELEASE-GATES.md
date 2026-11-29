@@ -1,6 +1,6 @@
 # v1.3.1 HIR and Release Gate Evidence (measured)
 
-Snapshot date: 2026-11-28 (UTC). Release branch: `release/v1.3.1`.
+Snapshot date: 2026-11-29 (UTC). Release branch: `release/v1.3.1`.
 
 ## Release-branch CI (measured)
 
@@ -32,7 +32,7 @@ Code present on `release/v1.3.1` includes:
 - Bounded parallel probes/budget enforcement (`orchestrator.ts`, run schema/budgets).
 - Library retrieval ranking/dedupe (`library.ts`).
 
-Remaining HIR hardening requires measured gap assessment before claiming "full functionality complete": richer rubric judges beyond advisory references, stronger confidence calibration follow-ups as needed, deeper parallel/budget hardening across adapters, stronger library injection/ranking, apply-preview/rollback polish follow-ups if needed, UX/schema/TUI/docs hardening. Any claim must cite tests/CI and explicit behavior.
+The 2026-11-28 assessment below was superseded by PR #952, merged on 2026-11-29. It remains as a record of the pre-follow-up gap assessment; the completion evidence is recorded below.
 
 ## CodeQL status (measured)
 
@@ -45,12 +45,20 @@ Remaining HIR hardening requires measured gap assessment before claiming "full f
 - **Release tagging/main ancestry**: `release/v1.3.1 -> main` merge-commit PR, version-only stable commit as required, immutable tag ancestor-of-main per `docs/RELEASE_PROCESS.md`. Owner-authorized push/tag required.
 - **WP/issue reconciliation**: requires owner/repo maintainer agreement for closures/dispositions; evidence must be recorded.
 
+## HIR follow-up completion (measured 2026-11-29)
+
+- PR #952 merged into `release/v1.3.1` at `e49e8ef75be403c8197382321a984a4ab333fc03`: https://github.com/mikeholownych/nexus-code/pull/952.
+- The follow-up closes the identified implementation gaps with advisory model rubric judgments, richer rubric-threshold evidence, per-case confidence calibration, configurable CLI/slash budgets, run-wide inference-token and wall-clock admission, adapter deadline enforcement, failed parallel batch draining, snapshot and apply-preview artifact protections, and library retrieval/injection hardening.
+- TypeScript build and focused HIR suites passed on Node 22 and 24: 79 passed and one environment-gated live test skipped per run. The HIR/security integration suite passed 100 tests with one environment-gated skip on each Node version.
+- Post-merge release CI run [46229073561](https://github.com/mikeholownych/nexus-code/actions/runs/46229073561) and CodeQL run [46229073671](https://github.com/mikeholownych/nexus-code/actions/runs/46229073671) completed successfully.
+- Advisory judgments remain non-authoritative; promotion remains review-only and no live harness mutation or automatic promotion is performed. Full local CLI/evaluator qualification is tracked separately and is not implied by these focused HIR checks.
+
 ## Not claimed
 
 - No external/frontier-grade qualification.
 - No npm publication.
 - No release tag.
-- No claim that all HIR "full functionality" gaps are closed without targeted evidence per gap.
+- No external/frontier-grade qualification or claim that local full CLI/evaluator qualification is green.
 
 ## HIR follow-up validation
 
