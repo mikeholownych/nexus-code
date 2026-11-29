@@ -37,6 +37,7 @@ Both use the same format:
 | Key | Rule |
 |---|---|
 | `version` | `1`. |
+| `trusted_program_dirs` | Optional on the operator's file only: up to 32 absolute directories to search for project-hook interpreters. Each must be owned by root or the operator, not writable by group or others, outside the workspace and outside temporary/system pseudo-filesystems. This field in a project file grants nothing. |
 | `hooks` | An object with `pre-tool` and/or `post-tool`, each a list of at most 16 hooks. Other events are refused ("not supported in this version"). |
 | `name` | 1 to 64 characters of `A-Z a-z 0-9 . _ -`, unique within its event. It is shown in denials, receipts and the flight log. |
 | `tools` | 1 to 64 exact Nexus tool names, or `["*"]` for every tool. There are no patterns. `nexus hooks list` warns about a name no built-in tool has. |
@@ -93,13 +94,13 @@ nexus hooks revoke
      `-B`, `-E`, `-I`, `-s`, `-S`, `-u` for Python; `-w`, `-T` for `perl`; `-w` for `ruby`.
 
   **Where the interpreter is taken from.** Nexus resolves the name itself, to an absolute path, and starts that path.
-  A bare name is looked up in the entries of `PATH` that are trusted directories, then in `/usr/local/bin`,
-  `/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`; an absolute path (`/usr/bin/python3`) must lie in a trusted directory. A
-  directory is trusted when it is an absolute path, belongs to root or to you, cannot be written by group or others,
-  and is not inside the workspace, `/tmp`, `/var/tmp`, `/dev` (so not `/dev/shm`), `/proc`, `/run` or `/sys`; the
-  program itself must meet the same conditions. Empty and relative `PATH` entries (the current directory) are never
-  used. An interpreter in a directory that your group can write (a `~/.local/bin` of mode 775, say) is therefore not
-  found: `chmod g-w` the directory, or use the system's interpreter.
+  A bare name is looked up first in the operator's `trusted_program_dirs`, then in `/usr/local/bin`, `/usr/bin`,
+  `/bin`, `/usr/sbin`, `/sbin`. `PATH` is never used. An absolute path (`/usr/bin/python3`) must lie in one of those
+  allowed directories. A directory is trusted when it is an absolute path, belongs to root or to you, cannot be written by group
+  or others, and is not inside the workspace, `/tmp`, `/var/tmp`, `/dev` (so not `/dev/shm`), `/proc`, `/run` or
+  `/sys`; the program itself must meet the same conditions. Empty and relative configured entries are ignored. An
+  interpreter in a directory that your group can write (a `~/.local/bin` of mode 775, say) is therefore not found:
+  `chmod g-w` the directory, or use the system's interpreter.
 
   **The `#!` line.** A script run directly (form 1) must begin with `#!` followed by the absolute path of one of
   the interpreters above in a trusted directory, and at most one of its options listed above: `#!/bin/sh`,

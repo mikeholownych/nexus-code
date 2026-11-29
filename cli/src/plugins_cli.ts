@@ -17,7 +17,7 @@ import { InvalidPluginManifestError } from "./core/plugin_manifest.js";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import { approveExtension, readExtensionTrust, revokeExtension } from "./core/content_trust.js";
-import { HOOK_EVENTS } from "./core/hooks.js";
+import { HOOK_EVENTS, loadOperatorHooks, operatorHooksPath } from "./core/hooks.js";
 import { managedPolicy } from "./core/policy_runtime.js";
 import { inspectWorkspaceManifestPlugins, type WorkspaceManifestPlugin } from "./core/workspace_plugins.js";
 import type { EffectivePolicy } from "./core/managed_policy.js";
@@ -47,7 +47,9 @@ function realDir(dir: string): string {
 /** The workspace's manifest plugins as `nexus plugins list` and `trust` see them: gates applied, nothing run. */
 export function workspaceManifestPlugins(workspace: string, policy: () => EffectivePolicy = managedPolicy): WorkspaceManifestPlugin[] {
   const ws = realDir(workspace);
-  return inspectWorkspaceManifestPlugins({ workspace: ws, readOnly: false, trusted: isWorkspaceTrusted(ws), policy, approvals: readExtensionTrust().entries });
+  const operator = loadOperatorHooks(operatorHooksPath(), ws);
+  const operatorProgramDirs = operator.state === "ok" ? operator.file.trusted_program_dirs ?? [] : [];
+  return inspectWorkspaceManifestPlugins({ workspace: ws, readOnly: false, trusted: isWorkspaceTrusted(ws), policy, approvals: readExtensionTrust().entries, operatorProgramDirs });
 }
 
 /** Withdraws the approval of a workspace plugin file or of a workspace manifest plugin's directory. */
