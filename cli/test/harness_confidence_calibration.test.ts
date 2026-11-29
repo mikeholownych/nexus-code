@@ -65,6 +65,7 @@ test("missing baseline verifier evidence stays unknown and cannot lower candidat
   assert.ok(correctness);
   assert.equal(correctness.verdict, "unknown");
   assert.equal(correctness.confidence, 0);
+  assert.ok(scorecard.every((item) => item.verdict === "unknown" && item.confidence === 0));
   const decision = composeDecision("hcand_1", scorecard);
   assert.equal(decision.recommendation, "review");
   assert.match(decision.reasons[0], /no deterministic correctness evidence/);

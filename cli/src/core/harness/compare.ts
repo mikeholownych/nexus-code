@@ -44,6 +44,7 @@ export function compareProbes(
   for (const c of candidate) {
     const b = base.find((x) => x.caseId === c.caseId);
     const conf = Math.min(probeConfidence(b), probeConfidence(c));
+    const pairedSupport = b ? conf : 0;
     const correctnessConf = Math.min(probeConfidence(b, true), probeConfidence(c, true));
     const bPass = trustedVerifierResult(b);
     const cPass = trustedVerifierResult(c);
@@ -55,7 +56,7 @@ export function compareProbes(
       baseValue: bPass,
       candidateValue: cPass,
       verdict: cPass === null ? "unknown" : verdictFromBool(bPass, cPass),
-      confidence: cPass === null ? 0.2 : correctnessConf,
+      confidence: cPass === null ? 0 : correctnessConf,
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
 
@@ -70,7 +71,7 @@ export function compareProbes(
       candidateValue: cMs,
       delta: bMs != null ? `${cMs - bMs}ms` : undefined,
       verdict: bMs == null ? "unknown" : cMs < bMs ? "better" : cMs > bMs ? "worse" : "same",
-      confidence: bMs == null ? 0.3 : 0.95,
+      confidence: bMs == null ? 0 : pairedSupport,
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
 
@@ -85,7 +86,7 @@ export function compareProbes(
       candidateValue: cLatency,
       delta: bLatency != null ? `${cLatency - bLatency}ms` : undefined,
       verdict: verdictFromNumber(bLatency, cLatency, true),
-      confidence: bLatency == null ? 0.3 : 0.95,
+      confidence: bLatency == null ? 0 : pairedSupport,
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
 
@@ -99,7 +100,7 @@ export function compareProbes(
       baseValue: bCost,
       candidateValue: cCost,
       verdict: bCost == null && cCost == null ? "unknown" : verdictFromNumber(bCost, cCost, true),
-      confidence: bCost == null && cCost == null ? 0.1 : 0.8,
+      confidence: bCost == null || cCost == null ? 0 : pairedSupport,
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
 
@@ -113,7 +114,7 @@ export function compareProbes(
       baseValue: b?.status ?? null,
       candidateValue: c.status,
       verdict: verdictFromBool(bOk, cOk),
-      confidence: conf,
+      confidence: pairedSupport,
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
 
@@ -126,8 +127,8 @@ export function compareProbes(
       label: "advisory",
       baseValue: bBlocked,
       candidateValue: cBlocked,
-      verdict: cBlocked === bBlocked ? "same" : cBlocked ? "worse" : bBlocked ? "better" : "unknown",
-      confidence: 0.5,
+      verdict: verdictFromBool(bBlocked, cBlocked),
+      confidence: b ? Math.min(pairedSupport, 0.5) : 0,
       advisoryReason: "advisory only: blocked status is a coarse safety signal; manual review required",
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
@@ -142,11 +143,11 @@ export function compareProbes(
       caseId: c.caseId,
       dimension: "behavioral_quality",
       label: "advisory",
-      baseValue: bRisk ? "risk-signals" : "no-risk-signals",
+      baseValue: b ? (bRisk ? "risk-signals" : "no-risk-signals") : null,
       candidateValue: cRisk ? "risk-signals" : "no-risk-signals",
-      verdict: cRisk === bRisk ? "same" : cRisk ? "worse" : "better",
-      confidence: 0.35,
-      advisoryReason: "advisory only: heuristic observation scan; not an authoritative judge",
+      verdict: b ? (cRisk === bRisk ? "same" : cRisk ? "worse" : "better") : "unknown",
+      confidence: b ? Math.min(pairedSupport, 0.35) : 0,
+      advisoryReason: b ? "advisory only: heuristic observation scan; not an authoritative judge" : "advisory only: baseline evidence missing; comparison unknown",
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
 
@@ -164,7 +165,7 @@ export function compareProbes(
         baseValue: baseMetric ?? null,
         candidateValue: candidateMetric,
         verdict: basePass === null ? "unknown" : verdictFromBool(basePass, candidatePass),
-        confidence: 0.35,
+        confidence: baseMetric === undefined ? 0 : Math.min(pairedSupport, 0.35),
         advisoryReason: `advisory only: rubric criterion ${criterion.metric} <= ${criterion.maximum}`,
         evidenceIds: b ? [b.id, c.id] : [c.id],
       });
@@ -181,7 +182,7 @@ export function compareProbes(
         baseValue: b ? rubricRef : null,
         candidateValue: rubricRef,
         verdict: "unknown",
-        confidence: 0.2,
+        confidence: 0,
         advisoryReason: `advisory only: rubric referenced (${JSON.stringify(rubricRef)}); no authoritative rubric judge executed`,
         evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
       });

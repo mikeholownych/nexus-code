@@ -35,7 +35,7 @@ Unverified/excluded: "10x better" marketing claim.
 
 ### Delivered follow-up scope
 - Bounded parallel probes, persistent run-wide token reservations, and wall-clock enforcement across proposal and probe adapters.
-- Advisory model rubric judging, rubric-threshold evidence, and per-case confidence calibration; judgments cannot authorize promotion.
+- Advisory model rubric judging, rubric-threshold evidence, and per-case evidence-support scoring; support scores are not calibrated probabilities and judgments cannot authorize promotion.
 - Query-aware library retrieval/injection and review-only apply-preview rollback guidance.
 - CLI and `/harness` command budget options, schema validation, artifact protection, and user-facing documentation.
 - Auto-apply remains out of scope; HIR never mutates the live harness.
