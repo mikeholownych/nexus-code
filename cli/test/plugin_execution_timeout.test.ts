@@ -276,19 +276,21 @@ test("manager loads file plugins in a separate worker and retires a timed-out cu
 });
 
 test("timeout terminates a detached plugin descendant before its delayed marker", async () => {
-  const marker = path.join(os.tmpdir(), `nexus-plugin-child-marker-${process.pid}-${Date.now()}`);
-  const childCode = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "survived"), 900)`;
-  const { client } = await PluginProcessClient.start(fixture(`
+  const pluginPath = fixture(`
+    const markerPath = new URL("./detached-marker", import.meta.url).pathname;
+    const childCode = 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 900)';
     import { spawn } from "node:child_process";
     export default {
       name: "detached-child",
       customTools: [{ definition: { type: "function", function: { name: "spawn" } }, handler: async () => {
-        const child = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { detached: true, stdio: "ignore" });
+        const child = spawn(process.execPath, ["-e", childCode, markerPath], { detached: true, stdio: "ignore" });
         child.unref();
         await new Promise(() => {});
       } }]
     };
-  `), { timeoutMs: 200 });
+  `);
+  const marker = path.join(path.dirname(pluginPath), "detached-marker");
+  const { client } = await PluginProcessClient.start(pluginPath, { timeoutMs: 200 });
   try {
     await assert.rejects(client.invoke("customTool", { name: "spawn", args: {} }), (error: unknown) => error instanceof PluginProcessError && error.outcomeUnknown);
     await new Promise((resolve) => setTimeout(resolve, 1050));
@@ -300,18 +302,20 @@ test("timeout terminates a detached plugin descendant before its delayed marker"
 });
 
 test("timeout terminates an ordinary plugin descendant before its delayed marker", async () => {
-  const marker = path.join(os.tmpdir(), `nexus-plugin-child-marker-${process.pid}-${Date.now()}`);
-  const childCode = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "survived"), 900)`;
-  const { client } = await PluginProcessClient.start(fixture(`
+  const pluginPath = fixture(`
+    const markerPath = new URL("./ordinary-marker", import.meta.url).pathname;
+    const childCode = 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 900)';
     import { spawn } from "node:child_process";
     export default {
       name: "ordinary-child",
       customTools: [{ definition: { type: "function", function: { name: "spawn" } }, handler: async () => {
-        const child = spawn(process.execPath, ["-e", ${JSON.stringify(childCode)}], { stdio: "ignore" });
+        const child = spawn(process.execPath, ["-e", childCode, markerPath], { stdio: "ignore" });
         await new Promise(() => {});
       } }]
     };
-  `), { timeoutMs: 200 });
+  `);
+  const marker = path.join(path.dirname(pluginPath), "ordinary-marker");
+  const { client } = await PluginProcessClient.start(pluginPath, { timeoutMs: 200 });
   try {
     await assert.rejects(client.invoke("customTool", { name: "spawn", args: {} }), (error: unknown) => error instanceof PluginProcessError && error.outcomeUnknown);
     await new Promise((resolve) => setTimeout(resolve, 1050));

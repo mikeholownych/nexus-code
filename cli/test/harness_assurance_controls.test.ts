@@ -106,8 +106,9 @@ test("probe cancellation terminates its child before a delayed side effect", asy
   const started = path.join(root, "started");
   const late = path.join(root, "late");
   const controller = new AbortController();
-  const script = "const fs = require('node:fs'); fs.writeFileSync(process.argv[1], 'started'); setTimeout(() => fs.writeFileSync(process.argv[2], 'late'), 600); setInterval(() => {}, 1000);";
-  const running = runProbeProcess(process.execPath, ["-e", script, "--", started, late], { cwd: root, timeoutMs: 5_000, signal: controller.signal });
+  const scriptPath = path.join(root, "cancel-child.cjs");
+  fs.writeFileSync(scriptPath, "const fs = require('node:fs'); fs.writeFileSync(process.argv[2], 'started'); setTimeout(() => fs.writeFileSync(process.argv[3], 'late'), 600); setInterval(() => {}, 1000);\n", { mode: 0o600, flag: "wx" });
+  const running = runProbeProcess(process.execPath, [scriptPath, "--", started, late], { cwd: root, timeoutMs: 5_000, signal: controller.signal });
   const deadline = Date.now() + 2_000;
   while (!fs.existsSync(started) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.ok(fs.existsSync(started), "the probe process started before cancellation");
