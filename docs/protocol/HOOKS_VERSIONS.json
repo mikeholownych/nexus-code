@@ -28,5 +28,10 @@
     "schema_version": 1,
     "schemaSha256": "28dabf6476d97dfe0fd4090aa7723b539396c2c4dff03cb27a2f2042e415288c",
     "note": "Same version: HOOK_EVENTS expanded to include pre-verify, post-verify, permission-request, session-start, session-end, stop, pre-compact (previously unsupported). HK-1 hook events now supported."
+  },
+  {
+    "schema_version": 1,
+    "schemaSha256": "7926183e70a70a3d159515f01644c11317d581d1fc3d7d97a3232b4d9e7f2f6e",
+    "note": "Same version: the hooks file adds optional trusted_program_dirs for directories the operator explicitly trusts for project-hook interpreters. Only the operator-owned file supplies these directories; a project file cannot grant them. Existing files continue to use the fixed system directories, and no hook input or output changed."
   }
 ]

@@ -56,6 +56,8 @@ export interface WorkspaceManifestInput {
   trusted: boolean;
   policy: () => EffectivePolicy;
   approvals: readonly ExtensionTrustEntry[];
+  /** The operator's trusted interpreter directories for project hooks. */
+  operatorProgramDirs?: readonly string[];
 }
 
 const inside = (root: string, target: string): boolean => {
@@ -115,8 +117,8 @@ function walkTree(dir: string): Tree {
 type PluginRead = { manifest: PluginManifest; hooks: HooksFile[]; skills: string[]; files: ExtensionTrustFile[]; digest: string };
 /**
  * What was read from a plugin's tree, by the tree's stamp: an unchanged tree is not read or hashed again, within a
- * tool call or across calls. Any change to a file or a directory changes the stamp, so nothing stale is served. The
- * interpreter lookup is part of the reading, hence PATH in the key.
+ * tool call or across calls. Any change to a file, a directory or the operator's interpreter directories changes the
+ * key, so nothing stale is served.
  */
 const reads = new Map<string, { key: string; read?: PluginRead; error?: string }>();
 
@@ -124,17 +126,17 @@ const reads = new Map<string, { key: string; read?: PluginRead; error?: string }
  * Reads one plugin directory: its manifest, the hooks files and skill directories the manifest names, and every file
  * of the tree. Throws with the reason when it is not a workspace manifest plugin that could be approved.
  */
-function readPlugin(workspace: string, dir: string): PluginRead {
+function readPlugin(workspace: string, dir: string, operatorProgramDirs: readonly string[]): PluginRead {
   if (!fs.lstatSync(dir).isDirectory()) throw new Error("the plugin's directory is a symbolic link or not a directory");
   const { files: tree, stamp } = walkTree(dir);
-  const key = `${workspace}\n${process.env.PATH ?? ""}\n${stamp}`;
+  const key = `${workspace}\n${operatorProgramDirs.join("\0")}\n${stamp}`;
   const cached = reads.get(dir);
   if (cached?.key === key) {
     if (cached.read) return cached.read;
     throw new Error(cached.error);
   }
   try {
-    const read = readPluginTree(workspace, dir, tree);
+    const read = readPluginTree(workspace, dir, tree, operatorProgramDirs);
     // The tree as it was when the reading ended must be the tree that was walked.
     if (walkTree(dir).stamp !== stamp) throw new Error("the plugin's directory changed while it was read");
     if (reads.size >= 64) reads.clear();
@@ -149,7 +151,7 @@ function readPlugin(workspace: string, dir: string): PluginRead {
 /** How many plugin trees were actually read and hashed (not served from the cache): for tests of the cache. */
 export const workspacePluginReads = { count: 0 };
 
-function readPluginTree(workspace: string, dir: string, tree: string[]): PluginRead {
+function readPluginTree(workspace: string, dir: string, tree: string[], operatorProgramDirs: readonly string[]): PluginRead {
   workspacePluginReads.count++;
   const { manifest } = loadPluginManifest(dir);
   if (manifest.name !== path.basename(dir)) throw new Error(`the manifest's name '${manifest.name}' is not the directory's name '${path.basename(dir)}'`);
@@ -177,7 +179,7 @@ function readPluginTree(workspace: string, dir: string, tree: string[]): PluginR
       for (const hook of file.hooks[event] ?? []) {
         // The same rule as for a project's own hooks, with the plugin's directory as the place scripts are named from
         // and must stay inside.
-        const plan = planProjectCommand(hook.command, workspace, { base: dir, tree: dir });
+        const plan = planProjectCommand(hook.command, workspace, { base: dir, tree: dir, operatorDirs: operatorProgramDirs });
         if ("problem" in plan) throw new Error(`${entry}: hook '${hook.name}': ${plan.problem}`);
         for (const pin of plan.pins) named.add(path.relative(dir, pin.target).split(path.sep).join("/"));
         // Shown and recorded under the plugin's name, so that two plugins' hooks cannot be taken for one another.
@@ -225,7 +227,7 @@ export function inspectWorkspaceManifestPlugins(input: WorkspaceManifestInput): 
     const base = { name, dir, id, files: [] as ExtensionTrustFile[], hooks: [] as HooksFile[], skills: [] as string[] };
     let read: ReturnType<typeof readPlugin>;
     try {
-      read = readPlugin(input.workspace, dir);
+      read = readPlugin(input.workspace, dir, input.operatorProgramDirs ?? []);
     } catch (error) {
       plugins.push({ ...base, status: "invalid", problem: error instanceof Error ? error.message : String(error) });
       continue;
