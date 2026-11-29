@@ -79,5 +79,5 @@ HIR stores durable state under `<state>/harness/` (default `~/.nexus/harness` or
 - Advisory scorecard entries are explicitly labeled `advisory` and include `advisoryReason`; they are non-authoritative and must not be auto-promoted. Rubric references are recorded as advisory evidence only.
 - Orchestrator enforces probe/wall-clock/token budgets and uses bounded parallel case probing (`maxConcurrentProbes`, capped). Round completion events record probe concurrency.
 - Library retrieval ranks by base/profile/tag/status/confidence/evidence recency and dedupes normalized statements.
-- Promotion reports include confidence calibration summaries (deterministic vs advisory avg confidence) and explicit non-authoritative advisory labeling.
+- Promotion reports include evidence-support summaries by deterministic/advisory source. Values are bounded 0–1 support scores, not empirically calibrated probabilities; missing confidence contributes zero support, and the report states that limitation explicitly.
 - Apply preview remains review-only and includes rollback guidance (preview.json/md include `rollbackPlan` and explicit no-live-mutation warning); Nexus HIR never mutates live harness/profile state.

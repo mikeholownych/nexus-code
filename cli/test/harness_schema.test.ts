@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { validateHarnessManifest, validateHirRun, validateHirTaskSuite } from "../src/core/harness/schema.js";
+import { validateHarnessManifest, validateHirRun, validateHirTaskSuite, validateProbeResult, validatePromotionReport } from "../src/core/harness/schema.js";
 
 describe("harness schema", () => {
   it("accepts a valid manifest", () => {
@@ -82,5 +82,60 @@ describe("harness schema", () => {
       actualUsage: { probes: 0, wallClockMs: 0, tokens: 0 },
     };
     assert.equal(validateHirRun(run).ok, false);
+  });
+
+  it("rejects non-finite or out-of-range scorecard confidence", () => {
+    const report = (confidence: unknown) => ({
+      schemaVersion: 1,
+      id: "hprom_123",
+      runId: "hir_123",
+      baseHarnessId: "harn_123",
+      status: "READY_FOR_REVIEW",
+      createdAt: "2026-11-26T00:00:00.000Z",
+      changes: [],
+      scorecard: [{
+        candidateId: "hcand_123",
+        caseId: "case1",
+        dimension: "correctness",
+        label: "deterministic",
+        baseValue: false,
+        candidateValue: true,
+        verdict: "better",
+        confidence,
+        evidenceIds: ["hprobe_123"],
+      }],
+      applyInstructions: [],
+      nonPromotable: [],
+      noApplyWarning: "Review only; no automatic promotion.",
+    });
+
+    assert.equal(validatePromotionReport(report(0)).ok, true);
+    assert.equal(validatePromotionReport(report(1)).ok, true);
+    for (const invalid of [-0.01, 1.01, Number.NaN, Number.POSITIVE_INFINITY, null]) {
+      assert.equal(validatePromotionReport(report(invalid)).ok, false, `accepted confidence ${String(invalid)}`);
+    }
+  });
+
+  it("rejects invalid confidence support on probe results", () => {
+    const probe = (confidence: unknown) => ({
+      schemaVersion: 1,
+      id: "hprobe_123",
+      runId: "hir_123",
+      candidateId: "hcand_123",
+      caseId: "case1",
+      status: "SUCCEEDED",
+      startedAt: "2026-11-26T00:00:00.000Z",
+      endedAt: "2026-11-26T00:00:01.000Z",
+      metrics: { wallClockMs: 1000, tokens: 0, toolErrors: 0, verifierPass: true, confidence },
+      artifacts: {},
+      observations: [],
+    });
+
+    assert.equal(validateProbeResult(probe(0)).ok, true);
+    assert.equal(validateProbeResult(probe(1)).ok, true);
+    assert.equal(validateProbeResult(probe(null)).ok, true);
+    for (const invalid of [-0.01, 1.01, Number.NaN, Number.POSITIVE_INFINITY, "0.5"]) {
+      assert.equal(validateProbeResult(probe(invalid)).ok, false, `accepted confidence ${String(invalid)}`);
+    }
   });
 });

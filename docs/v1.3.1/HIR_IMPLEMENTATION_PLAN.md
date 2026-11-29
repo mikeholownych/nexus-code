@@ -35,7 +35,7 @@ Unverified/excluded: "10x better" marketing claim.
 
 ### Delivered follow-up scope
 - Bounded parallel probes, persistent run-wide token reservations, and wall-clock enforcement across proposal and probe adapters.
-- Advisory model rubric judging, rubric-threshold evidence, and per-case confidence calibration; judgments cannot authorize promotion.
+- Advisory model rubric judging, rubric-threshold evidence, and per-case evidence-support scoring; support scores are not calibrated probabilities and judgments cannot authorize promotion.
 - Query-aware library retrieval/injection and review-only apply-preview rollback guidance.
 - CLI and `/harness` command budget options, schema validation, artifact protection, and user-facing documentation.
 - Auto-apply remains out of scope; HIR never mutates the live harness.
@@ -145,6 +145,8 @@ Use `--max-probe-wall-clock-ms` to cap each probe and `--max-concurrent-probes` 
 | HIR-D7 | `/harness` slash command included in v1.3.1. |
 
 ## 9. Defaults
+
+The defaults below record the initial fallback scope. They were superseded by the owner decisions in §8 and the delivered follow-up scope in §3; §3 and the acceptance criteria in §7 describe the current release behavior.
 
 | ID | Decision | Default |
 |---|---|---|

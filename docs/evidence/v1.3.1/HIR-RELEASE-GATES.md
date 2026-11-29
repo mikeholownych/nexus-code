@@ -2,6 +2,12 @@
 
 Snapshot date: 2026-11-29 (UTC). Release branch: `release/v1.3.1`.
 
+## Release CI after PR #968 (measured 2026-11-29 23:02 UTC)
+
+- PR #968 (`test(lsp): drain initial progress before editing fixture`) merged at `499d5d513d19df022dd459e7bf2c93c67972e8ff`. Its exact-head required checks passed, and post-merge release CI [46319734357](https://github.com/mikeholownych/nexus-code/actions/runs/46319734357) and CodeQL [46319734355](https://github.com/mikeholownych/nexus-code/actions/runs/46319734355) both completed successfully on that commit.
+- The release CI run passed all eight Node 22/24 shards, both matrix summaries and test gates, and Linux packaging. This clears the earlier post-merge Node 24 timing failure; the test now drains the initial `didOpen` publish/progress sequence before issuing the edit and retains its `<100 ms` settle assertion.
+- Entire Gates failed on the PR but is not a required merge check.
+
 ## Fresh configured-gateway HIR rubric validation (measured 2026-11-29 21:51 UTC)
 
 - Source: release merge commit `c0be800afebbf9aa638fe855a7c2306003a7a78c` (PR #966); isolated HOME/state, private CA loaded before Node startup, and the configured local Nexus gateway. No credentials were written to the receipt or report.
@@ -63,7 +69,7 @@ Snapshot date: 2026-11-29 (UTC). Release branch: `release/v1.3.1`.
 Code present on `release/v1.3.1` includes:
 - Rollback guidance in apply preview (`cli/src/core/harness/apply_preview.ts`, tests/docs).
 - Advisory rubric evidence labeled non-authoritative (`cli/src/core/harness/compare.ts`).
-- Confidence calibration/cost-latency scorecard dimensions and report calibration summaries (`compare.ts`, `report.ts`, `compose.ts`).
+- Evidence-support/cost-latency scorecard dimensions and report summaries (`compare.ts`, `report.ts`, `compose.ts`). The numeric support values are not empirically calibrated probabilities.
 - Bounded parallel probes/budget enforcement (`orchestrator.ts`, run schema/budgets).
 - Library retrieval ranking/dedupe (`library.ts`).
 
@@ -83,7 +89,7 @@ The 2026-11-28 assessment below was superseded by PR #952, merged on 2026-11-29.
 ## HIR follow-up completion (measured 2026-11-29)
 
 - PR #952 merged into `release/v1.3.1` at `e49e8ef75be403c8197382321a984a4ab333fc03`: https://github.com/mikeholownych/nexus-code/pull/952.
-- The follow-up closes the identified implementation gaps with advisory model rubric judgments, richer rubric-threshold evidence, per-case confidence calibration, configurable CLI/slash budgets, run-wide inference-token and wall-clock admission, adapter deadline enforcement, failed parallel batch draining, snapshot and apply-preview artifact protections, and library retrieval/injection hardening.
+- The follow-up closes the identified implementation gaps with advisory model rubric judgments, richer rubric-threshold evidence, per-case evidence-support scoring, configurable CLI/slash budgets, run-wide inference-token and wall-clock admission, adapter deadline enforcement, failed parallel batch draining, snapshot and apply-preview artifact protections, and library retrieval/injection hardening.
 - TypeScript build and focused HIR suites passed on Node 22 and 24: 79 passed and one environment-gated live test skipped per run. The HIR/security integration suite passed 100 tests with one environment-gated skip on each Node version.
 - Post-merge release CI run [46229073561](https://github.com/mikeholownych/nexus-code/actions/runs/46229073561) and CodeQL run [46229073671](https://github.com/mikeholownych/nexus-code/actions/runs/46229073671) completed successfully.
 - Advisory judgments remain non-authoritative; promotion remains review-only and no live harness mutation or automatic promotion is performed. Full local CLI/evaluator qualification is tracked separately and is not implied by these focused HIR checks.

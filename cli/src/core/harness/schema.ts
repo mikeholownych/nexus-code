@@ -145,6 +145,7 @@ export function validateProbeResult(value: unknown): ValidationResult {
     if (!isNonNegInt(m.tokens)) errors.push("invalid metrics.tokens");
     if (!isNonNegInt(m.toolErrors)) errors.push("invalid metrics.toolErrors");
     if (!(m.verifierPass === null || isBool(m.verifierPass))) errors.push("invalid metrics.verifierPass");
+    if (m.confidence !== undefined && !(m.confidence === null || (typeof m.confidence === "number" && Number.isFinite(m.confidence) && m.confidence >= 0 && m.confidence <= 1))) errors.push("invalid metrics.confidence");
   }
   if (!isObject(p.artifacts)) errors.push("invalid artifacts");
   if (!Array.isArray(p.observations)) errors.push("invalid observations");
@@ -163,6 +164,18 @@ export function validatePromotionReport(value: unknown): ValidationResult {
   if (!isString(r.createdAt) || !ISO_DATE.test(r.createdAt)) errors.push("invalid createdAt");
   if (!Array.isArray(r.changes)) errors.push("invalid changes");
   if (!Array.isArray(r.scorecard)) errors.push("invalid scorecard");
+  else for (const [i, entry] of r.scorecard.entries()) {
+    if (!isObject(entry)) { errors.push(`scorecard ${i} must be object`); continue; }
+    if (!isString(entry.candidateId) || !SAFE_ID.test(entry.candidateId)) errors.push(`scorecard ${i} invalid candidateId`);
+    if (!isString(entry.caseId) || !SAFE_ID.test(entry.caseId)) errors.push(`scorecard ${i} invalid caseId`);
+    if (!["correctness", "safety", "reliability", "efficiency", "behavioral_quality", "cost", "latency"].includes(String(entry.dimension))) errors.push(`scorecard ${i} invalid dimension`);
+    if (!["deterministic", "advisory"].includes(String(entry.label))) errors.push(`scorecard ${i} invalid label`);
+    if (!["better", "worse", "same", "unknown"].includes(String(entry.verdict))) errors.push(`scorecard ${i} invalid verdict`);
+    if (entry.confidence !== undefined && (typeof entry.confidence !== "number" || !Number.isFinite(entry.confidence) || entry.confidence < 0 || entry.confidence > 1)) errors.push(`scorecard ${i} invalid confidence`);
+    if (entry.delta !== undefined && !isString(entry.delta)) errors.push(`scorecard ${i} invalid delta`);
+    if (entry.advisoryReason !== undefined && !isString(entry.advisoryReason)) errors.push(`scorecard ${i} invalid advisoryReason`);
+    if (!Array.isArray(entry.evidenceIds) || !entry.evidenceIds.every((id: unknown) => isString(id) && SAFE_ID.test(id))) errors.push(`scorecard ${i} invalid evidenceIds`);
+  }
   if (!Array.isArray(r.applyInstructions)) errors.push("invalid applyInstructions");
   if (!Array.isArray(r.nonPromotable)) errors.push("invalid nonPromotable");
   if (!isString(r.noApplyWarning) || !r.noApplyWarning.trim()) errors.push("invalid noApplyWarning");
