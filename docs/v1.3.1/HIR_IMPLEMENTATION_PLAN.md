@@ -1,9 +1,9 @@
 # Nexus Code v1.3.1 Implementation Plan: Harness Improvement Runs (HIR)
 
-**Status:** Implementation in progress on `v1/hir-phase1-mvp` (v1.3.1 scope approved by owner)  
-**Date:** 2026-11-26  
+**Status:** Implementation complete on `release/v1.3.1` (PR #952, merge `e49e8ef75be403c8197382321a984a4ab333fc03`)
+**Date:** 2026-11-29
 **Target branch:** `release/v1.3.1`  
-**Implementation branch:** `v1/hir-phase1-mvp`
+**Implementation branch:** merged follow-up `codex/v131-hir-snapshot-protection`
 
 ## 1. Objective
 
@@ -33,11 +33,12 @@ Unverified/excluded: "10x better" marketing claim.
 - Redaction, path containment, no-live-mutation invariant.
 - Deterministic tests (Node 22/24 compatible).
 
-### Deferred (v1.3.2+ unless pulled forward)
-- Parallel/sequential recursion k>1.
-- Reflection drafts + active library accept/reject.
-- `/harness` REPL/TUI slash command.
-- Auto-apply (never default; separate explicit decision).
+### Delivered follow-up scope
+- Bounded parallel probes, persistent run-wide token reservations, and wall-clock enforcement across proposal and probe adapters.
+- Advisory model rubric judging, rubric-threshold evidence, and per-case confidence calibration; judgments cannot authorize promotion.
+- Query-aware library retrieval/injection and review-only apply-preview rollback guidance.
+- CLI and `/harness` command budget options, schema validation, artifact protection, and user-facing documentation.
+- Auto-apply remains out of scope; HIR never mutates the live harness.
 
 ## 4. Safety Invariants
 
@@ -47,7 +48,7 @@ Unverified/excluded: "10x better" marketing claim.
 4. **Path containment**: snapshot/candidate/probe/artifact paths normalized and confined to HIR state or declared temp workspace.
 5. **Untrusted content**: task suite/probe artifacts/repo content are data, never instructions.
 6. **Unknown effect blocks**: ambiguous external effects require explicit operator action.
-7. **Advisory != authority**: model/rubric judgments cannot produce `apply` recommendation in v1; deterministic evidence only.
+7. **Advisory != authority**: model/rubric judgments cannot authorize apply or promotion; deterministic verifier evidence controls promotion.
 8. **Budget caps enforced**: probe/round/time/token/concurrency caps hard-fail or block.
 9. **Verifier boundary**: task-suite verifier commands are untrusted shell input. Mock and real probes require an OS sandbox with networking disabled; only the separately gated real-probe override may run unsandboxed.
 10. **Cancellation and incomplete evidence**: operator cancellation reaches active verifier processes and is durable across CLI processes. A cancelled, blocked, or timed-out required probe cannot produce a completed run or promotion report.
@@ -99,16 +100,16 @@ Proposed layout under Nexus state root:
 
 ## 7. Acceptance Criteria (MVP)
 
-- [ ] `nexus harness init/status/show/report/cancel --json` work on fixture inputs.
-- [ ] Base snapshot immutable and content-hashed; candidate trees immutable.
-- [ ] Structural gate blocks path escape, policy weakening, secret persistence, oversize components.
+- [x] `nexus harness init/status/show/report/cancel --json` work on fixture inputs.
+- [x] Base snapshot immutable and content-hashed; candidate trees immutable.
+- [x] Structural gate blocks path escape, policy weakening, secret persistence, oversize components.
 - [x] Mock and real verifier commands use a no-network OS sandbox by default; missing sandbox blocks execution unless the separately gated real-probe override is explicitly enabled.
 - [x] Cancellation stops active probe process trees, persists across processes, and cannot be overwritten by a stale run snapshot.
 - [x] Blocked, cancelled, or timed-out required probes prevent a completed run and promotion report; CLI exit/result status reflects non-completion.
-- [ ] Promotion report generated with evidence refs and explicit no-apply warning.
-- [ ] No live profile/config/skill files mutated.
-- [ ] HIR artifacts redacted/safe to persist; sensitive persistence errors fail closed.
-- [ ] Existing goal/loop/operation tests pass unchanged.
+- [x] Promotion report generated with evidence refs and explicit no-apply warning.
+- [x] No live profile/config/skill files mutated.
+- [x] HIR artifacts redacted/safe to persist; sensitive persistence errors fail closed.
+- [x] Existing goal/loop/operation tests pass unchanged in release-branch CI.
 - [x] `npm --prefix cli run build` passes; HIR assurance, adapter, CLI, command, and sandbox-policy tests pass.
 
 ### Run a fixture
