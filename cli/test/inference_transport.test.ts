@@ -20,6 +20,11 @@ async function withServer<T>(handler: Handler, fn: (base: string, seen: Seen[]) 
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
+      if (req.method !== "POST" || !req.headers.authorization?.startsWith("Bearer ")) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       seen.push({ id: req.headers["x-request-id"] as string, stream: !!JSON.parse(body || "{}").stream, remotePort: req.socket.remotePort });
       handler(req, res, body);
     });
@@ -261,7 +266,15 @@ describe("inference transport: failures are classified, keep their cause, and ar
 
   test("connection accepted then reset before any response (gateway exiting) is network_error with ECONNRESET, sent once", async () => {
     const sockets: net.Socket[] = [];
-    const server = net.createServer((s) => { sockets.push(s); s.on("error", () => {}); setTimeout(() => s.resetAndDestroy(), 100); });
+    const server = net.createServer((s) => {
+      let firstBytes = "";
+      s.on("data", (chunk) => {
+        firstBytes += chunk.toString("latin1");
+        if (firstBytes.startsWith("POST ") && !sockets.includes(s)) sockets.push(s);
+      });
+      s.on("error", () => {});
+      setTimeout(() => s.resetAndDestroy(), 100);
+    });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     try {
       const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;

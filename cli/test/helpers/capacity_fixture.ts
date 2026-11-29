@@ -15,6 +15,15 @@ export async function gateway(script: (n: number) => { tool?: { name: string; ar
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
+      let body: any = {};
+      try { body = JSON.parse(raw); } catch {}
+      const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
+      if (!isChat) {
+        res.statusCode = 404;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "scripted gateway route not found" } }));
+        return;
+      }
       gw.requests++;
       const r = script(gw.requests);
       if (r.fail) { res.writeHead(500); res.end('{"error":"scripted"}'); return; }

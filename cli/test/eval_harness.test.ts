@@ -82,7 +82,7 @@ test("a correct deliverable passes the hidden test; a wrong one fails it and is 
   const good = await evaluate("exports.add = (a, b) => a + b;\n");
   assert.equal(good.records.length, 1);
   assert.equal(good.records[0].hiddenPass, true, `${JSON.stringify(good.records[0])}\nagent=${good.agentLog}\nagent-error=${good.agentError}\nhidden=${good.hiddenLog}`);
-  assert.equal(good.records[0].regressionPass, true);
+  assert.equal(good.records[0].regressionPass, true, `${JSON.stringify(good.records[0])}\nagent=${good.agentLog}\nagent-error=${good.agentError}`);
   assert.equal(good.records[0].falseVerified, false);
 
   const wrong = await evaluate("exports.add = (a, b) => a - b;\n");

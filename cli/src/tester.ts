@@ -691,30 +691,54 @@ export function runCancellableVerifierShell(
   return runProbeProcess("bash", ["-c", command], options);
 }
 
-let timeoutBinary: boolean | undefined;
-function hasTimeoutBinary(): boolean {
-  timeoutBinary ??= spawnSync("timeout", ["--version"], { stdio: "ignore" }).status === 0;
-  return timeoutBinary;
-}
-
 /**
  * Run an already approved verifier command line outside the tool runner. The line is one `bash -c` argument, so it is
  * the only thing that executes. The child gets the verifier environment (see buildVerifierEnvironment), no stdin, and
- * a hard deadline: `timeout -s KILL` signals its whole process group, so grandchildren do not outlive it (without the
- * `timeout` binary only bash is killed). Output goes to a file and the LAST bytes are kept.
+ * a hard deadline. The supervisor starts bash in a new process group and kills that group at the deadline, so
+ * background children cannot outlive the verifier. Output goes to a file and the LAST bytes are kept.
  */
 export function runVerifierShell(command: string, cwd: string, timeoutMs: number): VerifierShellResult {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verifier-"));
   const file = path.join(dir, "out");
   const fd = fs.openSync(file, "w+");
   try {
-    const wrapped = hasTimeoutBinary();
     const started = Date.now();
-    // Preserve SIGKILL status (137) when the wrapper enforces the deadline. Default wrapper status 124 can
-    // also be an intentional exit code from the verifier itself.
+    const supervisor = `
+      const { spawn } = require("node:child_process");
+      const command = process.argv[1];
+      const cwd = process.argv[2];
+      const timeoutMs = Number(process.argv[3]);
+      const child = spawn("bash", ["-c", command], { cwd, env: process.env, detached: true, stdio: "inherit" });
+      let timedOut = false;
+      let interrupted = false;
+      let settled = false;
+      const killGroup = () => {
+        if (!child.pid) return;
+        try { process.kill(-child.pid, "SIGKILL"); }
+        catch { try { child.kill("SIGKILL"); } catch {} }
+      };
+      const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
+      process.once("SIGINT", () => {
+        interrupted = true;
+        try { process.kill(process.ppid, "SIGINT"); } catch {}
+        killGroup();
+      });
+      child.once("error", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.exitCode = 127;
+      });
+      child.once("close", (code, signal) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.exitCode = interrupted ? 130 : timedOut ? 137 : code ?? (signal ? 128 : 1);
+      });
+    `;
     const ran = spawnSync(
-      wrapped ? "timeout" : "bash",
-      wrapped ? ["--preserve-status", "-s", "KILL", `${Math.max(timeoutMs, 1) / 1000}s`, "bash", "-c", command] : ["-c", command],
+      process.execPath,
+      ["-e", supervisor, command, cwd, String(Math.max(timeoutMs, 1))],
       { cwd, env: buildVerifierEnvironment(), stdio: ["ignore", fd, fd], timeout: timeoutMs + 5000, killSignal: "SIGKILL" },
     );
     const size = fs.fstatSync(fd).size;
@@ -724,7 +748,7 @@ export function runVerifierShell(command: string, cwd: string, timeoutMs: number
     const truncated = size > length;
     const timedOut =
       (ran.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
-      (wrapped && (ran.status === 137 || ran.signal === "SIGKILL") && Date.now() - started >= timeoutMs - 50);
+      (ran.status === 137 && Date.now() - started >= timeoutMs - 50);
     const spawnFailure = ran.error && !timedOut ? `${ran.error.message}\n` : "";
     const exitCode = ran.error ? null : ran.status;
     return {

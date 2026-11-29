@@ -19,7 +19,7 @@ export interface Gateway {
   requests: unknown[];
   /** Bodies of /tokenize requests (only with `options.tokenize`). */
   tokenizeRequests: any[];
-  /** Number of GET /models requests served. */
+  /** Authenticated GET /models requests from the test client; unrelated unauthenticated host health checks are excluded. */
   modelRequests: number;
   /** Authorization headers seen, per path kind. */
   authSeen: Array<{ path: string; authorization?: string }>;
@@ -73,7 +73,7 @@ export async function startGateway(script: (n: number, body?: any) => Reply, opt
   const server = http.createServer((req, res) => {
     authSeen.push({ path: req.url ?? "", authorization: req.headers.authorization });
     if (req.url?.endsWith("/models")) {
-      modelRequests++;
+      if (req.headers.authorization || req.headers["x-api-key"]) modelRequests++;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ data: options.models ? options.models() : [{ id: "m" }] }));
       return;
@@ -108,7 +108,13 @@ export async function startGateway(script: (n: number, body?: any) => Reply, opt
       try { body = JSON.parse(raw); } catch {}
       // Count only chat-completion requests as "requests" for test assertions; probes/models/tokenize are tracked separately.
       const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
-      if (isChat) requests.push(body);
+      if (!isChat) {
+        res.statusCode = 404;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "scripted gateway route not found" } }));
+        return;
+      }
+      requests.push(body);
       const chatN = requests.length;
       const extraHeaders = options.headers ? options.headers(chatN, body) : {};
       for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);

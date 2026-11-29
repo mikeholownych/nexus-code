@@ -11,7 +11,7 @@
  * End to end: the CLI and the TUI sidecar run as child processes with an isolated HOME against a mock provider; the
  * suspend is the cooperative SIGINT. In process: the wait, its bound and its cancellation on a fake recovery clock.
  */
-import { test, describe, after } from "node:test";
+import { test, describe as nodeDescribe, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -30,6 +30,10 @@ import { comparableEndpoint, persistableEndpoint } from "../src/core/endpoint_id
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const tsxLoader = import.meta.resolve("tsx");
+
+// These end-to-end groups share gateway process state and spawn CLI children. Keep the groups serial so Node 22 and 24
+// exercise the same provider-window transitions without overlapping unrelated child processes.
+const describe = (name: string, fn: () => void) => nodeDescribe(name, { concurrency: false }, fn);
 
 /**
  * Long enough that SIGINT, process exit and a second tsx start land well inside the window on a loaded runner (the
@@ -86,6 +90,7 @@ function killGroup(pid: number): void {
 function killChildren(): void {
   for (const pid of [...children]) killGroup(pid);
 }
+nodeDescribe("provider wait test groups", { concurrency: false }, () => {
 after(killChildren);
 
 function start(script: string, args: string[], o: { cwd: string; home: string; env?: Record<string, string>; stdin?: boolean }) {
@@ -222,6 +227,8 @@ describe("a provider's Retry-After survives suspend, restart and resume outside 
       const { taskId } = await suspendDuringProviderWait(ws, home, gw, arrivals, RETRY_AFTER_SECS);
       const modelRequestsBeforeRestart = gw.modelRequests;
       const session = readers(home, ws).session(taskId);
+      assert.equal(session.lastTurn?.execution, "INTERRUPTED", JSON.stringify(session.lastTurn));
+      assert.equal(session.lastTurn?.providerRecovery?.at(-1)?.endpoint, gw.url, JSON.stringify(session.lastTurn?.providerRecovery));
       const eligibleAt = Date.parse(String(session.lastTurn?.interruption?.providerEligibleAt));
       assert.ok(Number.isFinite(eligibleAt), `the session record carries providerEligibleAt: ${JSON.stringify(session.lastTurn?.interruption)}`);
 
@@ -232,7 +239,7 @@ describe("a provider's Retry-After survives suspend, restart and resume outside 
       // Resuming alone (no prompt yet) sends nothing to the provider: the startup reachability probe is held back too.
       assert.ok(Date.now() < eligibleAt - RESTART_MARGIN_MS / 2, "precondition: still well inside the window");
       await new Promise((r) => setTimeout(r, 1_500));
-      assert.equal(gw.modelRequests, modelRequestsBeforeRestart, "no GET /models inside the window");
+      assert.equal(gw.modelRequests, modelRequestsBeforeRestart, "no authenticated GET /models inside the provider recovery window");
       side.send({ type: "prompt.submit", id: "t1", text: "continue" });
       await until(() => side.events.some((x) => x.e.type === "turn.result"), "the resumed turn's result", 60_000);
       assert.equal(arrivals.length, 2, "one request after the resume");
@@ -267,7 +274,7 @@ describe("start-up model detection outside a provider window", () => {
         const side = sidecar([...args, "-w", ws, "-e", gw.url, "-s", "4", "--yes"], { cwd: ws, home });
         await until(() => gw.modelRequests >= 1, () => `the start-up model request (stderr: ${side.io.err.slice(-300)})`, 30_000);
         await new Promise((r) => setTimeout(r, 1_000));
-        assert.equal(gw.modelRequests, 2, "the two GET /models of a start, as on main: model detection, then the reachability probe");
+        assert.equal(gw.modelRequests, 2, "the two authenticated GET /models of a start: model detection, then the reachability probe");
         side.send({ type: "prompt.submit", id: "t1", text: "continue" });
         await until(() => side.events.some((x) => x.e.type === "turn.result"), "the turn's result", 60_000);
         assert.equal(models[0], "served-model", "the detected model is what the first request carries");
@@ -1223,4 +1230,5 @@ describe("the resumed provider wait (fake recovery clock)", () => {
       await ctx.cleanup();
     }
   });
+});
 });
