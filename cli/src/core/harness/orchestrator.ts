@@ -1,7 +1,10 @@
+import { judgeRubric, type HirRubricRequest } from "./rubric_judge.js";
+import { acquireFileGuard, releaseFileGuard } from "../file_guard.js";
+import { activateInferenceSubmissionAdmissionScope, OperationInferenceAdmissionError, withInferenceSubmissionAdmissionScope, type InferenceSubmissionAdmissionScope } from "../inference_admission.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { ensurePrivateDir, writeFileDurably } from "../durable_file.js";
+import { ensurePrivateDir, withDurableSync, writeFileDurably } from "../durable_file.js";
 import { HarnessStore } from "./store.js";
 import { snapshotHarnessFromPath } from "./snapshot.js";
 import { snapshotHarnessFromProfile } from "./profile_snapshot.js";
@@ -31,8 +34,10 @@ export interface HirInitOptions {
   baseHarnessId?: string;
   maxRounds?: number;
   maxProbes?: number;
+  maxTokens?: number;
   maxWallClockMs?: number;
   maxProbeWallClockMs?: number;
+  maxConcurrentProbes?: number;
   maxCandidatesPerRound?: number;
 }
 
@@ -47,6 +52,7 @@ export interface HirRunOptions {
   candidatePaths?: string[];
   adapter?: ProbeAdapter;
   proposalAdapter?: ProposalAdapter;
+  rubricRequest?: HirRubricRequest;
   allowUnsandboxedRealProbe?: boolean;
   signal?: AbortSignal;
   nexusAgentConfig?: { model: string; endpoint: string; apiKey?: string; maxSteps?: number; temperature?: number; sandbox?: "auto" | "bwrap" | "docker" | "none"; network?: boolean };
@@ -62,7 +68,8 @@ function defaultBudgets(opts: HirInitOptions) {
     maxProbes: Math.max(1, opts.maxProbes ?? 8),
     maxWallClockMs: Math.max(1, opts.maxWallClockMs ?? 60_000),
     maxProbeWallClockMs: Math.max(1, opts.maxProbeWallClockMs ?? 30_000),
-    maxConcurrentProbes: 1,
+    maxConcurrentProbes: opts.maxConcurrentProbes ?? 1,
+    maxTokens: opts.maxTokens,
   };
 }
 
@@ -155,7 +162,7 @@ export class HarnessOrchestrator {
       candidateIds: [],
       probeIds: [],
       evidenceIds: [],
-      actualUsage: { probes: 0, wallClockMs: 0, tokens: 0 },
+      actualUsage: { probes: 0, wallClockMs: 0, tokens: 0, ...(opts.maxTokens === undefined ? {} : { tokenReservations: 0 }) },
       nextAction: "Run `nexus harness run <id> --mock` to evaluate with deterministic mock probes.",
     };
     assertValid("run", run, validateHirRun);
@@ -168,6 +175,8 @@ export class HarnessOrchestrator {
 
   async run(runId: string, opts: HirRunOptions = {}): Promise<HarnessImprovementRun> {
     const store = opts.store ?? this.store;
+    const guard = acquireFileGuard(path.join(store.runDir(runId), "run.guard"), { label: "HIR run", waitMs: 0 });
+    if (!guard) throw new Error("This HIR run is already being driven.");
     const cancellation = new AbortController();
     const poll = setInterval(() => {
       if (store.cancellationRequested(runId)) cancellation.abort(new Error("HIR cancellation requested"));
@@ -175,13 +184,26 @@ export class HarnessOrchestrator {
     poll.unref?.();
     const signal = opts.signal ? AbortSignal.any([opts.signal, cancellation.signal]) : cancellation.signal;
     try {
-      return await this.runInternal(runId, { ...opts, store, signal });
+      return await withInferenceSubmissionAdmissionScope((scope) => this.runInternal(runId, { ...opts, store, signal }, scope));
+    } catch (error) {
+      if (error instanceof OperationInferenceAdmissionError && (error.failure === "token_budget_exhausted" || error.failure === "output_limit_unsupported")) {
+        const saved = store.loadRun(runId);
+        if (saved.status === "BLOCKED" || saved.status === "CANCELLED") return saved;
+        saved.status = "BLOCKED";
+        saved.reason = error.message;
+        saved.updatedAt = nowIso();
+        withDurableSync(() => store.saveRun(saved));
+        recordEvent(store, runId, "hir.blocked", error.message);
+        return saved;
+      }
+      throw error;
     } finally {
       clearInterval(poll);
+      releaseFileGuard(guard);
     }
   }
 
-  private async runInternal(runId: string, opts: HirRunOptions): Promise<HarnessImprovementRun> {
+  private async runInternal(runId: string, opts: HirRunOptions, scope: InferenceSubmissionAdmissionScope): Promise<HarnessImprovementRun> {
     const store = opts.store ?? this.store;
     const run = store.loadRun(runId);
     if (["COMPLETED", "CANCELLED", "FAILED"].includes(run.status)) return run;
@@ -243,6 +265,34 @@ export class HarnessOrchestrator {
       recordEvent(store, run.id, "hir.completed", run.reason, { dryRun: true, mock: !!opts.mock, real: !!opts.real, cases: suite.cases.length, candidates: uniqueCandidates.length, gates });
       return run;
     }
+    const tokenCap = run.budgets.maxTokens;
+    if (tokenCap !== undefined) {
+      if (run.actualUsage.tokenReservations === undefined && run.rounds.length === 0 && run.actualUsage.probes === 0) {
+        run.actualUsage.tokenReservations = 0;
+      }
+      activateInferenceSubmissionAdmissionScope(scope, (input, output) => {
+        const reserved = run.actualUsage.tokenReservations;
+        if (run.status === "BLOCKED" || input === undefined || !Number.isSafeInteger(input) || input < 1
+          || output === undefined || !Number.isSafeInteger(output) || output < 1
+          || reserved === undefined || tokenCap - reserved <= input) {
+          run.status = "BLOCKED";
+          run.reason = "HIR token budget cannot admit this provider request.";
+          run.nextAction = "Start a new HIR run with a sufficient token budget.";
+          run.updatedAt = nowIso();
+          withDurableSync(() => store.saveRun(run));
+          recordEvent(store, run.id, "hir.blocked", run.reason, { maxTokens: tokenCap });
+          throw new OperationInferenceAdmissionError("token_budget_exhausted", run.reason);
+        }
+        const limit = Math.min(output, tokenCap - reserved - input);
+        run.actualUsage.tokenReservations = reserved + input + limit;
+        run.updatedAt = nowIso();
+        withDurableSync(() => store.saveRun(run));
+        if (opts.signal?.aborted || store.cancellationRequested(runId)) {
+          throw new OperationInferenceAdmissionError("token_budget_exhausted", "HIR cancelled before provider dispatch.");
+        }
+        return limit;
+      }, { requireOutputTokenLimit: true });
+    }
     run.status = "PROBING";
     run.updatedAt = nowIso();
     store.saveRun(run);
@@ -277,8 +327,12 @@ export class HarnessOrchestrator {
         ].join(" ").slice(0, 4000);
         const libraryEntries = retrieveRelevantLibraryEntries(store, { baseHarnessId: baseManifest.id, limit: 5, statuses: ["accepted", "draft"], query: libraryQuery });
         recordEvent(store, run.id, "hir.library.retrieved", `Round ${round} retrieved ${libraryEntries.length} library entries`, { round, entryIds: libraryEntries.map((e) => e.id), statuses: libraryEntries.map((e) => e.status) });
+        const remainingMs = remainingWallClockMs();
+        if (remainingMs <= 0) break;
+        const proposalDeadline = AbortSignal.timeout(remainingMs);
+        const proposalSignal = opts.signal ? AbortSignal.any([opts.signal, proposalDeadline]) : proposalDeadline;
         const proposals = await proposalAdapter.propose({
-          signal: opts.signal,
+          signal: proposalSignal,
           run,
           suite,
           baseTree,
@@ -288,8 +342,13 @@ export class HarnessOrchestrator {
           priorScorecards: allScorecards,
           priorReflections: allReflections,
           libraryEntries,
+        }).catch((error: unknown) => {
+          if (!proposalSignal.aborted) throw error;
+          return [];
         });
         if (opts.signal?.aborted || store.cancellationRequested(runId)) return this.cancelInStore(runId, store);
+        if (remainingWallClockMs() <= 0) break;
+        if ((run.status as string) === "BLOCKED") break;
         if (proposals.length > 0) {
           roundInputs = proposals.map((p) => path.resolve(p.candidatePath));
           recordEvent(store, run.id, "hir.proposals", `Round ${round} received ${proposals.length} proposal(s)`, { round, proposals: proposals.map((p) => ({ candidatePath: p.candidatePath, source: p.source, rationale: p.rationale, targetWeaknesses: p.targetWeaknesses })) });
@@ -399,12 +458,12 @@ export class HarnessOrchestrator {
         const dispatchTime = remainingWallClockMs();
         return dispatchTime > 0 ? Math.min(dispatchTime, run.budgets.maxProbeWallClockMs) : undefined;
       };
-      const ensureBaseline = async (c: import("./types.js").HirTaskCase): Promise<ProbeResult | "BLOCKED"> => {
+      const ensureBaseline = async (c: import("./types.js").HirTaskCase, signal: AbortSignal): Promise<ProbeResult | "BLOCKED"> => {
         const existing = baseProbeByCase.get(c.id);
         if (existing) return existing;
         const timeoutMs = reserveProbe(c.id);
         if (timeoutMs === undefined) return "BLOCKED";
-        const b = await adapter.run({ runId: run.id, candidateId: "base", candidatePath: baseTree, case: c, timeoutMs, store, signal: opts.signal });
+        const b = await adapter.run({ runId: run.id, candidateId: "base", candidatePath: baseTree, case: c, timeoutMs, store, signal });
         store.saveProbe(b);
         run.probeIds.push(b.id);
         roundRecord.probeIds.push(b.id);
@@ -412,6 +471,7 @@ export class HarnessOrchestrator {
         run.actualUsage.tokens += b.metrics.tokens ?? 0;
         recordEvidence(store, run.id, { kind: "probe", subjectId: b.id, summary: `base ${c.id} ${b.status}`, refs: [b.id], confidence: "high", deterministic: b.metrics.verifierPass !== null });
         if (opts.signal?.aborted || store.cancellationRequested(runId) || b.status === "CANCELLED") return "BLOCKED";
+        if ((run.status as string) === "BLOCKED") return "BLOCKED";
         if (b.status === "BLOCKED" || b.status === "TIMED_OUT" || (b.status === "FAILED" && b.metrics.verifierPass === null)) {
           run.status = "BLOCKED";
           run.reason = `Required baseline probe ${b.id} did not complete with usable evidence (${b.status}).`;
@@ -432,16 +492,27 @@ export class HarnessOrchestrator {
         for (let i = 0; i < suite.cases.length; i += probeConcurrency) {
           if ((run.status as string) === "BLOCKED") break;
           const batch = suite.cases.slice(i, i + probeConcurrency);
-          const results = await Promise.all(batch.map(async (c) => {
-            if ((run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
-            const b = await ensureBaseline(c);
-            if (b === "BLOCKED" || (run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
-            const timeoutMs = reserveProbe(c.id);
-            if (timeoutMs === undefined) return { c, b, p: undefined };
-            const p = await adapter.run({ runId: run.id, candidateId: candidate.id, candidatePath: candidateTree, case: c, timeoutMs, store, signal: opts.signal });
-            return { c, b, p };
+          const batchFailure = new AbortController();
+          const signal = opts.signal ? AbortSignal.any([opts.signal, batchFailure.signal]) : batchFailure.signal;
+          const results = await Promise.allSettled(batch.map(async (c) => {
+            try {
+              if (signal.aborted || (run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
+              const b = await ensureBaseline(c, signal);
+              if (signal.aborted || b === "BLOCKED" || (run.status as string) === "BLOCKED") return { c, b: undefined, p: undefined };
+              const timeoutMs = reserveProbe(c.id);
+              if (timeoutMs === undefined) return { c, b, p: undefined };
+              const p = await adapter.run({ runId: run.id, candidateId: candidate.id, candidatePath: candidateTree, case: c, timeoutMs, store, signal });
+              return { c, b, p };
+            } catch (error) {
+              batchFailure.abort(error);
+              throw error;
+            }
           }));
-          for (const r of results) {
+          // Keep the run lock until every in-flight adapter has stopped using the store and its inference scope.
+          if (batchFailure.signal.aborted) throw batchFailure.signal.reason;
+          for (const result of results) {
+            if (result.status === "rejected") throw result.reason;
+            const r = result.value;
             if (!r.b || !r.p) continue;
             candProbes.push(r.p);
             baseProbes.push(r.b);
@@ -451,6 +522,7 @@ export class HarnessOrchestrator {
             run.actualUsage.tokens += r.p.metrics.tokens ?? 0;
             recordEvidence(store, run.id, { kind: "probe", subjectId: r.p.id, summary: `candidate ${candidate.id} ${r.c.id} ${r.p.status}`, refs: [r.p.id], confidence: "high", deterministic: r.p.metrics.verifierPass !== null });
             if (opts.signal?.aborted || store.cancellationRequested(runId) || r.p.status === "CANCELLED") return this.cancelInStore(runId, store);
+            if ((run.status as string) === "BLOCKED") continue;
             if (r.p.status === "BLOCKED" || r.p.status === "TIMED_OUT" || (r.p.status === "FAILED" && r.p.metrics.verifierPass === null)) {
               run.status = "BLOCKED";
               run.reason = `Required candidate probe ${r.p.id} did not complete with usable evidence (${r.p.status}).`;
@@ -465,6 +537,19 @@ export class HarnessOrchestrator {
           if (remainingWallClockMs() <= 0 || (run.status as string) === "BLOCKED") break;
         }
         const scorecard = compareProbes(baseProbes, candProbes, candidate.id, suite.cases);
+        if (opts.rubricRequest && (run.status as string) !== "BLOCKED") {
+          for (const probe of candProbes) {
+            if (opts.signal?.aborted || store.cancellationRequested(runId)) return this.cancelInStore(runId, store);
+            const rubric = suite.cases.find((taskCase) => taskCase.id === probe.caseId)?.expected?.rubricPrompt;
+            const baseline = baseProbeByCase.get(probe.caseId);
+            const remainingMs = remainingWallClockMs();
+            if (remainingMs <= 0) break;
+            if (!rubric || !baseline) continue;
+            const timeout = AbortSignal.timeout(remainingMs);
+            const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+            scorecard.push(await judgeRubric(rubric, baseline, probe, opts.rubricRequest, signal));
+          }
+        }
         roundRecord.scorecard.push(...scorecard);
         allScorecards.push(...scorecard);
         const decision = composeDecision(candidate.id, scorecard);

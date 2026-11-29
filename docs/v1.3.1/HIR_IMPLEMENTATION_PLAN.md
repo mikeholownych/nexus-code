@@ -52,6 +52,10 @@ Unverified/excluded: "10x better" marketing claim.
 9. **Verifier boundary**: task-suite verifier commands are untrusted shell input. Mock and real probes require an OS sandbox with networking disabled; only the separately gated real-probe override may run unsandboxed.
 10. **Cancellation and incomplete evidence**: operator cancellation reaches active verifier processes and is durable across CLI processes. A cancelled, blocked, or timed-out required probe cannot produce a completed run or promotion report.
 
+Task cases may provide `expected.rubricCriteria` with a maximum for `wallClockMs` or `toolErrors`, such as `[{"metric":"toolErrors","maximum":0}]`. Reports compare measured base and candidate values against each threshold and cite both probes. These entries are advisory. `expected.rubricRef` identifies a rubric for operator review.
+
+To request a model judgment, add an `expected.rubricPrompt` of at most 800 characters to the task case and pass `--nexus-judge` to `nexus harness run` along with a probe adapter. REPL and TUI sessions can use `/harness run <id> --mock --nexus-judge` with their current Nexus connection. The judge receives a bounded, redacted summary of the paired probe evidence and has no tools. It returns two scores from 0 to 4, with missing or invalid scores recorded as unknown. The judge shares the run's time and inference budgets. Model judgments can contribute to review confidence. Deterministic evidence still governs promotion.
+
 ## 5. Architecture
 
 Dedicated HIR domain with operation-compatible persistence patterns. No new scheduler; no changes to goal/loop completion semantics.
@@ -106,6 +110,26 @@ Proposed layout under Nexus state root:
 - [ ] HIR artifacts redacted/safe to persist; sensitive persistence errors fail closed.
 - [ ] Existing goal/loop/operation tests pass unchanged.
 - [x] `npm --prefix cli run build` passes; HIR assurance, adapter, CLI, command, and sandbox-policy tests pass.
+
+### Run a fixture
+
+This example requires `jq`. It writes the run and report under a temporary state directory.
+
+```bash
+fixture="$(mktemp -d)"
+mkdir "$fixture/base" "$fixture/candidate"
+printf 'baseline\n' > "$fixture/base/SYSTEM.md"
+printf 'candidate\n' > "$fixture/candidate/SYSTEM.md"
+cat > "$fixture/suite.json" <<'JSON'
+{"schemaVersion":1,"id":"fixture","cases":[{"id":"prompt","description":"Check the prompt file","prompt":"Check that SYSTEM.md exists.","expected":{"artifactPath":"SYSTEM.md","rubricCriteria":[{"metric":"toolErrors","maximum":0}]}}]}
+JSON
+run_id="$(nexus harness init --base "$fixture/base" --task-suite "$fixture/suite.json" \
+  --state-dir "$fixture/state" --max-probes 2 --max-wall-clock-ms 60000 --json | jq -er .id)"
+nexus harness run "$run_id" --state-dir "$fixture/state" --candidate "$fixture/candidate" --mock --json
+nexus harness report "$run_id" --state-dir "$fixture/state" --json
+```
+
+Use `--max-probe-wall-clock-ms` to cap each probe and `--max-concurrent-probes` to allow up to four concurrent mock or real probes. Nexus-agent probes run serially. A live run with `--nexus-agent` uses the local Nexus connection by default. Set `--max-tokens` at initialization to cap the sum of estimated input tokens and admitted output allowances across inference requests. Start Node with the configured `NODE_EXTRA_CA_CERTS` in its environment if the gateway uses a private CA.
 
 ## 8. Owner Decisions (2026-11-26)
 

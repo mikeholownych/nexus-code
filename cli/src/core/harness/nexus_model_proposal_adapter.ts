@@ -1,3 +1,4 @@
+import { OperationInferenceAdmissionError } from "../inference_admission.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,6 +14,7 @@ export interface NexusModelProposalOptions {
   model: string;
   endpoint: string;
   apiKey?: string;
+  credentialOrigin?: string;
   maxSteps?: number;
   temperature?: number;
   sandbox?: "auto" | "bwrap" | "docker" | "none";
@@ -47,6 +49,7 @@ export class NexusModelProposalAdapter implements ProposalAdapter {
         model: cfg?.model ?? "test-model",
         endpoint: cfg?.endpoint ?? "http://127.0.0.1:1/v1",
         apiKey: cfg?.apiKey,
+        credentialOrigin: cfg?.credentialOrigin,
         maxSteps: cfg?.maxSteps ?? 6,
         temperature: cfg?.temperature ?? 0,
         workspace: work,
@@ -84,6 +87,10 @@ export class NexusModelProposalAdapter implements ProposalAdapter {
       } finally {
         if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
         if (prevState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = prevState;
+      }
+
+      if (turn?.reason === "OPERATION_INFERENCE_SUBMISSION_BUDGET_EXHAUSTED") {
+        throw new OperationInferenceAdmissionError("output_limit_unsupported", turn.detail ?? "HIR proposal inference admission refused the request.");
       }
 
       const text = String((turn as any)?.detail ?? (turn as any)?.assistantText ?? "");

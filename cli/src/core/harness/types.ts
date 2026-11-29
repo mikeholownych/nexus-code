@@ -86,7 +86,7 @@ export interface HarnessImprovementRun {
   promotionReportId?: string;
   reason?: string;
   nextAction?: string;
-  actualUsage: { probes: number; wallClockMs: number; tokens: number };
+  actualUsage: { probes: number; wallClockMs: number; tokens: number; tokenReservations?: number };
 }
 
 export interface HirTaskCase {
@@ -98,6 +98,8 @@ export interface HirTaskCase {
     verifierCommand?: string;
     artifactPath?: string;
     rubricRef?: string;
+    rubricPrompt?: string;
+    rubricCriteria?: Array<{ metric: "wallClockMs" | "toolErrors"; maximum: number }>;
   };
 }
 

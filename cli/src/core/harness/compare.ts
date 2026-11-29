@@ -139,8 +139,28 @@ export function compareProbes(
       evidenceIds: [b?.id, c.id].filter(Boolean) as string[],
     });
 
-    // Rubric evidence is advisory only in v1.3.1: we record presence, never auto-promote.
-    const rubricRef = cases.find((taskCase) => taskCase.id === c.caseId)?.expected?.rubricRef;
+    const rubric = cases.find((taskCase) => taskCase.id === c.caseId)?.expected;
+    for (const criterion of rubric?.rubricCriteria ?? []) {
+      const baseMetric = b?.metrics[criterion.metric];
+      const candidateMetric = c.metrics[criterion.metric];
+      const basePass = baseMetric === undefined ? null : baseMetric <= criterion.maximum;
+      const candidatePass = candidateMetric <= criterion.maximum;
+      entries.push({
+        candidateId,
+        caseId: c.caseId,
+        dimension: "behavioral_quality",
+        label: "advisory",
+        baseValue: baseMetric ?? null,
+        candidateValue: candidateMetric,
+        verdict: basePass === null ? "unknown" : verdictFromBool(basePass, candidatePass),
+        confidence: 0.35,
+        advisoryReason: `advisory only: rubric criterion ${criterion.metric} <= ${criterion.maximum}`,
+        evidenceIds: b ? [b.id, c.id] : [c.id],
+      });
+    }
+
+    // A reference on its own records the rubric for operator review.
+    const rubricRef = rubric?.rubricRef;
     if (rubricRef) {
       entries.push({
         candidateId,

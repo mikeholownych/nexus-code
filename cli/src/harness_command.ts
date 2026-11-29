@@ -1,14 +1,17 @@
 import type { HarnessConfig } from "./types.js";
 import { HarnessOrchestrator } from "./core/harness/orchestrator.js";
 import { HarnessStore } from "./core/harness/store.js";
+import { nexusRubricRequest } from "./core/harness/rubric_judge.js";
+import { buildApplyPreview } from "./core/harness/apply_preview.js";
 import { setLibraryEntryStatus } from "./core/harness/library.js";
 
 export interface HarnessCommandResult { success: boolean; output: string }
 
 const USAGE = [
   "Usage: /harness init --task-suite <path> --base <path> [--base-kind path|profile|fixture]",
-  "       /harness run <id> [--mock|--real] [--allow-unsandboxed-real-probe] [--candidate <path>]",
-  "       /harness status [id] | show <id> | report <id> | cancel <id>",
+  "       init budgets: --max-tokens <n> --max-wall-clock-ms <n> --max-probe-wall-clock-ms <n> --max-concurrent-probes <n>",
+  "       /harness run <id> [--mock|--real] [--nexus-judge] [--allow-unsandboxed-real-probe] [--candidate <path>]",
+  "       /harness status [id] | show <id> | report <id> | apply-preview <id> | cancel <id>",
   "       /harness library list|show <id>|accept <id>|reject <id>",
   "Note: HIR never mutates live harness/profile state; promotion reports are review-only.",
 ].join("\n");
@@ -25,7 +28,16 @@ function getFlag(parts: string[], name: string): string | undefined {
   return i >= 0 ? parts[i + 1] : undefined;
 }
 
-export async function executeHarnessSlashCommand(args: string, _config: HarnessConfig, signal: AbortSignal): Promise<HarnessCommandResult> {
+function numericFlag(parts: string[], name: string): number | undefined {
+  if (!parts.includes(name)) return undefined;
+  const value = getFlag(parts, name);
+  if (value === undefined || !/^[0-9]+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1) {
+    throw new Error(`${name} requires a positive integer.`);
+  }
+  return Number(value);
+}
+
+export async function executeHarnessSlashCommand(args: string, config: HarnessConfig, signal: AbortSignal): Promise<HarnessCommandResult> {
   const parts = parseArgs(args.trim());
   if (parts.length === 0) return { success: false, output: USAGE };
   const stateDir = getFlag(parts, "--state-dir") ?? (process.env.NEXUS_STATE_DIR ? `${process.env.NEXUS_STATE_DIR}/harness` : undefined);
@@ -44,7 +56,13 @@ export async function executeHarnessSlashCommand(args: string, _config: HarnessC
       const base = getFlag(rest, "--base") ?? "";
       const baseKind = (getFlag(rest, "--base-kind") as "path" | "profile" | "fixture" | undefined) ?? "path";
       if (!taskSuite || !base) return { success: false, output: USAGE };
-      const run = await orch.init({ taskSuitePath: taskSuite, basePath: base, baseKind, store });
+      const run = await orch.init({
+        taskSuitePath: taskSuite, basePath: base, baseKind, store,
+        maxTokens: numericFlag(rest, "--max-tokens"),
+        maxWallClockMs: numericFlag(rest, "--max-wall-clock-ms"),
+        maxProbeWallClockMs: numericFlag(rest, "--max-probe-wall-clock-ms"),
+        maxConcurrentProbes: numericFlag(rest, "--max-concurrent-probes"),
+      });
       return { success: true, output: JSON.stringify(run, null, 2) };
     }
     if (sub === "run") {
@@ -57,7 +75,10 @@ export async function executeHarnessSlashCommand(args: string, _config: HarnessC
       for (let i = 0; i < rest.length; i++) {
         if (rest[i] === "--candidate" && rest[i + 1]) { candidatePaths.push(rest[i + 1]); i++; }
       }
-      const run = await orch.run(id, { store, mock, real, candidatePath: candidatePaths[0], candidatePaths, allowUnsandboxedRealProbe, signal });
+      const run = await orch.run(id, {
+        store, mock, real, candidatePath: candidatePaths[0], candidatePaths, allowUnsandboxedRealProbe, signal,
+        rubricRequest: rest.includes("--nexus-judge") ? nexusRubricRequest(config) : undefined,
+      });
       return { success: run.status === "COMPLETED", output: JSON.stringify(run, null, 2) };
     }
     if (sub === "status") {
@@ -76,6 +97,11 @@ export async function executeHarnessSlashCommand(args: string, _config: HarnessC
       const report = store.loadReport(id);
       if (!report) return { success: false, output: `No report for ${id}` };
       return { success: true, output: JSON.stringify(report, null, 2) };
+    }
+    if (sub === "apply-preview") {
+      const id = rest.find((t) => !t.startsWith("--"));
+      if (!id) return { success: false, output: USAGE };
+      return { success: true, output: JSON.stringify(buildApplyPreview(store, id), null, 2) };
     }
     if (sub === "cancel") {
       const id = rest.find((t) => !t.startsWith("--"));

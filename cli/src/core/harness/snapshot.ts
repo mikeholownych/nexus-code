@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ensurePrivateDir, writeFileDurably } from "../durable_file.js";
+import { ensurePrivateDir } from "../durable_file.js";
+import { assertNoSensitivePersistenceContent } from "../persistence_protection.js";
 import { assertValid, validateHarnessManifest } from "./schema.js";
 import { HarnessStore, sha256 } from "./store.js";
 import type { HarnessComponent, HarnessManifest } from "./types.js";
@@ -62,6 +63,8 @@ export async function snapshotHarnessFromPath(opts: SnapshotOptions): Promise<Ha
     const rel = path.relative(rootReal, abs).split(path.sep).join("/");
     if (!rel || rel.startsWith("..")) throw new Error(`invalid relative path: ${rel}`);
     const buf = await fs.promises.readFile(real);
+    assertNoSensitivePersistenceContent(rel, "HIR base snapshot");
+    assertNoSensitivePersistenceContent(buf.toString("utf8"), "HIR base snapshot");
     const contentHash = sha256(buf);
     const dst = path.join(treeDir, rel);
     ensurePrivateDir(path.dirname(dst));

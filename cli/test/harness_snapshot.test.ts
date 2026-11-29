@@ -25,6 +25,22 @@ describe("harness snapshot", () => {
     assert.equal(fs.readFileSync(path.join(store.baseDir("harn_test"), "tree", "SYSTEM.md"), "utf8"), "system");
   });
 
+  it("refuses to persist credentials from an explicit base directory", async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hir-snap-sensitive-"));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const base = path.join(tmp, "base");
+    fs.mkdirSync(base);
+    const fixtureToken = "ghp_" + "aB3".repeat(12);
+    fs.writeFileSync(path.join(base, "config.env"), `TOKEN=${fixtureToken}\n`);
+    const store = new HarnessStore({ rootDir: path.join(tmp, "state") });
+
+    await assert.rejects(
+      snapshotHarnessFromPath({ sourcePath: base, store, id: "harn_sensitive", sourceKind: "path", sourceRef: base }),
+      { name: "SensitivePersistenceError" },
+    );
+    assert.equal(fs.existsSync(path.join(store.baseDir("harn_sensitive"), "tree", "config.env")), false);
+  });
+
   it("rejects symlink escaping base tree", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hir-snap-"));
     const base = path.join(tmp, "base");
