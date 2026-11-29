@@ -9,7 +9,9 @@ const manager = new LspBridgeManager(workspace, {
   servers: { ".ts": { cmd: process.execPath, args: [fakeServer, scenarioFile], languageId: "typescript" } },
   sharedAdmission: new SharedResourceAdmission(admissionDirectory, { operatorMaxUnits: 1 }),
   sharedServerLimit: 1,
-  timings: { startMs: 500, coldStartMs: 0 },
+  // This worker exercises cross-process admission, not startup latency. Leave enough time for Node itself to
+  // initialize under the parallel CI shards before the fixture server is judged unresponsive.
+  timings: { startMs: 5_000, coldStartMs: 0 },
 });
 
 async function query(): Promise<void> {
