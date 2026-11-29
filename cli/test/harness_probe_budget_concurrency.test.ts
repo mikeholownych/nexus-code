@@ -216,6 +216,61 @@ describe("HIR concurrent probe budget reservations", () => {
     assert.equal(f.store.loadReport(f.run.id), undefined);
   });
 
+  it("persists completed sibling probes and their usage when a parallel probe fails", async (t) => {
+    const f = await fixture(8);
+    t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+    f.run.budgets.maxConcurrentProbes = 2;
+    f.store.saveRun(f.run);
+
+    const candidateSiblingStarted = Promise.withResolvers<void>();
+    const candidateSiblingAborted = Promise.withResolvers<void>();
+    let completedSiblingId = "";
+    const adapter: ProbeAdapter = {
+      async run(input) {
+        const at = new Date().toISOString();
+        if (input.candidateId !== "base" && input.case.id === "case1") {
+          await candidateSiblingStarted.promise;
+          throw new Error("candidate probe failed");
+        }
+        if (input.candidateId !== "base" && input.case.id === "case2") {
+          input.signal?.addEventListener("abort", () => candidateSiblingAborted.resolve(), { once: true });
+          candidateSiblingStarted.resolve();
+          await candidateSiblingAborted.promise;
+        }
+        const probeId = `probe-${input.candidateId}-${input.case.id}`;
+        if (input.candidateId !== "base" && input.case.id === "case2") completedSiblingId = probeId;
+        return {
+          schemaVersion: 1,
+          id: probeId,
+          runId: input.runId,
+          candidateId: input.candidateId,
+          caseId: input.case.id,
+          status: "SUCCEEDED",
+          startedAt: at,
+          endedAt: at,
+          metrics: { wallClockMs: 1, tokens: input.candidateId === "base" ? 2 : 13, toolErrors: 0, verifierPass: null },
+          artifacts: {},
+          observations: [],
+        };
+      },
+    };
+
+    await assert.rejects(
+      new HarnessOrchestrator(f.store).run(f.run.id, { store: f.store, adapter, candidatePath: f.base }),
+      /candidate probe failed/,
+    );
+
+    const saved = f.store.loadRun(f.run.id);
+    assert.equal(saved.status, "FAILED");
+    assert.equal(saved.rounds[0].status, "FAILED");
+    assert.match(saved.reason ?? "", /Parallel probe batch failed: candidate probe failed/);
+    assert.equal(saved.actualUsage.probes, 4, "all dispatched probes remain counted by their durable reservations");
+    assert.equal(saved.actualUsage.tokens, 17, "usage includes both baselines and the completed candidate sibling");
+    assert.ok(saved.probeIds.includes(completedSiblingId), "completed candidate sibling is referenced by the run");
+    assert.equal(f.store.loadProbe(completedSiblingId).metrics.tokens, 13);
+    assert.equal(f.store.loadReport(f.run.id), undefined);
+  });
+
   it("does not dispatch when persisting a probe reservation fails", async () => {
     const f = await fixture(4);
     const adapter = new CountingAdapter();
