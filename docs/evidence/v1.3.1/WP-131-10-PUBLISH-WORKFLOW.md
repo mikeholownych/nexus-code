@@ -1,6 +1,6 @@
 # WP-131-10 npm publish workflow audit
 
-Measured 2026-11-30 against `release/v1.3.1` source `d09a3771fbd092def1d1ed6fbd81a80cd2a684f1`.
+Initial defect reproduction measured 2026-11-30 against `release/v1.3.1` source `d09a3771fbd092def1d1ed6fbd81a80cd2a684f1`. The correction merged in PR #1027 at `64b611b35660b9de1f63283f98dde469f937ee70`.
 
 ## Confirmed defect
 
@@ -16,4 +16,4 @@ The installed npm package resolves no `harness-core` binary by default, and its 
 
 After the fix was committed as `f83d28f78da07e1ef717fc45a1cef94a5d4e0d79`, the CLI was rebuilt cleanly, packed, and installed into a fresh temporary directory. The tarball was 1,914,695 bytes (8,289,022 unpacked), 543 entries, SHA-256 `bb27e80c9ef13bf5c3bf83ef3d436fa7ea8fd00c4b950e2b9e4cf3cc8a236a5d`. Both `nexus` and `harness` reported `1.3.1 (f83d28f78da0, codex/v131-npm-publish-cwd)`; `nexus --help` succeeded. The installed package still had no worker until `NEXUS_HOME` or `NEXUS_CORE_BIN` is configured, matching the new README.
 
-The focused regression suite passed 8/8 on Node `v24.11.1`. The package tarball and installed CLI smoke passed, including both `nexus` and `harness` aliases. The workflow PR's required Node 22/24, Linux packaging, and CodeQL checks must pass before this correction is merged. Actual npm publication remains owner-gated and was not attempted.
+The focused regression suite passed 8/8 on Node `v24.11.1`. The package tarball and installed CLI smoke passed, including both `nexus` and `harness` aliases. PR #1027's exact-head required checks passed on its tested merge commit `b8ee22e6da0eb6b339ac01559b6bfe09d8383e59`: `test-matrix (22)`, `test-matrix (24)`, `linux-x86_64`, and CodeQL. Its merge commit on `release/v1.3.1` is `64b611b35660b9de1f63283f98dde469f937ee70`; post-merge CI run `46531792929` and CodeQL run `46531793011` both completed successfully at that exact head. The failed optional Entire App check is not a required merge check. No npm publication was attempted; Trusted Publishing setup and the manual first publication remain owner-operated release steps.
