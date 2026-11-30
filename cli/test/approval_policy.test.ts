@@ -26,7 +26,7 @@ const EXPECTED: Record<string, EffectClass> = {
   write_file: "write_workspace", edit_file: "write_workspace", patch_file: "write_workspace", delete_file: "write_workspace",
   manage_knowledge: "write_workspace",
   run_command: "exec", run_tests: "exec", lsp_hover: "exec", lsp_definition: "exec", lsp_diagnostics: "exec",
-  fetch_web: "egress", search_web: "egress", browser_navigate: "egress", browser_screenshot: "egress",
+  fetch_web: "egress", search_web: "egress", browser_navigate: "egress", browser_screenshot: "write_workspace",
   browser_click: "egress", browser_type: "egress", browser_console_logs: "egress",
   spawn_subagent: "delegate", activate_skill: "context_inject",
   task_completed: "internal", update_plan: "internal", update_requirements: "internal", read_objective: "internal",
