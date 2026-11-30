@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { acquireClientLease, releaseClientLease } from "../src/core/client_lease.js";
+import { acquireActiveAcpSessionLease, acquireClientLease, releaseClientLease } from "../src/core/client_lease.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const testRoot = fs.mkdtempSync(path.join("/var/tmp", "nexus-client-admission-"));
@@ -65,6 +65,26 @@ function concurrentProbe(targetHome: string, maxActiveClients: number): Promise<
       clearTimeout(timeout);
       resolve({ status, stdout, stderr });
     });
+  });
+}
+
+function acpSessionProbe(targetHome: string, maxActiveSessions: number, releaseBeforeExit = true): ReturnType<typeof spawnSync> {
+  const source = `
+    import { acquireActiveAcpSessionLease } from "./src/core/client_lease.ts";
+    try {
+      const lease = acquireActiveAcpSessionLease(process.env.HOME, ${maxActiveSessions});
+      console.log(lease ? "admitted" : "denied");
+      if (${releaseBeforeExit}) lease?.release();
+    } catch (error) {
+      console.log(error?.name ?? "unknown-error");
+      process.exitCode = 2;
+    }
+  `;
+  return spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
+    cwd: cliRoot,
+    env: { ...process.env, HOME: targetHome, XDG_CONFIG_HOME: path.join(targetHome, ".config") },
+    encoding: "utf8",
+    timeout: 15_000,
   });
 }
 
@@ -137,5 +157,67 @@ describe("cross-process client admission", { skip: process.platform !== "linux" 
     );
     const valid = acquireClientLease(targetHome, { maxActiveClients: 1 });
     releaseClientLease(valid);
+  });
+});
+
+describe("cross-process ACP session admission", { skip: process.platform !== "linux" || typeof process.getuid !== "function" }, () => {
+  it("denies a session across processes at capacity and admits it after release", () => {
+    const targetHome = home("acp-session-capacity");
+    const lease = acquireActiveAcpSessionLease(targetHome, 1);
+    assert.ok(lease);
+    try {
+      const denied = acpSessionProbe(targetHome, 1);
+      assert.equal(denied.status, 0, denied.stderr);
+      assert.equal(denied.stdout.trim(), "denied");
+    } finally {
+      lease.release();
+    }
+
+    const admitted = acpSessionProbe(targetHome, 1);
+    assert.equal(admitted.status, 0, admitted.stderr);
+    assert.equal(admitted.stdout.trim(), "admitted");
+  });
+
+  it("releases an ACP session slot when its owning process exits", () => {
+    const targetHome = home("acp-session-process-exit");
+    const first = acpSessionProbe(targetHome, 1, false);
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(first.stdout.trim(), "admitted");
+    const afterExit = acpSessionProbe(targetHome, 1);
+    assert.equal(afterExit.status, 0, afterExit.stderr);
+    assert.equal(afterExit.stdout.trim(), "admitted");
+  });
+
+  it("fails closed on invalid capacity", () => {
+    const targetHome = home("acp-session-invalid-capacity");
+    assert.throws(() => acquireActiveAcpSessionLease(targetHome, 0), /expected an integer from 1 to 64/);
+    const valid = acquireActiveAcpSessionLease(targetHome, 1);
+    assert.ok(valid);
+    valid.release();
+  });
+
+  it("uses the operator ACP session limit and rejects conflicting live declarations", () => {
+    const targetHome = home("acp-session-configured-capacity");
+    const previous = process.env.NEXUS_MAX_ACTIVE_ACP_SESSIONS;
+    process.env.NEXUS_MAX_ACTIVE_ACP_SESSIONS = "2";
+    const first = acquireActiveAcpSessionLease(targetHome);
+    assert.ok(first);
+    let second: ReturnType<typeof acquireActiveAcpSessionLease> = null;
+    try {
+      second = acquireActiveAcpSessionLease(targetHome);
+      assert.ok(second);
+      assert.throws(
+        () => acquireActiveAcpSessionLease(targetHome, 1),
+        /different capacities/,
+      );
+    } finally {
+      first.release();
+      second?.release();
+      if (previous === undefined) delete process.env.NEXUS_MAX_ACTIVE_ACP_SESSIONS;
+      else process.env.NEXUS_MAX_ACTIVE_ACP_SESSIONS = previous;
+    }
+    const valid = acquireActiveAcpSessionLease(targetHome, 1);
+    assert.ok(valid);
+    valid.release();
   });
 });
