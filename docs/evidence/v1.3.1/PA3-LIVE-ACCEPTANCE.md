@@ -18,9 +18,25 @@ Measured 2026-11-30 on Node 24.22.3 with the locally configured Nexus inference 
 
 ## Disposition
 
-This is a failed qualification attempt, not a PA-3 pass. It demonstrates local gateway reachability and exposes a lack of progress in this researcher assignment; it does not establish that the provider can complete the acceptance task. Do not infer verifier or reviewer acceptance from the gateway probe, task completion tool, or estimated usage. Continue with a corrected, controlled acceptance run only after the orchestration/role assignment has been investigated; keep the artifact and verifier result as independent acceptance evidence.
+This is a failed qualification attempt, not a PA-3 pass. It demonstrates local gateway reachability and exposes a lack of progress in this researcher assignment; it does not establish that the provider can complete the acceptance task. Do not infer verifier or reviewer acceptance from the gateway probe, task completion tool, or estimated usage. The later corrected-verifier attempt is recorded below; retain independent artifact, verifier, and reviewer evidence before claiming PA-3.
 
 No paid infrastructure was used. No credentials, response bodies, or private configuration values are included in this record.
+
+## Controlled retry (2026-11-30, Node 24.22.3)
+
+- The locally configured gateway model-list request succeeded and reported seven models. The retry used the same disposable fixture and a fresh isolated state directory under `/tmp`; the temporary HOME had mode 0700 and referenced the operator's Nexus `config.env` by symlink. No credential values were copied into the fixture or recorded.
+- The fixture artifact `result.json` was created with exact bytes `{"status":"pass"}\n` (18 bytes). The independent local command `node --test /tmp/nexus-pa3-live.Cc0xYL/workspace/test/result.test.mjs` passed 1/1, with 0 failures; the test file was unchanged.
+- The durable goal `goal-bfd76f5a-0636-4fb4-83e3-adab4a3d85f7` ended `BLOCKED`. Its research unit completed, but the design unit was `BLOCKED` as `COMPLETED/UNVERIFIED (NO_APPLICABLE_VERIFIER)`. The implementer, tester, and independent reviewer remained `WAITING_ON_DEPENDENCY`; there is no independent reviewer receipt or accepted goal record.
+- Therefore this retry verifies gateway access, exact artifact creation, and the deterministic test only. It does not satisfy the PA-3 multi-role goal, verifier-receipt, and independent-review criteria, and is not a PA-3 pass. The fixture contained only `test/result.test.mjs` and no baseline-discoverable verifier configuration. Although a direct `node --test` command passed, the goal had no verifier it could bind to the baseline, so its design unit correctly remained unverified and downstream units did not run. A retry must configure a baseline-owned verifier in the fixture before starting the goal, then retain the durable verifier and independent-review receipts.
+- The fixture and sanitized goal summary are retained at `/tmp/nexus-pa3-live.Cc0xYL/` for this measured run. No paid infrastructure was used.
+
+
+## Controlled verifier-discovery retry (2026-11-30, Node 24.22.3)
+
+- A fresh disposable workspace was created at `/tmp/nexus-pa3-qualified-m5hil5kd/workspace`. It contains a `Makefile` with a `test` target and the unchanged `test/result.test.mjs`; the task also forbids changes to either verification file. `discoverVerifier` therefore selects `make test` from the baseline.
+- Baseline `make test`, run with a throwaway HOME, failed as expected: 0 passed, 1 failed because `result.json` was absent. The fixture is correctly red before the goal starts.
+- The Nexus `config.env` remained referenced by symlink from an isolated HOME; no credential values were copied or printed. The first process failed TLS verification because Node read CA configuration after process startup. A bootstrap then loaded Nexus configuration before starting the inference process, and an OpenSSL handshake verified the configured CA. The subsequent `LocalLlmClient.listModels()` request timed out twice before returning an HTTP response. No `/goal` operation started, no artifact was written in this fresh fixture, and no verifier or reviewer receipt exists for this retry.
+- This retry is not a PA-3 pass. The baseline discovery gap is corrected, but the configured gateway did not return a model list, so the role workflow could not be measured. Reattempt after the local gateway responds; no paid infrastructure was used.
 
 ## Controlled goal attempt (2026-11-30 19:15–19:22 UTC)
 
