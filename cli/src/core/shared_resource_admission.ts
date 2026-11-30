@@ -1,5 +1,5 @@
 /** Cross-operation, same-host admission for configured inference-resource slots. */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensurePrivateDir, writeFileDurably } from "./durable_file.js";
@@ -22,6 +22,50 @@ export interface ResourceSlotLease {
   release(): void;
   /** Descriptor for a trusted child supervisor to inherit so the slot survives parent-process death. */
   readonly inheritedFd?: number;
+}
+
+export interface ExecutionResourceVector {
+  cpuMilli: number;
+  memoryBytes: number;
+}
+
+interface WeightedLeaseRecord {
+  format: "NEXUS_WEIGHTED_RESOURCE_LEASE";
+  version: 1;
+  id: string;
+  capacity: ExecutionResourceVector;
+  request: ExecutionResourceVector;
+}
+
+function validateVector(value: ExecutionResourceVector, label: string): void {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).length !== 2 || !Object.keys(value).includes("cpuMilli") || !Object.keys(value).includes("memoryBytes") ||
+      !Number.isSafeInteger(value.cpuMilli) || value.cpuMilli < 1 || !Number.isSafeInteger(value.memoryBytes) || value.memoryBytes < 1) {
+    throw new ResourceAdmissionConflictError(`${label} must contain positive safe-integer CPU and memory reservations; admission refused`);
+  }
+}
+
+function readWeightedLease(file: string, expectedId: string): WeightedLeaseRecord {
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat || !stat.isFile() || stat.isSymbolicLink()) throw new ResourceAdmissionConflictError("weighted resource lease metadata is redirected or missing; admission refused");
+  if ((typeof process.getuid === "function" && stat.uid !== process.getuid()) || (stat.mode & 0o077) !== 0 || stat.nlink !== 1) {
+    throw new ResourceAdmissionConflictError("weighted resource lease metadata has unsafe ownership or permissions; admission refused");
+  }
+  let parsed: unknown;
+  try { parsed = JSON.parse(fs.readFileSync(file, "utf8")); }
+  catch { throw new ResourceAdmissionConflictError("weighted resource lease metadata is unreadable; admission refused"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new ResourceAdmissionConflictError("weighted resource lease metadata is invalid; admission refused");
+  const record = parsed as Partial<WeightedLeaseRecord>;
+  if (
+    record.format !== "NEXUS_WEIGHTED_RESOURCE_LEASE" || record.version !== 1 || record.id !== expectedId ||
+    Object.keys(parsed).some((key) => !["format", "version", "id", "capacity", "request"].includes(key))
+  ) throw new ResourceAdmissionConflictError("weighted resource lease metadata is invalid; admission refused");
+  validateVector(record.capacity as ExecutionResourceVector, "stored weighted resource capacity");
+  validateVector(record.request as ExecutionResourceVector, "stored weighted resource request");
+  if (record.request!.cpuMilli > record.capacity!.cpuMilli || record.request!.memoryBytes > record.capacity!.memoryBytes) {
+    throw new ResourceAdmissionConflictError("stored weighted resource request exceeds its capacity; admission refused");
+  }
+  return record as WeightedLeaseRecord;
 }
 
 export class ResourceAdmissionConflictError extends Error {
@@ -196,6 +240,106 @@ export class SharedResourceAdmission {
     }
     const key = createHash("sha256").update(JSON.stringify({ kind: "named", name })).digest("hex");
     return this.acquireKey(key, capacity, `shared ${label}`, `Shared ${label} slot`, true);
+  }
+
+  /**
+   * Reserves an operator-supplied CPU/memory estimate across independent operation runners on this host.
+   * Active declarations for one canonical home must agree; a request larger than the operator capacity is a hard
+   * configuration error, while temporary aggregate exhaustion returns null. Kernel leases are reconciled after a
+   * process crash on the next admission attempt.
+   */
+  acquireExecutionResources(request: ExecutionResourceVector, capacity: ExecutionResourceVector): ResourceSlotLease | null {
+    validateVector(request, "execution resource request");
+    validateVector(capacity, "operator execution resource capacity");
+    if (request.cpuMilli > capacity.cpuMilli || request.memoryBytes > capacity.memoryBytes) {
+      throw new ResourceAdmissionConflictError(
+        `execution resource request (${request.cpuMilli} milliCPU, ${request.memoryBytes} bytes) exceeds the operator shared capacity (${capacity.cpuMilli} milliCPU, ${capacity.memoryBytes} bytes)`,
+      );
+    }
+
+    ensureAdmissionDirectory(this.directory);
+    const key = createHash("sha256").update(JSON.stringify({ kind: "weighted-operation-resources-v1" })).digest("hex");
+    const prefix = path.join(this.directory, key);
+    const mutex = this.acquireIdentityGuard(prefix);
+    if (!mutex) return null;
+
+    let held: FileGuard | null = null;
+    let metadataPath: string | undefined;
+    try {
+      let usedCpu = 0;
+      let usedMemory = 0;
+      const activeFiles = fs.readdirSync(this.directory).filter((name) => name.startsWith(`${key}.weighted-`) && name.endsWith(".json"));
+      if (activeFiles.length > MAX_SHARED_RESOURCE_IDENTITIES) {
+        throw new ResourceAdmissionConflictError("weighted resource lease count exceeded its safe bound; admission refused");
+      }
+      for (const name of activeFiles) {
+        const id = name.slice(`${key}.weighted-`.length, -".json".length);
+        if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ResourceAdmissionConflictError("weighted resource lease identity is invalid; admission refused");
+        const currentMetadata = path.join(this.directory, name);
+        const record = readWeightedLease(currentMetadata, id);
+        const guardPath = `${prefix}.weighted-${id}.guard`;
+        const probe = acquireFileGuard(guardPath, { label: "Weighted resource lease probe" });
+        if (!probe) {
+          if (record.capacity.cpuMilli !== capacity.cpuMilli || record.capacity.memoryBytes !== capacity.memoryBytes) {
+            throw new ResourceAdmissionConflictError("active operations declare different shared CPU/memory capacities; admission refused");
+          }
+          if (usedCpu > Number.MAX_SAFE_INTEGER - record.request.cpuMilli || usedMemory > Number.MAX_SAFE_INTEGER - record.request.memoryBytes) {
+            throw new ResourceAdmissionConflictError("weighted resource totals exceed safe integer accounting; admission refused");
+          }
+          usedCpu += record.request.cpuMilli;
+          usedMemory += record.request.memoryBytes;
+        } else {
+          // All lease creation and reconciliation is serialized by the identity guard. It is safe to remove a stale
+          // guard inode while this process owns it; future callers cannot open it until this critical section ends.
+          try { fs.unlinkSync(currentMetadata); } finally {
+            try { fs.unlinkSync(guardPath); } finally { releaseFileGuard(probe); }
+          }
+        }
+      }
+      if (usedCpu + request.cpuMilli > capacity.cpuMilli || usedMemory + request.memoryBytes > capacity.memoryBytes) return null;
+
+      const id = randomUUID();
+      const guardPath = `${prefix}.weighted-${id}.guard`;
+      held = acquireFileGuard(guardPath, { label: "Weighted operation resource lease" });
+      if (!held) throw new ResourceAdmissionConflictError("cannot establish weighted resource lease; admission refused");
+      metadataPath = path.join(this.directory, `${key}.weighted-${id}.json`);
+      const record: WeightedLeaseRecord = {
+        format: "NEXUS_WEIGHTED_RESOURCE_LEASE",
+        version: 1,
+        id,
+        capacity,
+        request,
+      };
+      try {
+        writeFileDurably(metadataPath, JSON.stringify(record));
+      } catch (error) {
+        releaseFileGuard(held);
+        held = null;
+        try { fs.unlinkSync(guardPath); } catch {}
+        throw error;
+      }
+
+      const lease = held;
+      held = null;
+      return {
+        release: () => {
+          let releaseMutex: FileGuard | null = null;
+          try { releaseMutex = this.acquireIdentityGuard(prefix); } catch { /* the next admission reconciles the closed lease */ }
+          try {
+            releaseFileGuard(lease);
+            if (releaseMutex) {
+              try { fs.unlinkSync(metadataPath!); } catch {}
+              try { fs.unlinkSync(`${prefix}.weighted-${id}.guard`); } catch {}
+            }
+          } finally {
+            if (releaseMutex) releaseFileGuard(releaseMutex);
+          }
+        },
+      };
+    } finally {
+      if (held) releaseFileGuard(held);
+      releaseFileGuard(mutex);
+    }
   }
 
   private acquireKey(key: string, capacity: number, scope: string, slotLabel: string, inheritSlot: boolean): ResourceSlotLease | null {
