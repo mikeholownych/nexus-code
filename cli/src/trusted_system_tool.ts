@@ -7,6 +7,7 @@ export function trustedSystemTool(name: string): string | undefined {
     const windowsTools: Record<string, string> = {
       bash: "C:\\Program Files\\Git\\bin\\bash.exe",
       docker: "C:\\Program Files\\Docker\\Docker\\resources\\bin\\docker.exe",
+      taskkill: "C:\\Windows\\System32\\taskkill.exe",
     };
     const candidate = windowsTools[name];
     if (!candidate) return undefined;
