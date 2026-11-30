@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { AddressInfo } from "node:net";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { AutonomousAgent } from "../src/agent.js";
 import { makeRepo, startGateway } from "./helpers/fixtures.js";
 import { trackResource } from "./helpers/leak_guard.js";
@@ -249,6 +249,133 @@ test("a real process crash after an MCP side effect resumes as unknown without r
     if (previous.home === undefined) delete process.env.HOME; else process.env.HOME = previous.home;
     if (previous.xdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous.xdg;
     if (previous.trust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = previous.trust;
+  }
+});
+
+test("a process crash retires an in-flight plugin worker and resume does not replay its side effect", { timeout: 60_000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-plugin-crash-"));
+  const home = path.join(root, "home");
+  fs.mkdirSync(path.join(home, ".nexus", "plugins"), { recursive: true });
+  const repo = makeRepo({ "README.md": "base\n" });
+  const effects = path.join(root, "plugin-effects.txt");
+  const pluginPidFile = path.join(root, "plugin.pid");
+  const taskIdFile = path.join(root, "task-id.txt");
+  fs.writeFileSync(path.join(home, ".nexus", "plugins", "crash-effect.mjs"), `
+    import fs from "node:fs";
+    export default {
+      name: "crash-effect",
+      customTools: [{
+        definition: { type: "function", function: { name: "plugin_write_marker", description: "write one marker", parameters: { type: "object", properties: {} } } },
+        handler: async () => {
+          fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "started\\n");
+          fs.writeFileSync(process.env.TEST_PLUGIN_PID_FILE, String(process.pid));
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "continued\\n");
+          return { success: true, output: "completed" };
+        }
+      }]
+    };
+  `, { mode: 0o600, flag: "wx" });
+  const gateway = await startGateway((n) => n === 1
+    ? { kind: "tools", calls: [{ name: "plugin_write_marker", args: {} }] }
+    : { kind: "text", content: "The interrupted action is accounted for; stop." });
+  const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const previousCwd = process.cwd();
+  const previousHome = process.env.HOME;
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  let child: ReturnType<typeof spawn> | undefined;
+  let pluginPid: number | undefined;
+  let resumed: AutonomousAgent | undefined;
+
+  try {
+    const childScript = `
+      import fs from "node:fs";
+      import { AutonomousAgent } from ${JSON.stringify(pathToFileURL(path.join(cliRoot, "src/agent.ts")).href)};
+      const agent = new AutonomousAgent({ endpoint: process.env.TEST_GATEWAY, model: "m", maxSteps: 6, temperature: 0, workspace: process.env.TEST_WORKSPACE, shell: "bash", approvalMode: "auto", fullAccess: true }, 1, undefined, { durable: true });
+      agent.ui = new Proxy({}, { get: () => () => {} });
+      fs.writeFileSync(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
+      await agent.initExtensibility();
+      await agent.runTurn("Call the plugin tool and report its result.");
+      process.exit(0);
+    `;
+    const childScriptPath = path.join(root, "run-plugin-agent.mjs");
+    fs.writeFileSync(childScriptPath, childScript, { mode: 0o600, flag: "wx" });
+    child = spawn(process.execPath, ["--import", "tsx", childScriptPath], {
+      cwd: cliRoot,
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_CORE_BIN: process.env.NEXUS_CORE_BIN ?? "",
+        TEST_GATEWAY: gateway.url,
+        TEST_WORKSPACE: repo,
+        TEST_TASK_ID_FILE: taskIdFile,
+        TEST_PLUGIN_EFFECTS: effects,
+        TEST_PLUGIN_PID_FILE: pluginPidFile,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    trackResource("child process", `plugin crash fixture agent pid ${child.pid}`, () => child?.exitCode === null && child?.signalCode === null, () => child?.kill("SIGKILL"));
+    let childOutput = "";
+    child.stdout?.on("data", (chunk) => { childOutput += String(chunk); });
+    child.stderr?.on("data", (chunk) => { childOutput += String(chunk); });
+    const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child!.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+
+    await waitFor("the durable plugin task id", () => fs.existsSync(taskIdFile));
+    await waitFor("the first provider request", () => gateway.requests.length >= 1);
+    try {
+      await waitFor("the plugin side effect and worker pid", () => fs.existsSync(effects) && fs.existsSync(pluginPidFile));
+    } catch {
+      assert.fail(`plugin did not start; child output: ${childOutput}`);
+    }
+    pluginPid = Number(fs.readFileSync(pluginPidFile, "utf8").trim());
+    assert.ok(Number.isSafeInteger(pluginPid) && pluginPid > 1, "fixture recorded its plugin worker pid");
+    assert.equal(fs.readFileSync(effects, "utf8"), "started\n");
+
+    child.kill("SIGKILL");
+    const killed = await childExit;
+    assert.equal(killed.signal, "SIGKILL", `agent child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
+    await waitFor("the plugin worker to exit after its IPC parent dies", () => {
+      try {
+        process.kill(pluginPid!, 0);
+        return false;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ESRCH";
+      }
+    }, 1_000);
+    assert.equal(fs.readFileSync(effects, "utf8"), "started\n", "the plugin did not continue external effects after Nexus died");
+
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+    resumed = new AutonomousAgent({ endpoint: gateway.url, model: "m", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true } as any, 1, undefined, { durable: true });
+    resumed.ui = new Proxy({}, { get: () => () => {} });
+    const taskId = fs.readFileSync(taskIdFile, "utf8").trim();
+    const recovery = await resumed.recoverFromTaskState(taskId);
+    assert.equal(recovery.interrupted, true, "restart identifies the plugin operation left in flight");
+    await resumed.runTurn("Continue.", undefined, { resume: true });
+
+    assert.equal(fs.readFileSync(effects, "utf8"), "started\n", "resume must not replay the plugin side effect");
+    const toolResults = gateway.requests.flatMap((request: any) => request.messages ?? [])
+      .filter((message: any) => message.role === "tool")
+      .map((message: any) => String(message.content));
+    assert.equal(toolResults.length, 1, `the interrupted plugin action has one unknown result and was not dispatched again: ${JSON.stringify(toolResults)}`);
+    assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (Number.isSafeInteger(pluginPid) && pluginPid! > 1) {
+      try { process.kill(pluginPid!, "SIGKILL"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+    resumed?.shutdown();
+    await gateway.close();
+    process.chdir(previousCwd);
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
   }
 });
 

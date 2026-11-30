@@ -47,6 +47,19 @@ const nextWaiters = new Map<string, { resolve(value: unknown): void; reject(erro
 let plugin: PluginModule;
 let initializing = false;
 
+process.once("disconnect", () => {
+  // On POSIX the worker owns a detached process group, so retire plugin-spawned
+  // descendants as well when Nexus disappears without running its exit hook.
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-process.pid, "SIGKILL");
+    } catch {
+      // The worker still must stop if the group can no longer be signalled.
+    }
+  }
+  process.exit(1);
+});
+
 async function start(modulePath: string): Promise<void> {
   const loaded = await import(pathToFileURL(modulePath).href);
   plugin = loaded.default ?? loaded;
