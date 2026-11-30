@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import { execSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { AutonomousAgent } from "./agent.js";
-import { ApplicationCore } from "./core/app.js";
+import { createAdmittedApplicationCore } from "./core/app.js";
 import { InteractiveRepl } from "./repl.js";
 import { LocalLlmClient } from "./client.js";
 import { SessionManager } from "./session.js";
@@ -281,7 +281,7 @@ async function startRepl(options: any): Promise<void> {
   let resumeId = typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined;
   if (config.provider || config.plannerProvider || config.coderProvider) console.error(pc.dim(describeTarget(config)));
   config.surface = "repl";
-  const app = new ApplicationCore(config);
+  const app = createAdmittedApplicationCore(config);
   if (options.forkSession !== undefined) {
     try {
       const forked = startFork(app.getSessionManager(), options);
@@ -294,8 +294,12 @@ async function startRepl(options: any): Promise<void> {
       return;
     }
   }
-  const repl = new InteractiveRepl(app, config.approvalMode, resumeId);
-  await repl.start();
+  try {
+    const repl = new InteractiveRepl(app, config.approvalMode, resumeId);
+    await repl.start();
+  } finally {
+    app.shutdown();
+  }
 }
 
 async function runDefault(options: any): Promise<void> {
@@ -577,7 +581,7 @@ program
     }
 
     if (!isJson && (config.provider || config.plannerProvider || config.coderProvider)) console.error(pc.dim(describeTarget(config)));
-    const app = new ApplicationCore(config);
+    const app = createAdmittedApplicationCore(config);
 
     if (options.forkSession !== undefined) {
       try {

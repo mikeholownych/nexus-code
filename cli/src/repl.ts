@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import pc from "picocolors";
 import { AutonomousAgent } from "./agent.js";
 import { withDurableSync } from "./core/durable_file.js";
-import { ApplicationCore } from "./core/app.js";
+import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { LocalLlmClient } from "./client.js";
 import { HarnessConfig, ApprovalMode } from "./types.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
@@ -151,7 +151,7 @@ export class InteractiveRepl {
       this.sessionManager = this.app.getSessionManager();
     } else {
       this.config = appOrConfig as HarnessConfig;
-      this.app = new ApplicationCore(this.config);
+      this.app = createAdmittedApplicationCore(this.config);
       this.agent = this.app.getAgent();
       this.sessionManager = this.app.getSessionManager();
     }
@@ -800,7 +800,7 @@ export class InteractiveRepl {
           console.log(pc.yellow(`\n⏹  Stop requested: no new work will be started.${waiting} (Ctrl-C again to terminate immediately)`));
         } else {
           console.log(pc.red("\nTerminating immediately."));
-          this.agent.shutdown();
+          this.app.shutdown();
           process.exit(130);
         }
       } else {
@@ -2124,7 +2124,7 @@ export class InteractiveRepl {
     };
 
     await promptLoop();
-    this.agent.shutdown();
+    this.app.shutdown();
     this.rl.close();
   }
 }

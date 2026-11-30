@@ -30,6 +30,9 @@ import { CandidateTracker, CandidateIdentity, ValidationReceipt } from "./candid
 import { CheckpointManager } from "../checkpoint.js";
 import { TurnResult, exitCodeForTurn, turnSucceeded, lifecycleStatusForTurn, failedTurnFromError } from "./turn.js";
 import { persistableEndpoint } from "./endpoint_identity.js";
+import { acquireActiveSessionLease, ActiveSessionLimitError, configuredMaxActiveSessions } from "./client_lease.js";
+import type { ResourceSlotLease } from "./shared_resource_admission.js";
+import * as os from "node:os";
 
 export interface RunTaskOptions {
   json?: boolean;
@@ -91,10 +94,13 @@ export class ApplicationCore extends EventEmitter {
   private sessionManager: SessionManager;
   private checkpointManager: CheckpointManager;
   private stateManager: DurableStateManager;
+  private readonly sessionLease?: ResourceSlotLease;
+  private isShutdown = false;
 
-  constructor(config: HarnessConfig, agent?: AutonomousAgent) {
+  constructor(config: HarnessConfig, agent?: AutonomousAgent, sessionLease?: ResourceSlotLease) {
     super();
     this.config = { ...config };
+    this.sessionLease = sessionLease;
     this.agent = agent || new AutonomousAgent(this.config, 0, undefined, { durable: true });
     this.stateManager = this.agent.getStateManager();
     this.sessionManager = new SessionManager(undefined, () => this.agent.getWorkspacePathIdentity());
@@ -520,6 +526,28 @@ export class ApplicationCore extends EventEmitter {
   }
 
   public shutdown(): void {
-    this.agent.shutdown();
+    if (this.isShutdown) return;
+    this.isShutdown = true;
+    try {
+      this.agent.shutdown();
+    } finally {
+      this.sessionLease?.release();
+    }
+  }
+}
+
+/** Construct a production application session under the shared per-home adapter cap. */
+export function createAdmittedApplicationCore(
+  config: HarnessConfig,
+  options: { homeDir?: string; maxActiveSessions?: number } = {},
+): ApplicationCore {
+  const limit = options.maxActiveSessions ?? configuredMaxActiveSessions();
+  const lease = acquireActiveSessionLease(options.homeDir ?? process.env.HOME ?? os.homedir(), limit);
+  if (!lease) throw new ActiveSessionLimitError(limit);
+  try {
+    return new ApplicationCore(config, undefined, lease);
+  } catch (error) {
+    lease.release();
+    throw error;
   }
 }

@@ -13,7 +13,7 @@ import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
 import { auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX } from "./core/agent_support.js";
 import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/compaction_record.js";
 import { isNexusDirPermissive } from "./doctor.js";
-import { ApplicationCore } from "./core/app.js";
+import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { redactForPersistence, redactPathForOutput, SensitivePersistenceError } from "./core/persistence_protection.js";
 import { TurnResult, failedTurnFromError, lifecycleStatusForTurn, summarizeTurn } from "./core/turn.js";
 import { getGitInfo } from "./git.js";
@@ -1663,7 +1663,7 @@ async function main(argv: string[]): Promise<void> {
   const options = program.opts();
   const config = await autoDetectModel(buildConfig(options), { resuming: Boolean(options.resume) });
   config.surface = "tui";
-  const app = new ApplicationCore(config);
+  const app = createAdmittedApplicationCore(config, { homeDir: home });
   let hub: SessionSocketServer | undefined;
   const server = new SidecarServer({
     app,
