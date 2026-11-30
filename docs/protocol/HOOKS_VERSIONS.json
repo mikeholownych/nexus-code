@@ -33,5 +33,10 @@
     "schema_version": 1,
     "schemaSha256": "7926183e70a70a3d159515f01644c11317d581d1fc3d7d97a3232b4d9e7f2f6e",
     "note": "Same version: the hooks file adds optional trusted_program_dirs for directories the operator explicitly trusts for project-hook interpreters. Only the operator-owned file supplies these directories; a project file cannot grant them. Existing files continue to use the fixed system directories, and no hook input or output changed."
+  },
+  {
+    "schema_version": 1,
+    "schemaSha256": "8b41186e6d16115a3c2097095d842b246a32f062270ca34051c534fd03ac3a2d",
+    "note": "Same version: HookInput names the already declared lifecycle event identities (PreVerify, PostVerify, PermissionRequest, SessionStart, SessionEnd, Stop, PreCompact). Additive input enum values; existing pre-tool and post-tool inputs are unchanged."
   }
 ]

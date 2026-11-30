@@ -25,6 +25,17 @@ export const HOOKS_SCHEMA_VERSION = 1;
 
 export const HOOK_EVENTS = ["pre-tool", "post-tool", "pre-verify", "post-verify", "permission-request", "session-start", "session-end", "stop", "pre-compact"] as const;
 export type HookEvent = (typeof HOOK_EVENTS)[number];
+const HOOK_EVENT_NAMES: Record<HookEvent, HookInput["hook_event_name"]> = {
+  "pre-tool": "PreToolUse",
+  "post-tool": "PostToolUse",
+  "pre-verify": "PreVerify",
+  "post-verify": "PostVerify",
+  "permission-request": "PermissionRequest",
+  "session-start": "SessionStart",
+  "session-end": "SessionEnd",
+  stop: "Stop",
+  "pre-compact": "PreCompact",
+};
 
 /** Events other tools have that this version does not run. Named so the message can say so instead of "unknown key". */
 const UNSUPPORTED_EVENTS = new Set<string>([]);
@@ -73,7 +84,7 @@ export interface HookInput {
   /** The workspace, absolute. */
   cwd: string;
   /** The event under the name other tools' hook scripts expect. */
-  hook_event_name: "PreToolUse" | "PostToolUse";
+  hook_event_name: "PreToolUse" | "PostToolUse" | "PreVerify" | "PostVerify" | "PermissionRequest" | "SessionStart" | "SessionEnd" | "Stop" | "PreCompact";
   nexus_event: HookEvent;
   permission_mode: "review" | "auto" | "read-only";
   /** The Nexus tool name (`run_command`, `write_file`, ...). */
@@ -143,6 +154,13 @@ export class HooksConfigError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "HooksConfigError";
+  }
+}
+
+export class HookLifecycleDeniedError extends Error {
+  constructor(event: HookEvent, reason: string) {
+    super(`${event} hook denied the lifecycle action: ${reason}`);
+    this.name = "HookLifecycleDeniedError";
   }
 }
 
@@ -812,6 +830,7 @@ export class HookRegistry {
   private readonly told = new Set<string>();
   /** Settles when the hook run before the next one has ended. */
   private last: Promise<unknown> = Promise.resolve();
+  private lifecycleCounter = 0;
   /** Calls that passed pre-tool admission and have not produced their receipt yet. */
   private readonly admitted = new Map<string, { toolName: string; args: Record<string, unknown>; step: number | undefined; sessionId: string; metadata: Record<string, any> }>();
 
@@ -1050,11 +1069,49 @@ export class HookRegistry {
       this.admitted.delete(callId);
       return { admitted: decision.admitted, ...(decision.reason ? { reason: decision.reason } : {}), ...(decision.denialReason ? { denialReason: decision.denialReason } : {}), runs: metadata.hookRuns ?? [] };
     }
+    if (event === "post-tool") {
+      const resolved = this.resolve();
+      if (resolved.invalid) return { admitted: false, reason: `[hooks] ${resolved.invalid}`, denialReason: "HOOKS_CONFIG_INVALID", runs: [] };
+      this.admitted.set(callId, { toolName, args, step: undefined, sessionId: this.options.sessionId(), metadata });
+      await this.postToolEmission({ invocationId: callId, status: response.success ? "COMPLETED" : "FAILED", success: response.success, output: response.output, ...(response.error === null ? {} : { error: response.error }) } as ExecutionReceipt);
+      return { admitted: true, runs: metadata.hookRuns ?? [] };
+    }
+    return this.runEvent(event, toolName, args, response, callId);
+  }
+
+  /** Runs a non-tool lifecycle event. A hook may refuse the pending action, but cannot approve any other gate. */
+  async runEvent(
+    event: HookEvent,
+    toolName: string,
+    args: Record<string, unknown>,
+    response?: NonNullable<HookInput["tool_response"]>,
+    invocationId = `hook-lifecycle-${++this.lifecycleCounter}`,
+  ): Promise<{ admitted: boolean; reason?: string; denialReason?: string; runs: HookRunSummary[] }> {
+    if (event === "pre-tool" || event === "post-tool") throw new Error(`${event} uses the execution-spine hook stages`);
     const resolved = this.resolve();
     if (resolved.invalid) return { admitted: false, reason: `[hooks] ${resolved.invalid}`, denialReason: "HOOKS_CONFIG_INVALID", runs: [] };
-    this.admitted.set(callId, { toolName, args, step: undefined, sessionId: this.options.sessionId(), metadata });
-    await this.postToolEmission({ invocationId: callId, status: response.success ? "COMPLETED" : "FAILED", success: response.success, output: response.output, ...(response.error === null ? {} : { error: response.error }) } as ExecutionReceipt);
-    return { admitted: true, runs: metadata.hookRuns ?? [] };
+    const hooks = resolved.sources.flatMap(({ source, file }) => hooksFor(file, event, toolName).map((hook) => ({ source, hook })));
+    const sessionId = this.options.sessionId();
+    const redact = this.options.redact ?? (<T>(value: T) => value);
+    const input: HookInput = {
+      session_id: sessionId,
+      cwd: this.options.workspace(),
+      hook_event_name: HOOK_EVENT_NAMES[event],
+      nexus_event: event,
+      permission_mode: this.options.permissionMode(),
+      tool_name: toolName,
+      tool_input: args,
+      ...(response ? { tool_response: redact({ ...response, output: response.output.slice(0, RESPONSE_OUTPUT_LIMIT) }) } : {}),
+    };
+    const budget = { leftMs: this.options.totalBudgetMs ?? HOOK_TOTAL_BUDGET_MS };
+    const runs: HookRunSummary[] = [];
+    for (const { source, hook } of hooks) {
+      const { summary, denialReason } = await this.runOne(event, source, hook, input, budget);
+      runs.push(summary);
+      this.options.record?.(undefined, invocationId, toolName, summary);
+      if (denialReason) return { admitted: false, reason: summary.reason, denialReason, runs };
+    }
+    return { admitted: true, runs };
   }
 
   /** The spine's context admission stage. It can only refuse: `{ admitted: true }` is "no hook objected". */

@@ -11,7 +11,7 @@ import { CapabilityRegistry, changesWorkspace, type EffectClass } from "./core/c
 import { fenceSuspected, scanForInjection } from "./core/injection_scanner.js";
 import { ApprovalPolicy, defaultApprovalPolicy, ApprovalMode } from "./core/approval_policy.js";
 import { ExecutionSpine, ExecutionReceipt } from "./core/spine.js";
-import { HookRegistry } from "./core/hooks.js";
+import { HookLifecycleDeniedError, HookRegistry, type HookEvent } from "./core/hooks.js";
 import { extensionCapability } from "./core/extension_capabilities.js";
 import { SkillActivationRegistry } from "./core/skill_activation.js";
 import { AuthorityAdmissionEngine } from "./core/authority.js";
@@ -304,6 +304,10 @@ export class AutonomousAgent {
   private readonly toolRegistry: ToolRegistry;
   public readonly authorityEngine: AuthorityAdmissionEngine;
   public readonly spine: ExecutionSpine;
+  private commandHooks!: HookRegistry;
+  private sessionStarted = false;
+  private sessionEnding = false;
+  private pendingLifecycleHooks: Promise<unknown>[] = [];
   public readonly candidateTracker: CandidateTracker;
   public readonly stateManager: DurableStateManager;
   private primaryWorkspacePathIdentity: WorkspacePath;
@@ -627,6 +631,7 @@ export class AutonomousAgent {
       redact: (value) => InformationFlowBoundary.getGlobalInstance().redactForTelemetry(value),
       policy: () => this.bridge.getSecurityManager().getEffectivePolicy(),
     });
+    this.commandHooks = commandHooks;
     this.spine.setHook("contextAdmission", commandHooks.preToolAdmission);
     this.spine.setHook("evidenceEmission", commandHooks.postToolEmission);
     if (depth === 0 || this.role === "implementer" || this.role === "tester") {
@@ -652,6 +657,17 @@ export class AutonomousAgent {
   /** The current in-memory verifier baseline, if one is captured. */
   public getChangeBaseline(): ChangeBaseline | undefined {
     return this.changeBaseline ?? undefined;
+  }
+
+  /** Dispatches a declared lifecycle event through the same trusted hook registry as tool calls. */
+  public dispatchLifecycleEvent(
+    event: Exclude<HookEvent, "pre-tool" | "post-tool">,
+    toolName: string,
+    args: Record<string, unknown>,
+    response?: { success: boolean; output: string; error: string | null },
+    invocationId?: string,
+  ): Promise<{ admitted: boolean; reason?: string; denialReason?: string; runs: import("./core/hooks.js").HookRunSummary[] }> {
+    return this.commandHooks.runEvent(event, toolName, args, response, invocationId);
   }
 
   /**
@@ -1347,6 +1363,10 @@ export class AutonomousAgent {
   }
 
   public shutdown(): void {
+    if (!this.sessionEnding) {
+      this.sessionEnding = true;
+      this.pendingLifecycleHooks.push(this.dispatchLifecycleEvent("session-end", "session", { task_id: this.currentTaskId }));
+    }
     this.pluginManager.shutdown();
     this.bridge.shutdown();
     this.skillManager.stopWatcher();
@@ -3322,7 +3342,7 @@ export class AutonomousAgent {
     // The compacted conversation becomes the conversation only once committed (archive first, then records).
     const compacted = this.messages;
     this.messages = original;
-    this.commitCompaction(original, compacted, { trigger: "auto", step, beforeTokens: pending.beforeTokens, afterTokens: pending.afterTokens, pressureOnly: pending.pressureOnly });
+    await this.commitCompaction(original, compacted, { trigger: "auto", step, beforeTokens: pending.beforeTokens, afterTokens: pending.afterTokens, pressureOnly: pending.pressureOnly });
   }
 
   /**
@@ -3678,11 +3698,15 @@ export class AutonomousAgent {
    * exactly what was and was not written; nothing is reported as durable unless every write succeeded.
    * In-turn subagents are not durable units (their parent is): their compactions are applied in memory only.
    */
-  private commitCompaction(
+  private async commitCompaction(
     original: ChatMessage[],
     compacted: ChatMessage[],
     meta: { trigger: "auto" | "manual" | "manual_llm"; step: number; beforeTokens: number; afterTokens: number; pressureOnly: boolean; summary?: string },
-  ): CompactionOutcome {
+  ): Promise<CompactionOutcome> {
+    const preCompact = await this.dispatchLifecycleEvent("pre-compact", "session", {
+      trigger: meta.trigger, step: meta.step, before_tokens: meta.beforeTokens, after_tokens: meta.afterTokens,
+    });
+    if (!preCompact.admitted) throw new HookLifecycleDeniedError("pre-compact", preCompact.reason ?? preCompact.denialReason ?? "denied");
     const trace = this.activeCompactionTrace;
     const span = trace?.span ?? this.safeStartTraceSpan("nexus.context.compaction", {
       "nexus.compaction.trigger": meta.trigger,
@@ -3954,7 +3978,7 @@ export class AutonomousAgent {
     const beforeTokens = calculateContextBudget(this.requestMessages(original), this.getEffectiveTools(), limit).totalActiveTokens;
     const afterTokens = calculateContextBudget(this.requestMessages(compacted), this.getEffectiveTools(), limit).totalActiveTokens;
     try {
-      const outcome = this.commitCompaction(original, compacted, { trigger: useLlm ? "manual_llm" : "manual", step, beforeTokens, afterTokens, pressureOnly: false, summary: summaryText.trim() });
+      const outcome = await this.commitCompaction(original, compacted, { trigger: useLlm ? "manual_llm" : "manual", step, beforeTokens, afterTokens, pressureOnly: false, summary: summaryText.trim() });
       return { ok: true, durable: outcome.durable, message: `Compacted context: distilled ${discarded.length} messages, ${this.messages.length} active messages in memory. ${outcome.message}${llmNote}`, outcome };
     } catch (err) {
       if (!(err instanceof CompactionCommitError)) throw err;
@@ -4239,6 +4263,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     const turn = this.activeTurn;
     if (!turn || turn.cancelRequestedAt) return false;
     turn.cancelRequestedAt = new Date().toISOString();
+    this.pendingLifecycleHooks.push(this.dispatchLifecycleEvent("stop", "session", { reason, phase: turn.phase, step: turn.step }));
     if (turn.phase === "tool") turn.toolInFlightAtCancel = turn.currentTool;
     turn.controller.abort(new Error(`turn cancelled: ${reason}`));
     void this.bridge.endBackground().catch(() => 0);

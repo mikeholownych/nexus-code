@@ -25,6 +25,7 @@ import { DEFAULT_REPEATED_CALL_HARD, DEFAULT_REPEATED_CALL_SOFT, judgeRepeatedCa
 import pc from "picocolors";
 import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldVoluminousOutput, stepPosition, triggerNotification } from "./agent_support.js";
 import type { AutonomousAgent } from "../agent.js";
+import { HookLifecycleDeniedError } from "./hooks.js";
 
 class InferenceSubmissionBudgetExhausted extends Error {}
 class InferenceSubmissionPersistenceFailed extends Error {}
@@ -93,6 +94,11 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   }
   if (!this.config.worktree) this.assertNamedBindingCurrent();
   if (this.activeTurn) throw new Error("A turn is already active; wait for it to finish or cancel it.");
+  if (!this.sessionStarted) {
+    const lifecycle = await this.dispatchLifecycleEvent("session-start", "session", { task_id: this.currentTaskId, resume: Boolean(options?.resume) });
+    if (!lifecycle.admitted) throw new Error(`Session start hook denied the turn: ${lifecycle.reason ?? lifecycle.denialReason ?? "denied"}`);
+    this.sessionStarted = true;
+  }
   const authoritativeVerifier = this.config.authoritativeVerifierCommand?.trim();
   if (authoritativeVerifier && this.changeBaseline === undefined) {
     // Capture workspace-resolved operator verifier files before plugins or the model can change them.
@@ -924,14 +930,15 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
               : this.compactionCandidate(original, 0, 0);
             for (const key of accepted.removedObservations) this.turnRemovedObservations.add(key);
             try {
-              this.commitCompaction(original, accepted.messages, {
+              await this.commitCompaction(original, accepted.messages, {
                 trigger: "auto",
                 step: currentStep,
                 beforeTokens: this.scaledBudget(original, this.contextLimit()).totalActiveTokens,
                 afterTokens: this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens,
                 pressureOnly: false,
               });
-            } catch {
+            } catch (error) {
+              if (error instanceof HookLifecycleDeniedError) throw error;
               this.messages = accepted.messages;
             }
             this.ui.stopSpinner(false, "Provider rejected request for capacity; compacted context and retrying once at reduced budget...");
