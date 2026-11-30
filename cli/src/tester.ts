@@ -688,7 +688,9 @@ export function runCancellableVerifierShell(
   command: string,
   options: Parameters<typeof runProbeProcess>[2] & { env: NodeJS.ProcessEnv },
 ) {
-  return runProbeProcess("bash", ["-c", command], options);
+  // Keep verifier text out of process arguments. Bash still evaluates the configured script, but it is not
+  // interpolated into a command line alongside environment-derived paths or other arguments.
+  return runProbeProcess("bash", ["-s"], { ...options, stdinScript: command });
 }
 
 /**
