@@ -6,6 +6,8 @@ import * as path from "node:path";
 import { HarnessOrchestrator } from "../src/core/harness/orchestrator.js";
 import { beginCurrentInferenceSubmission } from "../src/core/inference_admission.js";
 import { HarnessStore } from "../src/core/harness/store.js";
+import { judgeRubric } from "../src/core/harness/rubric_judge.js";
+import type { ProbeResult } from "../src/core/harness/types.js";
 
 test("task suite references, thresholds, and model rubric scores reach the report as advisory evidence", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-rubric-"));
@@ -27,12 +29,20 @@ test("task suite references, thresholds, and model rubric scores reach the repor
   const store = new HarnessStore({ rootDir: path.join(root, "state") });
   const orchestrator = new HarnessOrchestrator(store);
   const run = await orchestrator.init({ taskSuitePath: suite, basePath: base, store, maxTokens: 7 });
+  let citedProbeIds: string[] = [];
   const result = await orchestrator.run(run.id, { store, mock: true, rubricRequest: async (contract, input) => {
     assert.match(contract, /advisory/);
     assert.equal(beginCurrentInferenceSubmission(3, 10).outputTokenLimit, 4);
     assert.equal(store.loadRun(run.id).actualUsage.tokenReservations, 7);
-    assert.equal(JSON.parse(input).rubric, "Rate the supplied artifact evidence.");
-    return { baseline: 1, candidate: 3 };
+    const parsed = JSON.parse(input);
+    assert.equal(parsed.rubric, "Rate the supplied artifact evidence.");
+    citedProbeIds = [parsed.baseline.id, parsed.candidate.id];
+    return {
+      baseline: 1,
+      candidate: 3,
+      rationale: "Candidate met the artifact criterion with fewer tool errors.",
+      evidenceIds: citedProbeIds,
+    };
   } });
   assert.equal(result.status, "COMPLETED");
   const report = store.loadReport(run.id);
@@ -58,5 +68,65 @@ test("task suite references, thresholds, and model rubric scores reach the repor
   assert.equal(model.label, "advisory");
   assert.equal(model.verdict, "better");
   assert.deepEqual(model.evidenceIds, rubric.evidenceIds);
+  assert.match(model.advisoryReason ?? "", /Candidate met the artifact criterion/);
+  assert.deepEqual(model.evidenceIds, citedProbeIds);
+  assert.match(fs.readFileSync(store.reportMdPath(run.id), "utf8"), /Candidate met the artifact criterion/);
   assert.equal(report.changes.some((change) => change.recommendation === "apply"), false);
+});
+
+function probe(id: string, candidateId: string): ProbeResult {
+  return {
+    schemaVersion: 1,
+    id,
+    runId: "run-rubric-unit",
+    candidateId,
+    caseId: "case1",
+    status: "SUCCEEDED",
+    startedAt: "2026-01-01T00:00:00.000Z",
+    endedAt: "2026-01-01T00:00:01.000Z",
+    metrics: { wallClockMs: 10, tokens: 0, toolErrors: 0, verifierPass: null },
+    artifacts: {},
+    observations: ["artifact found"],
+  };
+}
+
+test("model rubric judgment requires a bounded rationale and citations to both supplied probes", async () => {
+  const baseline = probe("probe-baseline", "base");
+  const candidate = probe("probe-candidate", "candidate-1");
+  let sentInput: { baseline?: { id?: string }; candidate?: { id?: string } } | undefined;
+  const entry = await judgeRubric("Check the artifact.", baseline, candidate, async (contract, input) => {
+    assert.match(contract, /rationale/i);
+    sentInput = JSON.parse(input) as typeof sentInput;
+    return {
+      baseline: 1,
+      candidate: 3,
+      rationale: "The candidate produced the required artifact and had fewer tool errors.",
+      evidenceIds: [baseline.id, candidate.id],
+    };
+  }, new AbortController().signal);
+
+  assert.equal(sentInput?.baseline.id, baseline.id);
+  assert.equal(sentInput?.candidate.id, candidate.id);
+  assert.equal(entry.verdict, "better");
+  assert.match(entry.advisoryReason ?? "", /required artifact and had fewer tool errors/);
+  assert.deepEqual(entry.evidenceIds, [baseline.id, candidate.id]);
+});
+
+test("malformed or unsupported model rubric explanations yield unknown evidence", async () => {
+  const baseline = probe("probe-baseline", "base");
+  const candidate = probe("probe-candidate", "candidate-1");
+  const invalidResponses = [
+    { baseline: 1, candidate: 3, evidenceIds: [baseline.id, candidate.id] },
+    { baseline: 1, candidate: 3, rationale: "Score only.", evidenceIds: [baseline.id] },
+    { baseline: 1, candidate: 3, rationale: "Unsupported citation.", evidenceIds: [baseline.id, "probe-not-provided"] },
+    { baseline: 1, candidate: 3, rationale: "x".repeat(401), evidenceIds: [baseline.id, candidate.id] },
+  ];
+
+  for (const response of invalidResponses) {
+    const entry = await judgeRubric("Check the artifact.", baseline, candidate, async () => response, new AbortController().signal);
+    assert.equal(entry.verdict, "unknown");
+    assert.equal(entry.baseValue, null);
+    assert.equal(entry.candidateValue, null);
+    assert.equal(entry.confidence, 0);
+  }
 });

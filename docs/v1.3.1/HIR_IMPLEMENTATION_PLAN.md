@@ -55,7 +55,7 @@ Unverified/excluded: "10x better" marketing claim.
 
 Task cases may provide `expected.rubricCriteria` with a maximum for `wallClockMs` or `toolErrors`, such as `[{"metric":"toolErrors","maximum":0}]`. Reports compare measured base and candidate values against each threshold and cite both probes. These entries are advisory. `expected.rubricRef` identifies a rubric for operator review.
 
-To request a model judgment, add an `expected.rubricPrompt` of at most 800 characters to the task case and pass `--nexus-judge` to `nexus harness run` along with a probe adapter. REPL and TUI sessions can use `/harness run <id> --mock --nexus-judge` with their current Nexus connection. The judge receives a bounded, redacted summary of the paired probe evidence and has no tools. It returns two scores from 0 to 4, with missing or invalid scores recorded as unknown. The judge shares the run's time and inference budgets. Model judgments can contribute to review confidence. Deterministic evidence still governs promotion.
+To request a model judgment, add an `expected.rubricPrompt` of at most 800 characters to the task case and pass `--nexus-judge` to `nexus harness run` along with a probe adapter. REPL and TUI sessions can use `/harness run <id> --mock --nexus-judge` with their current Nexus connection. The judge receives a bounded, redacted summary of the paired probe evidence and has no tools. It must return two scores from 0 to 4, a rationale of at most 400 characters, and citations to both supplied probe IDs. Missing or invalid scores, rationale, or citations are recorded as unknown. The judge shares the run's time and inference budgets. Model judgments can contribute to review confidence. Deterministic evidence still governs promotion.
 
 ## 5. Architecture
 
