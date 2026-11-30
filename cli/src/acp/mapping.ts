@@ -133,7 +133,7 @@ export const TOOL_KINDS: Readonly<Record<string, AcpToolKind>> = {
   fetch_web: "fetch",
   search_web: "fetch",
   browser_navigate: "fetch",
-  browser_screenshot: "fetch",
+  browser_screenshot: "edit",
   browser_console_logs: "fetch",
   browser_click: "other",
   browser_type: "other",
