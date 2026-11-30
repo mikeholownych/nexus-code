@@ -1,6 +1,17 @@
 # v1.3.1 HIR and Release Gate Evidence (measured)
 
-Snapshot date: 2026-11-29 (UTC). Release branch: `release/v1.3.1`.
+Snapshot date: 2026-11-30 (UTC). Release branch: `release/v1.3.1`.
+
+## Release CI after HIR confidence and parallel-accounting follow-ups (measured 2026-11-30 00:04 UTC)
+
+- PR #969 (`fix(harness): calibrate score support to paired evidence`) merged at `2d0fe50846e0bb1acee34e74c008311b882d415c`. Its post-merge release CI [46322707817](https://github.com/mikeholownych/nexus-code/actions/runs/46322707817) and CodeQL [46322707858](https://github.com/mikeholownych/nexus-code/actions/runs/46322707858) completed successfully on that exact commit. CI passed all eight Node 22/24 shards, both test gates, and Linux packaging.
+- PR #970 (`fix(harness): account for completed parallel probes`) merged at `6bcc06d2d96fb6dfca47ed0aab8cac7bdd8905ba`. Its post-merge release CI [46324857997](https://github.com/mikeholownych/nexus-code/actions/runs/46324857997) and CodeQL [46324857953](https://github.com/mikeholownych/nexus-code/actions/runs/46324857953) completed successfully on that exact commit. CI passed all eight Node 22/24 shards, both test gates, and Linux packaging.
+- The release-branch CodeQL API still reports #86 (`cli/src/core/hook_runner.ts:139`) and #93 (`cli/src/core/harness/probe_process.ts:78`) open. No alert was dismissed. The default-branch scan still reports #69/#70/#78/#79/#81/#82/#83 open; the release branch has not been merged to `main`.
+
+## Bounded rubric explanation validation (measured 2026-11-30 00:04 UTC)
+
+- Run `hir_be09b0b8-3239-498b-8efc-9dd32e66e153` completed with two deterministic mock probes and one judgment from the configured local Nexus inference gateway, using an isolated HOME/state directory and private CA loaded before Node startup. No credentials or model rationale text were retained.
+- The resulting `behavioral_quality` judgment was advisory, verdict `same`, evidence support `0.35`, and rationale length 162 characters. Its two cited probe IDs both matched IDs in the completed run; the rationale met the 400-character bound. This validates the live response contract and citations, not empirical score calibration or promotion authority.
 
 ## Release CI after PR #968 (measured 2026-11-29 23:02 UTC)
 

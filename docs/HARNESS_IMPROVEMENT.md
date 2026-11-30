@@ -76,7 +76,7 @@ HIR stores durable state under `<state>/harness/` (default `~/.nexus/harness` or
 ## v1.3.1 hardening notes
 
 - Scorecards include confidence and cost/latency dimensions where evidence exists.
-- Advisory scorecard entries are explicitly labeled `advisory` and include `advisoryReason`; they are non-authoritative and must not be auto-promoted. Rubric references are recorded as advisory evidence only.
+- Advisory scorecard entries are explicitly labeled `advisory` and include `advisoryReason`; they are non-authoritative and must not be auto-promoted. Model rubric judgments require a bounded rationale and citations to both supplied probe IDs; malformed or unsupported explanations become unknown evidence. Rubric references are recorded as advisory evidence only.
 - Orchestrator enforces probe/wall-clock/token budgets and uses bounded parallel case probing (`maxConcurrentProbes`, capped). Round completion events record probe concurrency.
 - Library retrieval ranks by base/profile/tag/status/confidence/evidence recency and dedupes normalized statements.
 - Promotion reports include evidence-support summaries by deterministic/advisory source. Values are bounded 0–1 support scores, not empirically calibrated probabilities; missing confidence contributes zero support, and the report states that limitation explicitly.
