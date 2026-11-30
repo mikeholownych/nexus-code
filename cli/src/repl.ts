@@ -15,7 +15,7 @@ import { HarnessConfig, ApprovalMode } from "./types.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { isNexusDirPermissive } from "./doctor.js";
 import { sandboxPostureText } from "./sandbox_profile.js";
-import { sandboxNetworkEnabled } from "./sandbox.js";
+import { sandboxPostureInputFromConfig } from "./sandbox.js";
 import { surfaceFacts } from "./surface_facts.js";
 import { getGitInfo, scaffoldProjectRules, generateConventionalCommit, commitChanges, trustedGitArgs, workspaceStatus } from "./git.js";
 import { SessionManager, SessionData } from "./session.js";
@@ -401,7 +401,7 @@ export class InteractiveRepl {
     const facts = surfaceFacts(this.app, this.currentSessionId);
     const trusted = isWorkspaceTrusted(this.config.workspace, Boolean(this.config.readOnly));
     // SB-1: the one describer; the source is derived from the settings in force, never assumed to be managed policy.
-    const sandboxStatus = sandboxPostureText({ sandbox: this.config.sandbox, readOnly: this.config.approvalMode === "read-only", network: sandboxNetworkEnabled(), profile: this.config.sandboxProfile });
+    const sandboxStatus = sandboxPostureText(sandboxPostureInputFromConfig(this.config));
     const trustStatus = trusted ? "trusted" : "untrusted (nexus trust .)";
     console.log(pc.dim(`mode: ${facts.mode} · sandbox: ${sandboxStatus} · workspace: ${trustStatus}`));
 
