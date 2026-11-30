@@ -10,7 +10,9 @@ import { timeoutSecondsForTestFile } from "./test_file_timeout_policy.mjs";
 
 const files = process.argv.slice(2);
 const cwd = process.cwd();
-const defaultTimeoutSecs = Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS) > 0 ? Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS) : 300;
+const configuredTimeoutSecs = Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS);
+const hasExplicitTimeout = configuredTimeoutSecs > 0;
+const defaultTimeoutSecs = hasExplicitTimeout ? configuredTimeoutSecs : 300;
 const report = (message) => fs.writeSync(3, `${JSON.stringify(message)}\n`);
 
 const stream = run({ files, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx"] });
@@ -20,7 +22,7 @@ const lastLines = (text) => { tail = [...tail, ...String(text).split("\n").filte
 const watch = (file) => {
   clearTimeout(timer);
   tail = [];
-  const timeoutSecs = timeoutSecondsForTestFile(file, cwd, defaultTimeoutSecs);
+  const timeoutSecs = timeoutSecondsForTestFile(file, cwd, defaultTimeoutSecs, hasExplicitTimeout);
   timer = setTimeout(() => report({ timeout: file, timeoutSecs, tail }), timeoutSecs * 1000);
 };
 // The watchdog is armed by the first top-level event of each file. Node 24 emits one named after the file itself; Node 22
