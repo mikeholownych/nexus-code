@@ -10,6 +10,10 @@ import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { ChatMessage } from "../types.js";
 import { ensurePrivateDir } from "./durable_file.js";
+import { withStateStoreGuard } from "./state_store_guard.js";
+
+/** Hard per-task ceiling for the append-only durable conversation journal. */
+export const MAX_TASK_MESSAGE_LOG_BYTES = 512 * 1024 * 1024;
 
 export interface TaskMessageCursor {
   schemaVersion: 2;
@@ -32,6 +36,13 @@ export class TaskMessageLogError extends Error {
   constructor(public readonly kind: "corrupt" | "future", message: string, public readonly version?: number) {
     super(message);
     this.name = "TaskMessageLogError";
+  }
+}
+
+export class TaskMessageLogLimitError extends Error {
+  constructor() {
+    super(`task message history would exceed the ${MAX_TASK_MESSAGE_LOG_BYTES}-byte limit; the existing committed history was preserved`);
+    this.name = "TaskMessageLogLimitError";
   }
 }
 
@@ -239,6 +250,16 @@ function appendValidatedMessages(
   file: string, taskId: string, parent: TaskMessageCursor | null,
   previous: readonly ChatMessage[], messages: readonly ChatMessage[],
 ): TaskMessageCursor | null {
+  ensurePrivateDir(path.dirname(file));
+  // The capacity check and append are one transaction across processes. State-manager callers already hold this guard;
+  // its reentrant behavior keeps the same invariant for direct appenders as well.
+  return withStateStoreGuard(path.dirname(file), () => appendValidatedMessagesLocked(file, taskId, parent, previous, messages));
+}
+
+function appendValidatedMessagesLocked(
+  file: string, taskId: string, parent: TaskMessageCursor | null,
+  previous: readonly ChatMessage[], messages: readonly ChatMessage[],
+): TaskMessageCursor | null {
   let keep = 0;
   while (keep < previous.length && keep < messages.length && JSON.stringify(previous[keep]) === JSON.stringify(messages[keep])) keep++;
   if (keep === previous.length && keep === messages.length) return parent;
@@ -247,11 +268,14 @@ function appendValidatedMessages(
   parseDelta(bytes, taskId);
   // A leading newline separates this record from any torn, unpublished tail.
   const append = Buffer.concat([Buffer.from("\n"), bytes, Buffer.from("\n")]);
+  if (append.length > MAX_TASK_MESSAGE_LOG_BYTES) throw new TaskMessageLogLimitError();
   ensurePrivateDir(path.dirname(file));
   const existed = fs.existsSync(file);
   const fd = openRegular(file, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_APPEND);
   try {
-    const offset = fs.fstatSync(fd).size + 1;
+    const currentBytes = fs.fstatSync(fd).size;
+    if (currentBytes > MAX_TASK_MESSAGE_LOG_BYTES - append.length) throw new TaskMessageLogLimitError();
+    const offset = currentBytes + 1;
     if (fs.writeSync(fd, append, 0, append.length) !== append.length) throw new Error("Incomplete message-log append");
     fs.fsyncSync(fd);
     if (!existed) {
