@@ -67,7 +67,7 @@ function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
 export function runProbeProcess(
   executable: ProbeProcessExecutable,
   args: string[],
-  options: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; dockerContainerName?: string; maxCombinedOutputBytes?: number },
+  options: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; dockerContainerName?: string; maxCombinedOutputBytes?: number; stdinScript?: string },
 ): Promise<ProbeProcessResult> {
   if (options.signal?.aborted) {
     return Promise.resolve({ status: null, signal: null, timedOut: false, cancelled: true, stdout: "", stderr: "" });
@@ -85,7 +85,7 @@ export function runProbeProcess(
         cwd: options.cwd,
         detached: process.platform !== "win32",
         env: options.env ?? scrubProbeEnv(),
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [options.stdinScript === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         // The executable is an explicit allowlist and args stay an argv vector. Never ask Node to quote these values
         // into a shell command; callers that need bash -c opt into that interpreter as an explicit executable.
         shell: false,
@@ -93,6 +93,12 @@ export function runProbeProcess(
     } catch (error) {
       resolve({ status: null, signal: null, error: error instanceof Error ? error.message : String(error), timedOut: false, cancelled: false, stdout: "", stderr: "" });
       return;
+    }
+    if (options.stdinScript !== undefined && child.stdin) {
+      // Keep verifier source out of the process argv; it is an intentional shell script only for the explicit
+      // unsandboxed override, and bash reads it from stdin instead of interpreting an environment-derived argument.
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(options.stdinScript);
     }
 
     let outputTruncated = false;
