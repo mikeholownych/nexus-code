@@ -48,7 +48,23 @@ const SHORT_STOPWORDS = new Set("to of in on an at by is it be do as or if we my
 /** Longest operator text (characters) and number of distinct terms the ranker will look at. */
 export const MAX_QUERY_CHARS = 2_000;
 const MAX_QUERY_TERMS = 200;
+const MAX_SKILL_TRIGGER_CHARS = 256;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+/** A declared trigger is a literal sequence of Unicode words, never a pattern or executable expression. */
+function triggerWords(text: string): string[] {
+  return text.toLowerCase().normalize("NFKC").match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+function triggerMatches(text: string, trigger: string): boolean {
+  const haystack = triggerWords(text.slice(0, MAX_QUERY_CHARS));
+  const needle = triggerWords(trigger);
+  if (needle.length === 0 || needle.length > haystack.length) return false;
+  for (let start = 0; start <= haystack.length - needle.length; start++) {
+    if (needle.every((word, offset) => haystack[start + offset] === word)) return true;
+  }
+  return false;
+}
 /**
  * Lower-case word stems of `text`: Unicode letters and digits (accents folded: u-umlaut to u), short words and stop
  * words dropped, English plural/-ing/-ed folded. Runs of CJK text, which have no spaces, become character bigrams.
@@ -183,6 +199,8 @@ export interface Skill {
   description: string;
   path: string;
   content: string;
+  /** Optional literal phrase that makes this skill eligible for a per-request description note. */
+  trigger?: string;
   trusted?: boolean;
   isWorkspaceSkill?: boolean;
   /** Optional enforced allow-list (comma-separated tool names); informational until NEXUS_SKILL_CONSTRAINTS=1. */
@@ -321,6 +339,9 @@ export class SkillManager {
       const name = oneLine(metadata.name || "") || oneLine(fallbackName);
       if (!name) return;
       const description = metadata.description || "Specialized skill instructions";
+      const trigger = metadata.trigger;
+      // A present but unusable trigger must not silently turn the skill into an always-advertised skill.
+      if (trigger !== undefined && (!trigger.trim() || trigger.length > MAX_SKILL_TRIGGER_CHARS)) return;
 
       // Symlink / realpath supply-chain policy (WP-GS-07): optional warn or deny when the skill file
       // resolves outside HOME for global skills, or outside the workspace for workspace skills.
@@ -345,6 +366,7 @@ export class SkillManager {
         description,
         path: filePath,
         content: body.trim(),
+        ...(trigger === undefined ? {} : { trigger: trigger.trim() }),
         trusted: context.trusted,
         isWorkspaceSkill: context.isWorkspace,
         // Enforced only when NEXUS_SKILL_CONSTRAINTS=1; never expands session authority.
@@ -373,7 +395,8 @@ export class SkillManager {
   /**
    * Reads the top-level scalar keys of a SKILL.md YAML frontmatter block. `name` and `description` drive discovery;
    * `allowed-capabilities` / `denied-capabilities` are retained for optional enforcement (NEXUS_SKILL_CONSTRAINTS=1)
-   * and never expand session authority. Other keys (e.g. legacy `allowed-tools`) still have no effect.
+   * and never expand session authority. `trigger` is a bounded literal phrase used only for per-request matching.
+   * Other keys (e.g. legacy `allowed-tools`) still have no effect.
    * Supports plain, quoted, multi-line plain, and block (`|`, `>`, with `-`/`+` chomping) scalars; nested mappings
    * are skipped, never merged into the top level.
    */
@@ -437,10 +460,14 @@ export class SkillManager {
    * number of installed skills and that are within reach of the best match; an unrelated text returns nothing.
    */
   public findSkills(text: string, limit: number = MAX_SKILL_MATCHES): Skill[] {
+    if (limit <= 0) return [];
+    const triggered = this.listSkills()
+      .filter((skill) => skill.trigger !== undefined && triggerMatches(text, skill.trigger))
+      .sort((a, b) => a.name.localeCompare(b.name));
     const index = this.rankIndex();
-    if (!index) return [];
+    if (!index) return triggered.slice(0, limit);
     const query = new Set(tokenize(text.slice(0, MAX_QUERY_CHARS), (w) => index.shortNames.has(w)).slice(0, MAX_QUERY_TERMS));
-    if (query.size === 0) return [];
+    if (query.size === 0) return triggered.slice(0, limit);
     const { skills, docs, df, avg } = index;
     const N = docs.length;
     const scored = skills.map((skill, i) => {
@@ -460,19 +487,21 @@ export class SkillManager {
     const uniqueNameScore = (Math.log(1 + (N - 0.5) / 1.5) * 2 * (BM25_K1 + 1)) / (2 + BM25_K1);
     const threshold = Math.min(Math.max(0.5, Math.min(2, 0.35 * Math.log(N + 1))), uniqueNameScore);
     const best = Math.max(...scored.map((m) => m.score));
-    if (best < threshold) return [];
-    return scored
+    const ranked = best < threshold ? [] : scored
       .filter((m) => m.score >= threshold && m.score >= 0.4 * best)
       .sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name))
-      .slice(0, limit)
       .map((m) => m.skill);
+    const matched = new Set(triggered.map((skill) => skill.name));
+    return [...triggered, ...ranked.filter((skill) => !matched.has(skill.name))].slice(0, limit);
   }
 
   private rankCache?: { skills: Skill[]; docs: Array<{ tf: Map<string, number>; len: number }>; df: Map<string, number>; avg: number; shortNames: Set<string> };
   /** The term statistics of the trusted skills, built once per catalog (`refresh` drops it). */
   private rankIndex() {
     if (this.rankCache) return this.rankCache;
-    const skills = this.listSkills();
+    // Triggered skills are considered separately per request. Their presence must not affect the ranking statistics
+    // or automatic availability of skills whose prompt does not contain the declared phrase.
+    const skills = this.listSkills().filter((skill) => skill.trigger === undefined);
     if (skills.length === 0) return undefined;
     const df = new Map<string, number>();
     // Two-character words that occur in some skill's name: the only short words worth scoring.
@@ -504,7 +533,7 @@ export class SkillManager {
     // Workspace skills first: they are the most specific to the task and survive any cut.
     // Descriptions and source paths as one safe line each (template tokens, control markers and secrets removed), as in
     // the per-prompt note: they are untrusted text whether or not the skill is trusted. Names were sanitised at load.
-    const skills = this.listSkills()
+    const skills = this.listSkills().filter((skill) => skill.trigger === undefined)
       .sort((a, b) => Number(Boolean(b.isWorkspaceSkill)) - Number(Boolean(a.isWorkspaceSkill)))
       .map((s) => ({ ...s, description: oneLine(s.description), path: oneLine(s.path) }));
     if (skills.length === 0) {
