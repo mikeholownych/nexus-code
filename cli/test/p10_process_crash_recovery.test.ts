@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AutonomousAgent } from "../src/agent.js";
+import { KnowledgeGraph } from "../src/knowledge.js";
 import { makeRepo, startGateway } from "./helpers/fixtures.js";
 import { trackResource } from "./helpers/leak_guard.js";
 
@@ -550,4 +551,98 @@ test("a delete_file completed before process death remains unknown and is not au
     expectedAbsent: true,
     prompt: "Delete written.txt.",
   });
+});
+
+test("a manage_knowledge deletion completed before process death remains unknown and is not automatically replayed", { timeout: 60_000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-knowledge-crash-"));
+  const home = path.join(root, "home");
+  const repo = makeRepo({ "README.md": "base\n" });
+  const taskIdFile = path.join(root, "task-id.txt");
+  const endJournalReached = path.join(root, "end-journal-reached.txt");
+  const knowledgeFile = path.join(repo, ".nexus", "knowledge.json");
+  fs.mkdirSync(home, { recursive: true });
+  new KnowledgeGraph(repo, { trusted: true }).set("p10-crash-marker", "saved once", "rule");
+
+  const gateway = await startGateway((n) => n === 1
+    ? { kind: "tools", calls: [{ name: "manage_knowledge", args: { action: "delete", key: "p10-crash-marker" } }] }
+    : { kind: "text", content: "The interrupted knowledge deletion is accounted for; stop." });
+  const previousHome = process.env.HOME;
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  const previousTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const childScript = `
+    import fs from "node:fs";
+    import { AutonomousAgent } from "./src/agent.ts";
+    const agent = new AutonomousAgent({ endpoint: process.env.TEST_GATEWAY, model: "m", maxSteps: 4, temperature: 0, workspace: process.env.TEST_WORKSPACE, shell: "bash", approvalMode: "auto", fullAccess: true }, 1, undefined, { durable: true });
+    agent.ui = new Proxy({}, { get: () => () => {} });
+    const state = agent.getStateManager();
+    state.recordOperationEnd = () => {
+      fs.writeFileSync(process.env.TEST_END_JOURNAL_REACHED, "manage_knowledge delete already returned");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    };
+    fs.writeFileSync(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
+    await agent.runTurn("Delete the existing p10-crash-marker entry from the persistent project knowledge store.");
+    process.exit(0);
+  `;
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", childScript], {
+    cwd: cliRoot,
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      XDG_CONFIG_HOME: path.join(home, ".config"),
+      NEXUS_TRUST_WORKSPACE: "1",
+      TEST_GATEWAY: gateway.url,
+      TEST_WORKSPACE: repo,
+      TEST_TASK_ID_FILE: taskIdFile,
+      TEST_END_JOURNAL_REACHED: endJournalReached,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  trackResource("child process", `knowledge crash fixture agent pid ${child.pid}`, () => child.exitCode === null && child.signalCode === null, () => child.kill("SIGKILL"));
+  let childOutput = "";
+  child.stdout?.on("data", (chunk) => { childOutput += String(chunk); });
+  child.stderr?.on("data", (chunk) => { childOutput += String(chunk); });
+  const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  let resumed: AutonomousAgent | undefined;
+
+  try {
+    await waitFor("the durable task id", () => fs.existsSync(taskIdFile));
+    await waitFor("the knowledge deletion and blocked operation-end journal", () => fs.existsSync(endJournalReached));
+    assert.ok(fs.existsSync(knowledgeFile), `knowledge graph disappeared; child output: ${childOutput}`);
+    const knowledgeBeforeCrash = fs.readFileSync(knowledgeFile);
+    const graphBeforeCrash = JSON.parse(knowledgeBeforeCrash.toString("utf8"));
+    assert.equal(graphBeforeCrash.entries.some((entry: any) => entry.key === "p10-crash-marker"), false, "the persistent entry was deleted before the crash");
+
+    child.kill("SIGKILL");
+    const killed = await childExit;
+    assert.equal(killed.signal, "SIGKILL", `child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
+
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+    process.env.NEXUS_TRUST_WORKSPACE = "1";
+    resumed = new AutonomousAgent({ endpoint: gateway.url, model: "m", maxSteps: 4, temperature: 0, workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true } as any, 1, undefined, { durable: true });
+    resumed.ui = new Proxy({}, { get: () => () => {} });
+    const taskId = fs.readFileSync(taskIdFile, "utf8").trim();
+    const recovery = await resumed.recoverFromTaskState(taskId);
+    assert.equal(recovery.interrupted, true, "restart identifies the operation whose end record was not persisted");
+    await resumed.runTurn("Continue.", undefined, { resume: true });
+
+    assert.deepEqual(fs.readFileSync(knowledgeFile), knowledgeBeforeCrash, "resume must not rewrite the knowledge graph or replay the deletion");
+    const toolResults = gateway.requests.flatMap((request: any) => request.messages ?? [])
+      .filter((message: any) => message.role === "tool")
+      .map((message: any) => String(message.content));
+    assert.equal(toolResults.length, 1, `the interrupted knowledge deletion has one result and was not automatically dispatched again: ${JSON.stringify(toolResults)}`);
+    assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    resumed?.shutdown();
+    await gateway.close();
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
+    if (previousTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = previousTrust;
+  }
 });
