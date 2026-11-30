@@ -196,8 +196,8 @@ test("shell-string call sites stay in verifier helpers and constant-command site
     }
   };
   walk(src);
-  assert.deepEqual([...sites.entries()].sort(), [["ceri/runner.ts", 2], ["clipboard.ts", 1], ["tester.ts", 2]]);
-  assert.equal((fs.readFileSync(path.join(src, "tester.ts"), "utf-8").match(/"-c", command/g) ?? []).length, 2);
+  assert.deepEqual([...sites.entries()].sort(), [["ceri/runner.ts", 2], ["clipboard.ts", 1], ["tester.ts", 1]]);
+  assert.equal((fs.readFileSync(path.join(src, "tester.ts"), "utf-8").match(/"-c", command/g) ?? []).length, 1);
   const runner = fs.readFileSync(path.join(src, "ceri/runner.ts"), "utf-8");
   for (const m of runner.matchAll(/execSync\(([^,)]*)/g)) assert.match(m[1], /^"[^"$`]*"$/, "ceri/runner.ts execSync takes a constant string");
 });
