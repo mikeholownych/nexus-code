@@ -30,7 +30,7 @@ work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/nexus-bubblewrap.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 archive="$work/bubblewrap-0.13.1.tar.xz"
 
-curl --fail --location --silent --show-error --retry 3 "$SOURCE_URL" -o "$archive"
+curl --fail --location --silent --show-error --retry 3 --retry-all-errors "$SOURCE_URL" -o "$archive"
 printf '%s  %s\n' "$SOURCE_SHA256" "$archive" | sha256sum --check --status
 tar -xJf "$archive" -C "$work"
 meson setup "$work/build" "$work/bubblewrap-0.13.1" \
