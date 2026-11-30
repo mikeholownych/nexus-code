@@ -52,6 +52,19 @@ test("probe process keeps shell metacharacters in argv literal", async (t) => {
   assert.equal(fs.existsSync(marker), false);
 });
 
+test("probe process sends explicitly approved verifier scripts over stdin", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-script-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = "printf '%s' 'literal; $HOME'";
+  const result = await runProbeProcess("bash", ["-s"], {
+    cwd: root,
+    timeoutMs: 2_000,
+    stdinScript: script,
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "literal; $HOME");
+});
+
 test("probe process does not resolve an allowlisted executable through caller PATH", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-path-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -58,13 +58,14 @@ export class RealProbeAdapter implements ProbeAdapter {
         const probeId = `hprobe_${randomUUID()}`;
         const containerName = useSandbox && sandboxed.engine === "docker" ? `nexus-hir-${probeId.slice(-24)}` : undefined;
         const executable = useSandbox ? (sandboxed.engine === "bwrap" ? "bwrap" : "docker") : "bash";
-        const args = useSandbox ? sandboxed.argv!.slice(1) : ["-lc", cmd];
+        const args = useSandbox ? sandboxed.argv!.slice(1) : ["-s"];
         if (containerName && args[0] === "run") args.splice(1, 0, "--name", containerName);
         const r = await runProbeProcess(executable, args, {
           cwd: candidateWork,
           timeoutMs: input.timeoutMs,
           signal: input.signal,
           env: scrubProbeEnv(),
+          ...(!useSandbox ? { stdinScript: cmd } : {}),
           ...(containerName ? { dockerContainerName: containerName } : {}),
         });
         stdout = r.stdout;
