@@ -32,8 +32,11 @@ Frontmatter:
 | Key | Effect |
 |---|---|
 | `name`, `description` | Discovery, ranking, catalog (always) |
+| `trigger` | Optional literal phrase, up to 256 characters. A skill with this key is omitted from the always-on catalog and ordinary ranking; when the user's request contains the phrase as contiguous words (case-insensitive, Unicode-normalized, punctuation-separated), its description appears in that request's skill note. This is a phrase match, not a regex. |
 | `allowed-capabilities`, `denied-capabilities` | Optional tool-name lists; **enforced only when** `NEXUS_SKILL_CONSTRAINTS=1`, and only as an **intersection** with session authority (never expands it) |
 | `allowed-tools` and other keys | Ignored (no grant) |
+
+A trigger advertises a skill for the matching request; it does not silently activate the skill or include its instruction body. The agent must still call `activate_skill`, so the existing workspace trust, optional qualification, confirmation, integrity, and tool-authority checks apply. A blank or overlong `trigger` makes that skill unavailable rather than turning it into an always-on skill.
 
 Every tool call still goes through Nexus's normal approval, filesystem and execution policy. Optional: `NEXUS_SKILL_INTEGRITY=live` blocks tools if the skill file changes after activation; `NEXUS_SKILL_CONFIRM_WORKSPACE=1` asks before activating a workspace skill in review/auto; `NEXUS_SKILL_SYMLINK_POLICY=warn|deny` for realpath-outside-root.
 
