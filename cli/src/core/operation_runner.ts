@@ -6,6 +6,7 @@
 import { credentialStorageHome, operatorSetting, storedCredentialFor } from "../client.js";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { HarnessConfig } from "../types.js";
 import { realRecoveryClock, type RecoveryClock } from "./provider_recovery.js";
@@ -29,7 +30,7 @@ import { OperationLockedError, type OperationStore } from "./operation_runner_pe
 import { STALE_PAUSE_PREFIX, clearDriver, liveForeignDriver, stampDriver, staleDriver } from "./driver_identity.js";
 import type { BoundaryRules } from "./boundary_rules.js";
 import { MAX_CONCURRENT_UNITS, MAX_OPERATION_ACTIVE_MS } from "./operation_schema.js";
-import { SharedResourceAdmission, type ResourceSlotLease } from "./shared_resource_admission.js";
+import { SharedResourceAdmission, type ExecutionResourceVector, type ResourceSlotLease } from "./shared_resource_admission.js";
 import { collectOperationUsage } from "./operation_usage.js";
 import {
   activateInferenceSubmissionAdmissionScope,
@@ -148,6 +149,28 @@ function sharedOperationMaximum(): number {
   return value;
 }
 
+/** Operator-owned host-wide ceiling for estimated execution resources across active operation units. */
+function sharedExecutionResourceCapacity(): ExecutionResourceVector {
+  const constrainedMemory = typeof process.constrainedMemory === "function" ? process.constrainedMemory() : 0;
+  const defaults = {
+    cpuMilli: os.availableParallelism() * 1_000,
+    // Some Node builds use an unsigned-64 sentinel to mean "no known limit"; it is not a usable JS safe integer.
+    memoryBytes: Number.isSafeInteger(constrainedMemory) && constrainedMemory > 0 ? constrainedMemory : os.totalmem(),
+  };
+  const parse = (key: string, fallback: number): number => {
+    const raw = operatorSetting(key);
+    if (raw === undefined) return fallback;
+    if (!/^\d+$/.test(raw)) throw new Error(`Invalid ${key}='${raw}': expected a positive safe integer.`);
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid ${key}='${raw}': expected a positive safe integer.`);
+    return value;
+  };
+  return {
+    cpuMilli: parse("NEXUS_MAX_SHARED_OPERATION_CPU_MILLI", defaults.cpuMilli),
+    memoryBytes: parse("NEXUS_MAX_SHARED_OPERATION_MEMORY_BYTES", defaults.memoryBytes),
+  };
+}
+
 /** PA-2: how many verifiers held on the merged tree, for the operator's event line. */
 function mergedChecksNote(checks: readonly MergedCheck[] | undefined): string {
   return checks?.length ? ` (${checks.length} merged-tree ${checks.length === 1 ? "check" : "checks"} passed)` : "";
@@ -160,6 +183,7 @@ export class OperationRunner {
   private readonly revalidator: OperationRevalidator;
   private readonly resourceAdmission: SharedResourceAdmission;
   private readonly sharedOperationCapacity: number;
+  private readonly sharedExecutionCapacity: ExecutionResourceVector;
   private readonly git: OperationGit | undefined;
   /** One merge at a time: all units share the operation's integration worktree. */
   private integrationChain: Promise<void> = Promise.resolve();
@@ -174,6 +198,7 @@ export class OperationRunner {
   ) {
     this.clock = opts.clock ?? realRecoveryClock;
     this.sharedOperationCapacity = sharedOperationMaximum();
+    this.sharedExecutionCapacity = sharedExecutionResourceCapacity();
     this.resourceAdmission = opts.resourceAdmission ?? new SharedResourceAdmission(
       path.join(credentialStorageHome(), ".local/state/nexus/resource-admission"),
       { operatorMaxUnits: sharedResourceMaximum() },
@@ -458,19 +483,36 @@ export class OperationRunner {
               operationCapacityBusy = true;
               continue;
             }
-            let resourceLease: ResourceSlotLease | null;
+            let executionLease: ResourceSlotLease | null;
             try {
-              resourceLease = this.resourceAdmission.acquire(assignment.resource);
+              executionLease = this.resourceAdmission.acquireExecutionResources(
+                assignment.unit.executionResources ?? this.sharedExecutionCapacity,
+                this.sharedExecutionCapacity,
+              );
             } catch (error) {
               operationLease.release();
               throw error;
             }
+            if (!executionLease) {
+              operationLease.release();
+              operationCapacityBusy = true;
+              continue;
+            }
+            let resourceLease: ResourceSlotLease | null;
+            try {
+              resourceLease = this.resourceAdmission.acquire(assignment.resource);
+            } catch (error) {
+              executionLease.release();
+              operationLease.release();
+              throw error;
+            }
             if (!resourceLease) {
+              executionLease.release();
               operationLease.release();
               continue;
             }
-            // Release the provider-specific lock first, the reverse of acquisition, then return the aggregate slot.
-            leases.push(resourceLease, operationLease);
+            // Release provider admission, weighted execution resources, then the aggregate unit slot.
+            leases.push(resourceLease, executionLease, operationLease);
             admitted.push(assignment);
           }
         } catch (error) {
@@ -487,7 +529,7 @@ export class OperationRunner {
             kind: "wait",
             wakeAt,
             reason: operationCapacityBusy
-              ? "shared operation or inference-resource capacity is reserved by another operation"
+              ? "shared operation, CPU/memory, or inference-resource capacity is reserved by another operation"
               : "shared inference-resource capacity is reserved by another operation",
             parked: ready.map((assignment) => assignment.unit.id),
           });
