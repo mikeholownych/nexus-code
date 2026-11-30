@@ -94,7 +94,7 @@ What holds:
 
 What does not hold: a command the agent runs **without `--sandbox`** runs with the operator's rights and can rewrite goal state, including caps, stall counts and driver identity, and can run `nexus operation budget`. Any other process running as the same user outside the sandbox can do the same. Use `--sandbox` for untrusted work. No signature scheme is added.
 
-A record naming another live process as its driver is refused by `driveOperation` even when its lock file is gone; a zombie driver counts as gone. Unattended job and loop resumes override the stale pause (issue #807); `/goal resume` does not.
+A record naming another live process as its driver is refused by `driveOperation` even when its lock file is gone; a zombie driver counts as gone. If an unattended job or loop resume finds a stale driver, `driveOperation` preserves the pause and returns an `INTERRUPTED` operator decision before the prepare hook can run. PR #851 fixes issue #807; the regression tests verify that neither job nor loop preparation runs until an explicit operator decision resumes the operation. `/goal resume` remains an explicit operator path.
 
 ## Reference coding
 
