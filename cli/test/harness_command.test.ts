@@ -33,9 +33,21 @@ describe("/harness slash command", () => {
       const invalid = await executeHarnessSlashCommand(`init --task-suite ${suite} --base ${base} --max-tokens --mock`, {} as any, new AbortController().signal);
       assert.equal(invalid.success, false);
       assert.match(invalid.output, /--max-tokens requires a positive integer/);
-      const judge = t.mock.method(LocalLlmClient.prototype, "chatCompletion", async () => ({
-        role: "assistant", content: '{"baseline":2,"candidate":3}',
-      }));
+      const judge = t.mock.method(LocalLlmClient.prototype, "chatCompletion", async (messages) => {
+        const input = JSON.parse(messages[1]?.content ?? "{}");
+        assert.equal(input.rubric, "Rate the artifact evidence.");
+        assert.equal(typeof input.baseline?.id, "string");
+        assert.equal(typeof input.candidate?.id, "string");
+        return {
+          role: "assistant",
+          content: JSON.stringify({
+            baseline: 2,
+            candidate: 3,
+            rationale: "The candidate probe provides stronger artifact evidence.",
+            evidenceIds: [input.baseline.id, input.candidate.id],
+          }),
+        };
+      });
       const config = { workspace: base, model: "fixture", endpoint: "http://127.0.0.1:1/v1" } as any;
       const ran = await executeHarnessSlashCommand(`run ${run.id} --mock --nexus-judge`, config, new AbortController().signal);
       assert.equal(judge.mock.calls.length, 1);
