@@ -1,10 +1,9 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ensurePrivateDir } from "../durable_file.js";
 import { wrapSandboxedCommand } from "../../sandbox.js";
-import { prepareSandboxedProbeCommand, runProbeProcess, scrubProbeEnv } from "./probe_process.js";
+import { prepareSandboxedProbeCommand, PROBE_TEMP_ROOT, runProbeProcess, scrubProbeEnv } from "./probe_process.js";
 import { copyProbeTree } from "./probe_tree.js";
 import { writeProbeArtifacts } from "./probe_artifacts.js";
 import type { ProbeResult } from "./types.js";
@@ -43,7 +42,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
     const deadline = AbortSignal.timeout(input.timeoutMs);
     const probeSignal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
     const startedAt = new Date().toISOString();
-    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hir-nexus-probe-"));
+    const tempRoot = fs.mkdtempSync(path.join(PROBE_TEMP_ROOT, "hir-nexus-probe-"));
     const candidateWork = path.join(tempRoot, "work");
     try {
       copyProbeTree(input.candidatePath, candidateWork);

@@ -10,7 +10,9 @@ const PROBE_PATH = process.platform === "win32"
   : process.platform === "darwin"
     ? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin"
     : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const PROBE_TEMP = process.platform === "win32" ? "C:\\Windows\\Temp" : "/tmp";
+// Do not use os.tmpdir() for probe workspaces: its result follows TMPDIR/TMP/TEMP from the
+// parent environment and would make the verifier process working directory environment-controlled.
+export const PROBE_TEMP_ROOT = process.platform === "win32" ? "C:\\Windows\\Temp" : "/tmp";
 
 export type ProbeProcessExecutable = "bash" | "bwrap" | "docker" | "node";
 
@@ -45,7 +47,7 @@ function resolveProbeProcessExecutable(executable: ProbeProcessExecutable): stri
   }
 }
 
-export function scrubProbeEnv(source: NodeJS.ProcessEnv = process.env, privateTemp = PROBE_TEMP): NodeJS.ProcessEnv {
+export function scrubProbeEnv(source: NodeJS.ProcessEnv = process.env, privateTemp = PROBE_TEMP_ROOT): NodeJS.ProcessEnv {
   // Never inherit executable or filesystem search locations from the operator's environment. These values affect
   // how a verifier shell resolves commands and files, including when the owner explicitly allows unsandboxed probes.
   const allow = new Set(["LANG", "LC_ALL", "TERM", "NODE_ENV"]);
@@ -86,12 +88,17 @@ export interface ProbeProcessResult {
 function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform === "win32") {
     if (signal === "SIGKILL" && child.pid !== undefined) {
-      const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        timeout: 1_000,
-        env: { PATH: process.env.PATH },
-      });
-      if (!result.error && result.status === 0) return;
+      const taskkill = trustedSystemTool("taskkill");
+      if (taskkill) {
+        const result = spawnSync(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore",
+          timeout: 1_000,
+          windowsHide: true,
+          env: { SystemRoot: "C:\\Windows" },
+          shell: false,
+        });
+        if (!result.error && result.status === 0) return;
+      }
     }
     child.kill(signal);
     return;
@@ -127,7 +134,7 @@ export function runProbeProcess(
       return;
     }
     try {
-      privateTemp = fs.mkdtempSync(path.join(PROBE_TEMP, "nexus-probe-env-"));
+      privateTemp = fs.mkdtempSync(path.join(PROBE_TEMP_ROOT, "nexus-probe-env-"));
       child = spawn(resolvedExecutable, args, {
         cwd: options.cwd,
         detached: process.platform !== "win32",
@@ -199,7 +206,7 @@ export function runProbeProcess(
         // Killing the Docker CLI does not stop its container. Name it at launch and remove it on abort/deadline.
         const docker = trustedSystemTool("docker");
         if (docker) spawnSync(docker, ["rm", "--force", options.dockerContainerName], {
-          stdio: "ignore", timeout: 5_000, env: scrubProbeEnv(process.env, privateTemp ?? PROBE_TEMP),
+          stdio: "ignore", timeout: 5_000, env: scrubProbeEnv(process.env, privateTemp ?? PROBE_TEMP_ROOT),
         });
       }
       removePrivateProbeTemp(privateTemp);
