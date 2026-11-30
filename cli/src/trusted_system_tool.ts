@@ -16,7 +16,10 @@ export function trustedSystemTool(name: string): string | undefined {
       return undefined;
     }
   }
-  for (const directory of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) {
+  const directories = process.platform === "darwin"
+    ? ["/Applications/Docker.app/Contents/Resources/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    : ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+  for (const directory of directories) {
     const candidate = path.join(directory, name);
     try {
       const stat = fs.statSync(candidate);
