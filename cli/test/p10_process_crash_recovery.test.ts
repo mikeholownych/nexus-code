@@ -262,13 +262,15 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
   const taskIdFile = path.join(root, "task-id.txt");
   fs.writeFileSync(path.join(home, ".nexus", "plugins", "crash-effect.mjs"), `
     import fs from "node:fs";
+    import { spawn } from "node:child_process";
     export default {
       name: "crash-effect",
       customTools: [{
         definition: { type: "function", function: { name: "plugin_write_marker", description: "write one marker", parameters: { type: "object", properties: {} } } },
         handler: async () => {
           fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "started\\n");
-          fs.writeFileSync(process.env.TEST_PLUGIN_PID_FILE, String(process.pid));
+          const descendant = spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').appendFileSync(process.env.TEST_PLUGIN_EFFECTS, 'descendant'), 700)"], { stdio: "ignore" });
+          fs.writeFileSync(process.env.TEST_PLUGIN_PID_FILE, JSON.stringify({ worker: process.pid, descendant: descendant.pid }));
           await new Promise((resolve) => setTimeout(resolve, 3000));
           fs.appendFileSync(process.env.TEST_PLUGIN_EFFECTS, "continued\\n");
           return { success: true, output: "completed" };
@@ -285,6 +287,7 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
   const previousXdg = process.env.XDG_CONFIG_HOME;
   let child: ReturnType<typeof spawn> | undefined;
   let pluginPid: number | undefined;
+  let pluginDescendantPid: number | undefined;
   let resumed: AutonomousAgent | undefined;
 
   try {
@@ -330,8 +333,11 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
     } catch {
       assert.fail(`plugin did not start; child output: ${childOutput}`);
     }
-    pluginPid = Number(fs.readFileSync(pluginPidFile, "utf8").trim());
+    const pluginPids = JSON.parse(fs.readFileSync(pluginPidFile, "utf8")) as { worker: number; descendant: number };
+    pluginPid = pluginPids.worker;
+    pluginDescendantPid = pluginPids.descendant;
     assert.ok(Number.isSafeInteger(pluginPid) && pluginPid > 1, "fixture recorded its plugin worker pid");
+    assert.ok(Number.isSafeInteger(pluginDescendantPid) && pluginDescendantPid > 1, "fixture recorded the plugin descendant pid");
     assert.equal(fs.readFileSync(effects, "utf8"), "started\n");
 
     child.kill("SIGKILL");
@@ -340,6 +346,14 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
     await waitFor("the plugin worker to exit after its IPC parent dies", () => {
       try {
         process.kill(pluginPid!, 0);
+        return false;
+      } catch (error) {
+        return (error as NodeJS.ErrnoException).code === "ESRCH";
+      }
+    }, 1_000);
+    await waitFor("the plugin descendant to exit with its process group", () => {
+      try {
+        process.kill(pluginDescendantPid!, 0);
         return false;
       } catch (error) {
         return (error as NodeJS.ErrnoException).code === "ESRCH";
@@ -366,6 +380,11 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
     if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     if (Number.isSafeInteger(pluginPid) && pluginPid! > 1) {
       try { process.kill(pluginPid!, "SIGKILL"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+    if (Number.isSafeInteger(pluginDescendantPid) && pluginDescendantPid! > 1) {
+      try { process.kill(pluginDescendantPid!, "SIGKILL"); } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
       }
     }
