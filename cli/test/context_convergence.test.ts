@@ -1666,14 +1666,14 @@ describe("G: recorded findings under memory pressure stay distinct, sourced and 
     assert.ok(bounded.text.length < 14_000 && /200 archived messages contain "needle"; showing the first \d+/.test(bounded.text), bounded.text.slice(0, 200));
   });
 
-  test("archive: the agent keeps replaced originals searchable and restores them on resume", () => {
+  test("archive: the agent keeps replaced originals searchable and restores them on resume", async () => {
     const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:1/v1", model: "m", workspace: process.cwd(), maxSteps: 1, shell: "bash" } as any);
     try {
       const a: any = agent;
       const original = { role: "tool", name: "read_file", tool_call_id: "c9", content: "the unique marker zeta-417" };
       const sunk: Array<{ id: string; messages: any[] }> = [];
       agent.setArchiveSink((id, messages) => sunk.push({ id, messages }));
-      a.commitCompaction([a.messages[0], original], [a.messages[0]], { trigger: "manual", step: 0, beforeTokens: 10, afterTokens: 5, pressureOnly: false });
+      await a.commitCompaction([a.messages[0], original], [a.messages[0]], { trigger: "manual", step: 0, beforeTokens: 10, afterTokens: 5, pressureOnly: false });
       assert.ok(agent.getEffectiveTools().some((t) => t.function.name === "read_archive"));
       assert.equal(sunk.length, 1, "the host's archive receives the originals before the compaction is committed");
       assert.equal(sunk[0].messages.length, 1);

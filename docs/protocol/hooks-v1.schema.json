@@ -162,8 +162,15 @@
         "hook_event_name": {
           "description": "The event under the name other tools' hook scripts expect.",
           "enum": [
+            "PermissionRequest",
             "PostToolUse",
-            "PreToolUse"
+            "PostVerify",
+            "PreCompact",
+            "PreToolUse",
+            "PreVerify",
+            "SessionEnd",
+            "SessionStart",
+            "Stop"
           ]
         },
         "nexus_event": {

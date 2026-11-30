@@ -1,9 +1,15 @@
 # Command hooks
 
-A hook is a program you name that Nexus runs around a tool call. v1.3.0 has two events:
+A hook is a program you name that Nexus runs around a tool call or a session lifecycle boundary. v1.3.1 supports:
 
 - **`pre-tool`** runs before a tool call that Nexus's own checks have approved. It can **deny** the call.
 - **`post-tool`** runs after a tool call was attempted. It **observes**: nothing it answers changes anything.
+- **`pre-verify`** and **`post-verify`** run around the completion verifier. A pre hook can refuse the verifier; a
+  post hook observes its result.
+- **`permission-request`** runs before a tool approval prompt and can refuse the pending call.
+- **`session-start`**, **`session-end`**, and **`stop`** run at their matching session boundaries. They cannot approve
+  a call or prevent operator cancellation.
+- **`pre-compact`** runs before a context compaction is committed and can refuse it.
 
 A hook cannot approve anything. Approval prompts, read-only mode, verification-file protection, command rules and
 managed policy decide first and on their own; an "allow" from a hook is recorded and ignored, and so is an
@@ -38,7 +44,7 @@ Both use the same format:
 |---|---|
 | `version` | `1`. |
 | `trusted_program_dirs` | Optional on the operator's file only: up to 32 absolute directories to search for project-hook interpreters. Each must be owned by root or the operator, not writable by group or others, outside the workspace and outside temporary/system pseudo-filesystems. This field in a project file grants nothing. |
-| `hooks` | An object with `pre-tool` and/or `post-tool`, each a list of at most 16 hooks. Other events are refused ("not supported in this version"). |
+| `hooks` | An object with any supported event (`pre-tool`, `post-tool`, `pre-verify`, `post-verify`, `permission-request`, `session-start`, `session-end`, `stop`, `pre-compact`), each a list of at most 16 hooks. |
 | `name` | 1 to 64 characters of `A-Z a-z 0-9 . _ -`, unique within its event. It is shown in denials, receipts and the flight log. |
 | `tools` | 1 to 64 exact Nexus tool names, or `["*"]` for every tool. There are no patterns. `nexus hooks list` warns about a name no built-in tool has. |
 | `command` | A string is run with `/bin/sh -c` (your own file only). An array is executed directly, without a shell; its first element must be an absolute path or a program name, since a leading `~` is refused (Nexus does not expand it). A project file may only name a script of the workspace, alone or after a listed interpreter (see below). |
@@ -162,12 +168,12 @@ One JSON object on standard input, then end of input:
 |---|---|
 | `session_id` | The task the call belongs to. |
 | `cwd` | The workspace. It is also the hook's working directory. |
-| `hook_event_name` | `PreToolUse` or `PostToolUse`: the names hook scripts written for other tools expect. |
-| `nexus_event` | `pre-tool` or `post-tool`. |
+| `hook_event_name` | `PreToolUse`, `PostToolUse`, `PreVerify`, `PostVerify`, `PermissionRequest`, `SessionStart`, `SessionEnd`, `Stop`, or `PreCompact`. |
+| `nexus_event` | The matching event name from the supported list above. |
 | `permission_mode` | `review`, `auto` or `read-only`. |
 | `tool_name` | The Nexus tool name. |
 | `tool_input` | The tool's arguments as Nexus's checks approved them. |
-| `tool_response` | `post-tool` only: `{ "success", "output", "error" }`. `output` is cut at 32 KiB and values Nexus classifies as secrets are removed. |
+| `tool_response` | Present for `post-tool` and `post-verify`: `{ "success", "output", "error" }`. `output` is cut at 32 KiB and values Nexus classifies as secrets are removed. |
 
 The environment holds `PATH`, `HOME`, the locale, `TERM`, the XDG directories and the proxy and CA variables, plus
 `NEXUS_HOOK_EVENT`, `NEXUS_HOOK_NAME`, `NEXUS_HOOK_SOURCE` (`operator` or `project`), `NEXUS_PROJECT_DIR` and
@@ -286,7 +292,7 @@ What differs:
 | Declaration | `settings.json`, with a `matcher` pattern | `hooks.json`, with exact names in `tools` |
 | Exit status other than 0 and 2 | a non-blocking error | **denies** the call |
 | `allow`, `ask`, `updatedInput`, `additionalContext` | acted on | `allow` and the rest ignored; `ask` denies |
-| Events | many | `pre-tool` and `post-tool` |
+| Events | many | `pre-tool`, `post-tool`, and the lifecycle events listed above |
 | Environment | `CLAUDE_PROJECT_DIR` | `CLAUDE_PROJECT_DIR` and `NEXUS_PROJECT_DIR` |
 
 A script that branches on `tool_name` needs the Nexus names. `transcript_path` is not sent.
@@ -320,9 +326,12 @@ not run. It exits 2 when the hooks deny the call.
 - The approval store and the operator's hooks file are protected by file permissions only: another process running as
   you can change them.
 - `nexus serve-mcp` has no hooks.
-- Not in this version: other events (`pre-verify`, `post-verify`, `permission-request`, `session-start`,
-  `session-end`, `stop`, `pre-compact`), hooks that change a tool's input, HTTP or prompt hooks, managed-policy keys
-  for hooks.
+- Lifecycle events include `pre-verify` and `post-verify` around the completion verifier, `session-start` on the
+  first turn, `session-end` during shutdown, and `stop` when cancellation is requested. Lifecycle hook selectors
+  match the context tool name (`verify` or `session`). These hooks can refuse a pending verifier or session start;
+  they cannot approve tools or change verifier results. `permission-request` runs before an operator approval prompt;
+  `pre-compact` runs before a context compaction is committed. Hooks that change a tool's input, HTTP or prompt hooks,
+  and managed-policy keys for hooks are not supported.
 
 The JSON Schema of the file, the input, the answer and the approval store is
 [`docs/protocol/hooks-v1.schema.json`](protocol/hooks-v1.schema.json).

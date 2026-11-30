@@ -295,6 +295,8 @@ export function setupSpineHandlersImpl(this: any): void {
 
           // The oracle owns the verifier's deadline (never an incidental bridge default); the runner enforces it.
           const deadlineSecs = this.config.verifierTimeoutSecs ?? DEFAULT_VERIFIER_TIMEOUT_SECS;
+          const preVerify = await this.dispatchLifecycleEvent("pre-verify", "verify", { command: verifierCommand, source });
+          if (!preVerify.admitted) return { success: false, output: "", error: `Verification Oracle: pre-verify hook denied execution: ${preVerify.reason ?? preVerify.denialReason ?? "denied"}` };
           this.activity("verifying", { tool: verifierCommand });
           verificationStateBefore = this.isRecordableWorktree() && !this.config.dryRun ? captureVerificationState(this.config.workspace) : undefined;
           const testsBeforeVerifier = testSnapshotDigest(this.config.workspace);
@@ -304,6 +306,11 @@ export function setupSpineHandlersImpl(this: any): void {
             (command) => this.bridge.executeTool("run_command", { command, timeout_secs: deadlineSecs }),
             verifierCommand
           );
+          await this.dispatchLifecycleEvent("post-verify", "verify", { command: verifierCommand, source }, {
+            success: testRes.success,
+            output: testRes.rawOutput || "",
+            error: testRes.success ? null : `verifier exited ${testRes.exitCode ?? "without success"}`,
+          });
           const testsAfterVerifier = testSnapshotDigest(this.config.workspace);
           const snapshotProblem = testsBeforeVerifier.problem ?? testsAfterVerifier.problem;
           const testsMutatedDuringVerifier = testsBeforeVerifier.digest !== null && testsAfterVerifier.digest !== null && testsBeforeVerifier.digest !== testsAfterVerifier.digest;
