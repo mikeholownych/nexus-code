@@ -212,6 +212,32 @@ test("probe cancellation terminates its child before a delayed side effect", asy
   assert.equal(fs.existsSync(late), false, "the cancelled process did not continue to its later side effect");
 });
 
+test("probe cancellation terminates descendants launched by the direct executable", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-descendant-cancel-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const started = path.join(root, "started");
+  const late = path.join(root, "late");
+  const controller = new AbortController();
+  const scriptPath = path.join(root, "cancel-descendant.cjs");
+  fs.writeFileSync(scriptPath, [
+    "const fs = require('node:fs');",
+    "const { spawn } = require('node:child_process');",
+    "fs.writeFileSync(process.argv[2], 'started');",
+    "spawn(process.execPath, ['-e', \"setTimeout(() => require('node:fs').writeFileSync(process.argv[1], 'late'), 600)\", process.argv[3]], { stdio: 'ignore' });",
+    "setInterval(() => {}, 1000);",
+    "",
+  ].join("\n"), { mode: 0o600, flag: "wx" });
+  const running = runProbeProcess("node", [scriptPath, started, late], { cwd: root, timeoutMs: 5_000, signal: controller.signal });
+  const deadline = Date.now() + 2_000;
+  while (!fs.existsSync(started) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(fs.existsSync(started), "the probe process started before cancellation");
+  controller.abort();
+  const result = await running;
+  assert.equal(result.cancelled, true, JSON.stringify(result));
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(fs.existsSync(late), false, "cancelling the probe also terminates its subprocess tree");
+});
+
 test("probe adapters reject directory symlink cycles while copying candidate trees", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-symlink-cycle-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
