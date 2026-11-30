@@ -7,7 +7,7 @@ import { HarnessOrchestrator } from "../src/core/harness/orchestrator.js";
 import { HarnessStore } from "../src/core/harness/store.js";
 import { MockProbeAdapter, type ProbeInput } from "../src/core/harness/probe_adapter.js";
 import { RealProbeAdapter } from "../src/core/harness/real_probe_adapter.js";
-import { prepareSandboxedProbeCommand, runProbeProcess } from "../src/core/harness/probe_process.js";
+import { prepareSandboxedProbeCommand, PROBE_TEMP_ROOT, runProbeProcess } from "../src/core/harness/probe_process.js";
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-assurance-"));
@@ -50,6 +50,39 @@ test("probe process keeps shell metacharacters in argv literal", async (t) => {
   assert.equal(result.status, 0);
   assert.equal(result.stdout, argument);
   assert.equal(fs.existsSync(marker), false);
+});
+
+test("real probe workspace ignores environment-controlled temporary directories", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-temp-root-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const candidate = path.join(root, "candidate");
+  const controlledTemp = path.join(root, "controlled-temp");
+  fs.mkdirSync(candidate);
+  fs.mkdirSync(controlledTemp);
+
+  const tempKeys = ["TMPDIR", "TMP", "TEMP"] as const;
+  const original = Object.fromEntries(tempKeys.map((key) => [key, process.env[key]]));
+  try {
+    for (const key of tempKeys) process.env[key] = controlledTemp;
+    const result = await new RealProbeAdapter({ allowUnsandboxed: true }).run({
+      runId: "hir-env-temp-root",
+      candidateId: "candidate",
+      candidatePath: candidate,
+      case: { id: "env-temp-root", description: "temp root", prompt: "unused", expected: { verifierCommand: "test -d ." } },
+      timeoutMs: 2_000,
+    });
+    const workspace = result.observations.find((entry) => entry.startsWith("isolated_workspace="))?.slice("isolated_workspace=".length);
+    assert.equal(result.status, "SUCCEEDED", result.observations.join("; "));
+    assert.ok(workspace, "real probe reports its isolated workspace");
+    assert.ok(path.resolve(workspace).startsWith(`${path.resolve(PROBE_TEMP_ROOT)}${path.sep}`));
+    assert.equal(path.resolve(workspace).startsWith(`${path.resolve(controlledTemp)}${path.sep}`), false);
+  } finally {
+    for (const key of tempKeys) {
+      const value = original[key];
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });
 
 test("probe process sends explicitly approved verifier scripts over stdin", async (t) => {
