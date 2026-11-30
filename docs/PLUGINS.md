@@ -6,6 +6,7 @@ here changes them. Installed plugin packages (`nexus plugins install`) and the p
 [`SKILLS_AND_PLUGINS.md`](SKILLS_AND_PLUGINS.md).
 
 JavaScript plugin files run in a separate worker process so a stuck callback can be stopped without freezing Nexus.
+This is execution containment, not an OS sandbox: approved plugin code still has the operator's process authority.
 This is execution containment, **not a security sandbox**: an approved plugin still has the operating-system access of
 your user account. From v1.3.0 a workspace plugin file is loaded only when **that file's exact bytes** are approved by
 you.
