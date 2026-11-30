@@ -9,6 +9,9 @@ import { spawn } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { AutonomousAgent } from "../src/agent.js";
+import { BrowserDriver } from "../src/browser.js";
+import { createDefaultRegistry } from "../src/core/capabilities.js";
+import { READ_ONLY_TOOLS } from "../src/core/agent_support.js";
 import { KnowledgeGraph } from "../src/knowledge.js";
 import { makeRepo, startGateway } from "./helpers/fixtures.js";
 import { trackResource } from "./helpers/leak_guard.js";
@@ -520,13 +523,16 @@ test("a process crash retires an in-flight plugin worker and resume does not rep
 });
 
 type FileMutationCrashInput = {
-  toolName: "write_file" | "edit_file" | "patch_file" | "delete_file";
+  toolName: "write_file" | "edit_file" | "patch_file" | "delete_file" | "browser_screenshot";
   toolArgs: Record<string, unknown>;
   initialFiles?: Record<string, string>;
+  targetPath?: string;
+  expectedJournalTarget?: string;
   prompt: string;
 } & (
-  | { expectedContent: string; expectedAbsent?: never }
-  | { expectedContent?: never; expectedAbsent: true }
+  | { expectedContent: string; expectedAbsent?: never; expectedFileExists?: never }
+  | { expectedContent?: never; expectedAbsent: true; expectedFileExists?: never }
+  | { expectedContent?: never; expectedAbsent?: never; expectedFileExists: true }
 );
 
 async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Promise<void> {
@@ -535,7 +541,7 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
   const repo = makeRepo({ "README.md": "base\n", ...input.initialFiles });
   const taskIdFile = path.join(root, "task-id.txt");
   const endJournalReached = path.join(root, "end-journal-reached.txt");
-  const target = path.join(repo, "written.txt");
+  const target = path.join(repo, input.targetPath ?? "written.txt");
   fs.mkdirSync(home, { recursive: true });
 
   const gateway = await startGateway((n) => n === 1
@@ -584,6 +590,8 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
   const assertFileState = (context: string) => {
     if (input.expectedAbsent) {
       assert.equal(fs.existsSync(target), false, context);
+    } else if (input.expectedFileExists) {
+      assert.ok(fs.statSync(target).isFile(), context);
     } else {
       assert.equal(fs.readFileSync(target, "utf8"), input.expectedContent, context);
     }
@@ -592,6 +600,7 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
     await waitFor("the durable task id", () => fs.existsSync(taskIdFile));
     await waitFor(`the ${input.toolName} effect and blocked operation-end journal`, () => fs.existsSync(endJournalReached));
     assertFileState("the mutating tool completed before the crash boundary");
+    const inodeBeforeRecovery = input.expectedFileExists ? fs.statSync(target).ino : undefined;
 
     child.kill("SIGKILL");
     const killed = await childExit;
@@ -602,11 +611,18 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
     resumed = new AutonomousAgent({ endpoint: gateway.url, model: "m", maxSteps: 4, temperature: 0, workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true }, 1, undefined, { durable: true });
     resumed.ui = new Proxy({}, { get: () => () => {} });
     const taskId = fs.readFileSync(taskIdFile, "utf8").trim();
+    if (input.expectedJournalTarget) {
+      const saved = resumed.getStateManager().loadTaskState(taskId);
+      assert.deepEqual(saved.currentOperation?.targetResources, [path.resolve(repo, input.expectedJournalTarget)]);
+    }
     const recovery = await resumed.recoverFromTaskState(taskId);
     assert.equal(recovery.interrupted, true, "restart identifies the operation whose end record was never persisted");
     await resumed.runTurn("Continue.", undefined, { resume: true });
 
     assertFileState("resume preserves the completed filesystem effect");
+    if (inodeBeforeRecovery !== undefined) {
+      assert.equal(fs.statSync(target).ino, inodeBeforeRecovery, "resume did not replace or replay the completed output file");
+    }
     const toolResults = gateway.requests.flatMap((request: any) => request.messages ?? [])
       .filter((message: any) => message.role === "tool")
       .map((message: any) => String(message.content));
@@ -754,4 +770,33 @@ test("a manage_knowledge deletion completed before process death remains unknown
     if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
     if (previousTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = previousTrust;
   }
+});
+
+test("browser_screenshot write failures are surfaced and the capability is treated as a workspace mutation", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-screenshot-write-"));
+  try {
+    const driver = new BrowserDriver(workspace);
+    const first = await driver.screenshot();
+    assert.ok(fs.statSync(first.path).isFile());
+    await assert.rejects(() => driver.screenshot(".nexus"), "a directory cannot be reported as a saved screenshot");
+
+    const capability = createDefaultRegistry().getByToolName("browser_screenshot");
+    assert.equal(capability?.mutating, true);
+    assert.equal(capability?.effect, "write_workspace");
+    assert.equal(capability?.changesWorkspace, true);
+    assert.equal(READ_ONLY_TOOLS.has("browser_screenshot"), false, "durable screenshot calls are serialized and journaled");
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("a browser_screenshot completed before process death remains unknown and is not automatically replayed", { timeout: 60_000 }, async () => {
+  await recoverAfterFileMutationCrash({
+    toolName: "browser_screenshot",
+    toolArgs: { output_path: "captured.png" },
+    targetPath: "captured.png",
+    expectedFileExists: true,
+    expectedJournalTarget: "captured.png",
+    prompt: "Capture a screenshot to captured.png.",
+  });
 });

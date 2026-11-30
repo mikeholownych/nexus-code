@@ -788,11 +788,17 @@ function persistOperationStart(
     if (!agent.stateManager.hasTaskState(durableTaskId)) {
       throw new Error("durable task state is still unavailable after checkpoint");
     }
+    const targetResources = toolName === "browser_screenshot"
+      ? [path.resolve(
+        agent.config.workspace,
+        typeof args.output_path === "string" && args.output_path ? args.output_path : path.join(".nexus", "screenshots"),
+      )]
+      : args.path ? [args.path] : (args.target_file ? [args.target_file] : undefined);
     const saved = agent.stateManager.recordOperationStart(durableTaskId, {
       invocationId: call.id,
       seq: operationSeq,
       toolName,
-      targetResources: args.path ? [args.path] : (args.target_file ? [args.target_file] : undefined),
+      targetResources,
       argsSummary: JSON.stringify(args).slice(0, 200),
       argsHash: argsFingerprint(toolName, args),
     });

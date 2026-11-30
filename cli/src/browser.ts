@@ -270,9 +270,7 @@ export class BrowserDriver {
       "base64"
     );
 
-    try {
-      writePrivateFile(resolvedPath, dummyPngBuffer);
-    } catch {}
+    writePrivateFile(resolvedPath, dummyPngBuffer);
 
     return {
       path: resolvedPath,
