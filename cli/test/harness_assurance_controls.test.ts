@@ -41,6 +41,17 @@ function probe(input: ProbeInput) {
   };
 }
 
+test("probe process keeps shell metacharacters in argv literal", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-argv-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const marker = path.join(root, "must-not-exist");
+  const argument = `$(touch ${marker}); echo injected`;
+  const result = await runProbeProcess("node", ["-e", "process.stdout.write(process.argv[1])", argument], { cwd: root, timeoutMs: 2_000 });
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, argument);
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test("mock verifier never runs task-suite shell with host environment or writable host filesystem", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-mock-boundary-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

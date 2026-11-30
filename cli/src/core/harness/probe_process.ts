@@ -80,6 +80,9 @@ export function runProbeProcess(
         detached: process.platform !== "win32",
         env: options.env ?? scrubProbeEnv(),
         stdio: ["ignore", "pipe", "pipe"],
+        // The executable is an explicit allowlist and args stay an argv vector. Never ask Node to quote these values
+        // into a shell command; callers that need bash -c opt into that interpreter as an explicit executable.
+        shell: false,
       });
     } catch (error) {
       resolve({ status: null, signal: null, error: error instanceof Error ? error.message : String(error), timedOut: false, cancelled: false, stdout: "", stderr: "" });
