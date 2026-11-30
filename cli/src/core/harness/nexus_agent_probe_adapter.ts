@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ensurePrivateDir } from "../durable_file.js";
 import { wrapSandboxedCommand } from "../../sandbox.js";
-import { runProbeProcess, scrubProbeEnv } from "./probe_process.js";
+import { prepareSandboxedProbeCommand, runProbeProcess, scrubProbeEnv } from "./probe_process.js";
 import { copyProbeTree } from "./probe_tree.js";
 import { writeProbeArtifacts } from "./probe_artifacts.js";
 import type { ProbeResult } from "./types.js";
@@ -177,10 +177,13 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
         } else {
           const probeId = `hprobe_${randomUUID()}`;
           const containerName = sandboxed.engine === "docker" ? `nexus-hir-${probeId.slice(-24)}` : undefined;
-          const args = sandboxed.argv.slice(1);
+          let args = sandboxed.argv.slice(1);
           if (containerName && args[0] === "run") args.splice(1, 0, "--name", containerName);
+          const sandboxedInput = prepareSandboxedProbeCommand(sandboxed.engine, [sandboxed.argv[0], ...args]);
+          args = sandboxedInput.args;
           const r = await runProbeProcess(sandboxed.engine, args, {
             cwd: candidateWork, timeoutMs: input.timeoutMs, signal: probeSignal, env: scrubProbeEnv(),
+            stdinScript: sandboxedInput.stdinScript,
             ...(containerName ? { dockerContainerName: containerName } : {}),
           });
           stdout = r.stdout;

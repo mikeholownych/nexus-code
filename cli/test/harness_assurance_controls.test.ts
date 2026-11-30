@@ -7,7 +7,7 @@ import { HarnessOrchestrator } from "../src/core/harness/orchestrator.js";
 import { HarnessStore } from "../src/core/harness/store.js";
 import { MockProbeAdapter, type ProbeInput } from "../src/core/harness/probe_adapter.js";
 import { RealProbeAdapter } from "../src/core/harness/real_probe_adapter.js";
-import { runProbeProcess } from "../src/core/harness/probe_process.js";
+import { prepareSandboxedProbeCommand, runProbeProcess } from "../src/core/harness/probe_process.js";
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-assurance-"));
@@ -65,6 +65,24 @@ test("probe process sends explicitly approved verifier scripts over stdin", asyn
   assert.equal(result.stdout, "literal; $HOME");
 });
 
+test("sandboxed verifier scripts stay out of process argv", () => {
+  const script = "printf '%s' 'literal; $HOME'";
+  const bwrap = prepareSandboxedProbeCommand("bwrap", [
+    "/usr/bin/bwrap", "--bind", "/tmp/work", "/tmp/work", "bash", "-c", script,
+  ]);
+  assert.deepEqual(bwrap.args.slice(-2), ["bash", "-s"]);
+  assert.equal(bwrap.args.includes(script), false);
+  assert.equal(bwrap.stdinScript, script);
+
+  const docker = prepareSandboxedProbeCommand("docker", [
+    "/usr/bin/docker", "run", "--rm", "image@sha256:digest", "sh", "-c", script,
+  ]);
+  assert.deepEqual(docker.args.slice(-2), ["sh", "-s"]);
+  assert.deepEqual(docker.args.slice(0, 2), ["run", "--interactive"]);
+  assert.equal(docker.args.includes(script), false);
+  assert.equal(docker.stdinScript, script);
+});
+
 test("probe process does not resolve an allowlisted executable through caller PATH", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-path-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -87,6 +105,33 @@ test("probe process does not resolve an allowlisted executable through caller PA
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.existsSync(marker), false, "caller PATH cannot replace the trusted Bubblewrap executable");
+});
+
+test("probe process ignores caller PATH when resolving verifier commands", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-command-path-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fakeBin = path.join(root, "bin");
+  const marker = path.join(root, "path-command-ran");
+  fs.mkdirSync(fakeBin);
+  fs.writeFileSync(
+    path.join(fakeBin, "hir-probe-path-sentinel"),
+    `#!/bin/sh\nprintf executed > ${JSON.stringify(marker)}\n`,
+    { mode: 0o755 },
+  );
+
+  const result = await runProbeProcess("bash", ["-c", "hir-probe-path-sentinel; status=$?; printf '%s' \"$HOME|$TMPDIR|$TMP|$TEMP\"; exit \"$status\""], {
+    cwd: root,
+    timeoutMs: 2_000,
+    env: { PATH: fakeBin, HOME: root, TMPDIR: root, TMP: root, TEMP: root },
+  });
+
+  assert.notEqual(result.status, 0, "verifier commands cannot resolve through a caller-supplied PATH");
+  assert.equal(fs.existsSync(marker), false, "caller PATH cannot execute a replacement verifier command");
+  const [home, tmpdir, tmp, temp] = result.stdout.split("|");
+  assert.ok(home && path.basename(home).startsWith("nexus-probe-env-"), "probe gets a private temporary home");
+  assert.equal(path.dirname(home), process.platform === "win32" ? "C:\\Windows\\Temp" : "/tmp");
+  assert.deepEqual([tmpdir, tmp, temp], [home, home, home], "caller temporary paths are not inherited");
+  assert.equal(fs.existsSync(home), false, "the private temporary home is removed when the child exits");
 });
 
 test("mock verifier never runs task-suite shell with host environment or writable host filesystem", async (t) => {

@@ -1,10 +1,39 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { trustedSystemTool } from "../../trusted_system_tool.js";
 
 const KILL_GRACE_MS = 500;
 const OUTPUT_LIMIT = 1024 * 1024;
+const PROBE_PATH = process.platform === "win32"
+  ? "C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem"
+  : process.platform === "darwin"
+    ? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin"
+    : "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+const PROBE_TEMP = process.platform === "win32" ? "C:\\Windows\\Temp" : "/tmp";
 
 export type ProbeProcessExecutable = "bash" | "bwrap" | "docker" | "node";
+
+/** Move the shell program from sandbox argv into stdin while preserving the engine's command shape. */
+export function prepareSandboxedProbeCommand(
+  engine: "bwrap" | "docker",
+  sandboxArgv: readonly string[],
+): { args: string[]; stdinScript: string } {
+  const args = sandboxArgv.slice(1);
+  const shellIndex = args.length - 3;
+  const expectedShell = engine === "bwrap" ? "bash" : "sh";
+  if (args[shellIndex] !== expectedShell || args[shellIndex + 1] !== "-c" || typeof args[shellIndex + 2] !== "string") {
+    throw new Error(`sandboxed ${engine} command must end with ${expectedShell} -c <script>`);
+  }
+
+  const stdinScript = args.pop()!;
+  args[args.length - 1] = "-s";
+  if (engine === "docker") {
+    if (args[0] !== "run") throw new Error("sandboxed Docker command must begin with run");
+    args.splice(1, 0, "--interactive");
+  }
+  return { args, stdinScript };
+}
 
 function resolveProbeProcessExecutable(executable: ProbeProcessExecutable): string | undefined {
   switch (executable) {
@@ -16,15 +45,31 @@ function resolveProbeProcessExecutable(executable: ProbeProcessExecutable): stri
   }
 }
 
-export function scrubProbeEnv(): NodeJS.ProcessEnv {
-  const allow = new Set(["PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "TMP", "TEMP", "NODE_ENV"]);
+export function scrubProbeEnv(source: NodeJS.ProcessEnv = process.env, privateTemp = PROBE_TEMP): NodeJS.ProcessEnv {
+  // Never inherit executable or filesystem search locations from the operator's environment. These values affect
+  // how a verifier shell resolves commands and files, including when the owner explicitly allows unsandboxed probes.
+  const allow = new Set(["LANG", "LC_ALL", "TERM", "NODE_ENV"]);
   const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (allow.has(key)) env[key] = value;
+  for (const [key, value] of Object.entries(source)) {
+    if (allow.has(key) && value !== undefined) env[key] = value;
   }
+  env.PATH = PROBE_PATH;
+  env.HOME = privateTemp;
+  env.TMPDIR = privateTemp;
+  env.TMP = privateTemp;
+  env.TEMP = privateTemp;
   env.NEXUS_HIR_PROBE = "1";
   env.NEXUS_HIR_LIVE_MUTATION = "0";
   return env;
+}
+
+function removePrivateProbeTemp(directory: string | undefined): void {
+  if (!directory) return;
+  try {
+    fs.rmSync(directory, { recursive: true, force: true });
+  } catch {
+    // Cleanup is best-effort; a filesystem error must not leave the process result promise unsettled.
+  }
 }
 
 export interface ProbeProcessResult {
@@ -75,28 +120,31 @@ export function runProbeProcess(
 
   return new Promise((resolve) => {
     let child: ChildProcess;
+    let privateTemp: string | undefined;
     const resolvedExecutable = resolveProbeProcessExecutable(executable);
     if (!resolvedExecutable) {
       resolve({ status: null, signal: null, error: `${executable} is not available as a trusted system executable`, timedOut: false, cancelled: false, stdout: "", stderr: "" });
       return;
     }
     try {
+      privateTemp = fs.mkdtempSync(path.join(PROBE_TEMP, "nexus-probe-env-"));
       child = spawn(resolvedExecutable, args, {
         cwd: options.cwd,
         detached: process.platform !== "win32",
-        env: options.env ?? scrubProbeEnv(),
+        env: scrubProbeEnv(options.env, privateTemp),
         stdio: [options.stdinScript === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-        // The executable is an explicit allowlist and args stay an argv vector. Never ask Node to quote these values
-        // into a shell command; callers that need bash -c opt into that interpreter as an explicit executable.
+        // The executable is an explicit allowlist and args stay an argv vector. Never ask Node to quote them into a
+        // shell command; verifier source is provided separately through stdin after sandbox policy succeeds.
         shell: false,
       });
     } catch (error) {
+      removePrivateProbeTemp(privateTemp);
       resolve({ status: null, signal: null, error: error instanceof Error ? error.message : String(error), timedOut: false, cancelled: false, stdout: "", stderr: "" });
       return;
     }
     if (options.stdinScript !== undefined && child.stdin) {
-      // Keep verifier source out of the process argv; it is an intentional shell script only for the explicit
-      // unsandboxed override, and bash reads it from stdin instead of interpreting an environment-derived argument.
+      // Keep verifier source out of process argv. Sandboxed commands require an explicit OS boundary and read their
+      // script from stdin, as does the separately owner-approved unsandboxed override.
       child.stdin.on("error", () => undefined);
       child.stdin.end(options.stdinScript);
     }
@@ -150,8 +198,11 @@ export function runProbeProcess(
       if (options.dockerContainerName && (termination || result.error || result.status === null)) {
         // Killing the Docker CLI does not stop its container. Name it at launch and remove it on abort/deadline.
         const docker = trustedSystemTool("docker");
-        if (docker) spawnSync(docker, ["rm", "--force", options.dockerContainerName], { stdio: "ignore", timeout: 5_000, env: scrubProbeEnv() });
+        if (docker) spawnSync(docker, ["rm", "--force", options.dockerContainerName], {
+          stdio: "ignore", timeout: 5_000, env: scrubProbeEnv(process.env, privateTemp ?? PROBE_TEMP),
+        });
       }
+      removePrivateProbeTemp(privateTemp);
       resolve({
         ...result,
         timedOut: termination === "timeout",
