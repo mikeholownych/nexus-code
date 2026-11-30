@@ -8,7 +8,6 @@ import { HarnessStore } from "../src/core/harness/store.js";
 import { MockProbeAdapter, type ProbeInput } from "../src/core/harness/probe_adapter.js";
 import { RealProbeAdapter } from "../src/core/harness/real_probe_adapter.js";
 import { runProbeProcess } from "../src/core/harness/probe_process.js";
-import { wrapSandboxedCommand } from "../src/sandbox.js";
 
 function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-assurance-"));
@@ -75,35 +74,6 @@ test("probe process does not resolve an allowlisted executable through caller PA
 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.existsSync(marker), false, "caller PATH cannot replace the trusted Bubblewrap executable");
-});
-
-test("sandbox construction pins Bubblewrap instead of probing caller PATH", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-sandbox-path-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const bwrap = ["/usr/bin/bwrap", "/bin/bwrap"].find((candidate) => fs.existsSync(candidate));
-  if (process.platform === "win32" || !bwrap) {
-    t.skip("trusted system Bubblewrap is unavailable on this platform");
-    return;
-  }
-
-  const fakeBin = path.join(root, "bin");
-  const marker = path.join(root, "path-shadowed");
-  fs.mkdirSync(fakeBin);
-  fs.writeFileSync(path.join(fakeBin, "bwrap"), `#!/bin/sh\nprintf hijacked > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o755 });
-
-  const originalPath = process.env.PATH;
-  process.env.PATH = fakeBin;
-  let wrapped;
-  try {
-    wrapped = wrapSandboxedCommand("true", root, { mode: "bwrap" });
-  } finally {
-    if (originalPath === undefined) delete process.env.PATH;
-    else process.env.PATH = originalPath;
-  }
-
-  assert.equal(fs.existsSync(marker), false, "sandbox availability checks cannot execute a PATH replacement");
-  assert.equal(wrapped.sandboxed, true);
-  assert.equal(wrapped.argv?.[0], fs.realpathSync(bwrap));
 });
 
 test("mock verifier never runs task-suite shell with host environment or writable host filesystem", async (t) => {

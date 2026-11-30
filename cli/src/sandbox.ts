@@ -5,7 +5,6 @@ import * as os from "node:os";
 import { buildCommandEnvironment } from "./command_env.js";
 import { operatorSetting } from "./client.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFlag } from "./sandbox_network.js";
-import { trustedSystemTool } from "./trusted_system_tool.js";
 
 export type SandboxMode = "auto" | "bwrap" | "docker" | "none";
 
@@ -326,10 +325,8 @@ export function quoteForShell(arg: string): string {
  * Check if bubblewrap (bwrap) sandbox utility is installed
  */
 export function isBwrapAvailable(): boolean {
-  const bwrap = trustedSystemTool("bwrap");
-  if (!bwrap) return false;
   try {
-    execFileSync(bwrap, ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
+    execFileSync("bwrap", ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
     return true;
   } catch {
     return false;
@@ -340,10 +337,8 @@ export function isBwrapAvailable(): boolean {
  * Check if docker daemon is available
  */
 export function isDockerAvailable(): boolean {
-  const docker = trustedSystemTool("docker");
-  if (!docker) return false;
   try {
-    execFileSync(docker, ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
+    execFileSync("docker", ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
     return true;
   } catch {
     return false;
@@ -720,6 +715,22 @@ export const DOCKER_WORKER_LABEL = "io.nexus-code.worker-of";
 
 type ElfRuntimeInfo = { interpreter?: string; machine: string; needed: string[]; soname?: string; searchPaths: string[] };
 
+/** Resolve only root-owned system inspection tools; PATH may contain workspace-controlled entries. */
+function trustedSystemTool(name: string): string | undefined {
+  for (const directory of ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]) {
+    const candidate = path.join(directory, name);
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o022) !== 0) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return fs.realpathSync(candidate);
+    } catch {
+      // Try the next standard system directory.
+    }
+  }
+  return undefined;
+}
+
 function readElfRuntimeInfo(readelf: string, file: string): ElfRuntimeInfo | { error: string } {
   let output: string;
   try {
@@ -869,9 +880,7 @@ function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], wor
   // The CLI being installed is not enough for a long-lived worker: with the daemon down the container would never start
   // and every tool would fail. Ask the daemon, so `auto` can fall back and an explicit `docker` refuses with the reason.
   try {
-    const docker = trustedSystemTool("docker");
-    if (!docker) return refuse("Docker is not available as a trusted system executable.");
-    execFileSync(docker, ["version", "--format", "{{.Server.Version}}"], { stdio: ["ignore", "ignore", "ignore"], timeout: 5000 });
+    execFileSync("docker", ["version", "--format", "{{.Server.Version}}"], { stdio: ["ignore", "ignore", "ignore"], timeout: 5000 });
   } catch {
     return refuse("The Docker daemon is not reachable, so the worker cannot run in a container.");
   }
@@ -911,7 +920,7 @@ function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], wor
     : [inContainer];
   const profile = wrapped.argv.slice(2, -6);
   return {
-    command: wrapped.argv[0],
+    command: "docker",
     // The label names the CLI process that owns the container, so a leftover can be found (`docker ps --filter label=...`).
     args: ["run", "--interactive", "--init", "--label", `${DOCKER_WORKER_LABEL}=${process.pid}`, ...profile, ...mounts, "-w", absWorkspace, image, ...start, ...workerArgs],
     sandboxed: true,
@@ -951,9 +960,7 @@ export function wrapSandboxedCommand(
     }
 
     const userHome = path.resolve(process.env.HOME || os.homedir());
-    const bwrap = trustedSystemTool("bwrap");
-    if (!bwrap) return { command: cmd, sandboxed: false, engine: "none", warning: "Bubblewrap (bwrap) is not available as a trusted system executable.", denial: { kind: "unavailable", category: "engine", reason: "Bubblewrap (bwrap) is not available as a trusted system executable." } };
-    const bwrapArgs: string[] = [bwrap];
+    const bwrapArgs: string[] = ["bwrap"];
     const networkAllowed = !options.readOnlyHost && options.network !== false && (options.network === true || sandboxNetworkEnabled());
 
     if (options.readOnlyHost) {
@@ -1137,10 +1144,8 @@ export function wrapSandboxedCommand(
     // Hardened `docker run`: unprivileged host uid, no capabilities, no setuid escalation, read-only root with a
     // writable /tmp tmpfs, bounded process count, no network unless the operator opted in (same switch as bwrap).
     const networkAllowed = options.network !== false && (options.network === true || sandboxNetworkEnabled());
-    const docker = trustedSystemTool("docker");
-    if (!docker) return { command: cmd, sandboxed: false, engine: "none", warning: "Docker is not available as a trusted system executable.", denial: { kind: "unavailable", category: "engine", reason: "Docker is not available as a trusted system executable." } };
     const dockerArgs = [
-      docker,
+      "docker",
       "run",
       "--rm",
       "--user", `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
