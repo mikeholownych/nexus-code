@@ -1,8 +1,8 @@
 /**
- * HK-3: the workspace plugin loader under hostile and broken input. A workspace plugin runs in-process, so the loader
- * must classify it by where it was found (never by how its path looks), read it safely, import only bytes the operator
- * approved, and say so when an approved plugin cannot be loaded. "Imported" is observed by a marker file the plugin
- * writes, never inferred.
+ * HK-3: the workspace plugin loader under hostile and broken input. The loader must classify plugins by where they
+ * were found (never by how their paths look), read them safely, execute only bytes the operator approved in the
+ * bounded plugin worker, and say so when an approved plugin cannot be loaded. "Imported" is observed by a marker file
+ * the plugin writes, never inferred.
  */
 import "./helpers/leak_guard.js";
 import { test, beforeEach, afterEach } from "node:test";
@@ -143,6 +143,25 @@ test("no import before approval; an approved plugin runs from a private copy of 
   assert.deepEqual(changed.names, []);
   assert.equal(statusOf(changed.manager, file)?.status, "changed");
   assert.equal(marks(marker).length, 1);
+});
+
+test("an approved workspace plugin executes in a worker process separate from Nexus", async () => {
+  const marker = path.join(base, "worker-pid");
+  const file = write(
+    path.join(ws, ".nexus", "plugins", "worker.mjs"),
+    pluginSource("worker", path.join(base, "import-marker"), `fs.writeFileSync(${JSON.stringify(marker)}, String(process.pid));`),
+  );
+  approve(ws, file);
+
+  const { manager, names } = await load(ws);
+  try {
+    assert.deepEqual(names, ["worker"]);
+    const workerPid = Number(fs.readFileSync(marker, "utf8"));
+    assert.ok(Number.isSafeInteger(workerPid) && workerPid > 0);
+    assert.notEqual(workerPid, process.pid, "workspace module top-level code must run outside the Nexus process");
+  } finally {
+    manager.shutdown();
+  }
 });
 
 test("an approved plugin that cannot be imported is reported: a notice, a load-failed record with the reason, and the list says so", { timeout: 240_000 }, async () => {
