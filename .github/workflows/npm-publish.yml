@@ -69,5 +69,9 @@ jobs:
       - name: Verify package is publishable
         run: |
           node -e "const fs=require('fs'); const p=JSON.parse(fs.readFileSync('./cli/package.json','utf8')); if (p.private) { console.error('cli/package.json is private; publish requires explicit owner-approved publishability change'); process.exit(1); } if (p.name !== '@nexus-code-ai/nexus-code') { console.error('unexpected package name: ' + p.name); process.exit(1); }"
-      - run: npm publish --prefix cli --provenance --access public --dry-run
-      - run: npm publish --prefix cli --provenance --access public
+      - name: Dry-run npm package publication
+        working-directory: cli
+        run: npm publish --provenance --access public --dry-run
+      - name: Publish npm package
+        working-directory: cli
+        run: npm publish --provenance --access public
