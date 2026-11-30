@@ -143,6 +143,115 @@ test("a real process crash after a tool side effect does not silently replay the
   assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
 });
 
+test("a process crash during run_tests preserves its unknown outcome without replay", { timeout: 60_000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-run-tests-crash-"));
+  const home = path.join(root, "home");
+  fs.mkdirSync(home, { recursive: true });
+  const repo = makeRepo({ "README.md": "base\n" });
+  const effects = path.join(root, "test-effects.txt");
+  const testPidFile = path.join(root, "test.pid");
+  const taskIdFile = path.join(root, "task-id.txt");
+  const previousHome = process.env.HOME;
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  fs.writeFileSync(path.join(repo, "package.json"), JSON.stringify({
+    name: "nexus-crash-test-fixture",
+    private: true,
+    scripts: { test: "node ./crash-test.mjs" },
+  }));
+  fs.writeFileSync(path.join(repo, "crash-test.mjs"), `
+    import fs from "node:fs";
+    fs.appendFileSync(process.env.TEST_RUN_TESTS_EFFECTS, "ran\\n");
+    fs.writeFileSync(process.env.TEST_RUN_TESTS_PID_FILE, String(process.pid));
+    setInterval(() => {}, 1000);
+  `);
+  const gateway = await startGateway((n) => n === 1
+    ? { kind: "tools", calls: [{ name: "run_tests", args: {} }] }
+    : { kind: "text", content: "The interrupted verification attempt is accounted for; stop." });
+  const previousCwd = process.cwd();
+  const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  let child: ReturnType<typeof spawn> | undefined;
+  let testPid: number | undefined;
+  let resumed: AutonomousAgent | undefined;
+
+  try {
+    const childScript = `
+      import fs from "node:fs";
+      import { AutonomousAgent } from "./src/agent.ts";
+      const agent = new AutonomousAgent({ endpoint: process.env.TEST_GATEWAY, model: "m", maxSteps: 6, temperature: 0, workspace: process.env.TEST_WORKSPACE, shell: "bash", approvalMode: "auto", fullAccess: true }, 1, undefined, { durable: true });
+      agent.ui = new Proxy({}, { get: () => () => {} });
+      fs.writeFileSync(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
+      await agent.runTurn("Run the test suite and report its result.");
+      process.exit(0);
+    `;
+    child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", childScript], {
+      cwd: cliRoot,
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_CORE_BIN: process.env.NEXUS_CORE_BIN ?? "",
+        TEST_GATEWAY: gateway.url,
+        TEST_WORKSPACE: repo,
+        TEST_TASK_ID_FILE: taskIdFile,
+        TEST_RUN_TESTS_EFFECTS: effects,
+        TEST_RUN_TESTS_PID_FILE: testPidFile,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    trackResource("child process", `run_tests crash fixture agent pid ${child.pid}`, () => child?.exitCode === null && child?.signalCode === null, () => child?.kill("SIGKILL"));
+    let childOutput = "";
+    child.stdout?.on("data", (chunk) => { childOutput += String(chunk); });
+    child.stderr?.on("data", (chunk) => { childOutput += String(chunk); });
+    const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child!.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+
+    await waitFor("the run_tests task id", () => fs.existsSync(taskIdFile));
+    await waitFor("the first provider request", () => gateway.requests.length >= 1);
+    await waitFor("the test side effect and running test pid", () => fs.existsSync(effects) && fs.existsSync(testPidFile));
+    testPid = Number(fs.readFileSync(testPidFile, "utf8").trim());
+    assert.ok(Number.isSafeInteger(testPid) && testPid > 1, "fixture recorded its test process pid");
+    assert.equal(fs.readFileSync(effects, "utf8"), "ran\n");
+
+    child.kill("SIGKILL");
+    const killed = await childExit;
+    assert.equal(killed.signal, "SIGKILL", `agent child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
+    try { process.kill(testPid, "SIGKILL"); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+    resumed = new AutonomousAgent({ endpoint: gateway.url, model: "m", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true } as any, 1, undefined, { durable: true });
+    resumed.ui = new Proxy({}, { get: () => () => {} });
+    const taskId = fs.readFileSync(taskIdFile, "utf8").trim();
+    const recovery = await resumed.recoverFromTaskState(taskId);
+    assert.equal(recovery.interrupted, true, "restart identifies the durable verification operation left in flight");
+    await resumed.runTurn("Continue.", undefined, { resume: true });
+
+    assert.equal(fs.readFileSync(effects, "utf8"), "ran\n", "resume must not rerun the repository test command");
+    const toolResults = gateway.requests.flatMap((request: any) => request.messages ?? [])
+      .filter((message: any) => message.role === "tool")
+      .map((message: any) => String(message.content));
+    assert.equal(toolResults.length, 1, `the interrupted verification has one unknown result and was not dispatched again: ${JSON.stringify(toolResults)}`);
+    assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
+  } finally {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (Number.isSafeInteger(testPid) && testPid! > 1) {
+      try { process.kill(testPid!, "SIGKILL"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+    resumed?.shutdown();
+    await gateway.close();
+    process.chdir(previousCwd);
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
+  }
+});
+
 test("a crash during a multi-tool response preserves a completed sibling and does not replay the unknown sibling", async () => {
   const { effects, toolResults } = await recoverAfterProcessCrash(true);
   assert.equal(effects, "completed\npending\n", "the completed sibling remains once and the unknown sibling is not repeated");
