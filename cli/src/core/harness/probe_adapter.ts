@@ -1,9 +1,8 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { wrapSandboxedCommand } from "../../sandbox.js";
-import { prepareSandboxedProbeCommand, runProbeProcess, scrubProbeEnv } from "./probe_process.js";
+import { prepareSandboxedProbeCommand, PROBE_TEMP_ROOT, runProbeProcess, scrubProbeEnv } from "./probe_process.js";
 import { copyProbeTree } from "./probe_tree.js";
 import { HarnessStore } from "./store.js";
 import { writeProbeArtifacts } from "./probe_artifacts.js";
@@ -27,7 +26,7 @@ export class MockProbeAdapter implements ProbeAdapter {
   async run(input: ProbeInput): Promise<ProbeResult> {
     const startedAt = new Date().toISOString();
     const start = Date.now();
-    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "hir-mock-"));
+    const workspace = fs.mkdtempSync(path.join(PROBE_TEMP_ROOT, "hir-mock-"));
     const work = path.join(workspace, "candidate");
     try {
       copyProbeTree(input.candidatePath, work);
