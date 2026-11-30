@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { wrapSandboxedCommand } from "../../sandbox.js";
-import { runProbeProcess, scrubProbeEnv } from "./probe_process.js";
+import { prepareSandboxedProbeCommand, runProbeProcess, scrubProbeEnv } from "./probe_process.js";
 import { copyProbeTree } from "./probe_tree.js";
 import { writeProbeArtifacts } from "./probe_artifacts.js";
 import type { ProbeResult } from "./types.js";
@@ -58,14 +58,18 @@ export class RealProbeAdapter implements ProbeAdapter {
         const probeId = `hprobe_${randomUUID()}`;
         const containerName = useSandbox && sandboxed.engine === "docker" ? `nexus-hir-${probeId.slice(-24)}` : undefined;
         const executable = useSandbox ? (sandboxed.engine === "bwrap" ? "bwrap" : "docker") : "bash";
-        const args = useSandbox ? sandboxed.argv!.slice(1) : ["-s"];
+        let args = useSandbox ? sandboxed.argv!.slice(1) : ["-s"];
         if (containerName && args[0] === "run") args.splice(1, 0, "--name", containerName);
+        const sandboxedInput = useSandbox
+          ? prepareSandboxedProbeCommand(sandboxed.engine as "bwrap" | "docker", [sandboxed.argv![0], ...args])
+          : undefined;
+        if (sandboxedInput) args = sandboxedInput.args;
         const r = await runProbeProcess(executable, args, {
           cwd: candidateWork,
           timeoutMs: input.timeoutMs,
           signal: input.signal,
           env: scrubProbeEnv(),
-          ...(!useSandbox ? { stdinScript: cmd } : {}),
+          ...(sandboxedInput ? { stdinScript: sandboxedInput.stdinScript } : !useSandbox ? { stdinScript: cmd } : {}),
           ...(containerName ? { dockerContainerName: containerName } : {}),
         });
         stdout = r.stdout;
