@@ -191,6 +191,8 @@ nexus audit --errors
 nexus audit --tool run_command
 ```
 
+Each flight log has a 64 MiB write limit by default. Set `NEXUS_MAX_FLIGHT_LOG_BYTES` in the environment that launches Nexus to choose another limit; values are capped at 512 MiB. When a log reaches its limit, Nexus preserves the existing records, adds a `recording_gap` marker when storage allows, and stops appending to that flight. Replay and audit verification treat a persisted gap marker as incomplete; if storage cannot save the marker, only the runtime warning remains. This is a per-flight limit; it does not cap the combined size of all retained Nexus data.
+
 ### `nexus audit export` / `nexus audit verify`
 `nexus audit export <id>` writes the evidence of one saved task or session as an **audit bundle**: a directory holding the session export, the validation receipts, the last turn, the verifier attempts, the verification-configuration attempts, the requirement evidence, the operation diffs and the flight logs, with a `manifest.json` that records the SHA-256 of every file. `nexus audit verify <bundle-dir>` checks such a directory against its manifest. Neither uses a model, and `verify` checks integrity only: it re-runs nothing. The full description is [`docs/AUDIT.md`](AUDIT.md).
 
