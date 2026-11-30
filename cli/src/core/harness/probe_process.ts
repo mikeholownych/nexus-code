@@ -86,12 +86,17 @@ export interface ProbeProcessResult {
 function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform === "win32") {
     if (signal === "SIGKILL" && child.pid !== undefined) {
-      const result = spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-        stdio: "ignore",
-        timeout: 1_000,
-        env: { PATH: process.env.PATH },
-      });
-      if (!result.error && result.status === 0) return;
+      const taskkill = trustedSystemTool("taskkill");
+      if (taskkill) {
+        const result = spawnSync(taskkill, ["/PID", String(child.pid), "/T", "/F"], {
+          stdio: "ignore",
+          timeout: 1_000,
+          windowsHide: true,
+          env: { SystemRoot: "C:\\Windows" },
+          shell: false,
+        });
+        if (!result.error && result.status === 0) return;
+      }
     }
     child.kill(signal);
     return;
