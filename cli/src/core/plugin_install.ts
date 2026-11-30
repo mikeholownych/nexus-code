@@ -1,10 +1,11 @@
 /**
  * HK-2: install, list, remove and verify plugin packages under `~/.config/nexus/installed-plugins/`.
  *
- * Install from a local directory that contains `nexus-plugin.json`. A git URL pinned to a full commit hash is a
- * follow-up slice. The install receipt records the tree digest so `verify` detects modified installs. No auto-update.
+ * Install from a local directory or a Git URL pinned to a full commit hash. The receipt records the resolved commit
+ * and tree digest so `verify` detects modified installs. No auto-update.
  */
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -27,10 +28,10 @@ export interface PluginInstallReceipt {
   version: 1;
   name: string;
   pluginVersion: string;
-  /** Absolute path of the source at install time (local path). */
+  /** Absolute path for local installs; the credential-free URL for Git installs. */
   source: string;
   sourceKind: "local" | "git";
-  /** Full commit hash when sourceKind is git (reserved). */
+  /** Full commit hash when sourceKind is git. */
   commit?: string;
   installedAt: string;
   /** SHA-256 of the manifest bytes at install. */
@@ -58,7 +59,7 @@ function receiptPath(installDir: string): string {
 function copyDir(src: string, dest: string): void {
   fs.mkdirSync(dest, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (entry.name === INSTALL_RECEIPT_NAME) continue;
+    if (entry.name === INSTALL_RECEIPT_NAME || entry.name === ".git") continue;
     const from = path.join(src, entry.name);
     const to = path.join(dest, entry.name);
     if (entry.isDirectory()) copyDir(from, to);
@@ -69,13 +70,16 @@ function copyDir(src: string, dest: string): void {
 /** Permissions the managed policy currently allows for plugins. Empty list means none (fail closed for install). */
 export type PermissionGate = (permissions: PluginPermission[]) => string | undefined;
 
+type InstallSource = { sourceKind: "local" } | { sourceKind: "git"; source: string; commit: string };
+
 /**
- * Installs a local plugin package into the install root.
+ * Installs a plugin package directory into the install root.
  * `permissionGate` returns a refusal reason when the package's permissions exceed policy.
  */
-export function installPluginFromLocal(
+function installPluginFromDirectory(
   sourceDir: string,
-  options: { home?: string; permissionGate?: PermissionGate; now?: () => string } = {},
+  options: { home?: string; permissionGate?: PermissionGate; now?: () => string },
+  provenance: InstallSource,
 ): { receipt: PluginInstallReceipt; installDir: string; manifest: PluginManifest } {
   const abs = path.resolve(sourceDir);
   if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
@@ -101,8 +105,9 @@ export function installPluginFromLocal(
       version: 1,
       name: manifest.name,
       pluginVersion: manifest.pluginVersion,
-      source: abs,
-      sourceKind: "local",
+      source: provenance.sourceKind === "local" ? abs : provenance.source,
+      sourceKind: provenance.sourceKind,
+      ...(provenance.sourceKind === "git" ? { commit: provenance.commit } : {}),
       installedAt: (options.now ?? (() => new Date().toISOString()))(),
       manifestSha256,
       treeDigest,
@@ -116,6 +121,13 @@ export function installPluginFromLocal(
   }
 }
 
+export function installPluginFromLocal(
+  sourceDir: string,
+  options: { home?: string; permissionGate?: PermissionGate; now?: () => string } = {},
+): { receipt: PluginInstallReceipt; installDir: string; manifest: PluginManifest } {
+  return installPluginFromDirectory(sourceDir, options, { sourceKind: "local" });
+}
+
 export function readInstallReceipt(installDir: string): PluginInstallReceipt {
   const read = readHardenedFile(receiptPath(installDir), { maxBytes: 64 * 1024 });
   if (!read) throw new PluginInstallError("install receipt is missing");
@@ -127,6 +139,10 @@ export function readInstallReceipt(installDir: string): PluginInstallReceipt {
     throw new PluginInstallError("install receipt is missing required fields");
   }
   if (r.sourceKind !== "local" && r.sourceKind !== "git") throw new PluginInstallError(`install receipt sourceKind '${String(r.sourceKind)}' is not supported`);
+  if (r.sourceKind === "git" && (typeof r.commit !== "string" || !/^[0-9a-f]{40}$/.test(r.commit))) {
+    throw new PluginInstallError("git install receipt must include a full 40-character commit hash");
+  }
+  if (r.sourceKind === "local" && r.commit !== undefined) throw new PluginInstallError("local install receipt cannot include a git commit");
   if (typeof r.installedAt !== "string" || typeof r.manifestSha256 !== "string" || typeof r.treeDigest !== "string") {
     throw new PluginInstallError("install receipt is missing hash fields");
   }
@@ -141,7 +157,7 @@ export function readInstallReceipt(installDir: string): PluginInstallReceipt {
     manifestSha256: r.manifestSha256,
     treeDigest: r.treeDigest,
     permissions: r.permissions as PluginPermission[],
-    ...(typeof r.commit === "string" ? { commit: r.commit } : {}),
+    ...(r.sourceKind === "git" ? { commit: r.commit as string } : {}),
   };
 }
 
@@ -204,15 +220,38 @@ export function sha256Hex(data: Buffer | string): string {
   return createHash("sha256").update(data).digest("hex");
 }
 
-/** Parses a git URL pinned to a full commit hash: `git+https://...#<40-hex>` or `git://...#<40-hex>`. */
+/** Parses an HTTPS, SSH, Git, or file URL pinned to a full commit hash, or an SSH `git@host:path` URL. */
 export function parseGitPluginSource(source: string): { url: string; commit: string } {
+  if (source.length > 2048 || /[\u0000-\u0020\u007f]/.test(source)) throw new PluginInstallError("git source URL is invalid");
   const hashIndex = source.lastIndexOf("#");
   if (hashIndex < 0) throw new PluginInstallError("git source must be pinned to a commit hash with '#<40-hex>'");
-  const url = source.slice(0, hashIndex);
+  let url = source.slice(0, hashIndex);
   const commit = source.slice(hashIndex + 1);
   if (!/^[0-9a-f]{40}$/.test(commit)) throw new PluginInstallError("git source commit must be a full 40-character hex hash");
-  if (!/^git(\+https?|:\/\/|@)/.test(url)) throw new PluginInstallError("git source URL must start with git+, git://, or git@");
-  return { url: url.replace(/^git\+/, ""), commit };
+  if (url.startsWith("git+")) url = url.slice(4);
+  if (/^git@[A-Za-z0-9.-]+:[^\s#?]+$/.test(url)) return { url, commit };
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new PluginInstallError("git source URL must be an HTTPS, SSH, Git, or file URL (or git@host:path)");
+  }
+  if (!["https:", "ssh:", "git:", "file:"].includes(parsed.protocol)) {
+    throw new PluginInstallError("git source URL must use HTTPS, SSH, Git, or file protocol");
+  }
+  if (parsed.username || parsed.password) throw new PluginInstallError("git source URL must not contain credentials");
+  if (parsed.search) throw new PluginInstallError("git source URL must not include query parameters");
+  if (parsed.protocol === "file:") {
+    if (parsed.hostname && parsed.hostname !== "localhost") throw new PluginInstallError("file git source must be local");
+    if (!path.isAbsolute(decodeURIComponent(parsed.pathname))) throw new PluginInstallError("file git source must use an absolute path");
+  } else if (!parsed.hostname || !parsed.pathname || parsed.pathname === "/") {
+    throw new PluginInstallError("git source URL must include a host and repository path");
+  }
+  return { url, commit };
+}
+
+export function isGitPluginSource(source: string): boolean {
+  return /^(?:git\+)?(?:https?:|ssh:|git:|file:)\/\//i.test(source) || /^git@[A-Za-z0-9.-]+:/i.test(source);
 }
 
 /**
@@ -224,19 +263,29 @@ export function installPluginFromGit(
   options: { home?: string; permissionGate?: PermissionGate; now?: () => string } = {},
 ): { receipt: PluginInstallReceipt; installDir: string; manifest: PluginManifest } {
   const { url, commit } = parseGitPluginSource(source);
-  const { execFileSync } = require("node:child_process");
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-plugin-git-"));
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-plugin-git-"));
+  const checkout = path.join(tempRoot, "checkout");
+  const templates = path.join(tempRoot, "empty-templates");
+  fs.mkdirSync(templates);
+  const emptyConfig = path.join(tempRoot, "empty.gitconfig");
+  fs.writeFileSync(emptyConfig, "", { mode: 0o600, flag: "wx" });
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: emptyConfig,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_LFS_SKIP_SMUDGE: "1",
+  };
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_SSH", "GIT_SSH_COMMAND"]) delete env[key];
+  for (const key of Object.keys(env)) if (/^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(key)) delete env[key];
   try {
-    execFileSync("git", ["clone", "--no-checkout", url, tmp], { stdio: "ignore" });
-    execFileSync("git", ["-C", tmp, "checkout", commit], { stdio: "ignore" });
-    const result = installPluginFromLocal(tmp, { ...options, now: options.now });
-    // Patch the receipt to record git source and commit
-    const receipt = { ...result.receipt, source, sourceKind: "git" as const, commit };
-    const receiptPath2 = path.join(result.installDir, INSTALL_RECEIPT_NAME);
-    fs.writeFileSync(receiptPath2, `${JSON.stringify(receipt, null, 2)}\n`);
-    // Update readInstallReceipt to accept git sourceKind
-    return { receipt, installDir: result.installDir, manifest: result.manifest };
+    const gitOptions = { stdio: "ignore" as const, timeout: 120_000, windowsHide: true, env };
+    execFileSync("git", ["clone", "--no-checkout", `--template=${templates}`, "--", url, checkout], gitOptions);
+    execFileSync("git", ["-c", `core.hooksPath=${templates}`, "-C", checkout, "checkout", "--detach", "--force", commit], gitOptions);
+    const resolved = execFileSync("git", ["-C", checkout, "rev-parse", "HEAD"], { ...gitOptions, stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }).trim();
+    if (resolved !== commit) throw new PluginInstallError("Git checkout did not resolve to the requested commit");
+    return installPluginFromDirectory(checkout, options, { source, sourceKind: "git", commit });
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 }

@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import {
+  installPluginFromGit,
   installPluginFromLocal,
   listInstalledPlugins,
+  parseGitPluginSource,
   PluginInstallError,
   removeInstalledPlugin,
   verifyInstalledPlugin,
@@ -82,4 +85,59 @@ test("permissionGate can refuse an install", () => {
     () => installPluginFromLocal(src, { home, permissionGate: () => "permissions exceed policy" }),
     /permissions exceed policy/,
   );
+});
+
+test("git plugin sources require a full commit pin and never store URL credentials", () => {
+  const commit = "0123456789abcdef0123456789abcdef01234567";
+  assert.deepEqual(parseGitPluginSource(`git+https://example.invalid/plugins/demo.git#${commit}`), {
+    url: "https://example.invalid/plugins/demo.git",
+    commit,
+  });
+  assert.throws(() => parseGitPluginSource("git+https://example.invalid/plugins/demo.git"), /pinned to a commit hash/);
+  assert.throws(() => parseGitPluginSource("git+https://example.invalid/plugins/demo.git#deadbeef"), /full 40-character/);
+  assert.throws(() => parseGitPluginSource(`git+https://token@example.invalid/plugins/demo.git#${commit}`), /credentials/);
+  assert.throws(() => parseGitPluginSource(`git+https://example.invalid/plugins/demo.git?token=secret#${commit}`), /query parameters/);
+});
+
+test("installPluginFromGit installs exactly the pinned tree and records a verifiable receipt", (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-hk2-git-home-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const sourceDir = packageDir(home, "git-plugin");
+  execFileSync("git", ["init", sourceDir], { stdio: "ignore" });
+  execFileSync("git", ["-C", sourceDir, "add", "nexus-plugin.json", "README.md"], { stdio: "ignore" });
+  execFileSync("git", ["-C", sourceDir, "-c", "user.name=Nexus Test", "-c", "user.email=nexus-test@example.invalid", "commit", "-m", "plugin"], { stdio: "ignore" });
+  const commit = execFileSync("git", ["-C", sourceDir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  fs.writeFileSync(path.join(sourceDir, "README.md"), "newer than requested pin\n");
+  execFileSync("git", ["-C", sourceDir, "add", "README.md"], { stdio: "ignore" });
+  execFileSync("git", ["-C", sourceDir, "-c", "user.name=Nexus Test", "-c", "user.email=nexus-test@example.invalid", "commit", "-m", "newer plugin"], { stdio: "ignore" });
+  const source = `git+file://${sourceDir}#${commit}`;
+
+  const hookMarker = path.join(home, "clone-hook-ran");
+  const template = path.join(home, "git-template");
+  fs.mkdirSync(path.join(template, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(template, "hooks", "post-checkout"), `#!/bin/sh\nprintf ran > '${hookMarker}'\n`, { mode: 0o700 });
+  const hostileGitConfig = path.join(home, "hostile.gitconfig");
+  fs.writeFileSync(hostileGitConfig, `[init]\n\ttemplateDir = ${template}\n`, { mode: 0o600 });
+  const originalGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = hostileGitConfig;
+
+  let installed: ReturnType<typeof installPluginFromGit>;
+  try {
+    installed = installPluginFromGit(source, { home });
+  } finally {
+    if (originalGlobalConfig === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = originalGlobalConfig;
+  }
+  assert.equal(installed.receipt.sourceKind, "git");
+  assert.equal(installed.receipt.source, source);
+  assert.equal(installed.receipt.commit, commit);
+  assert.equal(fs.readFileSync(path.join(installed.installDir, "README.md"), "utf8"), "demo plugin\n", "the package content comes from the requested commit, not the default branch head");
+  assert.equal(fs.existsSync(hookMarker), false, "Git hooks from the operator's global template are not executed");
+  assert.equal(listInstalledPlugins(home)[0]?.receipt.commit, commit);
+  assert.deepEqual(verifyInstalledPlugin("git-plugin", home), {
+    ok: true,
+    name: "git-plugin",
+    treeDigest: installed.receipt.treeDigest,
+  });
+  assert.equal(fs.existsSync(path.join(installed.installDir, ".git")), false, "the checkout's Git metadata is not installed");
 });

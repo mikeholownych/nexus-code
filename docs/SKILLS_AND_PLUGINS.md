@@ -139,10 +139,15 @@ A distributable plugin package is a directory with `nexus-plugin.json` at its ro
 
 ```text
 nexus plugins install <local-dir>
+nexus plugins install git+https://github.com/owner/plugin.git#<full-commit-hash>
 nexus plugins list-installed
 nexus plugins verify [name]
 nexus plugins remove <name>
 ```
+
+Git installs check out the requested 40-character commit and record that commit in the install receipt. URL credentials
+and query parameters are refused so they cannot be written to the receipt. The checked-out `.git` metadata is not copied
+into the installed package.
 
 `nexus plugins` / `nexus plugins list` lists **loaded** JS modules from the plugin search path.
 
