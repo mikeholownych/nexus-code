@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { HarnessConfig } from "./types.js";
-import { acquireActiveAcpSessionLease, configuredMaxActiveAcpSessions } from "./core/client_lease.js";
+import { acquireActiveAcpSessionLease, configuredMaxActiveAcpSessions, configuredMaxActiveSessions } from "./core/client_lease.js";
 import type { ResourceSlotLease } from "./core/shared_resource_admission.js";
 import { ApplicationCore } from "./core/app.js";
 import { pinBase, VERIFY_KILL_GRACE_MS, VerifyService, type PinnedBase, type VerifyServiceDeps } from "./core/verify_service.js";
@@ -138,14 +138,14 @@ export class AcpStdioServer {
 
   private reserveActiveSession(id: AcpId): ResourceSlotLease | undefined {
     try {
-      const maximum = configuredMaxActiveAcpSessions();
+      const maximum = Math.min(configuredMaxActiveSessions(), configuredMaxActiveAcpSessions());
       const lease = this.options.acquireSessionLease
         ? this.options.acquireSessionLease()
         : acquireActiveAcpSessionLease(process.env.HOME || os.homedir(), maximum);
       if (lease) return lease;
       this.replyError(id, {
         code: ACP_ERROR.INTERNAL_ERROR,
-        message: `the global ACP session limit (${maximum}) has been reached; close another active session before starting one`,
+        message: `the global active-session limit affecting ACP (${maximum}) has been reached; close another active session before starting one`,
       });
       return undefined;
     } catch (error: any) {

@@ -9,33 +9,91 @@ const heartbeatTimers = new WeakMap<FileGuard, ReturnType<typeof setInterval>>()
 const activeClientSlots = new WeakMap<FileGuard, ResourceSlotLease>();
 const activeClientHeartbeatTimers = new WeakMap<FileGuard, ReturnType<typeof setInterval>>();
 export const DEFAULT_MAX_ACTIVE_CLIENTS = MAX_SHARED_RESOURCE_CAPACITY;
-/** Active ACP sessions share the same bounded kernel-lease admission mechanism as client processes. */
+/** Active agent sessions share one per-home cap across CLI/TUI and ACP adapters. */
+export const DEFAULT_MAX_ACTIVE_SESSIONS = MAX_SHARED_RESOURCE_CAPACITY;
+/** ACP also retains its adapter-specific cap for compatibility. */
 export const DEFAULT_MAX_ACTIVE_ACP_SESSIONS = MAX_SHARED_RESOURCE_CAPACITY;
 
-export function configuredMaxActiveAcpSessions(): number {
-  const raw = process.env.NEXUS_MAX_ACTIVE_ACP_SESSIONS;
-  const value = raw === undefined ? DEFAULT_MAX_ACTIVE_ACP_SESSIONS : Number(raw);
+// Capture the operator limit before project .env files are loaded. The same value
+// must be used by every adapter process that joins the per-home admission pool.
+const configuredMaxActiveSessionsRaw = process.env.NEXUS_MAX_ACTIVE_SESSIONS;
+
+function parseCapacity(raw: string | undefined, setting: string, defaultValue = MAX_SHARED_RESOURCE_CAPACITY): number {
+  const value = raw === undefined ? defaultValue : Number(raw);
   if ((raw !== undefined && !/^\d+$/.test(raw)) || !Number.isSafeInteger(value) || value < 1 || value > MAX_SHARED_RESOURCE_CAPACITY) {
-    throw new Error(`Invalid NEXUS_MAX_ACTIVE_ACP_SESSIONS='${raw ?? value}': expected an integer from 1 to ${MAX_SHARED_RESOURCE_CAPACITY}.`);
+    throw new Error(`Invalid ${setting}='${raw ?? value}': expected an integer from 1 to ${MAX_SHARED_RESOURCE_CAPACITY}.`);
   }
   return value;
 }
 
+export function configuredMaxActiveSessions(): number {
+  return parseCapacity(configuredMaxActiveSessionsRaw, "NEXUS_MAX_ACTIVE_SESSIONS", DEFAULT_MAX_ACTIVE_SESSIONS);
+}
+
+export function configuredMaxActiveAcpSessions(): number {
+  return parseCapacity(process.env.NEXUS_MAX_ACTIVE_ACP_SESSIONS, "NEXUS_MAX_ACTIVE_ACP_SESSIONS", DEFAULT_MAX_ACTIVE_ACP_SESSIONS);
+}
+
+function homeResourceAdmission(homeDir: string): SharedResourceAdmission {
+  const leasePath = clientLeasePath(homeDir);
+  const homeAdmissionDir = path.join(path.dirname(leasePath), path.basename(leasePath, ".guard"), "resource-admission");
+  return new SharedResourceAdmission(homeAdmissionDir, { guardWaitMs: 10_000 });
+}
+
+/** Reserve one live application session in the pool shared by every Nexus adapter. */
+export function acquireActiveSessionLease(
+  homeDir: string,
+  maxActiveSessions = configuredMaxActiveSessions(),
+): ResourceSlotLease | null {
+  if (!Number.isSafeInteger(maxActiveSessions) || maxActiveSessions < 1 || maxActiveSessions > MAX_SHARED_RESOURCE_CAPACITY) {
+    throw new Error(`Invalid active session limit: expected an integer from 1 to ${MAX_SHARED_RESOURCE_CAPACITY}.`);
+  }
+  return homeResourceAdmission(homeDir).acquireNamed("active-agent-sessions", maxActiveSessions, "agent session");
+}
+
+export class ActiveSessionLimitError extends Error {
+  constructor(readonly limit: number) {
+    super(`Nexus active session limit (${limit}) reached; close another active session or raise NEXUS_MAX_ACTIVE_SESSIONS to a value from 1 to ${MAX_SHARED_RESOURCE_CAPACITY}.`);
+    this.name = "ActiveSessionLimitError";
+  }
+}
+
 /**
- * Reserve one active ACP session across all Nexus processes using this canonical HOME. The lease is kernel-owned:
- * it releases on explicit close or when the owning process exits, including an abrupt process crash.
+ * Reserve one active ACP session in the global adapter pool and ACP's compatible
+ * adapter-specific pool. Both kernel leases release on close or process exit.
  */
 export function acquireActiveAcpSessionLease(
   homeDir: string,
-  maxActiveSessions = configuredMaxActiveAcpSessions(),
+  maxActiveAcpSessions = configuredMaxActiveAcpSessions(),
+  maxActiveSessions = configuredMaxActiveSessions(),
 ): ResourceSlotLease | null {
-  if (!Number.isSafeInteger(maxActiveSessions) || maxActiveSessions < 1 || maxActiveSessions > MAX_SHARED_RESOURCE_CAPACITY) {
+  if (!Number.isSafeInteger(maxActiveAcpSessions) || maxActiveAcpSessions < 1 || maxActiveAcpSessions > MAX_SHARED_RESOURCE_CAPACITY) {
     throw new Error(`Invalid active ACP session limit: expected an integer from 1 to ${MAX_SHARED_RESOURCE_CAPACITY}.`);
   }
-  const leasePath = clientLeasePath(homeDir);
-  const homeAdmissionDir = path.join(path.dirname(leasePath), path.basename(leasePath, ".guard"), "resource-admission");
-  const admission = new SharedResourceAdmission(homeAdmissionDir, { guardWaitMs: 10_000 });
-  return admission.acquireNamed("active-acp-sessions", maxActiveSessions, "ACP session");
+  const globalLease = acquireActiveSessionLease(homeDir, maxActiveSessions);
+  if (!globalLease) return null;
+  try {
+    const acpLease = homeResourceAdmission(homeDir).acquireNamed("active-acp-sessions", maxActiveAcpSessions, "ACP session");
+    if (!acpLease) {
+      globalLease.release();
+      return null;
+    }
+    let released = false;
+    return {
+      release() {
+        if (released) return;
+        released = true;
+        try {
+          acpLease.release();
+        } finally {
+          globalLease.release();
+        }
+      },
+    };
+  } catch (error) {
+    globalLease.release();
+    throw error;
+  }
 }
 
 export class ClientActiveLimitError extends Error {

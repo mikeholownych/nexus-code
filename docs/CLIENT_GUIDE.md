@@ -31,16 +31,16 @@ Provider disclosure is explicit for cloud destinations. Local inference keeps ta
 
 Saved sessions and task state live under `~/.nexus/`. Use `/sessions`, `/resume [id]`, and `/export [md|json]` to inspect, resume, or export a session. Exports are written into the current workspace; inspect and protect them as source data. `/compact` summarizes older context to make room, while durable findings and the active plan are retained where supported. `/doctor` checks the current runtime; `nexus doctor --deep` performs a minimal inference probe and can incur model cost.
 
-On Linux, Nexus admits up to 64 concurrent CLI client processes using the same canonical Nexus home. To set a different per-home limit, export `NEXUS_MAX_ACTIVE_CLIENTS` in the launching shell or service environment before starting Nexus; accepted values are 1 through 64. For example:
+On Linux, Nexus admits up to 64 active agent sessions across CLI/TUI and ACP adapters that use the same canonical Nexus home. Set `NEXUS_MAX_ACTIVE_SESSIONS` in the launching shell or service environment to lower the shared limit to a value from 1 through 64. The value is read before project `.env` files load, so set it in the parent environment and keep it consistent across processes sharing that home. For example:
 
 ```sh
-export NEXUS_MAX_ACTIVE_CLIENTS=8
+export NEXUS_MAX_ACTIVE_SESSIONS=8
 nexus
 ```
 
-The setting is read before project `.env` files load, so it must be present in the parent environment. This limit applies independently to each Nexus home on one Linux host; it does not count sessions hosted inside a process or limit aggregate CPU and memory use across homes.
+This session limit applies independently to each Nexus home on one Linux host. The separate `NEXUS_MAX_ACTIVE_CLIENTS` setting continues to limit CLI client processes. Neither limit bounds aggregate CPU, memory, provider spend, or non-Nexus processes.
 
-On Linux, ACP connections have a separate per-home limit of 64 active sessions across Nexus processes. Set `NEXUS_MAX_ACTIVE_ACP_SESSIONS` in the launching shell or service environment to lower it to a value from 1 to 64. Keep the value consistent for ACP processes using the same home; while sessions are active, a conflicting capacity fails closed. The existing per-connection limit of four sessions still applies.
+ACP also retains its adapter-specific per-home limit for compatibility. Set `NEXUS_MAX_ACTIVE_ACP_SESSIONS` from 1 through 64 to lower that additional cap; the effective ACP limit is the lower of the shared session cap and the ACP-specific cap. The existing per-connection limit of four sessions still applies.
 
 An interrupted or limited run is not a successful result. Read the final execution/outcome fields, run the project's verifier, and resume explicitly when needed. Recovery is bounded by saved session state and the provider's availability; it cannot reconstruct output the provider never returned.
 

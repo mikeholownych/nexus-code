@@ -95,7 +95,7 @@ test("ACP session admission fails closed before startup and releases the session
     await until(output, (items) => items.some((item) => item.id === 1));
     send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: repo, mcpServers: [] } });
     const denied = await until(output, (items) => items.some((item) => item.id === 2 && item.error));
-    assert.match(denied.find((item) => item.id === 2).error.message, /global ACP session limit/);
+    assert.match(denied.find((item) => item.id === 2).error.message, /global active-session limit affecting ACP/);
     assert.equal(starts, 0, "admission denial must precede sidecar startup");
 
     allowAdmission = true;

@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { acquireActiveAcpSessionLease, acquireClientLease, releaseClientLease } from "../src/core/client_lease.js";
+import { acquireActiveAcpSessionLease, acquireActiveSessionLease, acquireClientLease, releaseClientLease } from "../src/core/client_lease.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const testRoot = fs.mkdtempSync(path.join("/var/tmp", "nexus-client-admission-"));
@@ -68,11 +68,11 @@ function concurrentProbe(targetHome: string, maxActiveClients: number): Promise<
   });
 }
 
-function acpSessionProbe(targetHome: string, maxActiveSessions: number, releaseBeforeExit = true): ReturnType<typeof spawnSync> {
+function acpSessionProbe(targetHome: string, maxActiveAcpSessions: number, releaseBeforeExit = true, maxActiveSessions = 64): ReturnType<typeof spawnSync> {
   const source = `
     import { acquireActiveAcpSessionLease } from "./src/core/client_lease.ts";
     try {
-      const lease = acquireActiveAcpSessionLease(process.env.HOME, ${maxActiveSessions});
+      const lease = acquireActiveAcpSessionLease(process.env.HOME, ${maxActiveAcpSessions}, ${maxActiveSessions});
       console.log(lease ? "admitted" : "denied");
       if (${releaseBeforeExit}) lease?.release();
     } catch (error) {
@@ -161,6 +161,38 @@ describe("cross-process client admission", { skip: process.platform !== "linux" 
 });
 
 describe("cross-process ACP session admission", { skip: process.platform !== "linux" || typeof process.getuid !== "function" }, () => {
+  it("shares the global agent-session pool with non-ACP adapters", () => {
+    const targetHome = home("shared-agent-session-capacity");
+    const cliSession = acquireActiveSessionLease(targetHome, 1);
+    assert.ok(cliSession);
+    try {
+      const denied = acpSessionProbe(targetHome, 1, true, 1);
+      assert.equal(denied.status, 0, denied.stderr);
+      assert.equal(denied.stdout.trim(), "denied");
+    } finally {
+      cliSession.release();
+    }
+    const admitted = acpSessionProbe(targetHome, 1, true, 1);
+    assert.equal(admitted.status, 0, admitted.stderr);
+    assert.equal(admitted.stdout.trim(), "admitted");
+  });
+
+  it("releases the global slot when the ACP-specific cap rejects admission", () => {
+    const targetHome = home("acp-specific-cap-releases-global-slot");
+    const existingAcpSession = acquireActiveAcpSessionLease(targetHome, 1, 2);
+    assert.ok(existingAcpSession);
+    try {
+      const denied = acpSessionProbe(targetHome, 1, true, 2);
+      assert.equal(denied.status, 0, denied.stderr);
+      assert.equal(denied.stdout.trim(), "denied");
+      const otherAdapterSession = acquireActiveSessionLease(targetHome, 2);
+      assert.ok(otherAdapterSession, "ACP-specific denial must release its already acquired global slot");
+      otherAdapterSession.release();
+    } finally {
+      existingAcpSession.release();
+    }
+  });
+
   it("denies a session across processes at capacity and admits it after release", () => {
     const targetHome = home("acp-session-capacity");
     const lease = acquireActiveAcpSessionLease(targetHome, 1);
