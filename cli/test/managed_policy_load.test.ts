@@ -173,8 +173,8 @@ const FILE_ROWS: { name: string; setup: (fake: FakeFs, file: string) => void; co
   { name: "a file of comments only", setup: (f, file) => (f.nodes.get(file)!.bytes = Buffer.from("# nothing yet\n\n")), code: "empty", detail: "the file is empty; a policy file needs at least the line `schema_version = 1`" },
   { name: "a missing schema_version", setup: (f, file) => (f.nodes.get(file)!.bytes = Buffer.from("[approval]\nstrict = true\n")), code: "schema_version_missing", detail: "schema_version is missing; add `schema_version = 1` as the first line" },
   { name: "a schema_version that is not a number", setup: (f, file) => (f.nodes.get(file)!.bytes = Buffer.from('schema_version = "1"\n')), code: "wrong_type", line: 1, detail: "key 'schema_version' must be a whole number" },
-  { name: "schema_version above the supported one", setup: (f, file) => (f.nodes.get(file)!.bytes = Buffer.from("# next\nschema_version = 2\n[approval]\nstrict = true\nfuture_key = 1\n")), code: "schema_version_unsupported", line: 2, detail: "schema_version 2 is not supported by this Nexus (supported: 1); upgrade Nexus before rolling out this policy" },
-  { name: "schema_version zero", setup: (f, file) => (f.nodes.get(file)!.bytes = Buffer.from("schema_version = 0\n")), code: "schema_version_unsupported", line: 1, detail: "schema_version 0 is not supported by this Nexus (supported: 1); upgrade Nexus before rolling out this policy" },
+  { name: "schema_version above the supported one", setup: (f, file) => (f.nodes.get(file)!.bytes = Buffer.from("# next\nschema_version = 3\n[approval]\nstrict = true\nfuture_key = 1\n")), code: "schema_version_unsupported", line: 2, detail: "schema_version 3 is not supported by this Nexus (supported: 1, 2); upgrade Nexus before rolling out this policy" },
+  { name: "schema_version zero", setup: (f, file) => (f.nodes.get(file)!.bytes = Buffer.from("schema_version = 0\n")), code: "schema_version_unsupported", line: 1, detail: "schema_version 0 is not supported by this Nexus (supported: 1, 2); upgrade Nexus before rolling out this policy" },
 ];
 
 for (const tier of ["system", "user"] as const) {
