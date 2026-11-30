@@ -52,6 +52,30 @@ test("probe process keeps shell metacharacters in argv literal", async (t) => {
   assert.equal(fs.existsSync(marker), false);
 });
 
+test("probe process does not resolve an allowlisted executable through caller PATH", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-path-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const systemBwrap = ["/usr/bin/bwrap", "/bin/bwrap"].find((candidate) => fs.existsSync(candidate));
+  if (process.platform === "win32" || !systemBwrap) {
+    t.skip("trusted system Bubblewrap is unavailable on this platform");
+    return;
+  }
+
+  const fakeBin = path.join(root, "bin");
+  const marker = path.join(root, "path-shadowed");
+  fs.mkdirSync(fakeBin);
+  fs.writeFileSync(path.join(fakeBin, "bwrap"), `#!/bin/sh\nprintf hijacked > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o755 });
+
+  const result = await runProbeProcess("bwrap", ["--version"], {
+    cwd: root,
+    timeoutMs: 2_000,
+    env: { PATH: fakeBin },
+  });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.existsSync(marker), false, "caller PATH cannot replace the trusted Bubblewrap executable");
+});
+
 test("mock verifier never runs task-suite shell with host environment or writable host filesystem", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-mock-boundary-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

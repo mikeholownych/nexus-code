@@ -1,15 +1,16 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { trustedSystemTool } from "../../trusted_system_tool.js";
 
 const KILL_GRACE_MS = 500;
 const OUTPUT_LIMIT = 1024 * 1024;
 
 export type ProbeProcessExecutable = "bash" | "bwrap" | "docker" | "node";
 
-function resolveProbeProcessExecutable(executable: ProbeProcessExecutable): string {
+function resolveProbeProcessExecutable(executable: ProbeProcessExecutable): string | undefined {
   switch (executable) {
-    case "bash": return process.platform === "win32" ? "bash" : "/bin/bash";
-    case "bwrap": return "bwrap";
-    case "docker": return "docker";
+    case "bash": return process.platform === "win32" ? trustedSystemTool("bash") : "/bin/bash";
+    case "bwrap": return trustedSystemTool("bwrap");
+    case "docker": return trustedSystemTool("docker");
     case "node": return process.execPath;
     default: throw new Error("unsupported probe process executable");
   }
@@ -74,8 +75,13 @@ export function runProbeProcess(
 
   return new Promise((resolve) => {
     let child: ChildProcess;
+    const resolvedExecutable = resolveProbeProcessExecutable(executable);
+    if (!resolvedExecutable) {
+      resolve({ status: null, signal: null, error: `${executable} is not available as a trusted system executable`, timedOut: false, cancelled: false, stdout: "", stderr: "" });
+      return;
+    }
     try {
-      child = spawn(resolveProbeProcessExecutable(executable), args, {
+      child = spawn(resolvedExecutable, args, {
         cwd: options.cwd,
         detached: process.platform !== "win32",
         env: options.env ?? scrubProbeEnv(),
@@ -137,7 +143,8 @@ export function runProbeProcess(
       options.signal?.removeEventListener("abort", onAbort);
       if (options.dockerContainerName && (termination || result.error || result.status === null)) {
         // Killing the Docker CLI does not stop its container. Name it at launch and remove it on abort/deadline.
-        spawnSync("docker", ["rm", "--force", options.dockerContainerName], { stdio: "ignore", timeout: 5_000, env: scrubProbeEnv() });
+        const docker = trustedSystemTool("docker");
+        if (docker) spawnSync(docker, ["rm", "--force", options.dockerContainerName], { stdio: "ignore", timeout: 5_000, env: scrubProbeEnv() });
       }
       resolve({
         ...result,
