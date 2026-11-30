@@ -34,11 +34,13 @@ async function recoverAfterProcessCrash(includeCompletedSibling: boolean): Promi
   process.env.XDG_CONFIG_HOME = path.join(home, ".config");
   const repo = makeRepo({ "README.md": "base\n" });
   const counter = path.join(root, "effects.txt");
+  const lateEffect = path.join(root, "late-effect.txt");
   const commandPidFile = path.join(root, "command.pid");
   const taskIdFile = path.join(root, "task-id.txt");
   const completedCall = { name: "run_command", args: { command: `printf 'completed\\n' >> '${counter}'; printf 'completed\\n'` } };
   const pendingLabel = includeCompletedSibling ? "pending" : "ran";
-  const pendingCommand = `printf '%s\\n' "$$" > '${commandPidFile}'; printf '${pendingLabel}\\n' >> '${counter}'; if [ "$(wc -l < '${counter}')" -gt ${includeCompletedSibling ? 2 : 1} ]; then exit 0; fi; exec sleep 60`;
+  const delayedChild = process.platform === "win32" ? "" : `(sleep 1; printf 'late\\n' >> '${lateEffect}') & `;
+  const pendingCommand = `printf '%s\\n' "$$" > '${commandPidFile}'; printf '${pendingLabel}\\n' >> '${counter}'; if [ "$(wc -l < '${counter}')" -gt ${includeCompletedSibling ? 2 : 1} ]; then exit 0; fi; ${delayedChild}exec sleep 60`;
   const pendingCall = { name: "run_command", args: { command: pendingCommand, timeout_secs: 120 } };
   const initialCalls = includeCompletedSibling ? [completedCall, pendingCall] : [pendingCall];
   const gateway = await startGateway((n) => n === 1
@@ -91,8 +93,17 @@ async function recoverAfterProcessCrash(includeCompletedSibling: boolean): Promi
     child.kill("SIGKILL");
     const killed = await childExit;
     assert.equal(killed.signal, "SIGKILL", `child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
-    try { process.kill(commandPid, "SIGKILL"); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    if (process.platform !== "win32") {
+      await waitFor("the engine to end the owned command process group after its client dies", () => {
+        try {
+          process.kill(-commandPid!, 0);
+          return false;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
+          throw error;
+        }
+      }, 7_000);
+      assert.equal(fs.existsSync(lateEffect), false, "a descendant command must not continue producing side effects after the CLI process dies");
     }
 
     const taskId = fs.readFileSync(taskIdFile, "utf8").trim();
