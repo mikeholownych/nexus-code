@@ -33,9 +33,10 @@ export const browserScreenshotCapability: CanonicalCapability = {
   "id": "browser_shot",
   "modelToolName": "browser_screenshot",
   "category": "browser",
-  "mutating": false,
-  "effect": "egress",
-  "sideEffectContract": "Capture simulated browser viewport screenshot",
+  "mutating": true,
+  "effect": "write_workspace",
+  "changesWorkspace": true,
+  "sideEffectContract": "Capture and persist simulated browser viewport screenshot in the workspace",
   "backend": "ts_native",
   "toolDefinition": {
     "type": "function",
