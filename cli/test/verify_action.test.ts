@@ -343,7 +343,7 @@ test("verify action: with sandbox: bwrap a real fix is VERIFIED and the receipt 
     const confined = await runAction({ NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_BASE: base, NEXUS_VERIFY_APPROVE_VERIFIER: BASE_VERIFIER_DIGEST, NEXUS_VERIFY_DELIVERABLES: "src/math.js", NEXUS_VERIFY_SANDBOX: "bwrap" });
     assert.equal(confined.code, 0, said(confined));
     assert.equal(confined.outputs.verdict, "VERIFIED");
-    assert.deepEqual(confined.receipt.sandbox, { requested: true, engine: "bwrap", network: false });
+    assert.deepEqual(confined.receipt.sandbox, { requested: true, engine: "bwrap", network: false, profile: "default" });
     assert.deepEqual(confined.receipt.runs.map((ran: any) => ran.sandboxed), [true, true]);
   });
 });
