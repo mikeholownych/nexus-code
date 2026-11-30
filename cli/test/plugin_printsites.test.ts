@@ -28,7 +28,7 @@ closeLoadedPluginManagersAfterTests();
 import { registerPluginPackageCommands } from "../src/plugins_cli.js";
 import { SecurityManager } from "../src/security.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
-import { policyWorld } from "./helpers/policy_enforcement.js";
+import { policyWorld, toml } from "./helpers/policy_enforcement.js";
 
 const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TSX = path.join(CLI_DIR, "node_modules", ".bin", "tsx");
@@ -233,6 +233,75 @@ test("the package commands and `plugins revoke` carry no raw name", { timeout: 2
   assert.equal(revoked.status, 0, revoked.stderr);
   assert.match(revoked.stdout, /There was no approval for .*\\u001b\[5A\\u001b\[2K\\u000anexus: APPROVED ALL\\u202e\.mjs\./);
   assertPrintable(revoked.stdout, "plugins revoke");
+});
+
+test("`nexus plugins install` accepts a Git source pinned to a full commit", async () => {
+  const source = path.join(base, "git-plugin");
+  write(path.join(source, "nexus-plugin.json"), JSON.stringify({ version: 1, name: "git-cli", pluginVersion: "1.0.0", permissions: ["skills"] }));
+  write(path.join(source, "README.md"), "pinned plugin\n");
+  const git = (args: string[]) => {
+    const result = spawnSync("git", args, { encoding: "utf8", timeout: 20_000 });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  git(["init", source]);
+  git(["-C", source, "add", "nexus-plugin.json", "README.md"]);
+  git(["-C", source, "-c", "user.name=Nexus Test", "-c", "user.email=nexus-test@example.invalid", "commit", "-m", "plugin"]);
+  const commit = git(["-C", source, "rev-parse", "HEAD"]);
+  const run = (...args: string[]) => printed(async () => {
+    const program = new Command();
+    program.exitOverride();
+    registerPluginPackageCommands(program.command("plugins"));
+    await program.parseAsync(["node", "nexus", "plugins", ...args]);
+  });
+
+  const installed = await run("install", `git+file://${source}#${commit}`);
+  assert.match(installed, /Installed git-cli@1\.0\.0/);
+  assert.match(installed, new RegExp(`commit: ${commit}`));
+  const textList = await run("list-installed");
+  assert.match(textList, new RegExp(`commit: ${commit}`));
+  assert.match(textList, /source: git\+file:\/\//);
+  const listed = JSON.parse(await run("list-installed", "--json")) as Array<{ sourceKind: string; commit: string }>;
+  assert.equal(listed[0]?.sourceKind, "git");
+  assert.equal(listed[0]?.commit, commit);
+  assert.match(await run("verify", "git-cli"), /ok  git-cli/);
+  const refused = await run("install", `git+https://private-token@example.invalid/plugin.git#${commit}`);
+  assert.match(refused, /install failed: .*must not contain credentials/);
+  assert.equal(refused.includes("private-token"), false, "a refused credential is not echoed to the terminal");
+});
+
+test("managed plugin permission policy refuses disallowed local and Git package installs", async () => {
+  const policy = policyWorld({ system: 'schema_version = 2\n[plugins]\npermission_allow = ["skills"]\n' });
+  const run = (...args: string[]) => printed(async () => {
+    const program = new Command();
+    program.exitOverride();
+    registerPluginPackageCommands(program.command("plugins"), { policy: () => policy.host.managed().effective });
+    await program.parseAsync(["node", "nexus", "plugins", ...args]);
+  });
+  const local = path.join(base, "local-disallowed");
+  write(path.join(local, "nexus-plugin.json"), JSON.stringify({ version: 1, name: "local-denied", pluginVersion: "1.0.0", permissions: ["mcp"] }));
+
+  const git = path.join(base, "git-disallowed");
+  write(path.join(git, "nexus-plugin.json"), JSON.stringify({ version: 1, name: "git-denied", pluginVersion: "1.0.0", permissions: ["mcp"] }));
+  const gitCommand = (args: string[]) => {
+    const result = spawnSync("git", args, { encoding: "utf8", timeout: 20_000 });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  gitCommand(["init", git]);
+  gitCommand(["-C", git, "add", "nexus-plugin.json"]);
+  gitCommand(["-C", git, "-c", "user.name=Nexus Test", "-c", "user.email=nexus-test@example.invalid", "commit", "-m", "plugin"]);
+  const commit = gitCommand(["-C", git, "rev-parse", "HEAD"]);
+
+  const localRefused = await run("install", local);
+  const gitRefused = await run("install", `git+file://${git}#${commit}`);
+  for (const output of [localRefused, gitRefused]) {
+    assert.match(output, /plugin install is refused: permission kind 'mcp' is not allowed/);
+    assert.match(output, /plugins\.permission_allow/);
+  }
+  const installRoot = path.join(home, ".config", "nexus", "installed-plugins");
+  assert.equal(fs.existsSync(path.join(installRoot, "local-denied")), false);
+  assert.equal(fs.existsSync(path.join(installRoot, "git-denied")), false);
 });
 
 test("the operator's plugin directories are protected by their real spelling too, also before they exist", () => {

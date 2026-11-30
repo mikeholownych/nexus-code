@@ -1,6 +1,6 @@
 /**
  * GV-1: the policy document as a contract. The validator (`validatePolicyDocument`), the published JSON Schema
- * (docs/protocol/policy-v1.schema.json) with its version ledger, and the examples of docs/MANAGED_POLICY.md: the three
+ * (docs/protocol/policy-vN.schema.json) with its version ledger, and the examples of docs/MANAGED_POLICY.md: the three
  * must agree, so that the documentation cannot drift from the parser.
  */
 import { test } from "node:test";
@@ -36,7 +36,7 @@ test("the newest policy ledger entry records the current schema and schema_versi
   assert.match(policyLedgerProblem(SCHEMA_TEXT, ledger, POLICY_SCHEMA_VERSION + 1) ?? "", /POLICY_SCHEMA_VERSION is/);
   assert.match(policyLedgerProblem(SCHEMA_TEXT, [], POLICY_SCHEMA_VERSION) ?? "", /no entries/);
   assert.equal(ledger[ledger.length - 1].schemaSha256, sha256(SCHEMA_TEXT));
-  assert.deepEqual(SUPPORTED_POLICY_SCHEMA_VERSIONS, [POLICY_SCHEMA_VERSION]);
+  assert.deepEqual(SUPPORTED_POLICY_SCHEMA_VERSIONS, [1, POLICY_SCHEMA_VERSION]);
 });
 
 test("the schema and the validator name the same tables and keys, with matching types", () => {
@@ -71,11 +71,11 @@ test(`${GENERATED} generated policy files: the validator returns the document, a
   const random = seeded(0x5c4e);
   for (let i = 0; i < GENERATED; i++) {
     const document = randomDocument(random);
-    const text = renderPolicyToml(document, { random });
+    const text = renderPolicyToml(document, { random, version: 2 });
     const validated = check(text);
-    assert.equal(validated.schemaVersion, 1);
+    assert.equal(validated.schemaVersion, 2);
     assert.deepEqual(validated.document, document, text);
-    assert.deepEqual(validate({ schema_version: 1, ...validated.document }, schema, schema), [], text);
+    assert.deepEqual(validate({ schema_version: validated.schemaVersion, ...validated.document }, schema, schema), [], text);
     // Every key that is set has a line, and only those.
     const set = Object.entries(document as Loose).flatMap(([table, keys]) => Object.keys(keys ?? {}).map((key) => `${table}.${key}`));
     assert.deepEqual([...validated.lines.keys()].sort(), set.sort());
@@ -85,14 +85,14 @@ test(`${GENERATED} generated policy files: the validator returns the document, a
 
 test("the schema rejects what it can express: a missing or wrong schema_version, a wrong type, a value outside an enumeration", () => {
   assert.ok(validate({}, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 2 }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 1, approval: { strict: "yes" } }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 1, verification: { mode: "off" } }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 1, egress: { inspector: "off" } }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 1, approval: { require_human: ["read"] } }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 1, mcp: { allow: "github" } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: 3 }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: 2, approval: { strict: "yes" } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: 2, verification: { mode: "off" } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: 2, egress: { inspector: "off" } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: 2, approval: { require_human: ["read"] } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: 2, mcp: { allow: "github" } }, schema, schema).length > 0);
   // Known gap, stated in docs/protocol/README.md: the schema is open, the validator is not.
-  assert.deepEqual(validate({ schema_version: 1, approval: { unknown_key: true }, unknown_table: {} }, schema, schema), []);
+  assert.deepEqual(validate({ schema_version: 2, approval: { unknown_key: true }, unknown_table: {} }, schema, schema), []);
   assert.throws(() => check("schema_version = 1\n[unknown_table]\n"), /unknown table/);
 });
 
@@ -103,8 +103,8 @@ const INVALID: { name: string; text: string; code: PolicyValidationCode; line?: 
   { name: "an empty table and no schema_version", text: "[approval]", code: "schema_version_missing", message: "schema_version is missing; add `schema_version = 1` as the first line" },
   { name: "schema_version as a string", text: 'schema_version = "1"', code: "wrong_type", line: 1, message: "line 1: key 'schema_version' must be a whole number" },
   { name: "schema_version as a boolean", text: "schema_version = true", code: "wrong_type", line: 1, message: "line 1: key 'schema_version' must be a whole number" },
-  { name: "a newer schema_version", text: "\nschema_version = 2", code: "schema_version_unsupported", line: 2, message: "line 2: schema_version 2 is not supported by this Nexus (supported: 1); upgrade Nexus before rolling out this policy" },
-  { name: "a newer schema_version with keys this build does not know", text: "schema_version = 3\n[future]\nkey = 1", code: "schema_version_unsupported", line: 1, message: "line 1: schema_version 3 is not supported by this Nexus (supported: 1); upgrade Nexus before rolling out this policy" },
+  { name: "a newer schema_version", text: "\nschema_version = 3", code: "schema_version_unsupported", line: 2, message: "line 2: schema_version 3 is not supported by this Nexus (supported: 1, 2); upgrade Nexus before rolling out this policy" },
+  { name: "a newer schema_version with keys this build does not know", text: "schema_version = 4\n[future]\nkey = 1", code: "schema_version_unsupported", line: 1, message: "line 1: schema_version 4 is not supported by this Nexus (supported: 1, 2); upgrade Nexus before rolling out this policy" },
   { name: "schema_version inside a table", text: "[approval]\nschema_version = 1", code: "schema_version_missing", message: "schema_version is missing; add `schema_version = 1` as the first line" },
   { name: "an unknown root key", text: "schema_version = 1\nstrict = true", code: "unknown_key", line: 2, message: "line 2: unknown key 'strict'" },
   { name: "a table name used as a root key", text: "schema_version = 1\napproval = true", code: "unknown_key", line: 2, message: "line 2: unknown key 'approval' ('approval' is a table: write [approval])" },
@@ -142,6 +142,7 @@ const INVALID: { name: string; text: string; code: PolicyValidationCode; line?: 
   { name: "an mcp url with a path", text: 'schema_version = 1\n[mcp]\nallow = ["url:https://mcp.example.com/sse"]', code: "bad_value", line: 3, message: `line 3: key 'mcp.allow', item 1 ("url:https://mcp.example.com/sse") a url: entry needs an origin in canonical form, such as "url:https://mcp.example.com"` },
   { name: "an mcp wildcard", text: 'schema_version = 1\n[mcp]\nallow = ["*"]', code: "bad_value", line: 3, message: `line 3: key 'mcp.allow', item 1 ("*") must be a server name (letters, digits, '.', '_', '-'), "command:/absolute/path" or "url:https://origin"` },
   { name: "a plugin by name", text: 'schema_version = 1\n[plugins]\nallow = ["audit"]', code: "bad_value", line: 3, message: `line 3: key 'plugins.allow', item 1 ("audit") must be "sha256:<64 hex digits>" or "file:/absolute/path"` },
+  { name: "an unknown plugin permission kind", text: 'schema_version = 2\n[plugins]\npermission_allow = ["root"]', code: "bad_value", line: 3, message: `line 3: key 'plugins.permission_allow', item 1 ("root") must be one of "hooks", "skills", "verifiers", "mcp", "tools"` },
   { name: "a short plugin hash", text: 'schema_version = 1\n[plugins]\nallow = ["sha256:abc123"]', code: "bad_value", line: 3, message: `line 3: key 'plugins.allow', item 1 ("sha256:abc123") a sha256: entry needs 64 lowercase hexadecimal digits` },
   { name: "an uppercase plugin hash", text: `schema_version = 1\n[plugins]\nallow = ["sha256:${"AB".repeat(32)}"]`, code: "bad_value", line: 3, message: `line 3: key 'plugins.allow', item 1 ("sha256:${"AB".repeat(32).slice(0, 53)}...") a sha256: entry needs 64 lowercase hexadecimal digits` },
   { name: "a relative plugin file", text: 'schema_version = 1\n[plugins]\nallow = ["file:plugins/x.mjs"]', code: "bad_value", line: 3, message: `line 3: key 'plugins.allow', item 1 ("file:plugins/x.mjs") a file: entry needs an absolute, normalized path, such as "file:/opt/nexus/plugins/audit.mjs"` },
@@ -166,10 +167,22 @@ test("the validator accepts the smallest file, every key at once, and folds dupl
   assert.deepEqual(check('schema_version = 1\n[commands]\nforbid = ["git push", "rm -rf", "git push"]\n[mcp]\nallow = []').document, { commands: { forbid: ["git push", "rm -rf"] }, mcp: { allow: [] } });
   const everything: Loose = {};
   for (const row of PLAN_KEYS) (everything[row.table] ??= {})[row.key] = row.rule === "or" ? true : row.rule === "max" ? row.values[1] : [...row.values];
-  const validated = check(renderPolicyToml(everything));
+  const validated = check(renderPolicyToml(everything, { version: 2 }));
   assert.deepEqual(validated.document, everything);
   assert.equal(validated.lines.size, PLAN_KEYS.length);
-  assert.deepEqual(validate({ schema_version: 1, ...validated.document }, schema, schema), []);
+  assert.deepEqual(validate({ schema_version: 2, ...validated.document }, schema, schema), []);
+});
+
+test("plugin permission kinds require managed policy schema version 2", () => {
+  assert.throws(
+    () => check('schema_version = 1\n[plugins]\npermission_allow = ["skills"]'),
+    (error: unknown) => {
+      assert.ok(error instanceof PolicyValidationError);
+      assert.deepEqual([error.code, error.line, error.message], ["unsupported", 3, "line 3: key 'plugins.permission_allow' requires schema_version 2"]);
+      return true;
+    },
+  );
+  assert.deepEqual(check('schema_version = 2\n[plugins]\npermission_allow = ["skills"]').document, { plugins: { permission_allow: ["skills"] } });
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -191,10 +204,11 @@ function fenced(language: string): { text: string; line: number }[] {
 
 test("every TOML example in docs/MANAGED_POLICY.md parses, validates and passes the published schema", () => {
   const blocks = fenced("toml");
-  assert.equal(blocks.length, 5, "the examples of the document (update this count when adding one)");
+  assert.equal(blocks.length, 6, "the examples of the document (update this count when adding one)");
   for (const { text, line } of blocks) {
     const validated = check(text);
-    assert.deepEqual(validate({ schema_version: 1, ...validated.document }, schema, schema), [], `the example at line ${line}`);
+    const versionSchema = JSON.parse(fs.readFileSync(policySchemaFile(validated.schemaVersion), "utf8"));
+    assert.deepEqual(validate({ schema_version: validated.schemaVersion, ...validated.document }, versionSchema, versionSchema), [], `the example at line ${line}`);
   }
   // No other fence carries policy text that would escape the check.
   assert.deepEqual([...DOC.matchAll(/^```(\w*)$/gm)].map((m) => m[1]).filter((language) => !["toml", "text", ""].includes(language)), []);

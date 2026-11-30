@@ -49,6 +49,7 @@ export const PLAN_KEYS: readonly KeyRow[] = [
   { table: "mcp", key: "allow", rule: "intersection", values: ["github", "command:/usr/local/bin/mcp-files"] },
   { table: "mcp", key: "disable_workspace", rule: "or", values: [] },
   { table: "plugins", key: "allow", rule: "intersection", values: [`sha256:${"ab".repeat(32)}`, "file:/opt/nexus/plugins/audit.mjs"] },
+  { table: "plugins", key: "permission_allow", rule: "intersection", values: ["hooks", "skills", "verifiers", "mcp", "tools"] },
   { table: "plugins", key: "disable_workspace", rule: "or", values: [] },
   { table: "workspace", key: "disable_env_trust", rule: "or", values: [] },
 ];
