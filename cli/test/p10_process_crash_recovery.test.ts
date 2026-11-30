@@ -12,6 +12,9 @@ import { AutonomousAgent } from "../src/agent.js";
 import { BrowserDriver } from "../src/browser.js";
 import { createDefaultRegistry } from "../src/core/capabilities.js";
 import { READ_ONLY_TOOLS } from "../src/core/agent_support.js";
+import { InformationFlowBoundary } from "../src/core/egress.js";
+import { isManagedWorktreePath } from "../src/core/persistence_protection.js";
+import { WorkspacePath } from "../src/core/workspace_path.js";
 import { KnowledgeGraph } from "../src/knowledge.js";
 import { makeRepo, startGateway } from "./helpers/fixtures.js";
 import { trackResource } from "./helpers/leak_guard.js";
@@ -144,6 +147,138 @@ test("a real process crash after a tool side effect does not silently replay the
   const { effects, toolResults } = await recoverAfterProcessCrash(false);
   assert.equal(effects, "ran\n", "the side effect was not repeated after recovery");
   assert.ok(toolResults.some((content) => /effects, if any, are unknown/.test(content)), JSON.stringify(toolResults));
+});
+
+test("a process crash during a delegated side effect preserves the parent's unknown outcome without replay", { timeout: 60_000 }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-subagent-crash-"));
+  const home = path.join(root, "home");
+  fs.mkdirSync(home, { recursive: true });
+  const repo = makeRepo({ "README.md": "base\n" });
+  const taskIdFile = path.join(root, "task-id.txt");
+  const effectWorkspaceFile = path.join(root, "effect-workspace.txt");
+  const endJournalReached = path.join(root, "end-journal-reached.txt");
+  let delegatedCommandReplies = 0;
+  let parentDelegationReplies = 0;
+  const gateway = await startGateway((n, request) => {
+    const isSubagent = (request?.messages ?? []).some((message: any) => String(message.content ?? "").includes("[Subagent Objective]"));
+    if (isSubagent) {
+      delegatedCommandReplies++;
+      if (delegatedCommandReplies === 1) {
+        return { kind: "tools", calls: [{ name: "run_command", args: { command: "printf 'ran\\n' >> delegated-effects.txt", timeout_secs: 10 } }] };
+      }
+      return { kind: "text", content: "The marker is written; report completion." };
+    }
+    if (parentDelegationReplies === 0) {
+      parentDelegationReplies++;
+      return { kind: "tools", calls: [{ name: "spawn_subagent", args: { prompt: "Append one marker and report.", profile: "implementer" } }] };
+    }
+    return { kind: "text", content: "The interrupted delegated result is unknown; stop without repeating it." };
+  });
+
+  const previousHome = process.env.HOME;
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  const previousBoundary = InformationFlowBoundary.getGlobalInstance();
+  const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const childScript = `
+    import fs from "node:fs";
+    import { AutonomousAgent } from "./src/agent.ts";
+    const agent = new AutonomousAgent({ endpoint: process.env.TEST_GATEWAY, model: "m", maxSteps: 6, temperature: 0, workspace: process.env.TEST_WORKSPACE, shell: "bash", approvalMode: "auto", fullAccess: true, worktree: true }, 0, undefined, { durable: true });
+    agent.ui = new Proxy({}, { get: () => () => {} });
+    const state = agent.getStateManager();
+    const originalStart = state.recordOperationStart.bind(state);
+    state.recordOperationStart = (taskId, operation) => {
+      if (operation.toolName === "spawn_subagent") fs.writeFileSync(process.env.TEST_EFFECT_WORKSPACE_FILE, agent.config.workspace);
+      return originalStart(taskId, operation);
+    };
+    const originalEnd = state.recordOperationEnd.bind(state);
+    state.recordOperationEnd = (...args) => {
+      const pending = state.loadTaskState(args[0])?.currentOperation;
+      if (pending?.toolName !== "spawn_subagent") return originalEnd(...args);
+      fs.writeFileSync(process.env.TEST_END_JOURNAL_REACHED, JSON.stringify({ args, pending }));
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    };
+    fs.writeFileSync(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
+    await agent.runTurn("Delegate the marker write and report the outcome.");
+    process.exit(0);
+  `;
+  const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", childScript], {
+    cwd: cliRoot,
+    env: {
+      PATH: process.env.PATH,
+      HOME: home,
+      XDG_CONFIG_HOME: path.join(home, ".config"),
+      NEXUS_CORE_BIN: process.env.NEXUS_CORE_BIN ?? "",
+      TEST_GATEWAY: gateway.url,
+      TEST_WORKSPACE: repo,
+      TEST_TASK_ID_FILE: taskIdFile,
+      TEST_EFFECT_WORKSPACE_FILE: effectWorkspaceFile,
+      TEST_END_JOURNAL_REACHED: endJournalReached,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  trackResource("child process", `delegated crash fixture agent pid ${child.pid}`, () => child.exitCode === null && child.signalCode === null, () => child.kill("SIGKILL"));
+  let childOutput = "";
+  child.stdout?.on("data", (chunk) => { childOutput += String(chunk); });
+  child.stderr?.on("data", (chunk) => { childOutput += String(chunk); });
+  const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  let resumed: AutonomousAgent | undefined;
+
+  try {
+    await waitFor("the delegated durable task id", () => fs.existsSync(taskIdFile));
+    try {
+      await waitFor("the delegated side effect and blocked end journal", () => fs.existsSync(endJournalReached));
+    } catch {
+      assert.fail(`delegated end-journal probe timed out; child output: ${childOutput}`);
+    }
+    assert.ok(fs.existsSync(effectWorkspaceFile), `the delegated command was not admitted; operation end: ${fs.readFileSync(endJournalReached, "utf8")}; child output: ${childOutput}; request count: ${gateway.requests.length}`);
+    const effectWorkspace = fs.readFileSync(effectWorkspaceFile, "utf8");
+    const effects = path.join(effectWorkspace, "delegated-effects.txt");
+    assert.equal(fs.readFileSync(effects, "utf8"), "ran\n", "the delegated effect completes before the simulated crash");
+    const taskId = fs.readFileSync(taskIdFile, "utf8").trim();
+
+    child.kill("SIGKILL");
+    const killed = await childExit;
+    assert.equal(killed.signal, "SIGKILL", `child ended unexpectedly: ${JSON.stringify(killed)} ${childOutput}`);
+
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+    InformationFlowBoundary.setGlobalInstance(new InformationFlowBoundary());
+    const rawState = JSON.parse(fs.readFileSync(path.join(home, ".nexus", "tasks", `${taskId}.json`), "utf8"));
+    const worktreeBinding = rawState.worktreeBinding;
+    assert.ok(worktreeBinding, "the interrupted durable task retains its worktree binding");
+    assert.equal(worktreeBinding.taskId, taskId, "the managed worktree binding uses the durable task identity");
+    assert.equal(
+      isManagedWorktreePath(WorkspacePath.fromSelectedWorkspace(repo), worktreeBinding.worktreePath, taskId, worktreeBinding),
+      true,
+      `the interrupted task's worktree must remain verifiable before recovery: ${JSON.stringify(worktreeBinding)}`,
+    );
+    resumed = new AutonomousAgent({ endpoint: gateway.url, model: "m", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true } as any, 0, undefined, { durable: true });
+    resumed.ui = new Proxy({}, { get: () => () => {} });
+    const recovery = await resumed.recoverFromTaskState(taskId);
+    assert.equal(recovery.interrupted, true, "recovery identifies the delegated mutation as interrupted");
+    assert.equal(recovery.interruptedOperation?.toolName, "spawn_subagent", "the parent's durable delegation slot identifies the interrupted child operation");
+    await resumed.runTurn("Continue.", undefined, { resume: true });
+
+    assert.equal(delegatedCommandReplies, 2, "recovery must not repeat the delegated model/tool sequence");
+    assert.equal(fs.readFileSync(effects, "utf8"), "ran\n", "resume must not repeat the delegated side effect");
+    const delegatedResults = gateway.requests.flatMap((request: any) => request.messages ?? [])
+      .filter((message: any) => message.role === "tool" && message.name === "spawn_subagent")
+      .map((message: any) => String(message.content));
+    assert.equal(delegatedResults.length, 1, `the interrupted delegation has one parent-visible result: ${JSON.stringify(delegatedResults)}`);
+    assert.match(delegatedResults[0], /effects, if any, are unknown/, delegatedResults[0]);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (resumed?.getActiveWorktree()) resumed.discardActiveWorktree();
+    resumed?.shutdown();
+    InformationFlowBoundary.setGlobalInstance(previousBoundary);
+    await gateway.close();
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
+  }
 });
 
 test("a process crash during run_tests preserves its unknown outcome without replay", { timeout: 60_000 }, async () => {

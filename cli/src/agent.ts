@@ -4782,7 +4782,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       } else if (this.config.worktreeBranch) {
         this.establishNamedWorktree();
       } else {
-        const wt = this.worktreeManager.createWorktree();
+        // Bind the worktree to the durable task identity. Recovery validates this relationship
+        // before trusting or redacting persisted worktree paths.
+        const wt = this.worktreeManager.createWorktree(this.currentTaskId);
         this.activeWorktree = { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, kind: "task" };
         this.originalWorkspace = this.config.workspace;
         this.switchWorktreeWorkspace(wt.worktreePath);
