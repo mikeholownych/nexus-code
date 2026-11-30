@@ -7,6 +7,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import { DurableStateManager, CorruptStateError, UnsupportedSchemaVersionError, TaskStateReadError, TaskStateWriteError, type DurableTaskState } from "../src/core/state.js";
+import { MAX_TASK_MESSAGE_LOG_BYTES } from "../src/core/task_message_log.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
 
@@ -148,6 +149,24 @@ test("failed message synchronization leaves the previous progress envelope autho
   try { assert.throws(() => manager.saveTaskState({ ...state, messages: [...state.messages, { role: "assistant", content: "not committed" }] }), TaskStateWriteError); }
   finally { fs.fsyncSync = fsync; syncBuiltinESMExports(); }
   assert.deepEqual(fs.readFileSync(primary), before);
+  assert.deepEqual(manager.loadTaskState(state.taskId).messages, state.messages);
+}));
+
+test("message-log capacity denial preserves the primary state and committed conversation", () => fixture((manager, state) => {
+  manager.saveTaskState(state);
+  const primary = manager.getStateFilePath(state.taskId);
+  const log = manager.getMessageLogFilePath(state.taskId);
+  const beforePrimary = fs.readFileSync(primary);
+  fs.truncateSync(log, MAX_TASK_MESSAGE_LOG_BYTES - 1);
+  const beforeLogBytes = fs.statSync(log).size;
+
+  assert.throws(
+    () => manager.saveTaskState({ ...state, messages: [...state.messages, { role: "assistant", content: "next" }] }),
+    TaskStateWriteError,
+  );
+
+  assert.deepEqual(fs.readFileSync(primary), beforePrimary);
+  assert.equal(fs.statSync(log).size, beforeLogBytes);
   assert.deepEqual(manager.loadTaskState(state.taskId).messages, state.messages);
 }));
 
