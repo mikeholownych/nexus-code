@@ -71,17 +71,21 @@ test("the sample payloads of the documentation get the documented decision from 
   assert.ok(samples.some((sample) => sample.attrs.shape === "claude-code"), "one sample has the shape Claude Code sends");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-hk1-example-"));
   try {
+    // Keep the executable name workspace-relative. The runtime launches argv entries with shell:false, so an absolute
+    // fixture path adds no coverage and makes static analysis mistake a test path for shell input.
+    fs.copyFileSync(path.join(EXAMPLE, "deny-force-push.sh"), path.join(dir, "deny-force-push.sh"));
+    fs.chmodSync(path.join(dir, "deny-force-push.sh"), 0o700);
     for (const { attrs, text } of samples) {
       const payload = JSON.parse(text);
       // A payload of another tool's shape lacks Nexus's own members; the hook must decide on it all the same.
       if (attrs.shape !== "claude-code") assert.deepEqual(validate(payload, schema.$defs.HookInput, schema), [], text);
-      const result = await runHookProcess({ command: [path.join(EXAMPLE, "deny-force-push.sh")], cwd: dir, env: hookEnvironment({ event: "pre-tool", name: "no-force-push", source: "operator", workspace: dir }), stdin: JSON.stringify(payload), timeoutMs: 60_000 });
+      const result = await runHookProcess({ command: ["./deny-force-push.sh"], cwd: dir, env: hookEnvironment({ event: "pre-tool", name: "no-force-push", source: "operator", workspace: dir }), stdin: JSON.stringify(payload), timeoutMs: 60_000 });
       const verdict = reduceHookOutput(result);
       assert.equal(verdict.decision, attrs.expect, `${payload.tool_input.command}: ${JSON.stringify(verdict)}`);
       if (attrs.expect === "deny") assert.match(verdict.reason ?? "", /force pushes are not allowed/);
     }
     // Further commands the example must and must not refuse.
-    const decide = async (command: string) => reduceHookOutput(await runHookProcess({ command: [path.join(EXAMPLE, "deny-force-push.sh")], cwd: dir, env: hookEnvironment({ event: "pre-tool", name: "n", source: "operator", workspace: dir }), stdin: JSON.stringify({ tool_name: "run_command", tool_input: { command } }), timeoutMs: 60_000 })).decision;
+    const decide = async (command: string) => reduceHookOutput(await runHookProcess({ command: ["./deny-force-push.sh"], cwd: dir, env: hookEnvironment({ event: "pre-tool", name: "n", source: "operator", workspace: dir }), stdin: JSON.stringify({ tool_name: "run_command", tool_input: { command } }), timeoutMs: 60_000 })).decision;
     for (const command of ["git push --force", "git push origin main --force-with-lease", "cd repo && git push -f origin HEAD", 'git -C "/tmp/a b" push origin --force']) assert.equal(await decide(command), "deny", command);
     for (const command of ["git push", "git push origin feature-fix", "git status", "rm -f build.log", "git commit -m 'no force'"]) assert.equal(await decide(command), "none", command);
   } finally {
