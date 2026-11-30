@@ -92,7 +92,7 @@ import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
-import { hideDirectoryFromSandbox, isPathWithin, sandboxNetworkEnabled } from "./sandbox.js";
+import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
 
 export interface SidecarOptions {
@@ -1398,7 +1398,7 @@ export class SidecarServer {
     const git = getGitInfo(config.workspace);
     const trusted = isWorkspaceTrusted(config.workspace, Boolean(config.readOnly));
     // SB-1: the one describer, as /status and `nexus doctor` use it.
-    const sandboxInput = { sandbox: config.sandbox, readOnly: config.approvalMode === "read-only", network: sandboxNetworkEnabled(), profile: config.sandboxProfile };
+    const sandboxInput = sandboxPostureInputFromConfig(config);
     return {
       type: "session.state",
       workspace: config.workspace,

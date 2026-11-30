@@ -5,6 +5,8 @@ import * as os from "node:os";
 import { buildCommandEnvironment } from "./command_env.js";
 import { operatorSetting } from "./client.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFlag } from "./sandbox_network.js";
+import type { HarnessConfig } from "./types.js";
+import type { SandboxProfileName } from "./sandbox_profile.js";
 
 export type SandboxMode = "auto" | "bwrap" | "docker" | "none";
 
@@ -300,6 +302,20 @@ export function sandboxNetworkEnabled(): boolean {
   if (profile !== undefined) return profile;
   if (sandboxNetworkFlagSet()) return true;
   return /^(1|true|yes|on)$/i.test((operatorSetting(SANDBOX_NETWORK_SETTING) ?? "").trim());
+}
+
+/** Project the resolved config into the shared posture input used by status and doctor surfaces. */
+export function sandboxPostureInputFromConfig(
+  config?: Pick<HarnessConfig, "sandbox" | "approvalMode" | "sandboxProfile">,
+  options: { sandboxFallback?: boolean | string; readOnly?: boolean; source?: string } = {},
+): { sandbox: boolean | string | undefined; readOnly: boolean; network: boolean; profile?: SandboxProfileName; source?: string } {
+  return {
+    sandbox: config ? config.sandbox : options.sandboxFallback,
+    readOnly: Boolean(config?.approvalMode === "read-only" || options.readOnly),
+    network: sandboxNetworkEnabled(),
+    ...(config?.sandboxProfile ? { profile: config.sandboxProfile } : {}),
+    ...(options.source ? { source: options.source } : {}),
+  };
 }
 
 const NETWORK_COMMAND = /(^|[\s;&|(`])(curl|wget|nc|ncat|ssh|scp|sftp|rsync|ftp|telnet|ping|dig|nslookup|git\s+(clone|fetch|pull|push|ls-remote|submodule)|npm\s+(install|i|ci|publish|view|update)|npx|pnpm\s+(install|add|i)|yarn(\s+(install|add))?|pip3?\s+(install|download)|uv\s+(pip|sync|add)|cargo\s+(install|fetch|publish|update)|go\s+(get|mod\s+download)|apt(-get)?\s+(install|update)|docker\s+(pull|push))(\s|$)/;

@@ -27,7 +27,7 @@ import { credentialsPath, resolveCredential } from "./credentials.js";
 import { allProviders, providerSource } from "./providers.js";
 import { effortLevels } from "./core/models_snapshot.js";
 import { mcpConfigFiles } from "./mcp.js";
-import { isBwrapAvailable, sandboxHomeMounts, sandboxNetworkEnabled, sandboxWorkspaceOverlays } from "./sandbox.js";
+import { isBwrapAvailable, sandboxHomeMounts, sandboxPostureInputFromConfig, sandboxWorkspaceOverlays } from "./sandbox.js";
 import { describeSandboxPosture, parseSandboxValue, sandboxPostureText } from "./sandbox_profile.js";
 import { pluginDirs, skippedOperatorDirs } from "./plugins.js";
 import { policyFindings, processPolicyReport } from "./policy_cli.js";
@@ -610,13 +610,8 @@ const sandboxCheck: Check = async (ctx) => {
   // The resolved configuration decides: its `sandbox` is what the tools launch from, and undefined means no engine (a bare
   // profile such as :read-only names none). The raw flag is read only when there is no configuration, and then without its profile.
   const sandbox = ctx.config ? ctx.config.sandbox : flagEngine(ctx.flags.sandbox);
-  const posture = describeSandboxPosture({
-    sandbox,
-    readOnly: Boolean(ctx.config?.approvalMode === "read-only" || ctx.flags.readOnly),
-    network: sandboxNetworkEnabled(),
-    profile: ctx.config?.sandboxProfile,
-    source: "configured setting",
-  });
+  const postureInput = sandboxPostureInputFromConfig(ctx.config, { sandboxFallback: sandbox, readOnly: Boolean(ctx.flags.readOnly), source: "configured setting" });
+  const posture = describeSandboxPosture(postureInput);
   if (posture.profile === "unconfined") {
     const available = isBwrapAvailable();
     return f(
@@ -1479,13 +1474,7 @@ export async function runDoctor(optionsOrConfig: DoctorOptions | HarnessConfig |
   let posture: DoctorReport["posture"];
   if (config) {
     const trusted = isWorkspaceTrusted(config.workspace, Boolean(config.readOnly));
-    const sandboxInput = {
-      sandbox: config.sandbox,
-      readOnly: Boolean(config.approvalMode === "read-only" || ctx.flags.readOnly),
-      network: sandboxNetworkEnabled(),
-      profile: config.sandboxProfile,
-      source: "configured setting",
-    };
+    const sandboxInput = sandboxPostureInputFromConfig(config, { readOnly: Boolean(ctx.flags.readOnly), source: "configured setting" });
     const sandboxPosture = describeSandboxPosture(sandboxInput);
     posture = {
       mode: config.approvalMode ?? (config.readOnly ? "read-only" : config.fullAccess ? "auto" : "review"),
