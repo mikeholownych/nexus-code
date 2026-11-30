@@ -201,7 +201,7 @@ test("--sandbox with an engine that is not usable is BLOCKED (SANDBOX_UNAVAILABL
         assert.equal(run.result.reason, "SANDBOX_UNAVAILABLE");
         assert.equal(run.result.exitCode, 3);
         assert.deepEqual(run.result.runs, [], "no verifier process was started");
-        assert.deepEqual(run.result.sandbox, { requested: true, engine: "none", network: false });
+        assert.deepEqual(run.result.sandbox, { requested: true, engine: "none", network: false, profile: "default" });
         // VR-3: the refusal is a typed receipt event, not just a string in `detail`.
         assert.equal(run.result.sandboxEvents?.length, 1, `${engine}: ${JSON.stringify(run.result.sandboxEvents)}`);
         const event = run.result.sandboxEvents![0];
@@ -217,7 +217,7 @@ test("--sandbox with an engine that is not usable is BLOCKED (SANDBOX_UNAVAILABL
         assert.equal(fs.existsSync(marker), false, "the verifier ran although the sandbox it was to run in is unavailable");
         assert.deepEqual(run.leftovers, []);
         assert.match(renderVerifyText(run.result), /^nexus verify: BLOCKED \(SANDBOX_UNAVAILABLE\)\n/);
-        assert.match(renderVerifyText(run.result), /\n  sandbox +requested, and nothing was run\n/);
+        assert.match(renderVerifyText(run.result), /\n  sandbox +requested, profile default, and nothing was run\n/);
         const verifyText = renderVerifyText(run.result);
         assert.ok(verifyText.includes(`sandbox denial`));
         assert.ok(verifyText.includes(`unavailable (${engine}/default, engine) while verify:`));
@@ -225,11 +225,11 @@ test("--sandbox with an engine that is not usable is BLOCKED (SANDBOX_UNAVAILABL
       // The explicit trusted-input opt-out runs unconfined and says so in its receipt.
       const plain = await verifyInProcess({ worktree: repo, base, head: fixed }, { verifierCommand: `touch '${marker}'; node --test`, deliverables: ["src/math.js"], sandbox: { engine: "none" } }, { env: { PATH: engines.PATH } });
       assert.equal(plain.result.verdict, "REGRESSION_FREE", plain.result.detail); // a compound command cannot be bound, so it never shows more than this
-      assert.deepEqual(plain.result.sandbox, { requested: false, engine: "none", network: false });
+      assert.deepEqual(plain.result.sandbox, { requested: false, engine: "none", network: false, profile: "unconfined" });
       assert.equal(plain.result.sandboxEvents, undefined, "no refusal means no denial events");
       assert.deepEqual(plain.result.runs.map((ran) => ran.sandboxed), [false, false]);
       assert.equal(fs.existsSync(marker), true);
-      assert.match(renderVerifyText(plain.result), /\n  sandbox +none: repository code ran with your privileges/);
+      assert.match(renderVerifyText(plain.result), /\n  sandbox +none, profile unconfined: repository code ran with your privileges/);
     } finally {
       fs.rmSync(marker, { force: true });
       fs.rmSync(engines.dir, { recursive: true, force: true });
@@ -252,11 +252,11 @@ test("CLI: sandbox defaults to auto, --sandbox takes auto, bwrap, docker or none
         runCli([...common, "--sandbox", "none", "--sandbox-network"]),
       ]);
       assert.equal(unknown.code, 2);
-      assert.match(consume(unknown).error, /--sandbox takes auto, bwrap, docker or none/);
+      assert.match(consume(unknown).error, /not a sandbox setting|--sandbox takes/);
       const defaultBlocked = consumeResult(defaultRefused);
       assert.equal(defaultRefused.code, 3);
       assert.equal(defaultBlocked.reason, "SANDBOX_UNAVAILABLE", "the default must not run verifier code without a sandbox");
-      assert.deepEqual(defaultBlocked.sandbox, { requested: false, engine: "none", network: false }, "the result distinguishes implicit default confinement from an explicit flag");
+      assert.deepEqual(defaultBlocked.sandbox, { requested: false, engine: "none", network: false, profile: "default" }, "the result distinguishes implicit default confinement from an explicit flag");
       assert.match(defaultBlocked.detail, /default --sandbox auto was requested/);
       assert.equal(defaultBlocked.sandboxEvents?.length, 1);
       assert.equal(defaultBlocked.sandboxEvents![0].engine, "auto");
@@ -268,7 +268,7 @@ test("CLI: sandbox defaults to auto, --sandbox takes auto, bwrap, docker or none
       assert.deepEqual(blocked.runs, []);
       const plain = consumeResult(none);
       assert.equal(plain.verdict, "VERIFIED", plain.detail);
-      assert.deepEqual(plain.sandbox, { requested: false, engine: "none", network: false });
+      assert.deepEqual(plain.sandbox, { requested: false, engine: "none", network: false, profile: "unconfined" });
       assert.equal(networkNone.code, 2);
       assert.match(consume(networkNone).error, /--sandbox-network cannot be used with --sandbox none/);
     } finally {
@@ -358,16 +358,16 @@ describe("the real Bubblewrap box", { skip: BWRAP_SKIP }, () => {
       const fixed = commit(repo, GOOD);
       const good = await verifyInProcess({ worktree: repo, base, head: fixed }, { approveDiscoveredVerifier: true, deliverables: ["src/math.js"], sandbox: { engine: "bwrap" } });
       assert.equal(good.result.verdict, "VERIFIED", `${good.result.detail}\n${JSON.stringify(good.result.runs)}`);
-      assert.deepEqual(good.result.sandbox, { requested: true, engine: "bwrap", network: false });
+      assert.deepEqual(good.result.sandbox, { requested: true, engine: "bwrap", network: false, profile: "default" });
       assert.deepEqual(good.result.runs.map((ran) => [ran.phase, ran.sandboxed, ran.passed]), [["base", true, false], ["head", true, true]]);
       assert.deepEqual(good.leftovers, []);
-      assert.match(renderVerifyText(good.result), /\n  sandbox +bwrap: every run confined to its own scratch tree, no network\n/);
+      assert.match(renderVerifyText(good.result), /\n  sandbox +bwrap, profile default: every run confined to its own scratch tree, no network\n/);
       // The rules are the ones without a sandbox: the same request, confined and not, gets the same verdict and reason.
       const auto = await verifyInProcess({ worktree: repo, base, head: fixed }, { approveDiscoveredVerifier: true, sandbox: { engine: "auto", network: true } });
       const plain = await verifyInProcess({ worktree: repo, base, head: fixed }, { approveDiscoveredVerifier: true, sandbox: { engine: "none" } });
       assert.notEqual(auto.result.verdict, "VERIFIED", "no declared deliverable");
       assert.deepEqual([auto.result.verdict, auto.result.outcome, auto.result.reason], [plain.result.verdict, plain.result.outcome, plain.result.reason]);
-      assert.deepEqual(auto.result.sandbox, { requested: true, engine: "bwrap", network: true });
+      assert.deepEqual(auto.result.sandbox, { requested: true, engine: "bwrap", network: true, profile: "default" });
     });
   });
 

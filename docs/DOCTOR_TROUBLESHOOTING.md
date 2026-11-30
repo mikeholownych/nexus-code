@@ -164,3 +164,16 @@ mode `/doctor --fix` asks through the approval prompt).
 - Credential source detail is limited to present/absent; per-provider sign-in freshness is visible only through the
   endpoint's authentication answer.
 - `nexus doctor` diagnoses this installation; a different `nexus` on PATH is reported, not followed.
+
+## Sandbox profile reporting (SB-1 / D22)
+
+`nexus doctor` reports the effective sandbox profile in `sandbox.confinement`:
+
+- `:workspace` - sandboxed commands, network off, writes confined to workspace.
+- `:read-only` - read-only posture, no writes, no network; Docker refused for this profile.
+- `:network` - sandboxed commands with network on (subject to managed policy).
+- `unconfined` - no sandbox requested/effective.
+
+The finding includes profile source, engine, network/read-only state, masked HOME mounts, and residual holes. Profiles are confinement bundles only: they cannot disable verification-path protection, grant allow-always, or bypass managed policy. Managed policy may force a stricter effective setting, never a looser one.
+
+Sandbox denial receipts/flight events include `profile` when the selected SB-1 profile is known; legacy/unprofiled producers may report `default` or `unconfined`.

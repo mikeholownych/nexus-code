@@ -45,6 +45,7 @@ import { streamEventSink, streamObserver } from "./stream_json.js";
 import { RUN_RESULT_SCHEMA_VERSION, resolveRunTask, runExitCode, runJsonResult } from "./run_contract.js";
 import { VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, type VerifyJsonError } from "./verify_contract.js";
 import { VerifyInterrupted, VerifyUsageError, renderVerifyText, verifyChange, type VerifySandboxRequest } from "./core/verify.js";
+import { parseSandboxValue, SandboxProfileError } from "./sandbox_profile.js";
 import { acpStartupRefusal, runAcpStdio } from "./acp_stdio.js";
 
 function collectAnswer(value: string, previous: string[] = []): string[] {
@@ -698,7 +699,7 @@ program
   .option("--approve-verifier <sha256>", "Approve the discovered verifier with exactly this digest (printed when approval is needed)")
   .option("--approve-verification-edit <path>", "Approve the change's edit to this verification file (a weakened test, CI, build or test configuration); it lifts BLOCKED and never makes the change VERIFIED (repeatable)", collectDeliverableFile, [])
   .option("--timeout-secs <n>", "Deadline of each verifier run, and of each side's type-checks, in seconds (default: NEXUS_VERIFIER_TIMEOUT_SECS, else 300)")
-  .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap or docker (default: auto); none explicitly opts out")
+  .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap, docker, none, or [engine]:workspace|:read-only|:network (default: auto)")
   .option("--sandbox-network", "Let sandboxed verification processes use the network (off by default; incompatible with --sandbox none)")
   .option("--receipt <file>", "Also write the result document (the receipt) to this file")
   .option("-j, --json", "Print the result as one JSON document on stdout (see the manual: nexus verify)")
@@ -721,6 +722,7 @@ program
     if (options.verifier !== undefined && (options.yes || options.approveVerifier !== undefined)) return fail("usage", "--verifier is your own command and needs no approval: do not combine it with --yes or --approve-verifier");
     // Verification executes repository code, so confinement is the default. `none` is an explicit opt-out.
     let sandbox: VerifySandboxRequest | undefined;
+    let sandboxProfile: ":workspace" | ":read-only" | ":network" | undefined;
     if (options.sandbox === "none") {
       sandbox = { engine: "none" };
     } else if (options.sandbox === undefined || options.sandbox === false) {
@@ -728,9 +730,21 @@ program
     } else if (options.sandbox === true) {
       sandbox = { engine: "auto", network: Boolean(options.sandboxNetwork) };
     } else {
-      const engine = options.sandbox === true ? "auto" : String(options.sandbox);
-      if (engine !== "auto" && engine !== "bwrap" && engine !== "docker") return fail("usage", "--sandbox takes auto, bwrap, docker or none");
-      sandbox = { engine, network: Boolean(options.sandboxNetwork) };
+      let parsed;
+      try {
+        parsed = parseSandboxValue(String(options.sandbox));
+      } catch (err) {
+        if (err instanceof SandboxProfileError) return fail("usage", err.message);
+        throw err;
+      }
+      sandboxProfile = parsed.profile;
+      if (parsed.engine === "none") {
+        sandbox = { engine: "none" };
+      } else {
+        const engine = parsed.engine ?? "auto";
+        const network = parsed.profile === ":network" ? true : parsed.profile === ":workspace" || parsed.profile === ":read-only" ? false : Boolean(options.sandboxNetwork);
+        sandbox = { engine, network, ...(sandboxProfile ? { profile: sandboxProfile } : {}) };
+      }
     }
     if (options.sandboxNetwork && sandbox?.engine === "none") return fail("usage", "--sandbox-network cannot be used with --sandbox none");
     // GV-1: verify builds no session configuration, so managed policy meets its flags here; a refusal names its source.

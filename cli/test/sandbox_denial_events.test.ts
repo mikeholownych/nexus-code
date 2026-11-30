@@ -78,7 +78,7 @@ test("structured sandbox denials become typed receipt and flight events through 
       capabilityId: "run_command", toolName: "run_command", targetResources: [],
       success: false, output: "", error: receipt.error, durationMs: 1, candidateMutated: false,
       status: "FAILED", timestamp: new Date().toISOString(), simulated: false,
-      sandboxEvents: [{ kind: "unavailable", engine: "bwrap", profile: "default", operation: "run_command", category: "engine", reason: "No supported sandbox engine is available.", at: new Date().toISOString() }],
+      sandboxEvents: [{ kind: "unavailable", engine: "bwrap", profile: ":workspace", operation: "run_command", category: "engine", reason: "No supported sandbox engine is available.", at: new Date().toISOString() }],
     }),
   };
 
@@ -86,8 +86,9 @@ test("structured sandbox denials become typed receipt and flight events through 
 
   assert.equal(out.receipt.success, false);
   assert.equal(out.receipt.sandboxEvents?.length, 1);
-  assert.deepEqual([out.receipt.sandboxEvents![0].kind, out.receipt.sandboxEvents![0].engine, out.receipt.sandboxEvents![0].category, out.receipt.sandboxEvents![0].profile], ["unavailable", "bwrap", "engine", "default"]);
+  assert.deepEqual([out.receipt.sandboxEvents![0].kind, out.receipt.sandboxEvents![0].engine, out.receipt.sandboxEvents![0].category, out.receipt.sandboxEvents![0].profile], ["unavailable", "bwrap", "engine", ":workspace"]);
   assert.equal(recorded.length, 1);
+  assert.equal(seenContext.metadata.sandboxProfile, ":workspace");
   // SB-1: dispatch hands the session's named profile to the spine, which stamps it on the denial event.
   assert.equal(seenContext.metadata.sandboxProfile, ":workspace");
 
@@ -181,7 +182,7 @@ test("the flight recorder writes a typed denial that replays with an intact chai
 
 import { ExecutionSpine } from "../src/core/spine.js";
 
-test("ExecutionSpine converts structured sandboxDenial into receipt sandboxEvents with engine from context", async () => {
+test("ExecutionSpine converts structured sandboxDenial into receipt sandboxEvents with engine and profile from context", async () => {
   const spine = new ExecutionSpine();
   spine.registerHandler("run_command", async () => ({
     success: false,
@@ -192,7 +193,7 @@ test("ExecutionSpine converts structured sandboxDenial into receipt sandboxEvent
 
   const receipt = await spine.execute(
     { invocationId: "inv-1", taskId: "task-1", toolName: "run_command", args: { command: "echo hi" } },
-    { workspaceRoot: "/tmp/ws", metadata: { sandbox: "bwrap" } },
+    { workspaceRoot: "/tmp/ws", metadata: { sandbox: "bwrap", sandboxProfile: ":workspace" } },
   );
 
   assert.equal(receipt.success, false);
@@ -201,7 +202,7 @@ test("ExecutionSpine converts structured sandboxDenial into receipt sandboxEvent
   assert.equal(receipt.sandboxEvents?.[0].kind, "unavailable");
   assert.equal(receipt.sandboxEvents?.[0].category, "engine");
   assert.equal(receipt.sandboxEvents?.[0].operation, "run_command");
-  assert.equal(receipt.sandboxEvents?.[0].profile, "default");
+  assert.equal(receipt.sandboxEvents?.[0].profile, ":workspace");
   assert.ok(!("verdict" in (receipt.sandboxEvents?.[0] ?? {})));
 });
 
@@ -221,4 +222,18 @@ test("ExecutionSpine stamps the session's sandbox profile on the denial event, a
   assert.equal((await run({ sandbox: "bwrap", sandboxProfile: ":read-only" })).sandboxEvents?.[0].profile, ":read-only");
   assert.equal((await run({ sandbox: "bwrap" })).sandboxEvents?.[0].profile, "default");
   assert.equal((await run({ sandbox: "bwrap", sandboxProfile: undefined })).sandboxEvents?.[0].profile, "default");
+});
+
+
+test("ExecutionSpine keeps default profile when no SB-1 profile is in context", async () => {
+  const spine = new ExecutionSpine();
+  spine.registerHandler("run_command", async () => ({
+    success: false, output: "", error: "sandbox unavailable",
+    sandboxDenial: { kind: "unavailable" as const, category: "engine" as const, reason: "No supported sandbox engine is available." },
+  }));
+  const receipt = await spine.execute(
+    { invocationId: "inv-2", taskId: "task-1", toolName: "run_command", args: { command: "echo hi" } },
+    { workspaceRoot: "/tmp/ws", metadata: { sandbox: "bwrap" } },
+  );
+  assert.equal(receipt.sandboxEvents?.[0].profile, "default");
 });
