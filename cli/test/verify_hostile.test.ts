@@ -648,7 +648,7 @@ function scratchTamperingHead(): Record<string, string> {
 test("explicit --sandbox none allows a hostile head test to rewrite the scratch index and forge VERIFIED", { timeout: 120_000 }, async () => {
   const result = await attempt(BASE_FILES, scratchTamperingHead(), { ...OPERATOR, sandbox: { engine: "none" } });
   assert.equal(result.verdict, "VERIFIED", `the limit this test documents has changed: ${summary(result)}`);
-  assert.deepEqual(result.sandbox, { requested: false, engine: "none", network: false }, "and the receipt says the runs were not sandboxed");
+  assert.deepEqual(result.sandbox, { requested: false, engine: "none", network: false, profile: "unconfined" }, "and the receipt says the runs were not sandboxed");
   assert.deepEqual(result.runs.map((ran) => ran.sandboxed), result.runs.map(() => false));
 });
 

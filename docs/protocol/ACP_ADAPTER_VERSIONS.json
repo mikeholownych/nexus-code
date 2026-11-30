@@ -33,5 +33,10 @@
     "schema_version": 4,
     "schemaSha256": "c2adff25b3cabd59945683859df9371fc61f8fdb05065cf41444d173cc46a31f",
     "note": "Add OPERATION_TOKEN_BUDGET_EXHAUSTED to ACP turn results for the durable operation-wide request-token estimate ceiling. The new result reason is additive; adapter schema version remains 4."
+  },
+  {
+    "schema_version": 4,
+    "schemaSha256": "4f571fd6730731fb03e07cc52dc30d60d0ede7506c03a17d475975962acc7f3e",
+    "note": "The optional `sandbox.profile` label is now included in the nested `_nexus/verify` receipt schema (SB-1 D22). Additive metadata; ACP adapter schema_version remains 4 and earlier v4 results remain valid."
   }
 ]

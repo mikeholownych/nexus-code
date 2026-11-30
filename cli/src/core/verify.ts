@@ -92,6 +92,8 @@ export interface VerifySandboxRequest {
   engine: "auto" | VerifySandboxEngine | "none";
   /** Let the confined processes use the network (`--sandbox-network`). Off unless true: no environment setting turns it on. */
   network?: boolean;
+  /** Selected SB-1 profile label for evidence (e.g. `:workspace`); `undefined` means the legacy/unprofiled default. */
+  profile?: ":workspace" | ":read-only" | ":network";
 }
 
 /** The request or the options cannot be acted on: not a working tree, a ref that names no commit, a bad path. */
@@ -749,7 +751,7 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
     typecheck: { status: "NOT_RUN", detail: "verification ended before a type-check was due" },
     guard: { status: "NOT_RUN", findings: [], complete: false, detail: "verification ended before the change was read" },
     review: { ...NOT_RUN_REVIEW },
-    sandbox: { requested: operator.sandbox !== undefined && operator.sandbox.engine !== "none", engine: "none", network: false } as VerifySandbox,
+    sandbox: { requested: operator.sandbox !== undefined && operator.sandbox.engine !== "none", engine: "none", network: false, profile: operator.sandbox?.profile ?? (operator.sandbox?.engine === "none" ? "unconfined" : "default") } as VerifySandbox,
     linkedDependencyDirs: [],
     limits: { timeoutSecs, maxTreeFiles: VERIFY_MAX_TREE_FILES, maxTreeBytes: VERIFY_MAX_TREE_BYTES },
     environment: VERIFY_RECORDED_ENVIRONMENT.filter((name) => Boolean(process.env[name])),
@@ -916,6 +918,7 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
     // Verification runs repository code. Default to confinement and refuse to run if it is unavailable.
     // `none` is an explicit operator opt-out for changes they trust.
     const sandboxRequest = operator.sandbox ?? { engine: "auto" as const };
+    const sandboxProfile = sandboxRequest.profile ?? (sandboxRequest.engine === "none" ? "unconfined" : "default");
     let sandboxEngine: VerifySandboxEngine | undefined;
     if (sandboxRequest.engine !== "none") {
       sandboxEngine = usableSandboxEngine(sandboxRequest.engine);
@@ -924,15 +927,16 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
         (doc.sandboxEvents ??= []).push(sandboxDenialEvent({
           kind: "unavailable",
           engine: sandboxRequest.engine === "auto" ? "auto" : sandboxRequest.engine,
+          profile: sandboxProfile,
           operation: "verify",
           category: "engine",
           reason: detail,
         }));
         throw new Stop("SANDBOX_UNAVAILABLE", detail);
       }
-      doc.sandbox = { requested: operator.sandbox !== undefined, engine: sandboxEngine, network: sandboxRequest.network === true };
+      doc.sandbox = { requested: operator.sandbox !== undefined, engine: sandboxEngine, network: sandboxRequest.network === true, profile: sandboxProfile };
     } else {
-      doc.sandbox = { requested: false, engine: "none", network: false };
+      doc.sandbox = { requested: false, engine: "none", network: false, profile: sandboxProfile };
     }
     repositoryFilterOverrides = neutraliseRepositoryFilters();
 
@@ -1077,6 +1081,7 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
         (doc.sandboxEvents ??= []).push(sandboxDenialEvent({
           kind: "unavailable",
           engine: box.engine,
+          profile: sandboxProfile,
           operation: "verify",
           category: "engine",
           reason: detail,
@@ -1462,9 +1467,10 @@ export function renderVerifyText(result: VerifyJsonResult): string {
       : "none declared (--deliverable-file): the best possible verdict is REGRESSION_FREE");
   }
   if (result.linkedDependencyDirs.length) row("linked", `${result.linkedDependencyDirs.join(", ")} (from the caller's checkout${sandbox.engine === "none" ? "" : "; read-only in the sandbox"})`);
+  const profileLabel = sandbox.profile ? `, profile ${sandbox.profile}` : "";
   row("sandbox", sandbox.engine !== "none"
-    ? `${sandbox.engine}: every run confined to its own scratch tree, ${sandbox.network ? "WITH network (--sandbox-network)" : "no network"}`
-    : sandbox.requested ? "requested, and nothing was run" : "none: repository code ran with your privileges (see --sandbox)");
+    ? `${sandbox.engine}${profileLabel}: every run confined to its own scratch tree, ${sandbox.network ? "WITH network (--sandbox-network)" : "no network"}`
+    : sandbox.requested ? `requested${profileLabel}, and nothing was run` : `none${profileLabel}: repository code ran with your privileges (see --sandbox)`);
   for (const event of result.sandboxEvents ?? []) {
     row("sandbox denial", `${event.kind} (${event.engine}/${event.profile}, ${event.category}) while ${event.operation}: ${event.reason}`);
   }

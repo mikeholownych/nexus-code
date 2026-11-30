@@ -167,6 +167,8 @@ export interface VerifySandbox {
   engine: VerifySandboxEngine | "none";
   /** The confined processes could use the network (`--sandbox-network`). Always false when `engine` is `none`: an unconfined process has the caller's network, which this member does not describe. */
   network: boolean;
+  /** SB-1 profile label when known (`:workspace`, `:read-only`, `:network`), `unconfined` for explicit opt-out, or `default` for legacy/unprofiled confinement. */
+  profile?: string;
 }
 
 export interface VerifyRunRecord {
