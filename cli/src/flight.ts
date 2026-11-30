@@ -63,6 +63,21 @@ export interface FlightManifest {
   summary?: string;
 }
 
+/** Per-flight byte limit; aggregate state-store retention remains governed by retention GC. */
+export const DEFAULT_MAX_FLIGHT_LOG_BYTES = 64 * 1024 * 1024;
+export const HARD_MAX_FLIGHT_LOG_BYTES = 512 * 1024 * 1024;
+const MIN_FLIGHT_LOG_BYTES = 1024;
+// Every successful event leaves room for one payload-free integrity marker if a later event cannot fit.
+const RECORDING_GAP_RESERVE_BYTES = 512;
+
+export function maxFlightLogBytes(value = process.env.NEXUS_MAX_FLIGHT_LOG_BYTES): number {
+  if (value === undefined) return DEFAULT_MAX_FLIGHT_LOG_BYTES;
+  if (!/^\d+$/.test(value)) return DEFAULT_MAX_FLIGHT_LOG_BYTES;
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < MIN_FLIGHT_LOG_BYTES) return DEFAULT_MAX_FLIGHT_LOG_BYTES;
+  return Math.min(parsed, HARD_MAX_FLIGHT_LOG_BYTES);
+}
+
 /**
  * Deterministic Flight Recorder for Agentic Code Execution
  * Records prompts, thoughts, tool calls, diffs, and durable state transitions into
@@ -82,10 +97,16 @@ export class FlightRecorder {
   /** False when continuing legacy, broken, or known-incomplete history; later records must not restore its integrity. */
   private chained = true;
   private recordingSkipped = false;
+  private recordingLimitReached = false;
   private warnedAboutRecording = false;
+  private readonly maxLogBytes: number;
 
-  constructor(workspace: string, flightId?: string) {
+  constructor(workspace: string, flightId?: string, maxLogBytes = maxFlightLogBytes()) {
+    if (!Number.isSafeInteger(maxLogBytes) || maxLogBytes < MIN_FLIGHT_LOG_BYTES || maxLogBytes > HARD_MAX_FLIGHT_LOG_BYTES) {
+      throw new RangeError(`Flight log byte limit must be between ${MIN_FLIGHT_LOG_BYTES} and ${HARD_MAX_FLIGHT_LOG_BYTES}`);
+    }
     this.workspace = path.resolve(workspace);
+    this.maxLogBytes = maxLogBytes;
     this.flightId = flightId || `flight-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 6)}`;
     ensureGitExclude(this.workspace);
     const flightsDir = path.join(this.workspace, ".nexus", "flights");
@@ -100,6 +121,21 @@ export class FlightRecorder {
    * records are appended unchained after it, so the break stays visible and is not papered over by fresh links.
    */
   private resumeChain(): void {
+    try {
+      const stat = fs.statSync(this.flightLogPath, { throwIfNoEntry: false });
+      if (stat && stat.size > this.maxLogBytes) {
+        // Do not load a legacy or externally-grown oversized log into memory just to extend it.
+        this.recordingSkipped = true;
+        this.chained = false;
+        this.warnRecordingDegraded();
+        return;
+      }
+    } catch {
+      this.recordingSkipped = true;
+      this.chained = false;
+      this.warnRecordingDegraded();
+      return;
+    }
     let text: string;
     try {
       text = fs.readFileSync(this.flightLogPath, "utf-8");
@@ -108,6 +144,7 @@ export class FlightRecorder {
     }
     const records = parseFlightLines(text);
     this.recordingSkipped = records.some((record) => record?.type === "recording_gap" && record.payload?.recordingSkipped === true);
+    this.recordingLimitReached = records.some((record) => record?.type === "recording_gap" && record.payload?.reason === "size_limit");
     const verdict = verifyChain(records);
     if (verdict.status === "intact") this.lastLink = verdict.head;
     if (verdict.status !== "intact" || this.recordingSkipped) this.chained = false;
@@ -132,6 +169,9 @@ export class FlightRecorder {
     // or prevent the authorized local capability from executing.
     const eventId = `evt-${randomUUID().slice(0, 8)}`;
     const timestamp = new Date().toISOString();
+    if (this.recordingLimitReached) {
+      return { eventId, timestamp, type, step, payload: { recordingSkipped: true, reason: "size_limit" } };
+    }
     let sanitizedPayload: Record<string, any>;
     try {
       sanitizedPayload = InformationFlowBoundary.getGlobalInstance().redactForTelemetry(payload);
@@ -156,8 +196,20 @@ export class FlightRecorder {
     };
     // The link is computed over the sanitized record, the one that is stored.
     const event: FlightEvent = this.chained ? linkRecord(content, this.lastLink) : content;
+    const line = JSON.stringify(event) + "\n";
     try {
-      appendPrivateFile(this.flightLogPath, JSON.stringify(event) + "\n");
+      const currentBytes = fs.statSync(this.flightLogPath, { throwIfNoEntry: false })?.size ?? 0;
+      if (currentBytes > this.maxLogBytes || currentBytes + Buffer.byteLength(line) + RECORDING_GAP_RESERVE_BYTES > this.maxLogBytes) {
+        this.recordingLimitReached = true;
+        this.markRecordingSkipped("size_limit", eventId, timestamp);
+        return { eventId, timestamp, type, step, payload: { recordingSkipped: true, reason: "size_limit" } };
+      }
+    } catch {
+      this.markRecordingSkipped("append_failed", eventId, timestamp);
+      return { eventId, timestamp, type, step, payload: { recordingSkipped: true, reason: "append_failed" } };
+    }
+    try {
+      appendPrivateFile(this.flightLogPath, line);
       // Advance only once the record is on disk: a failed write must not leave a gap in the sequence.
       if (event.chain) this.lastLink = event.chain;
     } catch {
@@ -176,9 +228,10 @@ export class FlightRecorder {
   }
 
   /** Persist a payload-free, unchained gap marker when the log is writable, then warn the operator once. */
-  private markRecordingSkipped(reason: "sanitization_failed" | "append_failed", eventId: string, timestamp: string): void {
+  private markRecordingSkipped(reason: "sanitization_failed" | "append_failed" | "size_limit", eventId: string, timestamp: string): void {
     this.chained = false;
     this.recordingSkipped = true;
+    if (reason === "size_limit") this.recordingLimitReached = true;
     try {
       const marker: FlightEvent = {
         eventId: `gap-${eventId}`,
@@ -187,7 +240,12 @@ export class FlightRecorder {
         payload: { recordingSkipped: true, reason },
       };
       // This fixed payload contains no caller data and deliberately has no chain link: the log is incomplete.
-      appendPrivateFile(this.flightLogPath, JSON.stringify(marker) + "\n");
+      const markerLine = JSON.stringify(marker) + "\n";
+      const currentBytes = fs.statSync(this.flightLogPath, { throwIfNoEntry: false })?.size ?? 0;
+      // Existing oversized logs are left untouched. A marker must obey the same cap as normal records.
+      if (currentBytes + Buffer.byteLength(markerLine) <= this.maxLogBytes) {
+        appendPrivateFile(this.flightLogPath, markerLine);
+      }
     } catch {
       // The warning remains useful if the same storage failure prevents a durable marker.
     }

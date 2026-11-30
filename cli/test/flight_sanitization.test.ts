@@ -3,17 +3,17 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { FlightPlayer, FlightRecorder } from "../src/flight.js";
+import { DEFAULT_MAX_FLIGHT_LOG_BYTES, FlightPlayer, FlightRecorder, HARD_MAX_FLIGHT_LOG_BYTES, maxFlightLogBytes } from "../src/flight.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
 import { AutonomousAgent } from "../src/agent.js";
 
 const tempDirs: string[] = [];
 const originalBoundary = InformationFlowBoundary.getGlobalInstance();
 
-function recorder(id: string): FlightRecorder {
+function recorder(id: string, maxLogBytes?: number): FlightRecorder {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-cred003-"));
   tempDirs.push(workspace);
-  return new FlightRecorder(workspace, id);
+  return new FlightRecorder(workspace, id, maxLogBytes);
 }
 
 after(() => {
@@ -168,4 +168,61 @@ test("classifier failure skips flight and audit persistence and blocks durable t
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
   }
+});
+
+test("flight log byte limit preserves existing records and persists one visible gap", () => {
+  InformationFlowBoundary.setGlobalInstance(originalBoundary);
+  const limit = 2048;
+  const flight = recorder("flight-size-bound", limit);
+  flight.startSession({ model: "test-model", endpoint: "local-test" });
+
+  let rejectedText: string | undefined;
+  for (let i = 0; i < 20; i++) {
+    const text = `not-written-after-limit-${i}-${"x".repeat(900)}`;
+    const event = flight.recordThought(1, text);
+    if (event.payload.recordingSkipped) {
+      rejectedText = text;
+      break;
+    }
+  }
+  assert.ok(rejectedText, "the configured limit must reject an event before writing it");
+
+  const logPath = flight.getLogPath();
+  const firstBytes = fs.readFileSync(logPath, "utf8");
+  assert.ok(Buffer.byteLength(firstBytes) <= limit, "the gap marker must fit in the reserved space");
+  assert.equal(firstBytes.includes(rejectedText), false, "the rejected event payload must not be persisted");
+  const rows = firstBytes.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(rows.at(-1)?.type, "recording_gap");
+  assert.equal(rows.at(-1)?.payload.reason, "size_limit");
+  assert.equal(FlightPlayer.loadFlight(path.dirname(path.dirname(path.dirname(logPath))), flight.getFlightId()).integrity.recordingSkipped, true);
+
+  flight.recordThought(2, "later event must remain absent");
+  assert.equal(fs.statSync(logPath).size, Buffer.byteLength(firstBytes), "a capped recorder must stop appending");
+  const resumed = new FlightRecorder(path.dirname(path.dirname(path.dirname(logPath))), flight.getFlightId(), limit);
+  resumed.recordThought(3, "resuming cannot reset the byte allowance");
+  assert.equal(fs.statSync(logPath).size, Buffer.byteLength(firstBytes), "resume must preserve the recorded cap");
+});
+
+test("flight log limit configuration has a safe default and hard ceiling", () => {
+  assert.equal(maxFlightLogBytes("invalid"), DEFAULT_MAX_FLIGHT_LOG_BYTES);
+  assert.equal(maxFlightLogBytes("1"), DEFAULT_MAX_FLIGHT_LOG_BYTES);
+  assert.equal(maxFlightLogBytes("4096"), 4096);
+  assert.equal(maxFlightLogBytes(String(HARD_MAX_FLIGHT_LOG_BYTES * 2)), HARD_MAX_FLIGHT_LOG_BYTES);
+});
+
+test("resuming an oversized flight log does not append beyond the configured cap", () => {
+  InformationFlowBoundary.setGlobalInstance(originalBoundary);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-flight-oversized-"));
+  tempDirs.push(workspace);
+  const flightId = "oversized-existing-flight";
+  const flightsDir = path.join(workspace, ".nexus", "flights");
+  fs.mkdirSync(flightsDir, { recursive: true });
+  const logPath = path.join(flightsDir, `${flightId}.flightlog`);
+  fs.writeFileSync(logPath, "x".repeat(4096));
+  const before = fs.statSync(logPath).size;
+
+  const resumed = new FlightRecorder(workspace, flightId, 2048);
+  resumed.recordThought(1, "must not extend an oversized legacy log");
+
+  assert.equal(fs.statSync(logPath).size, before);
 });
