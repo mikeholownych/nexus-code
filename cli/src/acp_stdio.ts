@@ -1,7 +1,10 @@
 /** ACP v1 stdio transport and runtime adapter for Nexus's existing sidecar protocol. */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { HarnessConfig } from "./types.js";
+import { acquireActiveAcpSessionLease, configuredMaxActiveAcpSessions } from "./core/client_lease.js";
+import type { ResourceSlotLease } from "./core/shared_resource_admission.js";
 import { ApplicationCore } from "./core/app.js";
 import { pinBase, VERIFY_KILL_GRACE_MS, VerifyService, type PinnedBase, type VerifyServiceDeps } from "./core/verify_service.js";
 import { formatSafeSidecarDiagnostic, SidecarServer } from "./sidecar.js";
@@ -29,6 +32,7 @@ import {
 type SidecarLike = { start(): void; handleLine(line: string): Promise<void> };
 type Session = {
   id: string; cwd: string; mcp: { count: number; names: string[] }; sidecar: SidecarLike;
+  admission?: ResourceSlotLease;
   verifyBase: PinnedBase | { error: string };
   events: SidecarEvent[]; tools: SidecarEvent[]; pendingPrompt?: { rpcId: AcpId; commandId: string };
   pendingVerify?: { rpcId: AcpId; controller: AbortController; cancelled: boolean; completion?: Promise<unknown> };
@@ -48,6 +52,8 @@ export interface AcpStdioOptions {
   /** How long a signalled process waits for its sessions to stop before it exits anyway. */
   shutdownGraceMs?: number;
   verifyDeps?: VerifyServiceDeps;
+  /** Test seam for simulating shared admission exhaustion and lease cleanup. */
+  acquireSessionLease?: () => ResourceSlotLease | null;
 }
 
 const ACP_SHUTDOWN_GRACE_MS = 10_000;
@@ -113,7 +119,8 @@ export class AcpStdioServer {
   async close(): Promise<void> {
     this.closed = true;
     const shutdowns: Promise<void>[] = [];
-    for (const session of this.sessions.values()) {
+    const sessions = [...this.sessions.values()];
+    for (const session of sessions) {
       session.pendingVerify?.controller.abort();
       if (session.pendingVerify?.completion) shutdowns.push(session.pendingVerify.completion.then(() => undefined));
       if (session.pendingApproval) clearTimeout(session.pendingApproval.timer);
@@ -123,6 +130,31 @@ export class AcpStdioServer {
     this.pending.clear();
     this.latestReceipts.clear();
     await Promise.allSettled(shutdowns);
+    for (const session of sessions) {
+      session.admission?.release();
+      delete session.admission;
+    }
+  }
+
+  private reserveActiveSession(id: AcpId): ResourceSlotLease | undefined {
+    try {
+      const maximum = configuredMaxActiveAcpSessions();
+      const lease = this.options.acquireSessionLease
+        ? this.options.acquireSessionLease()
+        : acquireActiveAcpSessionLease(process.env.HOME || os.homedir(), maximum);
+      if (lease) return lease;
+      this.replyError(id, {
+        code: ACP_ERROR.INTERNAL_ERROR,
+        message: `the global ACP session limit (${maximum}) has been reached; close another active session before starting one`,
+      });
+      return undefined;
+    } catch (error: any) {
+      this.replyError(id, {
+        code: ACP_ERROR.INTERNAL_ERROR,
+        message: `global ACP session admission failed closed: ${formatSafeSidecarDiagnostic([String(error?.message ?? error)]).slice(0, 240)}`,
+      });
+      return undefined;
+    }
   }
 
   private send(message: object): void {
@@ -294,15 +326,22 @@ export class AcpStdioServer {
     if (!cwd) { this.replyError(id, { code: ACP_ERROR.INVALID_PARAMS, message: "cwd does not exist or is not a readable directory" }); return; }
     if (this.hasVerificationOverlap(cwd)) { this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "a verification is running for this workspace; retry session creation when it finishes" }); return; }
     if (this.sessions.size + this.startingSessions >= ACP_MAX_SESSIONS) { this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "the connection already has the maximum number of sessions" }); return; }
+    const admission = this.reserveActiveSession(id);
+    if (!admission) return;
+    let retained = false;
     this.startingSessions++;
     try {
       const session = await this.startSession(cwd, parsed.value.mcpServers);
       if (!session) { if (!this.closed) this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "sidecar did not establish a session" }); return; }
+      if (this.closed) { await session.sidecar.handleLine(JSON.stringify({ v: PROTOCOL_VERSION, type: "shutdown" })); return; }
       if (this.sessions.has(session.id)) { await session.sidecar.handleLine(JSON.stringify({ v: PROTOCOL_VERSION, type: "shutdown" })); this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "the sidecar generated a duplicate session id" }); return; }
+      session.admission = admission;
       this.sessions.set(session.id, session);
+      retained = true;
       const state = session.events.find((event) => event.type === "session.state") as any;
       this.send(resultResponse(id, newSessionResult(state, session.mcp) ?? { sessionId: session.id }));
     } finally {
+      if (!retained) admission.release();
       this.startingSessions--;
     }
   }
@@ -315,11 +354,15 @@ export class AcpStdioServer {
     if (this.hasVerificationOverlap(cwd)) { this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "a verification is running for this workspace; retry session loading when it finishes" }); return; }
     if (this.sessions.has(parsed.value.sessionId) || this.loadingSessionIds.has(parsed.value.sessionId)) { this.replyError(id, { code: ACP_ERROR.INVALID_PARAMS, message: "session is already active on this connection" }); return; }
     if (this.sessions.size + this.startingSessions >= ACP_MAX_SESSIONS) { this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "the connection already has the maximum number of sessions" }); return; }
+    const admission = this.reserveActiveSession(id);
+    if (!admission) return;
+    let retained = false;
     this.startingSessions++;
     this.loadingSessionIds.add(parsed.value.sessionId);
     try {
       const session = await this.startSession(cwd, parsed.value.mcpServers, parsed.value.sessionId);
       if (!session) { if (!this.closed) this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "session could not be loaded" }); return; }
+      if (this.closed) { await session.sidecar.handleLine(JSON.stringify({ v: PROTOCOL_VERSION, type: "shutdown" })); return; }
       const pages = session.events.filter((event): event is Extract<SidecarEvent, { type: "history" }> => event.type === "history");
       const first = pages[0];
       const valid = Boolean(first && !first.error && Number.isSafeInteger(first.total) && first.total >= 0 &&
@@ -352,10 +395,13 @@ export class AcpStdioServer {
         return;
       }
       for (const page of replay) for (const update of page.updates) this.send(sessionUpdate(session.id, update));
+      session.admission = admission;
       this.sessions.set(session.id, session);
+      retained = true;
       const state = session.events.find((event) => event.type === "session.state") as any;
       this.send(resultResponse(id, loadSessionResult(state, session.mcp, extent)));
     } finally {
+      if (!retained) admission.release();
       this.startingSessions--;
       this.loadingSessionIds.delete(parsed.value.sessionId);
     }

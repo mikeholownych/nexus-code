@@ -9,6 +9,34 @@ const heartbeatTimers = new WeakMap<FileGuard, ReturnType<typeof setInterval>>()
 const activeClientSlots = new WeakMap<FileGuard, ResourceSlotLease>();
 const activeClientHeartbeatTimers = new WeakMap<FileGuard, ReturnType<typeof setInterval>>();
 export const DEFAULT_MAX_ACTIVE_CLIENTS = MAX_SHARED_RESOURCE_CAPACITY;
+/** Active ACP sessions share the same bounded kernel-lease admission mechanism as client processes. */
+export const DEFAULT_MAX_ACTIVE_ACP_SESSIONS = MAX_SHARED_RESOURCE_CAPACITY;
+
+export function configuredMaxActiveAcpSessions(): number {
+  const raw = process.env.NEXUS_MAX_ACTIVE_ACP_SESSIONS;
+  const value = raw === undefined ? DEFAULT_MAX_ACTIVE_ACP_SESSIONS : Number(raw);
+  if ((raw !== undefined && !/^\d+$/.test(raw)) || !Number.isSafeInteger(value) || value < 1 || value > MAX_SHARED_RESOURCE_CAPACITY) {
+    throw new Error(`Invalid NEXUS_MAX_ACTIVE_ACP_SESSIONS='${raw ?? value}': expected an integer from 1 to ${MAX_SHARED_RESOURCE_CAPACITY}.`);
+  }
+  return value;
+}
+
+/**
+ * Reserve one active ACP session across all Nexus processes using this canonical HOME. The lease is kernel-owned:
+ * it releases on explicit close or when the owning process exits, including an abrupt process crash.
+ */
+export function acquireActiveAcpSessionLease(
+  homeDir: string,
+  maxActiveSessions = configuredMaxActiveAcpSessions(),
+): ResourceSlotLease | null {
+  if (!Number.isSafeInteger(maxActiveSessions) || maxActiveSessions < 1 || maxActiveSessions > MAX_SHARED_RESOURCE_CAPACITY) {
+    throw new Error(`Invalid active ACP session limit: expected an integer from 1 to ${MAX_SHARED_RESOURCE_CAPACITY}.`);
+  }
+  const leasePath = clientLeasePath(homeDir);
+  const homeAdmissionDir = path.join(path.dirname(leasePath), path.basename(leasePath, ".guard"), "resource-admission");
+  const admission = new SharedResourceAdmission(homeAdmissionDir, { guardWaitMs: 10_000 });
+  return admission.acquireNamed("active-acp-sessions", maxActiveSessions, "ACP session");
+}
 
 export class ClientActiveLimitError extends Error {
   constructor(readonly limit: number) {

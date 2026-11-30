@@ -40,6 +40,8 @@ nexus
 
 The setting is read before project `.env` files load, so it must be present in the parent environment. This limit applies independently to each Nexus home on one Linux host; it does not count sessions hosted inside a process or limit aggregate CPU and memory use across homes.
 
+On Linux, ACP connections have a separate per-home limit of 64 active sessions across Nexus processes. Set `NEXUS_MAX_ACTIVE_ACP_SESSIONS` in the launching shell or service environment to lower it to a value from 1 to 64. Keep the value consistent for ACP processes using the same home; while sessions are active, a conflicting capacity fails closed. The existing per-connection limit of four sessions still applies.
+
 An interrupted or limited run is not a successful result. Read the final execution/outcome fields, run the project's verifier, and resume explicitly when needed. Recovery is bounded by saved session state and the provider's availability; it cannot reconstruct output the provider never returned.
 
 ## Troubleshooting and limits
