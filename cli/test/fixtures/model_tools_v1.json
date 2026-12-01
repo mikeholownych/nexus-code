@@ -1280,16 +1280,16 @@
       "sha256": "a00fae048b817c52b326b8b660ca28916e5ab78457c8a8fefebfeaa766f3c71e"
     },
     "main/role=architect,everything": {
-      "count": 43,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 21834,
-      "sha256": "bb3d2aa116bd410478bea586f32a72b289ef2afb655ccd230a892c227a4de58c"
+      "count": 7,
+      "names": "read_file,search_code,task_completed,file_info,file_tree,update_plan,read_tool_output",
+      "bytes": 3494,
+      "sha256": "36fbd1984855af537afadc4e5c6c076d9e1bb0b783f5d28fe68d2a029981385a"
     },
     "subagent/role=architect,everything": {
-      "count": 41,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 19256,
-      "sha256": "a55e960c0ad68d0cac8bfc93c118c45199bb7c47c2ec29b7c3bbb7570edf2104"
+      "count": 7,
+      "names": "read_file,search_code,task_completed,file_info,file_tree,update_plan,read_tool_output",
+      "bytes": 3494,
+      "sha256": "36fbd1984855af537afadc4e5c6c076d9e1bb0b783f5d28fe68d2a029981385a"
     },
     "main/role=implementer,everything": {
       "count": 37,
