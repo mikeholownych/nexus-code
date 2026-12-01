@@ -1,6 +1,6 @@
 /**
  * Test Suite for PLAN-11 PR-11e:
- * - ACC-VER-08: Experimental surfaces labelled (nexus eval, /tdd); nexus eval preserves operator checkout HEAD; reviewer/researcher roles are read-only and refuse write_file.
+ * - ACC-VER-08: Experimental surfaces labelled (nexus eval, /tdd); nexus eval preserves operator checkout HEAD; architect/reviewer/researcher roles are read-only and refuse writes.
  * - VER-12: /copy on X11 targets CLIPBOARD selection.
  * - VER-15: Image ingest limits images to 20MB and rejects SVG.
  * - VER-16: Stager handles diffs with spaces in filenames.
@@ -126,11 +126,11 @@ describe("PLAN-11 PR-11e: Experimental surfaces, read-only roles, and utilities"
     }
   });
 
-  test("ACC-VER-08 & VER-13: Reviewer and researcher roles enforce read-only tool policy and refuse write_file", async () => {
+  test("ACC-VER-08 & VER-13: Architect, reviewer and researcher roles enforce read-only tool policy", async () => {
     assert.strictEqual(isReadOnlyRole("reviewer"), true);
     assert.strictEqual(isReadOnlyRole("researcher"), true);
     assert.strictEqual(isReadOnlyRole("implementer"), false);
-    assert.strictEqual(isReadOnlyRole("architect"), false);
+    assert.strictEqual(isReadOnlyRole("architect"), true);
     assert.strictEqual(isReadOnlyRole("tester"), false);
 
     const repoDir = path.join(tmpBase, "reviewer-repo");
@@ -195,6 +195,48 @@ describe("PLAN-11 PR-11e: Experimental surfaces, read-only roles, and utilities"
     assert.strictEqual(researcherWrite.receipt.success, false);
     assert.strictEqual(researcherWrite.receipt.status, "DENIED");
     assert.match(researcherWrite.receipt.error, /Read-only mode violation/i);
+  });
+
+  test("architect role is read-only even when the base config requests full access", async () => {
+    const repoDir = path.join(tmpBase, "architect-repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const architect = new AutonomousAgent({
+      endpoint: "http://127.0.0.1:9999/v1",
+      model: "test-model",
+      maxSteps: 2,
+      temperature: 0,
+      workspace: repoDir,
+      shell: "bash",
+      role: "architect",
+      approvalMode: "auto",
+      fullAccess: true,
+    });
+    try {
+      assert.strictEqual(architect.config.readOnly, true);
+      assert.strictEqual(architect.config.approvalMode, "read-only");
+      const offered = new Set(architect.getEffectiveTools().map((tool) => tool.function.name));
+      assert.ok(offered.has("read_file"), "Architect must retain code-reading access");
+      assert.ok(offered.has("update_plan"), "Architect must retain planning access");
+      for (const tool of ["write_file", "edit_file", "patch_file", "run_command", "run_tests"]) {
+        assert.equal(offered.has(tool), false, `${tool} must not be offered to the architect`);
+      }
+
+      const writeCall = {
+        id: "call-architect-write",
+        type: "function" as const,
+        function: {
+          name: "write_file",
+          arguments: JSON.stringify({ path: "forbidden.txt", content: "must not be written" }),
+        },
+      };
+      const { receipt } = await (architect as any).dispatchToolCall(writeCall, 1, "agent");
+      assert.equal(receipt.success, false);
+      assert.equal(receipt.status, "DENIED");
+      assert.match(receipt.error, /Read-only mode violation/i);
+      assert.equal(fs.existsSync(path.join(repoDir, "forbidden.txt")), false);
+    } finally {
+      architect.shutdown();
+    }
   });
 
   test("VER-12: Clipboard copy executes with clipboard selection arguments on Linux", () => {
