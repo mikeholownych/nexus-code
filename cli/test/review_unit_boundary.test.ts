@@ -10,7 +10,7 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 
 import { AgentWorkUnitExecutor } from "../src/core/operation_runner.js";
-import { isReviewRole } from "../src/core/operation_runner_execution.js";
+import { isReviewRole, regressionFreeTesterMatchesVerifiedDependency } from "../src/core/operation_runner_execution.js";
 import { candidateDiff } from "../src/core/specialist_inputs.js";
 import type { HarnessConfig } from "../src/types.js";
 
@@ -32,7 +32,7 @@ const internals = (executor: AgentWorkUnitExecutor) =>
   executor as unknown as {
     reviewEvidence(unit: object, ctx: object, workspace: string): any;
     initialPrompt(unit: object, ctx: object, messages: undefined, review?: unknown): string;
-    classify(unit: object, resource: object, turn: object, summary: string | undefined, condition: null, ctx: object, tester: boolean, review?: unknown): any;
+    classify(unit: object, resource: object, turn: object, summary: string | undefined, condition: null, ctx: object, tester: boolean, review?: unknown, regressionFreeTesterEvidence?: boolean): any;
   };
 
 const unit = { id: "review", title: "Independent Reviewer", role: "reviewer", prompt: "Review the add fix." };
@@ -241,6 +241,39 @@ test("a dependency that ran no verifier forwards none; a large diff then has no 
   assert.equal(parseIndependentReviewVerdict(verdict(), none).verdict, "REJECT");
   assert.equal(parseIndependentReviewVerdict(assessedVerdict(), build({ command: "make test", status: "PASSED", hasExecutedTests: true })).verdict, "ACCEPT");
   assert.equal(parseIndependentReviewVerdict(verdict(), build({ command: "make test", status: "FAILED", hasExecutedTests: true })).verdict, "REJECT");
+});
+
+test("a regression-free QA rerun completes only when the implementer verified the same bound candidate and command", () => {
+  const executor = new AgentWorkUnitExecutor({ baseConfig: {} as HarnessConfig });
+  const tester = { id: "verify", title: "Verify candidate", role: "tester", prompt: "run tests" };
+  const candidateId = "a".repeat(64);
+  const verification = { command: "make test", status: "PASSED", hasExecutedTests: true, candidateId, isDeliverableBound: true };
+  const ctx = {
+    objective: "complete work",
+    dependencies: [{ id: "implement", title: "Implement", summary: "done", outcome: "VERIFIED", verification }],
+    observeSuccess() {},
+  };
+  const turn = {
+    execution: "COMPLETED", outcome: "REGRESSION_FREE", modelStop: "TOOL_COMPLETION",
+    verification: { ...verification, exitSuccess: true, filtered: false },
+  };
+  const classify = (dependencies = ctx.dependencies, current = turn) => internals(executor).classify(
+    tester, resource, current, "tests passed", null, { ...ctx, dependencies }, false, undefined,
+    regressionFreeTesterMatchesVerifiedDependency(current as any, dependencies as any),
+  );
+
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency(turn as any, ctx.dependencies as any), true);
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency(turn as any, [{ ...ctx.dependencies[0], verification: { ...verification, command: "npm test" } }] as any), false);
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency(turn as any, [{ ...ctx.dependencies[0], verification: { ...verification, filtered: true } }] as any), false);
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency(turn as any, [{ ...ctx.dependencies[0], verification: { ...verification, definitionBound: false } }] as any), false);
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency({ ...turn, verification: { ...turn.verification, isDeliverableBound: false } } as any, ctx.dependencies as any), false);
+
+  const accepted = classify();
+  assert.equal(accepted.kind, "completed");
+  assert.equal(accepted.outcome, "REGRESSION_FREE", "the QA rerun must not be promoted to VERIFIED");
+  assert.equal(classify([{ ...ctx.dependencies[0], verification: { ...verification, candidateId: "b".repeat(64) } }]).kind, "failed");
+  assert.equal(classify([{ ...ctx.dependencies[0], outcome: "REGRESSION_FREE" }]).kind, "failed");
+  assert.equal(classify(ctx.dependencies, { ...turn, verification: { ...turn.verification, candidateId: undefined } }).kind, "failed");
 });
 
 // ---------------------------------------------------------------- end to end: a real reviewer unit through the executor
