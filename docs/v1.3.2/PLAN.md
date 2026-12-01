@@ -45,22 +45,22 @@ The first v1.3.2 qualification must be one bounded task against the Nexus reposi
 
 **Priority:** P1; **complexity:** medium/high; **dependency:** V132-01.
 
-**Gap/evidence:** Local-provider stream loss has been observed. Current provider dispatch records reservation, dispatched/pending state and unknown outcome, but the durable join among operation/unit, provider/model, request identity, terminal result and task checkpoint must be validated across restart.
+**Gap/evidence:** Local-provider stream loss has been observed. Current provider dispatch records reservation, dispatched/pending state and unknown outcome, but the durable join among operation/unit, provider/model, request identity, terminal result and task checkpoint must be validated across restart. A separate temporary HTTPS probe confirmed a result-classification mismatch at candidate `271bcd8`: TLS validation failed before the server received an HTTP request and the typed failure was `execution=NOT_EXECUTED`, yet `LocalLlmClient` settled the durable admission scope as `unknown` because it chooses settlement from `dispatchMarked` before classifying the transport error (`cli/src/client.ts:2106-2111`; classifier at `cli/src/core/provider_recovery.ts:138-144`; unknown counter at `cli/src/core/operation_runner.ts:781-785`). The existing TLS test checks the typed classification and no retry, but not the enclosing admission settlement (`cli/test/inference_transport.test.ts:327-349`).
 
 **Reuse/integration:** `OperationRunner` admission callbacks, `LocalLlmClient`, provider recovery controller, task-state persistence, existing request/receipt records and `p10_provider_crash_recovery.test.ts`. Do not add an independent retry subsystem.
 
 **Steps:**
 
 1. Add a minimal sanitized attempt record or extend existing state only if V132-01 finds a missing durable join. Record operation, unit, attempt ordinal, opaque request ID, provider/model identity, dispatch state, finish/error class and usage provenance; never store credentials or full prompt content in the record.
-2. Persist dispatch intent immediately before network dispatch and outcome classification immediately after it is known.
+2. Persist dispatch intent immediately before network dispatch. On fetch rejection, classify first, then settle the admission outcome from that same typed result: `NOT_EXECUTED` is a known no-send outcome; `UNKNOWN` remains unknown. Keep conservative submission/token reservations charged unless a separate, explicit budget policy proves a refund is safe.
 3. Ensure a terminal response is durably attached to the step before a later model request is allowed.
 4. Keep unknown outcomes charged; no automatic retry after partial bytes unless the adapter contract proves the provider rejected execution before generation.
 5. Ensure retry count/backoff is finite and shares the persisted operation submission cap across nested/resumed work.
 6. Inject state-save failure before intent and before result settlement; both must stop safely and produce truthful user-facing status.
 
-**Tests/fault injection:** Kill child process before dispatch, after dispatch, mid-stream, after finish frame, after settlement before task save; inject network timeout, malformed event, cancellation and persistence failure; restart and inspect operation/task files. Verify no false success or silent replay.
+**Tests/fault injection:** Kill child process before dispatch, after dispatch, mid-stream, after finish frame, after settlement before task save; inject TLS validation failure, DNS/connect-never-completed failure, network timeout, malformed event, cancellation and persistence failure; restart and inspect operation/task files. With a loopback HTTPS server and private test CA, assert the server receives zero HTTP requests, the surfaced error is `NOT_EXECUTED`, and durable admission does not count an unknown outcome. Separately drop a response after accepting the HTTP request and assert the result remains unknown. Verify no false success or silent replay.
 
-**Acceptance:** Each attempt is exactly one of not-dispatched, dispatched/unknown, response-received-unsettled, settled-success, settled-failure, or safely-retryable with documented proof. No resume submits beyond persisted caps. No incomplete response is accepted as success. Durable evidence joins request to operation and outcome.
+**Acceptance:** Each attempt is exactly one of not-dispatched, dispatched/unknown, response-received-unsettled, settled-success, settled-failure, or safely-retryable with documented proof. A transport classification of `NOT_EXECUTED` cannot increment the operation's unknown-outcome counter; genuinely uncertain post-dispatch failures still do. Submission/token reservations remain within the documented budget semantics. No resume submits beyond persisted caps. No incomplete response is accepted as success. Durable evidence joins request to operation and outcome.
 
 **Rollback:** Preserve old reader compatibility; additive versioned optional fields with migration tests; downgrade must refuse newer schema without overwriting it.
 
@@ -109,14 +109,14 @@ The first v1.3.2 qualification must be one bounded task against the Nexus reposi
 
 **Priority:** P1; **complexity:** medium; **dependencies:** V132-01 through V132-04.
 
-**Gap/evidence:** Prior bounded local inference attempts ended blocked before the full verifier/review/acceptance chain. A prior successful artifact and `run_tests` receipt did not constitute the dedicated durable verifier receipt or reviewer acceptance. Some temporary attempt artifacts were later unavailable.
+**Gap/evidence:** Prior bounded local inference attempts ended blocked before the full verifier/review/acceptance chain. A prior successful artifact and `run_tests` receipt did not constitute the dedicated durable verifier receipt or reviewer acceptance. The latest unmerged v1.3.1 report records a TLS trust failure from a direct `node --import tsx` invocation without confirmed process-start CA configuration; use the supported Nexus launcher and its documented `NODE_EXTRA_CA_CERTS`/doctor path for qualification, and retain this reported attempt as a failure rather than a gateway outage. Some temporary attempt artifacts were later unavailable.
 
 **Reuse/integration:** Existing PA-3 fixture methodology, provider configuration, operation budgets, worktree isolation, deterministic verifier selection, independent review unit and sanitized release evidence. No paid service and no live user workspace.
 
 **Steps:**
 
 1. Select a small Nexus repository change with an existing baseline verifier and objective-visible acceptance conditions; do not write the verifier during the agent run.
-2. Use disposable workspace/worktree and isolated HOME; capture exact accepted source SHA, runtime, local provider/model label, operation ID and effective limits.
+2. Use disposable workspace/worktree and isolated HOME; capture exact accepted source SHA, runtime, local provider/model label, operation ID and effective limits. Start through the supported Nexus entry point and validate the configured trust source before the first request (`nexus doctor` for a custom CA). Never disable TLS verification.
 3. Execute through the normal user-facing `/goal` or CLI path with finite persisted submissions, estimated token reservation and active time.
 4. Force one restart or controlled interruption at a declared durable boundary; resume only through explicit operator action and record manual intervention.
 5. Require actual diff, baseline verifier receipt bound to the post-change candidate, independent review receipt and durable terminal status.
