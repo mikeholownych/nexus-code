@@ -221,6 +221,22 @@ describe("PLAN-11 PR-11e: Experimental surfaces, read-only roles, and utilities"
         assert.equal(offered.has(tool), false, `${tool} must not be offered to the architect`);
       }
 
+      const planPhases = [
+        { name: "Research", status: "in_progress" },
+        { name: "Implementation", status: "pending" },
+      ];
+      const planCall = {
+        id: "call-architect-plan",
+        type: "function" as const,
+        function: {
+          name: "update_plan",
+          arguments: JSON.stringify({ phases: planPhases }),
+        },
+      };
+      const { receipt: planReceipt } = await (architect as any).dispatchToolCall(planCall, 1, "agent");
+      assert.equal(planReceipt.success, true, planReceipt.error);
+      assert.deepEqual((architect as any).activePlan, planPhases);
+
       const writeCall = {
         id: "call-architect-write",
         type: "function" as const,
