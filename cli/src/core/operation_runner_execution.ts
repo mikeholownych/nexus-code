@@ -677,8 +677,9 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       } catch {
         reportOperationDiagnostic(this.opts.onDiagnostic, "executor", "turn_checkpoint_failed");
       }
-      const summary = agent.getCompletionSummary()?.summary;
-      const outcome = this.classify(unit, resource, turn, summary, lastCondition, ctx, testerVerifiedThisTurn, review, regressionFreeTesterEvidence);
+      const completion = agent.getCompletionSummary();
+      const summary = completion?.summary;
+      const outcome = this.classify(unit, resource, turn, summary, lastCondition, ctx, testerVerifiedThisTurn, review, regressionFreeTesterEvidence, completion?.notes);
       if (!turn.verification?.command) return outcome;
       const verification = {
         command: turn.verification.command,
@@ -901,6 +902,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
     testerVerifiedThisTurn = false,
     review?: ReviewEvidencePackage,
     regressionFreeTesterEvidence = false,
+    reviewNotes?: string,
   ): UnitRunResult {
     if (turn.execution === "INTERRUPTED") return { kind: "cancelled" };
     if (turn.persistence?.durable === false) {
@@ -937,8 +939,16 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       ctx.observeSuccess();
       if (review) {
         // A review completes only with a well-formed ACCEPT that survives the deterministic gates; anything else,
-        // including prose, a malformed verdict or an out-of-scope diff, is a REJECT the operator must act on.
-        const verdict = parseIndependentReviewVerdict(summary ?? turn.detail ?? "", review);
+        // including prose, a malformed verdict or an out-of-scope diff, is a REJECT the operator must act on. Some
+        // task_completed callers place the structured payload in notes; accept that channel only when the summary
+        // explicitly names the same verdict, and still run the full structured schema and evidence gates.
+        const reviewSummary = summary ?? turn.detail ?? "";
+        let verdict = parseIndependentReviewVerdict(reviewSummary, review);
+        const summaryVerdict = reviewSummary.trim().match(/^(ACCEPT|REJECT)(?:[.!:]|\s|$)/)?.[1];
+        if (verdict.verdict !== "ACCEPT" && reviewNotes && summaryVerdict) {
+          const notedVerdict = parseIndependentReviewVerdict(reviewNotes, review);
+          if (notedVerdict.verdict === summaryVerdict) verdict = notedVerdict;
+        }
         if (verdict.verdict !== "ACCEPT") {
           const defects = verdict.suspectedDefects.map((d) => `${d.path}${d.line ? `:${d.line}` : ""} ${d.description}`);
           const why = [...verdict.scopeViolations.map((v) => `scope: ${v}`), ...defects, ...verdict.unprovenCriteria.map((c) => `unproven: ${c}`)];
