@@ -12,8 +12,8 @@ const USAGE = [
   "Usage: /goal <objective>",
   "       /goal status [id] | list | show <id>",
   "       /goal pause [id] | resume [id] | cancel [id]",
-  "       /goal requirements [id] | evidence [id]",
-  "       /goal requirements accept <goal-id> <requirement-id>",
+  "       /goal requirements [goal-id [unit-id]] | evidence [id]",
+  "       /goal requirements accept <goal-id> <requirement-id> [<unit-id>]",
   "       /goal requirements descope <goal-id> <requirement-id> <reason>",
 ].join("\n");
 
@@ -73,17 +73,24 @@ export async function executeGoalCommand(
   if (first === "requirements") {
     const action = words[1]?.toLowerCase();
     if (action === "accept") {
-      if (words.length !== 4) return { success: false, output: "Usage: /goal requirements accept <goal-id> <requirement-id>" };
-      const ledger = orchestrator.updateDescoping("accept", words[3], undefined, words[2]);
-      const requirement = ledger.requirements.find((item) => item.id === words[3]);
-      return { success: true, output: `Operator acceptance recorded for ${words[3]}${requirement ? `: ${requirement.text}` : ""}.` };
+      if (words.length !== 4 && words.length !== 5) return { success: false, output: "Usage: /goal requirements accept <goal-id> <requirement-id> [<unit-id>]" };
+      const ledger = words.length === 5
+        ? orchestrator.updateUnitRequirementAcceptance(words[3], words[4], words[2])
+        : orchestrator.updateDescoping("accept", words[3], undefined, words[2]);
+      const acceptedId = words[3];
+      const accepted = ledger.requirements.find((item) => item.id.toLowerCase() === acceptedId.toLowerCase());
+      return { success: true, output: `Operator acceptance recorded for ${acceptedId}${words.length === 5 ? ` in work unit ${words[4]}` : ""}${accepted ? `: ${accepted.text}` : ""}.` };
     }
     if (action === "descope") {
       if (words.length < 5) return { success: false, output: "Usage: /goal requirements descope <goal-id> <requirement-id> <reason>" };
       const ledger = orchestrator.updateDescoping("descope", words[3], words.slice(4).join(" "), words[2]);
       return { success: true, output: `Requirement ${words[3]} marked descoped with the operator's reason. Run /goal requirements accept ${words[2]} ${words[3]} to approve the scope reduction.\n${ledger.requirements.find((item) => item.id === words[3])?.text ?? ""}` };
     }
-    if (words.length > 2) return { success: false, output: "Usage: /goal requirements [id]" };
+    if (words.length === 3) {
+      const ledger = orchestrator.unitRequirements(words[2], words[1]);
+      return { success: true, output: [`Requirements for ${words[1]} unit ${words[2]}:`, ...ledger.requirements.map((item) => `  ${item.id} [${item.status}${item.operatorAccepted ? ", operator accepted" : ""}] ${item.text}`)].join("\n") };
+    }
+    if (words.length > 2) return { success: false, output: "Usage: /goal requirements [goal-id [unit-id]]" };
     const result = orchestrator.results(words[1]);
     return { success: true, output: [`Requirements for ${result.id}:`, ...goalRequirementRows(result)].join("\n") };
   }

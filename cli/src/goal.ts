@@ -371,7 +371,50 @@ export class GoalOrchestrator {
         if (!changed.ok) throw new Error(changed.errors.join("; "));
       } else {
         const accepted = acceptDescoping(ledger, [requirementId]);
-        if (!accepted.accepted.includes(requirementId)) throw new Error(`requirement ${requirementId} is not proposed as descoped`);
+        if (accepted.accepted.length !== 1) throw new Error(`requirement ${requirementId} is not eligible for operator acceptance`);
+      }
+      this.store.manager.saveTaskState(state);
+      return ledger;
+    } finally { release(); }
+  }
+
+  /** Read the requirement ledger owned by one durable work unit. */
+  unitRequirements(unitId: string, id?: string): ObjectiveLedger {
+    const operation = this.resolveTarget(id);
+    const unit = operation.units.find((candidate) => candidate.id === unitId);
+    if (!unit) throw new Error(`goal ${operation.id} has no work unit '${unitId}'`);
+    if (!unit.agentTaskId) throw new Error(`work unit '${unitId}' has no durable task ledger yet`);
+    const parent = this.store.manager.loadTaskState(operation.id, this.config.workspace).objective;
+    if (!parent) throw new Error("goal objective ledger is missing or corrupt");
+    const child = this.store.manager.loadTaskState(unit.agentTaskId, this.config.workspace).objective;
+    if (!child || child.objectiveSha256 !== parent.objectiveSha256) {
+      throw new Error(`work unit '${unitId}' has no ledger bound to this goal objective`);
+    }
+    return child;
+  }
+
+  /** Record an operator's decision on a requirement in one specific work-unit ledger. */
+  updateUnitRequirementAcceptance(requirementId: string, unitId: string, id?: string): ObjectiveLedger {
+    const operation = this.resolveTarget(id);
+    const release = this.store.acquire(operation.id);
+    try {
+      const fresh = this.store.load(operation.id);
+      if (fresh.status === "RUNNING" || fresh.units.some((unit) => unit.status === "RUNNING")) {
+        throw new Error("pause the goal before changing its requirement scope");
+      }
+      const unit = fresh.units.find((candidate) => candidate.id === unitId);
+      if (!unit) throw new Error(`goal ${fresh.id} has no work unit '${unitId}'`);
+      if (!unit.agentTaskId) throw new Error(`work unit '${unitId}' has no durable task ledger yet`);
+      const parent = this.store.manager.loadTaskState(fresh.id, this.config.workspace).objective;
+      if (!parent) throw new Error("goal objective ledger is missing or corrupt");
+      const state = this.store.manager.loadTaskState(unit.agentTaskId, this.config.workspace);
+      const ledger = state.objective;
+      if (!ledger || ledger.objectiveSha256 !== parent.objectiveSha256) {
+        throw new Error(`work unit '${unitId}' has no ledger bound to this goal objective`);
+      }
+      const accepted = acceptDescoping(ledger, [requirementId]);
+      if (accepted.accepted.length !== 1) {
+        throw new Error(`requirement ${requirementId} in work unit '${unitId}' is not eligible for operator acceptance`);
       }
       this.store.manager.saveTaskState(state);
       return ledger;
