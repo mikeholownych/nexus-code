@@ -16,7 +16,7 @@ function bridgeWithHangingFallback(workspace: string): RustCoreBridge {
   const script = [
     "const fs = require('node:fs');",
     "const { spawn } = require('node:child_process');",
-    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+    "const child = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)\"], { stdio: 'ignore' });",
     `fs.writeFileSync(${pidFile}, JSON.stringify([process.pid, child.pid]));`,
     "process.on('SIGTERM', () => {});",
     "setInterval(() => {}, 1000);",
@@ -79,6 +79,10 @@ test("one-shot worker fallback applies the per-call deadline and reports unknown
     assert.equal(result.outcomeUnknown, true);
     assert.match(result.error ?? "", /deadline/);
     assert.ok(Date.now() - started < 7000, "fallback must stop at the bridge deadline plus kill grace");
+    const pids = JSON.parse(fs.readFileSync(path.join(workspace, "worker-pids.json"), "utf8")) as number[];
+    for (const pid of (process.platform === "win32" ? pids.slice(0, 1) : pids)) {
+      assert.equal(await waitForProcessExit(pid), true, `timed-out fallback process ${pid} must not survive its deadline`);
+    }
   } finally {
     bridge.shutdown();
     fs.rmSync(workspace, { recursive: true, force: true });

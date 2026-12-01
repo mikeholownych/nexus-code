@@ -1426,6 +1426,8 @@ export class RustCoreBridge {
       let termination: "timeout" | "cancelled" | undefined;
       let killTimer: NodeJS.Timeout | undefined;
       let settled = false;
+      let killGraceElapsed = false;
+      let closeResult: { code: number | null; error?: Error } | undefined;
       const signalTree = (name: NodeJS.Signals) => {
         if (process.platform !== "win32" && child.pid !== undefined) {
           try { process.kill(-child.pid, name); }
@@ -1436,12 +1438,20 @@ export class RustCoreBridge {
         if (termination) return;
         termination = reason;
         signalTree("SIGTERM");
-        killTimer = setTimeout(() => signalTree("SIGKILL"), READ_ONLY_COMMAND_KILL_GRACE_MS);
+        killTimer = setTimeout(() => {
+          signalTree("SIGKILL");
+          killGraceElapsed = true;
+          if (closeResult) finish(closeResult.code, closeResult.error);
+        }, READ_ONLY_COMMAND_KILL_GRACE_MS);
       };
       const timer = setTimeout(() => terminate("timeout"), timeoutMs);
       const onAbort = () => terminate("cancelled");
       const finish = (code: number | null, error?: Error) => {
         if (settled) return;
+        if (termination && !killGraceElapsed) {
+          closeResult = { code, error };
+          return;
+        }
         settled = true;
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
