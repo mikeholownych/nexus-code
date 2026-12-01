@@ -7,7 +7,9 @@
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-brightgreen?style=flat-square)](https://nodejs.org/)
 [![Rust](https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-red?style=flat-square)](https://www.rust-lang.org/)
 
-**Nexus Code** is an open-source, local-first AI coding agent and execution harness. It pairs a TypeScript agent and sidecar with native Rust workspace tools and a Ratatui terminal user interface (TUI), with opt-in sandboxing, human approval modes, and Git worktree isolation.
+**Nexus Code exists to make AI-assisted coding work recoverable, isolated, and verifiable before merge.** Supported long-running jobs persist progress and allow bounded recovery after a crash. Agents can work in separate Git worktrees. Before `nexus worktree merge`, Nexus requires a passing verification record bound to the exact Git tree; verification receipts carry a SHA-256 digest. Skipping the merge gate requires an explicit waiver with a recorded reason.
+
+Nexus Code is an open-source, local-first AI coding agent and execution harness, pairing a TypeScript agent and sidecar with native Rust workspace tools and a Ratatui terminal user interface (TUI).
 
 > **Status:** the latest stable release is [v1.2.2](https://github.com/mikeholownych/nexus-code/releases/tag/v1.2.2). It has no independent external qualification. Its live tool-call validity gate (G1.1-4) was measured once on the release candidate (`v1.2.2-rc.1`: `engineering/deep` and `engineering/lead-reasoning` 200/200 native valid, two of the gateway's aliases; see [`docs/evidence/v1.2.2/G1.1-4-rc.1.md`](docs/evidence/v1.2.2/G1.1-4-rc.1.md)) and was not repeated on the stable archive; see [`docs/releases/v1.2.2.md`](docs/releases/v1.2.2.md) for what is in the release, what is not, and the known limitations. Development plans and this README do not establish release readiness; see [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases) and [`docs/releases/`](docs/releases/).
 >
@@ -42,13 +44,11 @@
 
 ## Why Nexus Code?
 
-Nexus Code's design choices:
+Nexus makes three commitments for supported workflows:
 
-- **Approval by Default:** Unset permission mode is `review`: file writes, shell commands, and network egress need your confirmation. File tools are confined to the workspace, and `--sandbox` adds Linux Bubblewrap (`bwrap`) or Docker isolation for commands (see the [architecture reference](docs/ARCHITECTURE.md) for limits).
-- **Opt-in Git Worktree Isolation:** Pass `--worktree` (ephemeral) or `--worktree-branch <name>` (named, kept) and the run happens in a lightweight Git worktree under `.nexus/worktrees/` instead of your active checkout; without either flag it runs in your checkout. See [docs/WORKTREES.md](docs/WORKTREES.md).
-- **Terminal UI:** Built on [Ratatui](https://ratatui.rs/), the live interface streams tokens, takes keyboard approvals, and offers diff review.
-- **Verification before merge:** `nexus worktree merge` requires a recorded passing verification for the exact state being merged, unless you pass `--no-verify-receipt --reason`.
-- **Cost & Context Protection:** Token tracking, context compaction, and optional cloud limits (`NEXUS_CLOUD_MAX_COST_USD`; only enforceable when the provider reports cost).
+- **Recoverable operations:** Long-running jobs persist their progress and can resume after interruption within bounded recovery limits. A crash does not make an in-flight external action safe to repeat automatically; uncertain outcomes are reconciled before recovery. See [runner recovery](docs/RUNNER.md).
+- **Isolated changes:** Pass `--worktree` (ephemeral) or `--worktree-branch <name>` (named, kept) to put agent edits in a separate Git worktree instead of the active checkout. Worktree isolation is opt-in for interactive runs. See [Git worktree isolation](docs/WORKTREES.md).
+- **Verified merges:** Verification is tied to the exact Git tree being merged, and verification receipts carry a SHA-256 digest. `nexus worktree merge` requires a passing record for that state; bypassing it requires `--no-verify-receipt --reason` and records the operator's reason. See [verification and merge behavior](docs/WORKTREES.md).
 
 ---
 
