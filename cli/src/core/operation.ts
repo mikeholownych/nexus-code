@@ -173,13 +173,13 @@ export interface WorkUnit {
     outcome: string;
     overriding?: string[];
     /** The verifier run behind the outcome, kept so dependent review units see it where nothing was integrated. */
-    verification?: { command: string; status: string; hasExecutedTests: boolean; definitionBound?: false };
+    verification?: UnitVerificationReceipt;
   };
   /**
    * The verifier run behind the unit's latest failure, present only while that failure is its last outcome: a
    * dependent failure_debugger of an isolated operation is given it as evidence while the unit waits on the operator.
    */
-  failedRun?: { at: string; reason: string; summary: string; verification: { command: string; status: string; hasExecutedTests: boolean; definitionBound?: false } };
+  failedRun?: { at: string; reason: string; summary: string; verification: UnitVerificationReceipt };
   reroutes: Array<{ at: string; from: string; to: string; reason: string }>;
   runs: number;
   /** `runs` when the operator last authorized more attempts (the run budget counts from here). */
@@ -460,7 +460,7 @@ export interface IntegrationReceipt {
   /** Content-addressed view of the merged unit's tree; absent when the worktree was already gone. */
   candidate?: { digest: string; scope: "tree" | "commit" };
   /** The unit's executed verifier, copied verbatim from its result; absent when the unit produced none. */
-  tests?: { command: string; status: string; hasExecutedTests: boolean; definitionBound?: false };
+  tests?: UnitVerificationReceipt;
   /** 1-based merge order within the operation, assigned by the runner. */
   sequence?: number;
   /** Durable owner identity for the unit/worktree that produced this integration. */
@@ -562,6 +562,17 @@ export interface StoredRejectedOutput extends RejectedOutput {
   truncated?: boolean;
 }
 
+/** Bounded verifier facts carried between operation roles; candidate identity prevents cross-tree evidence reuse. */
+export interface UnitVerificationReceipt {
+  command: string;
+  status: string;
+  hasExecutedTests: boolean;
+  definitionBound?: false;
+  candidateId?: string;
+  isDeliverableBound?: boolean;
+  filtered?: boolean;
+}
+
 /** The longest rejected output kept on a unit; the rest is cut and the record says so. */
 export const MAX_REJECTED_OUTPUT_CHARS = 65_536;
 /** How many rejected outputs a unit keeps (the most recent). */
@@ -582,7 +593,7 @@ export type UnitRunResult =
       summary: string;
       outcome: string;
       /** The verifier that produced the unit's outcome, for the integration check on the merged tree. */
-      verification?: { command: string; status: string; hasExecutedTests: boolean; definitionBound?: false };
+      verification?: UnitVerificationReceipt;
     }
   /** The resource could not take the work and nothing executed (or the condition is recorded at resource scope). */
   | { kind: "resource_unavailable"; failure: InferenceFailure; condition: ResourceConditionRecord }

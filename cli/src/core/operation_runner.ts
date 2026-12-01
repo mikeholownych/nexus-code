@@ -10,7 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { HarnessConfig } from "../types.js";
 import { realRecoveryClock, type RecoveryClock } from "./provider_recovery.js";
-import { ConvergenceScheduler, type Assignment, type Decision, type DurableOperationState, type IntegrationVerificationBinding, type IntegrationVerificationIntent, type MergedCheck, type OperationEvent, type OperationMessage, type UnitRunResult, type WorkUnit } from "./operation.js";
+import { ConvergenceScheduler, type Assignment, type Decision, type DurableOperationState, type IntegrationVerificationBinding, type IntegrationVerificationIntent, type MergedCheck, type OperationEvent, type OperationMessage, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
 import { markDelivered, publishMessage, undeliveredFor } from "./operation_messages.js";
 import { OperationGit, ensureIntegrationWorktree, type OperationGitPlan } from "./operation_git.js";
 import { REQUIREMENTS_CAPABILITY, READ_OBJECTIVE_CAPABILITY } from "./objective.js";
@@ -49,7 +49,7 @@ export interface UnitRunContext {
   /** The durable operation this unit belongs to. */
   operationId?: string;
   /** Each dependency's result; `failed` marks one that is BLOCKED on a failed verifier run (failure_debugger units of isolated operations only). */
-  dependencies: Array<{ id: string; title: string; summary: string; verification?: { command: string; status: string; hasExecutedTests: boolean; definitionBound?: false }; failed?: true }>;
+  dependencies: Array<{ id: string; title: string; summary: string; outcome?: string; verification?: UnitVerificationReceipt; failed?: true }>;
   /** Isolated operations: the commit the operation started from, which a review unit diffs against. */
   baseCommit?: string;
   /** SI-5: the operation's declared boundary rules, for a review unit's evidence package. */
@@ -721,7 +721,7 @@ export class OperationRunner {
         const receipt = [...(this.state.integrations ?? [])].reverse().find((entry) => entry.unitId === id);
         const failedRun = dep.result ? undefined : dep.failedRun;
         const verification = receipt?.tests ?? dep.result?.verification ?? failedRun?.verification;
-        return { id, title: dep.title, summary: dep.result?.summary ?? failedRun?.summary ?? "", ...(verification ? { verification } : {}), ...(failedRun ? { failed: true as const } : {}) };
+        return { id, title: dep.title, summary: dep.result?.summary ?? failedRun?.summary ?? "", ...(id === "implement" && dep.result?.outcome ? { outcome: dep.result.outcome } : {}), ...(verification ? { verification } : {}), ...(failedRun ? { failed: true as const } : {}) };
       }),
       ...(this.state.git?.baseCommit ? { baseCommit: this.state.git.baseCommit } : {}),
       ...(this.state.boundaries ? { boundaries: this.state.boundaries } : {}),
@@ -1125,7 +1125,7 @@ export class OperationRunner {
   private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, signal?: AbortSignal): Promise<UnitRunResult> {
     const candidate = this.candidateFor(unit);
     const tests = result.verification
-      ? { command: result.verification.command, status: result.verification.status, hasExecutedTests: result.verification.hasExecutedTests, ...(result.verification.definitionBound === false ? { definitionBound: false as const } : {}) }
+      ? { ...result.verification }
       : undefined;
     const gitState = this.state.git!;
     const previousUnit = gitState.units[unit.id];

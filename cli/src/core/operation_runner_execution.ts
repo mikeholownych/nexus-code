@@ -8,7 +8,7 @@ import { providerDefinition } from "../providers.js";
 import { providerApiKey } from "../credentials.js";
 import type { ChatMessage, HarnessConfig } from "../types.js";
 import type { TaskRecoveryResult } from "./state.js";
-import { unitBaseTask, type OperationMessage, type UnitRunResult, type WorkUnit } from "./operation.js";
+import { unitBaseTask, type OperationMessage, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
 import { messagesBlock } from "./operation_messages.js";
 import { boundedRedactedInput, candidateDiff, plainCandidateDiff } from "./specialist_inputs.js";
 import { redactForPersistence } from "./persistence_protection.js";
@@ -31,6 +31,27 @@ import {
 /** Roles whose result is an independent review verdict rather than an artifact. */
 export function isReviewRole(role: AgentRole | undefined): boolean {
   return role === "reviewer" || role === "acceptance_reviewer";
+}
+
+/**
+ * A tester may record a regression-free rerun as complete only when the implementer already established the exact
+ * same candidate with the same verifier. This preserves the distinction between a fresh pass and proof of change.
+ */
+export function regressionFreeTesterMatchesVerifiedDependency(
+  turn: TurnResult,
+  dependencies: UnitRunContext["dependencies"],
+): boolean {
+  const current = turn.verification;
+  const implementer = dependencies.find((dependency) => dependency.id === "implement");
+  const prior = implementer?.verification;
+  const validReceipt = (receipt: UnitVerificationReceipt | undefined): receipt is UnitVerificationReceipt & { candidateId: string } =>
+    Boolean(receipt && receipt.status === "PASSED" && receipt.hasExecutedTests && receipt.isDeliverableBound === true &&
+      receipt.filtered !== true && receipt.definitionBound !== false && /^[a-f0-9]{64}$/.test(receipt.candidateId ?? ""));
+  return turn.execution === "COMPLETED" && turn.outcome === "REGRESSION_FREE" &&
+    implementer?.outcome === "VERIFIED" && validReceipt(prior) &&
+    current?.status === "PASSED" && current.hasExecutedTests === true && current.isDeliverableBound === true &&
+    current.filtered !== true && current.definitionBound !== false && current.command === prior.command &&
+    current.candidateId === prior.candidateId;
 }
 
 /**
@@ -650,19 +671,23 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
             ? attempt.command === configuredVerifier && attempt.independent !== false
             : attempt.independent === true;
         }) ?? false);
+      const regressionFreeTesterEvidence = unit.role === "tester" && regressionFreeTesterMatchesVerifiedDependency(turn, ctx.dependencies);
       try {
         agent.checkpointDurableState(`work unit ${unit.id}`, turn);
       } catch {
         reportOperationDiagnostic(this.opts.onDiagnostic, "executor", "turn_checkpoint_failed");
       }
       const summary = agent.getCompletionSummary()?.summary;
-      const outcome = this.classify(unit, resource, turn, summary, lastCondition, ctx, testerVerifiedThisTurn, review);
+      const outcome = this.classify(unit, resource, turn, summary, lastCondition, ctx, testerVerifiedThisTurn, review, regressionFreeTesterEvidence);
       if (!turn.verification?.command) return outcome;
       const verification = {
         command: turn.verification.command,
         status: turn.verification.status,
         hasExecutedTests: turn.verification.hasExecutedTests === true,
         ...(turn.verification.definitionBound === false ? { definitionBound: false as const } : {}),
+        ...(turn.verification.candidateId ? { candidateId: turn.verification.candidateId } : {}),
+        ...(turn.verification.isDeliverableBound !== undefined ? { isDeliverableBound: turn.verification.isDeliverableBound } : {}),
+        ...(turn.verification.filtered !== undefined ? { filtered: turn.verification.filtered } : {}),
       };
       if (outcome.kind === "completed") return { ...outcome, verification };
       // A failed attempt whose verifier did not pass is evidence too: a dependent failure_debugger works from it while
@@ -875,6 +900,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
     ctx: UnitRunContext,
     testerVerifiedThisTurn = false,
     review?: ReviewEvidencePackage,
+    regressionFreeTesterEvidence = false,
   ): UnitRunResult {
     if (turn.execution === "INTERRUPTED") return { kind: "cancelled" };
     if (turn.persistence?.durable === false) {
@@ -890,7 +916,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         ],
       };
     }
-    if (turnSucceeded(turn)) {
+    if (turnSucceeded(turn) || (unit.role === "tester" && regressionFreeTesterEvidence && turn.execution === "COMPLETED" && turn.outcome === "REGRESSION_FREE")) {
       if (
         (turn.modelStop === "FINAL_TEXT" ||
           (turn.outcome === "NOT_REQUIRED" && !(unit.role === "tester" && testerVerifiedThisTurn)) ||
