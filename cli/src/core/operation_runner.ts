@@ -721,7 +721,7 @@ export class OperationRunner {
         const receipt = [...(this.state.integrations ?? [])].reverse().find((entry) => entry.unitId === id);
         const failedRun = dep.result ? undefined : dep.failedRun;
         const verification = receipt?.tests ?? dep.result?.verification ?? failedRun?.verification;
-        return { id, title: dep.title, summary: dep.result?.summary ?? failedRun?.summary ?? "", ...(dep.result?.outcome ? { outcome: dep.result.outcome } : {}), ...(verification ? { verification } : {}), ...(failedRun ? { failed: true as const } : {}) };
+        return { id, title: dep.title, summary: dep.result?.summary ?? failedRun?.summary ?? "", ...(id === "implement" && dep.result?.outcome ? { outcome: dep.result.outcome } : {}), ...(verification ? { verification } : {}), ...(failedRun ? { failed: true as const } : {}) };
       }),
       ...(this.state.git?.baseCommit ? { baseCommit: this.state.git.baseCommit } : {}),
       ...(this.state.boundaries ? { boundaries: this.state.boundaries } : {}),

@@ -224,6 +224,7 @@ test("a non-isolated operation forwards the dependency's recorded verification t
   assert.equal(out.operation.status, "COMPLETE");
   assert.equal(out.operation.integrations, undefined, "no git isolation, so no integration receipts");
   assert.deepEqual(seen[0].dependencies[0].verification, verification);
+  assert.equal(seen[0].dependencies[0].outcome, "VERIFIED", "goal verification handoff carries the implementer's established result");
   assert.deepEqual(reloaded?.units.find((u) => u.id === "implement")?.result?.verification, verification);
 });
 
