@@ -1,6 +1,8 @@
 # @nexus-code-ai/nexus-code
 
-Auditable AI coding CLI with independent verification.
+Nexus Code exists to make AI-assisted coding work **recoverable, isolated, and verifiable before merge**. Supported long-running jobs persist progress and allow bounded recovery after a crash. Agent edits can live in separate Git worktrees. Before `nexus worktree merge`, Nexus requires a passing verification record bound to the exact Git tree; verification receipts carry a SHA-256 digest. Skipping the merge gate requires an explicit waiver with a recorded reason.
+
+This package supplies the Node.js CLI. The complete Linux installation also needs the Rust workspace worker and TUI.
 
 ## Install
 
