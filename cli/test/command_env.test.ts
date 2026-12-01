@@ -109,8 +109,11 @@ describe("run_command environment", { skip: resolveCoreBinary() ? false : "harne
     assertScrubbed(res.output);
   });
 
-  test("one-shot fallback uses the same environment", async () => {
-    const res = await (bridge() as any).executeViaSpawn("run_command", { command: "env", shell: "bash" });
+  test("one-shot fallback uses the same environment when RPC is unavailable", async () => {
+    const b = bridge();
+    // Exercise the production fallback through executeTool without starting the persistent worker.
+    (b as any).ensureRpcDaemon = () => null;
+    const res = await b.executeTool("run_command", { command: "env", shell: "bash" });
     assert.equal(res.success, true, res.error);
     assertScrubbed(res.output);
   });

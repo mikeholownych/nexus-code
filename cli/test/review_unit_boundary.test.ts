@@ -10,7 +10,7 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 
 import { AgentWorkUnitExecutor } from "../src/core/operation_runner.js";
-import { isReviewRole } from "../src/core/operation_runner_execution.js";
+import { isReviewRole, regressionFreeTesterMatchesVerifiedDependency } from "../src/core/operation_runner_execution.js";
 import { candidateDiff } from "../src/core/specialist_inputs.js";
 import type { HarnessConfig } from "../src/types.js";
 
@@ -32,7 +32,7 @@ const internals = (executor: AgentWorkUnitExecutor) =>
   executor as unknown as {
     reviewEvidence(unit: object, ctx: object, workspace: string): any;
     initialPrompt(unit: object, ctx: object, messages: undefined, review?: unknown): string;
-    classify(unit: object, resource: object, turn: object, summary: string | undefined, condition: null, ctx: object, tester: boolean, review?: unknown): any;
+    classify(unit: object, resource: object, turn: object, summary: string | undefined, condition: null, ctx: object, tester: boolean, review?: unknown, regressionFreeTesterEvidence?: boolean): any;
   };
 
 const unit = { id: "review", title: "Independent Reviewer", role: "reviewer", prompt: "Review the add fix." };
@@ -95,11 +95,17 @@ test("a review unit completes only on a valid ACCEPT; prose, malformed or defect
   const executor = new AgentWorkUnitExecutor({ baseConfig: {} as HarnessConfig });
   const ctx = { objective: "Fix add", workspace: dir, startCommit: head(dir), dependencies: [{ id: "i", title: "I", summary: "s", verification: { command: "make test", status: "PASSED", hasExecutedTests: true } }], observeSuccess() {} };
   const pkg = internals(executor).reviewEvidence(unit, ctx, dir);
-  const classify = (summary: string) => internals(executor).classify(unit, resource, done, summary, null, ctx, false, pkg);
+  const classify = (summary: string, notes?: string) => internals(executor).classify(unit, resource, done, summary, null, ctx, false, pkg, false, notes);
 
   const accepted = classify(verdict());
   assert.equal(accepted.kind, "completed", JSON.stringify(accepted));
   assert.match(accepted.summary, /^ACCEPT: add returns the sum/);
+
+  const acceptedNotes = classify("ACCEPT. Evidence supports the candidate.", verdict());
+  assert.equal(acceptedNotes.kind, "completed", JSON.stringify(acceptedNotes));
+  assert.match(acceptedNotes.summary, /^ACCEPT: add returns the sum/);
+  assert.equal(classify("REJECT. Evidence does not support the candidate.", verdict()).kind, "failed", "a mismatched summary cannot be rescued by ACCEPT notes");
+  assert.equal(classify("review done, looks good", verdict()).kind, "failed", "unstructured prose cannot be rescued by ACCEPT notes");
 
   for (const summary of [
     "review done, looks good",
@@ -224,6 +230,7 @@ test("a non-isolated operation forwards the dependency's recorded verification t
   assert.equal(out.operation.status, "COMPLETE");
   assert.equal(out.operation.integrations, undefined, "no git isolation, so no integration receipts");
   assert.deepEqual(seen[0].dependencies[0].verification, verification);
+  assert.equal(seen[0].dependencies[0].outcome, "VERIFIED", "goal verification handoff carries the implementer's established result");
   assert.deepEqual(reloaded?.units.find((u) => u.id === "implement")?.result?.verification, verification);
 });
 
@@ -243,6 +250,39 @@ test("a dependency that ran no verifier forwards none; a large diff then has no 
   assert.equal(parseIndependentReviewVerdict(verdict(), build({ command: "make test", status: "FAILED", hasExecutedTests: true })).verdict, "REJECT");
 });
 
+test("a regression-free QA rerun completes only when the implementer verified the same bound candidate and command", () => {
+  const executor = new AgentWorkUnitExecutor({ baseConfig: {} as HarnessConfig });
+  const tester = { id: "verify", title: "Verify candidate", role: "tester", prompt: "run tests" };
+  const candidateId = "a".repeat(64);
+  const verification = { command: "make test", status: "PASSED", hasExecutedTests: true, candidateId, isDeliverableBound: true };
+  const ctx = {
+    objective: "complete work",
+    dependencies: [{ id: "implement", title: "Implement", summary: "done", outcome: "VERIFIED", verification }],
+    observeSuccess() {},
+  };
+  const turn = {
+    execution: "COMPLETED", outcome: "REGRESSION_FREE", modelStop: "TOOL_COMPLETION",
+    verification: { ...verification, exitSuccess: true, filtered: false },
+  };
+  const classify = (dependencies = ctx.dependencies, current = turn) => internals(executor).classify(
+    tester, resource, current, "tests passed", null, { ...ctx, dependencies }, false, undefined,
+    regressionFreeTesterMatchesVerifiedDependency(current as any, dependencies as any),
+  );
+
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency(turn as any, ctx.dependencies as any), true);
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency(turn as any, [{ ...ctx.dependencies[0], verification: { ...verification, command: "npm test" } }] as any), false);
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency(turn as any, [{ ...ctx.dependencies[0], verification: { ...verification, filtered: true } }] as any), false);
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency(turn as any, [{ ...ctx.dependencies[0], verification: { ...verification, definitionBound: false } }] as any), false);
+  assert.equal(regressionFreeTesterMatchesVerifiedDependency({ ...turn, verification: { ...turn.verification, isDeliverableBound: false } } as any, ctx.dependencies as any), false);
+
+  const accepted = classify();
+  assert.equal(accepted.kind, "completed");
+  assert.equal(accepted.outcome, "REGRESSION_FREE", "the QA rerun must not be promoted to VERIFIED");
+  assert.equal(classify([{ ...ctx.dependencies[0], verification: { ...verification, candidateId: "b".repeat(64) } }]).kind, "failed");
+  assert.equal(classify([{ ...ctx.dependencies[0], outcome: "REGRESSION_FREE" }]).kind, "failed");
+  assert.equal(classify(ctx.dependencies, { ...turn, verification: { ...turn.verification, candidateId: undefined } }).kind, "failed");
+});
+
 // ---------------------------------------------------------------- end to end: a real reviewer unit through the executor
 
 import { AutonomousAgent } from "../src/agent.js";
@@ -260,14 +300,14 @@ function withPassingVerifier(executor: AgentWorkUnitExecutor): AgentWorkUnitExec
   return executor;
 }
 
-async function reviewTeam(summary: string, setup?: (dir: string) => void, stampVerifier = true) {
+async function reviewTeam(summary: string, setup?: (dir: string) => void, stampVerifier = true, notes?: string) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-review-e2e-home-"));
   const saved = process.env.HOME;
   process.env.HOME = home;
   const prompts: string[] = [];
   const gw = await startGateway((_n, body) => {
     prompts.push((body.messages ?? []).filter((m: any) => m.role === "user").map((m: any) => String(m.content)).join("\n"));
-    return { kind: "tools", calls: [{ name: "task_completed", args: { summary } }] };
+    return { kind: "tools", calls: [{ name: "task_completed", args: { summary, ...(notes === undefined ? {} : { notes }) } }] };
   });
   try {
     const dir = repo();
@@ -302,6 +342,13 @@ test("end to end: a reviewer unit sees the real diff and completes on a valid AC
   assert.equal(review.status, "COMPLETE", out.report);
   assert.match(review.result?.summary ?? "", /^ACCEPT: /);
   assert.ok(prompts.some((p) => /\+export const add = \(a, b\) => a \+ b;/.test(p)), "the reviewer was sent the candidate diff");
+});
+
+test("end to end: reviewer may submit the structured verdict in completion notes when summary states the same verdict", async () => {
+  const { out } = await reviewTeam("ACCEPT. Evidence supports the candidate.", undefined, true, verdict());
+  const review = out.operation.units.find((u: any) => u.role === "reviewer")!;
+  assert.equal(review.status, "COMPLETE", out.report);
+  assert.match(review.result?.summary ?? "", /^ACCEPT: /);
 });
 
 test("end to end: a lone reviewer with no verifier evidence is blocked even on a valid ACCEPT", async () => {

@@ -16,7 +16,7 @@ function bridgeWithHangingFallback(workspace: string): RustCoreBridge {
   const script = [
     "const fs = require('node:fs');",
     "const { spawn } = require('node:child_process');",
-    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+    "const child = spawn(process.execPath, ['-e', \"process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)\"], { stdio: 'ignore' });",
     `fs.writeFileSync(${pidFile}, JSON.stringify([process.pid, child.pid]));`,
     "process.on('SIGTERM', () => {});",
     "setInterval(() => {}, 1000);",
@@ -73,14 +73,73 @@ test("one-shot worker fallback applies the per-call deadline and reports unknown
   const bridge = bridgeWithHangingFallback(workspace);
   const started = Date.now();
   try {
-    const result = await bridge.executeTool("run_command", { command: "sleep 30", timeout_secs: 0.01 });
+    const result = await bridge.executeTool("run_command", { command: "sleep 30", timeout_secs: 1 });
     assert.equal(result.success, false);
     assert.equal(result.timedOut, true);
     assert.equal(result.outcomeUnknown, true);
     assert.match(result.error ?? "", /deadline/);
     assert.ok(Date.now() - started < 7000, "fallback must stop at the bridge deadline plus kill grace");
+    const pids = JSON.parse(fs.readFileSync(path.join(workspace, "worker-pids.json"), "utf8")) as number[];
+    for (const pid of (process.platform === "win32" ? pids.slice(0, 1) : pids)) {
+      assert.equal(await waitForProcessExit(pid), true, `timed-out fallback process ${pid} must not survive its deadline`);
+    }
   } finally {
     bridge.shutdown();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("one-shot worker fallback preserves tool output beyond the read-only shell cap", async () => {
+  const workspace = tempDir();
+  const bridge = new RustCoreBridge(workspace, "bash");
+  const output = "x".repeat(40_000);
+  const internal = bridge as any;
+  internal.executeViaRpc = async () => null;
+  internal.workerLaunch = () => ({
+    command: process.execPath,
+    args: ["-e", `process.stdout.write(${JSON.stringify(output)})`],
+    sandboxed: false,
+    engine: "none",
+  });
+  try {
+    const result = await bridge.executeTool("read_file", { path: "large.txt" });
+    assert.equal(result.success, true);
+    assert.equal(result.output, output);
+  } finally {
+    bridge.shutdown();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("bridge shutdown cancels and awaits a one-shot worker process group", async () => {
+  const workspace = tempDir();
+  const bridge = bridgeWithHangingFallback(workspace);
+  const controller = new AbortController();
+  bridge.setTurnSignal(controller.signal);
+  const pidFile = path.join(workspace, "worker-pids.json");
+  const execution = bridge.executeTool("read_file", { path: "missing.txt" });
+  try {
+    const deadline = Date.now() + 2000;
+    while (!fs.existsSync(pidFile) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fs.existsSync(pidFile), true, "fallback worker should have started");
+
+    await bridge.shutdown();
+    const completed = await Promise.race([
+      execution.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000)),
+    ]);
+    assert.equal(completed, true, "shutdown must wait for fallback cancellation and process cleanup");
+    const result = await execution;
+    assert.equal(result.cancelled, true);
+    assert.equal(result.outcomeUnknown, true);
+    const pids = JSON.parse(fs.readFileSync(pidFile, "utf8")) as number[];
+    for (const pid of (process.platform === "win32" ? pids.slice(0, 1) : pids)) {
+      assert.equal(await waitForProcessExit(pid), true, `shutdown fallback process ${pid} must not survive`);
+    }
+  } finally {
+    controller.abort();
+    await execution;
+    await bridge.shutdown();
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
