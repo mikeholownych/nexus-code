@@ -1,5 +1,5 @@
 import { wrapSandboxedWorker } from "./sandbox.js";
-import { spawn, spawnSync, ChildProcess } from "node:child_process";
+import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -1394,7 +1394,7 @@ export class RustCoreBridge {
     });
   }
 
-  private executeViaSpawnSync(toolName: string, args: Record<string, any>): ExecutionResult {
+  private async executeViaSpawn(toolName: string, args: Record<string, any>): Promise<ExecutionResult> {
     const argsJson = JSON.stringify(args);
 
     const launch = this.workerLaunch(["call", "--tool", toolName, "--args", argsJson], this.roleOf(this.channelFor(toolName)));
@@ -1404,46 +1404,67 @@ export class RustCoreBridge {
     const command = launch.command;
     const spawnArgs = launch.args;
 
-    try {
-      const res = spawnSync(command, spawnArgs, {
-        cwd: this.workspace,
-        // Same environment as the persistent engine, so the two paths cannot drift.
-        env: buildCommandEnvironment(),
-        encoding: "utf-8",
-        maxBuffer: 10 * 1024 * 1024,
-      });
-
-      if (res.error) {
-        return {
-          success: false,
-          output: "",
-          error: `Failed to execute core engine: ${res.error.message}`,
-        };
+    const signal = this.turnSignal;
+    if (signal?.aborted) return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+    const timeoutMs = rpcDeadlines(toolName, args).bridgeMs;
+    return new Promise<ExecutionResult>((resolve) => {
+      let child: ChildProcess;
+      try {
+        child = spawn(command, spawnArgs, {
+          cwd: this.workspace,
+          env: buildCommandEnvironment(),
+          detached: process.platform !== "win32",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (err: any) {
+        resolve({ success: false, output: "", error: `Failed to execute core engine: ${err?.message ?? String(err)}` });
+        return;
       }
 
-      if (res.status !== 0) {
-        return {
-          success: false,
-          output: res.stdout || "",
-          error: res.stderr || `Tool exited with code ${res.status}`,
-        };
-      }
-
-      return {
-        success: true,
-        output: res.stdout.trim(),
+      const stdout = new BoundedCommandOutput();
+      const stderr = new BoundedCommandOutput();
+      let termination: "timeout" | "cancelled" | undefined;
+      let killTimer: NodeJS.Timeout | undefined;
+      let settled = false;
+      const signalTree = (name: NodeJS.Signals) => {
+        if (process.platform !== "win32" && child.pid !== undefined) {
+          try { process.kill(-child.pid, name); }
+          catch (err: any) { if (err?.code !== "ESRCH") child.kill(name); }
+        } else child.kill(name);
       };
-    } catch (err: any) {
-      return {
-        success: false,
-        output: "",
-        error: `Unexpected error executing tool: ${err.message}`,
+      const terminate = (reason: "timeout" | "cancelled") => {
+        if (termination) return;
+        termination = reason;
+        signalTree("SIGTERM");
+        killTimer = setTimeout(() => signalTree("SIGKILL"), READ_ONLY_COMMAND_KILL_GRACE_MS);
       };
-    }
+      const timer = setTimeout(() => terminate("timeout"), timeoutMs);
+      const onAbort = () => terminate("cancelled");
+      const finish = (code: number | null, error?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+        signal?.removeEventListener("abort", onAbort);
+        const output = stdout.render();
+        const errorOutput = stderr.render();
+        if (termination === "cancelled") resolve({ success: false, output, error: `Fallback worker for '${toolName}' was cancelled; outcome is unknown`, cancelled: true, outcomeUnknown: true });
+        else if (termination === "timeout") resolve({ success: false, output, error: `Fallback worker for '${toolName}' exceeded its deadline; outcome is unknown`, timedOut: true, outcomeUnknown: true });
+        else if (error) resolve({ success: false, output, error: `Failed to execute core engine: ${error.message}` });
+        else if (code !== 0) resolve({ success: false, output, error: errorOutput || `Tool exited with code ${code}` });
+        else resolve({ success: true, output: output.trim() });
+      };
+      child.stdout?.on("data", (chunk: Buffer | string) => stdout.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      child.stderr?.on("data", (chunk: Buffer | string) => stderr.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+      child.once("error", (err) => finish(null, err));
+      child.once("close", (code) => finish(code));
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+    });
   }
 
   /**
-   * Execute tool using high-performance persistent JSON-RPC daemon, with automatic spawnSync fallback
+   * Execute tool using high-performance persistent JSON-RPC daemon, with automatic asynchronous worker fallback
    */
   async executeTool(toolName: string, args: Record<string, any>, authority?: VerificationEditContext): Promise<ExecutionResult> {
     // CS-2: in verificationPaths mode "block" a shell command may not change verification files (reverted and refused).
@@ -1970,8 +1991,8 @@ export class RustCoreBridge {
       // Fall through to fallback
     }
 
-    // Fallback: spawnSync invocation
-    return applyNotice(this.executeViaSpawnSync(toolName, args));
+    // Fallback must remain asynchronous so deadlines and turn cancellation can stop the worker.
+    return applyNotice(await this.executeViaSpawn(toolName, args));
   }
 
   public async listServices(): Promise<Array<{ name: string; pgid: number; command: string }>> {
