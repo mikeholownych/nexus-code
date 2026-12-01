@@ -788,6 +788,11 @@ interface WorkerChannel {
   refusal?: string;
 }
 
+interface FallbackWorker {
+  cancel(): void;
+  stopped: Promise<void>;
+}
+
 const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null });
 
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
@@ -806,6 +811,7 @@ export class RustCoreBridge {
    * Each is started on first use.
    */
   private channels: { primary: WorkerChannel; files: WorkerChannel } = { primary: newWorkerChannel(), files: newWorkerChannel() };
+  private fallbackWorkers = new Set<FallbackWorker>();
   private nextRequestId: number = 1;
   private dryRun: boolean = false;
   private readOnly: boolean = false;
@@ -1167,18 +1173,16 @@ export class RustCoreBridge {
     return this.lsp;
   }
 
-  /**
-   * Everything here is done when it returns, except the language servers: their stop is started (it cannot fail, and the
-   * process-exit backstop in lsp.ts kills what is left if the process ends first) and the returned promise resolves once
-   * their processes are gone, for a caller that can wait.
-   */
+  /** Fallback workers are cancelled and stopped before this resolves; the process-exit backstop covers any remaining LSP shutdown. */
   public shutdown(): Promise<void> {
     const lspStopped = this.lsp?.shutdownAll() ?? Promise.resolve();
     this.lsp = undefined;
+    const fallbackWorkers = [...this.fallbackWorkers];
+    for (const worker of fallbackWorkers) worker.cancel();
     this.cleanupRpc();
     this.resetHandshake();
     RustCoreBridge.activeBridges.delete(this);
-    return lspStopped;
+    return Promise.all([lspStopped, ...fallbackWorkers.map((worker) => worker.stopped)]).then(() => undefined);
   }
 
   /**
@@ -1412,6 +1416,11 @@ export class RustCoreBridge {
     if (signal?.aborted) return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
     const timeoutMs = rpcDeadlines(toolName, args).bridgeMs;
     return new Promise<ExecutionResult>((resolve) => {
+      let cancelFallback: () => void = () => {};
+      let resolveStopped!: () => void;
+      const stopped = new Promise<void>((complete) => { resolveStopped = complete; });
+      const tracked: FallbackWorker = { cancel: () => cancelFallback(), stopped };
+      this.fallbackWorkers.add(tracked);
       let child: ChildProcess;
       try {
         child = spawn(command, spawnArgs, {
@@ -1421,6 +1430,8 @@ export class RustCoreBridge {
           stdio: ["ignore", "pipe", "pipe"],
         });
       } catch (err: any) {
+        this.fallbackWorkers.delete(tracked);
+        resolveStopped();
         resolve({ success: false, output: "", error: `Failed to execute core engine: ${err?.message ?? String(err)}` });
         return;
       }
@@ -1450,6 +1461,7 @@ export class RustCoreBridge {
       };
       const timer = setTimeout(() => terminate("timeout"), timeoutMs);
       const onAbort = () => terminate("cancelled");
+      cancelFallback = onAbort;
       const finish = (code: number | null, error?: Error) => {
         if (settled) return;
         if (termination && !killGraceElapsed) {
@@ -1460,6 +1472,8 @@ export class RustCoreBridge {
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
         signal?.removeEventListener("abort", onAbort);
+        this.fallbackWorkers.delete(tracked);
+        resolveStopped();
         const output = stdout.render();
         const errorOutput = stderr.render();
         if (termination === "cancelled") resolve({ success: false, output, error: `Fallback worker for '${toolName}' was cancelled; outcome is unknown`, cancelled: true, outcomeUnknown: true });

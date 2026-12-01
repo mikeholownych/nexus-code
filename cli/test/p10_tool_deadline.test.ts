@@ -110,3 +110,36 @@ test("one-shot worker fallback preserves tool output beyond the read-only shell 
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test("bridge shutdown cancels and awaits a one-shot worker process group", async () => {
+  const workspace = tempDir();
+  const bridge = bridgeWithHangingFallback(workspace);
+  const controller = new AbortController();
+  bridge.setTurnSignal(controller.signal);
+  const pidFile = path.join(workspace, "worker-pids.json");
+  const execution = bridge.executeTool("read_file", { path: "missing.txt" });
+  try {
+    const deadline = Date.now() + 2000;
+    while (!fs.existsSync(pidFile) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(fs.existsSync(pidFile), true, "fallback worker should have started");
+
+    await bridge.shutdown();
+    const completed = await Promise.race([
+      execution.then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 1000)),
+    ]);
+    assert.equal(completed, true, "shutdown must wait for fallback cancellation and process cleanup");
+    const result = await execution;
+    assert.equal(result.cancelled, true);
+    assert.equal(result.outcomeUnknown, true);
+    const pids = JSON.parse(fs.readFileSync(pidFile, "utf8")) as number[];
+    for (const pid of (process.platform === "win32" ? pids.slice(0, 1) : pids)) {
+      assert.equal(await waitForProcessExit(pid), true, `shutdown fallback process ${pid} must not survive`);
+    }
+  } finally {
+    controller.abort();
+    await execution;
+    await bridge.shutdown();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
