@@ -1525,17 +1525,17 @@
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "update_plan,run_tests,browser_type,mcp__demo__echo",
+      "tools": "update_plan",
       "asked": "",
-      "status": "DENIED",
+      "status": "COMPLETED",
       "denialReason": null,
-      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
-      "output": "",
+      "error": null,
+      "output": "<stub>",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "extraReceiptKeys": "error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
+      "extraReceiptKeys": "",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,browser_navigate,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -1549,6 +1549,19 @@
       "simulated": false,
       "extraReceiptKeys": "",
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "run_tests,browser_type,mcp__demo__echo",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": null,
+      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     },
     {
       "tools": "hybrid_search,browser_console_logs",
@@ -1631,17 +1644,17 @@
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "update_plan,run_tests,browser_type,mcp__demo__echo",
+      "tools": "update_plan",
       "asked": "",
-      "status": "DENIED",
+      "status": "COMPLETED",
       "denialReason": null,
-      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
-      "output": "",
+      "error": null,
+      "output": "<stub>",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "extraReceiptKeys": "error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
+      "extraReceiptKeys": "",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,browser_navigate,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -1655,6 +1668,19 @@
       "simulated": false,
       "extraReceiptKeys": "",
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "run_tests,browser_type,mcp__demo__echo",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": null,
+      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     },
     {
       "tools": "hybrid_search,browser_console_logs",
@@ -1737,17 +1763,17 @@
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "update_plan,run_tests,browser_type,mcp__demo__echo",
+      "tools": "update_plan",
       "asked": "",
-      "status": "DENIED",
+      "status": "COMPLETED",
       "denialReason": null,
-      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
-      "output": "",
+      "error": null,
+      "output": "<stub>",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "extraReceiptKeys": "error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
+      "extraReceiptKeys": "",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,browser_navigate,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -1761,6 +1787,19 @@
       "simulated": false,
       "extraReceiptKeys": "",
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "run_tests,browser_type,mcp__demo__echo",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": null,
+      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     },
     {
       "tools": "hybrid_search,browser_console_logs",
