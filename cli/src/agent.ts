@@ -67,7 +67,7 @@ import { maskToolOutputs, maskThresholdFromEnv, READ_TOOL_OUTPUT_CAPABILITY } fr
 import { ELIDED_FINDINGS_PREFIX, READ_FINDINGS_CAPABILITY, READ_ARCHIVE_CAPABILITY, readArchive, condenseFinding, elidedFindingsNote, findingId, incompleteOutputNotice, indexFinding, isCondensedFinding } from "./core/findings.js";
 import { FILE_EDIT_TOOLS, snapshot } from "./file_diff.js";
 import { TurnEvidence, TurnReason } from "./core/turn.js";
-import { isReadOnlyRole, isSpecialistRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
+import { isReadOnlyRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
 import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
 import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
@@ -601,9 +601,13 @@ export class AutonomousAgent {
           };
         },
         candidateMutation: async (event, context) => {
-          // Orchestration tools flagged mutating (update_plan) record state, not workspace content: they neither make
-          // a verifier result stale nor demote a verified requirement.
-          if (this.capabilityRegistry.getByToolName(event.toolName)?.category !== "orchestration") {
+          const capability = this.capabilityRegistry.getByToolName(event.toolName);
+          // Internal bookkeeping tools that explicitly declare no workspace effect must not create a durable
+          // verification obligation. In particular, an interrupted update_plan turn must remain resumable as read-only.
+          if (capability?.changesWorkspace === false) return;
+          // Orchestration tools record task state, not workspace content: they neither make a verifier result stale
+          // nor demote a verified requirement.
+          if (capability?.category !== "orchestration") {
             this.mutationSeq++;
             if (this.objective) invalidateVerified(this.objective, `${event.toolName} changed the workspace after the verifier run`);
           }
@@ -1097,11 +1101,9 @@ export class AutonomousAgent {
     // obligation pending after every recovery. A workspace-discovered or generic operator-configured verifier cannot
     // establish a pre-change state for the possibly modified workspace; resume stays unverified until a trusted
     // baseline or a task-specific authenticated verifier mechanism is available.
-    // The exception is a review unit or a read-only specialist (read-only by construction): it cannot have written
-    // anything and cannot run a verifier, so inheriting the obligation would make its resumed report impossible to
-    // complete. Every other role keeps the obligation, including a read-only researcher (pinned by the team tests) and
-    // failure_debugger, which can run commands.
-    const readOnlyReporter = this.role === "reviewer" || (isSpecialistRole(this.role) && isReadOnlyRole(this.role));
+    // Any role whose tool policy is read-only cannot have written workspace changes and cannot run a verifier.
+    // Keeping a verification obligation for these roles would make a resumed report impossible to complete.
+    const readOnlyReporter = isReadOnlyRole(this.role);
     const pending = !(readOnlyReporter && this.isReadOnly());
     this.hasPendingModifications = pending;
     this.verificationBaselineInvalidated = pending;
