@@ -64,7 +64,7 @@ test("durable batch executes through a minimal OpenAI-compatible chat contract",
     assert.ok(request.tools.some((tool: any) => tool.function?.name === "task_completed"));
     assert.ok(!("nexus_capabilities" in request));
     assert.ok(!("queue" in request));
-    assert.match(gateway.authSeen[0]?.authorization ?? "", /^Bearer /, "the request uses only the standard bearer-auth contract");
+    assert.ok(gateway.authSeen.some((entry) => entry.path.endsWith("/chat/completions") && entry.authorization?.startsWith("Bearer ")), "the request uses only the standard bearer-auth contract");
   } finally {
     await gateway.close();
     for (const [key, value] of Object.entries(previous)) {

@@ -15,8 +15,8 @@ export const PLUGIN_MANIFEST_NAME = "nexus-plugin.json";
 export const PLUGIN_MANIFEST_LIMIT = 64 * 1024;
 
 const PLUGIN_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const PERMISSIONS = ["hooks", "skills", "verifiers", "mcp", "tools"] as const;
-export type PluginPermission = (typeof PERMISSIONS)[number];
+export const PLUGIN_PERMISSION_KINDS = ["hooks", "skills", "verifiers", "mcp", "tools"] as const;
+export type PluginPermission = (typeof PLUGIN_PERMISSION_KINDS)[number];
 
 export interface PluginContributions {
   hooks?: string[];
@@ -81,8 +81,8 @@ export function parsePluginManifest(raw: unknown): PluginManifest {
   }
   const permissions: PluginPermission[] = [];
   for (const p of raw.permissions) {
-    if (typeof p !== "string" || !(PERMISSIONS as readonly string[]).includes(p)) {
-      throw new InvalidPluginManifestError(`permissions entry '${String(p)}' is not one of ${PERMISSIONS.join(", ")}`);
+    if (typeof p !== "string" || !(PLUGIN_PERMISSION_KINDS as readonly string[]).includes(p)) {
+      throw new InvalidPluginManifestError(`permissions entry '${String(p)}' is not one of ${PLUGIN_PERMISSION_KINDS.join(", ")}`);
     }
     if (permissions.includes(p as PluginPermission)) throw new InvalidPluginManifestError(`duplicate permission '${p}'`);
     permissions.push(p as PluginPermission);

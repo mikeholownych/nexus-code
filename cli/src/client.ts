@@ -24,6 +24,7 @@ import {
   classifyTransportFailure,
   isTlsVerificationError,
   providerHints,
+  SubmissionAdmissionDenied,
   TEMPORARY_CONDITIONS,
   type ProbeResult,
   type ProviderClassification,
@@ -32,7 +33,7 @@ import { redactSecrets } from "./ui.js";
 import { classifyLocality, setLocalityAuthorityResolver } from "./core/egress.js";
 import { connectionFor, disclosureClass, promptCacheEnabled, operatorSettingKeyForAuth, type ResolvedConnection } from "./providers.js";
 import { ProviderStreamError, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
-import { wireProtocol } from "./protocols/index.js";
+import { serializedOutputTokenLimit, wireProtocol } from "./protocols/index.js";
 import { GcpAuthError, gcpTokenSource, resolveVertexTarget, vertexPath } from "./protocols/gcp_adc.js";
 import { buildChatRequest, chatStreamParser, chatUsage, ChatErrorFrame, parseChatResponse, readChatStream } from "./protocols/openai_chat.js";
 import { UsageLedger, type UsageReport } from "./usage.js";
@@ -42,6 +43,8 @@ import { refreshStoredSignIn } from "./oauth_shared_refresh.js";
 import { providerDefinition } from "./providers.js";
 import { ServerKindCache } from "./core/server_kind_cache.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
+import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
+
 
 /** Longest a request waits for an expired server identity to be re-read before proceeding without it. */
 const REVERIFY_WAIT_MS = 1000;
@@ -277,10 +280,16 @@ const LOCAL_DROPPABLE_PARAMS = new Set(["max_tokens", "stream_options"]);
 
 /** The parameter a 400 answer names as unsupported ("Unsupported parameter: temperature", OpenAI `param`). */
 export function unsupportedParameter(message: string): string | undefined {
-  const named = /unsupported (?:parameter|value)[:\s'"`]+([a-z_]+)/i.exec(message)?.[1];
-  if (named) return named.toLowerCase();
-  if (/unsupported_parameter|not supported/i.test(message)) return /"param"\s*:\s*"([a-z_]+)"/i.exec(message)?.[1]?.toLowerCase();
+  const canonical = (name: string | undefined) => name?.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+  const named = /unsupported (?:parameter|value)[:\s'"`]+([a-zA-Z_]+)/i.exec(message)?.[1];
+  if (named) return canonical(named);
+  if (/unsupported_parameter|not supported/i.test(message)) return canonical(/"param"\s*:\s*"([a-zA-Z_]+)"/i.exec(message)?.[1]);
   return undefined;
+}
+
+function isOutputTokenLimitParameter(param: string | undefined): boolean {
+  const normalized = param?.toLowerCase().replace(/[^a-z]/g, "");
+  return normalized === "maxtokens" || normalized === "maxoutputtokens";
 }
 
 /** Cloud destinations announced in this process (the disclosure notice is shown once per origin). */
@@ -765,6 +774,11 @@ export class LocalLlmClient {
     return this.lastUsageReport;
   }
 
+  /** Model identifier reported by the provider for the most recent request, when supplied. */
+  public getLastEffectiveModel(): string | undefined {
+    return this.pending?.effectiveModel;
+  }
+
   /** Whether the connection supports native tool calling (Responses, Anthropic, or OpenAI-compatible accepting tools). */
   public supportsNativeTools(): boolean {
     if (wireProtocol(this.conn.protocol).nativeTools) return true;
@@ -1043,6 +1057,12 @@ export class LocalLlmClient {
           continue;
         }
         const param = unsupportedParameter(err.message);
+        if (currentInferenceOutputTokenLimitRequired() && isOutputTokenLimitParameter(param)) {
+          throw new OperationInferenceAdmissionError(
+            "output_limit_unsupported",
+            `Provider '${this.conn.label}' rejected its required output-token limit parameter '${param}'; Nexus did not retry without the cap.`,
+          );
+        }
         const droppable = this.conn.providerId ? DROPPABLE_PARAMS : LOCAL_DROPPABLE_PARAMS;
         if (!param || !droppable.has(param) || this.unsupportedParams.has(param)) throw err;
         this.unsupportedParams.add(param);
@@ -1104,7 +1124,7 @@ export class LocalLlmClient {
   }
 
   /** One forced refresh-and-retry when a signed-in provider answers 401 (its token was revoked or rotated). */
-  private async withOAuthRetry<T>(url: string, requestId: string, run: () => Promise<T>): Promise<T> {
+  private async retryProviderRequestAfter401<T>(url: string, requestId: string, run: () => Promise<T>): Promise<T> {
     try {
       return await run();
     } catch (err) {
@@ -1274,6 +1294,7 @@ export class LocalLlmClient {
         return result;
       } catch (err: any) {
         lastError = err;
+        if (err instanceof SubmissionAdmissionDenied) throw err;
         if (err instanceof InferenceError && !err.failoverEligible) throw err;
         if (total > 1 && attempt < total - 1) {
           const nextIdx = (idx + 1) % total;
@@ -1348,6 +1369,32 @@ export class LocalLlmClient {
   /** Sets the output allowance (max_tokens on local endpoints) from the connection's capabilities. */
   public setOutputAllowance(tokens: number): void {
     if (Number.isFinite(tokens) && tokens > 0) this.maxOutputTokens = Math.floor(tokens);
+  }
+
+  /** Input-character estimate used with the requested output allowance for durable operation token admission. */
+  private estimatedInferenceInputTokens(payloadChars: number): number {
+    return Math.ceil(payloadChars / 4);
+  }
+
+  /** Persist prompt estimate and return the maximum output allowance that fits the durable operation's remaining cap. */
+  private admitInferenceOutputTokens(payloadChars: number): { required: boolean; maxOutputTokens: number; lease: ReturnType<typeof beginCurrentInferenceSubmission>["lease"] } {
+    const required = currentInferenceOutputTokenLimitRequired();
+    const admitted = beginCurrentInferenceSubmission(this.estimatedInferenceInputTokens(payloadChars), this.maxOutputTokens);
+    if (required && (!Number.isSafeInteger(admitted.outputTokenLimit) || admitted.outputTokenLimit! < 1)) {
+      throw new OperationInferenceAdmissionError("output_limit_unsupported", "A configured durable token budget did not produce a provider output-token limit; no provider request was sent.");
+    }
+    return { required, maxOutputTokens: admitted.outputTokenLimit ?? this.maxOutputTokens, lease: admitted.lease };
+  }
+
+  private requireSerializedOutputTokenLimit(body: Record<string, unknown>, requestId: string, required: boolean, maxOutputTokens: number): void {
+    if (!required) return;
+    const serialized = serializedOutputTokenLimit(this.conn.protocol, body);
+    if (serialized === undefined || serialized > maxOutputTokens) {
+      throw new OperationInferenceAdmissionError(
+        "output_limit_unsupported",
+        `Provider '${this.conn.label}' cannot serialize the admitted output-token limit for ${this.conn.protocol}; no request was sent (request ${requestId}).`,
+      );
+    }
   }
 
   public getOutputAllowance(): number {
@@ -1720,7 +1767,7 @@ export class LocalLlmClient {
   ): Promise<ChatMessage> {
     await this.reverifyExpiredKind(signal);
     const response = await this.withReceipt(requestId, purpose, () =>
-      this.withOAuthRetry(this.endpoint, requestId, () => this.withParameterRetry(() => this.chatCompletionOnce(messages, tools, requestId, signal))),
+      this.retryProviderRequestAfter401(this.endpoint, requestId, () => this.withParameterRetry(() => this.chatCompletionOnce(messages, tools, requestId, signal))),
     );
     return this.askAgainForNativeCall(response, messages, tools, signal);
   }
@@ -1744,7 +1791,7 @@ export class LocalLlmClient {
       const requestId = randomUUID();
       try {
         const answer = await this.withReceipt(requestId, "tool-call-retry", () =>
-          this.withOAuthRetry(this.endpoint, requestId, () => this.withParameterRetry(() => this.chatCompletionOnce(corrected, tools, requestId, signal, toolChoice))),
+          this.retryProviderRequestAfter401(this.endpoint, requestId, () => this.withParameterRetry(() => this.chatCompletionOnce(corrected, tools, requestId, signal, toolChoice))),
         );
         usages.push(this.lastUsageReport);
         return answer;
@@ -1787,6 +1834,7 @@ export class LocalLlmClient {
     if (this.conn.streamOnly) return this.chatCompletionStreamOnce(messages, tools, undefined, requestId, signal);
     return this.executeWithFailover("chatCompletion", async (currentEp) => {
       if (signal?.aborted) throw abortedError(requestId);
+      const outputLimit = this.admitInferenceOutputTokens(JSON.stringify(messages).length + JSON.stringify(tools).length);
       const url = this.endpointUrl(currentEp, "/chat/completions");
       await this.prepareCredential(currentEp, requestId);
       this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
@@ -1830,14 +1878,26 @@ export class LocalLlmClient {
       }
       outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", outboundTools);
 
-      const payload: any = this.chatBody(false, outboundMessages, outboundTools, toolChoice).body;
+      const payload: any = this.chatBody(
+        false,
+        outboundMessages,
+        outboundTools,
+        toolChoice,
+        outputLimit.maxOutputTokens,
+        outputLimit.required || !this.conn.providerId,
+      ).body;
       this.omitUnsupported(payload);
+      this.requireSerializedOutputTokenLimit(payload, requestId, outputLimit.required, outputLimit.maxOutputTokens);
       this.applyToolGrammar(currentEp, requestId, payload, outboundTools);
 
       const watchdog = this.createWatchdog(signal, currentEp);
       let res: Response;
       let data: any;
+      let responseReceived = false;
+      let dispatchMarked = false;
       try {
+        markCurrentInferenceSubmissionDispatched(outputLimit.lease);
+        dispatchMarked = true;
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers: {
@@ -1851,6 +1911,7 @@ export class LocalLlmClient {
           signal: watchdog.signal,
           ...this.fetchPolicy(),
         });
+        responseReceived = true;
 
         if (res.status === 401 && this.reloadAuthToken(url)) {
           watchdog.done();
@@ -1868,6 +1929,7 @@ export class LocalLlmClient {
         throw classifyTransportError(err, signal, requestId, "connect");
       } finally {
         watchdog.done();
+        settleCurrentInferenceSubmission(outputLimit.lease, responseReceived ? "response_received" : dispatchMarked ? "unknown" : "not_dispatched");
       }
       const executions = this.pending?.executions;
       this.pending = {
@@ -1913,16 +1975,16 @@ export class LocalLlmClient {
   }
 
   /** The chat request body for already egress-checked messages and tools (client-side params applied by the caller). */
-  private chatBody(stream: boolean, messages: ChatMessage[], tools: ToolDefinition[], toolChoice: "auto" | "required") {
+  private chatBody(stream: boolean, messages: ChatMessage[], tools: ToolDefinition[], toolChoice: "auto" | "required", maxOutputTokens = this.maxOutputTokens, capOutput = !this.conn.providerId) {
     return buildChatRequest({
       model: this.model,
       messages,
       tools,
       temperature: this.temperature,
-      maxOutputTokens: this.maxOutputTokens,
+      maxOutputTokens,
       stream,
       owner: `${this.conn.providerId}:${this.model}`,
-      chat: { toolChoice, capOutput: !this.conn.providerId, usage: this.conn.usage },
+      chat: { toolChoice, capOutput, usage: this.conn.usage },
     });
   }
 
@@ -1938,7 +2000,7 @@ export class LocalLlmClient {
   ): Promise<ChatMessage> {
     await this.reverifyExpiredKind(signal);
     const response = await this.withReceipt(requestId, undefined, () =>
-      this.withOAuthRetry(this.endpoint, requestId, () =>
+      this.retryProviderRequestAfter401(this.endpoint, requestId, () =>
         this.withParameterRetry(() => this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal)),
       ),
     );
@@ -1951,7 +2013,7 @@ export class LocalLlmClient {
    * (max_tokens on local endpoints) and streaming options. Inference and request counting both send this body, so a
    * count is of the request that is actually sent. Throws when the information-flow boundary denies the egress.
    */
-  private outboundChatBody(currentEp: string, requestId: string, messages: ChatMessage[], tools: ToolDefinition[]): any {
+  private outboundChatBody(currentEp: string, requestId: string, messages: ChatMessage[], tools: ToolDefinition[], outputLimit?: { required: boolean; maxOutputTokens: number }): any {
     // 1. Egress Interception & Quarantine (DISC-001..003, CTX-006, FAIL-003)
     const egressEvaluation = this.boundary.evaluateEgress(
       messages,
@@ -1991,8 +2053,16 @@ export class LocalLlmClient {
     }
     outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", outboundTools);
 
-    const payload: any = this.chatBody(true, outboundMessages, outboundTools, "auto").body;
+    const payload: any = this.chatBody(
+      true,
+      outboundMessages,
+      outboundTools,
+      "auto",
+      outputLimit?.maxOutputTokens ?? this.maxOutputTokens,
+      outputLimit?.required || !this.conn.providerId,
+    ).body;
     this.omitUnsupported(payload);
+    if (outputLimit) this.requireSerializedOutputTokenLimit(payload, requestId, outputLimit.required, outputLimit.maxOutputTokens);
     this.applyToolGrammar(currentEp, requestId, payload, outboundTools);
     return payload;
   }
@@ -2007,15 +2077,19 @@ export class LocalLlmClient {
     if (wireProtocol(this.conn.protocol).native) return this.nativeCompletion(messages, tools, onToken, requestId, signal, true);
     return this.executeWithFailover("chatCompletionStream", async (currentEp) => {
       if (signal?.aborted) throw abortedError(requestId);
+      const outputLimit = this.admitInferenceOutputTokens(JSON.stringify(messages).length + JSON.stringify(tools).length);
       const url = this.endpointUrl(currentEp, "/chat/completions");
       await this.prepareCredential(currentEp, requestId);
       this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
 
-      const payload = this.outboundChatBody(currentEp, requestId, messages, tools);
+      const payload = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
 
       const watchdog = this.createWatchdog(signal, currentEp, true);
       let res: Response;
+      let dispatchMarked = false;
       try {
+        markCurrentInferenceSubmissionDispatched(outputLimit.lease);
+        dispatchMarked = true;
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers: {
@@ -2031,18 +2105,21 @@ export class LocalLlmClient {
         });
       } catch (err: any) {
         watchdog.done();
+        settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
         // A resend happens only inside fetchResendingStale (stale keep-alive, before any response byte); any other
         // rejection goes to the agent loop.
         throw classifyTransportError(err, signal, requestId, "connect");
       }
 
       if (res.status === 401 && this.reloadAuthToken(url)) {
+        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         watchdog.done();
         await this.reverifyExpiredKind(signal);
         return this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal);
       }
 
       if (!res.ok || !res.body) {
+        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         try {
           const errText = await res.text();
           throw this.httpError(res.status, errText, requestId, res.headers);
@@ -2070,15 +2147,25 @@ export class LocalLlmClient {
         await readChatStream(res.body, parser, () => watchdog.onChunk());
       } catch (streamErr: any) {
         syncReported();
-        if (streamErr instanceof ChatErrorFrame) throw this.fromChatErrorFrame(streamErr, requestId);
-        if (streamErr instanceof ProviderStreamError) throw this.fromStreamError(streamErr, requestId);
+        if (streamErr instanceof ChatErrorFrame) {
+          settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
+          throw this.fromChatErrorFrame(streamErr, requestId);
+        }
+        if (streamErr instanceof ProviderStreamError) {
+          settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
+          throw this.fromStreamError(streamErr, requestId);
+        }
         const classified = classifyTransportError(streamErr, signal, requestId, "stream", parser.text());
         // A transport error after the terminal event cannot change the (already complete) response.
         const postCompletionTransportError = parser.complete() && !(streamErr instanceof InferenceError) && classified.kind !== "aborted";
-        if (!postCompletionTransportError) throw classified;
+        if (!postCompletionTransportError) {
+          settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
+          throw classified;
+        }
       } finally {
         watchdog.done();
       }
+      settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
       syncReported();
 
       const result = parser.result();
@@ -2164,6 +2251,7 @@ export class LocalLlmClient {
   ): Promise<ChatMessage> {
     return this.executeWithFailover(stream ? "chatCompletionStream" : "chatCompletion", async (currentEp) => {
       if (signal?.aborted) throw abortedError(requestId);
+      const outputLimit = this.admitInferenceOutputTokens(JSON.stringify(messages).length + JSON.stringify(tools).length);
       await this.prepareCredential(currentEp, requestId);
       this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
       const outbound = this.egress(messages, tools, currentEp);
@@ -2174,7 +2262,7 @@ export class LocalLlmClient {
         messages: outbound.messages,
         tools: outbound.tools,
         temperature: this.temperature,
-        maxOutputTokens: this.maxOutputTokens,
+        maxOutputTokens: outputLimit.maxOutputTokens,
         stream,
         owner,
         reasoningEffort: this.reasoningEffort,
@@ -2183,6 +2271,7 @@ export class LocalLlmClient {
       };
       const req = wire.build(input);
       this.omitUnsupported(req.body);
+      this.requireSerializedOutputTokenLimit(req.body, requestId, outputLimit.required, outputLimit.maxOutputTokens);
       if (req.droppedState) {
         this.emitDiagnostic("error", pc.dim(`[nexus] ${req.droppedState} earlier assistant turn(s) carry reasoning state owned by another provider/model or altered since capture; it is not replayed to ${owner} (visible text and tool calls are kept).`));
       }
@@ -2197,6 +2286,7 @@ export class LocalLlmClient {
       this.pending = { endpoint: currentEp };
       const watchdog = this.createWatchdog(signal, currentEp, stream);
       let res: Response;
+      let dispatchMarked = false;
       const payload = JSON.stringify(req.body);
       const headers: Record<string, string> = { "Content-Type": "application/json", ...this.authorization(url), ...this.providerHeaders(outbound.messages), "X-Request-ID": requestId };
       if (wire.sign) {
@@ -2208,6 +2298,8 @@ export class LocalLlmClient {
         }
       }
       try {
+        markCurrentInferenceSubmissionDispatched(outputLimit.lease);
+        dispatchMarked = true;
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers,
@@ -2217,9 +2309,11 @@ export class LocalLlmClient {
         });
       } catch (err: any) {
         watchdog.done();
+        settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
         throw classifyTransportError(err, signal, requestId, "connect");
       }
       if (!res.ok || (stream && !res.body)) {
+        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         try {
           const errText = await res.text();
           throw this.httpError(res.status, errText, requestId, res.headers);
@@ -2236,7 +2330,9 @@ export class LocalLlmClient {
         let data: any;
         try {
           data = await res.json();
+          settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         } catch (err: any) {
+          settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
           if (err?.name === "SyntaxError") throw new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false });
           throw classifyTransportError(err, signal, requestId, "stream");
         } finally {
@@ -2264,11 +2360,13 @@ export class LocalLlmClient {
             () => watchdog.onChunk(),
           );
         } catch (err: any) {
+          settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
           if (err instanceof ProviderStreamError) throw this.fromStreamError(err, requestId);
           throw classifyTransportError(err, signal, requestId, "stream", parser.text());
         } finally {
           watchdog.done();
         }
+        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         result = parser.result();
       }
       this.pending = { endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel, executions: this.pending?.executions };

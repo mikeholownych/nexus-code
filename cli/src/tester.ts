@@ -6,6 +6,8 @@ import { createHash } from "node:crypto";
 import { operatorSetting } from "./client.js";
 import { buildMcpEnvironment } from "./mcp.js";
 import { extractCompilerDiagnostics, Diagnostic } from "./diagnostics.js";
+import { pathEscapesRoot } from "./path_within.js";
+import { runProbeProcess } from "./core/harness/probe_process.js";
 
 export interface TestRunResult {
   command: string;
@@ -443,7 +445,8 @@ export function typecheckSignatures(check: Pick<DiscoveredTypecheck, "configPath
   return parseTypecheckDiagnostics(output).located.map(({ file, text }) => {
     const abs = path.isAbsolute(file) ? file : path.resolve(bases[1], file);
     const rel = path.relative(root, abs);
-    return `${rel.startsWith("..") ? file : rel}\n${text}`;
+    // Prefer workspace-relative form; `..hid` is inside (#800), not an escape.
+    return `${pathEscapesRoot(abs, root) ? file : rel}\n${text}`;
   });
 }
 
@@ -680,28 +683,62 @@ export function environmentHint(): string {
     (withheld.length ? ` Set here but not passed: ${withheld.join(", ")}.` : "");
 }
 
-let timeoutBinary: boolean | undefined;
-function hasTimeoutBinary(): boolean {
-  timeoutBinary ??= spawnSync("timeout", ["--version"], { stdio: "ignore" }).status === 0;
-  return timeoutBinary;
+/** Run an approved verifier line with operation cancellation and bounded evidence capture. */
+export function runCancellableVerifierShell(
+  command: string,
+  options: Parameters<typeof runProbeProcess>[2] & { env: NodeJS.ProcessEnv },
+) {
+  return runProbeProcess("bash", ["-c", command], options);
 }
 
 /**
  * Run an already approved verifier command line outside the tool runner. The line is one `bash -c` argument, so it is
  * the only thing that executes. The child gets the verifier environment (see buildVerifierEnvironment), no stdin, and
- * a hard deadline: `timeout -s KILL` signals its whole process group, so grandchildren do not outlive it (without the
- * `timeout` binary only bash is killed). Output goes to a file and the LAST bytes are kept.
+ * a hard deadline. The supervisor starts bash in a new process group and kills that group at the deadline, so
+ * background children cannot outlive the verifier. Output goes to a file and the LAST bytes are kept.
  */
 export function runVerifierShell(command: string, cwd: string, timeoutMs: number): VerifierShellResult {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verifier-"));
   const file = path.join(dir, "out");
   const fd = fs.openSync(file, "w+");
   try {
-    const wrapped = hasTimeoutBinary();
     const started = Date.now();
+    const supervisor = `
+      const { spawn } = require("node:child_process");
+      const command = process.argv[1];
+      const cwd = process.argv[2];
+      const timeoutMs = Number(process.argv[3]);
+      const child = spawn("bash", ["-c", command], { cwd, env: process.env, detached: true, stdio: "inherit" });
+      let timedOut = false;
+      let interrupted = false;
+      let settled = false;
+      const killGroup = () => {
+        if (!child.pid) return;
+        try { process.kill(-child.pid, "SIGKILL"); }
+        catch { try { child.kill("SIGKILL"); } catch {} }
+      };
+      const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
+      process.once("SIGINT", () => {
+        interrupted = true;
+        try { process.kill(process.ppid, "SIGINT"); } catch {}
+        killGroup();
+      });
+      child.once("error", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.exitCode = 127;
+      });
+      child.once("close", (code, signal) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.exitCode = interrupted ? 130 : timedOut ? 137 : code ?? (signal ? 128 : 1);
+      });
+    `;
     const ran = spawnSync(
-      wrapped ? "timeout" : "bash",
-      wrapped ? ["-s", "KILL", `${Math.max(timeoutMs, 1) / 1000}s`, "bash", "-c", command] : ["-c", command],
+      process.execPath,
+      ["-e", supervisor, command, cwd, String(Math.max(timeoutMs, 1))],
       { cwd, env: buildVerifierEnvironment(), stdio: ["ignore", fd, fd], timeout: timeoutMs + 5000, killSignal: "SIGKILL" },
     );
     const size = fs.fstatSync(fd).size;
@@ -711,7 +748,7 @@ export function runVerifierShell(command: string, cwd: string, timeoutMs: number
     const truncated = size > length;
     const timedOut =
       (ran.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
-      (wrapped && (ran.status === 137 || ran.signal === "SIGKILL") && Date.now() - started >= timeoutMs - 50);
+      (ran.status === 137 && Date.now() - started >= timeoutMs - 50);
     const spawnFailure = ran.error && !timedOut ? `${ran.error.message}\n` : "";
     const exitCode = ran.error ? null : ran.status;
     return {
@@ -1090,6 +1127,42 @@ function isSafeWorkspaceFile(root: string, relative: string): boolean {
 }
 
 /**
+ * unittest `-p` filename glob (`*`, `?`, literals only) matched without RegExp construction.
+ * Rejects patterns that are not a simple glob so command-line text cannot inject regex metacharacters.
+ */
+function matchUnittestFilenameGlob(filename: string, pattern: string): boolean {
+  if (!pattern || pattern.length > 256) return false;
+  for (const character of pattern) {
+    // Allow letters, digits, common filename punctuation, and the two glob wildcards only.
+    if (!/[A-Za-z0-9._+\-@%]/.test(character) && character !== "*" && character !== "?") return false;
+  }
+  let fi = 0;
+  let pi = 0;
+  let starFi = -1;
+  let starPi = -1;
+  while (fi < filename.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === filename[fi])) {
+      fi++;
+      pi++;
+      continue;
+    }
+    if (pi < pattern.length && pattern[pi] === "*") {
+      starPi = pi++;
+      starFi = fi;
+      continue;
+    }
+    if (starPi !== -1) {
+      pi = starPi + 1;
+      fi = ++starFi;
+      continue;
+    }
+    return false;
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
+}
+
+/**
  * Whether a Python file is reachable by the standard library unittest discovery
  * command that selected the verifier. unittest only descends into package
  * directories; the workspace snapshot is recursive and therefore also contains
@@ -1122,12 +1195,7 @@ function isPythonUnittestDiscoveryCandidate(root: string, testFile: string, comm
     }
   }
 
-  // Convert unittest's simple filename glob without interpreting shell syntax.
-  const patternExpression = new RegExp(`^${pattern.split("").map((character) => {
-    if (character === "*") return ".*";
-    if (character === "?") return ".";
-    return /[\\^$+.|{}()[\]]/.test(character) ? `\\${character}` : character;
-  }).join("")}$`);
+  // Match unittest's simple filename glob without building a RegExp from the command line (CodeQL js/regex-injection).
   const rootAbsolute = path.resolve(root);
   const startAbsolute = path.resolve(rootAbsolute, startDirectory);
   const startRelative = path.relative(rootAbsolute, startAbsolute);
@@ -1138,7 +1206,7 @@ function isPythonUnittestDiscoveryCandidate(root: string, testFile: string, comm
   const relativeToStart = path.relative(startAbsolute, testAbsolute);
   if (!relativeToStart || relativeToStart === ".." || relativeToStart.startsWith(`..${path.sep}`) || path.isAbsolute(relativeToStart)) return false;
   const components = relativeToStart.split(path.sep);
-  if (!patternExpression.test(components.at(-1) ?? "") || !isSafeWorkspaceFile(rootAbsolute, testFile)) return false;
+  if (!matchUnittestFilenameGlob(components.at(-1) ?? "", pattern) || !isSafeWorkspaceFile(rootAbsolute, testFile)) return false;
 
   // `start_dir` itself does not need to be a package. Every nested directory
   // unittest enters must contain a real, non-symlink __init__.py.
@@ -1384,7 +1452,225 @@ function testReferencesFile(content: string, testFile: string, targetFile: strin
     }
     if ([...candidates].some((candidate) => path.resolve(candidate) === target)) return true;
   }
+  // JSON data deliverables are normally read through the filesystem rather
+  // than imported as JavaScript modules. Keep this exception away from source
+  // code, and accept only a literal readFileSync call from an explicit Node fs
+  // binding so comments, strings, dynamic paths, and project output cannot claim scope.
+  return path.extname(target).toLowerCase() === ".json" && testReadsLiteralFile(content, target, root);
+}
+
+type TestSourceToken = { kind: "identifier" | "string" | "punct"; value: string };
+type TestSourceStructure = { braces: number[]; parens: number[]; brackets: number[]; matching: Map<number, number> };
+
+/** Find a narrowly parsed direct readFileSync("relative/path") in a Node test. */
+function testReadsLiteralFile(content: string, target: string, root: string): boolean {
+  const fileSystemImports = new Set(["fs", "node:fs"]);
+  const imports = new Set(topLevelStaticImports(content));
+  if (![...fileSystemImports].some((specifier) => imports.has(specifier)) || !imports.has("node:test")) return false;
+  const tokens = testSourceTokens(content);
+  if (!tokens) return false;
+  const structure = testSourceStructure(tokens);
+  if (!structure) return false;
+  if (tokens.some((token, index) => token.value === "chdir" && tokens[index + 1]?.value === "(")) return false;
+  const isTopLevel = (index: number) => structure.braces[index] === 0 && structure.parens[index] === 0 && structure.brackets[index] === 0;
+
+  // Accepted bindings must be top-level CommonJS destructures or ESM imports.
+  // Namespace aliases, reassignment, and shadowing are outside this proof.
+  const isFsModule = (token: TestSourceToken | undefined): boolean =>
+    token?.kind === "string" && fileSystemImports.has(token.value);
+  let bindingIndex = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!isTopLevel(i) || tokens[i].kind !== "identifier" || tokens[i].value !== "const" && tokens[i].value !== "let" && tokens[i].value !== "var") continue;
+    const sequence = tokens.slice(i, i + 9);
+    if (sequence[1]?.value === "{" && sequence[2]?.value === "readFileSync" && sequence[3]?.value === "}" &&
+        sequence[4]?.value === "=" && sequence[5]?.value === "require" && sequence[6]?.value === "(" &&
+        isFsModule(sequence[7]) && sequence[8]?.value === ")") {
+      bindingIndex = i + 2;
+      break;
+    }
+  }
+  if (bindingIndex < 0) {
+    for (let i = 0; i < tokens.length; i++) {
+      if (!isTopLevel(i) || tokens[i].kind !== "identifier" || tokens[i].value !== "import") continue;
+      if (tokens[i + 1]?.value === "{" && tokens[i + 2]?.value === "readFileSync" &&
+          tokens[i + 3]?.value === "}" && tokens[i + 4]?.value === "from" && isFsModule(tokens[i + 5])) {
+        bindingIndex = i + 2;
+        break;
+      }
+    }
+  }
+  if (bindingIndex < 0) return false;
+
+  const occurrences = tokens.flatMap((token, index) => token.kind === "identifier" && token.value === "readFileSync" ? [index] : []);
+  // Exactly one binding and one call: this fails closed if the name is reused,
+  // rebound, or shadowed in a nested scope.
+  if (occurrences.length !== 2 || !occurrences.includes(bindingIndex)) return false;
+  const callIndex = occurrences.find((index) => index !== bindingIndex)!;
+  if (tokens[callIndex - 1]?.value === "." || tokens[callIndex - 1]?.value === "?." || tokens[callIndex + 1]?.value !== "(" ||
+      tokens[callIndex + 2]?.kind !== "string" || ![",", ")"].includes(tokens[callIndex + 3]?.value ?? "")) return false;
+  const readPath = tokens[callIndex + 2].value;
+  if (!readPath || path.isAbsolute(readPath)) return false;
+  if (path.resolve(root, readPath) !== target) return false;
+
+  // Require the read to be a direct statement inside an executable top-level
+  // node:test callback. A matching call hidden in an unused helper is not test
+  // coverage. Nested blocks/functions are rejected because this small parser
+  // cannot prove their control flow.
+  const testBinding = topLevelBinding(tokens, structure, "test", "node:test");
+  if (testBinding < 0) return false;
+  const testIdentifiers = tokens.flatMap((token, index) => token.kind === "identifier" && token.value === "test" ? [index] : []);
+  if (!testIdentifiers.includes(testBinding)) return false;
+  for (const index of testIdentifiers) {
+    if (index === testBinding) continue;
+    if (!isTopLevel(index) || tokens[index + 1]?.value !== "(" ||
+        (index > 0 && ![";", "}"].includes(tokens[index - 1].value))) return false;
+    const close = structure.matching.get(index + 1);
+    if (close === undefined) return false;
+    let callbackOpen = -1;
+    for (let cursor = index + 2; cursor < close; cursor++) {
+      if (tokens[cursor].value === "=>" && structure.braces[cursor] === 0 && structure.parens[cursor] === 1 && structure.brackets[cursor] === 0 && tokens[cursor + 1]?.value === "{") {
+        callbackOpen = cursor + 1;
+        break;
+      }
+    }
+    if (callbackOpen < 0) return false;
+    const callbackClose = structure.matching.get(callbackOpen);
+    if (callbackClose === undefined) return false;
+    if (callbackOpen < callIndex && callIndex < callbackClose && structure.braces[callIndex] === 1) return true;
+  }
   return false;
+}
+
+/** Resolve one supported top-level CommonJS destructure from a known Node module. */
+function topLevelBinding(tokens: TestSourceToken[], structure: TestSourceStructure, name: string, module: string): number {
+  for (let i = 0; i < tokens.length; i++) {
+    if (structure.braces[i] !== 0 || structure.parens[i] !== 0 || structure.brackets[i] !== 0 || tokens[i].kind !== "identifier") continue;
+    if (tokens[i].value === "import") {
+      if (tokens[i + 1]?.value === name && tokens[i + 2]?.value === "from" &&
+          tokens[i + 3]?.kind === "string" && tokens[i + 3]?.value === module) return i + 1;
+      if (tokens[i + 1]?.value === "{" && tokens[i + 2]?.value === name && tokens[i + 3]?.value === "}" &&
+          tokens[i + 4]?.value === "from" && tokens[i + 5]?.kind === "string" && tokens[i + 5]?.value === module) return i + 2;
+      continue;
+    }
+    if (!["const", "let", "var"].includes(tokens[i].value)) continue;
+    const sequence = tokens.slice(i, i + 7);
+    if (sequence[1]?.value === name && sequence[2]?.value === "=" && sequence[3]?.value === "require" &&
+        sequence[4]?.value === "(" && sequence[5]?.kind === "string" && sequence[5]?.value === module && sequence[6]?.value === ")") return i + 1;
+  }
+  return -1;
+}
+
+function testSourceStructure(tokens: TestSourceToken[]): TestSourceStructure | null {
+  const braces: number[] = [];
+  const parens: number[] = [];
+  const brackets: number[] = [];
+  const matching = new Map<number, number>();
+  const stack: Array<{ token: string; index: number }> = [];
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    braces.push(braceDepth);
+    parens.push(parenDepth);
+    brackets.push(bracketDepth);
+    const value = tokens[i].value;
+    if (["{", "(", "["].includes(value)) {
+      stack.push({ token: value, index: i });
+      if (value === "{") braceDepth++;
+      else if (value === "(") parenDepth++;
+      else bracketDepth++;
+      continue;
+    }
+    if (!["}", ")", "]"].includes(value)) continue;
+    const opening = value === "}" ? "{" : value === ")" ? "(" : "[";
+    const found = stack.pop();
+    if (found?.token !== opening) return null;
+    matching.set(found.index, i);
+    if (opening === "{") braceDepth--;
+    else if (opening === "(") parenDepth--;
+    else bracketDepth--;
+  }
+  return stack.length ? null : { braces, parens, brackets, matching };
+}
+
+/** Tokenize enough JavaScript to ignore comments and non-code strings without accepting ambiguous syntax. */
+function testSourceTokens(source: string): TestSourceToken[] | null {
+  const tokens: TestSourceToken[] = [];
+  const regexPrefix = new Set(["(", "{", "[", "=", ":", ",", ";", "!", "?", "/", "&&", "||", "??", "=>", "return", "case"]);
+  let index = 0;
+  while (index < source.length) {
+    const char = source[index];
+    if (/\s/.test(char)) { index++; continue; }
+    if (char === "/" && source[index + 1] === "/") {
+      index += 2;
+      while (index < source.length && source[index] !== "\n" && source[index] !== "\r") index++;
+      continue;
+    }
+    if (char === "/" && source[index + 1] === "*") {
+      const end = source.indexOf("*/", index + 2);
+      if (end < 0) return null;
+      index = end + 2;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      const quote = char;
+      const start = ++index;
+      let escaped = false;
+      while (index < source.length && source[index] !== quote) {
+        if (source[index] === "\\") escaped = true;
+        if (source[index] === "\n" || source[index] === "\r") return null;
+        index++;
+      }
+      if (index >= source.length) return null;
+      const value = escaped ? "" : source.slice(start, index);
+      index++;
+      tokens.push({ kind: "string", value });
+      continue;
+    }
+    if (char === "`") {
+      index++;
+      let escaped = false;
+      while (index < source.length) {
+        const current = source[index++];
+        if (escaped) { escaped = false; continue; }
+        if (current === "\\") { escaped = true; continue; }
+        if (current === "$" && source[index] === "{") return null;
+        if (current === "`") break;
+      }
+      continue;
+    }
+    if (char === "/") {
+      const previous = tokens.at(-1);
+      if (previous && !regexPrefix.has(previous.value)) return null;
+      index++;
+      let escaped = false;
+      let inClass = false;
+      let closed = false;
+      while (index < source.length) {
+        const current = source[index++];
+        if (escaped) { escaped = false; continue; }
+        if (current === "\\") { escaped = true; continue; }
+        if (current === "[") inClass = true;
+        else if (current === "]") inClass = false;
+        else if (current === "/" && !inClass) { closed = true; break; }
+        else if (current === "\n" || current === "\r") return null;
+      }
+      if (!closed) return null;
+      while (/[A-Za-z]/.test(source[index] ?? "")) index++;
+      tokens.push({ kind: "punct", value: "/regex/" });
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(char)) {
+      const start = index++;
+      while (/[\w$]/.test(source[index] ?? "")) index++;
+      tokens.push({ kind: "identifier", value: source.slice(start, index) });
+      continue;
+    }
+    const punct = source.slice(index, index + 2) === "?." ? "?." : source.slice(index, index + 2) === "=>" ? "=>" : char;
+    tokens.push({ kind: "punct", value: punct });
+    index += punct.length;
+  }
+  return tokens;
 }
 
 type JavaScriptToken = { kind: "identifier" | "string" | "punct"; value: string };

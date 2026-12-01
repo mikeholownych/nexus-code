@@ -756,11 +756,163 @@ export interface ExecutedToolCall {
   before?: FileSnapshot;
 }
 
+interface OperationStartPersistence {
+  persisted: boolean;
+  failure?: string;
+}
+
+function persistOperationStart(
+  agent: any,
+  call: ToolCall,
+  toolName: string,
+  args: Record<string, any>,
+  durableTaskId: string | undefined,
+  operationSeq: number,
+  reissuesInterrupted: boolean,
+): OperationStartPersistence {
+  if (!agent.durable || !durableTaskId) return { persisted: false };
+  // The durable task record has one current-operation slot. Turn orchestration
+  // intentionally dispatches READ_ONLY_TOOLS in parallel, so journaling those
+  // calls would let a later read replace an in-flight side-effect record. Reads
+  // are safe to repeat after recovery and do not need the side-effect journal.
+  if (READ_ONLY_TOOLS.has(toolName)) return { persisted: false };
+  try {
+    if (!agent.stateManager) throw new Error("durable state manager is unavailable");
+    if (!agent.stateManager.hasTaskState(durableTaskId)) {
+      // Some entry paths checkpoint the new durable task lazily. Materialize that
+      // state before the mutation journal so a missing record is not mistaken for
+      // an operation-start write failure, while an actual checkpoint failure
+      // still prevents dispatch.
+      agent.checkpointDurableState();
+    }
+    if (!agent.stateManager.hasTaskState(durableTaskId)) {
+      throw new Error("durable task state is still unavailable after checkpoint");
+    }
+    const targetResources = toolName === "browser_screenshot"
+      ? [path.resolve(
+        agent.config.workspace,
+        typeof args.output_path === "string" && args.output_path ? args.output_path : path.join(".nexus", "screenshots"),
+      )]
+      : args.path ? [args.path] : (args.target_file ? [args.target_file] : undefined);
+    const saved = agent.stateManager.recordOperationStart(durableTaskId, {
+      invocationId: call.id,
+      seq: operationSeq,
+      toolName,
+      targetResources,
+      argsSummary: JSON.stringify(args).slice(0, 200),
+      argsHash: argsFingerprint(toolName, args),
+    });
+    agent.unresolvedOperation = saved.currentOperation ?? null;
+    if (reissuesInterrupted) agent.interruptedCall = undefined;
+    return { persisted: true };
+  } catch (err: any) {
+    agent.reportPersistenceFailure("operation_start", err);
+    return {
+      persisted: false,
+      failure: redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200) || "unknown persistence error",
+    };
+  }
+}
+
+function shouldCaptureBaseline(agent: any, toolName: string, startFailure: string | undefined): boolean {
+  return !startFailure && (FILE_EDIT_TOOLS.has(toolName) || agent.mayWrite(toolName));
+}
+
+async function executeWithDurableStartGate(
+  agent: any,
+  call: ToolCall,
+  effectiveTaskId: string,
+  actor: string,
+  toolName: string,
+  args: Record<string, any>,
+  currentStep: number,
+  startFailure: string | undefined,
+  skillAttr: () => Record<string, unknown>,
+  context: InvocationContext,
+): Promise<ExecutionReceipt> {
+  const capability = agent.capabilityRegistry.getByToolName(toolName);
+  if (startFailure && capability?.mutating === true) {
+    return {
+      invocationId: call.id,
+      taskId: effectiveTaskId,
+      actor,
+      executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
+      capabilityId: capability.id,
+      toolName,
+      targetResources: extractTargetResources(toolName, args),
+      success: false,
+      output: "",
+      error: `Not executed: the durable operation start could not be recorded (${startFailure}).`,
+      durationMs: 0,
+      candidateMutated: false,
+      status: "FAILED",
+      timestamp: new Date().toISOString(),
+      simulated: Boolean(agent.config.dryRun),
+    };
+  }
+
+  const priorAttr = toolName === "activate_skill" ? {} : skillAttr();
+  const receipt = await agent.spine.execute(
+    {
+      invocationId: call.id,
+      taskId: effectiveTaskId,
+      actor,
+      executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
+      toolName,
+      args,
+      stepIndex: currentStep,
+      skillAttribution: priorAttr,
+    },
+    context
+  );
+  if (toolName === "activate_skill" && receipt.success) return { ...receipt, ...skillAttr() };
+  return receipt;
+}
+
+function recordOperationEndIfStarted(
+  agent: any,
+  durableTaskId: string,
+  invocationId: string,
+  receipt: ExecutionReceipt,
+  operationSeq: number,
+  operationStartPersisted: boolean,
+): string | undefined {
+  if (!operationStartPersisted) return undefined;
+  try {
+    const saved = agent.stateManager.recordOperationEnd(durableTaskId, invocationId, {
+      success: receipt.success,
+      error: receipt.error,
+      outcomeUnknown: receipt.outcomeUnknown,
+    }, operationSeq);
+    if (saved.currentOperation?.seq !== operationSeq || saved.currentOperation.status === "in_flight") {
+      throw new Error("durable operation-end write did not settle the matching operation");
+    }
+    agent.unresolvedOperation = null;
+    return undefined;
+  } catch (err: any) {
+    agent.reportPersistenceFailure("operation_end", err);
+    agent.acceptancePersistenceFailure =
+      "A tool outcome could not be durably recorded; verified task completion is blocked.";
+    const failure = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200) || "unknown persistence error";
+    const unresolved = agent.unresolvedOperation;
+    if (unresolved && unresolved.seq === operationSeq) {
+      agent.unresolvedOperation = {
+        ...unresolved,
+        status: "outcome_unknown",
+        outcomeUnknown: true,
+        error: `The tool may have completed, but its outcome could not be durably recorded (${failure}).`,
+      };
+    }
+    return failure;
+  }
+}
+
 /** Plugin notice, journal start, baseline capture, and the spine call, in their original order. */
 export async function executeToolCall(agent: any, input: ToolExecutionInput): Promise<ExecutedToolCall> {
   const { call, currentStep, actor, onConfirm, toolName, args, dispatch, verificationAuthority, reissuesInterrupted, skillAttr, recordReceipt } = input;
+  const pluginSignal = agent.getActiveTurnSignal?.() as AbortSignal | undefined;
   agent.ui.startSpinner(`Executing ${toolName}...`);
-  await agent.pluginManager.notifyToolCall(toolName, args);
+  await agent.pluginManager.notifyToolCall(toolName, args, pluginSignal);
 
   const context: InvocationContext = {
     workspaceRoot: agent.config.workspace,
@@ -770,15 +922,16 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
     metadata: { actor, stepIndex: currentStep, verificationAuthority, sandbox: agent.config.sandbox, sandboxProfile: agent.config.sandboxProfile },
     defaultHandler: async (tName, tArgs) => {
       if (agent.mcpManager.isMcpTool(tName)) {
-        return await agent.mcpManager.executeMcpTool(tName, tArgs);
+        return await agent.mcpManager.executeMcpTool(tName, tArgs, pluginSignal);
       }
       if (agent.pluginManager.isCustomTool(tName)) {
-        return await agent.pluginManager.executeCustomTool(tName, tArgs);
+        return await agent.pluginManager.executeCustomTool(tName, tArgs, pluginSignal);
       }
       return await agent.pluginManager.executeToolPipeline(
         tName,
         tArgs,
-        async (pipeArgs: any) => agent.bridge.executeTool(tName, pipeArgs, verificationAuthority)
+        async (pipeArgs: any) => agent.bridge.executeTool(tName, pipeArgs, verificationAuthority),
+        pluginSignal,
       );
     },
   };
@@ -793,6 +946,7 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
   if (typeof (agent.plannerClient as any)?.setTaskId === "function") agent.plannerClient.setTaskId(effectiveTaskId);
   if (typeof (agent.coderClient as any)?.setTaskId === "function") agent.coderClient.setTaskId(effectiveTaskId);
   const operationSeq = ++agent.operationSeq;
+  const operationStart = persistOperationStart(agent, call, toolName, args, durableTaskId, operationSeq, reissuesInterrupted);
   // A run_command that may run work past the call: its own `background` or `service_name`, or a command that
   // backgrounds itself. Counted here, after approval (a denied call returned earlier and counts nothing): the turn is
   // then never lifted to "no change", because the process can still write after the turn ends.
@@ -802,22 +956,6 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
   const watchesObligations = Boolean(agent.objective?.obligations?.length);
   const diffTarget = (agent.observer?.onFileChange || watchesObligations) && !agent.config.dryRun ? editTarget(toolName, args, agent.config.workspace) : undefined;
   const before = diffTarget ? snapshot(diffTarget) : undefined;
-  if (agent.durable && agent.stateManager && durableTaskId) {
-    try {
-      agent.stateManager.recordOperationStart(durableTaskId, {
-        invocationId: call.id,
-        seq: operationSeq,
-        toolName,
-        targetResources: args.path ? [args.path] : (args.target_file ? [args.target_file] : undefined),
-        argsSummary: JSON.stringify(args).slice(0, 200),
-        argsHash: argsFingerprint(toolName, args),
-      });
-      if (reissuesInterrupted) agent.interruptedCall = undefined;
-    } catch (err: any) {
-      agent.reportPersistenceFailure("operation_start", err);
-    }
-  }
-
   // Capture before every workspace-mutating operation, not just direct file
   // tools. A successful run_command can change the candidate and set the
   // unverified-change latch before a later file edit; waiting for that edit
@@ -825,7 +963,7 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
   // Subagents are intentionally non-durable, but their edits still need a
   // pre-change verifier snapshot so the parent cannot mistake an unbound
   // passing test run for independent verification.
-  if (FILE_EDIT_TOOLS.has(toolName) || agent.mayWrite(toolName)) {
+  if (shouldCaptureBaseline(agent, toolName, operationStart.failure)) {
     await agent.captureChangeBaseline(onConfirm);
   }
   // A tool of a group not offered yet still runs (the model may know it from earlier); offer its group from now on.
@@ -836,25 +974,9 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
     : null;
   let receipt: ExecutionReceipt;
   try {
-    // activate_skill stamps attribution inside the handler; other tools inherit the current activation.
-    const priorAttr = toolName === "activate_skill" ? {} : skillAttr();
-    receipt = await agent.spine.execute(
-      {
-        invocationId: call.id,
-        taskId: effectiveTaskId,
-        actor,
-        executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
-        toolName,
-        args,
-        stepIndex: currentStep,
-        skillAttribution: priorAttr,
-      },
-      context
+    receipt = await executeWithDurableStartGate(
+      agent, call, effectiveTaskId, actor, toolName, args, currentStep, operationStart.failure, skillAttr, context,
     );
-    if (toolName === "activate_skill" && receipt.success) {
-      receipt = { ...receipt, ...skillAttr() };
-    }
-    recordReceipt(receipt);
   } finally {
     agent.syncVerificationAttempts();
   }
@@ -880,17 +1002,19 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
   }
 
   if (agent.durable && agent.stateManager && durableTaskId) {
-    try {
-      agent.stateManager.recordOperationEnd(durableTaskId, call.id, {
-        success: receipt.success,
-        error: receipt.error,
-        outcomeUnknown: receipt.outcomeUnknown,
-      }, operationSeq);
-    } catch (err: any) {
-      agent.reportPersistenceFailure("operation_end", err);
+    const endFailure = recordOperationEndIfStarted(agent, durableTaskId, call.id, receipt, operationSeq, operationStart.persisted);
+    if (endFailure) {
+      receipt = {
+        ...receipt,
+        success: false,
+        outcomeUnknown: true,
+        status: "UNKNOWN",
+        error: `The tool may have completed, but its outcome could not be durably recorded (${endFailure}). Check its effect before retrying.`,
+      };
     }
   }
 
+  recordReceipt(receipt);
   return { call, currentStep, toolName, args, dispatch, receipt, diffTarget, before };
 }
 
@@ -901,7 +1025,7 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
     success: receipt.success,
     output: receipt.output,
     error: receipt.error,
-  });
+  }, agent.getActiveTurnSignal?.() as AbortSignal | undefined);
   // A run_tests result is a verifier attempt on the current workspace (what a requirement's `verified` rests on).
   if (toolName === "run_tests" && agent.objective && agent.durable) {
     try {

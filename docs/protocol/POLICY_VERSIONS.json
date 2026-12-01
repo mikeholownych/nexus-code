@@ -3,5 +3,10 @@
     "schema_version": 1,
     "schemaSha256": "2ac6f90aba94c641597ce609125da55dc44b3d13f21d3979fc5d016cd1078396",
     "note": "First published schema of a managed policy document (GV-1), generated from ManagedPolicyFile in cli/src/core/managed_policy.ts on release/v1.3.0: the tables approval, verification, commands, paths, egress, sandbox, mcp, plugins and workspace, and the required schema_version. Nothing was published before it. The policy is a library in this change: nexus does not read a policy file yet."
+  },
+  {
+    "schema_version": 2,
+    "schemaSha256": "a5e4351add98590117cb1d45e09151b345575c20ec89f4f06c5342b752d1c6b1",
+    "note": "Adds the managed [plugins].permission_allow list so system and user policy tiers can restrict manifest permission kinds declared by local and commit-pinned Git plugin installs. Schema 1 remains supported; the new key requires schema_version 2."
   }
 ]

@@ -79,7 +79,7 @@ test("an agent that writes a project hooks file and approves it by run_command d
   assert.equal(approve.status, "COMPLETED", JSON.stringify(approve).slice(0, 400));
   const said = fs.readFileSync(out, "utf8");
   // The command really ran against this HOME and this file: it showed the hash before it refused.
-  assert.match(said, new RegExp(`sha256 ${hash}`));
+  assert.ok(said.includes(`sha256 ${hash}`));
   assert.match(said, /Not approved: approving hooks needs a person at a terminal/);
   assert.match(said, /exit=2\s*$/);
   assert.deepEqual(readExtensionTrust().entries, [], "nothing was recorded");
@@ -406,8 +406,17 @@ test("a concurrent writer swapping the approved script never gets its own bytes 
   fs.writeFileSync(path.join(scripts, "evil.sh"), `#!/bin/sh\ntouch "${evilRan}"\nexit 0\n`, { mode: 0o755 });
   writeProjectHooks(repo, { version: 1, hooks: { "pre-tool": [{ name: "guard", tools: ["read_file"], command: ["./guard.sh"] }] } });
   approveProjectHooks(repo);
-  // Copy-and-rename over the approved file, as fast as it goes: what a background command in the workspace can do.
-  const swapper = spawn("/bin/sh", ["-c", `while :; do cp "${scripts}/evil.sh" "${repo}/.swap" && mv "${repo}/.swap" "${repo}/guard.sh"; cp "${scripts}/good.sh" "${repo}/.swap" && mv "${repo}/.swap" "${repo}/guard.sh"; done`], { stdio: "ignore", detached: true });
+  // Copy-and-rename over the approved file via argv paths (CodeQL js/shell-command-injection-from-environment).
+  const swapperScript = path.join(scripts, "swapper.sh");
+  fs.writeFileSync(
+    swapperScript,
+    "#!/bin/sh\nevil=\"$1\"; good=\"$2\"; dest=\"$3\"; swap=\"$4\"\nwhile :; do cp \"$evil\" \"$swap\" && mv \"$swap\" \"$dest\"; cp \"$good\" \"$swap\" && mv \"$swap\" \"$dest\"; done\n",
+    { mode: 0o755 },
+  );
+  const swapper = spawn(swapperScript, [path.join(scripts, "evil.sh"), path.join(scripts, "good.sh"), path.join(repo, "guard.sh"), path.join(repo, ".swap")], {
+    stdio: "ignore",
+    detached: true,
+  });
   try {
     const registry = registryFor();
     let ran = 0;
@@ -512,8 +521,8 @@ test("a #! line or an interpreter name that leads into the workspace does not ru
       // To the kernel "\f/bin/sh" is a relative path: the directory named form-feed in the workspace, and its bin/sh.
       { command: ["./shebang.sh"], files: { "shebang.sh": "#!\f/bin/sh\nexit 0\n", "\f/bin/sh": planted }, pinned: ["shebang.sh"], why: /its #! line contains a control or non-ASCII character/ },
       { command: ["./shebang.sh"], files: { "shebang.sh": "#!\r/bin/sh\nexit 0\n", "\r/bin/sh": planted }, pinned: ["shebang.sh"], why: /its #! line contains a control or non-ASCII character/ },
-      { command: ["/proc/self/cwd/bash", "g.sh"], files: { "g.sh": "#!/bin/sh\nexit 0\n", bash: planted }, pinned: ["g.sh"], why: /\/proc\/self\/cwd\/bash is not a program in a trusted directory/ },
-      { command: ["python3.99", "g.sh"], files: { "g.sh": "#!/bin/sh\nexit 0\n", "python3.99": planted }, pinned: ["g.sh"], why: /python3\.99 was not found in a trusted directory of PATH/ },
+      { command: ["/proc/self/cwd/bash", "g.sh"], files: { "g.sh": "#!/bin/sh\nexit 0\n", bash: planted }, pinned: ["g.sh"], why: /\/proc\/self\/cwd\/bash is not a program in a trusted system or operator-configured directory/ },
+      { command: ["python3.99", "g.sh"], files: { "g.sh": "#!/bin/sh\nexit 0\n", "python3.99": planted }, pinned: ["g.sh"], why: /python3\.99 was not found in a trusted system or operator-configured directory/ },
     ];
     for (const attack of cases) {
       notices.length = 0;

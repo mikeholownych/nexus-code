@@ -170,8 +170,10 @@ describe("harness notes carry provenance", () => {
       { kind: "tools", calls: [{ name: "write_file", args: { path: "big.txt", content: "x".repeat(400) } }], truncated: true }, // cut off at the output limit: a note
       { kind: "text", content: "done" },
     ];
-    let n = 0;
-    const gw = await startGateway(() => replies[Math.min(n++, replies.length - 1)]);
+    // Auxiliary gateway requests must not consume the scripted first chat response.
+    const gw = await startGateway((chatNumber) => chatNumber === 0
+      ? { kind: "http", status: 404 }
+      : replies[Math.min(chatNumber - 1, replies.length - 1)]);
     const agent = quiet(new AutonomousAgent(cfg(gw.url, repo)));
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-harness-prov-"));
     try {

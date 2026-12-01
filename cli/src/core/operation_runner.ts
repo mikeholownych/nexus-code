@@ -6,10 +6,11 @@
 import { credentialStorageHome, operatorSetting, storedCredentialFor } from "../client.js";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import type { HarnessConfig } from "../types.js";
 import { realRecoveryClock, type RecoveryClock } from "./provider_recovery.js";
-import { ConvergenceScheduler, type Assignment, type Decision, type DurableOperationState, type MergedCheck, type OperationEvent, type OperationMessage, type UnitRunResult, type WorkUnit } from "./operation.js";
+import { ConvergenceScheduler, type Assignment, type Decision, type DurableOperationState, type IntegrationVerificationBinding, type IntegrationVerificationIntent, type MergedCheck, type OperationEvent, type OperationMessage, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
 import { markDelivered, publishMessage, undeliveredFor } from "./operation_messages.js";
 import { OperationGit, ensureIntegrationWorktree, type OperationGitPlan } from "./operation_git.js";
 import { REQUIREMENTS_CAPABILITY, READ_OBJECTIVE_CAPABILITY } from "./objective.js";
@@ -29,7 +30,13 @@ import { OperationLockedError, type OperationStore } from "./operation_runner_pe
 import { STALE_PAUSE_PREFIX, clearDriver, liveForeignDriver, stampDriver, staleDriver } from "./driver_identity.js";
 import type { BoundaryRules } from "./boundary_rules.js";
 import { MAX_CONCURRENT_UNITS, MAX_OPERATION_ACTIVE_MS } from "./operation_schema.js";
-import { SharedResourceAdmission, type ResourceSlotLease } from "./shared_resource_admission.js";
+import { SharedResourceAdmission, type ExecutionResourceVector, type ResourceSlotLease } from "./shared_resource_admission.js";
+import { collectOperationUsage } from "./operation_usage.js";
+import {
+  activateInferenceSubmissionAdmissionScope,
+  OperationInferenceAdmissionError,
+  withInferenceSubmissionAdmissionScope,
+} from "./inference_admission.js";
 
 export { OperationStore, OperationLockedError, migrateLegacyAccountIdentities } from "./operation_runner_persistence.js";
 export { AgentWorkUnitExecutor } from "./operation_runner_execution.js";
@@ -42,7 +49,7 @@ export interface UnitRunContext {
   /** The durable operation this unit belongs to. */
   operationId?: string;
   /** Each dependency's result; `failed` marks one that is BLOCKED on a failed verifier run (failure_debugger units of isolated operations only). */
-  dependencies: Array<{ id: string; title: string; summary: string; verification?: { command: string; status: string; hasExecutedTests: boolean; definitionBound?: false }; failed?: true }>;
+  dependencies: Array<{ id: string; title: string; summary: string; outcome?: string; verification?: UnitVerificationReceipt; failed?: true }>;
   /** Isolated operations: the commit the operation started from, which a review unit diffs against. */
   baseCommit?: string;
   /** SI-5: the operation's declared boundary rules, for a review unit's evidence package. */
@@ -74,7 +81,7 @@ export interface WorkUnitExecutor {
    * Isolated operations (PA-2): the operator's verifier, pinned for the operation and run on every merged tree, and
    * the session's sandbox setting, which confines those runs as it confines the units' own commands.
    */
-  integrationPolicy?(): { verifier?: string; sandbox?: boolean | string };
+  integrationPolicy?(): { verifier?: string; sandbox?: boolean | string; verificationCommands?: readonly string[] };
   /** Side-effect-free reachability check used to revalidate endpoint-scope conditions on wake. */
   probe?(resource: ResourceDescriptor, signal?: AbortSignal): Promise<{ available: boolean; failure?: InferenceFailure }>;
   /** Re-reads provider catalogs, if enabled. */
@@ -130,6 +137,40 @@ function sharedResourceMaximum(): number {
   return value;
 }
 
+/** Operator-owned host-wide ceiling across active durable-operation work units. */
+function sharedOperationMaximum(): number {
+  const raw = operatorSetting("NEXUS_MAX_SHARED_OPERATION_UNITS");
+  if (raw === undefined) return 4;
+  if (!/^\d+$/.test(raw)) throw new Error(`Invalid NEXUS_MAX_SHARED_OPERATION_UNITS='${raw}': expected an integer from 1 to ${MAX_CONCURRENT_UNITS}.`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > MAX_CONCURRENT_UNITS) {
+    throw new Error(`Invalid NEXUS_MAX_SHARED_OPERATION_UNITS='${raw}': expected an integer from 1 to ${MAX_CONCURRENT_UNITS}.`);
+  }
+  return value;
+}
+
+/** Operator-owned host-wide ceiling for estimated execution resources across active operation units. */
+function sharedExecutionResourceCapacity(): ExecutionResourceVector {
+  const constrainedMemory = typeof process.constrainedMemory === "function" ? process.constrainedMemory() : 0;
+  const defaults = {
+    cpuMilli: os.availableParallelism() * 1_000,
+    // Some Node builds use an unsigned-64 sentinel to mean "no known limit"; it is not a usable JS safe integer.
+    memoryBytes: Number.isSafeInteger(constrainedMemory) && constrainedMemory > 0 ? constrainedMemory : os.totalmem(),
+  };
+  const parse = (key: string, fallback: number): number => {
+    const raw = operatorSetting(key);
+    if (raw === undefined) return fallback;
+    if (!/^\d+$/.test(raw)) throw new Error(`Invalid ${key}='${raw}': expected a positive safe integer.`);
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid ${key}='${raw}': expected a positive safe integer.`);
+    return value;
+  };
+  return {
+    cpuMilli: parse("NEXUS_MAX_SHARED_OPERATION_CPU_MILLI", defaults.cpuMilli),
+    memoryBytes: parse("NEXUS_MAX_SHARED_OPERATION_MEMORY_BYTES", defaults.memoryBytes),
+  };
+}
+
 /** PA-2: how many verifiers held on the merged tree, for the operator's event line. */
 function mergedChecksNote(checks: readonly MergedCheck[] | undefined): string {
   return checks?.length ? ` (${checks.length} merged-tree ${checks.length === 1 ? "check" : "checks"} passed)` : "";
@@ -141,18 +182,23 @@ export class OperationRunner {
   private readonly clock: RecoveryClock;
   private readonly revalidator: OperationRevalidator;
   private readonly resourceAdmission: SharedResourceAdmission;
+  private readonly sharedOperationCapacity: number;
+  private readonly sharedExecutionCapacity: ExecutionResourceVector;
   private readonly git: OperationGit | undefined;
   /** One merge at a time: all units share the operation's integration worktree. */
   private integrationChain: Promise<void> = Promise.resolve();
   private activeElapsedSinceMs?: number;
   private activeBudgetController?: AbortController;
   private activeBudgetExpired = false;
+  private operationBudgetAdmissionPaused = false;
 
   constructor(
     readonly state: DurableOperationState,
     private readonly opts: OperationRunnerOptions,
   ) {
     this.clock = opts.clock ?? realRecoveryClock;
+    this.sharedOperationCapacity = sharedOperationMaximum();
+    this.sharedExecutionCapacity = sharedExecutionResourceCapacity();
     this.resourceAdmission = opts.resourceAdmission ?? new SharedResourceAdmission(
       path.join(credentialStorageHome(), ".local/state/nexus/resource-admission"),
       { operatorMaxUnits: sharedResourceMaximum() },
@@ -164,6 +210,7 @@ export class OperationRunner {
       ? new OperationGit(planFromState(state), state.git, {
           integrations: () => this.state.integrations ?? [],
           sandbox: opts.executor.integrationPolicy?.().sandbox,
+          onVerificationStart: (unitId, intent) => this.persistVerificationIntent(unitId, intent),
         })
       : undefined;
   }
@@ -308,6 +355,14 @@ export class OperationRunner {
       this.git?.disposeAllUnits();
       return this.state;
     }
+    const definitions = this.state.git?.verificationChecks;
+    const verificationPolicy = this.opts.executor.integrationPolicy?.();
+    const allowedCommands = new Set(verificationPolicy?.verificationCommands);
+    if (verificationPolicy?.verifier) allowedCommands.add(verificationPolicy.verifier.trim());
+    if (definitions?.some((check) => !allowedCommands.has(check.command))) {
+      this.blockOnGit("A typed check does not match the current operator-authorized verifier command.");
+      return this.state;
+    }
     this.pinIntegrationVerifier();
     if (this.git) {
       try {
@@ -332,6 +387,14 @@ export class OperationRunner {
     this.scheduler.reconcileInterruptedRuns();
     // Persist every interrupted-run accounting transition before the first revalidation await.
     this.save();
+    if (!this.state.historyKnown) {
+      this.pauseForUnknownInferenceHistory();
+      return this.state;
+    }
+    if (this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
+      this.pauseForInferenceSubmissionBudget();
+      return this.state;
+    }
     if (this.state.status === "WAITING" && this.state.wait && Date.parse(this.state.wait.wakeAt) <= this.clock.now()) {
       await this.revalidator.revalidate(signal);
     } else await this.revalidator.refresh(signal);
@@ -393,19 +456,63 @@ export class OperationRunner {
             this.pauseForUnmeasuredTokenBudget(cap);
             return this.state;
           }
-          if (total >= cap) {
-            this.pauseForTokenBudget(total, cap);
+          const committed = Math.max(total, this.state.tokenReservations ?? total);
+          if (committed >= cap) {
+            this.pauseForTokenBudget(committed, cap);
             return this.state;
+          }
+          // Seed migrated operations from complete measured usage before units become RUNNING. Every later provider
+          // call durably adds its request estimate before dispatch.
+          if (this.state.tokenReservations !== committed) {
+            this.state.tokenReservations = committed;
+            this.save();
           }
         }
         const admitted: Assignment[] = [];
         const leases: ResourceSlotLease[] = [];
+        let operationCapacityBusy = false;
         try {
           for (const assignment of ready) {
             if (signal?.aborted) break;
-            const lease = this.resourceAdmission.acquire(assignment.resource);
-            if (!lease) continue;
-            leases.push(lease);
+            const operationLease = this.resourceAdmission.acquireNamed(
+              "durable-operation-unit",
+              this.sharedOperationCapacity,
+              "operation work unit",
+            );
+            if (!operationLease) {
+              operationCapacityBusy = true;
+              continue;
+            }
+            let executionLease: ResourceSlotLease | null;
+            try {
+              executionLease = this.resourceAdmission.acquireExecutionResources(
+                assignment.unit.executionResources ?? this.sharedExecutionCapacity,
+                this.sharedExecutionCapacity,
+              );
+            } catch (error) {
+              operationLease.release();
+              throw error;
+            }
+            if (!executionLease) {
+              operationLease.release();
+              operationCapacityBusy = true;
+              continue;
+            }
+            let resourceLease: ResourceSlotLease | null;
+            try {
+              resourceLease = this.resourceAdmission.acquire(assignment.resource);
+            } catch (error) {
+              executionLease.release();
+              operationLease.release();
+              throw error;
+            }
+            if (!resourceLease) {
+              executionLease.release();
+              operationLease.release();
+              continue;
+            }
+            // Release provider admission, weighted execution resources, then the aggregate unit slot.
+            leases.push(resourceLease, executionLease, operationLease);
             admitted.push(assignment);
           }
         } catch (error) {
@@ -421,7 +528,9 @@ export class OperationRunner {
           this.scheduler.wait({
             kind: "wait",
             wakeAt,
-            reason: "shared inference-resource capacity is reserved by another operation",
+            reason: operationCapacityBusy
+              ? "shared operation, CPU/memory, or inference-resource capacity is reserved by another operation"
+              : "shared inference-resource capacity is reserved by another operation",
             parked: ready.map((assignment) => assignment.unit.id),
           });
           this.save();
@@ -447,6 +556,7 @@ export class OperationRunner {
           for (const lease of leases) lease.release();
         }
         if (signal?.aborted) return this.stopForAbort();
+        if (this.operationBudgetAdmissionPaused) return this.state;
         continue;
       }
       if (d.kind === "wait") {
@@ -461,12 +571,38 @@ export class OperationRunner {
         await this.revalidator.revalidate(signal);
         continue;
       }
+      if (d.kind === "complete") {
+        if (this.state.git?.acceptedPlanDigest && this.state.units.some((unit) => unit.required !== false && (unit.dropped || unit.status !== "COMPLETE"))) {
+          this.blockOnGit("A required unit in the accepted plan is missing or incomplete.");
+          return this.state;
+        }
+        const requiredUnits = new Set(this.state.units.filter((unit) => !unit.dropped && unit.required !== false).map((unit) => unit.id));
+        const verificationProblem = this.git?.completionVerificationProblem(this.state.integrations ?? [], requiredUnits);
+        if (verificationProblem) {
+          this.blockOnGit(verificationProblem);
+          return this.state;
+        }
+      }
+      if (d.kind === "complete" && this.state.policy.maxTotalTokens !== undefined) {
+        // The pre-dispatch check protects the next batch, but a final batch has no next dispatch to trigger it.
+        // Never report completion when its measured usage exceeded the cap or its final usage is unavailable.
+        const cap = this.state.policy.maxTotalTokens;
+        const total = this.rolledUpTokens();
+        if (total === undefined) {
+          this.pauseForUnmeasuredTokenBudget(cap);
+          return this.state;
+        }
+        if (total > cap) {
+          this.pauseForTokenBudget(total, cap);
+          return this.state;
+        }
+      }
       this.scheduler.finish(d);
       // A blocked operation keeps its unit worktrees: the retry/restart remedies run the unit again in them.
       if (d.kind === "complete") {
-      this.reportPreservedWorktrees();
-      this.git?.disposeAllUnits();
-    }
+        this.reportPreservedWorktrees();
+        this.git?.disposeAllUnits();
+      }
       this.save();
       return this.state;
     }
@@ -585,7 +721,7 @@ export class OperationRunner {
         const receipt = [...(this.state.integrations ?? [])].reverse().find((entry) => entry.unitId === id);
         const failedRun = dep.result ? undefined : dep.failedRun;
         const verification = receipt?.tests ?? dep.result?.verification ?? failedRun?.verification;
-        return { id, title: dep.title, summary: dep.result?.summary ?? failedRun?.summary ?? "", ...(verification ? { verification } : {}), ...(failedRun ? { failed: true as const } : {}) };
+        return { id, title: dep.title, summary: dep.result?.summary ?? failedRun?.summary ?? "", ...(id === "implement" && dep.result?.outcome ? { outcome: dep.result.outcome } : {}), ...(verification ? { verification } : {}), ...(failedRun ? { failed: true as const } : {}) };
       }),
       ...(this.state.git?.baseCommit ? { baseCommit: this.state.git.baseCommit } : {}),
       ...(this.state.boundaries ? { boundaries: this.state.boundaries } : {}),
@@ -627,7 +763,31 @@ export class OperationRunner {
           options: [{ label: "restart from the merged source and verify", action: { kind: "retry", restart: true } }],
         };
       }
-      const result: UnitRunResult = await this.opts.executor.run(unit, resource, ctx);
+      const result: UnitRunResult = await withInferenceSubmissionAdmissionScope(async (scope) => {
+        activateInferenceSubmissionAdmissionScope(
+          scope,
+          (estimatedInputTokens, requestedOutputTokens) => {
+            return this.reserveInferenceSubmission(estimatedInputTokens, requestedOutputTokens);
+          },
+          {
+            requireOutputTokenLimit: this.state.policy.maxTotalTokens !== undefined,
+            reserve: () => this.state.inferenceCalls,
+            markDispatched: (reservation) => {
+              if (typeof reservation !== "number") throw new Error("Provider request was dispatched without a durable operation reservation.");
+              this.state.pendingInferenceCalls ??= [];
+              if (!this.state.pendingInferenceCalls.includes(reservation)) this.state.pendingInferenceCalls.push(reservation);
+              this.save();
+            },
+            settle: (reservation, outcome) => {
+              if (typeof reservation !== "number") throw new Error("Provider request outcome has no durable operation reservation.");
+              this.state.pendingInferenceCalls = (this.state.pendingInferenceCalls ?? []).filter((call) => call !== reservation);
+              if (outcome === "unknown") this.state.inferenceOutcomeUnknowns += 1;
+              this.save();
+            },
+          },
+        );
+        return this.opts.executor.run(unit, resource, ctx);
+      });
       if (result.kind === "completed") {
         this.recordDelivery(unit.id, messages);
         this.save();
@@ -642,9 +802,38 @@ export class OperationRunner {
         this.reportPreservedWorktrees([unit.id]);
         return result;
       }
-      return this.enqueueIntegration(unit, result);
+      return this.enqueueIntegration(unit, result, signal);
     } catch (err: any) {
       if (signal?.aborted) return { kind: "cancelled" };
+      if (err instanceof OperationInferenceAdmissionError) {
+        // This gate runs before provider dispatch; do not classify a denied request as an unknown side effect.
+        if (err.failure === "persistence_failed") {
+          this.state.status = "PAUSED";
+          this.state.pauseReason = `Paused: ${err.message}`;
+          this.operationBudgetAdmissionPaused = true;
+        } else if (err.failure === "output_limit_unsupported") {
+          this.state.status = "PAUSED";
+          this.state.pauseReason = `Paused: ${err.message} Configure a provider that honors an output-token limit, or explicitly change the operation token cap before resuming.`;
+          this.operationBudgetAdmissionPaused = true;
+          delete this.state.wait;
+          delete this.state.blocked;
+          for (const candidate of this.state.units) {
+            if (candidate.status === "RUNNING") candidate.status = "RUNNABLE";
+          }
+          this.state.updatedAt = new Date(this.clock.now()).toISOString();
+          try {
+            this.save();
+          } catch (saveError: any) {
+            this.state.pauseReason = `Paused: required provider output-token limit is unavailable, and the pause could not be durably saved (${saveError?.message ?? saveError}).`;
+            err = new OperationInferenceAdmissionError("persistence_failed", this.state.pauseReason);
+          }
+        }
+        this.scheduler.emit("OPERATION_PAUSED", err.message, {
+          unitId: unit.id,
+          detail: { reason: "inference_admission", failure: err.failure },
+        });
+        return { kind: "admission_denied", reason: err.message, failure: err.failure };
+      }
       return {
         kind: "failed",
         cause: "EXECUTION_FAILED",
@@ -660,30 +849,18 @@ export class OperationRunner {
     if (cap === undefined) return undefined;
     const store = this.opts.store;
     const workspace = this.opts.workspace ?? this.state.git?.repoRoot;
-    const hasPriorRun = this.state.units.some((unit) => Boolean(unit.agentTaskId) || unit.runs > 0);
-    if (!store || !workspace) return hasPriorRun ? undefined : 0;
-    let total = 0;
-    for (const unit of this.state.units) {
-      if (!unit.agentTaskId) {
-        if (unit.runs > 0) return undefined;
-        continue;
-      }
-      try {
-        const stats = store.manager.loadTaskState(unit.agentTaskId, workspace).tokenStats;
-        if (!stats || !Number.isSafeInteger(stats.total) || stats.total < 0) return undefined;
-        total += stats.total;
-        if (!Number.isSafeInteger(total)) return undefined;
-      } catch {
-        return undefined;
-      }
+    if (!store || !workspace) {
+      return this.state.units.some((unit) => Boolean(unit.agentTaskId) || unit.runs > 0) ? undefined : 0;
     }
-    return total;
+    const usage = collectOperationUsage(this.state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats);
+    return usage.tokenAccountingComplete ? usage.totalTokens : undefined;
   }
 
   private pauseForUnmeasuredTokenBudget(cap: number): boolean {
     if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED" || this.state.status === "PAUSED") return false;
     const reason = `Paused: goal token budget cannot be enforced because child token usage is unavailable; inspect or repair the accounting before resuming (cap ${cap}).`;
     this.state.status = "PAUSED";
+    this.operationBudgetAdmissionPaused = true;
     this.state.pauseReason = reason;
     delete this.state.wait;
     delete this.state.blocked;
@@ -713,6 +890,128 @@ export class OperationRunner {
     this.scheduler.emit("OPERATION_PAUSED", reason, { detail: { reason: "token_budget", totalTokens: total, maxTotalTokens: cap } });
     this.save();
     return true;
+  }
+
+  private pauseForInferenceSubmissionBudget(): boolean {
+    if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED" || this.state.status === "PAUSED") return false;
+    const cap = this.state.policy.maxInferenceCalls;
+    const count = this.state.inferenceCalls;
+    const reason = `Paused: operation inference submission budget exhausted (${count} of ${cap} provider requests). Raise the cap with 'nexus operation budget ${this.state.id} --max-total-inference-submissions <n>', then resume; blocked units need an explicit retry decision.`;
+    this.state.status = "PAUSED";
+    this.operationBudgetAdmissionPaused = true;
+    this.state.pauseReason = reason;
+    delete this.state.wait;
+    delete this.state.blocked;
+    this.scheduler.emit("OPERATION_PAUSED", reason, { detail: { reason: "inference_submission_budget", inferenceCalls: count, maxInferenceCalls: cap } });
+    this.save();
+    return true;
+  }
+
+  private pauseForUnknownInferenceHistory(): void {
+    const cap = this.state.policy.maxInferenceCalls;
+    const reason = `Paused: this operation predates durable inference request accounting, so its prior request count is unknown. No new provider request was sent. Start an explicit accounting epoch with 'nexus operation budget ${this.state.id} --max-total-inference-submissions <n> --reset-inference-submission-history', then resume, or cancel.`;
+    this.state.status = "PAUSED";
+    this.state.pauseReason = reason;
+    delete this.state.wait;
+    delete this.state.blocked;
+    this.scheduler.emit("OPERATION_PAUSED", reason, { detail: { reason: "inference_submission_history_unknown", knownInferenceSubmissions: this.state.inferenceCalls, maxInferenceCalls: cap } });
+    this.save();
+  }
+
+  private reserveInferenceSubmission(estimatedInputTokens?: number, requestedOutputTokens?: number): number | undefined {
+    if (!this.state.historyKnown) {
+      try {
+        this.pauseForUnknownInferenceHistory();
+      } catch (error: any) {
+        throw new OperationInferenceAdmissionError("persistence_failed", `Operation inference budget state could not be saved before provider dispatch: ${error?.message ?? error}`);
+      }
+      throw new OperationInferenceAdmissionError("history_unknown", this.state.pauseReason ?? "Operation inference request history is unknown; no provider request was sent.");
+    }
+    const cap = this.state.policy.maxInferenceCalls;
+    if (this.state.status === "PAUSED" || this.state.inferenceCalls >= cap) {
+      try {
+        this.pauseForInferenceSubmissionBudget();
+      } catch (error: any) {
+        throw new OperationInferenceAdmissionError("persistence_failed", `Operation inference budget state could not be saved before provider dispatch: ${error?.message ?? error}`);
+      }
+      throw new OperationInferenceAdmissionError(
+        "budget_exhausted",
+        `operation inference submission budget exhausted (${this.state.inferenceCalls}/${cap}); the operation is paused and no additional provider request was sent`,
+      );
+    }
+
+    const tokenCap = this.state.policy.maxTotalTokens;
+    let nextTokenReservations = this.state.tokenReservations;
+    let admittedOutputTokens: number | undefined;
+    if (tokenCap !== undefined) {
+      if (!Number.isSafeInteger(estimatedInputTokens) || estimatedInputTokens! < 1 || !Number.isSafeInteger(requestedOutputTokens) || requestedOutputTokens! < 1) {
+        try {
+          this.pauseForUnmeasuredTokenBudget(tokenCap);
+        } catch (error: any) {
+          throw new OperationInferenceAdmissionError("persistence_failed", `Operation token budget state could not be saved before provider dispatch: ${error?.message ?? error}`);
+        }
+        throw new OperationInferenceAdmissionError(
+          "token_budget_exhausted",
+          "operation token budget requires positive, safe per-request input and output-token estimates; no provider request was sent",
+        );
+      }
+      const reserved = nextTokenReservations;
+      if (!Number.isSafeInteger(reserved) || reserved! < 0) {
+        try {
+          this.pauseForUnmeasuredTokenBudget(tokenCap);
+        } catch (error: any) {
+          throw new OperationInferenceAdmissionError("persistence_failed", `Operation token budget state could not be saved before provider dispatch: ${error?.message ?? error}`);
+        }
+        throw new OperationInferenceAdmissionError(
+          "token_budget_exhausted",
+          "operation token budget reservation history is unavailable; no provider request was sent",
+        );
+      }
+      const availableOutputTokens = tokenCap - reserved! - estimatedInputTokens!;
+      if (availableOutputTokens < 1) {
+        const minimumRequestEstimate = estimatedInputTokens! + 1;
+        const reason = `operation token budget reservation exhausted (${reserved} reserved + ${minimumRequestEstimate} minimum requested estimate exceeds ${tokenCap}); no provider request was sent`;
+        try {
+          this.pauseForTokenReservationBudget(reserved!, minimumRequestEstimate, tokenCap);
+        } catch (error: any) {
+          throw new OperationInferenceAdmissionError("persistence_failed", `Operation token budget pause could not be saved before provider dispatch: ${error?.message ?? error}`);
+        }
+        throw new OperationInferenceAdmissionError("token_budget_exhausted", reason);
+      }
+      admittedOutputTokens = Math.min(requestedOutputTokens!, availableOutputTokens);
+      nextTokenReservations = reserved! + estimatedInputTokens! + admittedOutputTokens;
+    }
+
+    this.state.inferenceCalls += 1;
+    if (tokenCap !== undefined) this.state.tokenReservations = nextTokenReservations;
+    try {
+      // Synchronous state persistence completes before the provider call can be dispatched. Request estimates are
+      // never refunded: cancellation, retries, or an unknown provider outcome must not reopen admitted capacity.
+      this.save();
+    } catch (error: any) {
+      this.state.status = "PAUSED";
+      this.state.pauseReason = `Paused: provider request allowance could not be durably saved; no request was sent (${error?.message ?? error}).`;
+      this.operationBudgetAdmissionPaused = true;
+      throw new OperationInferenceAdmissionError(
+        "persistence_failed",
+        `operation inference submission and token allowance could not be durably saved before provider dispatch: ${error?.message ?? error}`,
+      );
+    }
+    return admittedOutputTokens;
+  }
+
+  private pauseForTokenReservationBudget(reserved: number, requested: number, cap: number): void {
+    if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED" || this.state.status === "PAUSED") return;
+    const reason = `Paused: operation token estimate exhausted (${reserved} reserved + ${requested} requested estimate exceeds ${cap} tokens). Raise the cap with 'nexus operation budget ${this.state.id} --max-total-tokens <n|none>', then resume.`;
+    this.state.status = "PAUSED";
+    this.operationBudgetAdmissionPaused = true;
+    this.state.pauseReason = reason;
+    delete this.state.wait;
+    delete this.state.blocked;
+    this.scheduler.emit("OPERATION_PAUSED", reason, {
+      detail: { reason: "token_budget_reservation", reservedTokens: reserved, requestedTokens: requested, maxTotalTokens: cap },
+    });
+    this.save();
   }
 
   private recordDelivery(unitId: string, messages?: OperationMessage[]): void {
@@ -771,18 +1070,18 @@ export class OperationRunner {
    * worktree, so merges happen one at a time. The returned promise resolves with what the unit's completion becomes
    * (the original result on success, or a decision-bearing failure).
    */
-  private enqueueIntegration(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>): Promise<UnitRunResult> {
+  private enqueueIntegration(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, signal?: AbortSignal): Promise<UnitRunResult> {
     this.scheduler.emit("INTEGRATION_QUEUED", `${unit.id} queued for integration.`, { unitId: unit.id });
     const job = async (): Promise<UnitRunResult> => {
       const current = this.scheduler.unit(unit.id);
-      if (current.dropped || this.state.status === "CANCELLED") {
+      if (current.dropped || this.state.status === "CANCELLED" || signal?.aborted) {
         this.scheduler.emit("INTEGRATION_SKIPPED", `${unit.id} was not integrated: it is ${current.dropped ? "dropped" : "cancelled"}.`, {
           unitId: unit.id,
           detail: { reason: current.dropped ? "dropped" : "cancelled" },
         });
         return { kind: "cancelled" };
       }
-      return this.integrateUnit(unit, result);
+      return this.integrateUnit(unit, result, signal);
     };
     const next = this.integrationChain.then(job, job);
     this.integrationChain = next.then(
@@ -799,7 +1098,7 @@ export class OperationRunner {
   private pinIntegrationVerifier(): void {
     const verifier = this.opts.executor.integrationPolicy?.().verifier?.trim();
     const git = this.state.git;
-    if (!git?.isolate || !verifier || git.integrationVerifiers?.includes(verifier)) return;
+    if (!git?.isolate || !verifier || git.verificationChecks?.length || git.integrationVerifiers?.includes(verifier)) return;
     git.integrationVerifiers = [...(git.integrationVerifiers ?? []), verifier];
   }
 
@@ -807,23 +1106,32 @@ export class OperationRunner {
    * PA-2: a refused merge is recorded as its own event, naming the integrated units it collides with and the checks
    * the runner ran. Returns the clause that names those units in the operator's decision.
    */
-  private recordRejection(unit: WorkUnit, reason: string, detail: { conflictWith?: string[]; checks?: MergedCheck[]; files?: string[] }): string {
+  private recordRejection(unit: WorkUnit, reason: string, detail: { conflictWith?: string[]; checks?: MergedCheck[]; verificationBinding?: IntegrationVerificationBinding; files?: string[] }): string {
     const others = detail.conflictWith ?? [];
     this.scheduler.emit("INTEGRATION_REJECTED", `${unit.id} was not integrated: ${reason.split("\n")[0]}`, {
       unitId: unit.id,
-      detail: { unitId: unit.id, conflictWith: others, ...(detail.checks ? { checks: detail.checks } : {}), ...(detail.files ? { files: detail.files } : {}) },
+      detail: {
+        unitId: unit.id,
+        conflictWith: others,
+        ...(detail.checks ? { checks: detail.checks } : {}),
+        ...(detail.verificationBinding ? { verificationBinding: detail.verificationBinding } : {}),
+        ...(detail.files ? { files: detail.files } : {}),
+      },
     });
     return others.length ? ` (${unit.id} against integrated ${others.join(", ")})` : "";
   }
 
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
-  private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>): Promise<UnitRunResult> {
+  private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, signal?: AbortSignal): Promise<UnitRunResult> {
     const candidate = this.candidateFor(unit);
     const tests = result.verification
-      ? { command: result.verification.command, status: result.verification.status, hasExecutedTests: result.verification.hasExecutedTests, ...(result.verification.definitionBound === false ? { definitionBound: false as const } : {}) }
+      ? { ...result.verification }
       : undefined;
+    const gitState = this.state.git!;
+    const previousUnit = gitState.units[unit.id];
     const integration = await this.git!.integrate(unit, result, {
       sequence: (this.state.integrations?.length ?? 0) + 1,
+      signal,
       integrated: this.state.integrations ?? [],
       ...(candidate ? { candidate } : {}),
       ...(tests ? { tests } : {}),
@@ -865,7 +1173,17 @@ export class OperationRunner {
     }
     // ALREADY_INTEGRATED means a receipt for this unit already exists; appending a second one would double-count it.
     if (integration.receipt.verification !== "ALREADY_INTEGRATED") {
-      this.state.integrations = [...(this.state.integrations ?? []), integration.receipt];
+      const previousReceipts = this.state.integrations;
+      this.state.integrations = [...(previousReceipts ?? []), integration.receipt];
+      try {
+        this.save();
+      } catch (error) {
+        // The Git merge may already exist. Keep it available for the existing post-hoc verification path and
+        // restore acceptance state so a later scheduler save cannot promote this failed persistence attempt.
+        this.state.integrations = previousReceipts;
+        gitState.units[unit.id] = previousUnit;
+        throw error;
+      }
     }
     this.scheduler.emit(
       "WORK_INTEGRATED",
@@ -1006,6 +1324,17 @@ export class OperationRunner {
     return this.state;
   }
 
+  private persistVerificationIntent(unitId: string, intent: IntegrationVerificationIntent): void {
+    const previousEvents = this.state.events.slice();
+    this.scheduler.emit("VERIFICATION_STARTED", `Prepared ${intent.checks.length} checks on candidate ${intent.commit.slice(0, 12)}.`, { unitId, detail: { ...intent } });
+    try {
+      this.save();
+    } catch (error) {
+      this.state.events = previousEvents;
+      throw error;
+    }
+  }
+
   private save(): void {
     this.checkpointActiveBudgetOnSave();
     this.state.conditions = this.registry.snapshot();
@@ -1049,12 +1378,20 @@ export function currentBootId(): string | undefined {
 function pauseForStaleDriver(state: DurableOperationState): string | undefined {
   const verdict = staleDriver(state);
   if (!verdict) return undefined;
+  const pendingProviderRequests = state.pendingInferenceCalls?.length ?? 0;
+  if (pendingProviderRequests > 0) {
+    state.inferenceOutcomeUnknowns += pendingProviderRequests;
+    state.pendingInferenceCalls = [];
+  }
+  const outcomeNote = pendingProviderRequests > 0
+    ? ` ${pendingProviderRequests} provider request outcome(s) are unknown because no response was durably observed.`
+    : "";
   state.status = "PAUSED";
-  state.pauseReason = state.pauseReason && !state.pauseReason.startsWith(STALE_PAUSE_PREFIX) ? `${state.pauseReason} ${verdict.reason}` : verdict.reason;
+  state.pauseReason = state.pauseReason && !state.pauseReason.startsWith(STALE_PAUSE_PREFIX) ? `${state.pauseReason} ${verdict.reason}${outcomeNote}` : `${verdict.reason}${outcomeNote}`;
   delete state.wait;
   delete state.blocked;
   state.updatedAt = new Date().toISOString();
-  state.events.push({ type: "OPERATION_PAUSED", at: state.updatedAt, message: verdict.reason, detail: { reason: "stale_driver", cause: verdict.cause, previousBootId: state.activeBootId, previousPid: state.activePid, previousHost: state.activeHost, previousStartTicks: state.activeStartTicks } });
+  state.events.push({ type: "OPERATION_PAUSED", at: state.updatedAt, message: `${verdict.reason}${outcomeNote}`, detail: { reason: "stale_driver", cause: verdict.cause, previousBootId: state.activeBootId, previousPid: state.activePid, previousHost: state.activeHost, previousStartTicks: state.activeStartTicks, ...(pendingProviderRequests > 0 ? { unknownProviderOutcomes: pendingProviderRequests } : {}) } });
   if (state.events.length > 300) state.events.splice(0, state.events.length - 300);
   return verdict.reason;
 }
@@ -1063,6 +1400,45 @@ function pauseForStaleDriver(state: DurableOperationState): string | undefined {
 function refuseLiveForeignDriver(state: DurableOperationState): void {
   const pid = liveForeignDriver(state);
   if (pid !== undefined) throw new OperationLockedError(`Operation ${state.id} is recorded as driven by live pid ${pid} on ${state.activeHost} (its lock is not held); refusing a second driver.`);
+}
+
+function hasStaleDriverPause(state: DurableOperationState): boolean {
+  return state.status === "PAUSED" && state.pauseReason?.startsWith(STALE_PAUSE_PREFIX) === true;
+}
+
+/** Unattended: block before prepare. Always block after prepare if still stale. */
+function shouldBlockStalePause(state: DurableOperationState, resumeAfterDecision: boolean | undefined): boolean {
+  return hasStaleDriverPause(state) && resumeAfterDecision !== true;
+}
+
+function blockStaleDriverRecovery(
+  state: DurableOperationState,
+  store: OperationStore,
+  callbacks: Pick<OperationRunnerOptions, "onEvent" | "onDiagnostic">,
+): DurableOperationState {
+  const now = Date.now;
+  const registry = new ResourceRegistry(state.resources, state.conditions, { now, random: Math.random });
+  const scheduler = new ConvergenceScheduler(state, registry, now, callbacks.onEvent, callbacks.onDiagnostic);
+  scheduler.reconcileStaleDriverRuns();
+  state.status = "RUNNING";
+  const decisions = state.units.filter((unit) => unit.status === "BLOCKED" && unit.blocked).map((unit) => unit.blocked!.decision);
+  if (!decisions.length) {
+    decisions.push({
+      id: "operation#stale-driver",
+      unitId: "*",
+      cause: "INTERRUPTED",
+      question: "The previous driver stopped and its remaining work cannot be confirmed. Inspect the workspace, then resume or stop the operation?",
+      options: [
+        { id: "1", label: "resume after inspection", action: { kind: "keep_waiting" } },
+        { id: "2", label: "stop the operation", action: { kind: "cancel_operation" } },
+      ],
+    });
+  }
+  scheduler.finish({ kind: "blocked", decisions });
+  state.conditions = registry.snapshot();
+  state.updatedAt = new Date(now()).toISOString();
+  store.save(state);
+  return state;
 }
 
 export async function driveOperation(state: DurableOperationState, opts: DriveOptions): Promise<DurableOperationState> {
@@ -1075,15 +1451,15 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
       state = store.load(state.id);
     }
     if (entry === "existing") {
-      // `operation decide` records the operator's choice, then resumes under a new driver lock in this same process.
-      // Refresh the identity for that handoff so the process that presented the decision is not mistaken for a second
-      // crash. If this process dies during resumed work, its identity is stale on the next load.
       if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
       refuseLiveForeignDriver(state);
       pauseForStaleDriver(state);
+      if (shouldBlockStalePause(state, resumeAfterDecision)) {
+        return blockStaleDriverRecovery(state, store, runnerOpts);
+      }
     }
     prepare?.(state);
-    if (state.status === "PAUSED" && state.pauseReason?.startsWith(STALE_PAUSE_PREFIX)) {
+    if (hasStaleDriverPause(state)) {
       store.save(state);
       return state;
     }
@@ -1100,10 +1476,6 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
   }
 }
 
-/**
- * Applies an operator decision under the driver lock: validated against the persisted decision (DecisionRejected
- * otherwise), recorded on the unit, persisted. The next run re-evaluates the operation from there.
- */
 export function applyOperatorDecision(
   store: OperationStore,
   id: string,

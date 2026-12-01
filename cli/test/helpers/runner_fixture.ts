@@ -266,7 +266,16 @@ export async function stalledGateway(): Promise<{ url: string; requests: unknown
         res.end("{}");
         return;
       }
-      try { requests.push(JSON.parse(raw)); } catch { requests.push(raw); }
+      let body: any = {};
+      try { body = JSON.parse(raw); } catch { body = raw; }
+      const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
+      if (!isChat) {
+        res.statusCode = 404;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "scripted gateway route not found" } }));
+        return;
+      }
+      requests.push(body);
     });
   });
   server.on("connection", (socket) => { sockets.add(socket); socket.on("close", () => sockets.delete(socket)); });

@@ -160,7 +160,7 @@ describe("checking a policy file before it is rolled out", () => {
     ["a lowered floor", toml("[verification]", 'mode = "off"'), "bad_value", /a policy can only raise this, never lower it$/, 3],
     ["a duplicate key", toml("[approval]", "strict = true", "strict = false"), "duplicate_key", /^line 4: duplicate key/, 4],
     ["no schema_version", "[approval]\nstrict = true\n", "schema_version_missing", /schema_version is missing/, undefined],
-    ["a newer schema_version", "schema_version = 2\n", "schema_version_unsupported", /schema_version 2 is not supported/, 1],
+    ["a newer schema_version", "schema_version = 3\n", "schema_version_unsupported", /schema_version 3 is not supported/, 1],
     ["an empty file", "", "empty", /the file is empty/, undefined],
     ["a byte-order mark", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(toml())]), "bom", /byte-order mark/, undefined],
     ["a file over 64 KiB", `${toml()}${"# padding\n".repeat(7000)}`, "too_large", /larger than 64 KiB/, undefined],

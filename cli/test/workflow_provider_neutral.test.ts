@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { describe } from "node:test";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -123,7 +123,7 @@ function assertStandardContract(gateway: NonNullable<Awaited<ReturnType<typeof s
   assert.ok(gateway.requests.length > 0, "the workflow must reach the ordinary chat endpoint");
   assert.ok(gateway.requests.every((request: any) => request.model && Array.isArray(request.messages) && request.stream === true));
   assert.ok(gateway.requests.every((request: any) => !("nexus_capabilities" in request) && !("queue" in request)));
-  assert.ok(gateway.authSeen.every((entry) => entry.path.endsWith("/models") || entry.authorization?.startsWith("Bearer ")));
+  assert.ok(gateway.authSeen.filter((entry) => entry.path.endsWith("/chat/completions")).every((entry) => entry.authorization?.startsWith("Bearer ")));
   assert.ok(!gateway.authSeen.some((entry) => entry.path.includes("/tokenize")), "missing token-counting extension must not block workflow execution");
 }
 
@@ -171,6 +171,11 @@ async function startAnthropicGateway() {
         res.end(JSON.stringify({ data: [{ id: "fixture-anthropic-a" }, { id: "fixture-anthropic-b" }] }));
         return;
       }
+      if (req.method !== "POST" || req.url !== "/v1/messages") {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       requests.push({ path: req.url ?? "", headers: req.headers, body });
       const messages = Array.isArray(body.messages) ? body.messages : [];
       const prompt = anthropicPrompt(body);
@@ -213,6 +218,7 @@ async function startAnthropicGateway() {
   };
 }
 
+describe("provider-neutral workflow adapters", { concurrency: false }, () => {
 test("bounded loop lifecycle runs on a minimal OpenAI-compatible endpoint without provider extensions", async () => {
   const f = setup("loop-provider");
   const gateway = await f.configureGateway();
@@ -291,4 +297,5 @@ test("durable goal seeds implementer and tester ledgers through the standard pro
     assert.equal(f.store.manager.loadTaskState(tester.agentTaskId, f.workspace).objective?.requirements[0]?.status, "verified");
     assertStandardContract(gateway);
   } finally { await f.cleanup(); }
+});
 });

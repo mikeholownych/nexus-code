@@ -99,3 +99,54 @@ TEST_HOME=$(mktemp -d)
 ```
 
 **Status:** PASS for the tested candidate-receipt persistence path. This does not establish signed or externally immutable evidence, independent approval, or complete export-time binding across every acceptance path. The full CLI test suite was not rerun for this slice; hosted PR #850 checks passed, and post-merge CI and CodeQL passed on `e0139857ba189b2c7f695a4cdd6990ff4521c520` after PR #827.
+## 5. Follow-up validation: generic RPC worker retirement (2026-11-26)
+
+**Hypothesis:** A generic Rust RPC timeout or cancellation only stops waiting in TypeScript while the Rust worker's blocking task continues, so the operation can outlive its owner and overlap later work.
+
+**Setup:** On the isolated `codex/p10-02-rpc-timeout-worker-termination` worktree, build the Rust core with `CARGO_TARGET_DIR="$PWD/core/target" cargo build --locked --manifest-path core/Cargo.toml --bin harness-core`. Then run `cd cli && HOME=$(mktemp -d) node --import tsx --test test/rpc_worker_timeout.test.ts test/worker_stdin_epipe.test.ts`. The integration case uses a temporary FIFO to hold a real `read_file` RPC, observes the deadline, verifies the worker exits before a replacement handles a new request, then checks the new request's output.
+
+**Expected safe behavior:** Timed-out/cancelled worker is no longer used; pending sibling results are explicitly unknown; graceful shutdown is attempted; a bounded force-exit prevents a stuck process from remaining indefinitely; replacement starts only after old worker exit.
+
+**Observed:** `rpc_worker_timeout.test.ts` cases for unanswered RPC, non-command cancellation, unconfirmed command cancellation, bounded forced exit, and real Rust FIFO timeout/restart passed; `worker_stdin_epipe.test.ts` also passed in the focused combined run. `npm --prefix cli run build` passed. The Rust binary build passed. The initial unanswered-RPC test failed before the fix because the worker channel remained available after timeout. These are focused tests on an isolated local worktree, not hosted CI or a complete task-level deadline proof.
+
+**Classification:** PASS for the tested worker-retirement invariants; NOT TESTED for all provider/tool kinds, platform-specific process behavior beyond the current host, kernel-stuck I/O after forced process exit, or full session recovery after host restart. Source revision: branch based on `origin/release/v1.3.1`; record the resulting commit after publication.
+
+## 6. Follow-up validation: acceptance receipt identity (2026-11-26)
+
+**Hypothesis:** A passing worktree verifier can produce a durable receipt and audit export without enough information to bind the result to the candidate, verifier definition, runtime, or acceptance policy.
+
+**Setup:** On the isolated `codex/p10-03-acceptance-identity` worktree based on release merge `1c48520411d3ddff2dbe8f2bb33cc922394e5e7d`, run `npm --prefix cli run build`, build the Rust core with a worktree-local `CARGO_TARGET_DIR`, then run from `cli/`: `HOME=$(mktemp -d) TMPDIR=<isolated directory outside any Git worktree> node --import tsx --test test/p10_receipt_persistence.test.ts test/audit_export.test.ts`.
+
+**Expected safe behavior:** A receipt binds the source revision, candidate digest/id, verifier command/result and verifier-definition digest when available; identifies the Nexus build, Node runtime, platform and architecture; hashes acceptance policy inputs without copying raw policy or verifier source; states that independent approval is unavailable; and remains present in the existing durable state and audit bundle. Failed durable receipt writes remain non-success.
+
+**Observed:** The focused command passed 22/22 tests (1 receipt-persistence failure-injection test and 21 audit-export tests). The test confirms all identity fields, no verifier-source sentinel in the receipt, failure-closed acceptance, and identity retention through `recordCandidateAndReceipt` and audit export. An initial implementation placement was caught because completion cleared `changeBaseline` before receipt construction; moving the verifier-definition digest capture before that state clear made the assertion pass. TypeScript build, Rust core build, and `git diff --check` passed. Hosted checks are not yet complete.
+
+**Classification:** PASS for the tested local receipt creation/persistence/export behavior on this host; NOT TESTED for Windows identity formatting, old receipt migration across version upgrades, externally signed or immutable copies, or independent approval. Do not describe the local receipt as tamper-proof against the sole maintainer.
+
+## 7. Follow-up validation: process-crash execution and provider-request accounting (2026-11-27)
+
+**Source revision:** `91e9633cbaee9f6a9dca00cacf94f50e25c1b97c` (`release/v1.3.1`, after PRs #894 and #895).
+
+### Completed shell siblings
+
+**Hypothesis:** Killing Nexus while a side-effecting tool is in flight could replay an already completed sibling or repeat an effect whose result was not durably recorded.
+
+**Setup:** `cli/test/p10_process_crash_recovery.test.ts` starts a separate Nexus process against the local fake gateway and disposable workspace. The provider returns two ordered `run_command` calls: one completes and records a marker; the next writes a second marker and stays running. The test sends `SIGKILL` to Nexus and the owned shell process, then resumes the same task and checks the final markers and tool results. It also retains a single in-flight call case.
+
+**Expected safe behavior:** The completed sibling result remains recorded; the in-flight sibling is surfaced as unknown; neither marker is duplicated after resume.
+
+**Observed:** The focused test passed 2/2 on Node 24.11.1 with the worktree-local Rust core built. Required checks passed on PR #894; post-merge CI `45947491306` and CodeQL `45947491736` passed on `5509e1f59ccced4f4e470cdd2ba5006bd73dcd77`. No live inference was used.
+
+**Classification:** PASS for this ordered `run_command` process-crash case on the hosted platform and tested local runtime. NOT TESTED for host/power loss or arbitrary other tools and external side effects.
+
+### Provider response lost during process crash
+
+**Hypothesis:** A provider request received by the server but unanswered before process death could be resubmitted on resume, even after increasing the configured inference limit.
+
+**Setup:** `cli/test/p10_provider_crash_recovery.test.ts` runs a local fake HTTP gateway that records a chat request and deliberately leaves its response open. After the request arrives, the test kills Nexus, resumes the same durable task with a larger configured limit, and records the request count and resumed result. This uses no paid or live provider.
+
+**Expected safe behavior:** The original reservation remains charged, so resume does not submit a duplicate request. The provider's actual completion or billing remains unknown.
+
+**Observed:** The test passed 1/1 on Node 22.23.5 and Node 24.11.1; the CLI build and `git diff --check` passed. Required checks passed on PR #895; post-merge CI `45951101344` and CodeQL `45951101366` passed on `91e9633cbaee9f6a9dca00cacf94f50e25c1b97c`. The recovered result was `INFERENCE_SUBMISSION_BUDGET_EXHAUSTED`, and the fake gateway received exactly one request.
+
+**Classification:** PASS for preserving the saved submission limit and preventing a duplicate request when the one-call allowance is exhausted. The recovery API does not label the provider request `interrupted` or persist an explicit unknown-provider-outcome record. This does not prove that the provider completed the request, that it was billed once, or that a larger remaining budget would safely recover all provider paths. Those cases remain NOT TESTED.

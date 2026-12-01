@@ -36,7 +36,7 @@ test("candidate receipt persistence failure cannot yield verified acceptance", {
     stdio: "ignore",
   });
 
-  // Separate the mutation and completion calls so verification observes the completed write deterministically.
+  // Separate mutation from completion so verification observes the completed write deterministically.
   const gateway = await startGateway((n) => ({
     kind: "tools",
     calls: n === 1
@@ -78,12 +78,10 @@ test("candidate receipt persistence failure cannot yield verified acceptance", {
     const result = agent.getLastTurnResult();
     assert.equal(persistenceAttempted, true, "the completion path attempted to persist the candidate receipt");
     assert.equal(result?.persistence?.durable, false, "the injected durable write failure is reported");
+    assert.equal(result?.execution, "FAILED");
+    assert.equal(result?.reason, "PERSISTENCE_FAILED");
     assert.notEqual(result?.outcome, "VERIFIED", "a passing verifier without a durable receipt is not accepted as verified");
-    assert.equal(result?.execution, "FAILED", "mandatory receipt persistence failure fails the turn closed");
-    assert.equal(result?.reason, "PERSISTENCE_FAILED", "the turn names the mandatory persistence failure");
     assert.equal((agent as any).verifiedWorktreeCompletion, false, "the worktree cannot be marked complete without its durable receipt");
-    assert.equal(agent.getActiveValidationReceipt(), undefined, "an in-memory receipt cannot authorize a merge after its durable write failed");
-    assert.equal(agent.candidateTracker.getActiveReceipt(), null, "the candidate tracker must invalidate the unpersisted receipt");
     const identity = attemptedReceipt.evidence.acceptanceIdentity;
     assert.equal(identity.schemaVersion, 1);
     assert.equal(identity.sourceRevision, attemptedCandidateIdentity.rootBaseSha);
@@ -97,6 +95,8 @@ test("candidate receipt persistence failure cannot yield verified acceptance", {
     assert.equal(identity.runtime.platform, process.platform);
     assert.equal(identity.runtime.architecture, process.arch);
     assert.ok(!JSON.stringify(attemptedReceipt.evidence).includes("VERIFIER_CONFIG_SENTINEL"), "verifier source is represented by a digest, not copied into the receipt");
+    assert.equal(agent.getActiveValidationReceipt(), undefined, "an in-memory receipt cannot authorize a merge after its durable write failed");
+    assert.equal(agent.candidateTracker.getActiveReceipt(), null, "the candidate tracker must invalidate the unpersisted receipt");
     assert.equal(fs.readFileSync(path.join(repo, "math.js"), "utf8"), "exports.add = (a, b) => a - b;\n", "failed receipt persistence cannot auto-merge the candidate");
     assert.ok(agent.getActiveWorktree(), "the unverifiable candidate worktree is retained for recovery");
   } finally {
@@ -135,12 +135,12 @@ test("candidate receipt construction failure cannot yield verified acceptance", 
     stdio: "ignore",
   });
 
-  // Separate the mutation and completion calls so verification observes the completed write deterministically.
-  const gateway = await startGateway((n) => ({
+  const gateway = await startGateway(() => ({
     kind: "tools",
-    calls: n === 1
-      ? [{ name: "write_file", args: { path: "math.js", content: "exports.add = (a, b) => a + b;\n", overwrite: true } }]
-      : [{ name: "task_completed", args: { summary: "Implemented and verified addition." } }],
+    calls: [
+      { name: "write_file", args: { path: "math.js", content: "exports.add = (a, b) => a + b;\n", overwrite: true } },
+      { name: "task_completed", args: { summary: "Implemented and verified addition." } },
+    ],
   }));
   const oldHome = process.env.HOME;
   process.env.HOME = home;

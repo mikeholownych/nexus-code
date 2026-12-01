@@ -225,8 +225,10 @@ test("the host fixtures for the cgroup limit checks are reported (a skip below i
 test("a memory hog is OOM-killed inside its cgroup, reported as a memory-limit kill, and never exceeds its limit", { timeout: 60_000 }, async (t) => {
   const resources = await requireHost(t);
   if (!resources) return;
-  // `tail` of an endless line without a newline buffers all of it: unbounded anonymous memory.
-  const run = await launch(resources, "/usr/bin/tail", ["/dev/zero"], 30_000);
+  // Touch each page so the kernel charges resident memory to the payload cgroup. Streaming `/dev/zero` through
+  // `tail` can hit the supervisor's output cap before the memory controller is exercised.
+  const hog = "import time\nsize=256*1024*1024\nvalue=bytearray(size)\nfor offset in range(0,size,4096): value[offset]=1\ntime.sleep(30)\n";
+  const run = await launch(resources, "/usr/bin/python3", ["-c", hog], 30_000);
   note(t, "memory", run);
   const final = reportOf(run);
   assert.equal(final.limits["memory.max"], String(resources.memoryBytes), "the 64 MiB limit was read back from the kernel before the command ran");

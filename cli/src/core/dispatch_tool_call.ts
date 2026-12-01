@@ -3,6 +3,38 @@ import { type ExecutionReceipt } from "./spine.js";
 import { admitToolCall, afterToolCall, confirmToolCall, decideToolCall, executeToolCall, parseToolArguments } from "./tool_pipeline.js";
 import type { ConfirmHandler } from "./agent_support.js";
 
+async function denyByPermissionHook(agent: any, decision: any, call: ToolCall, actor: "agent" | "subagent", toolName: string, args: Record<string, any>): Promise<ExecutionReceipt | undefined> {
+  if (!("ask" in decision)) return undefined;
+  const permission = await agent.dispatchLifecycleEvent("permission-request", toolName, args, undefined, call.id);
+  if (permission.admitted) return undefined;
+  const error = `Error: permission-request hook denied ${toolName}: ${permission.reason ?? permission.denialReason ?? "denied"}`;
+  return {
+    invocationId: call.id,
+    taskId: agent.activeWorktree?.taskId || agent.currentTaskId,
+    actor,
+    executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
+    capabilityId: agent.capabilityRegistry.getByToolName(toolName)?.id || "unknown",
+    toolName,
+    targetResources: [],
+    success: false,
+    output: "",
+    error,
+    durationMs: 0,
+    candidateMutated: false,
+    status: "DENIED",
+    denialReason: permission.denialReason || "HOOK_DENIED",
+    timestamp: new Date().toISOString(),
+    simulated: Boolean(agent.config.dryRun),
+  };
+}
+
+async function resolveApproval(agent: any, decision: any, call: ToolCall, actor: "agent" | "subagent", toolName: string, args: Record<string, any>, recordReceipt: (receipt: ExecutionReceipt) => ExecutionReceipt): Promise<any> {
+  if ("receipt" in decision) return decision;
+  const denied = await denyByPermissionHook(agent, decision, call, actor, toolName, args);
+  if (denied) return { receipt: recordReceipt(denied), shouldExit: false };
+  return "ask" in decision ? confirmToolCall.call(agent, decision.ask) : decision;
+}
+
 export async function dispatchToolCallImpl(this: any, call: ToolCall,
     currentStep: number,
     actor: "agent" | "subagent" = "agent",
@@ -28,10 +60,7 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
   const decision = decideToolCall.call(this, {
     call, currentStep, actor, onConfirm, toolName, args, dispatch, subject, skillAttr, recordReceipt,
   });
-  if ("receipt" in decision) return decision;
-  const approval = "ask" in decision
-    ? await confirmToolCall.call(this, decision.ask)
-    : decision;
+  const approval = await resolveApproval(this, decision, call, actor, toolName, args, recordReceipt);
   if ("receipt" in approval) return approval;
   const state = approval.run;
   const { verificationAuthority, reissuesInterrupted } = state;

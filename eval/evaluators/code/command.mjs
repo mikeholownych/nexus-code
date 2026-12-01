@@ -10,6 +10,11 @@ const PRLIMIT = "/usr/bin/prlimit";
 const DEFAULT_MAX_FILE_BYTES = 1024 ** 3;
 
 function resolveCommand(command, cwd) {
+  if (command === "npm") {
+    for (const candidate of [path.resolve(path.dirname(process.execPath), "../lib/node_modules/npm"), "/usr/share/nodejs/npm"]) {
+      try { if (fs.statSync(candidate).isDirectory()) return { sandboxPath: "/runner/bin/npm" }; } catch {}
+    }
+  }
   if (path.isAbsolute(command)) return { hostPath: fs.realpathSync(command) };
   if (command.includes(path.sep)) {
     // A relative command is part of the candidate tree: it must stay there after `..` and symlinks resolve.

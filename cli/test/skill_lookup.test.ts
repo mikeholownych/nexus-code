@@ -15,10 +15,10 @@ import { startGateway, makeRepo, Reply } from "./helpers/fixtures.js";
 
 let home = "";
 const saved = { HOME: process.env.HOME, XDG: process.env.XDG_CONFIG_HOME, STATE: process.env.NEXUS_STATE_DIR };
-const writeSkill = (root: string, name: string, description: string) => {
+const writeSkill = (root: string, name: string, description: string, trigger?: string) => {
   const dir = path.join(root, name);
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\nBODY-OF-${name}\n`);
+  fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n${trigger === undefined ? "" : `trigger: ${trigger}\n`}---\nBODY-OF-${name}\n`);
 };
 before(() => {
   home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-skill-inject-home-"));
@@ -81,6 +81,50 @@ describe("activate_skill lookup", () => {
       assert.doesNotMatch(out, /Available skills:/);
       assert.ok(out.length < 3_000);
     });
+  });
+
+  test("declared skill triggers add only a matching description to the request", { timeout: 60_000 }, async () => {
+    const root = path.join(home, ".agents", "skills");
+    const description = "Review Terraform plans for unsafe destructive infrastructure changes.";
+    const dir = path.join(root, "terraform-plan-review");
+    writeSkill(root, "terraform-plan-review", description, "terraform plan");
+    try {
+      await withAgent(done, async (agent, gw) => {
+        await agent.runTurn("Review terraform drift in this repository.");
+        const sent = JSON.stringify(gw.requests[0]?.messages ?? []);
+        assert.doesNotMatch(sent, /terraform-plan-review|Review Terraform plans for unsafe destructive/);
+        assert.doesNotMatch(sent, /BODY-OF-terraform-plan-review/);
+      });
+
+      await withAgent(done, async (agent, gw) => {
+        await agent.runTurn("Review this Terraform plan for the infrastructure change.");
+        const sent = JSON.stringify(gw.requests[0]?.messages ?? []);
+        assert.match(sent, /terraform-plan-review/);
+        assert.match(sent, /Review Terraform plans for unsafe destructive infrastructure changes/);
+        assert.doesNotMatch(sent, /BODY-OF-terraform-plan-review/);
+      });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a malformed declared trigger fails closed instead of making a skill always-on", () => {
+    const root = path.join(home, ".agents", "skills");
+    const repo = makeRepo();
+    const emptyDir = path.join(root, "empty-trigger");
+    const longDir = path.join(root, "long-trigger");
+    writeSkill(root, "empty-trigger", "A skill with an empty trigger must stay unavailable.", "");
+    writeSkill(root, "long-trigger", "A skill with an oversized trigger must stay unavailable.", "x".repeat(257));
+    try {
+      const manager = new SkillManager(repo);
+      assert.equal(manager.getSkill("empty-trigger"), null);
+      assert.equal(manager.getSkill("long-trigger"), null);
+      assert.doesNotMatch(manager.getPromptSection(1_000_000), /empty-trigger|long-trigger/);
+    } finally {
+      fs.rmSync(emptyDir, { recursive: true, force: true });
+      fs.rmSync(longDir, { recursive: true, force: true });
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
   });
 
   test("an exact name still activates, and a query nothing matches says so without listing every skill", { timeout: 60_000 }, async () => {

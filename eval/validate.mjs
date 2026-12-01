@@ -204,6 +204,7 @@ export function runtimeCorpusOverlapProblem(runtimePaths, runtimeRoots, tasksDir
   const hostSources = [
     ...mountSources.systemDirectories,
     ...mountSources.systemFiles,
+    ...mountSources.nodeBuiltinFiles,
     ...mountSources.systemEtcDirectories,
     ...mountSources.toolchainDirectories,
     ...Object.values(mountSources.runtimeSources).flatMap((value) => Array.isArray(value) ? value : value === null ? [] : [value]),

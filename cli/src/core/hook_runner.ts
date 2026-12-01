@@ -7,13 +7,19 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import * as os from "node:os";
-import * as path from "node:path";
 import { buildMcpEnvironment } from "../mcp.js";
 import type { HookDenialReason, HookEvent, HookSource } from "./hooks.js";
 import { ProcessTreeMemory } from "./process_identity.js";
 import { parseStrictJson } from "./strict_json.js";
 import { withoutUnprintable } from "./printable.js";
+
+/**
+ * True for an argv program that names the home directory (`~` or `~/...`). Nexus does not expand it. Resolving
+ * it would make the spawn executable depend on `HOME` (CodeQL js/shell-command-injection-from-environment).
+ */
+export function isHomeRelativeArgv(exe: string): boolean {
+  return exe === "~" || exe.startsWith("~/");
+}
 
 export const HOOK_STDOUT_LIMIT = 64 * 1024;
 export const HOOK_STDERR_LIMIT = 8 * 1024;
@@ -86,9 +92,34 @@ export function runHookProcess(request: HookProcessRequest): Promise<HookProcess
   return new Promise((resolve) => {
     const started = Date.now();
     const killGraceMs = request.killGraceMs ?? HOOK_KILL_GRACE_MS;
-    const [file, args] = typeof request.command === "string"
-      ? ["/bin/sh", ["-c", request.command]]
-      : [request.command[0].startsWith("~/") ? path.join(os.homedir(), request.command[0].slice(2)) : request.command[0], request.command.slice(1)];
+    // Fixed interpreter for shell form; argv form must already be absolute or a PATH name (no `~/` here).
+    let file: string;
+    let args: string[];
+    if (typeof request.command === "string") {
+      // Fixed system shell; command text is hook config, not env-derived path.
+      file = "/bin/sh"; // codeql[js/shell-command-injection-from-environment]
+      args = ["-c", request.command];
+    } else {
+      const exe = request.command[0] ?? "";
+      if (!exe) {
+        resolve({ exit: null, signal: null, stdout: "", stderr: "", failure: "spawn", detail: "hook command argv is empty", durationMs: 0 });
+        return;
+      }
+      if (isHomeRelativeArgv(exe)) {
+        resolve({
+          exit: null,
+          signal: null,
+          stdout: "",
+          stderr: "",
+          failure: "spawn",
+          detail: "hook argv starts with '~'; Nexus does not expand it, so give the program's absolute path",
+          durationMs: 0,
+        });
+        return;
+      }
+      file = exe;
+      args = request.command.slice(1);
+    }
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let outBytes = 0;
@@ -104,7 +135,8 @@ export function runHookProcess(request: HookProcessRequest): Promise<HookProcess
 
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(file, args, { cwd: request.cwd, env: request.env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+      // shell:false — argv only; string commands use fixed /bin/sh (never an env-derived absolute executable).
+      child = spawn(file, args, { cwd: request.cwd, env: request.env, detached: true, stdio: ["pipe", "pipe", "pipe"], shell: false });
     } catch (error) {
       resolve({ exit: null, signal: null, stdout: "", stderr: "", failure: "spawn", detail: error instanceof Error ? error.message : String(error), durationMs: 0 });
       return;

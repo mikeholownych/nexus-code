@@ -476,7 +476,7 @@ describe("Agent local tracing", () => {
       const retained = { role: "user", content: "retained summary message" };
       const activeRoot = (agent as any).safeStartTraceSpan("nexus.agent.turn", { "nexus.task.id": agent.getTaskId() });
       (agent as any).activeTraceSpanId = activeRoot.spanId;
-      (agent as any).commitCompaction([system, original], [system, retained], {
+      await (agent as any).commitCompaction([system, original], [system, retained], {
         trigger: "auto", step: 2, beforeTokens: 900, afterTokens: 300, pressureOnly: true, summary: "compaction-summary-payload-marker",
       });
       (agent as any).safeEndTraceSpan(activeRoot, "ok");

@@ -111,6 +111,7 @@ export const ROLE_PROFILES: Record<AgentRole, RoleProfile> = {
  */
 export const READ_ONLY_ROLES: ReadonlySet<AgentRole> = new Set<AgentRole>([
   "researcher",
+  "architect",
   "reviewer",
   ...(Object.values(SPECIALIST_CONTRACTS).filter((c) => c.readOnly).map((c) => c.role)),
 ]);

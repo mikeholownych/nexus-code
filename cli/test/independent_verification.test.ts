@@ -22,7 +22,7 @@ import {
 } from "../src/core/independent_check.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { startGateway, Reply } from "./helpers/fixtures.js";
-import { discoverWorkspaceTestFiles, isWorkspaceTestSupportFile, MAX_TEST_BYTES, MAX_TEST_FILES } from "../src/tester.js";
+import { discoverWorkspaceTestFiles, isVerifierDeliverableBound, isWorkspaceTestSupportFile, MAX_TEST_BYTES, MAX_TEST_FILES } from "../src/tester.js";
 import { testSnapshotDigest } from "../src/core/spine_handlers.js";
 
 const quiet = (agent: AutonomousAgent): AutonomousAgent => {
@@ -98,6 +98,117 @@ test("verification refuses incomplete bounded test discovery", () => {
     fs.rmSync(manyRoot, { recursive: true, force: true });
     fs.rmSync(linkRoot, { recursive: true, force: true });
     fs.rmSync(testFileLinkRoot, { recursive: true, force: true });
+  }
+});
+
+test("a pre-existing Node test that reads an operator-declared JSON deliverable binds that deliverable", () => {
+  const root = repo({
+    "result.json": '{"status":"pass"}\n',
+    "Makefile": ".PHONY: test\ntest:\n\tnode --test test/result.test.cjs\n",
+    "test/result.test.cjs": [
+      'const test = require("node:test");',
+      'const assert = require("node:assert/strict");',
+      'const { readFileSync } = require("node:fs");',
+      'test("result artifact has the required exact content", () => {',
+      '  assert.equal(readFileSync("result.json", "utf8"), \'{"status":"pass"}\\n\');',
+      '});',
+    ].join("\n") + "\n",
+  });
+  try {
+    const baselineTests = snapshotTests(root);
+    assert.ok(baselineTests);
+    assert.equal(isVerifierDeliverableBound(
+      root,
+      [path.join(root, "result.json")],
+      "make test",
+      "ℹ tests 1\nℹ pass 1\nℹ fail 0",
+      new Set(["result.json"]),
+      baselineTests,
+    ), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a comment mentioning readFileSync cannot bind an operator-declared JSON deliverable", () => {
+  const root = repo({
+    "result.json": '{"status":"pass"}\n',
+    "Makefile": ".PHONY: test\ntest:\n\tnode --test test/result.test.cjs\n",
+    "test/result.test.cjs": [
+      'const test = require("node:test");',
+      'const { readFileSync } = require("node:fs");',
+      '// readFileSync("result.json")',
+      'const example = "readFileSync(result.json)";',
+      'function unused() { readFileSync("result.json"); }',
+      'test("unrelated", () => {});',
+    ].join("\n") + "\n",
+  });
+  try {
+    const baselineTests = snapshotTests(root);
+    assert.ok(baselineTests);
+    assert.equal(isVerifierDeliverableBound(
+      root,
+      [path.join(root, "result.json")],
+      "make test",
+      "ℹ tests 1\nℹ pass 1\nℹ fail 0",
+      new Set(["result.json"]),
+      baselineTests,
+    ), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an ESM Node test can bind a JSON deliverable read through node:fs", () => {
+  const root = repo({
+    "result.json": '{"status":"pass"}\n',
+    "Makefile": ".PHONY: test\ntest:\n\tnode --test test/result.test.mjs\n",
+    "test/result.test.mjs": [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { readFileSync } from "node:fs";',
+      'test("result artifact is present", () => { assert.ok(readFileSync("result.json", "utf8")); });',
+    ].join("\n") + "\n",
+  });
+  try {
+    const baselineTests = snapshotTests(root);
+    assert.ok(baselineTests);
+    assert.equal(isVerifierDeliverableBound(
+      root,
+      [path.join(root, "result.json")],
+      "make test",
+      "ℹ tests 1\nℹ pass 1\nℹ fail 0",
+      new Set(["result.json"]),
+      baselineTests,
+    ), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("reading declared JavaScript source as data does not bind it", () => {
+  const root = repo({
+    "src/product.js": "exports.value = 1;\n",
+    "Makefile": ".PHONY: test\ntest:\n\tnode --test test/product.test.cjs\n",
+    "test/product.test.cjs": [
+      'const test = require("node:test");',
+      'const { readFileSync } = require("node:fs");',
+      'test("source text is readable", () => { readFileSync("src/product.js", "utf8"); });',
+    ].join("\n") + "\n",
+  });
+  try {
+    const baselineTests = snapshotTests(root);
+    assert.ok(baselineTests);
+    assert.equal(isVerifierDeliverableBound(
+      root,
+      [path.join(root, "src/product.js")],
+      "make test",
+      "ℹ tests 1\nℹ pass 1\nℹ fail 0",
+      new Set(["src/product.js"]),
+      baselineTests,
+    ), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

@@ -7,7 +7,9 @@ import { SlashContext, SlashHandler, SlashOutcome, reply } from "./catalog.js";
 import { recall } from "./session_commands.js";
 import { executeBatchCommand } from "../batch_command.js";
 import { executeGoalCommand } from "../goal_command.js";
+import { executeKnowledgeSuggestionCommand } from "../knowledge_command.js";
 import { executeLoopCommand } from "../loop_command.js";
+import { executeHarnessSlashCommand } from "../harness_command.js";
 
 const IMAGE_PROMPT = "Please analyze this image, describe its contents, and provide relevant technical solutions.";
 const ROLES: string[] = TEAM_TARGET_ROLES;
@@ -49,18 +51,25 @@ function plan({ host, args }: SlashContext): SlashOutcome {
   }
 }
 
-function knowledge({ host, args }: SlashContext): SlashOutcome {
+async function knowledge({ host, args, signal }: SlashContext): Promise<SlashOutcome> {
+  const config = host.app.getConfig();
+  const suggested = await executeKnowledgeSuggestionCommand(args, {
+    ...config,
+    readOnly: config.readOnly || host.mode() === "read-only",
+  }, { signal });
+  if (suggested) return reply("knowledge", suggested.output, suggested.success);
   const graph = host.app.getAgent().getKnowledgeGraph();
   const [sub, key, ...value] = args.trim().split(/\s+/).filter(Boolean);
   const action = sub?.toLowerCase();
   if (action === "set" && key) {
     const entry = graph.set(key, value.join(" "), "rule");
-    return reply("knowledge", `Saved [${entry.category}] ${entry.key}`);
+    const retention = entry.retention.policy === "expires_at" ? `expires ${entry.retention.expiresAt}` : "until deleted";
+    return reply("knowledge", `Saved [${entry.category}] ${entry.key} · ${entry.scope} · ${entry.validationStatus} · ${retention}. This memory is not verified evidence.`);
   }
   if (action === "delete" && key) return graph.delete(key) ? reply("knowledge", `Deleted ${key}`) : reply("knowledge", `Not found: ${key}`, false);
   const entries = graph.list();
   return entries.length
-    ? reply("knowledge", entries.map((e) => `• [${e.category}] ${e.key}: ${e.value}`).join("\n"))
+    ? reply("knowledge", entries.map((e) => `• [${e.category}] ${e.key}: ${e.value} (${e.validationStatus}; ${e.retention.policy === "expires_at" ? `expires ${e.retention.expiresAt}` : "until deleted"})`).join("\n"))
     : reply("knowledge", "No knowledge entries. Add one with /knowledge set <key> <rule>.");
 }
 
@@ -269,6 +278,37 @@ async function loop({ host, args, signal }: SlashContext): Promise<SlashOutcome>
   return reply("loop", [...log, ...(log.length ? [""] : []), result.output].join("\n"), result.success);
 }
 
+const advisor: SlashHandler = async ({ host, args, signal }) => {
+  const { executeQualityCommand } = await import("../quality_command.js");
+  const result = await executeQualityCommand("advisor", args, host.app.getConfig(), signal);
+  return reply("advisor", result.output, result.success);
+};
+
+const simplify: SlashHandler = async ({ host, args, signal }) => {
+  const { executeQualityCommand } = await import("../quality_command.js");
+  const result = await executeQualityCommand("simplify", args, host.app.getConfig(), signal);
+  return reply("simplify", result.output, result.success);
+};
+
+const btw: SlashHandler = async ({ host, args, signal }) => {
+  const config = { ...host.app.getConfig() };
+  const { executeSideQuestion } = await import("../side_question.js");
+  const result = await executeSideQuestion(args, config, signal);
+  return reply("btw", result.output, result.success);
+};
+
+const poll: SlashHandler = async ({ host, args, signal }) => {
+  const { executePollCommand } = await import("../poll_command.js");
+  const config = host.app.getConfig();
+  const result = await executePollCommand(args, { ...config, readOnly: config.readOnly || host.mode() === "read-only" }, signal);
+  return reply("poll", result.output, result.success);
+};
+
+async function harness({ host, args, signal }: SlashContext): Promise<SlashOutcome> {
+  const result = await executeHarnessSlashCommand(args, host.app.getConfig(), signal);
+  return reply("harness", result.output, result.success);
+}
+
 async function recover({ host, args }: SlashContext): Promise<SlashOutcome> {
   const result = await host.app.executeSlashCommand("recover", args);
   return reply("recover", result.output, result.success);
@@ -298,6 +338,11 @@ export const EXTENSION_HANDLERS: Record<string, SlashHandler> = {
   batch,
   goal,
   loop,
+  advisor,
+  simplify,
+  btw,
+  poll,
+  harness,
   recover,
   "!": bang,
 };

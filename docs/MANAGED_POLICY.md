@@ -32,6 +32,7 @@ managed tiers.
 | `mcp.allow` | yes | A configured server is checked before it is started: one that no entry admits is not started, in `nexus mcp`, in a session and for `/mcp add` (which then saves nothing). See "MCP servers and plugins" below. |
 | `mcp.disable_workspace` | yes | A server configured by a file of the workspace is not started, whether or not the workspace is trusted and whatever `mcp.allow` says. |
 | `plugins.allow` | yes | A plugin file is checked before it is imported (its code does not run): one that no entry admits is not imported. |
+| `plugins.permission_allow` | yes | A local or Git plugin install is refused if its manifest requests any permission kind outside this managed allowlist. This key requires `schema_version = 2`. |
 | `plugins.disable_workspace` | yes | A plugin file of the workspace is not imported, whether or not the workspace is trusted and whatever `plugins.allow` says. |
 | `workspace.disable_env_trust` | yes | `NEXUS_TRUST_WORKSPACE=1` grants no trust and applies no project relaxation; a notice says so. |
 
@@ -163,14 +164,30 @@ Result: only `github`. An allowlist entry survives only when every tier that set
 `jira` is not in the system list, and the system's `command:` entry is not in the user list. A user file cannot add
 a server to the system's list; it can only take servers away.
 
+### Plugin package permissions (policy schema 2)
+
+A managed tier can restrict which capabilities a plugin manifest may declare at install. The system and user lists are
+intersected; a package is refused if it asks for any kind outside the effective list.
+
+```toml
+schema_version = 2
+
+[plugins]
+permission_allow = ["hooks", "skills"]
+```
+
+This admits packages that request hooks, skills, or both. It refuses a package that also requests `mcp`, `tools`, or
+`verifiers`. The allowlist controls package installation; `plugins.allow` separately controls which plugin files may be
+imported. Policy schema 1 files remain valid, but cannot use `permission_allow`.
+
 ## Keys
 
-`schema_version = 1` is required as a root key in both managed files. Everything else is optional. Unknown tables and
-unknown keys are errors.
+`schema_version` is required as a root key in both managed files. This build reads policy schema versions 1 and 2.
+Everything else is optional. Unknown tables and unknown keys are errors. `plugins.permission_allow` was added in version 2.
 
 | Key | Type | Merge | Meaning |
 |---|---|---|---|
-| `schema_version` | whole number | none | The version of the format. This build supports `1`. |
+| `schema_version` | whole number | none | The version of the format. This build supports `1` and `2`. |
 | `approval.strict` | boolean | OR | Shorthand for the next three together. |
 | `approval.disable_auto` | boolean | OR | Approval mode `auto` is unavailable, whatever asks for it (`--mode auto`, `NEXUS_APPROVAL_MODE=auto`, `/mode auto`, an "always" answer). |
 | `approval.disable_yes` | boolean | OR | `-y` / `--yes` is unavailable. |
@@ -190,6 +207,8 @@ unknown keys are errors.
 | `mcp.allow` | allowlist | intersection | The only MCP servers that may start. An entry is a server name, `"command:/absolute/path"` or `"url:https://origin"`. |
 | `mcp.disable_workspace` | boolean | OR | MCP servers configured by the workspace are not started. |
 | `plugins.allow` | allowlist | intersection | The only plugin files that may be imported. An entry is `"sha256:<64 hex digits>"` or `"file:/absolute/path"`. |
+| `plugins.permission_allow` | allowlist | intersection | The package permission kinds an install may request: `"hooks"`, `"skills"`, `"verifiers"`, `"mcp"` or `"tools"`. Added in version 2; absent means unrestricted. |
+| `plugins.permission_allow` | allowlist | intersection | The plugin capability kinds an install may request: `"hooks"`, `"skills"`, `"verifiers"`, `"mcp"` or `"tools"`. Added in policy schema version 2; absent means unrestricted. |
 | `plugins.disable_workspace` | boolean | OR | Plugins from the workspace are not imported. |
 | `workspace.disable_env_trust` | boolean | OR | `NEXUS_TRUST_WORKSPACE` is ignored. |
 
@@ -213,7 +232,7 @@ A complete example:
 
 ```toml
 # Fleet policy, engineering laptops.
-schema_version = 1
+schema_version = 2
 
 [approval]
 strict = true
@@ -256,15 +275,16 @@ disable_workspace = true
 
 [plugins]
 allow = ["sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
+permission_allow = ["hooks", "skills", "verifiers"]
 disable_workspace = true
 
 [workspace]
 disable_env_trust = true
 ```
 
-A JSON Schema of the same data (each table an object) is published as `docs/protocol/policy-v1.schema.json` for an
-editor or a linter. It describes shape only and is looser than Nexus's own validator: it does not reject unknown
-keys, and it does not check the form of list items.
+JSON Schemas of the same data (each table an object) are published as `docs/protocol/policy-v1.schema.json` and
+`docs/protocol/policy-v2.schema.json` for an editor or a linter. They describe shape only and are looser than Nexus's
+own validator: they do not reject unknown keys, and they do not check the form of list items.
 
 ## The file format
 

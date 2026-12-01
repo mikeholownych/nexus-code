@@ -291,7 +291,7 @@ test("test: an allow is shown as ignored, an unapproved project hook is not run,
   assert.equal(fs.existsSync(marker), false, "the repository's program was not started");
   assert.match(unapproved.out, /are not approved; review them and run `nexus hooks approve` in a terminal/);
 
-  for (const args of [["test", "session-start", "--tool", "x"], ["test", "pre-tool", "--tool", "x", "--input", "not json"], ["test", "pre-tool", "--tool", "x", "--input", "[1]"]]) {
+  for (const args of [["test", "unknown-event", "--tool", "x"], ["test", "pre-tool", "--tool", "x", "--input", "not json"], ["test", "pre-tool", "--tool", "x", "--input", "[1]"]]) {
     const refused = await nexusHooks([...args, "-w", workspace]);
     assert.equal(refused.exitCode, 1, args.join(" "));
   }
@@ -396,17 +396,23 @@ test("an interpreter is taken only from a trusted directory, never from the work
   workspaceScript("g.sh");
   // Files in the workspace that carry interpreter names.
   for (const name of ["bash", "python3.99", "bin/bash", "bin/python3.99"]) workspaceScript(name, "exit 0");
-  const lookup = (name: string, searchPath: string) => trustedProgram(name, workspace, { searchPath });
-  const NOT_FOUND = /was not found in a trusted directory of PATH/;
+  const lookup = (name: string) => trustedProgram(name, workspace);
+  const NOT_FOUND = /was not found in a trusted system or operator-configured directory/;
   const paths = ["/usr/bin::/bin", ".:/usr/bin", "/usr/bin:.", "bin:/usr/bin", `${workspace}:/usr/bin`, `${workspace}/bin:/usr/bin`, `/usr/bin:${workspace}/bin`, ":", "", "/proc/self/cwd:/usr/bin", `/usr/bin/../..${workspace}/bin`];
-  for (const searchPath of paths) {
+  const originalPath = process.env.PATH;
+  try {
+  for (const pathValue of paths) {
+    process.env.PATH = pathValue;
     // A name only the workspace has is not found, whatever PATH says.
-    const missing = lookup("python3.99", searchPath);
-    assert.match((missing as any).problem ?? "", NOT_FOUND, searchPath);
+    const missing = lookup("python3.99");
+    assert.match((missing as any).problem ?? "", NOT_FOUND, pathValue);
     // A name the system has resolves to the system's, in a trusted directory.
-    const found = lookup("bash", searchPath) as { path: string };
-    assert.ok(found.path && path.isAbsolute(found.path) && !fs.realpathSync(found.path).startsWith(workspace), `${searchPath}: ${JSON.stringify(found)}`);
-    assert.ok(["/usr/local/bin", "/usr/bin", "/bin"].includes(path.dirname(found.path)), `${searchPath}: ${found.path}`);
+    const found = lookup("bash") as { path: string };
+    assert.ok(found.path && path.isAbsolute(found.path) && !fs.realpathSync(found.path).startsWith(workspace), `${pathValue}: ${JSON.stringify(found)}`);
+    assert.ok(["/usr/local/bin", "/usr/bin", "/bin"].includes(path.dirname(found.path)), `${pathValue}: ${found.path}`);
+  }
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH; else process.env.PATH = originalPath;
   }
 
   // The same through the command of a project hook, with the process's own PATH hostile.
@@ -416,7 +422,7 @@ test("an interpreter is taken only from a trusted directory, never from the work
     projectHooks(guard(["python3.99", "g.sh"]));
     const missing = (await listJson()).sources[1];
     assert.equal(missing.status, "invalid");
-    assert.match(missing.problem, /python3\.99 was not found in a trusted directory of PATH \(one that belongs to root or to you, that others cannot write, and that is not the workspace, the current directory, a temporary directory, \/proc or \/dev\)/);
+    assert.match(missing.problem, /python3\.99 was not found in a trusted system or operator-configured directory \(one that belongs to root or to you, that others cannot write, and that is not the workspace, a temporary directory, \/proc or \/dev\)/);
     projectHooks(guard(["bash", "g.sh"]));
     assert.equal((await listJson()).sources[1].status, "not_approved", "the system's bash is found past the hostile entries");
   } finally {
@@ -432,13 +438,83 @@ test("an interpreter is taken only from a trusted directory, never from the work
       projectHooks(guard([program, "g.sh"]));
       const listing = (await listJson()).sources[1];
       assert.equal(listing.status, "invalid", program);
-      assert.match(listing.problem, /is not a program in a trusted directory \(one that belongs to root or to you, that others cannot write, and that is not the workspace, a temporary directory, \/proc or \/dev\)/, program);
+      assert.match(listing.problem, /is not a program in a trusted system or operator-configured directory \(one that belongs to root or to you, that others cannot write, and that is not the workspace, a temporary directory, \/proc or \/dev\)/, program);
     }
     projectHooks(guard(["/bin/sh", "g.sh"]));
     assert.equal((await listJson()).sources[1].status, "not_approved");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.rmSync(shm, { recursive: true, force: true });
+  }
+});
+
+test("project interpreter lookup ignores inherited PATH and accepts only the operator's configured directories", () => {
+  const dir = path.join(scripts, "operator-interpreters");
+  fs.mkdirSync(dir, { mode: 0o755 });
+  fs.chmodSync(dir, 0o755);
+  const name = `nexus-test-interpreter-${process.pid}`;
+  const executable = path.join(dir, name);
+  fs.copyFileSync("/bin/sh", executable);
+  fs.chmodSync(executable, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = dir;
+  try {
+    const inheritedOnly = trustedProgram(name, workspace, { untrustedRoots: ["/proc"] });
+    assert.ok("problem" in inheritedOnly, "PATH alone must not authorize a program directory");
+    assert.match(inheritedOnly.problem, /was not found in a trusted system or operator-configured directory/);
+    const absoluteUnconfigured = trustedProgram(path.join(dir, name), workspace);
+    assert.ok("problem" in absoluteUnconfigured, "an absolute interpreter path also needs an allowed directory");
+    assert.match(absoluteUnconfigured.problem, /is not a program in a trusted system or operator-configured directory/);
+
+    const configured = trustedProgram(name, workspace, { operatorDirs: [dir], untrustedRoots: ["/proc"] });
+    assert.deepEqual(configured, { path: executable }, "the explicit operator directory is checked and resolved");
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+  }
+});
+
+test("only the operator hooks file can authorize an additional project-hook interpreter directory", async () => {
+  const dir = path.join(CLI_DIR, `.test-hook-interpreters-${process.pid}`);
+  fs.mkdirSync(dir, { mode: 0o755 });
+  fs.chmodSync(dir, 0o755);
+  const name = "python3.99";
+  fs.copyFileSync("/bin/sh", path.join(dir, name));
+  fs.chmodSync(path.join(dir, name), 0o755);
+  workspaceScript("guard.sh");
+  try {
+    operatorHooks({ version: 1, hooks: {} });
+    projectHooks({ ...guard([name, "guard.sh"]), trusted_program_dirs: [dir] });
+    let project = (await listJson()).sources[1];
+    assert.equal(project.status, "invalid", "a project file cannot add trusted interpreter locations");
+    assert.match(project.problem, /was not found in a trusted system or operator-configured directory/);
+
+    operatorHooks({ version: 1, hooks: {}, trusted_program_dirs: [dir] });
+    assert.deepEqual(trustedProgram(name, workspace, { operatorDirs: [dir] }), { path: path.join(dir, name) });
+    project = (await listJson()).sources[1];
+    assert.equal(project.status, "not_approved", project.problem ?? "the operator's trusted directory validates the project hook");
+    const approved = await nexusHooks(["approve", "-w", workspace], true);
+    assert.equal(approved.exitCode, 0, approved.out);
+    const executed = await nexusHooks(["test", "pre-tool", "--tool", "run_command", "-w", workspace, "--json"]);
+    assert.equal(executed.exitCode, 0, executed.out);
+    assert.match(executed.out, /"exit":\s*0/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("trusted_program_dirs rejects relative, duplicate, non-string, and excessive entries", async () => {
+  const invalid: unknown[][] = [
+    ["relative/bin"],
+    ["/usr/bin", "/usr/bin"],
+    ["/usr/bin", 42],
+    Array.from({ length: 33 }, (_, index) => `/opt/interpreters/${index}`),
+  ];
+  for (const trusted_program_dirs of invalid) {
+    operatorHooks({ version: 1, hooks: {}, trusted_program_dirs });
+    const result = await nexusHooks(["list", "-w", workspace, "--json"]);
+    assert.equal(result.exitCode, 1, JSON.stringify(trusted_program_dirs));
+    const listing = JSON.parse(result.out);
+    assert.equal(listing.sources[0].status, "invalid", JSON.stringify(trusted_program_dirs));
   }
 });
 
@@ -449,49 +525,49 @@ test("a trusted directory belongs to root or the user and is closed to others, a
   fs.chmodSync(dir, 0o755);
   fs.copyFileSync("/bin/sh", path.join(dir, "sh"));
   fs.chmodSync(path.join(dir, "sh"), 0o755);
-  const lookup = (name = "sh") => trustedProgram(name, workspace, { searchPath: dir, untrustedRoots: ["/proc"] }) as { path?: string; problem?: string };
-  const absolute = () => trustedProgram(path.join(dir, "sh"), workspace, { untrustedRoots: ["/proc"] }) as { path?: string; problem?: string };
+  const lookup = (name = "sh") => trustedProgram(name, workspace, { operatorDirs: [dir], untrustedRoots: ["/proc"] }) as { path?: string; problem?: string };
+  const absolute = () => trustedProgram(path.join(dir, "sh"), workspace, { operatorDirs: [dir], untrustedRoots: ["/proc"] }) as { path?: string; problem?: string };
   assert.equal(lookup().path, path.join(fs.realpathSync(dir), "sh"), "the fixture: a closed directory of the user is trusted");
   assert.equal(absolute().path, path.join(fs.realpathSync(dir), "sh"));
   const fallback = lookup("sh").path;
-  // A relative PATH entry is never used, even one that (from this process's directory) leads to a trusted directory:
+  // A relative operator entry is never used, even one that (from this process's directory) leads to a trusted directory:
   // for the hook it would mean a directory of the workspace.
   fs.copyFileSync("/bin/sh", path.join(dir, "python3.99"));
-  const byAbsolute = trustedProgram("python3.99", workspace, { searchPath: dir, untrustedRoots: ["/proc"] }) as { path?: string };
+  const byAbsolute = trustedProgram("python3.99", workspace, { operatorDirs: [dir], untrustedRoots: ["/proc"] }) as { path?: string };
   assert.equal(byAbsolute.path, path.join(fs.realpathSync(dir), "python3.99"), "the fixture: found by the absolute entry");
-  const byRelative = trustedProgram("python3.99", workspace, { searchPath: path.relative(process.cwd(), dir), untrustedRoots: ["/proc"] }) as { problem?: string };
-  assert.match(byRelative.problem ?? "", /was not found in a trusted directory of PATH/);
+  const byRelative = trustedProgram("python3.99", workspace, { operatorDirs: [path.relative(process.cwd(), dir)], untrustedRoots: ["/proc"] }) as { problem?: string };
+  assert.match(byRelative.problem ?? "", /was not found in a trusted system or operator-configured directory/);
   fs.rmSync(path.join(dir, "python3.99"));
 
   for (const mode of [0o775, 0o757, 0o777]) {
     fs.chmodSync(dir, mode);
     assert.notEqual(lookup().path, fallback, `a directory of mode ${mode.toString(8)} is skipped`);
-    assert.match(absolute().problem ?? "", /is not a program in a trusted directory/, mode.toString(8));
+    assert.match(absolute().problem ?? "", /is not a program in a trusted system or operator-configured directory/, mode.toString(8));
   }
   fs.chmodSync(dir, 0o755);
   for (const mode of [0o775, 0o757]) {
     fs.chmodSync(path.join(dir, "sh"), mode);
-    assert.match(absolute().problem ?? "", /is not a program in a trusted directory/, `a program of mode ${mode.toString(8)}`);
+    assert.match(absolute().problem ?? "", /is not a program in a trusted system or operator-configured directory/, `a program of mode ${mode.toString(8)}`);
   }
   fs.chmodSync(path.join(dir, "sh"), 0o644);
-  assert.match(absolute().problem ?? "", /is not a program in a trusted directory/, "not executable");
+  assert.match(absolute().problem ?? "", /is not a program in a trusted system or operator-configured directory/, "not executable");
 
   // A link in a trusted directory to a file in the workspace, or in a directory others can write.
   const planted = workspaceScript("planted", "exit 0");
   fs.rmSync(path.join(dir, "sh"));
   fs.symlinkSync(planted, path.join(dir, "sh"));
-  assert.match(absolute().problem ?? "", /is not a program in a trusted directory/);
+  assert.match(absolute().problem ?? "", /is not a program in a trusted system or operator-configured directory/);
   const open = path.join(scripts, "open");
   fs.mkdirSync(open);
   fs.chmodSync(open, 0o777);
   fs.copyFileSync("/bin/sh", path.join(open, "sh"));
   fs.rmSync(path.join(dir, "sh"));
   fs.symlinkSync(path.join(open, "sh"), path.join(dir, "sh"));
-  assert.match(absolute().problem ?? "", /is not a program in a trusted directory/);
+  assert.match(absolute().problem ?? "", /is not a program in a trusted system or operator-configured directory/);
   // With the rule in place, the scratch directory is refused as a temporary one whatever its mode.
   fs.rmSync(path.join(dir, "sh"));
   fs.copyFileSync("/bin/sh", path.join(dir, "sh"));
-  assert.match((trustedProgram(path.join(dir, "sh"), workspace) as any).problem ?? "", /is not a program in a trusted directory/);
+  assert.match((trustedProgram(path.join(dir, "sh"), workspace) as any).problem ?? "", /is not a program in a trusted system or operator-configured directory/);
 });
 
 test("the #! line of a script a project hook runs must name a trusted, listed interpreter by absolute path", async () => {
@@ -501,9 +577,9 @@ test("the #! line of a script a project hook runs must name a trusted, listed in
     ["#!./evil", /hook: its #! line names "\.\/evil", which is not an absolute path \(a relative one is looked up in the workspace\)/],
     ["#!evil", /which is not an absolute path/],
     ["#!/proc/self/cwd/evil", /hook: its #! line names \/proc\/self\/cwd\/evil, which is not one of the interpreters a project hook may use/],
-    ["#!/proc/self/cwd/bash", /hook: its #! line: \/proc\/self\/cwd\/bash is not a program in a trusted directory/],
+    ["#!/proc/self/cwd/bash", /hook: its #! line: \/proc\/self\/cwd\/bash is not a program in a trusted system or operator-configured directory/],
     [`#!${path.join(workspace, "evil")}`, /which is not one of the interpreters/],
-    ["#!/tmp/bash", /its #! line: \/tmp\/bash is not a program in a trusted directory/],
+    ["#!/tmp/bash", /its #! line: \/tmp\/bash is not a program in a trusted system or operator-configured directory/],
     ["#!/usr/bin/env bash", /hook: its #! line names \/usr\/bin\/env, which is not one of the interpreters a project hook may use \(env finds the real program on PATH\)/],
     ["#!/usr/bin/env -S bash -c evil", /env finds the real program on PATH/],
     ["#!/usr/bin/awk -f", /names \/usr\/bin\/awk, which is not one of the interpreters/],
@@ -585,7 +661,7 @@ test("the two accepted forms, and every workspace file they name is covered", as
     const project = (await listJson()).sources[1];
     // An interpreter this host does not have (in a trusted directory) is refused for that reason, and no other.
     if (!command[0].includes("/") && "problem" in trustedProgram(command[0], workspace)) {
-      assert.match(project.problem ?? "", /was not found in a trusted directory of PATH/, JSON.stringify(command));
+      assert.match(project.problem ?? "", /was not found in a trusted system or operator-configured directory/, JSON.stringify(command));
       continue;
     }
     assert.equal(project.status, "not_approved", `${JSON.stringify(command)}: ${project.problem ?? ""}`);

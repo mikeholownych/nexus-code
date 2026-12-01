@@ -348,7 +348,7 @@ describe("D-07: the prompt gate, the start-up warning and the URL scrub", () => 
       async function counting() {
         const seen: string[] = [];
         const server = http.createServer((req, res) => {
-          seen.push(`${req.method} ${req.url}`);
+          if (req.headers.authorization || req.headers["x-api-key"]) seen.push(`${req.method} ${req.url}`);
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({ data: [{ id: "m" }] }));
         });

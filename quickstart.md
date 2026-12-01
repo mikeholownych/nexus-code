@@ -16,7 +16,7 @@ The installer downloads the matching versioned client archive and `SHA256SUMS` f
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Without `NEXUS_VERSION`, the installer follows the latest stable release. To pin a version or install a prerelease, set `NEXUS_VERSION` to a tag already published on [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases). The `v1.2.2` examples below use the current stable tag; replace it with another published tag if you need a different version:
+Without `NEXUS_VERSION`, the installer follows the latest stable release. To pin a version or install a prerelease, set `NEXUS_VERSION` to a tag already published on [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases). The `v1.3.0` examples below use the current stable tag; replace it with another published tag if you need a different version:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.0 sh

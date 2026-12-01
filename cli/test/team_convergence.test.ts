@@ -15,7 +15,7 @@ import { AutonomousAgent } from "../src/agent.js";
 import { buildConfig } from "../src/config.js";
 import { LocalLlmClient } from "../src/client.js";
 import { DecisionRejected, newOperation, type DurableOperationState, type OperationEvent, type OperationEventType, type UnitRunResult, type WorkUnit } from "../src/core/operation.js";
-import { MAX_OPERATION_ACTIVE_MS } from "../src/core/operation_schema.js";
+import { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS } from "../src/core/operation_schema.js";
 import { AgentWorkUnitExecutor, applyOperatorDecision, OperationRunner, OperationStore, type UnitRunContext, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import { ResourceRegistry, type ResourceDescriptor } from "../src/core/resources.js";
 import { DurableStateManager } from "../src/core/state.js";
@@ -204,6 +204,7 @@ describe("/team truthful outcome", () => {
         maxStallsPerFingerprint: 3,
         minWaitMs: 250,
         maxTotalActiveMs: MAX_OPERATION_ACTIVE_MS,
+        maxInferenceCalls: DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
       });
     }, {
       operationPolicy: { maxWaitMs: 3_600_000, unknownResumeBudget: 0, maxRunsPerUnit: 8, minWaitMs: 250 },
@@ -335,7 +336,7 @@ describe("/team roles share the lower execution path", () => {
     });
   });
 
-  test("8. rerouting after a rejected research turn preserves the unverified recovery block", async () => {
+  test("8. rerouting a rejected read-only research turn completes without verification debt", async () => {
     const gwP = await startGateway(() => limited(600));
     const gwQ = await startGateway(byUnit);
     await withTeam([gwP, gwQ], async (env) => {
@@ -343,13 +344,17 @@ describe("/team roles share the lower execution path", () => {
         resource("primary", gwQ, { rank: 0 }),
         resource("planner", gwP, { rank: 2, preferredFor: ["research", "architecture", "review"] }),
       ]).run("researcher", "survey notes.txt");
-      assert.equal(out.operation.status, "BLOCKED", out.report);
+      assert.equal(out.operation.status, "COMPLETE", out.report);
       const u = out.operation.units[0];
+      assert.equal(u.status, "COMPLETE");
+      assert.ok(u.result);
+      assert.equal(u.result?.outcome, "NOT_REQUIRED");
+      assert.equal(u.blocked, undefined);
       assert.deepEqual(u.reroutes.map((r) => [r.from, r.to]), [["planner", "primary"]], "preferred first, then the alternate");
       assert.equal(gwP.requests.length, 1);
       assert.equal(gwQ.requests.length, 1);
       assert.ok(out.operation.events.some((e) => e.type === "WORK_REROUTED"));
-      assert.match(u.blocked?.reason ?? "", /NO_APPLICABLE_VERIFIER/);
+      assert.equal(execSync("git status --porcelain", { cwd: env.repo, encoding: "utf8" }).trim(), "", "read-only research leaves the workspace unchanged");
     });
   });
 
@@ -935,19 +940,24 @@ describe("BLOCKED decision application", () => {
     });
   });
 
-  test("34/35. operator retry resumes history but unverified recovered work stays blocked", async () => {
+  test("34/35. operator retry resumes read-only research without verification debt", async () => {
     await blockedTeam(async (env, gw) => {
       applyOperatorDecision(env.store, "team-dec", "research#1", "2", undefined, { now: env.clock.now });
       const out = await new TeamOrchestrator(env.config, { store: env.store, executor: env.executor(), clock: env.clock }).drive(env.store.load("team-dec"));
-      assert.equal(out.operation.status, "BLOCKED", out.report);
+      assert.equal(out.operation.status, "COMPLETE", out.report);
+      const unit = out.operation.units[0];
+      assert.equal(unit.status, "COMPLETE");
+      assert.ok(unit.result);
+      assert.equal(unit.result?.outcome, "NOT_REQUIRED");
+      assert.equal(unit.blocked, undefined);
       const resumed = gw.requests.at(-1)!.body;
       const toolResults = resumed.messages.filter((m: any) => m.role === "tool");
       assert.equal(toolResults.length, 1, "the earlier read_file result is carried over, not re-run");
       assert.match(String(toolResults[0].content), /the answer is 42/);
       assert.match(userText(resumed), /operator decision "retry after fixing primary"/);
       assert.ok(out.operation.events.some((e) => e.type === "WORK_RESUMED"));
-      assert.equal(out.operation.units[0].runs, 2);
-      assert.match(out.operation.units[0].blocked?.reason ?? "", /NO_APPLICABLE_VERIFIER/);
+      assert.equal(unit.runs, 2);
+      assert.equal(execSync("git status --porcelain", { cwd: env.repo, encoding: "utf8" }).trim(), "", "read-only research leaves the workspace unchanged");
     });
   });
 

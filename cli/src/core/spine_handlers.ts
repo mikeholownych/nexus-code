@@ -25,6 +25,7 @@ import pc from "picocolors";
 import { collectMaterialDependencies } from "../material_deps.js";
 import { DEFAULT_VERIFIER_TIMEOUT_SECS, foldVoluminousOutput, externalInputsFingerprint, RESUMED_WINDOW_REASON } from "./agent_support.js";
 import type { AutonomousAgent } from "../agent.js";
+import type { KnowledgeGraph } from "../knowledge.js";
 import { ROLE_PROFILES, isReadOnlyRole, roleToolAllowList, type AgentRole } from "./roles.js";
 import { acquireTransientDelegationSlot, createDelegationOutcome, delegationRuntimeLimits, resolveDelegationContract } from "./delegation_contract.js";
 import { isSpecialistRole, missingSpecialistInputs, specialistInputsProblem } from "./specialist_profiles.js";
@@ -67,6 +68,38 @@ export function testSnapshotDigest(workspace: string): TestSnapshotDigest {
     hash.update(file).update("\0").update(length).update(bytes);
   }
   return { digest: hash.digest("hex") };
+}
+
+/** The model-facing knowledge adapter is read/delete only; promotion stays in operator commands. */
+export function createManageKnowledgeHandler(knowledge: KnowledgeGraph) {
+  return async (args: any) => {
+    try {
+      const action = args?.action || "list";
+      if (action === "set") {
+        return {
+          success: false,
+          output: "",
+          error: "Model tool calls cannot promote durable knowledge. Use the explicit operator command /knowledge set or nexus knowledge set after reviewing the source.",
+        };
+      }
+      if (action === "get") {
+        const entry = knowledge.get(args.key || "");
+        return { success: true, output: JSON.stringify({ found: Boolean(entry), entry }, null, 2) };
+      }
+      if (action === "delete") {
+        const deleted = knowledge.delete(args.key || "");
+        return { success: true, output: JSON.stringify({ status: deleted ? "deleted" : "not_found", key: args.key }, null, 2) };
+      }
+      if (action === "query") {
+        const entries = knowledge.query(args.key || args.value, args.category);
+        return { success: true, output: JSON.stringify({ total: entries.length, entries }, null, 2) };
+      }
+      const entries = knowledge.list();
+      return { success: true, output: JSON.stringify({ total: entries.length, entries }, null, 2) };
+    } catch (err: any) {
+      return { success: false, output: "", error: `Error executing manage_knowledge: ${err.message}` };
+    }
+  };
 }
 
 export function setupSpineHandlersImpl(this: any): void {
@@ -262,6 +295,8 @@ export function setupSpineHandlersImpl(this: any): void {
 
           // The oracle owns the verifier's deadline (never an incidental bridge default); the runner enforces it.
           const deadlineSecs = this.config.verifierTimeoutSecs ?? DEFAULT_VERIFIER_TIMEOUT_SECS;
+          const preVerify = await this.dispatchLifecycleEvent("pre-verify", "verify", { command: verifierCommand, source });
+          if (!preVerify.admitted) return { success: false, output: "", error: `Verification Oracle: pre-verify hook denied execution: ${preVerify.reason ?? preVerify.denialReason ?? "denied"}` };
           this.activity("verifying", { tool: verifierCommand });
           verificationStateBefore = this.isRecordableWorktree() && !this.config.dryRun ? captureVerificationState(this.config.workspace) : undefined;
           const testsBeforeVerifier = testSnapshotDigest(this.config.workspace);
@@ -271,6 +306,11 @@ export function setupSpineHandlersImpl(this: any): void {
             (command) => this.bridge.executeTool("run_command", { command, timeout_secs: deadlineSecs }),
             verifierCommand
           );
+          await this.dispatchLifecycleEvent("post-verify", "verify", { command: verifierCommand, source }, {
+            success: testRes.success,
+            output: testRes.rawOutput || "",
+            error: testRes.success ? null : `verifier exited ${testRes.exitCode ?? "without success"}`,
+          });
           const testsAfterVerifier = testSnapshotDigest(this.config.workspace);
           const snapshotProblem = testsBeforeVerifier.problem ?? testsAfterVerifier.problem;
           const testsMutatedDuringVerifier = testsBeforeVerifier.digest !== null && testsAfterVerifier.digest !== null && testsBeforeVerifier.digest !== testsAfterVerifier.digest;
@@ -526,16 +566,19 @@ export function setupSpineHandlersImpl(this: any): void {
             this.verifiedWorktreeCompletion = true;
           } catch (err: any) {
             this.verifiedWorktreeCompletion = false;
+            this.acceptancePersistenceFailure = "Candidate validation receipt could not be durably persisted; verified acceptance is blocked.";
             this.candidateTracker.invalidateReceipts(
               "Candidate validation receipt was not durably persisted.",
               [candidateWorkspace],
               candidateWorkspace,
             );
+            this.activeValidationReceipt = undefined;
             this.reportPersistenceFailure("candidate_receipt", err);
           }
         } catch {
           this.verifiedWorktreeCompletion = false;
           this.candidateReceiptPersistenceFailure = "Candidate validation receipt could not be constructed; verified acceptance is blocked.";
+          this.acceptancePersistenceFailure = this.candidateReceiptPersistenceFailure;
           this.activeValidationReceipt = undefined;
           const candidateWorkspace = this.activeWorktree?.worktreePath;
           if (candidateWorkspace) {
@@ -897,43 +940,7 @@ export function setupSpineHandlersImpl(this: any): void {
     }
   });
 
-  this.spine.registerHandler("manage_knowledge", async (args: any) => {
-    try {
-      let output = "";
-      const action = args.action || "list";
-      if (action === "set") {
-        const entry = this.knowledge.set(
-          args.key || "custom-rule",
-          args.value || "",
-          args.category || "rule"
-        );
-        output = JSON.stringify({ status: "saved", entry }, null, 2);
-      } else if (action === "get") {
-        const entry = this.knowledge.get(args.key || "");
-        output = JSON.stringify({ found: Boolean(entry), entry }, null, 2);
-      } else if (action === "delete") {
-        const deleted = this.knowledge.delete(args.key || "");
-        output = JSON.stringify(
-          { status: deleted ? "deleted" : "not_found", key: args.key },
-          null,
-          2
-        );
-      } else if (action === "query") {
-        const entries = this.knowledge.query(args.key || args.value, args.category);
-        output = JSON.stringify({ total: entries.length, entries }, null, 2);
-      } else {
-        const entries = this.knowledge.list();
-        output = JSON.stringify({ total: entries.length, entries }, null, 2);
-      }
-      return { success: true, output };
-    } catch (err: any) {
-      return {
-        success: false,
-        output: "",
-        error: `Error executing manage_knowledge: ${err.message}`,
-      };
-    }
-  });
+  this.spine.registerHandler("manage_knowledge", createManageKnowledgeHandler(this.knowledge));
 
   this.spine.registerHandler("activate_skill", async (args: any) => {
     const skillName = args.name;

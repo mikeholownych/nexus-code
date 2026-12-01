@@ -32,8 +32,11 @@ Frontmatter:
 | Key | Effect |
 |---|---|
 | `name`, `description` | Discovery, ranking, catalog (always) |
+| `trigger` | Optional literal phrase, up to 256 characters. A skill with this key is omitted from the always-on catalog and ordinary ranking; when the user's request contains the phrase as contiguous words (case-insensitive, Unicode-normalized, punctuation-separated), its description appears in that request's skill note. This is a phrase match, not a regex. |
 | `allowed-capabilities`, `denied-capabilities` | Optional tool-name lists; **enforced only when** `NEXUS_SKILL_CONSTRAINTS=1`, and only as an **intersection** with session authority (never expands it) |
 | `allowed-tools` and other keys | Ignored (no grant) |
+
+A trigger advertises a skill for the matching request; it does not silently activate the skill or include its instruction body. The agent must still call `activate_skill`, so the existing workspace trust, optional qualification, confirmation, integrity, and tool-authority checks apply. A blank or overlong `trigger` makes that skill unavailable rather than turning it into an always-on skill.
 
 Every tool call still goes through Nexus's normal approval, filesystem and execution policy. Optional: `NEXUS_SKILL_INTEGRITY=live` blocks tools if the skill file changes after activation; `NEXUS_SKILL_CONFIRM_WORKSPACE=1` asks before activating a workspace skill in review/auto; `NEXUS_SKILL_SYMLINK_POLICY=warn|deny` for realpath-outside-root.
 
@@ -136,10 +139,15 @@ A distributable plugin package is a directory with `nexus-plugin.json` at its ro
 
 ```text
 nexus plugins install <local-dir>
+nexus plugins install git+https://github.com/owner/plugin.git#<full-commit-hash>
 nexus plugins list-installed
 nexus plugins verify [name]
 nexus plugins remove <name>
 ```
+
+Git installs check out the requested 40-character commit and record that commit in the install receipt. URL credentials
+and query parameters are refused so they cannot be written to the receipt. The checked-out `.git` metadata is not copied
+into the installed package.
 
 `nexus plugins` / `nexus plugins list` lists **loaded** JS modules from the plugin search path.
 
@@ -163,4 +171,4 @@ A changed workspace plugin file needs a new approval. Managed policy may refuse 
 
 **Approving needs a real terminal** (same limit as `nexus hooks approve`): `nexus plugins trust` refuses when stdin/stdout are not a TTY. An unsandboxed command that can drive a PTY still has the operator's rights and can approve; under `--sandbox` the trust store is unreachable. Prefer reviewing the file yourself in a terminal.
 
-**Migration note (HK-3/D18):** in-process workspace JS plugins remain supported for now but are deprecated as a trust boundary. They run with full process authority. Prefer operator-managed/global plugins or future subprocess/manifest plugin packaging. Subprocess isolation of workspace plugin hooks is Phase D / v1.4.
+**Migration note (HK-3/D18):** approved workspace JavaScript plugins execute in a bounded worker subprocess from a private copy of the exact approved file bytes. This contains callback hangs and keeps plugin code out of Nexus's process; it is **not an OS sandbox**. A plugin still runs with the operator's process authority and can access files, environment variables, and child processes available to that user. Review the file before approving it. Workspace command hooks use the separate command-hook process path described in [HOOKS.md](HOOKS.md).

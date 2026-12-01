@@ -34,7 +34,20 @@ async function mock(respond: (s: Seen, res: http.ServerResponse, n: number) => v
     req.on("end", () => {
       let body: any = raw;
       try { body = raw ? JSON.parse(raw) : undefined; } catch {}
+      const requestPath = req.url?.split("?", 1)[0] ?? "";
+      const hostHealthProbe = req.method === "GET" && ["/metrics", "/props", "/get_server_info", "/api/version", "/info"].includes(requestPath);
+      if (hostHealthProbe) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       const s = { method: req.method!, path: req.url!, headers: req.headers, body };
+      // The local model cache tests deliberately use compatible endpoints without auth. Do not count an
+      // unauthenticated host poll as Nexus traffic, but let the mock return its fixture model list.
+      if (req.method === "GET" && requestPath.endsWith("/models") && !req.headers.authorization && !req.headers["x-api-key"]) {
+        respond(s, res, seen.length + 1);
+        return;
+      }
       seen.push(s);
       respond(s, res, seen.length);
     });

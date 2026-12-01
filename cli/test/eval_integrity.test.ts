@@ -845,7 +845,7 @@ test("Python black-box oracle uses only pinned offline Go and Rust toolchains, o
     "for executable, expected in (('/usr/bin/go', 'go1.22.12'), ('/usr/bin/rustc', '1.95.0'), ('/usr/bin/cargo', '1.95.0')):",
     "    try:",
     "        result = subprocess.run([executable, '--version'], capture_output=True, text=True)",
-    "    except FileNotFoundError:",
+    "    except (FileNotFoundError, PermissionError):",
     "        continue",
     "    reported = (result.stdout + result.stderr).strip()",
     "    if result.returncode == 0 and expected not in reported:",
@@ -971,28 +971,34 @@ test("qualification runtime mounts cannot overlap the task tree, held-out store,
     const alias = path.join(root, "store-alias");
     fs.symlinkSync(store, alias, "dir");
 
-    const mountContext = { cwd: runtimeRoot, home, proxyDirectory, nodeRuntime: process.execPath, supervisorPath };
+    const mountContext = { cwd: runtimeRoot, home, nodeRuntime: process.execPath, proxyDirectory, supervisorPath };
     const hostMounts = candidateSandboxHostMountSources({ ...mountContext, readOnlyPaths: [readOnlyRuntime] });
     const expectedToolchains = Object.values(candidateToolchainRootSources()).filter(Boolean);
     const existingDirectories = ["/usr/bin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/share/git-core/templates", "/usr/share/terminfo", "/usr/share/zoneinfo", "/lib", "/lib64", "/usr/local/lib"]
       .filter((item) => { try { return fs.statSync(item).isDirectory(); } catch { return false; } });
     const existingEtcFiles = ["/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/localtime"]
       .filter((item) => { try { return fs.statSync(item).isFile(); } catch { return false; } });
+    const existingNodeBuiltinFiles = ["/usr/share/nodejs/acorn-walk/dist/walk.js", "/usr/share/nodejs/acorn/dist/acorn.js", "/usr/share/nodejs/cjs-module-lexer/dist/lexer.js", "/usr/share/nodejs/cjs-module-lexer/lexer.js", "/usr/share/nodejs/minimatch/dist/cjs/index.bundle.js", "/usr/share/nodejs/undici/undici-fetch.js"]
+      .filter((item) => { try { return fs.statSync(item).isFile(); } catch { return false; } });
     const existingEtcDirectories = ["/etc/alternatives"]
       .filter((item) => { try { return fs.statSync(item).isDirectory(); } catch { return false; } });
     assert.deepEqual(hostMounts.systemDirectories, existingDirectories);
     assert.ok(!hostMounts.systemDirectories.includes("/usr/share"), "candidate runtimes do not mount the host's broad application-data tree");
     assert.deepEqual(hostMounts.systemFiles, existingEtcFiles);
+    assert.deepEqual(hostMounts.nodeBuiltinFiles, existingNodeBuiltinFiles);
     assert.deepEqual(hostMounts.systemEtcDirectories, existingEtcDirectories);
     assert.deepEqual(hostMounts.toolchainDirectories, expectedToolchains);
     assert.deepEqual(hostMounts.runtimeSources, {
       cwd: fs.realpathSync(runtimeRoot),
       home: fs.realpathSync(home),
       proxyDirectory,
-      nodeRuntime: fs.realpathSync(process.execPath),
+      nodeRuntime: hostMounts.runtimeSources.nodeRuntime,
+      npmRuntime: hostMounts.runtimeSources.npmRuntime,
       supervisorPath: fs.realpathSync(supervisorPath),
       readOnlyPaths: [fs.realpathSync(readOnlyRuntime)],
     });
+    assert.ok(hostMounts.runtimeSources.nodeRuntime);
+    assert.deepEqual(fs.readFileSync(hostMounts.runtimeSources.nodeRuntime), fs.readFileSync(process.execPath), "the sandbox runtime is byte-identical to the selected evaluator Node binary");
 
     if (sandboxAvailable()) {
       const candidate = agentSandboxArgv({
@@ -1019,6 +1025,7 @@ test("qualification runtime mounts cannot overlap the task tree, held-out store,
     const unconditionalMountPaths = [
       ...hostMounts.systemDirectories.map((source) => path.join(source, "synthetic-corpus-subdir")),
       ...hostMounts.systemFiles,
+      ...hostMounts.nodeBuiltinFiles,
       ...hostMounts.systemEtcDirectories.map((source) => path.join(source, "synthetic-corpus-subdir")),
       ...hostMounts.toolchainDirectories.map((source) => path.join(source, "synthetic-corpus-subdir")),
     ];
@@ -1026,7 +1033,8 @@ test("qualification runtime mounts cannot overlap the task tree, held-out store,
       path.join(runtimeRoot, "corpus-leak"),
       path.join(home, "corpus-leak"),
       path.join(proxyDirectory, "corpus-leak"),
-      process.execPath,
+      hostMounts.runtimeSources.nodeRuntime,
+      ...(hostMounts.runtimeSources.npmRuntime ? [hostMounts.runtimeSources.npmRuntime] : []),
       supervisorPath,
       readOnlyRuntime,
     ];
@@ -1660,6 +1668,32 @@ test("task setup and validators run with cleared env, no network, confined files
   delete process.env.EVAL_SYNTHETIC_SECRET;
 });
 
+test("isolated task commands use the evaluator's selected Node runtime instead of the host Node installation", async () => {
+  const { runIsolated, sandboxAvailable } = await import(path.join(ROOT, "eval/isolate.mjs"));
+  assert.equal(sandboxAvailable(), true, "this security test requires the real Bubblewrap executable");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "eval-node-runtime-workspace-"));
+  try {
+    const probe = await runIsolated('node -e "require(\'node:fs\'); console.log(process.execPath)"', { cwd: root, timeoutSec: 5 });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.equal(probe.stdout.trim(), "/runner/node", "the sandbox maps `node` to its explicitly mounted evaluator runtime");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("isolated npm commands include the selected runtime's complete npm dependency tree", async () => {
+  const { runIsolated, sandboxAvailable } = await import(path.join(ROOT, "eval/isolate.mjs"));
+  assert.equal(sandboxAvailable(), true, "this runtime test requires the real Bubblewrap executable");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "eval-npm-runtime-workspace-"));
+  try {
+    const probe = await runIsolated("npm --version", { cwd: root, timeoutSec: 10 });
+    assert.equal(probe.status, 0, probe.stderr);
+    assert.match(probe.stdout.trim(), /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("candidate namespace cannot read host files or bypass pinned compilers with absolute paths", async () => {
   const { agentSandboxArgv, candidateAgentPath } = await import(path.join(ROOT, "eval/isolate.mjs"));
   const { startModelProxy } = await import(proxyModule);
@@ -1700,7 +1734,7 @@ test("candidate namespace cannot read host files or bypass pinned compilers with
       const absolute = output.absoluteToolchains[name];
       assert.ok(absolute.error === "ENOENT" || absolute.status !== 0 || absolute.version.startsWith(pinnedVersion), `${name} via absolute /usr/bin path was not pinned: ${JSON.stringify(absolute)}`);
     }
-    assert.deepEqual(seen, ["Bearer UPSTREAM_AUTH_CANARY"]);
+    assert.deepEqual(seen, ["Bearer UPSTREAM_AUTH_CANARY"], `proxy stats=${JSON.stringify(proxy.stats())}`);
     assert.equal(fs.existsSync("/tmp/host-write-canary"), false);
     assert.doesNotMatch(`${child.stdout}${child.stderr}`, /HOST_PRIVATE_CANARY|UPSTREAM_AUTH_CANARY/);
   } finally {

@@ -13,8 +13,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const runner: any = await import(pathToFileURL(path.join(ROOT, "eval/evaluators/code/runner.mjs")).href);
 
 /** Build a baseline and a candidate (a copy of it); `edit` mutates the candidate. */
-function pair(baselineFiles: Record<string, string>, edit: (candidate: string) => void) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wp1302-overlay-"));
+function pair(baselineFiles: Record<string, string>, edit: (candidate: string) => void, tempRoot = os.tmpdir()) {
+  const root = fs.mkdtempSync(path.join(tempRoot, "wp1302-overlay-"));
   const baseline = path.join(root, "baseline");
   const candidate = path.join(root, "candidate");
   fs.mkdirSync(baseline);
@@ -142,7 +142,7 @@ for (const [name, files] of [
 
 for (const directory of ["node_modules", "target"]) {
   test(`a large ${directory}/ does not make the pinned snapshot refuse the workspace`, { timeout: 120_000 }, async () => {
-    const { root, baseline, candidate } = pair({ "src/a.json": "good\n", "Cargo.toml": "good\n" }, (c) => fs.writeFileSync(path.join(c, "src/a.json"), "BAD\n"));
+    const { root, baseline, candidate } = pair({ "src/a.json": "good\n", "Cargo.toml": "good\n" }, (c) => fs.writeFileSync(path.join(c, "src/a.json"), "BAD\n"), "/var/tmp");
     try {
       for (const side of [baseline, candidate]) {
         const dir = path.join(side, directory, "big");
