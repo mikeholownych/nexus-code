@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, ToolCall, ToolDefinition } from "./types.js";
 import { LocalLlmClient } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
@@ -11,7 +11,7 @@ import { CapabilityRegistry, changesWorkspace, type EffectClass } from "./core/c
 import { fenceSuspected, scanForInjection } from "./core/injection_scanner.js";
 import { ApprovalPolicy, defaultApprovalPolicy, ApprovalMode } from "./core/approval_policy.js";
 import { ExecutionSpine, ExecutionReceipt } from "./core/spine.js";
-import { HookRegistry } from "./core/hooks.js";
+import { HookLifecycleDeniedError, HookRegistry, type HookEvent } from "./core/hooks.js";
 import { extensionCapability } from "./core/extension_capabilities.js";
 import { SkillActivationRegistry } from "./core/skill_activation.js";
 import { AuthorityAdmissionEngine } from "./core/authority.js";
@@ -36,6 +36,7 @@ import { captureVerificationState } from "./worktrunk/verification.js";
 import { homeDir } from "./worktrunk/core.js";
 import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js";
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
+import { inspectWorkspaceGitSafety, type WorkspaceGitSafetyReason } from "./core/workspace_git_safety.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
 import { argsFingerprint } from "./core/operation_identity.js";
 import { isSandboxAvailable } from "./sandbox.js";
@@ -56,6 +57,7 @@ import { withDurableSync, type ArchiveRead } from "./core/durable_file.js";
 import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
+import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
 import { snapshotModel } from "./core/models_snapshot.js";
 import { ProviderRecoveryController, RecoveryCancelled, RecoveryClock, RecoveryHooks, RecoveryPolicy, realRecoveryClock, recoveryPolicyFromEnv, startupProblemWarning, startupEndpointProblems, type StartupEndpointProblem } from "./core/provider_recovery.js";
@@ -65,7 +67,7 @@ import { maskToolOutputs, maskThresholdFromEnv, READ_TOOL_OUTPUT_CAPABILITY } fr
 import { ELIDED_FINDINGS_PREFIX, READ_FINDINGS_CAPABILITY, READ_ARCHIVE_CAPABILITY, readArchive, condenseFinding, elidedFindingsNote, findingId, incompleteOutputNotice, indexFinding, isCondensedFinding } from "./core/findings.js";
 import { FILE_EDIT_TOOLS, snapshot } from "./file_diff.js";
 import { TurnEvidence, TurnReason } from "./core/turn.js";
-import { isReadOnlyRole, isSpecialistRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
+import { isReadOnlyRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
 import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
 import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
@@ -79,6 +81,9 @@ import type { NeedsInputOption, NeedsInputQuestion } from "./core/needs_input.js
 import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
 export { DEFAULT_VERIFIER_TIMEOUT_SECS, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, foldVoluminousOutput } from "./core/agent_support.js";
 export type { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome } from "./core/agent_support.js";
+
+type SystemPromptSectionDefinition = Omit<ContextSourceItemInput, "content" | "freshness" | "freshnessRule" | "sourceRefs"> & { key: string; text: string };
+type SystemPromptSectionReference = Omit<ContextSourceItemInput, "content" | "freshness" | "freshnessRule"> & { segments: Array<{ start: number; end: number }> };
 
 export class AutonomousAgent {
   private client: LocalLlmClient;
@@ -100,6 +105,9 @@ export class AutonomousAgent {
   public lastToolReceipts: ExecutionReceipt[] = [];
   /** The skill catalog in `messages[0]`, the window it was sized for, and whether that window came from the provider. */
   private skillCatalog?: { text: string; limit: number; discovered: boolean };
+  /** Offsets into the active system message; avoids retaining a duplicate copy of prompt source text. */
+  private systemPromptSectionReferences: SystemPromptSectionReference[] = [];
+  private systemPromptSectionMessageDigest?: string;
   private mcpManager: McpClientManager;
   private pluginManager: PluginManager;
   private securityManager: SecurityManager;
@@ -123,6 +131,8 @@ export class AutonomousAgent {
    */
   private recoveredUnboundVerifier?: { command: string; reason: string };
   private recoveredOperation?: DurableTaskState["operation"];
+  /** Last durable tool operation whose result has not been durably recorded yet. */
+  private unresolvedOperation: NonNullable<DurableTaskState["currentOperation"]> | null = null;
   /** A tool call interrupted before its result was durable; an identical replay needs an operator decision. */
   private interruptedCall?: { toolName: string; argsHash?: string };
   private extensionPosture?: { workspace: string; readOnly: boolean };
@@ -294,6 +304,10 @@ export class AutonomousAgent {
   private readonly toolRegistry: ToolRegistry;
   public readonly authorityEngine: AuthorityAdmissionEngine;
   public readonly spine: ExecutionSpine;
+  private commandHooks!: HookRegistry;
+  private sessionStarted = false;
+  private sessionEnding = false;
+  private pendingLifecycleHooks: Promise<unknown>[] = [];
   public readonly candidateTracker: CandidateTracker;
   public readonly stateManager: DurableStateManager;
   private primaryWorkspacePathIdentity: WorkspacePath;
@@ -320,6 +334,8 @@ export class AutonomousAgent {
   private tokenCountingDetail?: string;
   private tokenCountingCooldownUntil = 0;
   private lastRequestCount?: RequestCount & { estimate: number; step: number; admitted?: AdmissionReport; workerDiffers?: boolean };
+  private inferenceContextManifests: InferenceContextManifest[] = [];
+  private inferenceContextSequence = 0;
   /** Why capabilities must be re-read before the next request (a capacity rejection or a changed admission), if so. */
   private capabilitiesStale?: string;
   /** Measured/estimated ratio of the last counted request: admission estimates are scaled by it (0.5..4). */
@@ -587,9 +603,13 @@ export class AutonomousAgent {
           };
         },
         candidateMutation: async (event, context) => {
-          // Orchestration tools flagged mutating (update_plan) record state, not workspace content: they neither make
-          // a verifier result stale nor demote a verified requirement.
-          if (this.capabilityRegistry.getByToolName(event.toolName)?.category !== "orchestration") {
+          const capability = this.capabilityRegistry.getByToolName(event.toolName);
+          // Internal bookkeeping tools that explicitly declare no workspace effect must not create a durable
+          // verification obligation. In particular, an interrupted update_plan turn must remain resumable as read-only.
+          if (capability?.changesWorkspace === false) return;
+          // Orchestration tools record task state, not workspace content: they neither make a verifier result stale
+          // nor demote a verified requirement.
+          if (capability?.category !== "orchestration") {
             this.mutationSeq++;
             if (this.objective) invalidateVerified(this.objective, `${event.toolName} changed the workspace after the verifier run`);
           }
@@ -617,6 +637,7 @@ export class AutonomousAgent {
       redact: (value) => InformationFlowBoundary.getGlobalInstance().redactForTelemetry(value),
       policy: () => this.bridge.getSecurityManager().getEffectivePolicy(),
     });
+    this.commandHooks = commandHooks;
     this.spine.setHook("contextAdmission", commandHooks.preToolAdmission);
     this.spine.setHook("evidenceEmission", commandHooks.postToolEmission);
     if (depth === 0 || this.role === "implementer" || this.role === "tester") {
@@ -642,6 +663,17 @@ export class AutonomousAgent {
   /** The current in-memory verifier baseline, if one is captured. */
   public getChangeBaseline(): ChangeBaseline | undefined {
     return this.changeBaseline ?? undefined;
+  }
+
+  /** Dispatches a declared lifecycle event through the same trusted hook registry as tool calls. */
+  public dispatchLifecycleEvent(
+    event: Exclude<HookEvent, "pre-tool" | "post-tool">,
+    toolName: string,
+    args: Record<string, unknown>,
+    response?: { success: boolean; output: string; error: string | null },
+    invocationId?: string,
+  ): Promise<{ admitted: boolean; reason?: string; denialReason?: string; runs: import("./core/hooks.js").HookRunSummary[] }> {
+    return this.commandHooks.runEvent(event, toolName, args, response, invocationId);
   }
 
   /**
@@ -834,6 +866,7 @@ export class AutonomousAgent {
       this.mcpManager = new McpClientManager(workspace, { readOnly });
     }
     if (this.pluginManager) {
+      this.pluginManager.shutdown();
       this.pluginManager = new PluginManager(workspace, { readOnly });
       if (this.flightRecorder) this.pluginManager.setFlightRecorder(this.flightRecorder);
     }
@@ -932,6 +965,8 @@ export class AutonomousAgent {
       candidateId: this.activeValidationReceipt?.candidateId || null,
       validationReceipts: this.activeValidationReceipt ? [this.activeValidationReceipt] : [],
       messages: this.messages,
+      currentOperation: this.unresolvedOperation,
+      inferenceContextManifests: this.inferenceContextManifests,
       unverifiedChangesPending: this.hasPendingModifications,
       verificationConfigAttempts: this.bridge.getSecurityManager().getVerificationAttempts(),
       commandRuleDecisions: this.commandRuleDecisions,
@@ -1022,6 +1057,8 @@ export class AutonomousAgent {
       this.switchWorktreeWorkspace(state.worktreeBinding.worktreePath);
     }
     this.activePlan = state.activePlan || [];
+    this.systemPromptSectionReferences = [];
+    this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(state.messages || []);
     this.restoreFindings(state.findings);
     this.objective = state.objective ?? undefined;
@@ -1032,6 +1069,7 @@ export class AutonomousAgent {
     this.recoveredOperation = state.operation;
     const interruptedOp = recoveryResult.interruptedOperation
       ?? (state.currentOperation?.status === "interrupted" ? state.currentOperation : undefined);
+    this.unresolvedOperation = state.currentOperation ?? null;
     this.interruptedCall = interruptedOp
       ? {
           toolName: typeof interruptedOp.toolName === "string" && interruptedOp.toolName ? interruptedOp.toolName : "*",
@@ -1065,11 +1103,9 @@ export class AutonomousAgent {
     // obligation pending after every recovery. A workspace-discovered or generic operator-configured verifier cannot
     // establish a pre-change state for the possibly modified workspace; resume stays unverified until a trusted
     // baseline or a task-specific authenticated verifier mechanism is available.
-    // The exception is a review unit or a read-only specialist (read-only by construction): it cannot have written
-    // anything and cannot run a verifier, so inheriting the obligation would make its resumed report impossible to
-    // complete. Every other role keeps the obligation, including a read-only researcher (pinned by the team tests) and
-    // failure_debugger, which can run commands.
-    const readOnlyReporter = this.role === "reviewer" || (isSpecialistRole(this.role) && isReadOnlyRole(this.role));
+    // Any role whose tool policy is read-only cannot have written workspace changes and cannot run a verifier.
+    // Keeping a verification obligation for these roles would make a resumed report impossible to complete.
+    const readOnlyReporter = isReadOnlyRole(this.role);
     const pending = !(readOnlyReporter && this.isReadOnly());
     this.hasPendingModifications = pending;
     this.verificationBaselineInvalidated = pending;
@@ -1331,6 +1367,11 @@ export class AutonomousAgent {
   }
 
   public shutdown(): void {
+    if (!this.sessionEnding) {
+      this.sessionEnding = true;
+      this.pendingLifecycleHooks.push(this.dispatchLifecycleEvent("session-end", "session", { task_id: this.currentTaskId }));
+    }
+    this.pluginManager.shutdown();
     this.bridge.shutdown();
     this.skillManager.stopWatcher();
     this.mcpManager.shutdownAll();
@@ -1422,7 +1463,40 @@ export class AutonomousAgent {
     return [...this.messages];
   }
 
+  public getInferenceContextManifests(): InferenceContextManifest[] {
+    return this.inferenceContextManifests.map((manifest) => ({
+      ...manifest,
+      coverageGaps: [...manifest.coverageGaps],
+      messages: manifest.messages.map((item) => ({ ...item })),
+      tools: { ...manifest.tools, schemaRefs: [...manifest.tools.schemaRefs] },
+      budget: { ...manifest.budget },
+    }));
+  }
+
+  /** Active system-prompt sections for inventory. Content is derived from message 0 only while its bytes match. */
+  public getSystemPromptContextSources(): ContextSourceItemInput[] | undefined {
+    const message = this.messages[0];
+    const promptContent = message?.content;
+    if (message?.role !== "system" || typeof promptContent !== "string" || !this.systemPromptSectionMessageDigest) return undefined;
+    if (createHash("sha256").update(promptContent).digest("hex") !== this.systemPromptSectionMessageDigest) return undefined;
+    return this.systemPromptSectionReferences.flatMap((section) => section.segments.map((segment, index) => ({
+      sourceType: section.sourceType,
+      sourceLocation: section.segments.length > 1 ? `${section.sourceLocation}:segment:${index + 1}` : section.sourceLocation,
+      scope: section.scope,
+      content: promptContent.slice(segment.start, segment.end),
+      trust: section.trust,
+      retention: section.retention,
+      inclusionReason: section.inclusionReason,
+      retrievalMethod: section.retrievalMethod,
+      freshness: "current" as const,
+      freshnessRule: "section bytes are sliced from the active system message; digest mismatch invalidates the references",
+      sourceRefs: ["request:message:0", ...(section.sourceRefs ?? []), ...(index ? [`prompt-segment:${index}`] : [])],
+    })));
+  }
+
   public setMessages(msgs: ChatMessage[]): void {
+    this.systemPromptSectionReferences = [];
+    this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(msgs);
   }
 
@@ -1459,10 +1533,12 @@ export class AutonomousAgent {
     unverifiedChangesPending?: boolean,
     objective?: ObjectiveLedger | null,
     findings?: readonly string[] | null,
-    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline">,
+    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests">,
   ): void {
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
+    this.systemPromptSectionReferences = [];
+    this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(msgs);
     this.restoreFindings(findings);
     this.objective = objective ?? undefined;
@@ -1475,6 +1551,8 @@ export class AutonomousAgent {
     }
     this.settleUnrecordedToolCalls();
     this.activeProviderRecovery = recovery?.providerRecovery ?? null;
+    this.inferenceContextManifests = markInterruptedInferenceManifestsUnknown((recovery?.inferenceContextManifests ?? []).filter(isInferenceContextManifest).slice(-24));
+    this.inferenceContextSequence = this.inferenceContextManifests.reduce((max, manifest) => Math.max(max, manifest.sequence), 0);
     this.recoveredOperation = recovery?.operation;
     this.untrustedRecoveredBaseline = recovery?.changeBaseline ?? undefined;
     this.recheckOnResume();
@@ -1601,7 +1679,7 @@ export class AutonomousAgent {
   }
 
   /** Save mid-turn progress and report whether every configured persistence sink succeeded. */
-  private persistProgress(progress: { commandRuleDecisions?: boolean; verificationConfigAttempts?: boolean; messages?: boolean; unverifiedChangesPending?: boolean; changeBaseline?: ChangeBaseline | null }): boolean {
+  private persistProgress(progress: { commandRuleDecisions?: boolean; verificationConfigAttempts?: boolean; messages?: boolean; unverifiedChangesPending?: boolean; changeBaseline?: ChangeBaseline | null; inferenceContextManifests?: boolean }): boolean {
     if (!this.durable || this.restoringConversation) return true;
     let saved = true;
     try {
@@ -1632,6 +1710,7 @@ export class AutonomousAgent {
         ...(progress.unverifiedChangesPending !== undefined ? { unverifiedChangesPending: progress.unverifiedChangesPending } : {}),
         ...(progress.verificationConfigAttempts ? { verificationConfigAttempts: this.bridge.getSecurityManager().getVerificationAttempts() } : {}),
         ...(progress.commandRuleDecisions ? { commandRuleDecisions: this.commandRuleDecisions } : {}),
+        ...(progress.inferenceContextManifests ? { inferenceContextManifests: this.inferenceContextManifests } : {}),
         ...(progress.changeBaseline !== undefined ? {
           changeBaseline: progress.changeBaseline
             ? {
@@ -1837,6 +1916,23 @@ export class AutonomousAgent {
 
   public getWorkspacePathIdentity(): WorkspacePath {
     return this.workspacePathIdentity;
+  }
+
+  /** A bounded, content-free candidate identity for revalidating recorded repository context. */
+  public getWorkspaceContextFingerprintResult(): { fingerprint?: string; unavailableReason?: WorkspaceGitSafetyReason } {
+    const safety = inspectWorkspaceGitSafety(this.config.workspace);
+    if (!safety.safe) return { unavailableReason: safety.reason };
+    try {
+      return { fingerprint: computeCandidateIdentitySync(this.config.workspace, { maxEntries: 4096, maxTotalBytes: 16 * 1024 * 1024 }).candidateId };
+    } catch {
+      // Unknown is safer than presenting an old repository observation as current.
+      return { unavailableReason: "fingerprint_failed" };
+    }
+  }
+
+  /** Backward-compatible fingerprint accessor; callers needing an explanation use the result form. */
+  public getWorkspaceContextFingerprint(): string | undefined {
+    return this.getWorkspaceContextFingerprintResult().fingerprint;
   }
 
   /** Judges, once per workspace, whether the session STARTED in a linked worktree the agent had already worked in. */
@@ -3255,7 +3351,7 @@ export class AutonomousAgent {
     // The compacted conversation becomes the conversation only once committed (archive first, then records).
     const compacted = this.messages;
     this.messages = original;
-    this.commitCompaction(original, compacted, { trigger: "auto", step, beforeTokens: pending.beforeTokens, afterTokens: pending.afterTokens, pressureOnly: pending.pressureOnly });
+    await this.commitCompaction(original, compacted, { trigger: "auto", step, beforeTokens: pending.beforeTokens, afterTokens: pending.afterTokens, pressureOnly: pending.pressureOnly });
   }
 
   /**
@@ -3319,7 +3415,7 @@ export class AutonomousAgent {
       ];
       let text = "";
       try {
-        const res = await this.submitGenAiRequest(client, () => client.chatCompletion(prompt, [], randomUUID(), signal));
+        const res = await this.submitGenAiRequest(client, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, prompt, (request) => client.chatCompletion(request, [], randomUUID(), signal)));
         text = typeof res.content === "string" ? res.content.trim() : "";
         const reported = client.getProviderId?.() ? client.getLastUsage?.() : undefined;
         this.totalTokens.prompt += reported?.inputTokens ?? calculateContextBudget(prompt, [], contextLimit).totalActiveTokens;
@@ -3374,15 +3470,68 @@ export class AutonomousAgent {
   private async submitGuardingLength<T>(guard: { step: number; cutAfterMs: number }, messages: ChatMessage[], send: (messages: ChatMessage[]) => Promise<T>): Promise<T> {
     const seconds = Math.round(guard.cutAfterMs / 1000);
     const request = guard.cutAfterMs ? [...messages, { role: "user" as const, content: cutResponseNotice(guard.step, seconds) }] : messages;
+    const manifest = this.captureInferenceContextRequest(request, guard.step);
     const started = this.recoveryClock.now();
     try {
       const result = await send(request);
       if (guard.cutAfterMs) this.cutResponse = { step: guard.step, seconds };
+      this.settleInferenceContextRequest(manifest.id, "response_received");
       return result;
     } catch (err) {
       const ran = this.recoveryClock.now() - started;
       if (ran >= LONG_RESPONSE_MS && err instanceof InferenceError && err.toFailure().execution === "UNKNOWN") guard.cutAfterMs = Math.max(guard.cutAfterMs, ran);
+      this.settleInferenceContextRequest(manifest.id, "unknown_effect");
       throw err;
+    }
+  }
+
+  /** Record only source references and measurements for the exact arrays passed to an adapter. */
+  private captureInferenceContextRequest(messages: ChatMessage[], step: number): InferenceContextManifest {
+    const tools = this.getEffectiveTools();
+    const limits = this.effectiveLimits();
+    const reserves = this.getContextReserves();
+    const manifest = buildInferenceContextManifest({
+      id: `ctxreq_${randomUUID()}`,
+      taskId: this.currentTaskId,
+      workspace: this.workspacePathIdentity.value,
+      sequence: ++this.inferenceContextSequence,
+      messages,
+      tools,
+      contextLimit: limits.contextLimit,
+      contextLimitSource: this.capabilities?.contextSource ?? (this.config.contextLimit ? "operator" : "client_default_or_unknown"),
+      outputAllowance: reserves.completion,
+      outputAllowanceSource: this.capabilities?.outputSource ?? (this.config.completionReserveTokens ? "operator" : "client_default_or_unknown"),
+      toolResponseReserve: reserves.toolResponse,
+    });
+    this.inferenceContextManifests = retainInferenceContextManifest(this.inferenceContextManifests, manifest);
+    if (!this.persistInferenceContextManifests()) {
+      manifest.status = "not_dispatched";
+      this.persistInferenceContextManifests();
+      throw new Error("Inference context could not be recorded before dispatch; the request was not sent.");
+    }
+    return manifest;
+  }
+
+  private settleInferenceContextRequest(id: string, status: "response_received" | "unknown_effect"): void {
+    const manifest = this.inferenceContextManifests.find((item) => item.id === id);
+    if (!manifest || manifest.status !== "dispatching") return;
+    manifest.status = status;
+    this.persistInferenceContextManifests();
+  }
+
+  private persistInferenceContextManifests(): boolean {
+    if (this.durable) {
+      return this.persistProgress({ inferenceContextManifests: true });
+    }
+    try {
+      this.progressListener?.();
+      return true;
+    } catch (err: any) {
+      const text = `The inference context manifest could not be saved (${redactSecrets(String(err?.message ?? err)).slice(0, 200)}); a resume may not show this request.`;
+      this.turnPersistenceFailures.push(text);
+      if (this.observer?.onNotice) this.observer.onNotice(text);
+      else console.warn(pc.yellow(text));
+      return false;
     }
   }
 
@@ -3558,11 +3707,15 @@ export class AutonomousAgent {
    * exactly what was and was not written; nothing is reported as durable unless every write succeeded.
    * In-turn subagents are not durable units (their parent is): their compactions are applied in memory only.
    */
-  private commitCompaction(
+  private async commitCompaction(
     original: ChatMessage[],
     compacted: ChatMessage[],
     meta: { trigger: "auto" | "manual" | "manual_llm"; step: number; beforeTokens: number; afterTokens: number; pressureOnly: boolean; summary?: string },
-  ): CompactionOutcome {
+  ): Promise<CompactionOutcome> {
+    const preCompact = await this.dispatchLifecycleEvent("pre-compact", "session", {
+      trigger: meta.trigger, step: meta.step, before_tokens: meta.beforeTokens, after_tokens: meta.afterTokens,
+    });
+    if (!preCompact.admitted) throw new HookLifecycleDeniedError("pre-compact", preCompact.reason ?? preCompact.denialReason ?? "denied");
     const trace = this.activeCompactionTrace;
     const span = trace?.span ?? this.safeStartTraceSpan("nexus.context.compaction", {
       "nexus.compaction.trigger": meta.trigger,
@@ -3770,7 +3923,7 @@ export class AutonomousAgent {
     try {
       const requestId = randomUUID();
       const prompt = buildProbePrompt(requirements, summary);
-      const answer = await this.submitGenAiRequest(this.client, () => this.client.chatCompletion(prompt, [], requestId, probeSignal, "compaction"));
+      const answer = await this.submitGenAiRequest(this.client, () => this.submitGuardingLength({ step: 0, cutAfterMs: 0 }, prompt, (request) => this.client.chatCompletion(request, [], requestId, probeSignal, "compaction")));
       return parseProbeAnswer(answer.content, requirements);
     } catch (err: any) {
       if (signal?.aborted) throw err;
@@ -3809,7 +3962,7 @@ export class AutonomousAgent {
           this.messages = original;
           this.pendingCompaction = undefined;
         }
-        const res = await this.submitGenAiRequest(this.client, () => this.client.chatCompletion(admittedPrompt, [], requestId, signal, "compaction"));
+        const res = await this.submitGenAiRequest(this.client, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => this.client.chatCompletion(request, [], requestId, signal, "compaction")));
         if (typeof res.content === "string" && res.content.trim()) {
           // CX-3: a second bounded call checks the model's summary against the gating requirements before it is used.
           const verdict = await this.probeCompactionSummary(res.content.trim(), signal);
@@ -3834,7 +3987,7 @@ export class AutonomousAgent {
     const beforeTokens = calculateContextBudget(this.requestMessages(original), this.getEffectiveTools(), limit).totalActiveTokens;
     const afterTokens = calculateContextBudget(this.requestMessages(compacted), this.getEffectiveTools(), limit).totalActiveTokens;
     try {
-      const outcome = this.commitCompaction(original, compacted, { trigger: useLlm ? "manual_llm" : "manual", step, beforeTokens, afterTokens, pressureOnly: false, summary: summaryText.trim() });
+      const outcome = await this.commitCompaction(original, compacted, { trigger: useLlm ? "manual_llm" : "manual", step, beforeTokens, afterTokens, pressureOnly: false, summary: summaryText.trim() });
       return { ok: true, durable: outcome.durable, message: `Compacted context: distilled ${discarded.length} messages, ${this.messages.length} active messages in memory. ${outcome.message}${llmNote}`, outcome };
     } catch (err) {
       if (!(err instanceof CompactionCommitError)) throw err;
@@ -3987,7 +4140,7 @@ export class AutonomousAgent {
     const verifierCommand = this.config.authoritativeVerifierCommand?.trim() || discoverVerifier(this.config.workspace)?.command;
     // Fixed text first and per-workspace text last: a provider's prompt cache reuses the longest unchanged prefix, so
     // the workspace path and project sections must not sit above the operating rules.
-    return `You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.
+    const prompt = `You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.
 You solve coding problems, build features, fix bugs, and refactor codebases by iteratively exploring, reading, editing, and verifying files.
 
 ### Operating Rules:
@@ -4012,6 +4165,52 @@ The pinned Objective Ledger lists the operator's requirements; your plan never r
 ` : ""}${rulesSection}${skillsSection}${knowledgeSection}
 
 ${NEXUS_RUNTIME_IDENTITY}`;
+    const definitions: SystemPromptSectionDefinition[] = [
+      { key: "few_shots", sourceType: "few_shot_examples", sourceLocation: "client:fewshots", scope: "profile", trust: "system_instruction", retention: "runtime_prompt", inclusionReason: "canonical examples selected by the client for this request", retrievalMethod: "few_shot_selector", text: fewShotSection },
+      ...(tddSection ? [{ key: "tdd_policy", sourceType: "tdd_policy", sourceLocation: "profile:tdd", scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "operator-configured test-driven development policy", retrievalMethod: "agent_config", text: tddSection }] : []),
+      ...(roleSection ? [{ key: "role_profile", sourceType: "role_profile", sourceLocation: `profile:${this.role}`, scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "selected specialist role instructions", retrievalMethod: "role_profile_registry", text: roleSection }] : []),
+      ...(rulesSection ? [{ key: "project_rules", sourceType: "project_rules", sourceLocation: "repository:project-rules", scope: "repository" as const, trust: "persisted_unverified" as const, retention: "workspace_rules_policy", inclusionReason: "workspace rules included by the startup trust policy; their text remains untrusted input", retrievalMethod: "trusted_project_rules", text: rulesSection }] : []),
+      ...(skillsSection ? [{ key: "skill_catalog", sourceType: "skill_catalog_prompt", sourceLocation: "profile:eligible-skills", scope: "profile" as const, trust: "persisted_unverified" as const, retention: "skill_source_policy", inclusionReason: "eligible skill descriptions included for discovery; this does not activate skills or grant permission", retrievalMethod: "skill_manager", text: skillsSection }] : []),
+      ...(knowledgeSection ? [{ key: "project_knowledge", sourceType: "durable_knowledge_prompt", sourceLocation: "repository:project-knowledge", scope: "repository" as const, trust: "persisted_unverified" as const, retention: "knowledge_graph_policy", inclusionReason: "durable project knowledge was rendered into the active prompt; memory is not evidence", retrievalMethod: "knowledge_graph", text: knowledgeSection }] : []),
+    ];
+    const located: Array<{ definition: SystemPromptSectionDefinition; start: number; end: number }> = [];
+    let searchFrom = 0;
+    for (const definition of definitions) {
+      const start = prompt.indexOf(definition.text, searchFrom);
+      if (start < 0) continue;
+      located.push({ definition, start, end: start + definition.text.length });
+      searchFrom = start + definition.text.length;
+    }
+    const references: SystemPromptSectionReference[] = located.map(({ definition, start, end }) => ({
+      sourceType: definition.sourceType,
+      sourceLocation: definition.sourceLocation,
+      scope: definition.scope,
+      trust: definition.trust,
+      retention: definition.retention,
+      inclusionReason: definition.inclusionReason,
+      retrievalMethod: definition.retrievalMethod,
+      segments: [{ start, end }],
+    }));
+    const baseSegments: Array<{ start: number; end: number }> = [];
+    let cursor = 0;
+    for (const range of located) {
+      if (range.start > cursor) baseSegments.push({ start: cursor, end: range.start });
+      cursor = range.end;
+    }
+    if (cursor < prompt.length) baseSegments.push({ start: cursor, end: prompt.length });
+    if (baseSegments.length) references.unshift({
+      sourceType: "client_system_prompt",
+      sourceLocation: "client:runtime-system-prompt",
+      scope: "profile",
+      trust: "system_instruction",
+      retention: "runtime_prompt",
+      inclusionReason: "base Nexus runtime policy and task-specific instructions assembled by the client",
+      retrievalMethod: "system_prompt_builder_residual_sections",
+      segments: baseSegments,
+    });
+    this.systemPromptSectionReferences = references;
+    this.systemPromptSectionMessageDigest = createHash("sha256").update(prompt).digest("hex");
+    return prompt;
   }
 
   private setupSpineHandlers(): void {
@@ -4073,6 +4272,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     const turn = this.activeTurn;
     if (!turn || turn.cancelRequestedAt) return false;
     turn.cancelRequestedAt = new Date().toISOString();
+    this.pendingLifecycleHooks.push(this.dispatchLifecycleEvent("stop", "session", { reason, phase: turn.phase, step: turn.step }));
     if (turn.phase === "tool") turn.toolInFlightAtCancel = turn.currentTool;
     turn.controller.abort(new Error(`turn cancelled: ${reason}`));
     void this.bridge.endBackground().catch(() => 0);
@@ -4591,7 +4791,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       } else if (this.config.worktreeBranch) {
         this.establishNamedWorktree();
       } else {
-        const wt = this.worktreeManager.createWorktree();
+        // Bind the worktree to the durable task identity. Recovery validates this relationship
+        // before trusting or redacting persisted worktree paths.
+        const wt = this.worktreeManager.createWorktree(this.currentTaskId);
         this.activeWorktree = { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, kind: "task" };
         this.originalWorkspace = this.config.workspace;
         this.switchWorktreeWorkspace(wt.worktreePath);

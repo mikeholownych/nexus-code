@@ -196,6 +196,35 @@ const DEPENDENCY_DIRECTORIES = [
   { name: ".mypy_cache", child: "CACHEDIR.TAG" }, { name: ".pytest_cache", child: "CACHEDIR.TAG" },
   { name: "target", sibling: "Cargo.toml", child: "CACHEDIR.TAG" },
 ];
+// Keep a small, pre-agent dependency tree available to real builds, but never let it consume the capped evaluator
+// scratch volume. Oversized node_modules remains absent from the pinned workspace; candidate content is never copied.
+const MAX_BASELINE_NODE_MODULE_ENTRIES = 8_000;
+const MAX_BASELINE_NODE_MODULE_BYTES = 32 * 1024 * 1024;
+
+function nodeModulesTreeFitsScratchBudget(root) {
+  const pending = [root];
+  let entries = 0;
+  let bytes = 0;
+  try {
+    while (pending.length) {
+      const directory = pending.pop();
+      for (const name of fs.readdirSync(directory)) {
+        entries += 1;
+        if (entries > MAX_BASELINE_NODE_MODULE_ENTRIES) return false;
+        const entry = path.join(directory, name);
+        const stat = fs.lstatSync(entry);
+        if (stat.isDirectory()) pending.push(entry);
+        else if (stat.isFile()) {
+          bytes += stat.size;
+          if (bytes > MAX_BASELINE_NODE_MODULE_BYTES) return false;
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 
@@ -365,13 +394,30 @@ export function createPinnedCandidateWorkspace(baselineWorkspace, candidateWorks
   const tempRoot = fs.mkdtempSync(path.join(scratchRoot, "nexus-evaluator-pinned-config-"));
   const pinnedWorkspace = path.join(tempRoot, "workspace");
   try {
-    fs.cpSync(baselineWorkspace, pinnedWorkspace, { recursive: true, verbatimSymlinks: true, preserveTimestamps: true });
     // One skip decision for both trees: a path under a directory either snapshot skipped is neither overlaid nor deleted.
     const skipped = new Map();
     for (const side of [baseline, candidate]) for (const item of side.skippedDirectories) skipped.set(item.path, (skipped.get(item.path) ?? 0) + 1);
+    const baselineSkipped = new Set(baseline.skippedDirectories.map((item) => item.path));
     const quiet = new Set([...baseline.skippedDirectories, ...candidate.skippedDirectories].filter((item) => item.quiet).map((item) => item.path));
+    const underSkipped = (relative) => { for (const directory of skipped.keys()) if (relative === directory || relative.startsWith(`${directory}/`)) return true; return false; };
+    const omittedFromBaseline = (relative) => { for (const directory of baselineSkipped) if (relative === directory || relative.startsWith(`${directory}/`)) return true; return false; };
+    const baselineNodeModules = new Set(baseline.skippedDirectories
+      .filter((item) => path.posix.basename(item.path) === "node_modules")
+      .filter((item) => nodeModulesTreeFitsScratchBudget(path.join(baselineWorkspace, ...item.path.split("/"))))
+      .map((item) => item.path));
+    const retainedBaselineDependency = (relative) => [...baselineNodeModules].some((directory) => relative === directory || relative.startsWith(`${directory}/`));
+    // Do not stage dependency or generated trees in the bounded scratch volume just to delete them afterward.
+    // Large node_modules/ and Cargo target/ trees can exceed its inode or byte budget even though snapshots omit them.
+    fs.cpSync(baselineWorkspace, pinnedWorkspace, {
+      recursive: true,
+      verbatimSymlinks: true,
+      preserveTimestamps: true,
+      filter: (source) => {
+        const relative = path.relative(baselineWorkspace, source).split(path.sep).join("/");
+        return relative === "" || !omittedFromBaseline(relative) || retainedBaselineDependency(relative);
+      },
+    });
     for (const [directory, sides] of skipped) if (sides === 1 && !quiet.has(directory)) ignored.push(`${directory}/`);
-    const underSkipped = (relative) => { for (const directory of skipped.keys()) if (relative.startsWith(`${directory}/`)) return true; return false; };
     const paths = new Set([...baseline.keys(), ...candidate.keys()]);
     for (const relative of paths) {
       if (underSkipped(relative)) continue;

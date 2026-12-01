@@ -13,7 +13,7 @@ import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
 import { auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX } from "./core/agent_support.js";
 import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/compaction_record.js";
 import { isNexusDirPermissive } from "./doctor.js";
-import { ApplicationCore } from "./core/app.js";
+import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { redactForPersistence, redactPathForOutput, SensitivePersistenceError } from "./core/persistence_protection.js";
 import { TurnResult, failedTurnFromError, lifecycleStatusForTurn, summarizeTurn } from "./core/turn.js";
 import { getGitInfo } from "./git.js";
@@ -40,11 +40,15 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   const name = spec?.name ?? command.trim().replace(/^\//, "").toLowerCase();
   const value = args.trim().toLowerCase();
   if (["help", "status", "tokens", "diff", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
+  if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
-  if (name === "plan" || name === "requirements" || name === "knowledge") return !value;
+  if (name === "batch") return /^(?:plan\s+show)(?:\s|$)/.test(value);
+  if (name === "knowledge") return !value || /^(?:suggestions|show-suggestion|show-source|audit)(?:\s|$)/.test(value);
+  if (name === "plan" || name === "requirements") return !value;
   if (name === "skill") return !value || !/^(init)(?:\s|$)/.test(value);
   if (name === "theme") return !value;
+  if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?)$/.test(value);
   return false;
 }
 import {
@@ -78,7 +82,7 @@ import {
   type ToolSummary,
 } from "./protocol.js";
 import { OSC52_MAX_BYTES } from "./clipboard.js";
-import { SlashHost, SlashOutcome, SlashSpec, errorText, findSlash, slashCatalog } from "./slash/catalog.js";
+import { SlashHost, SlashOutcome, SlashSpec, errorText, findSlash, secondaryWorkflowReadOnlyAllowed, slashCatalog } from "./slash/catalog.js";
 import { routeSlash } from "./slash/router.js";
 import { surfaceFacts } from "./surface_facts.js";
 import { buildCatalog } from "./model_catalog.js";
@@ -88,7 +92,7 @@ import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
-import { hideDirectoryFromSandbox, isPathWithin, sandboxNetworkEnabled } from "./sandbox.js";
+import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
 
 export interface SidecarOptions {
@@ -116,6 +120,7 @@ export class SidecarServer {
   private alwaysApprove = false;
   private activeTurn?: Promise<void>;
   private turnAbort?: AbortController;
+  private sideQuestionAbort?: AbortController;
   private pendingApproval?: { id: string; tool: string; settle: (approved: boolean) => void; event: SidecarEvent };
   /** Approvals are asked one at a time: a second request waits for the open one instead of replacing it. */
   private approvalTail: Promise<unknown> = Promise.resolve();
@@ -998,6 +1003,19 @@ export class SidecarServer {
       this.queueCompaction(id, args.split(/\s+/).includes("--llm"));
       return;
     }
+    const name = findSlash(command)?.name;
+    if (name === "btw" && (this.sideQuestionAbort || this.activeSpec?.name === "btw")) {
+      this.emit({ type: "error", id, code: "BUSY", message: "A side question is already running." });
+      return;
+    }
+    if (this.activeTurn && !this.shutdownPromise && name === "btw") {
+      const controller = new AbortController();
+      this.sideQuestionAbort = controller;
+      void this.busySafeSlash(id, command, args, controller.signal).finally(() => {
+        this.sideQuestionAbort = undefined;
+      });
+      return;
+    }
     // Read-only diagnostics run beside a turn: they touch no conversation or workspace state the turn uses.
     if (this.activeTurn && !this.shutdownPromise && busySafe(command, args)) {
       void this.busySafeSlash(id, command, args);
@@ -1042,9 +1060,9 @@ export class SidecarServer {
     });
   }
 
-  private async busySafeSlash(id: string, command: string, args: string): Promise<void> {
+  private async busySafeSlash(id: string, command: string, args: string, signal = new AbortController().signal): Promise<void> {
     try {
-      const outcome = await routeSlash(this.slashHost(id), command, args, new AbortController().signal);
+      const outcome = await routeSlash(this.slashHost(id), command, args, signal);
       if (outcome.kind !== "reply") throw new Error(`/${command} cannot start a turn while another is running`);
       this.emit({
         type: "slash.result",
@@ -1182,6 +1200,7 @@ export class SidecarServer {
         model: config.model,
         endpoint: persistableEndpoint(config.endpoint),
         messages,
+        ...(typeof agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: agent.getInferenceContextManifests() } : {}),
         unverifiedChangesPending: agent.hasUnverifiedChanges(),
         tokenStats: agent.getTokenStats(),
         // The authoritative task state, not only the conversation: plan, milestones, receipts, objective and history.
@@ -1360,6 +1379,7 @@ export class SidecarServer {
     for (const list of this.modelLists.values()) list.abort();
     this.shutdownPromise ??= (async () => {
       this.startupProbeAbort.abort();
+      this.sideQuestionAbort?.abort(new Error("sidecar shutdown"));
       this.turnAbort?.abort(new Error("sidecar shutdown"));
       await this.idle();
       this.app.shutdown();
@@ -1378,7 +1398,7 @@ export class SidecarServer {
     const git = getGitInfo(config.workspace);
     const trusted = isWorkspaceTrusted(config.workspace, Boolean(config.readOnly));
     // SB-1: the one describer, as /status and `nexus doctor` use it.
-    const sandboxInput = { sandbox: config.sandbox, readOnly: config.approvalMode === "read-only", network: sandboxNetworkEnabled(), profile: config.sandboxProfile };
+    const sandboxInput = sandboxPostureInputFromConfig(config);
     return {
       type: "session.state",
       workspace: config.workspace,
@@ -1643,7 +1663,7 @@ async function main(argv: string[]): Promise<void> {
   const options = program.opts();
   const config = await autoDetectModel(buildConfig(options), { resuming: Boolean(options.resume) });
   config.surface = "tui";
-  const app = new ApplicationCore(config);
+  const app = createAdmittedApplicationCore(config, { homeDir: home });
   let hub: SessionSocketServer | undefined;
   const server = new SidecarServer({
     app,

@@ -192,6 +192,8 @@ test("post-edit settle: when no progress cycle follows an edit, the list for the
   );
   try {
     assert.deepEqual(messages(await s.mgr.diagnostics("a.ts")), []);
+    // Drain the didOpen publish/progress sequence before the edit; otherwise a delayed initial cycle can straddle it.
+    await s.seen("textDocument/didOpen", "a.ts");
     fs.writeFileSync(path.join(s.ws, "a.ts"), "BAD\n");
     const [res, elapsed] = await timed(() => s.mgr.diagnostics("a.ts"));
     assert.deepEqual(messages(res), ["after the edit"]);

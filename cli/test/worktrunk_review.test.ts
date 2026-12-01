@@ -416,14 +416,20 @@ test("the worktree lock excludes another process while it runs a long action, th
     const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const script = path.join(f.root, "holder.ts");
     fs.writeFileSync(script, `import { withWorktreeLock } from ${JSON.stringify(path.join(cliRoot, "src", "worktrunk", "registry.ts"))};
-withWorktreeLock(process.argv[2], () => { console.log("held"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500); });
+withWorktreeLock(process.argv[2], () => { console.log("held:" + process.pid); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500); });
 `);
     const child = spawn(path.join(cliRoot, "node_modules", ".bin", "tsx"), [script, common], { stdio: ["ignore", "pipe", "inherit"] });
     const exited = new Promise((resolve) => child.on("exit", resolve));
+    let holderPid: string | undefined;
     await new Promise<void>((resolve, reject) => {
-      child.stdout.on("data", (chunk) => { if (String(chunk).includes("held")) resolve(); });
+      child.stdout.on("data", (chunk) => {
+        const match = String(chunk).match(/held:(\d+)/);
+        if (match) { holderPid = match[1]; resolve(); }
+      });
       child.on("exit", () => reject(new Error("the holder exited before taking the lock")));
     });
+    assert.ok(holderPid, "the holder must report its process id");
+    assert.match(fs.readFileSync(path.join(common, "nexus", "worktrees.lock"), "utf8"), new RegExp(`^${holderPid}:[0-9a-f-]{36}$`), "the lock records a unique owner token after its pid");
     const before = lockSettings.waitMs;
     lockSettings.waitMs = 200;
     try {
@@ -447,12 +453,12 @@ test("a waiter that judged a lock stale does not delete a live lock another proc
     lockSeams.afterStaleCheck = () => {
       // another process takes the stale lock over first and is now a live holder
       fs.rmSync(lock, { force: true });
-      fs.writeFileSync(lock, String(process.pid));
+      fs.writeFileSync(lock, `${process.pid}:replacement-owner`);
       lockSeams.afterStaleCheck = undefined;
     };
     try {
       assert.throws(() => withWorktreeLock(common, () => "ran"), /locked by another process/);
-      assert.equal(fs.readFileSync(lock, "utf8"), String(process.pid), "the live lock must not be deleted by the late waiter");
+      assert.equal(fs.readFileSync(lock, "utf8"), `${process.pid}:replacement-owner`, "the live lock must not be deleted by the late waiter");
     } finally { lockSeams.afterStaleCheck = undefined; lockSettings.waitMs = before; fs.rmSync(lock, { force: true }); }
   } finally { f.cleanup(); }
 });

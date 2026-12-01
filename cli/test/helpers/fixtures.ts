@@ -19,7 +19,7 @@ export interface Gateway {
   requests: unknown[];
   /** Bodies of /tokenize requests (only with `options.tokenize`). */
   tokenizeRequests: any[];
-  /** Number of GET /models requests served. */
+  /** Authenticated GET /models requests from the test client; unrelated unauthenticated host health checks are excluded. */
   modelRequests: number;
   /** Authorization headers seen, per path kind. */
   authSeen: Array<{ path: string; authorization?: string }>;
@@ -73,7 +73,7 @@ export async function startGateway(script: (n: number, body?: any) => Reply, opt
   const server = http.createServer((req, res) => {
     authSeen.push({ path: req.url ?? "", authorization: req.headers.authorization });
     if (req.url?.endsWith("/models")) {
-      modelRequests++;
+      if (req.headers.authorization || req.headers["x-api-key"]) modelRequests++;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify({ data: options.models ? options.models() : [{ id: "m" }] }));
       return;
@@ -108,7 +108,13 @@ export async function startGateway(script: (n: number, body?: any) => Reply, opt
       try { body = JSON.parse(raw); } catch {}
       // Count only chat-completion requests as "requests" for test assertions; probes/models/tokenize are tracked separately.
       const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
-      if (isChat) requests.push(body);
+      if (!isChat) {
+        res.statusCode = 404;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "scripted gateway route not found" } }));
+        return;
+      }
+      requests.push(body);
       const chatN = requests.length;
       const extraHeaders = options.headers ? options.headers(chatN, body) : {};
       for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
@@ -248,7 +254,9 @@ export async function acquirePtyLock(timeoutMs = 15 * 60_000): Promise<() => voi
       let pid = 0;
       try {
         pid = Number(fs.readFileSync(owner, "utf8"));
-      } catch {}
+      } catch (readErr: any) {
+        if (readErr?.code === "ENOENT") continue;
+      }
       let alive = false;
       try {
         if (pid > 0) {
@@ -257,8 +265,19 @@ export async function acquirePtyLock(timeoutMs = 15 * 60_000): Promise<() => voi
         }
       } catch {}
       // A lock without a live owner (crashed run, or an owner not yet written for a while) is taken over.
-      if (!alive && (pid > 0 || Date.now() - fs.statSync(dir).mtimeMs > 5_000)) {
-        fs.rmSync(dir, { recursive: true, force: true });
+      let ageMs = 0;
+      try {
+        ageMs = Date.now() - fs.statSync(dir).mtimeMs;
+      } catch (statErr: any) {
+        if (statErr?.code === "ENOENT") continue;
+        throw statErr;
+      }
+      if (!alive && (pid > 0 || ageMs > 5_000)) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch (rmErr: any) {
+          if (rmErr?.code !== "ENOENT") throw rmErr;
+        }
         continue;
       }
       if (Date.now() > deadline) throw new Error(`timed out waiting for the PTY test lock held by pid ${pid}`);

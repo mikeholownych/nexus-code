@@ -8,6 +8,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import { acquireFileGuard, releaseFileGuard, type FileGuard } from "../core/file_guard.js";
 import { mkdirVerified, readVerified, unlinkVerified, writeExclusiveVerified, SafePathError } from "../safe_fs.js";
 
@@ -182,22 +183,32 @@ export const lockSeams: { afterStaleCheck?: () => void } = {};
  * A pid from another PID namespace (a container, `unshare`) reads as gone here, so the age rule is the only guard
  * against a holder in another namespace; see docs/WORKTREES.md.
  */
-function staleLockIdentity(lock: string): fs.BigIntStats | undefined {
+type WorktreeLockIdentity = Pick<fs.BigIntStats, "dev" | "ino" | "ctimeNs" | "mtimeNs"> & { contents: string | undefined };
+
+function staleLockIdentity(commonDir: string, lock: string): WorktreeLockIdentity | undefined {
   const stat = fs.lstatSync(lock, { bigint: true });
+  if (!stat.isFile()) return undefined;
   let pid = NaN;
-  try { pid = Number.parseInt(fs.readFileSync(lock, "utf8").trim(), 10); } catch { /* unreadable: judge by age */ }
+  let contents: string | undefined;
+  try {
+    contents = readVerified(commonDir, lock);
+    pid = Number.parseInt(contents.trim(), 10);
+  } catch { /* unreadable: judge by age */ }
+  const identity = (): WorktreeLockIdentity => ({ dev: stat.dev, ino: stat.ino, ctimeNs: stat.ctimeNs, mtimeNs: stat.mtimeNs, contents });
   if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) {
     try {
       process.kill(pid, 0);
     } catch (err: any) {
-      if (err?.code === "ESRCH") return stat; // the holder is gone
+      if (err?.code === "ESRCH") return identity(); // the holder is gone
     }
   }
   const age = Date.now() - Number(stat.mtimeMs);
   // A lock with no readable pid: the holder created it and died before writing (or is about to write). A short grace
   // covers the writer; after that nobody is coming, so waiting out the full ten minutes would only block everyone.
   const unreadable = !(Number.isSafeInteger(pid) && pid > 0);
-  return age > (unreadable ? Math.min(lockSettings.unreadableGraceMs, lockSettings.staleMs) : lockSettings.staleMs) ? stat : undefined;
+  return age > (unreadable ? Math.min(lockSettings.unreadableGraceMs, lockSettings.staleMs) : lockSettings.staleMs)
+    ? identity()
+    : undefined;
 }
 
 class LockTakeoverError extends Error {}
@@ -207,9 +218,9 @@ class LockTakeoverError extends Error {}
  * that is never unlinked, so a reclaimer killed mid-way cannot wedge it): two waiters that both found the lock stale
  * cannot both unlink, so one can never delete the live lock the other just created. Under the guard the lock is
  * judged again and unlinked only if it is still the file that was judged (device, inode, change and modification
- * time). Without the `flock` utility a stale lock is reported, not taken.
+ * time, plus lock contents to detect inode reuse). Without the `flock` utility a stale lock is reported, not taken.
  */
-function takeOverStaleLock(lock: string): void {
+function takeOverStaleLock(commonDir: string, lock: string): void {
   let guard: FileGuard | null;
   try {
     guard = acquireFileGuard(`${lock}.reclaim`, { label: "Worktree lock reclaim guard" });
@@ -218,11 +229,14 @@ function takeOverStaleLock(lock: string): void {
   }
   if (!guard) return; // another process is reclaiming right now; look again on the next turn
   try {
-    const judged = staleLockIdentity(lock);
+    const judged = staleLockIdentity(commonDir, lock);
     if (!judged) return;
     lockSeams.afterStaleCheck?.();
     const now = fs.lstatSync(lock, { bigint: true });
-    if (now.dev !== judged.dev || now.ino !== judged.ino || now.ctimeNs !== judged.ctimeNs || now.mtimeNs !== judged.mtimeNs) return;
+    if (!now.isFile() || now.dev !== judged.dev || now.ino !== judged.ino || now.ctimeNs !== judged.ctimeNs || now.mtimeNs !== judged.mtimeNs) return;
+    let contents: string | undefined;
+    try { contents = readVerified(commonDir, lock); } catch { /* unreadable: retain the stat-only age-based decision */ }
+    if (contents !== judged.contents) return;
     fs.unlinkSync(lock);
   } finally {
     releaseFileGuard(guard);
@@ -243,14 +257,16 @@ export function withWorktreeLock<T>(commonDir: string, fn: () => T): T {
   const lock = path.join(registryDir(commonDir), "worktrees.lock");
   let held = false;
   let identity: ReturnType<typeof writeExclusiveVerified> | undefined;
+  let ownerContents: string | undefined;
   for (let attempt = 0; attempt * 50 < lockSettings.waitMs && !held; attempt++) {
     try {
-      identity = writeExclusiveVerified(commonDir, lock, String(process.pid));
+      ownerContents = `${process.pid}:${randomUUID()}`;
+      identity = writeExclusiveVerified(commonDir, lock, ownerContents);
       held = true;
     } catch (err: any) {
       if (err?.code !== "EEXIST") throw err;
       try {
-        takeOverStaleLock(lock);
+        takeOverStaleLock(commonDir, lock);
       } catch (takeoverError) {
         if (takeoverError instanceof LockTakeoverError) throw takeoverError;
         /* raced with the holder */
@@ -264,7 +280,9 @@ export function withWorktreeLock<T>(commonDir: string, fn: () => T): T {
     return fn();
   } finally {
     lockDepth = 0;
-    try { unlinkVerified(commonDir, lock, identity); } catch { /* a stale lock expires */ }
+    try {
+      if (readVerified(commonDir, lock) === ownerContents) unlinkVerified(commonDir, lock, identity);
+    } catch { /* another owner replaced the lock; leave it for that owner or stale-lock recovery */ }
   }
 }
 

@@ -79,7 +79,7 @@ function runSegment(segment) {
         }
         if (message.timeout && !result.timedOut) {
           result.timedOut = message.timeout;
-          console.error(`\nTEST FILE TIMEOUT after ${timeoutSecs}s: ${message.timeout}\nlast output:\n${message.tail.map((l) => `  | ${l}`).join("\n")}`);
+          console.error(`\nTEST FILE TIMEOUT after ${message.timeoutSecs ?? timeoutSecs}s: ${message.timeout}\nlast output:\n${message.tail.map((l) => `  | ${l}`).join("\n")}`);
           killGroup(child);
         }
       }

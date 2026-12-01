@@ -66,15 +66,17 @@ test("a server that obeys: `shutdown` is answered, `exit` ends it, nothing is si
 });
 
 test("a server that ignores `shutdown` and `exit` but obeys SIGTERM is ended by SIGTERM, after the first two graces and long before the third", async () => {
-  // The SIGTERM grace is left at 30 s: a shutdown that came back in about 200 ms was not ended by SIGKILL.
-  const s = open({ ignoreShutdown: true, ignoreStdinEnd: true }, { "a.ts": "x\n" }, { timings: { ...GRACES, termGraceMs: 30_000 } });
+  // Keep the SIGTERM grace at 30 s, but allow a loaded runner enough time to deliver the exit notification before
+  // SIGTERM. A 100 ms exit grace made the scripted child occasionally miss the notification under Node 22 CI load.
+  const exitGraceMs = 1_000;
+  const s = open({ ignoreShutdown: true, ignoreStdinEnd: true }, { "a.ts": "x\n" }, { timings: { ...GRACES, exitGraceMs, termGraceMs: 30_000 } });
   try {
     await s.mgr.hover("a.ts", 1, 1);
     const [pid] = s.mgr.serverPids();
     const [, elapsed] = await timed(() => s.mgr.shutdownAll());
     assert.equal(alive(pid), false);
     assert.deepEqual(stops(s), ["shutdown", "exit"], "both arrived and were ignored");
-    assertAbout(elapsed, 200, "the reply grace and the exit grace, then SIGTERM");
+    assertAbout(elapsed, GRACES.shutdownReplyMs! + exitGraceMs, "the reply grace and the exit grace, then SIGTERM");
   } finally {
     await s.close();
   }

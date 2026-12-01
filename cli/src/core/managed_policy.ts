@@ -18,14 +18,15 @@
  * one, and no managed tier sets anything under `[verification]`.
  */
 import type { PolicyTomlDocument, PolicyTomlEntry } from "./managed_policy_toml.js";
+import { PLUGIN_PERMISSION_KINDS, type PluginPermission } from "./plugin_manifest.js";
 
 /**
  * Version of the policy document. Every added, removed or changed key bumps it, and a reader refuses a version it does
  * not list, so a newer policy is never half-understood: upgrade Nexus first, then roll out the policy. Each version is
  * recorded in docs/protocol/POLICY_VERSIONS.json.
  */
-export const POLICY_SCHEMA_VERSION = 1;
-export const SUPPORTED_POLICY_SCHEMA_VERSIONS: readonly number[] = [POLICY_SCHEMA_VERSION];
+export const POLICY_SCHEMA_VERSION = 2;
+export const SUPPORTED_POLICY_SCHEMA_VERSIONS: readonly number[] = [1, POLICY_SCHEMA_VERSION];
 
 /** The effects a policy can require a human decision for. */
 export type HumanEffect = "exec" | "write_workspace" | "egress";
@@ -102,6 +103,8 @@ export interface McpPolicy {
 export interface PluginsPolicy {
   /** The only plugin files that may be imported: `sha256:<64 hex digits>` or `file:/absolute/path`. */
   allow?: string[];
+  /** The plugin capabilities a package may request at install; absent means unrestricted. */
+  permission_allow?: PluginPermission[];
   /** Plugins from the workspace are not imported. */
   disable_workspace?: boolean;
 }
@@ -149,10 +152,10 @@ export interface ProjectRelaxations {
 type ItemCheck = (item: string) => string | undefined;
 
 export type PolicyKeySpec =
-  | { kind: "bool"; merge: "or" }
+  | { kind: "bool"; merge: "or"; sinceVersion?: number }
   /** `values` in increasing order of restriction. */
-  | { kind: "enum"; merge: "max"; values: readonly string[] }
-  | { kind: "list"; merge: "union" | "intersection"; check: ItemCheck; describe: string };
+  | { kind: "enum"; merge: "max"; values: readonly string[]; sinceVersion?: number }
+  | { kind: "list"; merge: "union" | "intersection"; check: ItemCheck; describe: string; sinceVersion?: number };
 
 const BOOL: PolicyKeySpec = { kind: "bool", merge: "or" };
 const HUMAN_EFFECTS: readonly HumanEffect[] = ["exec", "write_workspace", "egress"];
@@ -226,6 +229,7 @@ export const POLICY_KEYS = {
   },
   plugins: {
     allow: allowlist(pluginEntry, "plugin entries"),
+    permission_allow: { ...allowlist(oneOf(PLUGIN_PERMISSION_KINDS), "plugin permission kinds"), sinceVersion: 2 },
     disable_workspace: BOOL,
   },
   workspace: {
@@ -247,7 +251,8 @@ export type PolicyValidationCode =
   | "unknown_table"
   | "unknown_key"
   | "wrong_type"
-  | "bad_value";
+  | "bad_value"
+  | "unsupported";
 
 /** A parsed file that is not a policy document. `message` is `line N: <detail>` (or the detail alone); no trailing period. */
 export class PolicyValidationError extends Error {
@@ -320,7 +325,11 @@ export function validatePolicyDocument(toml: PolicyTomlDocument): ValidatedPolic
     for (const [key, entry] of table.entries) {
       const name = `${tableName}.${key}`;
       if (!Object.hasOwn(SPEC[tableName], key)) throw new PolicyValidationError("unknown_key", `unknown key '${name}'`, entry.line);
-      out[key] = validateValue(name, SPEC[tableName][key], entry);
+      const spec = SPEC[tableName][key];
+      if ("sinceVersion" in spec && spec.sinceVersion !== undefined && version.value < spec.sinceVersion) {
+        throw new PolicyValidationError("unsupported", `key '${name}' requires schema_version ${spec.sinceVersion}`, entry.line);
+      }
+      out[key] = validateValue(name, spec, entry);
       lines.set(name, entry.line);
     }
     document[tableName] = out;
@@ -531,7 +540,7 @@ export interface EffectivePolicy {
   egress: { inspector: Decided<EgressInspectorFloor | undefined>; allowed_domains: EffectiveAllowlist; secret_destinations: EffectiveAllowlist };
   sandbox: { required: Decided<boolean>; forbid_network: Decided<boolean> };
   mcp: { allow: EffectiveAllowlist; disable_workspace: Decided<boolean> };
-  plugins: { allow: EffectiveAllowlist; disable_workspace: Decided<boolean> };
+  plugins: { allow: EffectiveAllowlist; permission_allow: EffectiveAllowlist; disable_workspace: Decided<boolean> };
   workspace: { disable_env_trust: Decided<boolean> };
 }
 
@@ -665,7 +674,11 @@ export function mergePolicies(system?: PolicyTier, user?: PolicyTier, project?: 
     },
     sandbox: { required: decideBool(tiers, "sandbox", "required"), forbid_network: decideBool(tiers, "sandbox", "forbid_network") },
     mcp: { allow: decideAllowlist(tiers, "mcp", "allow"), disable_workspace: decideBool(tiers, "mcp", "disable_workspace") },
-    plugins: { allow: decideAllowlist(tiers, "plugins", "allow"), disable_workspace: decideBool(tiers, "plugins", "disable_workspace") },
+    plugins: {
+      allow: decideAllowlist(tiers, "plugins", "allow"),
+      permission_allow: decideAllowlist(tiers, "plugins", "permission_allow"),
+      disable_workspace: decideBool(tiers, "plugins", "disable_workspace"),
+    },
     workspace: { disable_env_trust: decideBool(tiers, "workspace", "disable_env_trust") },
   });
 }
@@ -866,6 +879,18 @@ export function permitsPlugin(policy: EffectivePolicy, plugin: PluginFileDescrip
   const matches = (entry: string): boolean => (entry.startsWith("sha256:") ? entry.slice(7) === plugin.sha256 : entry.startsWith("file:") && entry.slice(5) === plugin.path);
   if (!list.restricted || list.values.some(matches)) return { allowed: true, value: plugin, source: list.source };
   return refuse(`plugin '${plugin.path}' is not imported: it is not in the managed allowlist (plugins.allow).`, allowlistRefuser(list, matches));
+}
+
+/** Whether an installed plugin package may request every capability it declares under the managed policy. */
+export function permitsPluginPermissions(policy: EffectivePolicy, permissions: readonly PluginPermission[]): PolicyDecision<readonly PluginPermission[]> {
+  const list = policy.plugins.permission_allow;
+  const missing = permissions.filter((permission) => !list.values.includes(permission));
+  if (!list.restricted || missing.length === 0) return { allowed: true, value: permissions, source: list.source };
+  const first = missing[0];
+  return refuse(
+    `plugin install is refused: permission kind '${first}' is not allowed by managed policy (plugins.permission_allow).`,
+    allowlistRefuser(list, (entry) => entry === first),
+  );
 }
 
 export type ManagedCommandDecision =

@@ -8,6 +8,7 @@
 import * as crypto from "node:crypto";
 import * as path from "node:path";
 import { ancestryProblem } from "../safe_fs.js";
+import { isPathStrictlyWithin } from "../path_within.js";
 
 export class WorktreePathError extends Error {
   constructor(message: string) {
@@ -32,6 +33,12 @@ export function validateBranchName(name: string): string | undefined {
   if (name.startsWith("/") || name.endsWith("/") || name.endsWith(".") || name.endsWith(".lock")) return "branch name has an invalid start or end";
   if (name.split("/").some((part) => part.startsWith(".") || part.endsWith(".lock"))) return "branch name has a component starting with '.' or ending in '.lock'";
   return undefined;
+}
+
+/** Filesystem- and ref-safe name; the hash keeps two ids that sanitise the same apart. */
+export function gitSlug(value: string): string {
+  const clean = value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "unit";
+  return `${clean}-${crypto.createHash("sha256").update(value).digest("hex").slice(0, 8)}`;
 }
 
 /** A file-system-safe name for a branch: `[A-Za-z0-9._-]` only, no leading dot or dash, bounded length. */
@@ -118,8 +125,8 @@ export function resolveWorktreePath(input: ResolveInput): { path: string; root: 
   if (!path.isAbsolute(rendered)) throw new WorktreePathError("rendered worktree path is not absolute");
   const target = path.resolve(rendered);
   const root = allowedRoot(input.repoPath, input.layout);
-  const relative = path.relative(root, target);
-  const inside = relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+  // Strictly below allowed root; `..hid` under the root is inside (#800).
+  const inside = isPathStrictlyWithin(target, root);
   if (!inside && !input.allowOutside) {
     throw new WorktreePathError(`worktree path is outside ${input.layout === "nexus" ? ".nexus/worktrees/" : "the repository's parent directory"}; refusing (operator config worktree.allowOutside overrides)`);
   }

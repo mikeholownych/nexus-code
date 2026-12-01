@@ -119,6 +119,11 @@ async function startGateway(script) {
       res.end(JSON.stringify({ data: [{ id: "m" }] }));
       return;
     }
+    if (req.method !== "POST" || !req.url?.endsWith("/chat/completions")) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "scripted gateway route not found" } }));
+      return;
+    }
     req.on("data", () => {});
     req.on("end", () => {
       const reply = script[n++];

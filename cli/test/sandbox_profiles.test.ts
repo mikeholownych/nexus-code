@@ -15,8 +15,8 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { sandboxNetworkEnabled, setSandboxNetworkFlag } from "../src/sandbox.js";
-import { setSandboxNetworkProfile } from "../src/sandbox_network.js";
+import { sandboxNetworkEnabled, sandboxPostureInputFromConfig, setSandboxNetworkFlag } from "../src/sandbox.js";
+import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
 import { clampSandbox, clampSandboxNetwork, mergePolicies, type EffectivePolicy } from "../src/core/managed_policy.js";
 import {
   PROFILE_SPECS,
@@ -76,6 +76,41 @@ describe("grammar of --sandbox [engine]:profile", () => {
     assert.ok(message.length < 400, `message is ${message.length} chars`);
     assert.match((() => { try { parseSandboxValue("docker:read-only"); return ""; } catch (error) { return (error as Error).message; } })(), /read-only confinement needs Bubblewrap/);
   });
+});
+
+test("sandbox posture input is derived once from resolved config and doctor overrides", () => {
+  const previousFlag = sandboxNetworkFlagSet();
+  const previousProfile = sandboxNetworkProfileValue();
+  try {
+    setSandboxNetworkFlag(false);
+    setSandboxNetworkProfile(true);
+    const config = {
+      sandbox: "auto",
+      approvalMode: "review",
+      sandboxProfile: ":network",
+    } as HarnessConfig;
+    assert.deepEqual(sandboxPostureInputFromConfig(config), {
+      sandbox: "auto",
+      readOnly: false,
+      network: true,
+      profile: ":network",
+    });
+    assert.deepEqual(sandboxPostureInputFromConfig({ ...config, approvalMode: "read-only" }, { source: "configured setting" }), {
+      sandbox: "auto",
+      readOnly: true,
+      network: true,
+      profile: ":network",
+      source: "configured setting",
+    });
+    assert.deepEqual(sandboxPostureInputFromConfig(undefined, { sandboxFallback: "bwrap", readOnly: true }), {
+      sandbox: "bwrap",
+      readOnly: true,
+      network: true,
+    });
+  } finally {
+    setSandboxNetworkFlag(previousFlag);
+    setSandboxNetworkProfile(previousProfile);
+  }
 });
 
 describe("named profile network enforcement", () => {

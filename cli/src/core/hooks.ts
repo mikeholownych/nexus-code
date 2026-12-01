@@ -12,7 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { extensionTrustEntry, extensionTrustStorePath, readExtensionTrust, revokeExtension, type ExtensionTrustEntry, type ExtensionTrustFile, type ExtensionTrustId, type ExtensionTrustStore } from "./content_trust.js";
-import { hookEnvironment, hookLine, hookOutputDigest, reduceHookOutput, runHookProcess } from "./hook_runner.js";
+import { hookEnvironment, hookLine, hookOutputDigest, isHomeRelativeArgv, reduceHookOutput, runHookProcess } from "./hook_runner.js";
 import type { ContextAdmissionHook, EvidenceEmissionHook, ExecutionReceipt } from "./spine.js";
 import type { EffectivePolicy } from "./managed_policy.js";
 import { managedPolicy } from "./policy_runtime.js";
@@ -23,11 +23,22 @@ import { decodeStrictUtf8, fileStamp, parseStrictJson, readHardenedFile, type Ke
 
 export const HOOKS_SCHEMA_VERSION = 1;
 
-export const HOOK_EVENTS = ["pre-tool", "post-tool"] as const;
+export const HOOK_EVENTS = ["pre-tool", "post-tool", "pre-verify", "post-verify", "permission-request", "session-start", "session-end", "stop", "pre-compact"] as const;
 export type HookEvent = (typeof HOOK_EVENTS)[number];
+const HOOK_EVENT_NAMES: Record<HookEvent, HookInput["hook_event_name"]> = {
+  "pre-tool": "PreToolUse",
+  "post-tool": "PostToolUse",
+  "pre-verify": "PreVerify",
+  "post-verify": "PostVerify",
+  "permission-request": "PermissionRequest",
+  "session-start": "SessionStart",
+  "session-end": "SessionEnd",
+  stop: "Stop",
+  "pre-compact": "PreCompact",
+};
 
 /** Events other tools have that this version does not run. Named so the message can say so instead of "unknown key". */
-const UNSUPPORTED_EVENTS = new Set(["pre-verify", "post-verify", "permission-request", "session-start", "session-end", "stop", "pre-compact"]);
+const UNSUPPORTED_EVENTS = new Set<string>([]);
 
 export const HOOK_DEFAULT_TIMEOUT_SECS = 10;
 export const HOOK_MAX_TIMEOUT_SECS = 60;
@@ -52,9 +63,18 @@ export interface HookDeclaration {
 /** A hooks file (`~/.config/nexus/hooks.json` or `<workspace>/.nexus/hooks.json`). */
 export interface HooksFile {
   version: 1;
+  /** Extra trusted interpreter directories for project hooks, read only from the operator's file. */
+  trusted_program_dirs?: string[];
   hooks: {
     "pre-tool"?: HookDeclaration[];
     "post-tool"?: HookDeclaration[];
+    "pre-verify"?: HookDeclaration[];
+    "post-verify"?: HookDeclaration[];
+    "permission-request"?: HookDeclaration[];
+    "session-start"?: HookDeclaration[];
+    "session-end"?: HookDeclaration[];
+    "stop"?: HookDeclaration[];
+    "pre-compact"?: HookDeclaration[];
   };
 }
 
@@ -64,7 +84,7 @@ export interface HookInput {
   /** The workspace, absolute. */
   cwd: string;
   /** The event under the name other tools' hook scripts expect. */
-  hook_event_name: "PreToolUse" | "PostToolUse";
+  hook_event_name: "PreToolUse" | "PostToolUse" | "PreVerify" | "PostVerify" | "PermissionRequest" | "SessionStart" | "SessionEnd" | "Stop" | "PreCompact";
   nexus_event: HookEvent;
   permission_mode: "review" | "auto" | "read-only";
   /** The Nexus tool name (`run_command`, `write_file`, ...). */
@@ -137,6 +157,13 @@ export class HooksConfigError extends Error {
   }
 }
 
+export class HookLifecycleDeniedError extends Error {
+  constructor(event: HookEvent, reason: string) {
+    super(`${event} hook denied the lifecycle action: ${reason}`);
+    this.name = "HookLifecycleDeniedError";
+  }
+}
+
 export function operatorHooksPath(): string {
   return path.join(os.homedir(), ".config", "nexus", "hooks.json");
 }
@@ -166,13 +193,32 @@ export function validateHooksFile(raw: unknown, positions?: KeyPositions): Hooks
   };
 
   if (!isRecord(raw)) return fail("the document must be a JSON object");
-  onlyKeys(raw, ["version", "hooks"], "");
+  onlyKeys(raw, ["version", "hooks", "trusted_program_dirs"], "");
   if (raw.version !== HOOKS_SCHEMA_VERSION) fail(`version must be ${HOOKS_SCHEMA_VERSION}`);
+  let trustedProgramDirs: string[] | undefined;
+  if (raw.trusted_program_dirs !== undefined) {
+    const entries = raw.trusted_program_dirs;
+    if (!Array.isArray(entries) || entries.length > 32) {
+      fail("trusted_program_dirs must be an array of at most 32 absolute directories");
+    }
+    const seen = new Set<string>();
+    const directories: string[] = [];
+    for (const [index, entry] of (entries as unknown[]).entries()) {
+      if (typeof entry !== "string" || entry.length === 0 || entry.length > 4096 || entry.includes("\0") || !path.isAbsolute(entry)) {
+        fail(`trusted_program_dirs[${index}] must be an absolute directory path of at most 4096 characters`);
+      }
+      const directory = entry as string;
+      if (seen.has(directory)) fail(`trusted_program_dirs[${index}] duplicates ${JSON.stringify(directory)}`);
+      seen.add(directory);
+      directories.push(directory);
+    }
+    trustedProgramDirs = directories;
+  }
   const hooks = raw.hooks;
   if (!isRecord(hooks)) return fail("hooks must be an object");
   onlyKeys(hooks, HOOK_EVENTS, "hooks", (key) => (UNSUPPORTED_EVENTS.has(key) ? `event '${key}' is not supported in this version` : `unknown event '${key}'`));
 
-  const out: HooksFile = { version: 1, hooks: {} };
+  const out: HooksFile = { version: 1, ...(trustedProgramDirs ? { trusted_program_dirs: trustedProgramDirs } : {}), hooks: {} };
   for (const event of HOOK_EVENTS) {
     const list = hooks[event];
     if (list === undefined) continue;
@@ -196,6 +242,8 @@ export function validateHooksFile(raw: unknown, positions?: KeyPositions): Hooks
       const text = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= COMMAND_LIMIT && !value.includes("\0");
       if (Array.isArray(command)) {
         if (command.length === 0 || command.length > ARGV_LIMIT || !command.every(text)) fail(`${at}.command must be a non-empty string, or an array of 1 to ${ARGV_LIMIT} non-empty strings`);
+        // Nexus does not expand `~`: the home directory would come from the environment (CodeQL #86).
+        if (isHomeRelativeArgv(command[0] as string)) fail(`${at}.command[0] starts with '~'; give the program's absolute path (Nexus does not expand '~')`);
       } else if (!text(command) || !(command as string).trim()) {
         fail(`${at}.command must be a non-empty string, or an array of 1 to ${ARGV_LIMIT} non-empty strings`);
       }
@@ -289,24 +337,25 @@ const inside = (root: string, target: string): boolean => {
   return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
 };
 
-/** Where no interpreter is taken from, whatever PATH says: anyone, or the workspace itself, can put a file there. */
+/** Directories in which project-hook interpreters are never trusted, even when explicitly configured. */
 export const UNTRUSTED_PROGRAM_ROOTS: readonly string[] = ["/proc", "/dev", "/tmp", "/var/tmp", "/run", "/sys"];
-/** Looked in after the trusted entries of PATH. */
+/** Fixed system directories searched for project-hook interpreters. */
 export const TRUSTED_PROGRAM_DIRS: readonly string[] = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 export interface TrustedProgramOptions {
-  /** PATH to search for a bare name. Default: this process's PATH. */
-  searchPath?: string;
+  /** Additional directories configured by the operator's hooks.json. Project files cannot supply these. */
+  operatorDirs?: readonly string[];
+  /** Extra roots refused by the resolver (test seam). */
   untrustedRoots?: readonly string[];
 }
 
 /**
  * The installed program a project hook's interpreter name stands for, as an absolute path, or why there is none.
- * A bare name is looked up in the entries of PATH that are trusted directories, then in the fixed system directories;
- * an absolute path must lie in a trusted directory itself. A directory is trusted when it is absolute, resolves
+ * A bare name is looked up in additional directories from the operator's hooks.json, then the fixed system directories;
+ * an absolute path must lie in one of those directories. A directory is trusted when it is absolute, resolves
  * outside the workspace and outside the untrusted roots, belongs to root or this user, and is not writable by group
- * or others. Empty and relative PATH entries, which mean "the current directory", are never used. The file found
- * must be a regular executable file under the same conditions.
+ * or others. Empty and relative configured directory entries, which mean "the current directory", are never used. The
+ * file found must be a regular executable file under the same conditions.
  */
 export function trustedProgram(name: string, workspace: string, options: TrustedProgramOptions = {}): { path: string } | { problem: string } {
   const untrusted = options.untrustedRoots ?? UNTRUSTED_PROGRAM_ROOTS;
@@ -337,19 +386,20 @@ export function trustedProgram(name: string, workspace: string, options: Trusted
       return undefined;
     }
   };
+  const dirs = [...(options.operatorDirs ?? []), ...TRUSTED_PROGRAM_DIRS];
+  const allowedDirs = new Set(dirs.map(trustedDir).filter((dir): dir is string => dir !== undefined));
   if (name.includes("/")) {
     if (!path.isAbsolute(name)) return { problem: `${name} is a relative path that leaves the workspace` };
     const dir = trustedDir(path.dirname(name));
-    const found = dir === undefined ? undefined : programIn(dir, path.basename(name));
-    return found ? { path: found } : { problem: `${name} is not a program in a trusted directory (one that belongs to root or to you, that others cannot write, and that is not the workspace, a temporary directory, /proc or /dev)` };
+    const found = dir === undefined || !allowedDirs.has(dir) ? undefined : programIn(dir, path.basename(name));
+    return found ? { path: found } : { problem: `${name} is not a program in a trusted system or operator-configured directory (one that belongs to root or to you, that others cannot write, and that is not the workspace, a temporary directory, /proc or /dev)` };
   }
-  const dirs = [...(options.searchPath ?? process.env.PATH ?? "").split(path.delimiter), ...TRUSTED_PROGRAM_DIRS];
   for (const entry of dirs) {
     const dir = trustedDir(entry);
     const found = dir === undefined ? undefined : programIn(dir, name);
     if (found) return { path: found };
   }
-  return { problem: `${name} was not found in a trusted directory of PATH (one that belongs to root or to you, that others cannot write, and that is not the workspace, the current directory, a temporary directory, /proc or /dev)` };
+  return { problem: `${name} was not found in a trusted system or operator-configured directory (one that belongs to root or to you, that others cannot write, and that is not the workspace, a temporary directory, /proc or /dev)` };
 }
 
 /** The bytes of the regular file at `target`, at most `limit`. Never waits: a FIFO or device put there is refused. */
@@ -511,7 +561,7 @@ export function planProjectCommand(command: string | string[], workspace: string
     if (typeof script === "object") return refuse(script.problem);
     rest++;
     // The name is resolved here, to an absolute path in a trusted directory, and that path is what is started: a
-    // name left to the hook's own PATH lookup could be answered by the workspace (".", an empty or relative entry).
+    // name left to spawn's PATH lookup could be answered by the workspace (".", an empty or relative entry).
     const trusted = trustedProgram(program, workspace, options);
     if ("problem" in trusted) return refuse(trusted.problem);
     installed = trusted.path;
@@ -545,12 +595,12 @@ const hashed = new Map<string, string>();
  * must pass `planProjectCommand`; what that refuses cannot be pinned, and so cannot be approved.
  * `workspace` is the workspace's real path. Returns `problem` when the file cannot be pinned.
  */
-export function coveredProjectFiles(file: HooksFile, workspace: string): { files: ExtensionTrustFile[] } | { problem: string } {
+export function coveredProjectFiles(file: HooksFile, workspace: string, options: TrustedProgramOptions = {}): { files: ExtensionTrustFile[] } | { problem: string } {
   const covered = new Map<string, string>();
   for (const event of HOOK_EVENTS) {
     for (const [index, hook] of (file.hooks[event] ?? []).entries()) {
       const at = `hooks.${event}[${index}].command`;
-      const plan = planProjectCommand(hook.command, workspace);
+      const plan = planProjectCommand(hook.command, workspace, options);
       if ("problem" in plan) return { problem: `${at}: ${plan.problem}` };
       for (const pin of plan.pins) {
         if (covered.has(pin.path)) continue;
@@ -677,11 +727,11 @@ export interface ProjectHooksState {
  * Whether a project hooks file is in force. It is `active` only when the session may write, its exact bytes are the
  * approved ones, and so are the bytes of every workspace file its commands run.
  */
-export function projectHooksState(workspace: string, loaded: LoadedHooksFile, approval: ExtensionTrustEntry | undefined, readOnly: boolean): ProjectHooksState {
+export function projectHooksState(workspace: string, loaded: LoadedHooksFile, approval: ExtensionTrustEntry | undefined, readOnly: boolean, operatorDirs: readonly string[] = []): ProjectHooksState {
   if (loaded.state === "absent") return { status: "absent", files: [] };
   if (readOnly) return { status: "read_only", files: [] };
   if (loaded.state === "invalid") return { status: "invalid", problem: loaded.problem, files: [] };
-  const covered = coveredProjectFiles(loaded.file, workspace);
+  const covered = coveredProjectFiles(loaded.file, workspace, { operatorDirs });
   if ("problem" in covered) return { status: "invalid", problem: covered.problem, files: [] };
   const { files } = covered;
   if (!approval) return { status: "not_approved", files };
@@ -724,10 +774,12 @@ export function inspectHookSources(input: HookSourcesInput): HookSources {
   const projectPath = projectHooksPath(workspace);
   const id: ExtensionTrustId = { kind: "project-hooks", scope: workspace, key: PROJECT_HOOKS_FILE };
   const trust = readExtensionTrust(input.trustStorePath ?? extensionTrustStorePath());
+  const operator = loadOperatorHooks(operatorPath, workspace);
   const loaded = loadHooksFile(projectPath, false);
-  const state = projectHooksState(workspace, loaded, extensionTrustEntry(trust.entries, id), input.readOnly);
+  const operatorDirs = operator.state === "ok" ? operator.file.trusted_program_dirs ?? [] : [];
+  const state = projectHooksState(workspace, loaded, extensionTrustEntry(trust.entries, id), input.readOnly, operatorDirs);
   return {
-    operator: { path: operatorPath, loaded: loadOperatorHooks(operatorPath, workspace) },
+    operator: { path: operatorPath, loaded: operator },
     project: { path: projectPath, id, loaded, ...state },
     ...(trust.problem ? { trustProblem: trust.problem } : {}),
   };
@@ -778,6 +830,7 @@ export class HookRegistry {
   private readonly told = new Set<string>();
   /** Settles when the hook run before the next one has ended. */
   private last: Promise<unknown> = Promise.resolve();
+  private lifecycleCounter = 0;
   /** Calls that passed pre-tool admission and have not produced their receipt yet. */
   private readonly admitted = new Map<string, { toolName: string; args: Record<string, unknown>; step: number | undefined; sessionId: string; metadata: Record<string, any> }>();
 
@@ -813,7 +866,7 @@ export class HookRegistry {
     return read;
   }
 
-  private projectFile(): HooksFile | undefined {
+  private projectFile(operatorDirs: readonly string[]): HooksFile | undefined {
     const workspace = realWorkspace(this.options.workspace());
     const file = projectHooksPath(workspace);
     const loaded = this.load(file, false);
@@ -821,7 +874,7 @@ export class HookRegistry {
     const id: ExtensionTrustId = { kind: "project-hooks", scope: workspace, key: PROJECT_HOOKS_FILE };
     const storePath = this.options.trustStorePath ?? extensionTrustStorePath();
     const approval = extensionTrustEntry(this.approvals().entries, id);
-    const state = projectHooksState(workspace, loaded, approval, this.options.readOnly());
+    const state = projectHooksState(workspace, loaded, approval, this.options.readOnly(), operatorDirs);
     if (state.status === "active") return (loaded as Extract<LoadedHooksFile, { state: "ok" }>).file;
     if (state.status === "absent") {
       // An approved file that is gone is no longer approved: the same bytes put back later ask again.
@@ -862,12 +915,13 @@ export class HookRegistry {
       this.notice(`every tool call is denied while the hooks file is invalid. ${invalid}`);
       return { invalid, sources: [] };
     }
+    const operatorDirs = operator.state === "ok" ? operator.file.trusted_program_dirs ?? [] : [];
     const sources: ResolvedHooks["sources"] = operator.state === "ok" ? [{ source: "operator", file: operator.file }] : [];
     // The order of sources: the operator's, then the workspace's manifest plugins, then the project's own file.
-    for (const plugin of this.manifestPlugins()) {
+    for (const plugin of this.manifestPlugins(operatorDirs)) {
       for (const file of plugin.hooks) sources.push({ source: "workspace-plugin", file, plugin });
     }
-    const project = this.projectFile();
+    const project = this.projectFile(operatorDirs);
     if (project) sources.push({ source: "project", file: project });
     return { sources };
   }
@@ -876,7 +930,7 @@ export class HookRegistry {
    * The workspace's manifest plugins that are in force. One that is declared and not in force is told once per state:
    * a guard the repository ships and that is not running must not look as if it were.
    */
-  private manifestPlugins(): WorkspaceManifestPlugin[] {
+  private manifestPlugins(operatorDirs: readonly string[] = []): WorkspaceManifestPlugin[] {
     const workspace = realWorkspace(this.options.workspace());
     const readOnly = this.options.readOnly();
     let plugins: WorkspaceManifestPlugin[];
@@ -887,6 +941,7 @@ export class HookRegistry {
         trusted: this.options.workspaceTrusted ? this.options.workspaceTrusted() : isWorkspaceTrusted(workspace, readOnly),
         policy: this.options.policy ?? managedPolicy,
         approvals: this.approvals().entries,
+        operatorProgramDirs: operatorDirs,
       });
     } catch {
       return [];
@@ -927,16 +982,23 @@ export class HookRegistry {
     // workspace is the home directory itself.
     const state = path.join(os.homedir(), ".nexus", "hook-runs");
     const root = this.options.privateRoot ?? (inside(workspace, state) ? path.join(os.tmpdir(), `nexus-hook-runs-${process.getuid?.() ?? 0}`) : state);
+    const operatorDirs = this.currentOperatorProgramDirs();
     if (source === "workspace-plugin") {
       // The plugin as it is in force now: its approval names the bytes, and its directory is where scripts are named from.
       const expected = JSON.stringify(hook);
-      const plugin = this.manifestPlugins().find((candidate) => candidate.hooks.some((file) => HOOK_EVENTS.some((event) => (file.hooks[event] ?? []).some((declared) => JSON.stringify(declared) === expected))));
+      const plugin = this.manifestPlugins(operatorDirs).find((candidate) => candidate.hooks.some((file) => HOOK_EVENTS.some((event) => (file.hooks[event] ?? []).some((declared) => JSON.stringify(declared) === expected))));
       const approval = plugin && extensionTrustEntry(this.approvals().entries, plugin.id);
       if (!plugin || !approval) return { problem: "the plugin that declares the hook is no longer in force" };
-      return verifiedProjectCommand(hook.command, workspace, approval.files ?? [], root, { base: plugin.dir, tree: plugin.dir });
+      return verifiedProjectCommand(hook.command, workspace, approval.files ?? [], root, { base: plugin.dir, tree: plugin.dir, operatorDirs });
     }
     const approval = extensionTrustEntry(this.approvals().entries, { kind: "project-hooks", scope: workspace, key: PROJECT_HOOKS_FILE });
-    return verifiedProjectCommand(hook.command, workspace, approval?.files ?? [], root);
+    return verifiedProjectCommand(hook.command, workspace, approval?.files ?? [], root, { operatorDirs });
+  }
+
+  private currentOperatorProgramDirs(): readonly string[] {
+    const file = this.options.operatorFile ?? operatorHooksPath();
+    const loaded = this.load(file, true);
+    return loaded.state === "ok" ? loaded.file.trusted_program_dirs ?? [] : [];
   }
 
   /** `budget.leftMs` is what the hooks of this call may still use; the run's own time is taken from it. */
@@ -967,8 +1029,9 @@ export class HookRegistry {
       // Everything the workspace supplies (its own hooks file, its manifest plugins) runs from verified copies.
       const verified = source === "operator" ? undefined : this.verifiedCommand(hook, source);
       if (verified && "problem" in verified) return unstarted(verified.problem);
+      const command: string | string[] = verified ? verified.command : hook.command;
       return (this.options.run ?? runHookProcess)({
-        command: verified ? verified.command : hook.command,
+        command,
         cwd: input.cwd,
         env: hookEnvironment({ event, name: hook.name, source, workspace: input.cwd }),
         stdin: JSON.stringify(input),
@@ -1006,11 +1069,49 @@ export class HookRegistry {
       this.admitted.delete(callId);
       return { admitted: decision.admitted, ...(decision.reason ? { reason: decision.reason } : {}), ...(decision.denialReason ? { denialReason: decision.denialReason } : {}), runs: metadata.hookRuns ?? [] };
     }
+    if (event === "post-tool") {
+      const resolved = this.resolve();
+      if (resolved.invalid) return { admitted: false, reason: `[hooks] ${resolved.invalid}`, denialReason: "HOOKS_CONFIG_INVALID", runs: [] };
+      this.admitted.set(callId, { toolName, args, step: undefined, sessionId: this.options.sessionId(), metadata });
+      await this.postToolEmission({ invocationId: callId, status: response.success ? "COMPLETED" : "FAILED", success: response.success, output: response.output, ...(response.error === null ? {} : { error: response.error }) } as ExecutionReceipt);
+      return { admitted: true, runs: metadata.hookRuns ?? [] };
+    }
+    return this.runEvent(event, toolName, args, response, callId);
+  }
+
+  /** Runs a non-tool lifecycle event. A hook may refuse the pending action, but cannot approve any other gate. */
+  async runEvent(
+    event: HookEvent,
+    toolName: string,
+    args: Record<string, unknown>,
+    response?: NonNullable<HookInput["tool_response"]>,
+    invocationId = `hook-lifecycle-${++this.lifecycleCounter}`,
+  ): Promise<{ admitted: boolean; reason?: string; denialReason?: string; runs: HookRunSummary[] }> {
+    if (event === "pre-tool" || event === "post-tool") throw new Error(`${event} uses the execution-spine hook stages`);
     const resolved = this.resolve();
     if (resolved.invalid) return { admitted: false, reason: `[hooks] ${resolved.invalid}`, denialReason: "HOOKS_CONFIG_INVALID", runs: [] };
-    this.admitted.set(callId, { toolName, args, step: undefined, sessionId: this.options.sessionId(), metadata });
-    await this.postToolEmission({ invocationId: callId, status: response.success ? "COMPLETED" : "FAILED", success: response.success, output: response.output, ...(response.error === null ? {} : { error: response.error }) } as ExecutionReceipt);
-    return { admitted: true, runs: metadata.hookRuns ?? [] };
+    const hooks = resolved.sources.flatMap(({ source, file }) => hooksFor(file, event, toolName).map((hook) => ({ source, hook })));
+    const sessionId = this.options.sessionId();
+    const redact = this.options.redact ?? (<T>(value: T) => value);
+    const input: HookInput = {
+      session_id: sessionId,
+      cwd: this.options.workspace(),
+      hook_event_name: HOOK_EVENT_NAMES[event],
+      nexus_event: event,
+      permission_mode: this.options.permissionMode(),
+      tool_name: toolName,
+      tool_input: args,
+      ...(response ? { tool_response: redact({ ...response, output: response.output.slice(0, RESPONSE_OUTPUT_LIMIT) }) } : {}),
+    };
+    const budget = { leftMs: this.options.totalBudgetMs ?? HOOK_TOTAL_BUDGET_MS };
+    const runs: HookRunSummary[] = [];
+    for (const { source, hook } of hooks) {
+      const { summary, denialReason } = await this.runOne(event, source, hook, input, budget);
+      runs.push(summary);
+      this.options.record?.(undefined, invocationId, toolName, summary);
+      if (denialReason) return { admitted: false, reason: summary.reason, denialReason, runs };
+    }
+    return { admitted: true, runs };
   }
 
   /** The spine's context admission stage. It can only refuse: `{ admitted: true }` is "no hook objected". */

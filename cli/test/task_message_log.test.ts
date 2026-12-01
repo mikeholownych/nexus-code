@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { ChatMessage } from "../src/types.js";
-import { appendTaskMessages, readTaskMessages, TaskMessageLogError, type TaskMessageCursor } from "../src/core/task_message_log.js";
+import { appendTaskMessages, MAX_TASK_MESSAGE_LOG_BYTES, readTaskMessages, TaskMessageLogError, TaskMessageLogLimitError, type TaskMessageCursor } from "../src/core/task_message_log.js";
 
 const task = "message-log-fixture";
 const message = (content: string): ChatMessage => ({ role: "user", content });
@@ -136,6 +136,23 @@ test("new message logs and their directories remain private under a permissive u
     assert.equal(fs.statSync(file).mode & 0o077, 0);
     assert.equal(fs.statSync(path.dirname(file)).mode & 0o077, 0);
   } finally { process.umask(old); }
+}));
+
+test("append refuses to grow an oversized legacy message log and preserves committed history", () => fixture(file => {
+  const committed = appendTaskMessages(file, task, null, [], [message("committed")]);
+  assert.ok(committed);
+
+  // Sparse extension models a large legacy log without allocating hundreds of MiB in the test runner.
+  fs.truncateSync(file, MAX_TASK_MESSAGE_LOG_BYTES - 1);
+  const beforeBytes = fs.statSync(file).size;
+  assert.deepEqual(readTaskMessages(file, task, committed), [message("committed")]);
+  assert.throws(
+    () => appendTaskMessages(file, task, committed, [message("committed")], [message("committed"), message("next")]),
+    error => error instanceof TaskMessageLogLimitError,
+  );
+
+  assert.equal(fs.statSync(file).size, beforeBytes, "a denied append does not grow or rewrite the legacy log");
+  assert.deepEqual(readTaskMessages(file, task, committed), [message("committed")], "the committed cursor remains readable after refusal");
 }));
 
 test("decoded reuse still detects same-size ancestor tampering with an unchanged committed head", () => fixture(file => {

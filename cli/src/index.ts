@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import { execSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { AutonomousAgent } from "./agent.js";
-import { ApplicationCore } from "./core/app.js";
+import { createAdmittedApplicationCore } from "./core/app.js";
 import { InteractiveRepl } from "./repl.js";
 import { LocalLlmClient } from "./client.js";
 import { SessionManager } from "./session.js";
@@ -45,6 +45,7 @@ import { streamEventSink, streamObserver } from "./stream_json.js";
 import { RUN_RESULT_SCHEMA_VERSION, resolveRunTask, runExitCode, runJsonResult } from "./run_contract.js";
 import { VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, type VerifyJsonError } from "./verify_contract.js";
 import { VerifyInterrupted, VerifyUsageError, renderVerifyText, verifyChange, type VerifySandboxRequest } from "./core/verify.js";
+import { parseSandboxValue, SandboxProfileError } from "./sandbox_profile.js";
 import { acpStartupRefusal, runAcpStdio } from "./acp_stdio.js";
 
 function collectAnswer(value: string, previous: string[] = []): string[] {
@@ -65,6 +66,7 @@ function buildConfig(options: any): HarnessConfig {
   }
 }
 import { registerOperationCommands } from "./operation_cli.js";
+import { registerHarnessCommands } from "./harness_cli.js";
 import { registerBackgroundCommands } from "./background_cli.js";
 import { registerScheduleCommands } from "./schedule_cli.js";
 import { requireManagedPolicyAtStartup } from "./core/policy_runtime.js";
@@ -279,7 +281,7 @@ async function startRepl(options: any): Promise<void> {
   let resumeId = typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined;
   if (config.provider || config.plannerProvider || config.coderProvider) console.error(pc.dim(describeTarget(config)));
   config.surface = "repl";
-  const app = new ApplicationCore(config);
+  const app = createAdmittedApplicationCore(config);
   if (options.forkSession !== undefined) {
     try {
       const forked = startFork(app.getSessionManager(), options);
@@ -292,8 +294,12 @@ async function startRepl(options: any): Promise<void> {
       return;
     }
   }
-  const repl = new InteractiveRepl(app, config.approvalMode, resumeId);
-  await repl.start();
+  try {
+    const repl = new InteractiveRepl(app, config.approvalMode, resumeId);
+    await repl.start();
+  } finally {
+    app.shutdown();
+  }
 }
 
 async function runDefault(options: any): Promise<void> {
@@ -575,7 +581,7 @@ program
     }
 
     if (!isJson && (config.provider || config.plannerProvider || config.coderProvider)) console.error(pc.dim(describeTarget(config)));
-    const app = new ApplicationCore(config);
+    const app = createAdmittedApplicationCore(config);
 
     if (options.forkSession !== undefined) {
       try {
@@ -697,7 +703,7 @@ program
   .option("--approve-verifier <sha256>", "Approve the discovered verifier with exactly this digest (printed when approval is needed)")
   .option("--approve-verification-edit <path>", "Approve the change's edit to this verification file (a weakened test, CI, build or test configuration); it lifts BLOCKED and never makes the change VERIFIED (repeatable)", collectDeliverableFile, [])
   .option("--timeout-secs <n>", "Deadline of each verifier run, and of each side's type-checks, in seconds (default: NEXUS_VERIFIER_TIMEOUT_SECS, else 300)")
-  .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap or docker (default: auto); none explicitly opts out")
+  .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap, docker, none, or [engine]:workspace|:read-only|:network (default: auto)")
   .option("--sandbox-network", "Let sandboxed verification processes use the network (off by default; incompatible with --sandbox none)")
   .option("--receipt <file>", "Also write the result document (the receipt) to this file")
   .option("-j, --json", "Print the result as one JSON document on stdout (see the manual: nexus verify)")
@@ -720,6 +726,7 @@ program
     if (options.verifier !== undefined && (options.yes || options.approveVerifier !== undefined)) return fail("usage", "--verifier is your own command and needs no approval: do not combine it with --yes or --approve-verifier");
     // Verification executes repository code, so confinement is the default. `none` is an explicit opt-out.
     let sandbox: VerifySandboxRequest | undefined;
+    let sandboxProfile: ":workspace" | ":read-only" | ":network" | undefined;
     if (options.sandbox === "none") {
       sandbox = { engine: "none" };
     } else if (options.sandbox === undefined || options.sandbox === false) {
@@ -727,9 +734,21 @@ program
     } else if (options.sandbox === true) {
       sandbox = { engine: "auto", network: Boolean(options.sandboxNetwork) };
     } else {
-      const engine = options.sandbox === true ? "auto" : String(options.sandbox);
-      if (engine !== "auto" && engine !== "bwrap" && engine !== "docker") return fail("usage", "--sandbox takes auto, bwrap, docker or none");
-      sandbox = { engine, network: Boolean(options.sandboxNetwork) };
+      let parsed;
+      try {
+        parsed = parseSandboxValue(String(options.sandbox));
+      } catch (err) {
+        if (err instanceof SandboxProfileError) return fail("usage", err.message);
+        throw err;
+      }
+      sandboxProfile = parsed.profile;
+      if (parsed.engine === "none") {
+        sandbox = { engine: "none" };
+      } else {
+        const engine = parsed.engine ?? "auto";
+        const network = parsed.profile === ":network" ? true : parsed.profile === ":workspace" || parsed.profile === ":read-only" ? false : Boolean(options.sandboxNetwork);
+        sandbox = { engine, network, ...(sandboxProfile ? { profile: sandboxProfile } : {}) };
+      }
     }
     if (options.sandboxNetwork && sandbox?.engine === "none") return fail("usage", "--sandbox-network cannot be used with --sandbox none");
     // GV-1: verify builds no session configuration, so managed policy meets its flags here; a refusal names its source.
@@ -1103,44 +1122,48 @@ program
     .action(async (options: any) => {
       const ws = options.workspace ? path.resolve(options.workspace) : process.cwd();
       const pm = new PluginManager(ws);
-      const { untrustedWorkspaceExtensions } = await import("./workspace_trust.js");
-      for (const file of untrustedWorkspaceExtensions(ws).filter((f) => !/(^|[\\/])\.?mcp\.json$/.test(f))) {
-        console.log(pc.yellow(`Not loaded (workspace not trusted; run \`nexus trust\`): ${printable(file)}`));
-      }
-      await pm.loadPlugins();
-      const plugins = pm.listPlugins();
-      const records = pm.getPluginTrustRecords();
-      const { workspaceManifestPlugins } = await import("./plugins_cli.js");
-      const manifestPlugins = workspaceManifestPlugins(ws).map((p) => ({ name: p.name, dir: p.dir, status: p.status, ...(p.problem ? { problem: p.problem } : {}), ...(p.changed ? { changed: p.changed } : {}), ...(p.digest ? { treeSha256: p.digest } : {}), hooks: p.hooks.flatMap((file) => [...(file.hooks["pre-tool"] ?? []), ...(file.hooks["post-tool"] ?? [])].map((hook) => hook.name)), skills: p.skills, files: p.files.map((file) => file.path) }));
-      // The operator's own directories that are not used here, with why: otherwise their plugins are just absent.
-      const { skippedOperatorDirs } = await import("./plugins.js");
-      const skipped = skippedOperatorDirs(ws);
-      if (options.json) { console.log(JSON.stringify({ plugins, records, manifestPlugins, skippedOperatorDirs: skipped }, null, 2)); return; }
-      for (const dir of skipped) console.log(pc.yellow(`Not loaded: your plugins in ${printable(dir)}. The directory lies inside the workspace (${printable(ws)}), where the agent's tools can write it. Start Nexus in a project directory, not in your home directory.\n`));
-      if (plugins.length === 0) console.log(pc.yellow("\nNo active plugins loaded.\n"));
-      else {
-        console.log(pc.bold(pc.cyan("\n=== Loaded Custom Plugins ===\n")));
-        for (const p of plugins) console.log(`• ${pc.bold(pc.green(printable(p.name, 80)))}: ${printable(p.description)} (custom tools: ${p.customToolCount})\n`);
-      }
-      if (manifestPlugins.length) {
-        console.log(pc.bold(pc.cyan("=== Workspace manifest plugins (command hooks) ===\n")));
-        for (const p of manifestPlugins) {
-          console.log(`• ${p.status === "active" ? pc.green(p.status) : pc.yellow(p.status)} ${pc.bold(printable(p.name, 80))} ${pc.dim(printable(p.dir))}${p.treeSha256 ? pc.dim(` tree sha256 ${p.treeSha256}`) : ""}`);
-          if (p.problem) console.log(`  ${pc.dim(printable(p.problem))}`);
-          if (p.changed) console.log(`  ${pc.dim(`changed since approval: ${printable(p.changed.join(", "))}`)}`);
-          if (p.hooks.length) console.log(`  hooks: ${printable(p.hooks.join(", "))}`);
-          if (p.status === "not_approved" || p.status === "changed") console.log(`  ${pc.dim(`review it, then run \`nexus plugins trust ${printable(path.relative(ws, p.dir))}\` in a terminal`)}`);
+      try {
+        const { untrustedWorkspaceExtensions } = await import("./workspace_trust.js");
+        for (const file of untrustedWorkspaceExtensions(ws).filter((f) => !/(^|[\\/])\.?mcp\.json$/.test(f))) {
+          console.log(pc.yellow(`Not loaded (workspace not trusted; run \`nexus trust\`): ${printable(file)}`));
         }
-        console.log();
-      }
-      const blocked = records.filter((r) => r.status !== "global" && r.status !== "trusted");
-      if (blocked.length) {
-        console.log(pc.bold(pc.yellow("=== Plugins not active ===\n")));
-        for (const r of blocked) {
-          console.log(`• ${pc.yellow(r.status)} ${printable(r.path)}${r.sha256 ? pc.dim(` sha256 ${r.sha256}`) : ""}`);
-          if (r.reason) console.log(`  ${pc.dim(printable(r.reason, 600))}`);
+        await pm.loadPlugins();
+        const plugins = pm.listPlugins();
+        const records = pm.getPluginTrustRecords();
+        const { workspaceManifestPlugins } = await import("./plugins_cli.js");
+        const manifestPlugins = workspaceManifestPlugins(ws).map((p) => ({ name: p.name, dir: p.dir, status: p.status, ...(p.problem ? { problem: p.problem } : {}), ...(p.changed ? { changed: p.changed } : {}), ...(p.digest ? { treeSha256: p.digest } : {}), hooks: p.hooks.flatMap((file) => [...(file.hooks["pre-tool"] ?? []), ...(file.hooks["post-tool"] ?? [])].map((hook) => hook.name)), skills: p.skills, files: p.files.map((file) => file.path) }));
+        // The operator's own directories that are not used here, with why: otherwise their plugins are just absent.
+        const { skippedOperatorDirs } = await import("./plugins.js");
+        const skipped = skippedOperatorDirs(ws);
+        if (options.json) { console.log(JSON.stringify({ plugins, records, manifestPlugins, skippedOperatorDirs: skipped }, null, 2)); return; }
+        for (const dir of skipped) console.log(pc.yellow(`Not loaded: your plugins in ${printable(dir)}. The directory lies inside the workspace (${printable(ws)}), where the agent's tools can write it. Start Nexus in a project directory, not in your home directory.\n`));
+        if (plugins.length === 0) console.log(pc.yellow("\nNo active plugins loaded.\n"));
+        else {
+          console.log(pc.bold(pc.cyan("\n=== Loaded Custom Plugins ===\n")));
+          for (const p of plugins) console.log(`• ${pc.bold(pc.green(printable(p.name, 80)))}: ${printable(p.description)} (custom tools: ${p.customToolCount})\n`);
         }
-        console.log();
+        if (manifestPlugins.length) {
+          console.log(pc.bold(pc.cyan("=== Workspace manifest plugins (command hooks) ===\n")));
+          for (const p of manifestPlugins) {
+            console.log(`• ${p.status === "active" ? pc.green(p.status) : pc.yellow(p.status)} ${pc.bold(printable(p.name, 80))} ${pc.dim(printable(p.dir))}${p.treeSha256 ? pc.dim(` tree sha256 ${p.treeSha256}`) : ""}`);
+            if (p.problem) console.log(`  ${pc.dim(printable(p.problem))}`);
+            if (p.changed) console.log(`  ${pc.dim(`changed since approval: ${printable(p.changed.join(", "))}`)}`);
+            if (p.hooks.length) console.log(`  hooks: ${printable(p.hooks.join(", "))}`);
+            if (p.status === "not_approved" || p.status === "changed") console.log(`  ${pc.dim(`review it, then run \`nexus plugins trust ${printable(path.relative(ws, p.dir))}\` in a terminal`)}`);
+          }
+          console.log();
+        }
+        const blocked = records.filter((r) => r.status !== "global" && r.status !== "trusted");
+        if (blocked.length) {
+          console.log(pc.bold(pc.yellow("=== Plugins not active ===\n")));
+          for (const r of blocked) {
+            console.log(`• ${pc.yellow(r.status)} ${printable(r.path)}${r.sha256 ? pc.dim(` sha256 ${r.sha256}`) : ""}`);
+            if (r.reason) console.log(`  ${pc.dim(printable(r.reason, 600))}`);
+          }
+          console.log();
+        }
+      } finally {
+        pm.shutdown();
       }
     });
   pluginsCmd
@@ -1619,6 +1642,7 @@ program
   });
 
 registerOperationCommands(program);
+registerHarnessCommands(program);
 registerBackgroundCommands(program);
 registerScheduleCommands(program);
 registerProviderCommands(program);

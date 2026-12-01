@@ -1,13 +1,15 @@
 /**
  * HK-2 subcommands on `nexus plugins`: install, list-installed, remove, verify.
  *
- * Install from a local path that contains `nexus-plugin.json`. Capabilities are printed at install. There is no
- * marketplace and no auto-update. A git URL pinned to a full commit hash is a follow-up slice.
+ * Install from a local path or a git URL pinned to a full commit hash. Capabilities are printed at install. There is no
+ * marketplace and no auto-update.
  */
 import type { Command } from "commander";
 import pc from "picocolors";
 import {
+  installPluginFromGit,
   installPluginFromLocal,
+  isGitPluginSource,
   listInstalledPlugins,
   PluginInstallError,
   removeInstalledPlugin,
@@ -17,8 +19,10 @@ import { InvalidPluginManifestError } from "./core/plugin_manifest.js";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import { approveExtension, readExtensionTrust, revokeExtension } from "./core/content_trust.js";
-import { HOOK_EVENTS } from "./core/hooks.js";
+import { HOOK_EVENTS, loadOperatorHooks, operatorHooksPath } from "./core/hooks.js";
 import { managedPolicy } from "./core/policy_runtime.js";
+import { permitsPluginPermissions } from "./core/managed_policy.js";
+import type { PluginPermission } from "./core/plugin_manifest.js";
 import { inspectWorkspaceManifestPlugins, type WorkspaceManifestPlugin } from "./core/workspace_plugins.js";
 import type { EffectivePolicy } from "./core/managed_policy.js";
 import { readPluginFile, workspacePluginTrustId } from "./plugins.js";
@@ -36,6 +40,11 @@ export interface PluginTrustDeps {
   policy?: () => EffectivePolicy;
 }
 
+export interface PluginPackageDeps {
+  /** The effective managed policy. Defaults to the process policy. */
+  policy?: () => EffectivePolicy;
+}
+
 function realDir(dir: string): string {
   try {
     return fs.realpathSync(dir);
@@ -47,7 +56,9 @@ function realDir(dir: string): string {
 /** The workspace's manifest plugins as `nexus plugins list` and `trust` see them: gates applied, nothing run. */
 export function workspaceManifestPlugins(workspace: string, policy: () => EffectivePolicy = managedPolicy): WorkspaceManifestPlugin[] {
   const ws = realDir(workspace);
-  return inspectWorkspaceManifestPlugins({ workspace: ws, readOnly: false, trusted: isWorkspaceTrusted(ws), policy, approvals: readExtensionTrust().entries });
+  const operator = loadOperatorHooks(operatorHooksPath(), ws);
+  const operatorProgramDirs = operator.state === "ok" ? operator.file.trusted_program_dirs ?? [] : [];
+  return inspectWorkspaceManifestPlugins({ workspace: ws, readOnly: false, trusted: isWorkspaceTrusted(ws), policy, approvals: readExtensionTrust().entries, operatorProgramDirs });
 }
 
 /** Withdraws the approval of a workspace plugin file or of a workspace manifest plugin's directory. */
@@ -142,17 +153,25 @@ export async function trustWorkspacePlugin(workspace: string, pluginPath: string
 }
 
 /** Attach install/list-installed/remove/verify under an existing `plugins` command. */
-export function registerPluginPackageCommands(plugins: Command): void {
+export function registerPluginPackageCommands(plugins: Command, deps: PluginPackageDeps = {}): void {
+  const policy = deps.policy ?? managedPolicy;
+  const permissionGate = (permissions: PluginPermission[]) => {
+    const decision = permitsPluginPermissions(policy(), permissions);
+    return decision.allowed ? undefined : decision.message;
+  };
   plugins
     .command("install")
-    .description("Install a plugin package from a local directory that contains nexus-plugin.json")
-    .argument("<source>", "Local path to a plugin package directory")
+    .description("Install a plugin package from a local directory or a Git URL pinned to a full commit")
+    .argument("<source>", "Local package directory or Git URL followed by #<full-commit-hash>")
     .action((source: string) => {
       try {
-        const { receipt, installDir, manifest } = installPluginFromLocal(source);
+        const { receipt, installDir, manifest } = isGitPluginSource(source)
+          ? installPluginFromGit(source, { permissionGate })
+          : installPluginFromLocal(source, { permissionGate });
         console.log(pc.green(`Installed ${printable(manifest.name, 80)}@${printable(manifest.pluginVersion, 80)}`));
         console.log(`  path: ${printable(installDir)}`);
         console.log(`  permissions: ${printable(receipt.permissions.join(", "))}`);
+        if (receipt.commit) console.log(`  commit: ${printable(receipt.commit, 40)}`);
         if (manifest.contributions) {
           const parts = Object.entries(manifest.contributions)
             .filter(([, v]) => Array.isArray(v) && v.length)
@@ -185,6 +204,7 @@ export function registerPluginPackageCommands(plugins: Command): void {
         // A receipt is a file on disk: what it says is shown, never sent raw.
         console.log(`${pc.bold(printable(receipt.name, 80))}@${printable(receipt.pluginVersion, 80)}  ${pc.dim(printable(installDir))}`);
         console.log(`  permissions: ${printable(receipt.permissions.join(", "))}  tree: ${printable(receipt.treeDigest.slice(0, 12), 20)}…`);
+        if (receipt.commit) console.log(`  source: ${printable(receipt.source, 160)}\n  commit: ${printable(receipt.commit, 40)}`);
       }
     });
 

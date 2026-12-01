@@ -11,6 +11,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { VERIFY_EXIT_CODES, VERIFY_REASONS, verifyExitCode, verifyExitNameFor, verifyVerdictFor, type VerifyReason } from "../src/verify_contract.js";
 import { VERIFY_MAX_TREE_FILES, VERIFY_RECORDED_ENVIRONMENT, verifyChange } from "../src/core/verify.js";
+import { runVerifierShell } from "../src/tester.js";
 import {
   BAD, BASE_FILES, BASE_VERIFIER_DIGEST, CLI_DIR, DELIVERABLE, GOOD, MATH_BROKEN, PACKAGE, TEST_FILE, TEST_FULL, TEST_WEAKENED,
   commit, consume, consumeResult, git, head, runCli, withRepos, writeFiles,
@@ -55,6 +56,16 @@ test("the manual's verify exit-code table is the exported table", () => {
     cells.slice(2).map(([code, name, when]) => ({ code: Number(code), name: name.replace(/`/g, ""), when })),
     VERIFY_EXIT_CODES.map((row) => ({ ...row })),
   );
+});
+
+test("standalone verifier deadlines distinguish a killed command from an explicit exit 124", (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-deadline-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const expired = runVerifierShell("sleep 1", cwd, 60);
+  assert.equal(expired.timedOut, true);
+  const failed = runVerifierShell("exit 124", cwd, 1000);
+  assert.equal(failed.timedOut, false);
+  assert.equal(failed.exitCode, 124);
 });
 
 test("every reason has a verdict and an exit-code row; only VERIFIED exits 0", () => {
@@ -219,6 +230,21 @@ test("the head cannot choose its own verifier: a rewritten scripts.test is not r
     assert.deepEqual(none.runs, [], "nothing the head defines was run");
     assert.equal(none.review.status, "NOT_RUN", "no head run means there was nothing to review");
     assert.match(none.detail, /the head defines npm test, but the head is the change under test/);
+  });
+});
+
+test("verify reports incomplete verifier output without issuing a passing verdict", async () => {
+  const files = { ...BASE_FILES, [TEST_FILE]: `console.log(" ".repeat(4 * 1024 * 1024));\n${TEST_FULL}` };
+  await withRepos([files], async (repo) => {
+    const base = head(repo);
+    const good = commit(repo, GOOD);
+    const run = await runCli(["-w", repo, "--base", base, "--head", good, ...DELIVERABLE, "-y", "--json"]);
+    const doc = consumeResult(run);
+    assert.equal(doc.verdict, "UNVERIFIED");
+    assert.equal(doc.reason, "VERIFIER_FAILED");
+    assert.match(doc.detail, /output truncated/);
+    assert.equal(doc.runs[0]?.outputTruncated, true);
+    assert.equal(run.code, 1);
   });
 });
 

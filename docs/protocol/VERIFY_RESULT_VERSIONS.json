@@ -38,5 +38,10 @@
     "schema_version": 3,
     "schemaSha256": "07f6b5dd053dd75d3088a4743efdaae2765f03fe58475fd8cc96948d0538ae06",
     "note": "Description-only update: clarify that sandbox denial profile labels reflect SB-1 named profiles when present and default otherwise. The schema structure and validation contract are unchanged; schema_version remains 3."
+  },
+  {
+    "schema_version": 3,
+    "schemaSha256": "f02f61781f2d24d3d273bb1546067b4a23516a47d131865dce161fc494b9e595",
+    "note": "Add the optional `sandbox.profile` label to verify receipts (SB-1 D22). The value identifies the named profile when supplied, `default` for legacy/default confinement, and `unconfined` for explicit opt-out. Additive schema change; schema_version remains 3 and prior v3 receipts remain valid."
   }
 ]

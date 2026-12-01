@@ -15,6 +15,7 @@ import { InferenceError } from "../client.js";
 import { TurnResult, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn } from "./turn.js";
 import { withDurableSync } from "./durable_file.js";
 import { ProviderRecoveryController, RecoveryCancelled, SubmissionAdmissionDenied, recoveryPolicyFromEnv } from "./provider_recovery.js";
+import { activateInferenceSubmissionAdmissionScope, OperationInferenceAdmissionError, withInferenceSubmissionAdmissionScope, type InferenceSubmissionAdmissionScope } from "./inference_admission.js";
 import { amendObjective, blockedRequirements, carryUnresolvedConflicts, createLedger, gatingRequirements, isNewObjective, openRequirements, supersededBy, trackingOf } from "./objective.js";
 import { snapshot } from "../file_diff.js";
 import { buildBlockedRequirementQuestion, buildSteeringConflictQuestion } from "./needs_input.js";
@@ -24,6 +25,7 @@ import { DEFAULT_REPEATED_CALL_HARD, DEFAULT_REPEATED_CALL_SOFT, judgeRepeatedCa
 import pc from "picocolors";
 import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldVoluminousOutput, stepPosition, triggerNotification } from "./agent_support.js";
 import type { AutonomousAgent } from "../agent.js";
+import { HookLifecycleDeniedError } from "./hooks.js";
 
 class InferenceSubmissionBudgetExhausted extends Error {}
 class InferenceSubmissionPersistenceFailed extends Error {}
@@ -86,6 +88,10 @@ function shouldOverrideStopAfterDeadline(timeBudgetExpired: boolean, modelStop: 
 }
 
 export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
+  return withInferenceSubmissionAdmissionScope((scope) => runTurnBody.call(this, taskPrompt, onConfirm, options, scope));
+}
+
+async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: ConfirmHandler | undefined, options: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean } | undefined, inferenceAdmissionScope: InferenceSubmissionAdmissionScope): Promise<TurnResult> {
   // The REPL calls runTurn directly. Route worktree-enabled turns through the
   // same establishment and resolution boundary as one-shot `run` tasks. A retained
   // named worktree is where the session keeps working; `run` reuses it.
@@ -97,6 +103,11 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
   }
   if (!this.config.worktree) this.assertNamedBindingCurrent();
   if (this.activeTurn) throw new Error("A turn is already active; wait for it to finish or cancel it.");
+  if (!this.sessionStarted) {
+    const lifecycle = await this.dispatchLifecycleEvent("session-start", "session", { task_id: this.currentTaskId, resume: Boolean(options?.resume) });
+    if (!lifecycle.admitted) throw new Error(`Session start hook denied the turn: ${lifecycle.reason ?? lifecycle.denialReason ?? "denied"}`);
+    this.sessionStarted = true;
+  }
   const authoritativeVerifier = this.config.authoritativeVerifierCommand?.trim();
   if (authoritativeVerifier && this.changeBaseline === undefined) {
     // Capture workspace-resolved operator verifier files before plugins or the model can change them.
@@ -144,6 +155,7 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
   this.turnPersistenceFailures = this.initialStatePersistenceFailure ? [this.initialStatePersistenceFailure] : [];
   this.candidateReceiptPersistenceFailure = undefined;
   this.objectiveBudgetPersistenceFailure = undefined;
+  this.acceptancePersistenceFailure = undefined;
   this.turnMutations = 0;
   this.turnToolCallSyntax = { native: 0, trailing: 0, structural: 0, invalid: 0, schema: 0 };
   this.turnConfiguredVerifier = "NOT_RUN";
@@ -217,6 +229,9 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
   const maxTotalSteps = budget ? budget.maxTotalSteps : segmentSteps;
   let segment = 1;
   const tracker = this.objective && this.durable ? trackingOf(this.objective) : ExecutionTracker.fresh();
+  if (tracker.reconcileInterruptedInferenceSubmission() && !this.persistProgress({ messages: true })) {
+    throw new Error("Interrupted provider request outcome could not be recorded durably; refusing to continue the task.");
+  }
   if (!Number.isSafeInteger(tracker.data.inferenceSubmissions) || tracker.data.inferenceSubmissions < 0) {
     throw new Error("Persisted objective inference submission count is invalid; refusing to send inference requests.");
   }
@@ -331,6 +346,31 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
         throw new InferenceSubmissionPersistenceFailed(persistenceFailure);
       }
     };
+    activateInferenceSubmissionAdmissionScope(inferenceAdmissionScope, () => {
+      try {
+        reserveInferenceSubmission();
+      } catch (err) {
+        throw new SubmissionAdmissionDenied(err);
+      }
+    }, {
+      reserve: () => tracker.data.inferenceSubmissions,
+      markDispatched: (submission) => {
+        if (typeof submission !== "number") throw new Error("Provider request was dispatched without a durable submission reservation.");
+        tracker.markInferenceSubmissionDispatched(submission);
+        if (!this.persistProgress({ messages: true })) {
+          persistenceFailure = "Provider request dispatch state could not be saved; no request was sent.";
+          throw new InferenceSubmissionPersistenceFailed(persistenceFailure);
+        }
+      },
+      settle: (submission, outcome) => {
+        if (typeof submission !== "number") throw new Error("Provider request outcome has no durable submission reservation.");
+        tracker.settleInferenceSubmission(submission, outcome);
+        if (!this.persistProgress({ messages: true })) {
+          persistenceFailure = "Provider request outcome could not be saved durably.";
+          throw new InferenceSubmissionPersistenceFailed(persistenceFailure);
+        }
+      },
+    });
     const stopForToolBudget = () => {
       stopReason = "TOOL_INVOCATION_BUDGET_EXHAUSTED";
       const count = tracker.data.toolInvocationHistoryComplete
@@ -748,6 +788,7 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
         };
         break;
       }
+      if (persistenceFailure) break;
       this.ui.startSpinner("Thinking and analyzing next step...");
       turn.phase = "inference";
       this.activity("inference");
@@ -773,13 +814,6 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
       };
       try {
         assistantMessage = await recovery.run(requestId, {
-          beforeSubmit: () => {
-            try {
-              reserveInferenceSubmission();
-            } catch (err) {
-              throw new SubmissionAdmissionDenied(err);
-            }
-          },
           submit: (s) => this.submitGenAiRequest(activeClient, () =>
               this.submitGuardingLength(lengthGuard, this.requestMessages(this.messages), (request: any) =>
                 activeClient.chatCompletionStream(
@@ -825,6 +859,25 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
           this.ui.stopSpinner(true);
         }
       } catch (err: any) {
+        if (err instanceof OperationInferenceAdmissionError) {
+          if (err.failure === "persistence_failed") {
+            this.ui.stopSpinner(false, "Operation inference budget could not be saved; no provider request was sent");
+            persistenceFailure ??= err.message;
+          } else if (err.failure === "token_budget_exhausted") {
+            this.ui.stopSpinner(false, "Operation token estimate limit reached; no provider request was sent");
+            stopReason = "OPERATION_TOKEN_BUDGET_EXHAUSTED";
+            stopDetail = err.message;
+          } else {
+            this.ui.stopSpinner(false, err.failure === "history_unknown"
+              ? "Operation inference history is unknown; no provider request was sent"
+              : "Operation inference submission budget exhausted; no additional provider request was sent");
+            stopReason = "OPERATION_INFERENCE_SUBMISSION_BUDGET_EXHAUSTED";
+            stopDetail = err.message;
+          }
+          stepsUsed = currentStep;
+          endStep();
+          break;
+        }
         if (err instanceof InferenceSubmissionBudgetExhausted) {
           this.ui.stopSpinner(false, "Objective inference submission budget exhausted; no additional provider request was sent");
           stopReason = "INFERENCE_SUBMISSION_BUDGET_EXHAUSTED";
@@ -887,14 +940,15 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
               : this.compactionCandidate(original, 0, 0);
             for (const key of accepted.removedObservations) this.turnRemovedObservations.add(key);
             try {
-              this.commitCompaction(original, accepted.messages, {
+              await this.commitCompaction(original, accepted.messages, {
                 trigger: "auto",
                 step: currentStep,
                 beforeTokens: this.scaledBudget(original, this.contextLimit()).totalActiveTokens,
                 afterTokens: this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens,
                 pressureOnly: false,
               });
-            } catch {
+            } catch (error) {
+              if (error instanceof HookLifecycleDeniedError) throw error;
               this.messages = accepted.messages;
             }
             this.ui.stopSpinner(false, "Provider rejected request for capacity; compacted context and retrying once at reduced budget...");
@@ -1179,6 +1233,11 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
           stopReason = "PERSISTENCE_FAILED";
           stopDetail = this.objectiveBudgetPersistenceFailure;
         }
+        if (this.acceptancePersistenceFailure) {
+          persistenceFailure = this.acceptancePersistenceFailure;
+          stopReason = "PERSISTENCE_FAILED";
+          stopDetail = this.acceptancePersistenceFailure;
+        }
 
         if (shouldExit) {
           modelStop = "TASK_COMPLETED_TOOL";
@@ -1268,6 +1327,8 @@ export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfi
               maxToolInvocations,
               toolInvocationHistoryComplete: tracker.data.toolInvocationHistoryComplete,
               inferenceSubmissions: tracker.data.inferenceSubmissions,
+              inferenceOutcomeUnknowns: tracker.data.inferenceOutcomeUnknowns,
+              ...(tracker.data.pendingInferenceSubmissions.length > 0 ? { pendingInferenceSubmissions: [...tracker.data.pendingInferenceSubmissions] } : {}),
               maxInferenceSubmissions,
               inferenceSubmissionHistoryComplete: tracker.data.inferenceSubmissionHistoryComplete,
               taskElapsedMs: tracker.data.taskElapsedMs,

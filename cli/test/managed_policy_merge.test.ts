@@ -121,8 +121,8 @@ for (const row of PLAN_KEYS) {
 }
 
 test("precedence table size", () => {
-  // 10 booleans and 2 enumerations of 3 values (27 each), 9 lists of 5 values (125 each).
-  assert.equal(tableRows, 10 * 27 + 2 * 27 + 9 * 125);
+  // 10 booleans and 2 enumerations of 3 values (27 each), 10 lists of 5 values (125 each).
+  assert.equal(tableRows, 10 * 27 + 2 * 27 + 10 * 125);
 });
 
 const STRICT_STATES: { name: string; approval?: Record<string, boolean>; own?: boolean; key?: string }[] = [
@@ -341,7 +341,7 @@ test("a project policy cannot loosen a system policy: every key, every system va
       }
     }
   }
-  assert.equal(cases, (10 * 2 + 2 * 2 + 9 * 4) * projects.length * states.length);
+  assert.equal(cases, (10 * 2 + 2 * 2 + 10 * 4) * projects.length * states.length);
   assert.equal(projects.length, 61);
 });
 

@@ -1,3 +1,4 @@
+import type { OperationVerificationCheck, RetainedVerificationCandidate, VerificationWaiver } from "./operation_verification.js";
 /**
  * Convergence scheduling: an operation is a set of work units with dependencies, driven toward its objective.
  *
@@ -50,7 +51,11 @@ import type { ResourceConditionRecord, ResourceDescriptor, ResourceRegistry, Wor
 import type { InferenceFailure } from "./turn.js";
 import { REVISION_MARKER } from "./scheduler.js";
 import { CURRENT_OPERATION_SCHEMA_VERSION, validateOperationPolicy, validateResourceSlots } from "./operation_schema.js";
-import { MAX_OPERATION_ACTIVE_MS } from "./operation_budget_constants.js";
+import {
+  DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
+  MAX_OPERATION_ACTIVE_MS,
+  MAX_OPERATION_INFERENCE_SUBMISSIONS,
+} from "./operation_budget_constants.js";
 import type { BoundaryRules } from "./boundary_rules.js";
 export { ConvergenceScheduler, DecisionRejected, isRequired } from "./scheduler.js";
 export {
@@ -219,6 +224,7 @@ export type OperationEventType =
   | "WORK_PARKED"
   | "WORK_RESUMED"
   | "WORK_BLOCKED"
+  | "WORK_ADMISSION_DENIED"
   | "CONTINUING_INDEPENDENT_WORK"
   | "OPERATION_WAITING"
   | "OPERATION_RESUMED"
@@ -230,6 +236,8 @@ export type OperationEventType =
   | "DECISION_APPLIED"
   | "CONCURRENCY_LIMIT"
   | "INTEGRATION_QUEUED"
+  | "VERIFICATION_STARTED"
+  | "VERIFICATION_WAIVED"
   | "INTEGRATION_SKIPPED"
   | "OPERATION_MESSAGE"
   | "OPERATION_MESSAGE_DROPPED"
@@ -267,12 +275,14 @@ export interface OperationPolicy {
   /** Operator-declared aggregate reservations for parallel work; these are admission weights, not OS-enforced quotas. */
   executionBudget?: ExecutionResourceRequest;
   /**
-   * Optional cap on rolled-up tokens consumed by agent sub-operations (reported + estimated). When reached, the
-   * operation pauses before starting new work so the operator can inspect, raise the cap, or cancel.
+   * Optional cap on rolled-up token usage (reported + estimated) and request estimates reserved before provider
+   * dispatch. Estimates are not provider-reported usage; the operation also checks actual persisted usage on completion.
    */
   maxTotalTokens?: number;
   /** Maximum active wall time across this operation's durable runs, including all concurrently executing units. */
   maxTotalActiveMs: number;
+  /** Maximum provider submissions across all durable units, retries and resumes in this operation. */
+  maxInferenceCalls: number;
 }
 
 /** Explicit execution reservation. Missing values are unknown, never inferred from provider or model identity. */
@@ -290,6 +300,7 @@ export const DEFAULT_OPERATION_POLICY: OperationPolicy = {
   maxStallsPerFingerprint: 3,
   minWaitMs: 1_000,
   maxTotalActiveMs: MAX_OPERATION_ACTIVE_MS,
+  maxInferenceCalls: DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
 };
 
 /** One unit's worktree/branch in an isolated operation. */
@@ -323,6 +334,13 @@ export interface OperationGitState {
   units: Record<string, OperationGitUnit>;
   /** Operator verifiers pinned for the operation: each runs on every merged tree. Only ever added to (PA-2). */
   integrationVerifiers?: string[];
+  /** Operator-accepted definitions for the isolated candidate. */
+  verificationChecks?: OperationVerificationCheck[];
+  acceptedPlanDigest?: string;
+  /** The most recent declared-check failure retained per integrating unit. */
+  retainedVerificationCandidates?: RetainedVerificationCandidate[];
+  /** Deliberate operator exceptions tied to exact failed candidates. */
+  verificationWaivers?: VerificationWaiver[];
 }
 
 /** A durable snapshot of a unit's conversation, restorable by the operator. */
@@ -375,12 +393,57 @@ export interface MergedCheck {
   command: string;
   /** Whose verifier this is: unit ids, or `operator` for a verifier pinned for the operation. */
   owners: string[];
-  /** ENVIRONMENT: the command could not be started (exit 126/127), or the session's sandbox could not be built. */
-  status: "PASSED" | "FAILED" | "ENVIRONMENT" | "TIMED_OUT";
+  /** ENVIRONMENT: a command, sandbox, or evidence capture could not be completed. */
+  status: "PASSED" | "FAILED" | "ENVIRONMENT" | "TIMED_OUT" | "CANCELLED";
   /** The same command on the tree before the merge, run only after a failure to decide whether the merge caused it. */
   baseline?: "PASSED" | "FAILED";
+  /** The bounded output capture was incomplete. */
+  outputTruncated?: true;
   /** The engine that confined the run; absent when the session has no sandbox configured. */
   sandbox?: "bwrap" | "docker";
+}
+
+export const MAX_VERIFICATION_OUTPUT_PREVIEW = 2048;
+
+/** Bounded verifier capture bound to an integration worktree and its exact committed candidate. */
+export interface MergedCheckRun {
+  command: string;
+  startedAt: string;
+  completedAt: string;
+  timeoutMs: number;
+  exitCode: number | null;
+  outputSha256: string;
+  outputTruncated: boolean;
+  /** Redacted tail for operator export. The digest covers captured output before this projection. */
+  outputPreview?: string;
+  outputPreviewOmitted?: true;
+}
+
+export interface TypedCheckOutcome {
+  id: string;
+  definitionSha256: string;
+  status: MergedCheck["status"] | "SKIPPED" | "WAIVED";
+  waiverId?: string;
+  run?: MergedCheckRun;
+  detail?: string;
+}
+
+export interface IntegrationVerificationIntent {
+  attemptId: string;
+  commit: string;
+  worktree: string;
+  materialInputsSha256: string;
+  checks: Array<{ id: string; definitionSha256: string; applicable: boolean }>;
+}
+
+export interface IntegrationVerificationBinding {
+  attemptId?: string;
+  /** Bounded physical inputs at verification time. Absent on legacy receipts. */
+  materialInputsSha256?: string;
+  commit: string;
+  worktree: string;
+  runs: MergedCheckRun[];
+  typedChecks?: TypedCheckOutcome[];
 }
 
 /** What was integrated, and the evidence the merge was accepted with. */
@@ -393,7 +456,7 @@ export interface IntegrationReceipt {
   files: string[];
   outcome: string;
   summary: string;
-  verification: "PASSED" | "PASSED_POSTHOC" | "PASSED_UNBOUND" | "PASSED_POSTHOC_UNBOUND" | "NOT_RUN" | "ALREADY_INTEGRATED" | "ALREADY_MERGED" | "NO_CHANGES";
+  verification: "PASSED" | "PASSED_POSTHOC" | "PASSED_UNBOUND" | "PASSED_POSTHOC_UNBOUND" | "NOT_RUN" | "ALREADY_INTEGRATED" | "ALREADY_MERGED" | "NO_CHANGES" | "WAIVED";
   /** Content-addressed view of the merged unit's tree; absent when the worktree was already gone. */
   candidate?: { digest: string; scope: "tree" | "commit" };
   /** The unit's executed verifier, copied verbatim from its result; absent when the unit produced none. */
@@ -404,6 +467,8 @@ export interface IntegrationReceipt {
   ownerId?: string;
   /** Every verifier run on the merged tree before this receipt was written, in the order run (PA-2). */
   mergedChecks?: MergedCheck[];
+  /** Present for captured runs. Older receipts are readable without this binding. */
+  verificationBinding?: IntegrationVerificationBinding;
 }
 
 export interface DurableOperationState {
@@ -451,6 +516,16 @@ export interface DurableOperationState {
   activeElapsedMs: number;
   /** False for migrated records whose prior active intervals cannot be reconstructed exactly. */
   activeElapsedHistoryComplete: boolean;
+  /** Provider requests admitted across all durable units before dispatch. */
+  inferenceCalls: number;
+  /** Provider requests dispatched without an observed response. */
+  inferenceOutcomeUnknowns: number;
+  /** Admitted request numbers currently crossing the provider boundary. */
+  pendingInferenceCalls: number[];
+  /** False on migrated records whose pre-upgrade provider requests cannot be counted exactly. */
+  historyKnown: boolean;
+  /** Cumulative request-token estimate reserved before provider dispatch; not provider-reported usage. */
+  tokenReservations?: number;
   /** Timestamp of the current driver interval; retained so a crash is conservatively charged on resume. */
   activeSinceMs?: number;
   /** Operator-visible reason the operation was paused (stale recovery, explicit pause, etc.). */
@@ -513,6 +588,8 @@ export type UnitRunResult =
   | { kind: "resource_unavailable"; failure: InferenceFailure; condition: ResourceConditionRecord }
   /** Inference may have executed and its bounded replays are spent: never resubmitted elsewhere automatically. */
   | { kind: "execution_unknown"; failure: InferenceFailure }
+  /** The operation-wide inference gate refused before provider dispatch; no external effect occurred. */
+  | { kind: "admission_denied"; reason: string; failure: "budget_exhausted" | "token_budget_exhausted" | "history_unknown" | "persistence_failed" }
   | ({ kind: "failed" } & BlockSpec & {
       rejectedOutput?: RejectedOutput;
       /** The attempt ran a verifier that did not pass: kept on the unit for a dependent failure_debugger. */
@@ -633,6 +710,11 @@ export function newOperation(
     ...(bootId ? { activeBootId: bootId } : {}),
     activeElapsedMs: 0,
     activeElapsedHistoryComplete: true,
+    inferenceCalls: 0,
+    inferenceOutcomeUnknowns: 0,
+    pendingInferenceCalls: [],
+    historyKnown: true,
+    tokenReservations: 0,
     units: units.map((u) => ({
       id: u.id,
       title: u.title ?? u.id,

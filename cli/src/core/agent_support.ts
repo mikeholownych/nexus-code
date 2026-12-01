@@ -632,7 +632,6 @@ export const READ_ONLY_TOOLS = new Set([
   "trigram_search",
   "hybrid_search",
   "browser_console_logs",
-  "browser_screenshot",
 ]);
 
 /**

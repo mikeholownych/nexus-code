@@ -202,9 +202,14 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
   constructor(private readonly opts: AgentExecutorOptions) {}
 
   /** PA-2: the operator's verifier and the sandbox the units' own commands run in; merged-tree checks use both. */
-  integrationPolicy(): { verifier?: string; sandbox?: boolean | string } {
+  integrationPolicy(): { verifier?: string; sandbox?: boolean | string; verificationCommands?: readonly string[] } {
     const verifier = this.opts.baseConfig.authoritativeVerifierCommand?.trim();
-    return { ...(verifier ? { verifier } : {}), sandbox: this.opts.baseConfig.sandbox };
+    const verificationCommands = this.opts.baseConfig.batchVerifierCommands;
+    return {
+      ...(verifier ? { verifier } : {}),
+      ...(verificationCommands ? { verificationCommands } : {}),
+      sandbox: this.opts.baseConfig.sandbox,
+    };
   }
 
   configFor(resource: ResourceDescriptor, unit?: WorkUnit, workspace?: string): HarnessConfig {
@@ -464,7 +469,9 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         } catch (err: any) {
           unusable = `its durable state could not be loaded (${String(err?.message ?? err).slice(0, 160)})`;
         }
-        if (recovered?.interrupted) {
+        // A general retry (for example, after the step limit) does not acknowledge a side effect whose result is
+        // unknown. Only the interruption-specific choice or an authorized restart may move past this decision.
+        if (recovered?.interrupted && ctx.operatorDecision?.label !== "continue after inspection" && !ctx.operatorDecision?.restart) {
           const op = recovered.interruptedOperation;
           const what = op?.completedAt ? "finished, but its result was not saved before the process stopped" : "was in flight when the process stopped";
           return {
@@ -957,6 +964,22 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       };
     }
     if (turn.execution === "LIMIT_REACHED") {
+      if (turn.reason === "OPERATION_INFERENCE_SUBMISSION_BUDGET_EXHAUSTED") {
+        const detail = turn.detail ?? "the operation-wide provider request allowance is exhausted";
+        return {
+          kind: "admission_denied",
+          failure: "budget_exhausted",
+          reason: `operation inference submission budget exhausted: ${detail}`.slice(0, 300),
+        };
+      }
+      if (turn.reason === "OPERATION_TOKEN_BUDGET_EXHAUSTED") {
+        const detail = turn.detail ?? "the operation-wide token estimate limit is reached";
+        return {
+          kind: "admission_denied",
+          failure: "token_budget_exhausted",
+          reason: `operation token estimate limit reached: ${detail}`.slice(0, 300),
+        };
+      }
       // A continued unit stops only on a budget or on stagnation; say which, so the operator's choice is informed.
       const why =
         turn.reason === "STAGNATION_DETECTED"

@@ -89,6 +89,13 @@ export async function startGateway(script: (n: number, body: any) => Reply, opts
     req.on("end", () => {
       let body: any = {};
       try { body = JSON.parse(raw); } catch {}
+      const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
+      if (!isChat) {
+        res.statusCode = 404;
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ error: { message: "scripted gateway route not found" } }));
+        return;
+      }
       gw.requests.push({
         body,
         id: req.headers["x-request-id"] as string | undefined,

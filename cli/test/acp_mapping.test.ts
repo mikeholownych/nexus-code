@@ -109,8 +109,8 @@ test("the tool-kind table classifies every model tool of the capability catalogu
   for (const [name, kind] of Object.entries(TOOL_KINDS)) assert.ok(used.includes(kind), `${name}: ${kind}`);
   assert.equal(Object.values(TOOL_KINDS).some((kind) => (kind as string) === "switch_mode" || (kind as string) === "move"), false);
   assert.deepEqual(
-    ["read_file", "write_file", "edit_file", "patch_file", "delete_file", "run_command", "run_tests", "search_code", "fetch_web", "spawn_subagent", "task_completed"].map(toolKind),
-    ["read", "edit", "edit", "edit", "delete", "execute", "execute", "search", "fetch", "think", "other"],
+    ["read_file", "write_file", "edit_file", "patch_file", "delete_file", "browser_screenshot", "run_command", "run_tests", "search_code", "fetch_web", "spawn_subagent", "task_completed"].map(toolKind),
+    ["read", "edit", "edit", "edit", "delete", "edit", "execute", "execute", "search", "fetch", "think", "other"],
   );
   // The side effects a client is told about are not understated: every mutating file tool is edit or delete, every command execute.
   for (const tool of ["mcp__files__write", "steering_conflict", "", "constructor", "__proto__", "toString", "hasOwnProperty", "READ_FILE"]) assert.equal(toolKind(tool), "other", tool);

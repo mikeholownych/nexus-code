@@ -3,7 +3,7 @@
  * native protocol adapters (Anthropic Messages, OpenAI Responses), OpenRouter usage/cost, bounded failure typing,
  * spending limits and agent journeys — all against deterministic local mock servers.
  */
-import { test, describe, beforeEach, afterEach } from "node:test";
+import { test, describe as nodeDescribe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import fs from "node:fs";
@@ -20,6 +20,10 @@ import { buildAnthropicRequest } from "../src/protocols/anthropic.js";
 import { buildResponsesRequest } from "../src/protocols/openai_responses.js";
 import { stateDigest } from "../src/protocols/common.js";
 import { UsageLedger } from "../src/usage.js";
+
+// These suites mutate process-wide provider credentials and credential authority. Keep them serial on Node 24 as well
+// as Node 22 so one journey cannot observe another test's temporary provider configuration.
+const describe = (name: string, fn: () => void) => nodeDescribe(name, { concurrency: false }, fn);
 import type { ChatMessage, HarnessConfig, ToolDefinition } from "../src/types.js";
 import { fakeClock } from "./helpers/provider_fixture.js";
 
@@ -37,6 +41,13 @@ async function mock(respond: Responder): Promise<Mock> {
     req.on("end", () => {
       let body: any = raw;
       try { body = raw ? JSON.parse(raw) : undefined; } catch {}
+      const authenticatedModelRead = req.method === "GET" && req.url?.split("?", 1)[0].endsWith("/models")
+        && (req.headers.authorization || req.headers["x-api-key"]);
+      if (req.method !== "POST" && !authenticatedModelRead) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
       const s = { method: req.method!, path: req.url!, headers: req.headers, body };
       seen.push(s);
       void respond(s, res, seen.length);
@@ -222,7 +233,7 @@ describe("connections: endpoint paths, credentials and disclosure gate", () => {
       await new LocalLlmClient(cfg("anthropic", `${m.url}/v1`)).chatCompletion(msgs, []);
       await new LocalLlmClient(cfg("openai", `${m.url}/v1`)).chatCompletion(msgs, []);
       await new LocalLlmClient(cfg(undefined, m.url)).chatCompletion(msgs, []);
-      assert.deepEqual(m.seen.map((s) => s.path), ["/api/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/chat/completions"]);
+      assert.deepEqual(m.seen.map((s) => s.path).filter((path) => path.endsWith("/chat/completions") || path.endsWith("/messages") || path.endsWith("/responses")), ["/api/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/chat/completions"]);
     } finally { await m.close(); }
   });
 

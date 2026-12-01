@@ -117,7 +117,7 @@ describe("WP-02: Authority Admission & Resource Confinement (INC-03)", () => {
     assert.strictEqual(isSafeReadOnlyCommand("rg short", /^rg\s+.+$/i), true);
   });
 
-  test("AUTH-009: Read-only mode denies mutating capabilities and non-safe commands", async () => {
+  test("AUTH-009: Read-only mode denies workspace mutations but admits safe planning metadata", async () => {
     const engine = new AuthorityAdmissionEngine({ readOnly: true });
     const dummyContext: InvocationContext = { workspaceRoot: wsRoot, readOnly: true };
 
@@ -128,6 +128,12 @@ describe("WP-02: Authority Admission & Resource Confinement (INC-03)", () => {
     );
     assert.strictEqual(writeDecision.admitted, false);
     assert.match(writeDecision.reason!, /mutates candidate state and is denied in read-only mode/);
+
+    const planDecision = await engine.admit(
+      { toolName: "update_plan", args: { phases: [{ name: "Research", status: "in_progress" }] } },
+      dummyContext
+    );
+    assert.strictEqual(planDecision.admitted, true);
 
     // file_read (non-mutating) must be admitted
     const readDecision = await engine.admit(

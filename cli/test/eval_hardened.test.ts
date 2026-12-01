@@ -53,7 +53,10 @@ test("compiler inventory exits promptly and reaps enumeration after SIGTERM", { 
     return;
   }
 
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "compiler-inventory-cancel-"));
+  // This fixture intentionally creates 50,000 entries; use the roomy filesystem on
+  // Linux hosts where /tmp is a small tmpfs with a shared inode quota.
+  const tempRoot = fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir();
+  const root = fs.mkdtempSync(path.join(tempRoot, "compiler-inventory-cancel-"));
   const scanner = path.join(ROOT, "eval/scan-compiler-exposure.mjs");
   let findPid: number | undefined;
   let scannerChild: ReturnType<typeof spawn> | undefined;
@@ -191,7 +194,7 @@ assert open(path).read() == ""
 assert "sitecustomize" not in sys.modules
 assert ${JSON.stringify(runner)} not in sys.path
 assert ${JSON.stringify(runner)} not in __import__("os").environ.get("PYTHONPATH", "").split(__import__("os").pathsep)
-assert all("PY_ORACLE_CANARY_881" not in repr(getattr(obj, "_saved", None)) for obj in sys.modules.values())
+assert all("PY_ORACLE_CANARY_881" not in repr(getattr(obj, "_saved", None)) for obj in list(sys.modules.values()))
 `;
     const result = spawnSync("python3", ["-c", script], {
       cwd: root,
@@ -436,7 +439,7 @@ test("hardened checks: a correct change passes in a fresh workspace; a test-scri
   const write = (p: string, content: string) => ({ name: "write_file", args: { path: p, content } });
   const good = await hardenedRun([write("math.js", "exports.add = (a, b) => a + b;\n")]);
   assert.equal(good.hiddenPass, true, JSON.stringify(good));
-  assert.equal(good.regressionPass, true);
+  assert.equal(good.regressionPass, true, JSON.stringify(good));
   assert.ok(good.hardened.applied >= 1);
   assert.deepEqual(good.hardened.configChanges, []);
 

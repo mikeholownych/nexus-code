@@ -63,6 +63,62 @@ test("ACP stdio completes a sidecar turn and exposes its receipt", async () => {
   }
 });
 
+test("ACP session admission fails closed before startup and releases the session lease after shutdown", async () => {
+  const repo = makeRepo();
+  const home = makeHome();
+  const oldHome = process.env.HOME;
+  const oldXdg = process.env.XDG_CONFIG_HOME;
+  process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = `${home}/.config`;
+  const output: string[] = [];
+  const sessionId = "session_20261130_010099_abcdefgh";
+  let allowAdmission = false;
+  let establishSession = false;
+  let releases = 0;
+  let starts = 0;
+  const server = new AcpStdioServer({
+    config: { endpoint: "http://127.0.0.1:1/v1", model: "m", maxSteps: 2, workspace: repo, shell: "bash", approvalMode: "read-only", readOnly: true } as any,
+    version: "test",
+    write: (line) => output.push(line),
+    acquireSessionLease: () => allowAdmission ? { release: () => { releases++; } } : null,
+    createSidecar: (_config, _resume, write) => ({
+      start() {
+        starts++;
+        if (establishSession) write(encodeEvent({ type: "session.state", session: sessionId, workspace: repo, workspace_name: "fixture", model: "m", mode: "read-only", git: null, busy: false } as any));
+      },
+      async handleLine() {},
+    }),
+  });
+  const send = (message: object) => server.push(Buffer.from(encodeMessage(message)));
+  try {
+    send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientInfo: { name: "fixture", version: "1" }, clientCapabilities: {} } });
+    await until(output, (items) => items.some((item) => item.id === 1));
+    send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: repo, mcpServers: [] } });
+    const denied = await until(output, (items) => items.some((item) => item.id === 2 && item.error));
+    assert.match(denied.find((item) => item.id === 2).error.message, /global active-session limit affecting ACP/);
+    assert.equal(starts, 0, "admission denial must precede sidecar startup");
+
+    allowAdmission = true;
+    send({ jsonrpc: "2.0", id: 3, method: "session/new", params: { cwd: repo, mcpServers: [] } });
+    const failedStart = await until(output, (items) => items.some((item) => item.id === 3 && item.error));
+    assert.match(failedStart.find((item) => item.id === 3).error.message, /sidecar did not establish a session/);
+    assert.equal(releases, 1, "failed startup must release its reserved slot");
+
+    establishSession = true;
+    send({ jsonrpc: "2.0", id: 4, method: "session/new", params: { cwd: repo, mcpServers: [] } });
+    const admitted = await until(output, (items) => items.some((item) => item.id === 4 && item.result?.sessionId));
+    assert.equal(admitted.find((item) => item.id === 4).result.sessionId, sessionId);
+    await server.close();
+    assert.equal(releases, 2, "shutdown must release the session slot");
+  } finally {
+    await server.close();
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    if (oldXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldXdg;
+  }
+});
+
 test("ACP verification uses operator settings, pins its base, names what it covered, and returns a session-scoped receipt", async () => {
   const repo = makeRepo({ "src/product.ts": "export const value = 1;\n" });
   const home = makeHome();
@@ -292,10 +348,12 @@ test("loading a missing session fails closed instead of silently creating a fres
 test("session/load validates all history pages before replay and reports the complete extent", async () => {
   const output: string[] = [];
   const shutdowns: string[] = [];
+  let releases = 0;
   const sessionId = "session_20261123_010000_abcdefgh";
   const server = new AcpStdioServer({
     config: { endpoint: "http://127.0.0.1:1/v1", model: "m", workspace: "/tmp", shell: "bash" } as any,
     version: "test", write: (line) => output.push(line),
+    acquireSessionLease: () => ({ release: () => { releases++; } }),
     createSidecar: (_config, _resume, write) => ({
       start() {
         write(encodeEvent({ type: "session.state", session: sessionId, workspace: "/tmp", workspace_name: "tmp", model: "m", mode: "review", git: null, busy: false } as any));
@@ -317,16 +375,19 @@ test("session/load validates all history pages before replay and reports the com
     assert.deepEqual(shutdowns, []);
   } finally {
     await server.close();
+    assert.equal(releases, 1, "a successfully loaded session holds its lease until shutdown");
   }
 });
 
 test("session/load rejects a missing page without emitting partial history", async () => {
   const output: string[] = [];
   const shutdowns: string[] = [];
+  let releases = 0;
   const sessionId = "session_20261123_010000_abcdefgh";
   const server = new AcpStdioServer({
     config: { endpoint: "http://127.0.0.1:1/v1", model: "m", workspace: "/tmp", shell: "bash" } as any,
     version: "test", write: (line) => output.push(line),
+    acquireSessionLease: () => ({ release: () => { releases++; } }),
     createSidecar: (_config, _resume, write) => ({
       start() {
         write(encodeEvent({ type: "session.state", session: sessionId, workspace: "/tmp", workspace_name: "tmp", model: "m", mode: "review", git: null, busy: false } as any));
@@ -344,6 +405,7 @@ test("session/load rejects a missing page without emitting partial history", asy
     assert.equal(failed.find((item) => item.id === 2).error.code, -32603);
     assert.equal(failed.filter((item) => item.method === "session/update").length, 0);
     assert.deepEqual(shutdowns, ["shutdown"]);
+    assert.equal(releases, 1, "invalid history must release its reserved session lease");
   } finally {
     await server.close();
   }

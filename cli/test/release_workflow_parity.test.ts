@@ -180,3 +180,23 @@ test("superseded pull-request runs are cancelled, push runs never are, and every
   const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*\n {10}persist-credentials: false/g) ?? [];
   assert.equal(checkouts.length, (ci.match(/uses: actions\/checkout@/g) ?? []).length, "no checkout leaves the token in the clone");
 });
+
+test("npm publish targets the CLI package directory rather than the repository root", () => {
+  const workflow = read("npm-publish.yml");
+  const publishSteps = workflow
+    .split(/(?=^      - )/m)
+    .filter((step) => step.includes("npm publish --provenance --access public"));
+
+  assert.equal(publishSteps.length, 2, "the workflow dry-runs and publishes exactly once");
+  for (const step of publishSteps) {
+    assert.match(step, /^ {8}working-directory: cli$/m, "each publish command runs in the CLI package directory");
+    assert.match(step, /^ {8}run: npm publish --provenance --access public(?: --dry-run)?$/m);
+    assert.doesNotMatch(step, /--prefix\s+cli/, "npm publish does not select the package with --prefix");
+  }
+});
+
+test("the npm package exposes the documented nexus command and preserves the harness alias", () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "cli/package.json"), "utf8"));
+  assert.equal(manifest.bin.nexus, "./dist/index.js");
+  assert.equal(manifest.bin.harness, "./dist/index.js");
+});

@@ -68,7 +68,8 @@ test("documents the reader accepts fit the schema, and shape errors do not", () 
   const input = { session_id: "t", cwd: "/w", hook_event_name: "PreToolUse", nexus_event: "pre-tool", permission_mode: "auto", tool_name: "run_command", tool_input: { command: "ls" } };
   assert.deepEqual(fits(input, "HookInput"), []);
   assert.deepEqual(fits({ ...input, hook_event_name: "PostToolUse", nexus_event: "post-tool", tool_response: { success: true, output: "x", error: null } }, "HookInput"), []);
-  assert.notDeepEqual(fits({ ...input, hook_event_name: "SessionStart" }, "HookInput"), []);
+  assert.deepEqual(fits({ ...input, hook_event_name: "SessionStart", nexus_event: "session-start" }, "HookInput"), []);
+  assert.notDeepEqual(fits({ ...input, hook_event_name: "UnknownEvent" }, "HookInput"), []);
   assert.notDeepEqual(fits({ ...input, permission_mode: "yolo" }, "HookInput"), []);
 
   assert.deepEqual(fits({}, "HookOutput"), []);

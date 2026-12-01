@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
-import { RustCoreBridge, rpcDeadlines } from "../src/tools.js";
+import { MAX_TOOL_TIMEOUT_SECS, RustCoreBridge, maxToolTimeoutSecs, rpcDeadlines } from "../src/tools.js";
 import { runTestSuiteWithExecutor } from "../src/tester.js";
 import { AutonomousAgent } from "../src/agent.js";
 import { gateway, mute } from "./helpers/capacity_fixture.js";
@@ -37,6 +37,83 @@ describe("D3 timeout lifecycle", () => {
     // Other tools keep their previous outer deadline.
     assert.equal(rpcDeadlines("read_file", {}).bridgeMs, 35000);
     assert.equal(rpcDeadlines("read_file", { timeout_secs: 10 }).bridgeMs, 15000);
+  });
+
+  test("operator timeout override is strict and hard-bounded below Node's timer limit", () => {
+    const saved = process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS;
+    try {
+      process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = "2147484";
+      assert.equal(maxToolTimeoutSecs(), MAX_TOOL_TIMEOUT_SECS);
+      const deadline = rpcDeadlines("run_command", { timeout_secs: Number.MAX_SAFE_INTEGER });
+      assert.equal(deadline.runnerSecs, MAX_TOOL_TIMEOUT_SECS);
+      assert.equal(deadline.bridgeMs, (MAX_TOOL_TIMEOUT_SECS + 5) * 1000);
+      assert.ok(deadline.bridgeMs <= 2_147_483_647, "the bridge timer must stay within Node's maximum supported delay");
+
+      process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = "1800seconds";
+      assert.equal(maxToolTimeoutSecs(), 1800, "malformed values use the finite default instead of parseInt prefixes");
+    } finally {
+      if (saved === undefined) delete process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS;
+      else process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = saved;
+    }
+  });
+
+  test("non-command RPC timeout inputs cannot overflow the bridge timer", () => {
+    const saved = process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS;
+    try {
+      process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = "2147484";
+      assert.equal(
+        rpcDeadlines("read_file", { timeout_secs: Number.MAX_SAFE_INTEGER }).bridgeMs,
+        (MAX_TOOL_TIMEOUT_SECS + 5) * 1000,
+      );
+
+      process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = "17";
+      assert.equal(rpcDeadlines("read_file", { timeout_secs: 999_999 }).bridgeMs, 22_000);
+
+      process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = "1800seconds";
+      for (const timeout_secs of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_VALUE]) {
+        assert.equal(rpcDeadlines("read_file", { timeout_secs }).bridgeMs, 35_000, String(timeout_secs));
+      }
+    } finally {
+      if (saved === undefined) delete process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS;
+      else process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = saved;
+    }
+  });
+
+  test("per-tool timeout settings provide a default and cap requests beneath the global ceiling", () => {
+    const names = [
+      "NEXUS_MAX_TOOL_TIMEOUT_SECS",
+      "NEXUS_TOOL_TIMEOUT_SECS_READ_FILE",
+      "NEXUS_TOOL_TIMEOUT_SECS_RUN_COMMAND",
+    ] as const;
+    const saved = new Map(names.map((name) => [name, process.env[name]]));
+    try {
+      process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = "1800";
+      process.env.NEXUS_TOOL_TIMEOUT_SECS_READ_FILE = "12";
+      process.env.NEXUS_TOOL_TIMEOUT_SECS_RUN_COMMAND = "10";
+
+      assert.equal(rpcDeadlines("read_file", {}).bridgeMs, 17_000, "the configured timeout is the default for that tool");
+      assert.equal(rpcDeadlines("read_file", { timeout_secs: 20 }).bridgeMs, 17_000, "requests cannot exceed that tool's configured timeout");
+      assert.equal(rpcDeadlines("read_file", { timeout_secs: 5 }).bridgeMs, 10_000, "a shorter per-request timeout remains effective");
+      assert.equal(rpcDeadlines("write_file", {}).bridgeMs, 35_000, "other tools retain their existing default");
+      assert.deepEqual(rpcDeadlines("run_command", {}), { runnerSecs: 10, bridgeMs: 15_000 });
+      assert.deepEqual(rpcDeadlines("run_command", { timeout_secs: 25 }), { runnerSecs: 10, bridgeMs: 15_000 });
+      assert.deepEqual(rpcDeadlines("run_command", { timeout_secs: 1.5 }), { runnerSecs: 10, bridgeMs: 15_000 }, "fractional command timeouts use the configured integer default");
+
+      process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = "7";
+      assert.equal(rpcDeadlines("read_file", {}).bridgeMs, 12_000, "the global setting remains the hard ceiling");
+      assert.deepEqual(rpcDeadlines("run_command", {}), { runnerSecs: 7, bridgeMs: 12_000 });
+
+      process.env.NEXUS_MAX_TOOL_TIMEOUT_SECS = "1800";
+      for (const invalid of ["0", "-1", "1.5", "12seconds", "86401", "9007199254740992"]) {
+        process.env.NEXUS_TOOL_TIMEOUT_SECS_READ_FILE = invalid;
+        assert.equal(rpcDeadlines("read_file", {}).bridgeMs, 35_000, `invalid per-tool value ${invalid} must not loosen or overflow the existing default`);
+      }
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   });
 
   test("verifier result mapping: timeout, ordinary failure and success are three distinct states", async () => {

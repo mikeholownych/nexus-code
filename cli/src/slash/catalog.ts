@@ -101,6 +101,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "shell", usage: "/shell [bash|zsh|sh]", summary: "Show or switch the command shell" },
   { name: "cd", usage: "/cd [path]", summary: "Show or change the workspace directory" },
   { name: "tokens", usage: "/tokens", summary: "Context window use and session token totals", aliases: ["cost"] },
+  { name: "context", usage: "/context inspect [--json] [--record] [--budget-ms <1..30000>] [--max-items <1..500>] | maturity [--json] [--budget-ms <1..30000>] [--max-items <1..500>]", summary: "Inspect bounded context sources or assess navigability, speed, freshness and memory separately" },
   { name: "diff", usage: "/diff", summary: "Uncommitted changes as a diff" },
   { name: "git", usage: "/git", summary: "Short git status" },
   { name: "stage", usage: "/stage [reset]", summary: "Unstaged hunks, or unstage everything" },
@@ -127,7 +128,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "onboard", usage: "/onboard", summary: "Scan the workspace and write a tailored AGENTS.md" },
   { name: "plan", usage: "/plan [add <phase>|start <n>|done <n>|clear]", summary: "Show or edit the active plan" },
   { name: "requirements", usage: "/requirements [accept <id>...|clear|obligate <attempt> <test>|minimise|retire|reference]", summary: "The objective's acceptance requirements; accept a scope reduction, or clear the objective to start a new one" },
-  { name: "knowledge", usage: "/knowledge [set <key> <rule>|delete <key>]", summary: "Persistent project knowledge" },
+  { name: "knowledge", usage: "/knowledge [set <key> <rule>|delete <key>|suggest <session-id|operation:id>|audit operation:<id>|suggestions|show-suggestion <id>|show-source <ref>|review <id>|promote <id>|reject <id>|delete-suggestion <id>|reconcile-suggestions]", summary: "Persistent knowledge and evidence-linked suggestions", cancellable: true },
   { name: "skills", usage: "/skills", summary: "Discovered agent skills" },
   { name: "skill", usage: "/skill <name> | init <name>", summary: "Show a skill or scaffold a new one" },
   { name: "mcp", usage: "/mcp [add|resources|resource <uri>|prompts|prompt <name>]", summary: "MCP servers, tools, resources and prompts" },
@@ -136,15 +137,25 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "image", usage: "/image <path> [prompt]", summary: "Send an image to the vision model", cancellable: true },
   { name: "tdd", usage: "/tdd <issue>", summary: "[experimental] Run a RED → GREEN → REFACTOR cycle", cancellable: true },
   { name: "team", usage: "/team <role|full> [--independent-review] <objective>", summary: "Run a role or the full team as a durable operation (researcher, architect, implementer, tester, reviewer)" },
-  { name: "batch", usage: "/batch <spec-file> | run|validate <spec-file> | status|list|pause|resume|cancel|results [id]", summary: "Validate and run bounded durable work batches through the operation scheduler", cancellable: true },
+  { name: "batch", usage: "/batch <spec-file> | run|validate <spec-file> | status|list|pause|resume|cancel|results [id] | plan <objective>", summary: "Propose plans and manage durable work batches", cancellable: true },
   { name: "goal", usage: "/goal <objective> | status|list|show|pause|resume|cancel|requirements|evidence", summary: "Run and track a durable objective through verified team work", cancellable: true },
   { name: "loop", usage: "/loop [--until <condition>] [--max-iterations <n>] [--max-duration <duration>] <objective> | status|list|pause|resume|stop [id] | reconcile <id> --confirm-no-effect", summary: "Run a bounded, durable iteration loop with deterministic verification", cancellable: true },
+  { name: "advisor", usage: "/advisor [--independent] task <text> | failure <text> | diff <file> | plan <draft-id>", summary: "Get a focused second opinion on selected evidence", cancellable: true },
+  { name: "simplify", usage: "/simplify <completed-operation-id>", summary: "Propose simplifications to a verified change", cancellable: true },
+  { name: "btw", usage: "/btw <question>", summary: "Ask a side question outside the task conversation", cancellable: true },
+  { name: "poll", usage: "/poll start operation:<id> --interval <duration> --timeout <duration> --max-calls <n> | status|resume|cancel <poll-id> | list", summary: "Monitor a local operation on a bounded schedule", cancellable: true },
+  { name: "harness", usage: "/harness init|run|status|show|report|apply-preview|cancel|library ...", summary: "Evidence-gated harness improvement runs (no live mutation)", cancellable: true },
   { name: "theme", usage: "/theme [name]", summary: "Show or save the colour theme" },
   { name: "recover", usage: "/recover [task-id]", summary: "Recover durable task state" },
   { name: "step", usage: "/step", summary: "Advance the active task by one single model/tool cycle and pause", cancellable: true },
   { name: "upgrade", usage: "/upgrade [--check] [--version <v>] [--yes] [--force]", summary: "Check for updates or safely upgrade Nexus to the latest stable or pinned release" },
   { name: "exit", usage: "/exit", summary: "Quit Nexus", aliases: ["quit", "q"] },
 ];
+
+export function secondaryWorkflowReadOnlyAllowed(name: string, args: string): boolean {
+  if (name === "advisor" || name === "simplify" || name === "btw") return true;
+  return name === "poll" && /^(?:list|status(?:\s+\S+)?)$/i.test(args.trim());
+}
 
 /** The catalogue as announced in `hello`. */
 export function slashCatalog(): Array<Pick<SlashSpec, "name" | "usage" | "summary">> {

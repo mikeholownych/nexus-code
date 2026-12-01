@@ -9,13 +9,13 @@ import { execFileSync } from "node:child_process";
 import pc from "picocolors";
 import { AutonomousAgent } from "./agent.js";
 import { withDurableSync } from "./core/durable_file.js";
-import { ApplicationCore } from "./core/app.js";
+import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { LocalLlmClient } from "./client.js";
 import { HarnessConfig, ApprovalMode } from "./types.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { isNexusDirPermissive } from "./doctor.js";
 import { sandboxPostureText } from "./sandbox_profile.js";
-import { sandboxNetworkEnabled } from "./sandbox.js";
+import { sandboxPostureInputFromConfig } from "./sandbox.js";
 import { surfaceFacts } from "./surface_facts.js";
 import { getGitInfo, scaffoldProjectRules, generateConventionalCommit, commitChanges, trustedGitArgs, workspaceStatus } from "./git.js";
 import { SessionManager, SessionData } from "./session.js";
@@ -43,7 +43,10 @@ import { SensitivePersistenceError } from "./core/persistence_protection.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { executeBatchCommand } from "./batch_command.js";
 import { executeGoalCommand } from "./goal_command.js";
+import { isKnowledgeSuggestionCommand } from "./knowledge_command.js";
 import { executeLoopCommand } from "./loop_command.js";
+import { routeSlash } from "./slash/router.js";
+import { findSlash, secondaryWorkflowReadOnlyAllowed, type SlashHost } from "./slash/catalog.js";
 
 interface PatchHunk {
   header: string;
@@ -102,20 +105,23 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
        "exit", "quit", "q", "mode", "clear", "reset", "history", "skills", "copy", "paste", "image", "cd"].includes(name)) {
     return true;
   }
+  if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
+  if (name === "knowledge" && (value === "suggestions" || /^show-source\s+\S+$/.test(value) || /^audit\s+operation:[a-z0-9_-][a-z0-9._-]{0,159}$/.test(value) || /^show-suggestion\s+[a-f0-9]{64}$/.test(value))) return true;
   if (name === "plan" || name === "knowledge") {
     return !value || value === "list" || value === "show" || value === "get";
   }
   if (name === "skill") return !value || !/^init(?:\s|$)/.test(value);
   if (name === "theme") return !value;
-  if (name === "batch") return /^(?:status|list|validate|results)(?:\s|$)/.test(value);
+  if (name === "batch") return /^(?:status|list|validate|results)(?:\s|$)/.test(value) || /^plan\s+show(?:\s|$)/.test(value);
   if (name === "goal") {
     if (/^requirements\s+(?:accept|descope)(?:\s|$)/.test(value)) return false;
     return /^(?:status(?:\s|$)|list$|show\s+\S|requirements(?:\s|$)|evidence(?:\s|$))/.test(value);
   }
   if (name === "loop") return /^(?:status(?:\s|$)|list$)/.test(value);
   if (name === "doctor") return !/(^|\s)--fix(?:=|\s|$)/.test(value);
+  if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?)$/.test(value);
   return false;
 }
 
@@ -145,7 +151,7 @@ export class InteractiveRepl {
       this.sessionManager = this.app.getSessionManager();
     } else {
       this.config = appOrConfig as HarnessConfig;
-      this.app = new ApplicationCore(this.config);
+      this.app = createAdmittedApplicationCore(this.config);
       this.agent = this.app.getAgent();
       this.sessionManager = this.app.getSessionManager();
     }
@@ -320,6 +326,7 @@ export class InteractiveRepl {
       model: this.config.model,
       endpoint: persistableEndpoint(this.config.endpoint),
       messages,
+      ...(typeof this.agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: this.agent.getInferenceContextManifests() } : {}),
       unverifiedChangesPending: this.agent.hasUnverifiedChanges(),
       tokenStats: this.agent.getTokenStats(),
       activePlan: this.agent.getActivePlan(),
@@ -394,7 +401,7 @@ export class InteractiveRepl {
     const facts = surfaceFacts(this.app, this.currentSessionId);
     const trusted = isWorkspaceTrusted(this.config.workspace, Boolean(this.config.readOnly));
     // SB-1: the one describer; the source is derived from the settings in force, never assumed to be managed policy.
-    const sandboxStatus = sandboxPostureText({ sandbox: this.config.sandbox, readOnly: this.config.approvalMode === "read-only", network: sandboxNetworkEnabled(), profile: this.config.sandboxProfile });
+    const sandboxStatus = sandboxPostureText(sandboxPostureInputFromConfig(this.config));
     const trustStatus = trusted ? "trusted" : "untrusted (nexus trust .)";
     console.log(pc.dim(`mode: ${facts.mode} · sandbox: ${sandboxStatus} · workspace: ${trustStatus}`));
 
@@ -415,13 +422,14 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/doctor"))}             Diagnose this session's configuration and runtime (--deep, --fix [--yes])`);
     console.log(`  ${pc.bold(pc.yellow("/clear"))}              Reset conversation context memory`);
     console.log(`  ${pc.bold(pc.yellow("/compact"))}            Condense earlier messages to free token budget`);
+    console.log(`  ${pc.bold(pc.yellow("/context inspect|maturity"))} Inspect source provenance or per-dimension maturity (content-free)`);
     console.log(`  ${pc.bold(pc.yellow("/step"))}               Advance unresolved objective by one model/tool cycle`);
     console.log(`  ${pc.bold(pc.yellow("/mode [auto|review]"))} Toggle autonomous execution vs human review approval`);
     console.log(`  ${pc.bold(pc.yellow("/diff"))}               Show colored git diff of uncommitted changes`);
     console.log(`  ${pc.bold(pc.yellow("/stage [reset]"))}       Inspect and stage individual diff hunks`);
     console.log(`  ${pc.bold(pc.yellow("/worktree [status|discard|list|path|switch|remove|copy-ignored|prune|merge [<target>]]"))} Manage isolated ephemeral and named git worktrees (a bare merge is the speculative one)`);
     console.log(`  ${pc.bold(pc.yellow("/tdd <issue>"))}         [experimental] Execute strict RED-GREEN-REFACTOR TDD cycle`);
-    console.log(`  ${pc.bold(pc.yellow("/knowledge [set|del]"))} Manage persistent project knowledge graph`);
+    console.log(`  ${pc.bold(pc.yellow("/knowledge [set|delete|suggest|suggestions]"))} Manage persistent project knowledge graph`);
     console.log(`  ${pc.bold(pc.yellow("/browse <url>"))}        Verify URL in headless browser driver`);
     console.log(`  ${pc.bold(pc.yellow("/git"))}                Show current git status and modified files`);
     console.log(`  ${pc.bold(pc.yellow("/sessions"))}           List past saved sessions`);
@@ -433,9 +441,13 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/mcp [add|resources|prompts]"))} Manage MCP servers, tools, resources, and prompts`);
     console.log(`  ${pc.bold(pc.yellow("/plugins"))}            List loaded custom plugins and lifecycle hooks`);
     console.log(`  ${pc.bold(pc.yellow("/team <role|full> <task>"))} Multi-agent collaborative team orchestration`);
-    console.log(`  ${pc.bold(pc.yellow("/batch <spec-file> | run|validate|status|list|pause|resume|cancel|results"))} Bounded durable work batches`);
+    console.log(`  ${pc.bold(pc.yellow("/batch <spec-file> | plan|run|validate|status|list|pause|resume|cancel|results"))} Bounded durable work batches`);
     console.log(`  ${pc.bold(pc.yellow("/goal <objective> | status|list|show|pause|resume|cancel|requirements|evidence"))} Durable objective with verification and independent review`);
     console.log(`  ${pc.bold(pc.yellow("/loop [--until <condition>] [--max-iterations <n>] [--max-duration <duration>] <objective> | status|list|pause|resume|stop|reconcile"))} Bounded durable iteration loop with deterministic verification`);
+    for (const name of ["advisor", "simplify", "btw", "poll"]) {
+      const spec = findSlash(name)!;
+      console.log(`  ${pc.bold(pc.yellow(spec.usage))} ${spec.summary}`);
+    }
     console.log(`  ${pc.bold(pc.yellow("/image <path> [prompt]"))} Ingest multi-modal image into vision model`);
     console.log(`  ${pc.bold(pc.yellow("/theme [name]"))}       View or switch terminal color theme`);
     console.log(`  ${pc.bold(pc.yellow("/tui"))}                Launch full-screen interactive TUI dashboard`);
@@ -707,7 +719,7 @@ export class InteractiveRepl {
           "/checkpoints", "/undo", "/audit", "/export", "/tokens", "/init",
           "/onboard", "/test",
           "/model", "/shell", "/cd", "/history", "/copy", "/paste",
-          "/image", "/theme", "/team", "/batch", "/goal", "/loop", "/upgrade",
+          "/image", "/theme", "/team", "/batch", "/goal", "/loop", "/advisor", "/simplify", "/btw", "/poll", "/upgrade",
           "/exit", "/quit"
         ];
         const trimmed = line.trim();
@@ -788,7 +800,7 @@ export class InteractiveRepl {
           console.log(pc.yellow(`\n⏹  Stop requested: no new work will be started.${waiting} (Ctrl-C again to terminate immediately)`));
         } else {
           console.log(pc.red("\nTerminating immediately."));
-          this.agent.shutdown();
+          this.app.shutdown();
           process.exit(130);
         }
       } else {
@@ -952,6 +964,11 @@ export class InteractiveRepl {
             } catch (err: any) {
               console.error(pc.red(formatReplStepError(err)));
             }
+            continue;
+          } else if (cmd === "context") {
+            const host = { app: this.app, sessionId: () => this.currentSessionId } as unknown as SlashHost;
+            const outcome = await routeSlash(host, cmd, arg, new AbortController().signal);
+            if (outcome.kind === "reply") console.log(`${outcome.success ? "" : pc.yellow("✖ ")}${outcome.output}\n`);
             continue;
           } else if (cmd === "doctor") {
             const { runDoctor, runRepairs, renderDoctorText } = await import("./doctor.js");
@@ -1210,6 +1227,17 @@ export class InteractiveRepl {
             console.log();
             continue;
           } else if (cmd === "knowledge") {
+            if (isKnowledgeSuggestionCommand(arg)) {
+              const host = { app: this.app, mode: () => this.agent.getApprovalMode() } as unknown as SlashHost;
+              this.operationAbort = new AbortController();
+              try {
+                const outcome = await routeSlash(host, cmd, arg, this.operationAbort.signal);
+                if (outcome.kind === "reply") console.log(`${outcome.success ? "" : pc.yellow("✖ ")}${outcome.output}\n`);
+              } finally {
+                this.operationAbort = undefined;
+              }
+              continue;
+            }
             const kg = this.agent.getKnowledgeGraph();
             const subparts = arg.split(/\s+/).filter(Boolean);
             const subact = subparts[0]?.toLowerCase() || "list";
@@ -1813,6 +1841,19 @@ export class InteractiveRepl {
               this.operationAbort = undefined;
             }
             continue;
+          } else if (cmd === "advisor" || cmd === "simplify" || cmd === "btw" || cmd === "poll") {
+            const host = { app: this.app, mode: () => this.agent.getApprovalMode() } as SlashHost;
+            this.operationAbort = new AbortController();
+            try {
+              const args = fullInput.trimStart().slice(cmd.length + 1);
+              const outcome = await routeSlash(host, cmd, args, this.operationAbort.signal);
+              if (outcome.kind === "reply") {
+                console.log(`\n${outcome.success ? "" : pc.yellow("✖ ")}${formatDiagnosticForOutput(outcome.output)}\n`);
+              }
+            } finally {
+              this.operationAbort = undefined;
+            }
+            continue;
           } else if (cmd === "shell") {
             if (arg) {
               this.config.shell = arg;
@@ -2083,7 +2124,7 @@ export class InteractiveRepl {
     };
 
     await promptLoop();
-    this.agent.shutdown();
+    this.app.shutdown();
     this.rl.close();
   }
 }
