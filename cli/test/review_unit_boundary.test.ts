@@ -95,11 +95,17 @@ test("a review unit completes only on a valid ACCEPT; prose, malformed or defect
   const executor = new AgentWorkUnitExecutor({ baseConfig: {} as HarnessConfig });
   const ctx = { objective: "Fix add", workspace: dir, startCommit: head(dir), dependencies: [{ id: "i", title: "I", summary: "s", verification: { command: "make test", status: "PASSED", hasExecutedTests: true } }], observeSuccess() {} };
   const pkg = internals(executor).reviewEvidence(unit, ctx, dir);
-  const classify = (summary: string) => internals(executor).classify(unit, resource, done, summary, null, ctx, false, pkg);
+  const classify = (summary: string, notes?: string) => internals(executor).classify(unit, resource, done, summary, null, ctx, false, pkg, false, notes);
 
   const accepted = classify(verdict());
   assert.equal(accepted.kind, "completed", JSON.stringify(accepted));
   assert.match(accepted.summary, /^ACCEPT: add returns the sum/);
+
+  const acceptedNotes = classify("ACCEPT. Evidence supports the candidate.", verdict());
+  assert.equal(acceptedNotes.kind, "completed", JSON.stringify(acceptedNotes));
+  assert.match(acceptedNotes.summary, /^ACCEPT: add returns the sum/);
+  assert.equal(classify("REJECT. Evidence does not support the candidate.", verdict()).kind, "failed", "a mismatched summary cannot be rescued by ACCEPT notes");
+  assert.equal(classify("review done, looks good", verdict()).kind, "failed", "unstructured prose cannot be rescued by ACCEPT notes");
 
   for (const summary of [
     "review done, looks good",
@@ -294,14 +300,14 @@ function withPassingVerifier(executor: AgentWorkUnitExecutor): AgentWorkUnitExec
   return executor;
 }
 
-async function reviewTeam(summary: string, setup?: (dir: string) => void, stampVerifier = true) {
+async function reviewTeam(summary: string, setup?: (dir: string) => void, stampVerifier = true, notes?: string) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-review-e2e-home-"));
   const saved = process.env.HOME;
   process.env.HOME = home;
   const prompts: string[] = [];
   const gw = await startGateway((_n, body) => {
     prompts.push((body.messages ?? []).filter((m: any) => m.role === "user").map((m: any) => String(m.content)).join("\n"));
-    return { kind: "tools", calls: [{ name: "task_completed", args: { summary } }] };
+    return { kind: "tools", calls: [{ name: "task_completed", args: { summary, ...(notes === undefined ? {} : { notes }) } }] };
   });
   try {
     const dir = repo();
@@ -336,6 +342,13 @@ test("end to end: a reviewer unit sees the real diff and completes on a valid AC
   assert.equal(review.status, "COMPLETE", out.report);
   assert.match(review.result?.summary ?? "", /^ACCEPT: /);
   assert.ok(prompts.some((p) => /\+export const add = \(a, b\) => a \+ b;/.test(p)), "the reviewer was sent the candidate diff");
+});
+
+test("end to end: reviewer may submit the structured verdict in completion notes when summary states the same verdict", async () => {
+  const { out } = await reviewTeam("ACCEPT. Evidence supports the candidate.", undefined, true, verdict());
+  const review = out.operation.units.find((u: any) => u.role === "reviewer")!;
+  assert.equal(review.status, "COMPLETE", out.report);
+  assert.match(review.result?.summary ?? "", /^ACCEPT: /);
 });
 
 test("end to end: a lone reviewer with no verifier evidence is blocked even on a valid ACCEPT", async () => {
