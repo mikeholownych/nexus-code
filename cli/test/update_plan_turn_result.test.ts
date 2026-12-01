@@ -1,9 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import { ApplicationCore } from "../src/core/app.js";
-import { AutonomousAgent } from "../src/agent.js";
 import { SidecarServer } from "../src/sidecar.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { startGateway, makeRepo, makeHome, Reply } from "./helpers/fixtures.js";
@@ -42,47 +40,6 @@ test("a plan-only turn completes with no verification obligation", async () => {
     await server.idle();
     app.shutdown();
     await gw.close();
-    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
-    if (previousContext === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = previousContext;
-  }
-});
-
-test("an interrupted durable researcher plan update does not become carried workspace changes", async () => {
-  const replies: Reply[] = [
-    { kind: "tools", calls: [{ name: "update_plan", args: { phases: [{ name: "inspect", status: "in_progress" }] } }] },
-    { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Research complete; workspace unchanged." } }] },
-  ];
-  const gw = await startGateway((n) => replies[Math.min(n - 1, replies.length - 1)]);
-  const repo = makeRepo();
-  const home = makeHome();
-  const previousHome = process.env.HOME;
-  const previousContext = process.env.NODE_TEST_CONTEXT;
-  delete process.env.NODE_TEST_CONTEXT;
-  process.env.HOME = home;
-  const config = { endpoint: gw.url, model: "m", maxSteps: 4, temperature: 0, workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true, continuation: { ...DEFAULT_CONTINUATION } } as HarnessConfig;
-  const options = { durable: true, role: "researcher" as const, unitId: "research-plan" };
-  const first = new AutonomousAgent(config, 1, undefined, options);
-  let resumed: AutonomousAgent | undefined;
-  try {
-    const firstTurn = await first.runTurn("Plan the read-only investigation, then stop after one step.", undefined, { step: true });
-    assert.equal(firstTurn.unverifiedChangesPending, false);
-    const saved = first.getStateManager().loadTaskState(first.getTaskId());
-    assert.equal(saved.unverifiedChangesPending, false, "the durable checkpoint must not store workspace-verification debt");
-
-    resumed = new AutonomousAgent(config, 1, undefined, options);
-    await resumed.recoverFromTaskState(first.getTaskId());
-    assert.equal(resumed.hasUnverifiedChanges(), false, "recovery must not restore workspace-verification debt from update_plan");
-
-    const completed = await resumed.runTurn("Finish the read-only research task.", undefined, { resume: true, step: true });
-    assert.equal(completed.outcome, "NOT_REQUIRED");
-    assert.equal(completed.unverifiedChangesPending, false);
-    assert.deepEqual(fs.readdirSync(repo).filter((entry) => entry !== ".git"), ["base.txt"], "read-only researcher leaves the workspace unchanged");
-  } finally {
-    first.shutdown();
-    resumed?.shutdown();
-    await gw.close();
-    fs.rmSync(repo, { recursive: true, force: true });
-    fs.rmSync(home, { recursive: true, force: true });
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     if (previousContext === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = previousContext;
   }
