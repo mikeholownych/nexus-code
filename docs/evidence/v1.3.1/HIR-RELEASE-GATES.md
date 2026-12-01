@@ -1,6 +1,6 @@
 # v1.3.1 HIR and Release Gate Evidence (measured)
 
-Snapshot date: 2026-11-30 (UTC). Release branch: `release/v1.3.1`.
+Snapshot date: 2026-12-01 (UTC). Release branch: `release/v1.3.1`.
 
 ## Current HIR readiness and release gates (measured 2026-12-01 21:12 UTC)
 
