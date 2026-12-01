@@ -17,6 +17,9 @@ import {
 import { CapabilityRegistry, defaultRegistry } from "./capabilities.js";
 import { isPathWithin, pathEscapesRoot } from "../path_within.js";
 
+/** Read-only execution may update orchestration metadata without changing the candidate workspace. */
+const READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST = new Set(["orchestrate_plan"]);
+
 export type AuthorityScope = "exact" | "subtree" | "workspace" | "full_access";
 
 export interface AuthorityGrant {
@@ -557,7 +560,7 @@ export class AuthorityAdmissionEngine {
             reason: `AUTH-010: Read-only mode violation: Command '${cmd}' is not permitted in read-only mode. Only safe inspection commands are permitted.`,
           };
         }
-      } else if (capability.mutating) {
+      } else if (capability.mutating && !READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST.has(capability.id)) {
         return {
           admitted: false,
           reason: `AUTH-009: Read-only mode violation: Capability '${capability.id}' mutates candidate state and is denied in read-only mode.`,
