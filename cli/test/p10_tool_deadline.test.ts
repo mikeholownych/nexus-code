@@ -88,3 +88,25 @@ test("one-shot worker fallback applies the per-call deadline and reports unknown
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test("one-shot worker fallback preserves tool output beyond the read-only shell cap", async () => {
+  const workspace = tempDir();
+  const bridge = new RustCoreBridge(workspace, "bash");
+  const output = "x".repeat(40_000);
+  const internal = bridge as any;
+  internal.executeViaRpc = async () => null;
+  internal.workerLaunch = () => ({
+    command: process.execPath,
+    args: ["-e", `process.stdout.write(${JSON.stringify(output)})`],
+    sandboxed: false,
+    engine: "none",
+  });
+  try {
+    const result = await bridge.executeTool("read_file", { path: "large.txt" });
+    assert.equal(result.success, true);
+    assert.equal(result.output, output);
+  } finally {
+    bridge.shutdown();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});

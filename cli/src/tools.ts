@@ -624,35 +624,39 @@ export function rpcDeadlines(toolName: string, args: Record<string, any>): { run
 }
 
 const READ_ONLY_COMMAND_MAX_OUTPUT_BYTES = 32_000;
+const FALLBACK_WORKER_MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 const READ_ONLY_COMMAND_KILL_GRACE_MS = 500;
 
 class BoundedCommandOutput {
-  private static readonly HALF = READ_ONLY_COMMAND_MAX_OUTPUT_BYTES / 2;
   private head: Buffer[] = [];
   private headBytes = 0;
   private tail: Buffer[] = [];
   private tailBytes = 0;
   private totalBytes = 0;
 
+  public constructor(private readonly maxBytes = READ_ONLY_COMMAND_MAX_OUTPUT_BYTES) {}
+
+  private get half(): number { return this.maxBytes / 2; }
+
   public push(chunk: Buffer): void {
     this.totalBytes += chunk.length;
     let rest = chunk;
-    if (this.headBytes < BoundedCommandOutput.HALF) {
-      const take = Math.min(rest.length, BoundedCommandOutput.HALF - this.headBytes);
+    if (this.headBytes < this.half) {
+      const take = Math.min(rest.length, this.half - this.headBytes);
       if (take) this.head.push(Buffer.from(rest.subarray(0, take)));
       this.headBytes += take;
       rest = rest.subarray(take);
     }
-    if (rest.length >= BoundedCommandOutput.HALF) {
-      this.tail = [Buffer.from(rest.subarray(rest.length - BoundedCommandOutput.HALF))];
-      this.tailBytes = BoundedCommandOutput.HALF;
+    if (rest.length >= this.half) {
+      this.tail = [Buffer.from(rest.subarray(rest.length - this.half))];
+      this.tailBytes = this.half;
       return;
     }
     if (rest.length) {
       this.tail.push(Buffer.from(rest));
       this.tailBytes += rest.length;
-      while (this.tailBytes > BoundedCommandOutput.HALF) {
-        const overflow = this.tailBytes - BoundedCommandOutput.HALF;
+      while (this.tailBytes > this.half) {
+        const overflow = this.tailBytes - this.half;
         const first = this.tail[0];
         if (first.length <= overflow) {
           this.tail.shift();
@@ -668,7 +672,7 @@ class BoundedCommandOutput {
   public render(): string {
     const head = Buffer.concat(this.head);
     const tail = Buffer.concat(this.tail);
-    if (this.totalBytes <= READ_ONLY_COMMAND_MAX_OUTPUT_BYTES) {
+    if (this.totalBytes <= this.maxBytes) {
       return Buffer.concat([head, tail]).toString("utf8");
     }
     const omittedBytes = Math.max(0, this.totalBytes - head.length - tail.length);
@@ -1421,8 +1425,8 @@ export class RustCoreBridge {
         return;
       }
 
-      const stdout = new BoundedCommandOutput();
-      const stderr = new BoundedCommandOutput();
+      const stdout = new BoundedCommandOutput(FALLBACK_WORKER_MAX_OUTPUT_BYTES);
+      const stderr = new BoundedCommandOutput(FALLBACK_WORKER_MAX_OUTPUT_BYTES);
       let termination: "timeout" | "cancelled" | undefined;
       let killTimer: NodeJS.Timeout | undefined;
       let settled = false;
