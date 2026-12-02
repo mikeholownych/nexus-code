@@ -2,9 +2,9 @@
 
 Snapshot date: 2026-12-02 (UTC). Release branch: `release/v1.3.1`.
 
-## Current candidate boundary (measured 2026-12-02 14:58 UTC)
+## Current candidate boundary (measured 2026-12-02 15:35 UTC)
 
-Release head `317d60dfc4938a5646bec564c2d27a16825df36c` passed post-merge CI [46906389203](https://github.com/mikeholownych/nexus-code/actions/runs/46906389203) and CodeQL [46906389175](https://github.com/mikeholownych/nexus-code/actions/runs/46906389175). The published RC1 artifact remains bound to source `5602c2a2e8cbc0d02fa1d484c716ae404428f20f`. Between that tag and the current release head, CLI runtime and evaluator qualification code changed. RC1 install/reproducibility evidence and the current T3 run therefore do not qualify the current release head. Build and validate a fresh candidate from the finalized release branch before exact-candidate acceptance or stable promotion.
+Release head `7ab654ca7c7e46e60a7d5ef6a0079ee952348a34` passed post-merge CI [46911753342](https://github.com/mikeholownych/nexus-code/actions/runs/46911753342) and CodeQL [46911754025](https://github.com/mikeholownych/nexus-code/actions/runs/46911754025). The published RC1 artifact remains bound to source `5602c2a2e8cbc0d02fa1d484c716ae404428f20f`. The CLI source differs in receipt-failure state plumbing: RC1 stores a dedicated `candidateReceiptPersistenceFailure`; release sets `acceptancePersistenceFailure` directly and `run_turn` stops on it. Both refs have identical `p10_receipt_persistence.test.ts`, and release CI passed it. Evaluator runtime/preflight code also changed on release after RC1. The active RC1 T3 run had 2/40 rows after 5h34m at 15:35 UTC; gateway metrics showed a live request and zero stalled seconds. RC1's artifact-bound checks and T3 run do not qualify the current release head. Build and validate a fresh candidate from finalized release source before exact-candidate acceptance or stable promotion.
 
 ## Superseded release reconciliation (measured 2026-12-02 14:31 UTC)
 
