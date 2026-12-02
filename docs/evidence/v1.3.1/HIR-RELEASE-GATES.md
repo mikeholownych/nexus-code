@@ -2,7 +2,11 @@
 
 Snapshot date: 2026-12-02 (UTC). Release branch: `release/v1.3.1`.
 
-## Current release reconciliation (measured 2026-12-02 14:31 UTC)
+## Current candidate boundary (measured 2026-12-02 14:58 UTC)
+
+Release head `317d60dfc4938a5646bec564c2d27a16825df36c` passed post-merge CI [46906389203](https://github.com/mikeholownych/nexus-code/actions/runs/46906389203) and CodeQL [46906389175](https://github.com/mikeholownych/nexus-code/actions/runs/46906389175). The published RC1 artifact remains bound to source `5602c2a2e8cbc0d02fa1d484c716ae404428f20f`. Between that tag and the current release head, CLI runtime and evaluator qualification code changed. RC1 install/reproducibility evidence and the current T3 run therefore do not qualify the current release head. Build and validate a fresh candidate from the finalized release branch before exact-candidate acceptance or stable promotion.
+
+## Superseded release reconciliation (measured 2026-12-02 14:31 UTC)
 
 The release branch is `ceeaed7a0739dd14175fee6a0aec9b0f08ce9a70` (PR #1090). Its post-merge release CI [46900757071](https://github.com/mikeholownych/nexus-code/actions/runs/46900757071) and CodeQL [46900756801](https://github.com/mikeholownych/nexus-code/actions/runs/46900756801) succeeded. Current API checks show zero open CodeQL, Dependabot, and secret-scanning alerts and no open pull requests or issues.
 
