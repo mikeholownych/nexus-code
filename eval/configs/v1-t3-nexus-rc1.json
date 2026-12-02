@@ -43,7 +43,7 @@
   "corpusCustody": {
     "custodian": "opencode (custodian)",
     "approvedAt": "2026-10-18T11:10:00Z",
-    "reportPath": "docs/reviews/evidence/v1/HELDOUT_CUSTODY/t3-custody-report-2026-10-18.md",
+    "reportPath": "/home/mike/nexus-code/docs/reviews/evidence/v1/HELDOUT_CUSTODY/t3-custody-report-2026-10-18.md",
     "reportSha256": "1c25a1954a5b8bd6a5f9ab5080361e72eff64f104c2082f0cdc3de39ce7bf5fc",
     "storeRoot": "/home/mike/nexus-heldout-t3"
   },

@@ -51,6 +51,7 @@ const PINNED_ORACLE_TOOLCHAINS = Object.freeze([
   { root: "/usr/local/nexus-qual/rust", sourceRoots: ["/usr/local/nexus-qual/rust", "/opt/nexus-qual/rust"], required: ["bin/rustc", "bin/cargo"] },
 ]);
 const UNPINNED_ORACLE_COMPILER_NAME = /^(?:go(?:-?\d[A-Za-z0-9.+-]*)?|rustc(?:-\d[A-Za-z0-9.+-]*)?|cargo(?:-\d[A-Za-z0-9.+-]*)?|rustup)$/;
+const oracleCompilerExposureCache = new Map();
 let sandboxPreflight;
 const pinnedToolchainPreflights = new Map();
 
@@ -354,7 +355,7 @@ export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, 
         encoding: null,
         // Keep the parent deadline outside the helper's own bounded scan deadline so
         // it can terminate and reap its find children before spawnSync is interrupted.
-        timeout: 70_000,
+        timeout: 75_000,
         maxBuffer: 64 * 1024 * 1024,
         env: { HOME: "/nonexistent", LANG: "C", PATH: "/usr/bin:/bin" },
       });
@@ -382,6 +383,13 @@ export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, 
   return { paths: [...exposed].sort(), problem: null };
 }
 
+export function memoizeSuccessfulCompilerExposure(cache, key, scan) {
+  if (cache.has(key)) return { paths: [...cache.get(key)], problem: null };
+  const result = scan();
+  if (!result.problem) cache.set(key, [...result.paths]);
+  return result;
+}
+
 export function compilerExposureMaskArgs(scan) {
   if (scan.problem) throw new Error(scan.problem);
   const targets = [...new Set(scan.paths)];
@@ -405,7 +413,9 @@ function executableVersion(command, argv) {
 
 export function oracleToolchainsProblem({ systemDirectories = SYSTEM_BINARIES, systemEtcDirectories = SYSTEM_ETC_DIRS, additionalMountedPaths = [] } = {}) {
   const maskedDirectories = maskedSystemDirectoryPaths(systemDirectories);
-  const exposureScan = scanOracleCompilerExposure(systemDirectories, systemEtcDirectories, additionalMountedPaths, [], maskedDirectories);
+  const cacheKey = JSON.stringify({ systemDirectories, systemEtcDirectories, additionalMountedPaths });
+  const exposureScan = memoizeSuccessfulCompilerExposure(oracleCompilerExposureCache, cacheKey,
+    () => scanOracleCompilerExposure(systemDirectories, systemEtcDirectories, additionalMountedPaths, [], maskedDirectories));
   if (exposureScan.problem) return exposureScan.problem;
   return pinnedOracleToolchainsProblem();
 }

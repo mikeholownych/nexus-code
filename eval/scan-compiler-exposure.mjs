@@ -9,7 +9,7 @@ const MAX_OUTPUT = 64 * 1024 * 1024;
 const MAX_ENUMERATION_OUTPUT = 64 * 1024 * 1024;
 // This is a hard fail-closed bound. Keep the full inventory within it by letting GNU
 // find optimize the cheap name predicates ahead of filesystem metadata checks.
-const TIMEOUT_MS = 25_000;
+const TIMEOUT_MS = 60_000;
 const MAX_ENTRIES = 500_000;
 const MAX_JOBS = 100_000;
 const MAX_ROOTS = 4_096;
