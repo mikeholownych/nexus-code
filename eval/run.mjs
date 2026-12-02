@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startModelProxy } from "./model_proxy.mjs";
+import { fetchModelEntryThroughProxy } from "./preflight_model.mjs";
 import { asUserSpec, corpusManifestProblem, corpusTaskRows, fetchModelEntry, hiddenTestIsolationProblem, modelFingerprint, nexusLimitsProblem, qualificationBudgetProblem, runtimeCorpusOverlapProblem, taskTreeDigest, validateTask } from "./validate.mjs";
 import { agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeRunAsPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
 import { runBlackBoxOracle } from "./oracle.mjs";
@@ -149,18 +150,15 @@ const agentIdentity = problems.length ? { record: null, problem: null } : await 
 if (agentIdentity.problem) problems.push(agentIdentity.problem);
 let fingerprint = null;
 if (!problems.length) {
-  const probe = config.proxy === false ? null : await startModelProxy({ upstream: config.endpoint, caFile });
-  try {
-    const entry = await fetchModelEntry(probe?.url ?? config.endpoint, config.model, apiKey);
-    const fp = modelFingerprint(config, entry);
-    fingerprint = fp.fingerprint;
-    problems.push(...fp.missing.map((m) => `model fingerprint: ${m}`));
-    if (config.qualification === true && (config.agent ?? "nexus") === "nexus") {
-      const limitsProblem = nexusLimitsProblem(config, entry);
-      if (limitsProblem) problems.push(limitsProblem);
-    }
-  } finally {
-    await probe?.close();
+  const entry = config.proxy === false
+    ? await fetchModelEntry(config.endpoint, config.model, apiKey)
+    : await fetchModelEntryThroughProxy({ upstream: config.endpoint, caFile, apiKey, model: config.model });
+  const fp = modelFingerprint(config, entry);
+  fingerprint = fp.fingerprint;
+  problems.push(...fp.missing.map((m) => `model fingerprint: ${m}`));
+  if (config.qualification === true && (config.agent ?? "nexus") === "nexus") {
+    const limitsProblem = nexusLimitsProblem(config, entry);
+    if (limitsProblem) problems.push(limitsProblem);
   }
 }
 if (problems.length) {
