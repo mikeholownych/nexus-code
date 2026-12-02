@@ -1,0 +1,11 @@
+{
+  "sourceCommit": "5602c2a2e8cbc0d02fa1d484c716ae404428f20f",
+  "rcTag": "v1.3.1-rc.1",
+  "artifactSha256": "b06f5f59e2a6fc28da685031ef7709520d65099e0fcfbe13d4c19cf6046de15a",
+  "criterion": "ACC-SUP-08",
+  "result": "PASS",
+  "requirement": "REQ-REL-114",
+  "workflowRun": "46900381826",
+  "workflowArtifactSha256": "f99a6a77ba6e5cafe11fb1211a71d558990de2f353e16c8f1010d092dae7b1e3",
+  "reportSha256": "c4a75be48ceb6ee5d374c464a6a84ddb783d274254edc68a937643534e4b708b"
+}
