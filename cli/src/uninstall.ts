@@ -71,15 +71,19 @@ function readPackageManifest(root: string): ManifestFile[] {
   return rows;
 }
 
-function inventoryPackage(root: string): { files: Set<string>; directories: Set<string> } {
+function inventoryPackage(root: string): { files: Set<string>; directories: Set<string>; symlinks: Set<string> } {
   const files = new Set<string>();
   const directories = new Set<string>();
+  const symlinks = new Set<string>();
   const visit = (dir: string, relative: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const rel = relative ? `${relative}/${entry.name}` : entry.name;
       const full = path.join(dir, entry.name);
       const stat = fs.lstatSync(full);
-      if (stat.isSymbolicLink()) throw new Error(`Install contains a symbolic link (${rel}); nothing was removed.`);
+      if (stat.isSymbolicLink()) {
+        symlinks.add(rel);
+        continue;
+      }
       if (stat.isDirectory()) {
         directories.add(rel);
         visit(full, rel);
@@ -91,20 +95,41 @@ function inventoryPackage(root: string): { files: Set<string>; directories: Set<
   visit(root, "");
   files.delete("MANIFEST.sha256");
   files.delete(".provenance.json");
-  return { files, directories };
+  return { files, directories, symlinks };
 }
 
 function verifyInstall(root: string, prefix: string): string {
   const manifest = readPackageManifest(root);
   const actual = inventoryPackage(root);
   const expected = new Set(manifest.map((row) => row.relativePath));
-  if (actual.files.size !== expected.size || [...actual.files].some((file) => !expected.has(file))) {
-    throw new Error("Install contents do not exactly match the manifest; nothing was removed.");
-  }
   const expectedDirectories = new Set<string>();
   for (const file of expected) {
     const parts = file.split("/");
     for (let i = 1; i < parts.length; i++) expectedDirectories.add(parts.slice(0, i).join("/"));
+  }
+  for (const relativePath of actual.symlinks) {
+    if (expected.has(relativePath)) {
+      throw new Error(`Install contains a symbolic link (${relativePath}); nothing was removed.`);
+    }
+    const full = path.join(root, relativePath);
+    let resolved: string;
+    try { resolved = fs.realpathSync(full); }
+    catch { throw new Error(`Install contains an unresolved symbolic link (${relativePath}); nothing was removed.`); }
+    if (!resolved.startsWith(`${root}${path.sep}`)) {
+      throw new Error(`Install contains a symbolic link outside the package (${relativePath}); nothing was removed.`);
+    }
+    const targetPath = path.relative(root, resolved).split(path.sep).join("/");
+    if (!expected.has(targetPath) && !expectedDirectories.has(targetPath)) {
+      throw new Error(`Install contains a symbolic link to an unlisted package path (${relativePath}); nothing was removed.`);
+    }
+    let parent = path.dirname(relativePath);
+    while (parent && parent !== ".") {
+      expectedDirectories.add(parent);
+      parent = path.dirname(parent);
+    }
+  }
+  if (actual.files.size !== expected.size || [...actual.files].some((file) => !expected.has(file))) {
+    throw new Error("Install contents do not exactly match the manifest; nothing was removed.");
   }
   if (actual.directories.size !== expectedDirectories.size || [...actual.directories].some((dir) => !expectedDirectories.has(dir))) {
     throw new Error("Install contains directories not implied by the manifest; nothing was removed.");
