@@ -80,6 +80,42 @@ test("uninstall removes only the verified install and launcher by default", () =
   }
 });
 
+test("uninstall removes verified packages containing internal dependency command shims", () => {
+  const f = fixture();
+  try {
+    const old = addOlderInstall(f.install);
+    for (const install of [f.install, old]) {
+      const targetRel = "lib/cli/node_modules/dotenv/dist/cli.cjs";
+      const target = path.join(install, targetRel);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, "dependency command target\n");
+      const shim = path.join(install, "lib/cli/node_modules/.bin/dotenv");
+      fs.mkdirSync(path.dirname(shim), { recursive: true });
+      fs.symlinkSync("../dotenv/dist/cli.cjs", shim);
+
+      const rows = ["VERSION", "bin/nexus", "lib/cli/index.js", targetRel].map((rel) => {
+        const digest = crypto.createHash("sha256").update(fs.readFileSync(path.join(install, rel))).digest("hex");
+        return `${digest}  ./${rel}`;
+      });
+      fs.writeFileSync(path.join(install, "MANIFEST.sha256"), `${rows.join("\n")}\n`);
+    }
+    const outside = path.join(f.root, "outside-canary.txt");
+    fs.writeFileSync(outside, "preserve outside package\n");
+
+    const result = uninstallManagedInstall({ installRoot: f.install, home: f.home });
+
+    assert.equal(result.removedLauncher, true);
+    assert.equal(fs.existsSync(f.install), false);
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(fs.readFileSync(outside, "utf8"), "preserve outside package\n");
+    assert.equal(fs.existsSync(path.join(f.home, ".config", "nexus", "config.env")), true);
+    assert.equal(fs.existsSync(path.join(f.home, ".nexus", "tasks", "task.json")), true);
+    assert.equal(fs.existsSync(path.join(f.workspace, "source.ts")), true);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 test("uninstall refuses an upgrade lock before changing packages, launcher, state, or workspace", () => {
   const f = fixture();
   const libNexus = path.dirname(f.install);
@@ -131,6 +167,22 @@ test("uninstall rejects symlinks and a launcher that points outside the selected
     fs.symlinkSync(path.join(f.root, "outside"), path.join(path.dirname(path.dirname(path.dirname(f.install))), "bin", "nexus"));
     assert.throws(() => uninstallManagedInstall({ installRoot: f.install, home: f.home }), /different install/);
     assert.equal(fs.existsSync(f.install), true);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("uninstall refuses an unlisted symlink that resolves outside the package", () => {
+  const f = fixture();
+  try {
+    const outside = path.join(f.root, "outside-canary.txt");
+    fs.writeFileSync(outside, "preserve outside package\n");
+    fs.symlinkSync(outside, path.join(f.install, "unlisted-link"));
+
+    assert.throws(() => uninstallManagedInstall({ installRoot: f.install, home: f.home }), /symbolic link/);
+    assert.equal(fs.existsSync(f.install), true);
+    assert.equal(fs.readFileSync(outside, "utf8"), "preserve outside package\n");
+    assert.equal(fs.existsSync(path.join(f.home, ".nexus", "tasks", "task.json")), true);
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }
