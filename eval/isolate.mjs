@@ -817,9 +817,34 @@ export function runtimeMountProblem(readOnlyPaths, allowedRoots, allowedFiles = 
       return `candidate runtime path is outside its explicit allowlist: ${resolved}`;
     }
     if (executableFiles.includes(resolved) && !stat.isFile()) return `candidate runtime executable is not a regular file: ${resolved}`;
-    if (stat.isDirectory()) assertNoSymlinks(resolved);
+    if (stat.isDirectory()) {
+      const symlinkProblem = runtimeDirectorySymlinkProblem(resolved, roots);
+      if (symlinkProblem) return symlinkProblem;
+    }
   }
   return null;
+}
+
+function runtimeDirectorySymlinkProblem(root, allowedRoots) {
+  const visit = (directory) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const item = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) {
+        const relative = path.relative(root, item).split(path.sep).join("/");
+        let target;
+        try { target = fs.realpathSync(item); }
+        catch { return `candidate runtime symlink target is unavailable: ${relative}`; }
+        if (!relative.includes("/node_modules/.bin/") || !isInsideAnyRoot(target, allowedRoots) || !fs.statSync(target).isFile()) {
+          return `candidate runtime directory contains an unsafe symlink: ${relative}`;
+        }
+      } else if (entry.isDirectory()) {
+        const nested = visit(item);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+  return visit(root);
 }
 
 function protectedRuntimeRootProblem(root) {
