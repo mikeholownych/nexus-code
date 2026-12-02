@@ -2,7 +2,7 @@
 
 Measured 2026-12-02. This packet binds the measured install cells and cross-runner comparison to the workflow-built RC1. It is partial E2 evidence; it does not establish the full ACC-PLAT lifecycle matrix or overall G6. The tracked result logs, runner scripts, image IDs, and downloaded workflow evidence are checksummed in `SHA256SUMS`.
 
-**Candidate boundary:** these results apply only to RC1 source commit `5602c2a2e8cbc0d02fa1d484c716ae404428f20f` and archive SHA-256 below. The release branch now contains additional CLI runtime and evaluator changes; its head is `317d60dfc4938a5646bec564c2d27a16825df36c`. These RC1 results do not qualify the current release head. A fresh RC built from the finalized release branch needs its own artifact-bound install and reproducibility checks.
+**Candidate boundary:** these results apply only to RC1 source commit `5602c2a2e8cbc0d02fa1d484c716ae404428f20f` and archive SHA-256 below. The current release head is `7ab654ca7c7e46e60a7d5ef6a0079ee952348a34`. Its CLI handles candidate-receipt failures through `acceptancePersistenceFailure`, while RC1 uses a dedicated `candidateReceiptPersistenceFailure`; both branches have the same receipt-persistence regression test and current release CI passed it. The release branch also has evaluator runtime/preflight changes absent from RC1. These RC1 results do not qualify the current release head. A fresh RC built from finalized release source needs its own artifact-bound install and reproducibility checks.
 
 ## Candidate
 
