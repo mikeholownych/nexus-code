@@ -1,0 +1,10 @@
+{
+  "host": "mike-dev",
+  "hostAddress": "10.0.8.95",
+  "dockerVersion": "29.10.1",
+  "node22": "22.23.3",
+  "node24": "24.23.0",
+  "node24BinarySha256": "20cde0b1c49e2e26eb1807a4db216f18b015dd4c94e7a04fcab6b1bbaed35ec7",
+  "negativeCellNetwork": "disabled",
+  "imageIdsFile": "environment-images.txt"
+}

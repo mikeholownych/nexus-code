@@ -1,0 +1,69 @@
+{
+  "requirement": "REQ-REL-114",
+  "acceptance": "ACC-SUP-08",
+  "result": "PASS",
+  "workflowRun": "https://github.com/mikeholownych/nexus-code/actions/runs/46900381826",
+  "workflow": {
+    "ref": "refs/heads/main",
+    "sha": "5602c2a2e8cbc0d02fa1d484c716ae404428f20f",
+    "runId": "46900381826",
+    "runAttempt": "1"
+  },
+  "source": {
+    "version": "v1.3.1-rc.1",
+    "commit": "5602c2a2e8cbc0d02fa1d484c716ae404428f20f",
+    "tree": "dcb65c55e8e485ff1700db1fdfb9cf27f01b7921",
+    "tagObject": "c2180b660a9a35546d8f55acb7895676066e655b",
+    "tagCommit": "5602c2a2e8cbc0d02fa1d484c716ae404428f20f",
+    "lockfiles": {
+      "cli/package-lock.json": "8e58940e105ec65435e8cb9a672600dcfdc5205c3b16beeb4ee521b3e9ef5bbc",
+      "core/Cargo.lock": "4a073d35aebc4a810355dbc4b879e971ee9f29ff766621360461f0ca96fb7e5a",
+      "rust-toolchain.toml": "97aab3493c1fb14fe9a21c760433577f434714f5725bbb176e67048dde581afe",
+      "scripts/release-tools/package-lock.json": "79a9292bc395fb33f22800d9c086175b902ce2770ab1e19f880ae8c89a10c169"
+    },
+    "untracked": []
+  },
+  "buildEnvironment": {
+    "rustContainerImage": "rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb"
+  },
+  "packagingTool": {
+    "commit": "5602c2a2e8cbc0d02fa1d484c716ae404428f20f",
+    "packageScriptSha256": "b2651b6ffc64af4f86c6cb5c0a7e296f7933a3b3d8de75727f9dfaaf9cc19761"
+  },
+  "artifacts": {
+    "SHA256SUMS": "d043d71b825b9ec5c341abf3854580fc2d78f938f893ed0d859b2e0bf2a821d2",
+    "THIRD_PARTY_NOTICES.txt": "0e7ba6d9678aad3379ef0f9cc357eece5d86a4031bb0eb4ea24605682db13f09",
+    "compatibility.json": "144453d3b8135a8c33a99ca5042ea6d419c4bbeb6538c36e9bd67cb7c967f429",
+    "install.sh": "e415321553630d4b102bb19ca3e93813bc8ac6f148d2eae1e63a1876f5cf33b2",
+    "nexus-linux-x86_64-v1.3.1-rc.1.tar.gz": "b06f5f59e2a6fc28da685031ef7709520d65099e0fcfbe13d4c19cf6046de15a",
+    "sbom.cdx.json": "cebd6fd61ff94ebd1a31bf561d8c3821403a53002c43d900d25399721f777b07"
+  },
+  "builders": [
+    {
+      "runner": {
+        "label": "ubuntu-22.04",
+        "image": "ubuntu22",
+        "imageVersion": "20261122.372.1"
+      },
+      "toolchain": {
+        "node": "v22.22.1",
+        "npm": "10.9.4",
+        "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+        "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)"
+      }
+    },
+    {
+      "runner": {
+        "label": "ubuntu-24.04",
+        "image": "ubuntu24",
+        "imageVersion": "20261122.23.1"
+      },
+      "toolchain": {
+        "node": "v22.22.1",
+        "npm": "10.9.4",
+        "rustc": "rustc 1.95.0 (59807616e 2026-04-14)",
+        "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)"
+      }
+    }
+  ]
+}

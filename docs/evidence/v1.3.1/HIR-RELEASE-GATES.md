@@ -1,5 +1,16 @@
 # v1.3.1 HIR and Release Gate Evidence (measured)
 
+Snapshot date: 2026-12-02 (UTC). Release branch: `release/v1.3.1`.
+
+## Current release reconciliation (measured 2026-12-02 14:31 UTC)
+
+The release branch is `ceeaed7a0739dd14175fee6a0aec9b0f08ce9a70` (PR #1090). Its post-merge release CI [46900757071](https://github.com/mikeholownych/nexus-code/actions/runs/46900757071) and CodeQL [46900756801](https://github.com/mikeholownych/nexus-code/actions/runs/46900756801) succeeded. Current API checks show zero open CodeQL, Dependabot, and secret-scanning alerts and no open pull requests or issues.
+
+The earlier CodeQL counts and statements that the sealed corpora were unavailable below are historical snapshots, superseded by this reconciliation. `.95` reports successful 11/11 isolation checks for both corpora and exact hashes for 40 T2 plus 8 T3 tasks. T2's legacy hidden-command format is ineligible; T3's black-box tasks are the viable path. The installed-RC T3 matrix is active with 2/40 rows recorded, both failed; the third run was active at measurement. T3 is not qualified.
+
+RC1 now has passing `ACC-SUP-08` cross-runner reproducibility evidence, 20/20 fresh-install/preflight cells, and a passing published-installer smoke. Full `ACC-PLAT` lifecycle remains partial. Remaining release work includes T3, a valid T2 corpus/custody decision, T4, standalone/profile/context-source and terminal criteria, independent exact-RC review, full G6 disposition, release-forward merge to `main`, stable promotion/tag/release, and npm Trusted Publishing/first publication. E5 provider checks remain unrun; they are distinct from local E4 T2/T3 inference and may incur cost.
+
+
 Snapshot date: 2026-12-01 (UTC). Release branch: `release/v1.3.1`.
 
 ## Current HIR readiness and release gates (measured 2026-12-01 22:28 UTC)
@@ -97,6 +108,7 @@ Snapshot date: 2026-12-01 (UTC). Release branch: `release/v1.3.1`.
 - PR #928 `docs(assurance): specify plugin execution containment` merged into `release/v1.3.1` (head `6ed05cf49c6927a0857780796c1e35a009aef64e`, required CI checks green). Disposition: docs-only assurance artifact; no runtime behavior change.
 
 ## HIR implementation status (measured, code on release branch)
+
 
 Code present on `release/v1.3.1` includes:
 - Rollback guidance in apply preview (`cli/src/core/harness/apply_preview.ts`, tests/docs).
