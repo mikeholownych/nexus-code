@@ -64,6 +64,12 @@ mkdir -p "$PKG/bin" "$PKG/lib/core" "$PKG/lib/cli"
 cp -R "$ROOT/cli/dist" "$PKG/lib/cli/dist"
 cp "$ROOT/cli/package.json" "$ROOT/cli/package-lock.json" "$PKG/lib/cli/"
 npm ci --omit=dev --prefix "$PKG/lib/cli"
+# The packaged application loads its runtime modules directly; npm's .bin
+# command shims are not used at runtime. npm creates them as symlinks, while
+# the package manifest intentionally records and verifies regular files only.
+# Keep the archive regular-file-only so managed uninstall can verify the exact
+# install tree before deleting it.
+rm -rf "$PKG/lib/cli/node_modules/.bin"
 cp "$RUST_CORE_TARGET/harness-core" "$RUST_CORE_TARGET/nexus-tui" "$PKG/lib/core/"
 node "$ROOT/scripts/stage_eval_runtime.mjs" "$ROOT" "$PKG"
 command -v readelf >/dev/null || { echo "readelf is required to verify package glibc compatibility" >&2; exit 2; }
