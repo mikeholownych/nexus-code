@@ -53,4 +53,5 @@ test("compiler inventory failures retain a safe filesystem error code", () => {
   const result = scanOracleCompilerExposure(["/dev/null/child"], [], [], [], []);
   assert.deepEqual(result.paths, []);
   assert.match(result.problem, /refusing qualification \(filesystem ENOTDIR\)$/);
+  assert.equal(JSON.stringify(result).includes("/dev/null"), false, "filesystem diagnostics do not expose absolute paths");
 });

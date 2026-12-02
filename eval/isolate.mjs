@@ -383,7 +383,10 @@ export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, 
   } catch (error) {
     const code = typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
     const name = typeof error?.name === "string" && /^[A-Za-z]+$/.test(error.name) ? error.name : null;
-    const reason = inventoryFailureReason ? ` (inventory ${inventoryFailureReason})` : code ? ` (filesystem ${code})` : name ? ` (${name})` : "";
+    const detail = typeof error?.message === "string"
+      ? error.message.replace(/\/[^\s'\"]+/g, "[path]").replace(/[\r\n\t]+/g, " ").slice(0, 120)
+      : "";
+    const reason = inventoryFailureReason ? ` (inventory ${inventoryFailureReason})` : code ? ` (filesystem ${code})` : name && detail ? ` (${name}: ${detail})` : name ? ` (${name})` : "";
     return { paths: [], problem: `compiler exposure could not be checked; refusing qualification${reason}` };
   }
 
