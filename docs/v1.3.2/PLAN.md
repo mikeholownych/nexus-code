@@ -1,6 +1,6 @@
 # Nexus Code v1.3.2: Durable Completion Plan
 
-**Status: DRAFT / DEFERRED.** Planning is complete against provisional v1.3.1 candidate `271bcd8de92c6c5a9147bdd91fadae47a042826f`. Implementation is not authorized by this plan until the owner accepts the v1.3.1 baseline and this plan is refreshed against that exact commit. No source or test changes are included here.
+**Status: DRAFT / DEFERRED.** The plan began against provisional v1.3.1 candidate `271bcd8de92c6c5a9147bdd91fadae47a042826f` and was refreshed with release head `4059a47a4e03fb767f187ae192d3149fc9cf06d0` evidence on 2026-12-02. The controlled PA-3 fixture is complete, but the current release branch is not fully landed on `main`; held-out T2/T3 and exact-RC G6 qualification remain open. Implementation is not authorized until v1.3.1 qualification and landing are complete and this plan is refreshed against the accepted baseline. No source or test changes are included here.
 
 ## Product objective
 
@@ -90,7 +90,7 @@ The first v1.3.2 qualification must be one bounded task against the Nexus reposi
 
 **Priority:** P1; **complexity:** medium; **dependency:** V132-02.
 
-**Gap/evidence:** Candidate supports multiple configured protocols and has wire/provider tests, but prior local gateway streaming had incomplete responses and aggregate-only gateway evidence.
+**Gap/evidence:** Release-head development pilots on 2026-12-02 reached the local gateway but ended with incomplete SSE responses and HTTP 408 `request body read timeout`; no request-correlated gateway evidence establishes the cause. A TLS-only check on the agent host also reproduced `UNABLE_TO_VERIFY_LEAF_SIGNATURE` with no startup CA and a verified handshake with the configured CA supplied through `NODE_EXTRA_CA_CERTS`. The Linux/source launchers export this value before Node starts, but the npm `bin` points directly to `dist/index.js`; the test suite only proves explicitly passing the CA in a spawned child environment, not the installed npm launch path.
 
 **Reuse/integration:** Existing `WireProtocol`, `ResolvedConnection`, `LocalLlmClient`, parser modules, `provider_wire_matrix`, `provider_robustness`, `stream_stall` and `provider_recovery` tests.
 
@@ -99,9 +99,10 @@ The first v1.3.2 qualification must be one bounded task against the Nexus reposi
 1. Build a protocol conformance table for each supported stream adapter: identity, finish reason, usage provenance, transport failure, partial bytes, malformed event, cancellation and timeout.
 2. Add only missing cases to existing matrix; use local loopback fixtures for deterministic failure cases and keep adapter implementation real.
 3. Add a request-correlated fixture that can pause reads, close mid-event, send an invalid terminal sequence, and acknowledge cancellation.
-4. Preserve routing/authentication/retry inside existing provider configuration/client boundary; do not add provider-specific orchestration branches.
+4. Exercise private-CA trust through each shipped entry point. Reuse the existing safe pre-Node export behavior in `harness.sh` and the Linux package; for npm, either provide an equivalent shell launcher or state the shell environment requirement clearly. Test the installed command, not only a direct `LocalLlmClient` child with a hand-constructed environment. Never disable certificate verification.
+5. Preserve routing/authentication/retry inside the existing provider configuration/client boundary; do not add provider-specific orchestration branches.
 
-**Acceptance:** Every officially supported stream protocol passes the same minimum conformance contract, with explicitly unsupported capability reported as such. Incomplete streams classify as incomplete/unknown, never a completed assistant result. At least one local-provider real run is recorded in V132-05; fixture-only results cannot satisfy it.
+**Acceptance:** Every officially supported stream protocol passes the same minimum conformance contract, with explicitly unsupported capability reported as such. Incomplete streams classify as incomplete/unknown, never a completed assistant result. The installed npm command passes a local HTTPS fixture signed by the configured private CA through its documented setup path; the same test without that CA fails verification before an HTTP request. At least one local-provider real run is recorded in V132-05; fixture-only results cannot satisfy it.
 
 **Rollback:** Protocol additions are isolated; keep existing error enum and add compatible variants only with versioned serialization handling.
 
