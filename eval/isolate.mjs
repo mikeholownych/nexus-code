@@ -928,7 +928,6 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
   };
   for (const resolved of mountSources.runtimeSources.readOnlyPaths) {
     if (SYSTEM_BINARIES.some((root) => resolved === root || resolved.startsWith(`${root}${path.sep}`))) continue;
-    if (fs.statSync(resolved).isDirectory()) assertNoSymlinks(resolved);
     addTargetParents(resolved);
     args.push("--ro-bind", resolved, resolved);
   }
@@ -1001,7 +1000,6 @@ export function isolatedProcessArgv({ cwd, command, argv = [], readOnlyPaths = [
   for (const item of readOnlyPaths) {
     const resolved = fs.realpathSync(item);
     if (SYSTEM_BINARIES.some((root) => resolved === root || resolved.startsWith(`${root}${path.sep}`))) continue;
-    if (fs.statSync(resolved).isDirectory()) assertNoSymlinks(resolved);
     addParents(resolved);
     args.push("--ro-bind", resolved, resolved);
   }
