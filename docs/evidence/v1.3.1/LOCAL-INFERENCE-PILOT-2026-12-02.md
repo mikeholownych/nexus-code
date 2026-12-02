@@ -42,6 +42,33 @@ After the pilot ended, two minimal `Reply exactly OK.` streaming calls were sent
 
 The proxy observed two answered chat requests and zero upstream failures. Because the raw request ran first, its longer latency may include model warm-up; the timing does not show that the client is faster. Neither request reproduced a streaming failure. No gateway-host logs were available. The recorded correlation is the local proxy's request counters plus gateway-provided worker and limits-version response metadata.
 
+## Corrected core-ready rerun
+
+A second public-fixture attempt ran from 2026-12-02 04:58:38 to 05:18:41 UTC on the same source identity, gateway, model, worker, and limits as the first pilot. Before this attempt, the worktree-local release `harness-core` binary was built at the path the evaluator sandbox mounts. This resolved the earlier `Core engine handshake failed` setup error. The attempt used the fixture's defined 20-minute, 60-step budget.
+
+| Measure | Result |
+|---|---:|
+| Outcome | `NOT_ESTABLISHED` — `TIME_BUDGET_EXHAUSTED` |
+| Steps | 26 of 60 |
+| Hidden task tests | Pass |
+| Repository regression tests | Pass |
+| Completion / verifier / acceptance evidence | Not produced |
+| Chat requests / inference submissions | 30 / 30 |
+| Proxy answers / upstream failures | 50 / 0 (proxy total includes non-chat requests) |
+| Estimated prompt tokens | 270,585 |
+| Estimated completion tokens | 4,073 |
+| Estimated total tokens | 274,658 |
+| Provider-reported token requests | 0 |
+| Client-estimated token requests | 26 |
+
+The workspace changed and both test oracles passed, but the agent did not complete the task or provide verifier and acceptance receipts. The evaluator therefore remains `NOT_ESTABLISHED`; this is neither a T2 qualification pass nor a completed goal.
+
+The evaluator recorded three provider-recovery events: two streams ended without `finish_reason` or `[DONE]`; a later request returned HTTP 408 with `request body read timeout`, and its retry also ended as an incomplete stream. The retry policy resumed twice and then waited on the final unknown stream until the fixture's 20-minute deadline. There were no upstream failures in the evaluator proxy counters, so those counters do not explain the incomplete streams.
+
+Gateway-side correlation was collected from `ai-5820-01` (`10.0.8.5`) after the run. The orchestrator gateway journal had no per-request access or error record at the failure times. The worker journal shows worker 1 launched task 655065 at 05:15:13 UTC and cancelled it at 05:15:19, after processing an 18,201-token prompt; no generation timing was emitted for that task. Earlier in the same interval, worker 1 completed other requests at about 13.1 tokens/second. The task ID is not mapped to the evaluator request ID in available logs, so this is timestamp correlation, not a definitive request-ID match. No gateway configuration was changed.
+
+The run used only the local gateway. It does not change the qualification boundary: the fixture is public development data, and held-out T2/T3 still needs the compatible sealed corpus and custodian acceptance.
+
 ## Qualification boundary and cost
 
 The [acceptance procedure's environment matrix](../../v1.0.0/ACCEPTANCE.md#2-environments) assigns T2 and T3 to E4, the local homelab gateway. Those runs do not require a paid API, subscription, or hosted inference service. This pilot used only the local gateway and public development fixture.
