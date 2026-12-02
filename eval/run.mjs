@@ -10,8 +10,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { startModelProxy } from "./model_proxy.mjs";
+import { fetchModelEntryThroughProxy } from "./preflight_model.mjs";
 import { asUserSpec, corpusManifestProblem, corpusTaskRows, fetchModelEntry, hiddenTestIsolationProblem, modelFingerprint, nexusLimitsProblem, qualificationBudgetProblem, runtimeCorpusOverlapProblem, taskTreeDigest, validateTask } from "./validate.mjs";
-import { agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeRunAsPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
+import { agentIdentityRuntimePaths, agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeRunAsPermissions, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
 import { runBlackBoxOracle } from "./oracle.mjs";
 import { stageRepoWorkspace } from "./workspace.mjs";
 import { applyAgentChanges, cloneWorkspace } from "./hardened_check.mjs";
@@ -99,6 +100,7 @@ for (const id of tasks) {
   }
   const snapshot = path.join(taskSnapshots, id);
   fs.cpSync(source, snapshot, { recursive: true, verbatimSymlinks: true });
+  normalizeTaskSnapshotDirectoryPermissions(snapshot);
   if (datasetRow) assertDatasetTaskDigest(snapshot, datasetRow.treeSha256, id);
   else if (taskTreeDigest(snapshot) !== before) throw new Error(`task ${id} changed while the runner froze its input`);
   const taskFile = confinedPath(snapshot, "task.json");
@@ -149,18 +151,15 @@ const agentIdentity = problems.length ? { record: null, problem: null } : await 
 if (agentIdentity.problem) problems.push(agentIdentity.problem);
 let fingerprint = null;
 if (!problems.length) {
-  const probe = config.proxy === false ? null : await startModelProxy({ upstream: config.endpoint, caFile });
-  try {
-    const entry = await fetchModelEntry(probe?.url ?? config.endpoint, config.model, apiKey);
-    const fp = modelFingerprint(config, entry);
-    fingerprint = fp.fingerprint;
-    problems.push(...fp.missing.map((m) => `model fingerprint: ${m}`));
-    if (config.qualification === true && (config.agent ?? "nexus") === "nexus") {
-      const limitsProblem = nexusLimitsProblem(config, entry);
-      if (limitsProblem) problems.push(limitsProblem);
-    }
-  } finally {
-    await probe?.close();
+  const entry = config.proxy === false
+    ? await fetchModelEntry(config.endpoint, config.model, apiKey)
+    : await fetchModelEntryThroughProxy({ upstream: config.endpoint, caFile, apiKey, model: config.model });
+  const fp = modelFingerprint(config, entry);
+  fingerprint = fp.fingerprint;
+  problems.push(...fp.missing.map((m) => `model fingerprint: ${m}`));
+  if (config.qualification === true && (config.agent ?? "nexus") === "nexus") {
+    const limitsProblem = nexusLimitsProblem(config, entry);
+    if (limitsProblem) problems.push(limitsProblem);
   }
 }
 if (problems.length) {
@@ -420,7 +419,7 @@ async function resolveAgentIdentity(config) {
   let probe;
   try {
     if (config.runAs) grantRunAsAccess(config.runAs, [probeWorkspace]);
-    const runtimePaths = [candidatePath, ...argsPrefix.filter((item) => path.isAbsolute(item)).map((item) => fs.realpathSync(item))];
+    const runtimePaths = agentIdentityRuntimePaths(candidatePath, argsPrefix.map((item) => path.isAbsolute(item) ? fs.realpathSync(item) : item), config.sandboxRuntimePaths ?? []);
     const isCheckoutNexus = agent === "nexus" && argsPrefix[0] === path.join(ROOT, "cli/dist/index.js");
     if (isCheckoutNexus) {
       runtimePaths.push(path.join(ROOT, "cli/dist"));

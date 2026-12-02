@@ -51,6 +51,7 @@ const PINNED_ORACLE_TOOLCHAINS = Object.freeze([
   { root: "/usr/local/nexus-qual/rust", sourceRoots: ["/usr/local/nexus-qual/rust", "/opt/nexus-qual/rust"], required: ["bin/rustc", "bin/cargo"] },
 ]);
 const UNPINNED_ORACLE_COMPILER_NAME = /^(?:go(?:-?\d[A-Za-z0-9.+-]*)?|rustc(?:-\d[A-Za-z0-9.+-]*)?|cargo(?:-\d[A-Za-z0-9.+-]*)?|rustup)$/;
+const oracleCompilerExposureCache = new Map();
 let sandboxPreflight;
 const pinnedToolchainPreflights = new Map();
 
@@ -65,6 +66,23 @@ export function candidateAgentPath(configuredPath, toolchains = resolveHostToolc
     ...(toolchains.goRoot ? ["/usr/local/go/bin"] : []),
   ];
   return [...new Set([...toolchainEntries, ...configuredEntries])].join(path.delimiter);
+}
+
+export function agentIdentityRuntimePaths(command, argsPrefix = [], sandboxRuntimePaths = []) {
+  return [...new Set([command, ...argsPrefix.filter((item) => path.isAbsolute(item)), ...sandboxRuntimePaths])];
+}
+
+export function normalizeTaskSnapshotDirectoryPermissions(root) {
+  const visit = (directory) => {
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("task snapshot contains a non-directory path");
+    fs.chmodSync(directory, 0o700);
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) visit(path.join(directory, entry.name));
+      else if (entry.isSymbolicLink()) throw new Error("task snapshot contains a symbolic link");
+    }
+  };
+  visit(root);
 }
 
 export function oracleToolchainPathProblem(stat) {
@@ -254,18 +272,23 @@ function mountedSpellingsForTarget(target, roots) {
 
 export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, systemEtcDirectories = SYSTEM_ETC_DIRS, additionalMountedPaths = [], approvedToolchainRoots = [], excludedDirectories = []) {
   const approvedRoots = approvedToolchainRoots.map((root) => fs.realpathSync(root));
-  const roots = splitRootsAroundExcludedDirectories(
-    [...new Set([...systemDirectories, ...systemEtcDirectories, ...additionalMountedPaths])],
-    excludedDirectories,
-  ).filter((root) => {
+  let roots;
+  try {
+    roots = splitRootsAroundExcludedDirectories(
+      [...new Set([...systemDirectories, ...systemEtcDirectories, ...additionalMountedPaths])],
+      excludedDirectories,
+    ).filter((root) => {
       try {
         return !isInsideAnyRoot(fs.realpathSync(root), approvedRoots);
       } catch (error) {
         if (error?.code === "ENOENT") return true;
         throw error;
       }
-    })
-    .sort();
+    }).sort();
+  } catch (error) {
+    const code = typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
+    return { paths: [], problem: `compiler exposure could not be checked; refusing qualification${code ? ` (filesystem ${code})` : ""}` };
+  }
 
   const exposed = new Set();
   const visited = new Set();
@@ -354,7 +377,7 @@ export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, 
         encoding: null,
         // Keep the parent deadline outside the helper's own bounded scan deadline so
         // it can terminate and reap its find children before spawnSync is interrupted.
-        timeout: 70_000,
+        timeout: 75_000,
         maxBuffer: 64 * 1024 * 1024,
         env: { HOME: "/nonexistent", LANG: "C", PATH: "/usr/bin:/bin" },
       });
@@ -374,12 +397,24 @@ export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, 
         if (item) inspectInventoryPath(item);
       }
     }
-  } catch {
-    const reason = inventoryFailureReason ? ` (inventory ${inventoryFailureReason})` : "";
+  } catch (error) {
+    const code = typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
+    const name = typeof error?.name === "string" && /^[A-Za-z]+$/.test(error.name) ? error.name : null;
+    const detail = typeof error?.message === "string"
+      ? error.message.replace(/\/[^\s'\"]+/g, "[path]").replace(/[\r\n\t]+/g, " ").slice(0, 120)
+      : "";
+    const reason = inventoryFailureReason ? ` (inventory ${inventoryFailureReason})` : code ? ` (filesystem ${code})` : name && detail ? ` (${name}: ${detail})` : name ? ` (${name})` : "";
     return { paths: [], problem: `compiler exposure could not be checked; refusing qualification${reason}` };
   }
 
   return { paths: [...exposed].sort(), problem: null };
+}
+
+export function memoizeSuccessfulCompilerExposure(cache, key, scan) {
+  if (cache.has(key)) return { paths: [...cache.get(key)], problem: null };
+  const result = scan();
+  if (!result.problem) cache.set(key, [...result.paths]);
+  return result;
 }
 
 export function compilerExposureMaskArgs(scan) {
@@ -405,7 +440,9 @@ function executableVersion(command, argv) {
 
 export function oracleToolchainsProblem({ systemDirectories = SYSTEM_BINARIES, systemEtcDirectories = SYSTEM_ETC_DIRS, additionalMountedPaths = [] } = {}) {
   const maskedDirectories = maskedSystemDirectoryPaths(systemDirectories);
-  const exposureScan = scanOracleCompilerExposure(systemDirectories, systemEtcDirectories, additionalMountedPaths, [], maskedDirectories);
+  const cacheKey = JSON.stringify({ systemDirectories, systemEtcDirectories, additionalMountedPaths });
+  const exposureScan = memoizeSuccessfulCompilerExposure(oracleCompilerExposureCache, cacheKey,
+    () => scanOracleCompilerExposure(systemDirectories, systemEtcDirectories, additionalMountedPaths, [], maskedDirectories));
   if (exposureScan.problem) return exposureScan.problem;
   return pinnedOracleToolchainsProblem();
 }
@@ -807,9 +844,34 @@ export function runtimeMountProblem(readOnlyPaths, allowedRoots, allowedFiles = 
       return `candidate runtime path is outside its explicit allowlist: ${resolved}`;
     }
     if (executableFiles.includes(resolved) && !stat.isFile()) return `candidate runtime executable is not a regular file: ${resolved}`;
-    if (stat.isDirectory()) assertNoSymlinks(resolved);
+    if (stat.isDirectory()) {
+      const symlinkProblem = runtimeDirectorySymlinkProblem(resolved, roots);
+      if (symlinkProblem) return symlinkProblem;
+    }
   }
   return null;
+}
+
+function runtimeDirectorySymlinkProblem(root, allowedRoots) {
+  const visit = (directory) => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const item = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) {
+        const relative = path.relative(root, item).split(path.sep).join("/");
+        let target;
+        try { target = fs.realpathSync(item); }
+        catch { return `candidate runtime symlink target is unavailable: ${relative}`; }
+        if (!relative.includes("/node_modules/.bin/") || !isInsideAnyRoot(target, allowedRoots) || !fs.statSync(target).isFile()) {
+          return `candidate runtime directory contains an unsafe symlink: ${relative}`;
+        }
+      } else if (entry.isDirectory()) {
+        const nested = visit(item);
+        if (nested) return nested;
+      }
+    }
+    return null;
+  };
+  return visit(root);
 }
 
 function protectedRuntimeRootProblem(root) {
@@ -866,7 +928,6 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
   };
   for (const resolved of mountSources.runtimeSources.readOnlyPaths) {
     if (SYSTEM_BINARIES.some((root) => resolved === root || resolved.startsWith(`${root}${path.sep}`))) continue;
-    if (fs.statSync(resolved).isDirectory()) assertNoSymlinks(resolved);
     addTargetParents(resolved);
     args.push("--ro-bind", resolved, resolved);
   }
@@ -939,7 +1000,6 @@ export function isolatedProcessArgv({ cwd, command, argv = [], readOnlyPaths = [
   for (const item of readOnlyPaths) {
     const resolved = fs.realpathSync(item);
     if (SYSTEM_BINARIES.some((root) => resolved === root || resolved.startsWith(`${root}${path.sep}`))) continue;
-    if (fs.statSync(resolved).isDirectory()) assertNoSymlinks(resolved);
     addParents(resolved);
     args.push("--ro-bind", resolved, resolved);
   }
