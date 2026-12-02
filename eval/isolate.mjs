@@ -255,18 +255,23 @@ function mountedSpellingsForTarget(target, roots) {
 
 export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, systemEtcDirectories = SYSTEM_ETC_DIRS, additionalMountedPaths = [], approvedToolchainRoots = [], excludedDirectories = []) {
   const approvedRoots = approvedToolchainRoots.map((root) => fs.realpathSync(root));
-  const roots = splitRootsAroundExcludedDirectories(
-    [...new Set([...systemDirectories, ...systemEtcDirectories, ...additionalMountedPaths])],
-    excludedDirectories,
-  ).filter((root) => {
+  let roots;
+  try {
+    roots = splitRootsAroundExcludedDirectories(
+      [...new Set([...systemDirectories, ...systemEtcDirectories, ...additionalMountedPaths])],
+      excludedDirectories,
+    ).filter((root) => {
       try {
         return !isInsideAnyRoot(fs.realpathSync(root), approvedRoots);
       } catch (error) {
         if (error?.code === "ENOENT") return true;
         throw error;
       }
-    })
-    .sort();
+    }).sort();
+  } catch (error) {
+    const code = typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
+    return { paths: [], problem: `compiler exposure could not be checked; refusing qualification${code ? ` (filesystem ${code})` : ""}` };
+  }
 
   const exposed = new Set();
   const visited = new Set();
@@ -375,8 +380,9 @@ export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, 
         if (item) inspectInventoryPath(item);
       }
     }
-  } catch {
-    const reason = inventoryFailureReason ? ` (inventory ${inventoryFailureReason})` : "";
+  } catch (error) {
+    const code = typeof error?.code === "string" && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
+    const reason = inventoryFailureReason ? ` (inventory ${inventoryFailureReason})` : code ? ` (filesystem ${code})` : "";
     return { paths: [], problem: `compiler exposure could not be checked; refusing qualification${reason}` };
   }
 

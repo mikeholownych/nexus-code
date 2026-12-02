@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { memoizeSuccessfulCompilerExposure, runtimeMountProblem } from "./isolate.mjs";
+import { memoizeSuccessfulCompilerExposure, runtimeMountProblem, scanOracleCompilerExposure } from "./isolate.mjs";
 
 test("compiler exposure results cache only complete successful inventories", () => {
   const cache = new Map();
@@ -47,4 +47,10 @@ test("runtime mounts allow only contained node_modules/.bin file links", () => {
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test("compiler inventory failures retain a safe filesystem error code", () => {
+  const result = scanOracleCompilerExposure(["/dev/null/child"], [], [], [], []);
+  assert.deepEqual(result.paths, []);
+  assert.match(result.problem, /refusing qualification \(filesystem ENOTDIR\)$/);
 });
