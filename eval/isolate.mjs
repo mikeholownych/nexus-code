@@ -68,6 +68,23 @@ export function candidateAgentPath(configuredPath, toolchains = resolveHostToolc
   return [...new Set([...toolchainEntries, ...configuredEntries])].join(path.delimiter);
 }
 
+export function agentIdentityRuntimePaths(command, argsPrefix = [], sandboxRuntimePaths = []) {
+  return [...new Set([command, ...argsPrefix.filter((item) => path.isAbsolute(item)), ...sandboxRuntimePaths])];
+}
+
+export function normalizeTaskSnapshotDirectoryPermissions(root) {
+  const visit = (directory) => {
+    const stat = fs.lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("task snapshot contains a non-directory path");
+    fs.chmodSync(directory, 0o700);
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) visit(path.join(directory, entry.name));
+      else if (entry.isSymbolicLink()) throw new Error("task snapshot contains a symbolic link");
+    }
+  };
+  visit(root);
+}
+
 export function oracleToolchainPathProblem(stat) {
   if (!stat || stat.isSymbolicLink?.() || stat.uid !== 0 || (stat.mode & 0o022) !== 0) {
     return "pinned oracle toolchain entry is not a real root-owned path without group or other write permission";

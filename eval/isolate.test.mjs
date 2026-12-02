@@ -2,7 +2,32 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { memoizeSuccessfulCompilerExposure, runtimeMountProblem, scanOracleCompilerExposure } from "./isolate.mjs";
+import { agentIdentityRuntimePaths, memoizeSuccessfulCompilerExposure, normalizeTaskSnapshotDirectoryPermissions, runtimeMountProblem, scanOracleCompilerExposure } from "./isolate.mjs";
+
+test("installed agent identity probes include configured runtime roots", () => {
+  assert.deepEqual(agentIdentityRuntimePaths("/opt/nexus/bin/nexus", [], ["/opt/nexus", "/opt/node"]), ["/opt/nexus/bin/nexus", "/opt/nexus", "/opt/node"]);
+});
+
+test("task snapshot directories become removable without changing file modes", () => {
+  const scratch = fs.mkdtempSync(path.join(process.cwd(), ".task-snapshot-test-"));
+  const nested = path.join(scratch, "readonly", "nested");
+  fs.mkdirSync(nested, { recursive: true });
+  const executable = path.join(nested, "run.sh");
+  fs.writeFileSync(executable, "#!/bin/sh\n", { mode: 0o555 });
+  fs.chmodSync(nested, 0o500);
+  fs.chmodSync(path.dirname(nested), 0o500);
+  try {
+    normalizeTaskSnapshotDirectoryPermissions(scratch);
+    assert.equal(fs.statSync(scratch).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.dirname(nested)).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(nested).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(executable).mode & 0o777, 0o555);
+  } finally {
+    fs.chmodSync(nested, 0o700);
+    fs.chmodSync(path.dirname(nested), 0o700);
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 test("compiler exposure results cache only complete successful inventories", () => {
   const cache = new Map();
