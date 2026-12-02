@@ -4,6 +4,10 @@ ARCHIVE=${1:?usage: smoke-package.sh ARCHIVE}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 tar -xzf "$ARCHIVE" -C "$TMP"
+if find "$TMP/nexus" -type l -print -quit | grep -q .; then
+  echo "release package contains a symbolic link; managed uninstall requires a regular-file package manifest" >&2
+  exit 1
+fi
 NEXUS="$TMP/nexus/bin/nexus"
 VERSION=$(cat "$TMP/nexus/VERSION")
 "$NEXUS" --version | grep -F "${VERSION#v}" >/dev/null
