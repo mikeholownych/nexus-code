@@ -1,0 +1,57 @@
+{
+  "name": "nexus@E4/engineering/lead/v1.3.1-rc.1/T3",
+  "agent": "nexus",
+  "endpoint": "https://10.0.8.5:8443/v1",
+  "model": "engineering/lead",
+  "apiKey": {
+    "file": "/home/mike/.config/nexus/config.env",
+    "var": "LOCAL_LLM_API_KEY"
+  },
+  "caFile": "/home/mike/.config/nexus/t5820-gateway-ca.crt",
+  "qualification": true,
+  "runs": 5,
+  "expectedAgentVersion": "1.3.1-rc.1",
+  "nexusExecutable": "/opt/nexus-qual/lib/nexus/v1.3.1-rc.1/bin/nexus",
+  "nexusPackageSha256": "b06f5f59e2a6fc28da685031ef7709520d65099e0fcfbe13d4c19cf6046de15a",
+  "fingerprint": {
+    "weightsSha256": "322e194ff79741c7baa497c240f677f54b201b0efab44ca8e50f122b39123482",
+    "serverBuild": "llama.cpp SYCL worker image localhost/sycl-research/llama@sha256:6cd97c37c443c47f095424ef443c9a3eaa0bad3cbf9dbbc5f3136b3256c163e9; worker API reports b0-unknown"
+  },
+  "sampling": {
+    "temperature": 0,
+    "seed": 30
+  },
+  "limits": {
+    "context": 65536,
+    "output": 12288,
+    "requests": 10000,
+    "totalOutput": 10000000
+  },
+  "env": {
+    "PATH": "/opt/nexus-qual/node-v24.23.0/bin:/usr/bin:/bin"
+  },
+  "runAs": "nexus-eval",
+  "sandboxRuntimePaths": [
+    "/opt/nexus-qual/lib/nexus/v1.3.1-rc.1",
+    "/opt/nexus-qual/node-v24.23.0/bin/node"
+  ],
+  "sandboxRuntimeRoots": [
+    "/opt/nexus-qual"
+  ],
+  "corpusManifest": "eval/heldout-t3-manifest.json",
+  "corpusManifestSha256": "85fb9cafbe18e846bd64fb13eb4fba0f92df0792bc93d12adaa685e04c9f1383",
+  "corpusCustody": {
+    "custodian": "opencode (custodian)",
+    "approvedAt": "2026-10-18T11:10:00Z",
+    "reportPath": "/home/mike/nexus-code/docs/reviews/evidence/v1/HELDOUT_CUSTODY/t3-custody-report-2026-10-18.md",
+    "reportSha256": "1c25a1954a5b8bd6a5f9ab5080361e72eff64f104c2082f0cdc3de39ce7bf5fc",
+    "storeRoot": "/home/mike/nexus-heldout-t3"
+  },
+  "resources": {
+    "cpuPercent": 800,
+    "memoryBytes": 17179869184,
+    "tasks": 4096,
+    "storageBytes": 21474836480,
+    "workspaceRoot": "/srv/nexus-qual/ws"
+  }
+}

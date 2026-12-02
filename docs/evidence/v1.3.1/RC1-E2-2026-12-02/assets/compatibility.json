@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "product": "nexus-code",
+  "version": "1.3.1-rc.1",
+  "revision": "5602c2a2e8cbc0d02fa1d484c716ae404428f20f",
+  "builtAt": "2026-12-02T06:05:41Z",
+  "minimumUpdaterVersion": "0.1.0-alpha.2",
+  "components": {
+    "cli": "1.3.1-rc.1",
+    "core": "1.3.1-rc.1",
+    "tui": "1.3.1-rc.1",
+    "harness": "1.3.1-rc.1"
+  },
+  "compatibility": {
+    "configSchemaVersion": 1,
+    "stateSchemaVersion": 2,
+    "minSupportedConfigVersion": 1,
+    "minSupportedStateVersion": 0
+  },
+  "platforms": {
+    "linux-x86_64": {
+      "archive": "nexus-linux-x86_64-v1.3.1-rc.1.tar.gz",
+      "os": "linux",
+      "arch": "x86_64",
+      "libc": "glibc-2.35",
+      "sha256": "b06f5f59e2a6fc28da685031ef7709520d65099e0fcfbe13d4c19cf6046de15a"
+    }
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "candidateTag": "v1.3.1-rc.1",
+  "sourceCommit": "5602c2a2e8cbc0d02fa1d484c716ae404428f20f",
+  "archiveSha256": "b06f5f59e2a6fc28da685031ef7709520d65099e0fcfbe13d4c19cf6046de15a",
+  "installerSha256": "e415321553630d4b102bb19ca3e93813bc8ac6f148d2eae1e63a1876f5cf33b2",
+  "compatibilitySha256": "144453d3b8135a8c33a99ca5042ea6d419c4bbeb6538c36e9bd67cb7c967f429",
+  "dockerVersion": "29.10.1",
+  "node24Runtime": "/opt/nexus-qual/node-v24.23.0",
+  "runnerSource": "v1.0.0-rc.14 E2 matrix scripts, mechanically retargeted to v1.3.1-rc.1 source commit, Node 24.23.0; script copies and run outputs retained privately"
+}

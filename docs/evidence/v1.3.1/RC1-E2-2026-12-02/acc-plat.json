@@ -1,0 +1,13 @@
+{
+  "sourceCommit": "5602c2a2e8cbc0d02fa1d484c716ae404428f20f",
+  "rcTag": "v1.3.1-rc.1",
+  "artifactSha256": "b06f5f59e2a6fc28da685031ef7709520d65099e0fcfbe13d4c19cf6046de15a",
+  "criterion": "ACC-PLAT",
+  "result": "PARTIAL",
+  "freshInstallAndPrerequisiteCells": {
+    "passed": 20,
+    "total": 20
+  },
+  "installerSmoke": "PASS",
+  "remaining": "Full upgrade, rollback, uninstall, and lifecycle scenarios across the required environment matrix are not all evidenced."
+}

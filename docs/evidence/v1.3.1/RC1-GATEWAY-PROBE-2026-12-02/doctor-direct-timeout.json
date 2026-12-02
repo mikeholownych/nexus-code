@@ -1,0 +1,534 @@
+{
+  "schemaVersion": 2,
+  "tool": "nexus doctor",
+  "nexusVersion": "1.3.1-rc.1",
+  "buildIdentity": {
+    "version": "1.3.1-rc.1",
+    "commit": "5602c2a2e8cb",
+    "commitTime": "2026-12-02T01:05:41-05:00",
+    "branch": null,
+    "dirty": false,
+    "string": "1.3.1-rc.1 (5602c2a2e8cb)"
+  },
+  "posture": {
+    "mode": "review",
+    "sandbox": "off",
+    "trusted": false,
+    "profile": "unconfined",
+    "profileSource": "default (no sandbox requested)"
+  },
+  "context": "cli",
+  "deep": false,
+  "generatedAt": "2026-12-02T08:25:37.180Z",
+  "durationMs": 4008,
+  "summary": {
+    "pass": 15,
+    "warn": 3,
+    "fail": 1,
+    "skip": 18
+  },
+  "effectiveConfig": [
+    {
+      "key": "NEXUS_PROVIDER",
+      "value": "(not set)",
+      "source": "default"
+    },
+    {
+      "key": "LOCAL_LLM_ENDPOINT",
+      "value": "https://10.0.8.5:8443/v1",
+      "source": "~/.config/nexus/config.env"
+    },
+    {
+      "key": "LOCAL_LLM_MODEL",
+      "value": "engineering/auto",
+      "source": "~/.config/nexus/config.env"
+    },
+    {
+      "key": "LOCAL_LLM_API_KEY",
+      "value": "set (not shown)",
+      "source": "~/.config/nexus/config.env"
+    },
+    {
+      "key": "LOCAL_HARNESS_SHELL",
+      "value": "bash",
+      "source": "command-line flag"
+    },
+    {
+      "key": "workspace",
+      "value": "/home/mike/nexus-code",
+      "source": "current directory"
+    },
+    {
+      "key": "max steps per segment",
+      "value": "30 (checkpoint interval, not a limit)",
+      "source": "derived"
+    },
+    {
+      "key": "NEXUS_MAX_TOTAL_STEPS",
+      "value": "500",
+      "source": "derived"
+    },
+    {
+      "key": "NEXUS_MAX_INFERENCE_SUBMISSIONS",
+      "value": "1000",
+      "source": "default"
+    },
+    {
+      "key": "NEXUS_MAX_TURN_MINUTES",
+      "value": "480",
+      "source": "derived"
+    },
+    {
+      "key": "NEXUS_MAX_TASK_MINUTES",
+      "value": "4320",
+      "source": "default"
+    },
+    {
+      "key": "NEXUS_STAGNATION_STEPS",
+      "value": "12",
+      "source": "default"
+    },
+    {
+      "key": "NEXUS_VERIFIER_CONVERGENCE_ATTEMPTS",
+      "value": "3",
+      "source": "default"
+    },
+    {
+      "key": "NEXUS_REPEATED_CALL_SOFT",
+      "value": "3",
+      "source": "default"
+    },
+    {
+      "key": "NEXUS_REPEATED_CALL_HARD",
+      "value": "5",
+      "source": "default"
+    },
+    {
+      "key": "NEXUS_VERIFIER_TIMEOUT_SECS",
+      "value": "300",
+      "source": "default"
+    },
+    {
+      "key": "NEXUS_VERIFIER_ENV_PASSTHROUGH",
+      "value": "(not set)",
+      "source": "default"
+    },
+    {
+      "key": "PLANNER_LLM_MODEL",
+      "value": "(not set)",
+      "source": "default"
+    },
+    {
+      "key": "CODER_LLM_MODEL",
+      "value": "(not set)",
+      "source": "default"
+    }
+  ],
+  "findings": [
+    {
+      "id": "install.build",
+      "category": "install",
+      "status": "pass",
+      "explanation": "The CLI build is present and not older than its source.",
+      "evidence": [
+        "version 1.3.1-rc.1",
+        "built from 5602c2a2e8cb",
+        "install root /tmp/nexus-v131-rc1-pty-install/prefix/lib/nexus/v1.3.1-rc.1"
+      ],
+      "repairAvailable": false,
+      "durationMs": 24
+    },
+    {
+      "id": "tui.launch",
+      "category": "install",
+      "status": "pass",
+      "explanation": "The live TUI is launchable and its sidecar resolves.",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-pty-install/prefix/lib/nexus/v1.3.1-rc.1/lib/core/nexus-tui",
+        "/tmp/nexus-v131-rc1-pty-install/prefix/lib/nexus/v1.3.1-rc.1/lib/cli/dist/sidecar.js"
+      ],
+      "repairAvailable": false,
+      "durationMs": 27
+    },
+    {
+      "id": "runtime.node",
+      "category": "runtime",
+      "status": "pass",
+      "explanation": "Node.js 24.22.3 (supported).",
+      "evidence": [
+        "/home/mike/.nvm/versions/node/v24.22.3/bin/node"
+      ],
+      "repairAvailable": false,
+      "durationMs": 20
+    },
+    {
+      "id": "runtime.launcher",
+      "category": "runtime",
+      "status": "warn",
+      "explanation": "The `nexus` on PATH is not this installation's launcher.",
+      "evidence": [
+        "The nexus launcher resolves outside this packaged installation."
+      ],
+      "action": "Use the nexus launcher installed by the package (add ~/.local/bin to PATH).",
+      "repairAvailable": false,
+      "durationMs": 20
+    },
+    {
+      "id": "config.valid",
+      "category": "config",
+      "status": "pass",
+      "explanation": "The configuration builds with the same rules a session uses.",
+      "evidence": [
+        "provider (appliance / OpenAI-compatible endpoint)",
+        "model engineering/auto"
+      ],
+      "repairAvailable": false,
+      "durationMs": 20
+    },
+    {
+      "id": "config.project_env_ignored",
+      "category": "config",
+      "status": "skip",
+      "explanation": "The workspace has no .env.",
+      "evidence": [
+        "/home/mike/nexus-code/.env"
+      ],
+      "repairAvailable": false,
+      "durationMs": 20
+    },
+    {
+      "id": "config.providers_file",
+      "category": "config",
+      "status": "skip",
+      "explanation": "No operator providers are declared (~/.config/nexus/providers.json).",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 20
+    },
+    {
+      "id": "config.reasoning_effort",
+      "category": "config",
+      "status": "skip",
+      "explanation": "No reasoning effort is configured.",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 19
+    },
+    {
+      "id": "config.repeated_calls",
+      "category": "config",
+      "status": "pass",
+      "explanation": "Repeated identical tool calls: note at 3, stop at 5 (commands 10, polls 20).",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 20
+    },
+    {
+      "id": "endpoint.configured",
+      "category": "endpoint",
+      "status": "pass",
+      "explanation": "An inference endpoint is configured.",
+      "evidence": [
+        "https://10.0.8.5:8443/v1",
+        "locality LOCAL_APPLIANCE (private_ip)",
+        "credential present (bound to its own origin; not shown)"
+      ],
+      "repairAvailable": false,
+      "durationMs": 4002
+    },
+    {
+      "id": "endpoint.reachable",
+      "category": "endpoint",
+      "status": "fail",
+      "explanation": "The endpoint did not answer.",
+      "evidence": [
+        "https://10.0.8.5:8443/v1",
+        "The operation was aborted due to timeout"
+      ],
+      "action": "Start the local model server (LM Studio / vLLM) or point LOCAL_LLM_ENDPOINT / -e at a running one.",
+      "repairAvailable": false,
+      "durationMs": 4002
+    },
+    {
+      "id": "endpoint.authenticated",
+      "category": "endpoint",
+      "status": "skip",
+      "explanation": "Skipped: the endpoint was not reachable.",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 4002
+    },
+    {
+      "id": "model.available",
+      "category": "endpoint",
+      "status": "skip",
+      "explanation": "Skipped: the endpoint was not reachable.",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 4002
+    },
+    {
+      "id": "inference.verified",
+      "category": "endpoint",
+      "status": "skip",
+      "explanation": "Inference was not tested: a listed model is not proof that inference works. --deep sends one minimal request.",
+      "evidence": [],
+      "action": "Run `nexus doctor --deep` to send one short inference request (it costs model work, and tokens on paid providers).",
+      "repairAvailable": false,
+      "durationMs": 13
+    },
+    {
+      "id": "shell.executable",
+      "category": "runtime",
+      "status": "pass",
+      "explanation": "The shell bash runs commands.",
+      "evidence": [
+        "/usr/bin/bash"
+      ],
+      "repairAvailable": false,
+      "durationMs": 15
+    },
+    {
+      "id": "sandbox.confinement",
+      "category": "runtime",
+      "status": "skip",
+      "explanation": "Effective sandbox profile: unconfined (default (no sandbox requested)). run_command runs on the host with the scrubbed environment only.",
+      "evidence": [
+        "bubblewrap (bwrap): available",
+        "workspace: /home/mike/nexus-code",
+        "residual holes:",
+        "  - commands run on the host as the operator's user, with the scrubbed command environment as the only limit"
+      ],
+      "action": "Run with --sandbox :workspace (or --sandbox bwrap) to confine commands and the native worker; use :read-only or :network for other named profiles.",
+      "repairAvailable": false,
+      "durationMs": 10
+    },
+    {
+      "id": "engine.binary",
+      "category": "engine",
+      "status": "pass",
+      "explanation": "The Rust engine binary runs and matches the CLI version.",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-pty-install/prefix/lib/nexus/v1.3.1-rc.1/lib/core/harness-core",
+        "harness-core 1.3.1-rc.1"
+      ],
+      "repairAvailable": false,
+      "durationMs": 10
+    },
+    {
+      "id": "workspace.access",
+      "category": "workspace",
+      "status": "pass",
+      "explanation": "The workspace is readable and writable and is a git repository (checkpoints and /undo available).",
+      "evidence": [
+        "/home/mike/nexus-code"
+      ],
+      "repairAvailable": false,
+      "durationMs": 6
+    },
+    {
+      "id": "state.sessions",
+      "category": "state",
+      "status": "warn",
+      "explanation": "The saved sessions directory does not exist yet; Nexus creates it on first save.",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.nexus/sessions"
+      ],
+      "repairAvailable": true,
+      "repair": {
+        "id": "state.create",
+        "description": "Create /tmp/nexus-v131-rc1-gateway-home.nUTANK/.nexus/sessions with mode 0700"
+      },
+      "durationMs": 6
+    },
+    {
+      "id": "state.tasks",
+      "category": "state",
+      "status": "warn",
+      "explanation": "The durable task state directory does not exist yet; Nexus creates it on first save.",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.nexus/tasks"
+      ],
+      "repairAvailable": true,
+      "repair": {
+        "id": "state.create",
+        "description": "Create /tmp/nexus-v131-rc1-gateway-home.nUTANK/.nexus/tasks with mode 0700"
+      },
+      "durationMs": 6
+    },
+    {
+      "id": "state.permissions",
+      "category": "state",
+      "status": "pass",
+      "explanation": "Nexus state directories and files are private (0700/0600).",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.nexus"
+      ],
+      "repairAvailable": false,
+      "durationMs": 6
+    },
+    {
+      "id": "state.integrity",
+      "category": "state",
+      "status": "pass",
+      "explanation": "No saved sessions or task state yet.",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 8
+    },
+    {
+      "id": "credentials.store",
+      "category": "state",
+      "status": "pass",
+      "explanation": "Nexus's own credential store is not in use (credentials come from the environment or other clients).",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.config/nexus/credentials.json"
+      ],
+      "repairAvailable": false,
+      "durationMs": 5
+    },
+    {
+      "id": "config.env",
+      "category": "config",
+      "status": "pass",
+      "explanation": "The configuration file is private to this user.",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.config/nexus/config.env",
+        "mode 600"
+      ],
+      "repairAvailable": false,
+      "durationMs": 5
+    },
+    {
+      "id": "config.custom_ca",
+      "category": "config",
+      "status": "pass",
+      "explanation": "The custom CA bundle (/home/mike/.config/nexus/t5820-gateway-ca.crt) exists and contains 1 valid X.509 certificate(s).",
+      "evidence": [
+        "/home/mike/.config/nexus/t5820-gateway-ca.crt"
+      ],
+      "repairAvailable": false,
+      "durationMs": 5
+    },
+    {
+      "id": "mcp.config",
+      "category": "extensions",
+      "status": "skip",
+      "explanation": "No MCP servers are configured (optional).",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 5
+    },
+    {
+      "id": "plugins.config",
+      "category": "extensions",
+      "status": "skip",
+      "explanation": "No plugins are installed (optional).",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 4
+    },
+    {
+      "id": "plugins.workspace",
+      "category": "extensions",
+      "status": "skip",
+      "explanation": "The workspace has no plugins of its own (optional).",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 4
+    },
+    {
+      "id": "hooks.config",
+      "category": "extensions",
+      "status": "skip",
+      "explanation": "No command hooks are configured (optional).",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 3
+    },
+    {
+      "id": "policy.system",
+      "category": "config",
+      "status": "skip",
+      "explanation": "No system policy file is installed (optional).",
+      "evidence": [
+        "/etc/nexus/policy.toml"
+      ],
+      "repairAvailable": false,
+      "durationMs": 2
+    },
+    {
+      "id": "policy.user",
+      "category": "config",
+      "status": "skip",
+      "explanation": "No user policy file is installed (optional).",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.config/nexus/policy.toml"
+      ],
+      "repairAvailable": false,
+      "durationMs": 2
+    },
+    {
+      "id": "policy.project",
+      "category": "config",
+      "status": "skip",
+      "explanation": "The workspace has no project policy file (optional).",
+      "evidence": [
+        "/home/mike/nexus-code/.nexus-security.json"
+      ],
+      "repairAvailable": false,
+      "durationMs": 2
+    },
+    {
+      "id": "policy.effective",
+      "category": "config",
+      "status": "skip",
+      "explanation": "No policy restricts this workspace: the built-in defaults apply.",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 2
+    },
+    {
+      "id": "runner.alive",
+      "category": "state",
+      "status": "skip",
+      "explanation": "The detached job runner is not running (optional).",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.nexus/runner/runner.guard"
+      ],
+      "repairAvailable": false,
+      "durationMs": 1
+    },
+    {
+      "id": "runner.version",
+      "category": "state",
+      "status": "skip",
+      "explanation": "No live runner version is available to compare.",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.nexus/runner/runner.json"
+      ],
+      "repairAvailable": false,
+      "durationMs": 1
+    },
+    {
+      "id": "runner.unit",
+      "category": "state",
+      "status": "skip",
+      "explanation": "No systemd user unit is installed (optional; a runner may use another supervisor).",
+      "evidence": [
+        "/tmp/nexus-v131-rc1-gateway-home.nUTANK/.config/systemd/user/nexus-runner.service"
+      ],
+      "repairAvailable": false,
+      "durationMs": 1
+    },
+    {
+      "id": "runner.stuck",
+      "category": "state",
+      "status": "pass",
+      "explanation": "No non-terminal job is stranded without a runner or worker.",
+      "evidence": [],
+      "repairAvailable": false,
+      "durationMs": 1
+    }
+  ]
+}
