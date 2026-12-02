@@ -44,6 +44,7 @@ import type {
   OperationGitState,
   OperationGitUnit,
   UnitRunResult,
+  UnitVerificationReceipt,
   WorkUnit,
 } from "./operation.js";
 
@@ -128,7 +129,7 @@ export type IntegrateResult =
 export interface IntegrationEvidence {
   sequence?: number;
   candidate?: { digest: string; scope: "tree" | "commit" };
-  tests?: { command: string; status: string; hasExecutedTests: boolean; definitionBound?: false };
+  tests?: UnitVerificationReceipt;
   /** The operation's receipts so far: their verifiers are re-run on the merged tree. Never copied onto the receipt. */
   integrated?: readonly IntegrationReceipt[];
   signal?: AbortSignal;

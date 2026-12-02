@@ -195,6 +195,23 @@ test("npm publish targets the CLI package directory rather than the repository r
   }
 });
 
+test("npm publication is manual and accepts stable tags only", () => {
+  const workflow = read("npm-publish.yml");
+  const triggers = workflow.split(/^permissions:/m)[0];
+  assert.match(triggers, /^on:\n {2}workflow_dispatch:$/m, "npm publication requires an explicit manual dispatch");
+  assert.doesNotMatch(triggers, /^ {2}push:/m, "release and RC tag pushes do not publish to npm");
+
+  const tagPattern = workflow.match(/grep -Eq '([^']+)'/)?.[1];
+  assert.ok(tagPattern, "the workflow validates the requested tag");
+  const accepts = (tag: string) => new RegExp(tagPattern).test(tag);
+  for (const tag of ["v1.3.1", "v12.34.56"]) assert.equal(accepts(tag), true, tag);
+  for (const tag of ["v1.3.1-rc.1", "v1.3.1-rc.10", "v1.3", "1.3.1", "v1.3.1-extra"]) {
+    assert.equal(accepts(tag), false, tag);
+  }
+  assert.match(workflow, /git merge-base --is-ancestor "refs\/tags\/\$PUBLISH_TAG" origin\/main/, "publish target is already in main");
+  assert.match(workflow, /node scripts\/sync-version\.mjs --tag "\$PUBLISH_TAG" --check/, "package versions must match the stable tag");
+});
+
 test("the npm package exposes the documented nexus command and preserves the harness alias", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "cli/package.json"), "utf8"));
   assert.equal(manifest.bin.nexus, "./dist/index.js");

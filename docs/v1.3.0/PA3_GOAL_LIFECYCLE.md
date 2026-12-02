@@ -16,15 +16,20 @@ objective.
 /goal pause [id]
 /goal resume [id]
 /goal cancel [id]
-/goal requirements [id]
+/goal requirements [goal-id [unit-id]]
 /goal requirements descope <goal-id> <requirement-id> <reason>
-/goal requirements accept <goal-id> <requirement-id>
+/goal requirements accept <goal-id> <requirement-id> [<unit-id>]
 /goal evidence [id]
 ```
 
 Omitting an id selects the only active goal, or the only goal in the workspace. Multiple eligible goals require an
 explicit id. Scope reduction records a reason first and requires a separate operator acceptance command, using the
 existing objective-ledger `applyRequirementUpdates` and `acceptDescoping` rules.
+
+The parent goal ledger is separate from each work-unit ledger. To inspect a unit's model-declared requirements, pass
+both the goal and unit ids. To accept an implemented hard requirement in a unit ledger, pass its unit id as the final
+argument, for example `/goal requirements accept goal-123 M2 implement`. The goal must be paused or blocked; the
+acceptance is persisted only to that unit's durable task and does not change the parent or another unit's ledger.
 
 ## Acceptance and recovery
 

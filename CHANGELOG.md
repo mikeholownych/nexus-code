@@ -6,9 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Detailed per-release documentation is maintained in [`docs/releases/`](docs/releases/).
 
-## [v1.3.0] - Unreleased
+## [v1.3.0] - 2026-11-25
 
-Work on `release/v1.3.0` for v1.3.0; version strings are `1.3.0-rc.1` in the release-candidate commit ([`docs/releases/v1.3.0-rc.1.md`](docs/releases/v1.3.0-rc.1.md)). Full unit table and open gaps: [`docs/releases/v1.3.0-READINESS.md`](docs/releases/v1.3.0-READINESS.md). External qualification pending; not a frontier-grade claim.
+Stable v1.3.0 release. Candidate scope and known limits: [`docs/releases/v1.3.0-rc.1.md`](docs/releases/v1.3.0-rc.1.md). Stable-release note: [`docs/releases/v1.3.0.md`](docs/releases/v1.3.0.md). External qualification was pending when the notes were written; this is not a frontier-grade claim.
 
 ### Added
 - Workspace manifest plugins (HK-3): a directory `.nexus/plugins/<name>/` with a `nexus-plugin.json` contributes command hooks that run as subprocesses under the project-hook rules. Approved per plugin by its tree digest with `nexus plugins trust <dir>`; any change to the tree asks again; managed policy and workspace trust stand above the approval. Skills a manifest names are recorded and not loaded. `docs/PLUGINS.md`.

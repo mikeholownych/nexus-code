@@ -180,6 +180,73 @@ test("multiple eligible goals require an explicit id and descoping requires sepa
   }
 });
 
+test("operator acceptance is saved to the selected work-unit requirement ledger", async () => {
+  const f = fixture();
+  try {
+    const store = new OperationStore(f.workspace, path.join(f.stateDir, "tasks"));
+    const operation = newOperation("goal-unit-accept", "Implement a verified feature", [{ id: "implement", prompt: "implement" }], f.resources, Date.now());
+    operation.status = "BLOCKED";
+    const unit = operation.units[0]!;
+    unit.role = "implementer";
+    unit.agentTaskId = "goal-unit-accept-implementer";
+    store.save(operation);
+
+    const parent = store.manager.loadTaskState(operation.id, f.workspace);
+    parent.objective = createLedger(operation.objective);
+    store.manager.saveTaskState(parent);
+    const now = new Date().toISOString();
+    const child = {
+      schemaVersion: 1 as const,
+      taskId: unit.agentTaskId,
+      sessionId: unit.agentTaskId,
+      id: unit.agentTaskId,
+      title: "Goal implementer fixture",
+      workspacePath: f.workspace,
+      workspace: f.workspace,
+      createdAt: now,
+      updatedAt: now,
+      status: "interrupted" as const,
+      activePlan: [],
+      milestones: [],
+      validationReceipts: [],
+      messages: [],
+      objective: createLedger(operation.objective),
+    };
+    assert.equal(applyRequirementUpdates(child.objective, [
+      { text: "Inspect the fixture", status: "implemented", evidence: ["read fixture"] },
+    ]).ok, true);
+    const seeded = applyRequirementUpdates(child.objective, [
+      { text: "Constraint: preserve the fixed verifier", kind: "constraint", verifier: "make test", status: "implemented", evidence: ["verifier files unchanged"] },
+    ]);
+    assert.equal(seeded.ok, true);
+    assert.equal(child.objective.requirements[2]?.id, "M2");
+    assert.equal(child.objective.requirements[2]?.operatorAccepted, undefined);
+    store.manager.saveTaskState(child);
+    const orchestrator = new GoalOrchestrator(f.config, { store, executor: acceptingExecutor(), resources: f.resources });
+    assert.throws(() => orchestrator.updateUnitRequirementAcceptance("M2", "missing-unit", operation.id), /no work unit/);
+    assert.throws(() => orchestrator.updateUnitRequirementAcceptance("M9", unit.id, operation.id), /not eligible for operator acceptance/);
+    assert.equal(store.manager.loadTaskState(unit.agentTaskId, f.workspace).objective?.requirements[2]?.operatorAccepted, undefined);
+
+    const previousStateDir = process.env.NEXUS_STATE_DIR;
+    process.env.NEXUS_STATE_DIR = f.stateDir;
+    try {
+      const accepted = await executeGoalCommand(`requirements accept ${operation.id} M2 ${unit.id}`, f.config);
+      assert.equal(accepted.success, true, accepted.output);
+      assert.match(accepted.output, /Operator acceptance recorded for M2 in work unit implement/);
+      const listed = await executeGoalCommand(`requirements ${operation.id} ${unit.id}`, f.config);
+      assert.equal(listed.success, true, listed.output);
+      assert.match(listed.output, /M2 \[implemented, operator accepted\]/);
+      assert.equal(store.manager.loadTaskState(unit.agentTaskId!, f.workspace).objective?.requirements[2]?.operatorAccepted, true);
+      assert.equal(store.manager.loadTaskState(operation.id, f.workspace).objective?.requirements.some((requirement) => requirement.id === "M2"), false, "unit acceptance must not alter the parent ledger");
+    } finally {
+      if (previousStateDir === undefined) delete process.env.NEXUS_STATE_DIR;
+      else process.env.NEXUS_STATE_DIR = previousStateDir;
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("a stale goal from an earlier host boot resumes paused with a visible reason", async () => {
   const f = fixture();
   try {

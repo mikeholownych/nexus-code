@@ -1,12 +1,10 @@
 name: npm publish
 
 on:
-  push:
-    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Git tag to publish (e.g. v1.3.1)"
+        description: "Stable Git tag to publish (e.g. v1.3.1)"
         required: true
 
 permissions:
@@ -17,31 +15,18 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Resolve publish ref
+      - name: Resolve stable publish ref
         id: publish-ref
         env:
-          EVENT_NAME: ${{ github.event_name }}
           DISPATCH_TAG: ${{ inputs.tag }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            tag="$DISPATCH_TAG"
-          else
-            tag="$GITHUB_REF_NAME"
-          fi
-          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$'; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "workflow_dispatch requires inputs.tag like v1.3.1 or v1.3.1-rc.1" >&2
-            fi
-            echo "refusing non-release tag: $tag" >&2
+          tag="$DISPATCH_TAG"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "workflow_dispatch requires a stable tag like v1.3.1; refusing: $tag" >&2
             exit 1
           fi
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
-            echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          else
-            echo "ref=${GITHUB_REF}" >> "$GITHUB_OUTPUT"
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
+          echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
@@ -55,7 +40,11 @@ jobs:
       - name: Verify release versions
         env:
           PUBLISH_TAG: ${{ steps.publish-ref.outputs.tag }}
-        run: node scripts/sync-version.mjs --tag "$PUBLISH_TAG" --check
+        run: |
+          git fetch origin main --no-tags
+          git merge-base --is-ancestor "refs/tags/$PUBLISH_TAG" origin/main
+          node scripts/sync-version.mjs --tag "$PUBLISH_TAG" --check
+          test -f "docs/releases/${PUBLISH_TAG}.md"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 22.22.1

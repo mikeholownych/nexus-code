@@ -1452,7 +1452,225 @@ function testReferencesFile(content: string, testFile: string, targetFile: strin
     }
     if ([...candidates].some((candidate) => path.resolve(candidate) === target)) return true;
   }
+  // JSON data deliverables are normally read through the filesystem rather
+  // than imported as JavaScript modules. Keep this exception away from source
+  // code, and accept only a literal readFileSync call from an explicit Node fs
+  // binding so comments, strings, dynamic paths, and project output cannot claim scope.
+  return path.extname(target).toLowerCase() === ".json" && testReadsLiteralFile(content, target, root);
+}
+
+type TestSourceToken = { kind: "identifier" | "string" | "punct"; value: string };
+type TestSourceStructure = { braces: number[]; parens: number[]; brackets: number[]; matching: Map<number, number> };
+
+/** Find a narrowly parsed direct readFileSync("relative/path") in a Node test. */
+function testReadsLiteralFile(content: string, target: string, root: string): boolean {
+  const fileSystemImports = new Set(["fs", "node:fs"]);
+  const imports = new Set(topLevelStaticImports(content));
+  if (![...fileSystemImports].some((specifier) => imports.has(specifier)) || !imports.has("node:test")) return false;
+  const tokens = testSourceTokens(content);
+  if (!tokens) return false;
+  const structure = testSourceStructure(tokens);
+  if (!structure) return false;
+  if (tokens.some((token, index) => token.value === "chdir" && tokens[index + 1]?.value === "(")) return false;
+  const isTopLevel = (index: number) => structure.braces[index] === 0 && structure.parens[index] === 0 && structure.brackets[index] === 0;
+
+  // Accepted bindings must be top-level CommonJS destructures or ESM imports.
+  // Namespace aliases, reassignment, and shadowing are outside this proof.
+  const isFsModule = (token: TestSourceToken | undefined): boolean =>
+    token?.kind === "string" && fileSystemImports.has(token.value);
+  let bindingIndex = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!isTopLevel(i) || tokens[i].kind !== "identifier" || tokens[i].value !== "const" && tokens[i].value !== "let" && tokens[i].value !== "var") continue;
+    const sequence = tokens.slice(i, i + 9);
+    if (sequence[1]?.value === "{" && sequence[2]?.value === "readFileSync" && sequence[3]?.value === "}" &&
+        sequence[4]?.value === "=" && sequence[5]?.value === "require" && sequence[6]?.value === "(" &&
+        isFsModule(sequence[7]) && sequence[8]?.value === ")") {
+      bindingIndex = i + 2;
+      break;
+    }
+  }
+  if (bindingIndex < 0) {
+    for (let i = 0; i < tokens.length; i++) {
+      if (!isTopLevel(i) || tokens[i].kind !== "identifier" || tokens[i].value !== "import") continue;
+      if (tokens[i + 1]?.value === "{" && tokens[i + 2]?.value === "readFileSync" &&
+          tokens[i + 3]?.value === "}" && tokens[i + 4]?.value === "from" && isFsModule(tokens[i + 5])) {
+        bindingIndex = i + 2;
+        break;
+      }
+    }
+  }
+  if (bindingIndex < 0) return false;
+
+  const occurrences = tokens.flatMap((token, index) => token.kind === "identifier" && token.value === "readFileSync" ? [index] : []);
+  // Exactly one binding and one call: this fails closed if the name is reused,
+  // rebound, or shadowed in a nested scope.
+  if (occurrences.length !== 2 || !occurrences.includes(bindingIndex)) return false;
+  const callIndex = occurrences.find((index) => index !== bindingIndex)!;
+  if (tokens[callIndex - 1]?.value === "." || tokens[callIndex - 1]?.value === "?." || tokens[callIndex + 1]?.value !== "(" ||
+      tokens[callIndex + 2]?.kind !== "string" || ![",", ")"].includes(tokens[callIndex + 3]?.value ?? "")) return false;
+  const readPath = tokens[callIndex + 2].value;
+  if (!readPath || path.isAbsolute(readPath)) return false;
+  if (path.resolve(root, readPath) !== target) return false;
+
+  // Require the read to be a direct statement inside an executable top-level
+  // node:test callback. A matching call hidden in an unused helper is not test
+  // coverage. Nested blocks/functions are rejected because this small parser
+  // cannot prove their control flow.
+  const testBinding = topLevelBinding(tokens, structure, "test", "node:test");
+  if (testBinding < 0) return false;
+  const testIdentifiers = tokens.flatMap((token, index) => token.kind === "identifier" && token.value === "test" ? [index] : []);
+  if (!testIdentifiers.includes(testBinding)) return false;
+  for (const index of testIdentifiers) {
+    if (index === testBinding) continue;
+    if (!isTopLevel(index) || tokens[index + 1]?.value !== "(" ||
+        (index > 0 && ![";", "}"].includes(tokens[index - 1].value))) return false;
+    const close = structure.matching.get(index + 1);
+    if (close === undefined) return false;
+    let callbackOpen = -1;
+    for (let cursor = index + 2; cursor < close; cursor++) {
+      if (tokens[cursor].value === "=>" && structure.braces[cursor] === 0 && structure.parens[cursor] === 1 && structure.brackets[cursor] === 0 && tokens[cursor + 1]?.value === "{") {
+        callbackOpen = cursor + 1;
+        break;
+      }
+    }
+    if (callbackOpen < 0) return false;
+    const callbackClose = structure.matching.get(callbackOpen);
+    if (callbackClose === undefined) return false;
+    if (callbackOpen < callIndex && callIndex < callbackClose && structure.braces[callIndex] === 1) return true;
+  }
   return false;
+}
+
+/** Resolve one supported top-level CommonJS destructure from a known Node module. */
+function topLevelBinding(tokens: TestSourceToken[], structure: TestSourceStructure, name: string, module: string): number {
+  for (let i = 0; i < tokens.length; i++) {
+    if (structure.braces[i] !== 0 || structure.parens[i] !== 0 || structure.brackets[i] !== 0 || tokens[i].kind !== "identifier") continue;
+    if (tokens[i].value === "import") {
+      if (tokens[i + 1]?.value === name && tokens[i + 2]?.value === "from" &&
+          tokens[i + 3]?.kind === "string" && tokens[i + 3]?.value === module) return i + 1;
+      if (tokens[i + 1]?.value === "{" && tokens[i + 2]?.value === name && tokens[i + 3]?.value === "}" &&
+          tokens[i + 4]?.value === "from" && tokens[i + 5]?.kind === "string" && tokens[i + 5]?.value === module) return i + 2;
+      continue;
+    }
+    if (!["const", "let", "var"].includes(tokens[i].value)) continue;
+    const sequence = tokens.slice(i, i + 7);
+    if (sequence[1]?.value === name && sequence[2]?.value === "=" && sequence[3]?.value === "require" &&
+        sequence[4]?.value === "(" && sequence[5]?.kind === "string" && sequence[5]?.value === module && sequence[6]?.value === ")") return i + 1;
+  }
+  return -1;
+}
+
+function testSourceStructure(tokens: TestSourceToken[]): TestSourceStructure | null {
+  const braces: number[] = [];
+  const parens: number[] = [];
+  const brackets: number[] = [];
+  const matching = new Map<number, number>();
+  const stack: Array<{ token: string; index: number }> = [];
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    braces.push(braceDepth);
+    parens.push(parenDepth);
+    brackets.push(bracketDepth);
+    const value = tokens[i].value;
+    if (["{", "(", "["].includes(value)) {
+      stack.push({ token: value, index: i });
+      if (value === "{") braceDepth++;
+      else if (value === "(") parenDepth++;
+      else bracketDepth++;
+      continue;
+    }
+    if (!["}", ")", "]"].includes(value)) continue;
+    const opening = value === "}" ? "{" : value === ")" ? "(" : "[";
+    const found = stack.pop();
+    if (found?.token !== opening) return null;
+    matching.set(found.index, i);
+    if (opening === "{") braceDepth--;
+    else if (opening === "(") parenDepth--;
+    else bracketDepth--;
+  }
+  return stack.length ? null : { braces, parens, brackets, matching };
+}
+
+/** Tokenize enough JavaScript to ignore comments and non-code strings without accepting ambiguous syntax. */
+function testSourceTokens(source: string): TestSourceToken[] | null {
+  const tokens: TestSourceToken[] = [];
+  const regexPrefix = new Set(["(", "{", "[", "=", ":", ",", ";", "!", "?", "/", "&&", "||", "??", "=>", "return", "case"]);
+  let index = 0;
+  while (index < source.length) {
+    const char = source[index];
+    if (/\s/.test(char)) { index++; continue; }
+    if (char === "/" && source[index + 1] === "/") {
+      index += 2;
+      while (index < source.length && source[index] !== "\n" && source[index] !== "\r") index++;
+      continue;
+    }
+    if (char === "/" && source[index + 1] === "*") {
+      const end = source.indexOf("*/", index + 2);
+      if (end < 0) return null;
+      index = end + 2;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      const quote = char;
+      const start = ++index;
+      let escaped = false;
+      while (index < source.length && source[index] !== quote) {
+        if (source[index] === "\\") escaped = true;
+        if (source[index] === "\n" || source[index] === "\r") return null;
+        index++;
+      }
+      if (index >= source.length) return null;
+      const value = escaped ? "" : source.slice(start, index);
+      index++;
+      tokens.push({ kind: "string", value });
+      continue;
+    }
+    if (char === "`") {
+      index++;
+      let escaped = false;
+      while (index < source.length) {
+        const current = source[index++];
+        if (escaped) { escaped = false; continue; }
+        if (current === "\\") { escaped = true; continue; }
+        if (current === "$" && source[index] === "{") return null;
+        if (current === "`") break;
+      }
+      continue;
+    }
+    if (char === "/") {
+      const previous = tokens.at(-1);
+      if (previous && !regexPrefix.has(previous.value)) return null;
+      index++;
+      let escaped = false;
+      let inClass = false;
+      let closed = false;
+      while (index < source.length) {
+        const current = source[index++];
+        if (escaped) { escaped = false; continue; }
+        if (current === "\\") { escaped = true; continue; }
+        if (current === "[") inClass = true;
+        else if (current === "]") inClass = false;
+        else if (current === "/" && !inClass) { closed = true; break; }
+        else if (current === "\n" || current === "\r") return null;
+      }
+      if (!closed) return null;
+      while (/[A-Za-z]/.test(source[index] ?? "")) index++;
+      tokens.push({ kind: "punct", value: "/regex/" });
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(char)) {
+      const start = index++;
+      while (/[\w$]/.test(source[index] ?? "")) index++;
+      tokens.push({ kind: "identifier", value: source.slice(start, index) });
+      continue;
+    }
+    const punct = source.slice(index, index + 2) === "?." ? "?." : source.slice(index, index + 2) === "=>" ? "=>" : char;
+    tokens.push({ kind: "punct", value: punct });
+    index += punct.length;
+  }
+  return tokens;
 }
 
 type JavaScriptToken = { kind: "identifier" | "string" | "punct"; value: string };
