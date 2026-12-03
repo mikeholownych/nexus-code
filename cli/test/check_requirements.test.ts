@@ -30,6 +30,7 @@ function rcEvidenceFixture(ledgerStatus = "tested", options: {
   acceptanceCell?: string;
   evidenceIds?: string[];
   qualificationOnly?: boolean;
+  qualificationException?: boolean;
   requirementClass?: string;
   qualificationStatus?: string;
 } = {}) {
@@ -39,11 +40,13 @@ function rcEvidenceFixture(ledgerStatus = "tested", options: {
   const qualificationMap = options.qualificationOnly
     ? `| ${requirementId} | ${evidenceIds.join(", ")} | Fixture criterion requires exact-RC qualification |\n`
     : "";
-  const exceptionMap = requirementId === "REQ-SEC-101" && !options.qualificationOnly
-    ? "| REQ-SEC-101 | DEC-99 | Explicitly approved fixture-only exception |\n"
+  const exceptionMap = options.qualificationException
+    ? `| ${requirementId} | DEC-99 | Explicitly approved fixture-only exception |\n`
+    : requirementId === "REQ-SEC-101" && !options.qualificationOnly
+      ? "| REQ-SEC-101 | DEC-99 | Explicitly approved fixture-only exception |\n"
     : "";
   const exceptionDecision = exceptionMap
-    ? "## DEC-99: Fixture scope decision\n\n- Qualification applicability: REQ-SEC-101 = NOT REQUIRED (source-only).\n"
+    ? `## DEC-99: Fixture scope decision\n\n- Qualification applicability: ${requirementId} = NOT REQUIRED (source-only).\n`
     : "## DEC-99: Unused fixture decision\n";
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-rc-requirements-"));
   const supportRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-rc-evidence-"));
@@ -268,7 +271,7 @@ test("exact-RC evidence resolves a mapped qualification-only row without rewriti
     decision: "DEC-99",
   };
   fs.writeFileSync(fixture.recordPath, JSON.stringify(fixture.record));
-  assert.match(fixture.runFixture(...fixture.enforcedArgs).stdout, /exact-RC qualification requires product-qualified status/);
+  assert.match(fixture.runFixture(...fixture.enforcedArgs).stdout, /exact-RC qualification requires product-qualified status or an approved requirement-specific exception/);
 });
 
 test("pre-RC enforcement defers only requirements explicitly mapped to exact-RC qualification", () => {
@@ -474,6 +477,34 @@ test("a blocker marked tested needs a recorded, approved qualification exception
   delete fixture.record.requirements["REQ-SEC-101"].qualificationNotApplicable.decision;
   fs.writeFileSync(fixture.recordPath, JSON.stringify(fixture.record));
   assert.match(fixture.runFixture(...fixture.enforcedArgs).stdout, /approved decision and qualification-not-applicable reason/);
+});
+
+test("an approved exact-RC exception can defer qualification-only blocker and release-required rows", () => {
+  for (const requirement of [
+    { id: "REQ-QUAL-101", acceptance: "ACC-QUAL-T2", requirementClass: "**B**" },
+    { id: "REQ-QUAL-109", acceptance: "ACC-QUAL-T3", requirementClass: "RR" },
+  ]) {
+    const fixture = rcEvidenceFixture("open", {
+      requirementId: requirement.id,
+      acceptanceCell: requirement.acceptance,
+      evidenceIds: [requirement.acceptance],
+      qualificationOnly: true,
+      qualificationException: true,
+      requirementClass: requirement.requirementClass,
+      qualificationStatus: "tested",
+    });
+    fixture.record.requirements[requirement.id].qualificationNotApplicable = {
+      reason: "This release records the qualification attempt as incomplete; it makes no qualification or frontier-quality claim.",
+      decision: "DEC-99",
+    };
+    fixture.writeCriterionEvidence({
+      sourceCommit: fixture.sourceCommit,
+      rcTag: "v1.0.0-rc.1",
+      artifactSha256: createHash("sha256").update(fs.readFileSync(fixture.artifactPath)).digest("hex"),
+      disposition: "DEFERRED_NOT_QUALIFIED",
+    });
+    assert.equal(fixture.runFixture(...fixture.enforcedArgs).status, 0);
+  }
 });
 
 test("exact-RC qualification evidence fails when source, tag, or artifact identity differs", () => {
