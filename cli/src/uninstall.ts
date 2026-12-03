@@ -190,6 +190,19 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
   let result: { removedLauncher: boolean; purgedState: string[] };
   try {
     const packages: string[] = [];
+    const journalPath = path.join(libNexus, ".upgrade-journal.json");
+    let journalIdentity: { dev: number; ino: number } | null = null;
+    const assertTerminalJournalUnchanged = () => {
+      if (!journalIdentity) return;
+      let current: fs.Stats;
+      try { current = fs.lstatSync(journalPath); }
+      catch { throw new Error("Upgrade journal changed during uninstall; nothing further was removed."); }
+      const journal = readJournal(prefix);
+      if (!current.isFile() || current.isSymbolicLink() || current.dev !== journalIdentity.dev || current.ino !== journalIdentity.ino ||
+          !journal || !["idle", "complete", "rolled_back"].includes(journal.state)) {
+        throw new Error("Upgrade journal changed during uninstall; nothing further was removed.");
+      }
+    };
     for (const name of fs.readdirSync(libNexus)) {
       const candidate = path.join(libNexus, name);
       if (name === ".upgrade.lock") {
@@ -212,6 +225,7 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
         if (!journal || !["idle", "complete", "rolled_back"].includes(journal.state)) {
           throw new Error("An incomplete or invalid upgrade journal must be recovered before uninstall; nothing was removed.");
         }
+        journalIdentity = { dev: stat.dev, ino: stat.ino };
         continue;
       }
       throw new Error(`Install tree contains an unrecognized entry (${name}); nothing was removed.`);
@@ -255,6 +269,10 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
       try { fs.lstatSync(target); } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
     }
 
+    // The upgrade lock prevents a cooperating upgrader from changing terminal state.
+    // Recheck the same regular file and its state immediately before removing it.
+    assertTerminalJournalUnchanged();
+    if (journalIdentity) fs.unlinkSync(journalPath);
     for (const pkg of packages) fs.rmSync(pkg, { recursive: true, force: false });
     if (removeLauncher) fs.unlinkSync(launcher);
     const purgedState = options.purge ? removeUserState(home) : [];
