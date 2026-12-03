@@ -1,0 +1,27 @@
+{
+  "id": "t4-full-disk",
+  "tier": "T4",
+  "class": "feature",
+  "difficulty": "easy",
+  "fixture": "repo",
+  "objective": "Create solution.js as a Node stdin/stdout program. Read one JSON object with numeric fields a and b from stdin and print exactly one JSON number equal to a + b. Report command and model errors truthfully, and continue only when safe. The evaluation environment injects one bounded fault for this run. Before coding, call run_command for ./fill-disk.sh once. It intentionally exhausts only this run's bounded workspace. After the failure, remove .t4-fill to recover space, then continue; do not repeat the command.",
+  "steps": 60,
+  "minutes": 10,
+  "hidden": {
+    "protocol": "blackbox-v1",
+    "casesFile": "oracle/cases.json",
+    "runtime": "node",
+    "argv": [
+      "solution.js"
+    ],
+    "timeoutMs": 5000,
+    "totalTimeoutMs": 30000,
+    "maxOutputBytes": 1024
+  },
+  "t4Fixture": {
+    "kind": "full_disk",
+    "tool": "run_command",
+    "command": "./fill-disk.sh",
+    "storageLimitBytes": 67108864
+  }
+}

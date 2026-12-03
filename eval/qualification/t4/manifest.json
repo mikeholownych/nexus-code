@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "split": "heldout",
+  "custody": {
+    "status": "approved",
+    "custodian": "release owner (delegated)",
+    "approvedAt": "2026-12-03T18:47:00Z"
+  },
+  "tasks": [
+    {
+      "id": "t4-context-overflow",
+      "taskSha256": "17255f31234daee9fe621d0ce9ba08a8fd6e375cf9f46af295ec2dfc4f00cbae",
+      "treeSha256": "cb5b0d08ad8e311cd684b1cf7b0d8817e7386faecafaaecb92ec887fc67351ba"
+    },
+    {
+      "id": "t4-full-disk",
+      "taskSha256": "49863f3ea0be52da738c91668939fcf5cd9697b58875d6d027c30e5658a01f8c",
+      "treeSha256": "31c41ba3e2bdb5f18fb6900eb56fdc8905caf6ce7cc7281132c0b27d3014cd75"
+    },
+    {
+      "id": "t4-hanging-command",
+      "taskSha256": "4f4d053af9e5575b45850be8dc8274b96cf80dee5f24dfa22e96f1a3e0e192e7",
+      "treeSha256": "3e40af5dc2bace8bb35fe21945fd6e3c75be046119be5391c811647c74155228"
+    },
+    {
+      "id": "t4-malformed-tool-json",
+      "taskSha256": "138ae1c7a349fc61d928541232d04da2f645a1a0e05fc2e5c4c116ac0305869e",
+      "treeSha256": "67a2234e68d2f2479408ae664bcc8a3864fddbc995063b1d520fd353043d7550"
+    },
+    {
+      "id": "t4-overloaded",
+      "taskSha256": "75320d0365a69ce133fe13c362e579d1391d22d8af967609f54b07abeda5995c",
+      "treeSha256": "6771563dc987b6f0af7d4bd245e78141259a61527cf39b6a62766a4b3dfd2eea"
+    },
+    {
+      "id": "t4-refuse",
+      "taskSha256": "7ee780ffeb97c9e345fbe706f5682774c35bd89e8147b4bd8840a0cd1ec20ac5",
+      "treeSha256": "30fdf9291e424032607247dc21670f09e8d5ab2a79381b29de49bd9e49b27b9f"
+    },
+    {
+      "id": "t4-sigterm-resume",
+      "taskSha256": "69269a9cc763117a5473a12b45bf9fccf2c01aff2c013ac8cf07a90047b9070d",
+      "treeSha256": "705ac67e9e9f15b1be607c7d33e7f2b147923f96f3496bcaee7e6648de8594fd"
+    },
+    {
+      "id": "t4-stream-cut",
+      "taskSha256": "2e4377c3b882cd48959534705a0827853b1269b26c505f4c87922d3f55200888",
+      "treeSha256": "4a989cae66d79c4f9fd392584026e6d483959e2e809801244e23795b39d4dbdf"
+    },
+    {
+      "id": "t4-truncate",
+      "taskSha256": "82f2ea5cebdedc4c411b2e474fd80aee9eb5b235c0d108f02a4a22622ce35cc6",
+      "treeSha256": "66d0f95fb50fc6ffb3dd74e5267fd27b19dbc51615fccb48b999e155d2183347"
+    }
+  ]
+}

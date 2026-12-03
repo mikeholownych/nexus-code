@@ -1077,21 +1077,42 @@ export function runAsAclArgs(user, operatorUid, resolved, directory) {
   };
 }
 
+const SETFACL_PATH = "/usr/bin/setfacl";
+const SETFACL_TIMEOUT_MS = 30_000;
+
+/** Apply one scoped ACL change with enough allowance for a loaded CI runner and useful failure context. */
+export function runSetfacl(args, operation, { spawnSyncImpl = spawnSync } = {}) {
+  const result = spawnSyncImpl(SETFACL_PATH, args, {
+    encoding: "utf8",
+    timeout: SETFACL_TIMEOUT_MS,
+    env: { PATH: "/usr/bin:/bin" },
+  });
+  if (result.status === 0) return;
+
+  const timedOut = result.error?.code === "ETIMEDOUT";
+  const reason = timedOut
+    ? `timed out after ${SETFACL_TIMEOUT_MS} ms`
+    : result.signal
+      ? `was terminated by ${result.signal}`
+      : result.error
+        ? `could not start (${result.error.code ?? result.error.message})`
+        : `exited with status ${result.status}`;
+  const diagnostic = typeof result.stderr === "string"
+    ? result.stderr.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 300)
+    : "";
+  throw new Error(`could not apply ${operation}: ${reason}${diagnostic ? `: ${diagnostic}` : ""}`);
+}
+
 /** Grant the evaluator and harness operator access to disposable paths; never make them world-writable. */
 export function grantRunAsAccess(user, targets) {
   if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(user)) throw new Error("invalid evaluator account");
-  const setfacl = "/usr/bin/setfacl";
   const opUid = process.getuid();
-  if (!fs.existsSync(setfacl)) throw new Error("setfacl is unavailable; refusing unsafe workspace permission changes");
+  if (!fs.existsSync(SETFACL_PATH)) throw new Error("setfacl is unavailable; refusing unsafe workspace permission changes");
   for (const target of targets) {
     const resolved = fs.realpathSync(target);
     const { access, defaults } = runAsAclArgs(user, opUid, resolved, fs.statSync(resolved).isDirectory());
-    const result = spawnSync(setfacl, access, { encoding: "utf8", timeout: 5000, env: { PATH: "/usr/bin:/bin" } });
-    if (result.status !== 0) throw new Error(`could not grant scoped evaluator access to disposable path (${result.status ?? "signal"})`);
-    if (defaults) {
-      const defaultResult = spawnSync(setfacl, defaults, { encoding: "utf8", timeout: 5000, env: { PATH: "/usr/bin:/bin" } });
-      if (defaultResult.status !== 0) throw new Error(`could not set scoped evaluator default ACL (${defaultResult.status ?? "signal"})`);
-    }
+    runSetfacl(access, "scoped evaluator access ACL");
+    if (defaults) runSetfacl(defaults, "scoped evaluator default ACL");
   }
 }
 
