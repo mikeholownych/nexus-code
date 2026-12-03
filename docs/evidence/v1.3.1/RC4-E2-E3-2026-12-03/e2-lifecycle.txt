@@ -1,0 +1,5 @@
+rc3-install=PASS
+rc3-to-rc4-upgrade=PASS; old-version-retained=PASS; user-state=PASS
+rc4-to-rc3-rollback=PASS; user-state=PASS
+same-version-repair=PASS; digest_restored=true
+documented-manual-uninstall=PASS; user-config-and-data-retained=PASS

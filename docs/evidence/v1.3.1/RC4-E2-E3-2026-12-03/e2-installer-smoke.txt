@@ -1,0 +1,2 @@
+Attempt 1 (invalid host setup): PATH selected Node 20.20.2. The RC4 installer correctly stopped because Node 22 or newer is required. This attempt did not reach the smoke assertions.
+Attempt 2: Node 24.23.0, isolated HOME, exact RC4 workflow installer and archive. Exit 0; INSTALLER_SMOKE_PASS.
