@@ -2,7 +2,7 @@
 // scripts/stage_eval_runtime.mjs copies exactly these into the package and eval/run.mjs harnessIdentity() hashes exactly
 // these, so a run's recorded identity covers what was shipped. Add a new runtime module here and nowhere else.
 export const EVAL_RUNTIME_FILES = [
-  "eval/run.mjs", "eval/runtime_files.mjs", "eval/validate.mjs", "eval/t4_fixtures.mjs", "eval/isolate.mjs",
+  "eval/run.mjs", "eval/runtime_files.mjs", "eval/validate.mjs", "eval/t4_fixtures.mjs", "eval/isolate.mjs", "eval/cleanup.mjs",
   "eval/hide_oracle.cjs", "eval/hide_oracle.py", "eval/unlink_then_exec.sh",
   "eval/agent_sandbox.mjs", "eval/model_proxy.mjs", "eval/preflight_model.mjs", "eval/score.mjs", "eval/dataset.mjs",
   "eval/runner_integrity.mjs", "eval/runner_api.mjs", "eval/oracle.mjs", "eval/infra.mjs",
