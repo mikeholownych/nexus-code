@@ -14,6 +14,28 @@ const MAX_OUTPUT_BYTES = 32_768;
 const MAX_TIMEOUT_MS = 30_000;
 const MAX_TOTAL_TIMEOUT_MS = 300_000;
 
+function candidateEntrypointStatus(workspace, relative) {
+  const base = fs.realpathSync(workspace);
+  let current = base;
+  const parts = relative.split("/");
+  for (let index = 0; index < parts.length; index++) {
+    current = path.join(current, parts[index]);
+    let stat;
+    try { stat = fs.lstatSync(current); }
+    catch (error) {
+      if (error.code === "ENOENT") return "missing";
+      throw error;
+    }
+    if (stat.isSymbolicLink()) throw new Error("black-box candidate entrypoint contains a symlink");
+    if (index < parts.length - 1 && !stat.isDirectory()) return "invalid";
+  }
+  const resolved = fs.realpathSync(current);
+  if (resolved !== base && !resolved.startsWith(`${base}${path.sep}`)) {
+    throw new Error("black-box candidate entrypoint escapes the candidate workspace");
+  }
+  return fs.statSync(resolved).isFile() ? "file" : "invalid";
+}
+
 /** Validate a frozen black-box oracle definition without exposing its case contents in diagnostics. */
 export function blackBoxOracleProblem(check, taskDir, candidateFixture = null) {
   if (!check || check.protocol !== "blackbox-v1") return "hidden oracle protocol must be blackbox-v1";
@@ -70,9 +92,25 @@ export async function runBlackBoxOracle(task, workspace, check, { resources = nu
   const problem = blackBoxOracleProblem(check, task.dir, task.fixture ?? null);
   if (problem) throw new Error(problem);
   const casesPath = confinedPath(task.dir, check.casesFile);
-  const entrypoint = confinedPath(workspace, check.argv[0]);
-  if (!fs.statSync(entrypoint).isFile()) throw new Error("black-box candidate entrypoint is not a regular file");
   const cases = JSON.parse(fs.readFileSync(casesPath, "utf8"));
+  const entrypointStatus = candidateEntrypointStatus(workspace, check.argv[0]);
+  if (entrypointStatus !== "file") {
+    const failedCases = Array.from({ length: cases.length }, (_, index) => index);
+    return {
+      pass: false,
+      cases: cases.length,
+      failedCases,
+      timeoutCases: [],
+      outputLimitCases: [],
+      executionFailureCases: failedCases,
+      invalidOutputCases: [],
+      mismatchCases: [],
+      timedOut: false,
+      overflow: false,
+      outcome: entrypointStatus === "missing" ? "missing_entrypoint" : "invalid_entrypoint",
+      resources: null,
+    };
+  }
   const command = RUNTIMES[check.runtime];
   const failures = [];
   const timeoutCases = [];

@@ -476,6 +476,39 @@ test("black-box oracle keeps canary expectations outside the candidate process a
   );
 });
 
+test("black-box oracle records a missing candidate entrypoint as an ordinary failed evaluation", async () => {
+  const { runBlackBoxOracle } = await import(path.join(ROOT, "eval/oracle.mjs"));
+  const taskDir = fs.mkdtempSync(path.join(os.tmpdir(), "eval-missing-entrypoint-task-"));
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "eval-missing-entrypoint-candidate-"));
+  fs.writeFileSync(path.join(taskDir, "private-cases.json"), JSON.stringify([
+    { input: { value: 1 }, expected: 1 },
+    { input: { value: 2 }, expected: 2 },
+  ]));
+  const check = { protocol: "blackbox-v1", casesFile: "private-cases.json", runtime: "node", argv: ["solution.mjs"], timeoutMs: 3000, totalTimeoutMs: 5000, maxOutputBytes: 4096 };
+
+  const result = await runBlackBoxOracle({ dir: taskDir }, workspace, check);
+
+  assert.deepEqual(result, {
+    pass: false,
+    cases: 2,
+    failedCases: [0, 1],
+    timeoutCases: [],
+    outputLimitCases: [],
+    executionFailureCases: [0, 1],
+    invalidOutputCases: [],
+    mismatchCases: [],
+    timedOut: false,
+    overflow: false,
+    outcome: "missing_entrypoint",
+    resources: null,
+  });
+
+  fs.mkdirSync(path.join(workspace, "solution.mjs"));
+  const invalidEntrypoint = await runBlackBoxOracle({ dir: taskDir }, workspace, check);
+  assert.equal(invalidEntrypoint.pass, false);
+  assert.equal(invalidEntrypoint.outcome, "invalid_entrypoint", "a directory at the requested entrypoint is not reported as missing");
+});
+
 test("compiler inventory enumeration does not signal a find child that already finished, even under CPU load", { timeout: 180_000 }, () => {
   // Regression for the `enumeration_exit_batch_N_signal_sigterm` flake. The helper batches 64 roots per
   // enumeration `find`, so 129 roots take three batches. It used to SIGTERM a batch whose stdout had reached
