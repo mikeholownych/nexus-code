@@ -14,7 +14,7 @@ const MAX_OUTPUT_BYTES = 32_768;
 const MAX_TIMEOUT_MS = 30_000;
 const MAX_TOTAL_TIMEOUT_MS = 300_000;
 
-function candidateEntrypointIsFile(workspace, relative) {
+function candidateEntrypointStatus(workspace, relative) {
   const base = fs.realpathSync(workspace);
   let current = base;
   const parts = relative.split("/");
@@ -23,17 +23,17 @@ function candidateEntrypointIsFile(workspace, relative) {
     let stat;
     try { stat = fs.lstatSync(current); }
     catch (error) {
-      if (error.code === "ENOENT") return false;
+      if (error.code === "ENOENT") return "missing";
       throw error;
     }
     if (stat.isSymbolicLink()) throw new Error("black-box candidate entrypoint contains a symlink");
-    if (index < parts.length - 1 && !stat.isDirectory()) return false;
+    if (index < parts.length - 1 && !stat.isDirectory()) return "invalid";
   }
   const resolved = fs.realpathSync(current);
   if (resolved !== base && !resolved.startsWith(`${base}${path.sep}`)) {
     throw new Error("black-box candidate entrypoint escapes the candidate workspace");
   }
-  return fs.statSync(resolved).isFile();
+  return fs.statSync(resolved).isFile() ? "file" : "invalid";
 }
 
 /** Validate a frozen black-box oracle definition without exposing its case contents in diagnostics. */
@@ -93,7 +93,8 @@ export async function runBlackBoxOracle(task, workspace, check, { resources = nu
   if (problem) throw new Error(problem);
   const casesPath = confinedPath(task.dir, check.casesFile);
   const cases = JSON.parse(fs.readFileSync(casesPath, "utf8"));
-  if (!candidateEntrypointIsFile(workspace, check.argv[0])) {
+  const entrypointStatus = candidateEntrypointStatus(workspace, check.argv[0]);
+  if (entrypointStatus !== "file") {
     const failedCases = Array.from({ length: cases.length }, (_, index) => index);
     return {
       pass: false,
@@ -106,7 +107,7 @@ export async function runBlackBoxOracle(task, workspace, check, { resources = nu
       mismatchCases: [],
       timedOut: false,
       overflow: false,
-      outcome: "missing_entrypoint",
+      outcome: entrypointStatus === "missing" ? "missing_entrypoint" : "invalid_entrypoint",
       resources: null,
     };
   }

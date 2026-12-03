@@ -502,6 +502,11 @@ test("black-box oracle records a missing candidate entrypoint as an ordinary fai
     outcome: "missing_entrypoint",
     resources: null,
   });
+
+  fs.mkdirSync(path.join(workspace, "solution.mjs"));
+  const invalidEntrypoint = await runBlackBoxOracle({ dir: taskDir }, workspace, check);
+  assert.equal(invalidEntrypoint.pass, false);
+  assert.equal(invalidEntrypoint.outcome, "invalid_entrypoint", "a directory at the requested entrypoint is not reported as missing");
 });
 
 test("compiler inventory enumeration does not signal a find child that already finished, even under CPU load", { timeout: 180_000 }, () => {
