@@ -272,6 +272,22 @@ This amendment is **narrow by design**. It applies only to corpora where the mea
 
 **Affected:** ACCEPTANCE §§1.1, 3.1, 5, and 10; REQ-QUAL-108 exact-RC evidence mapping; stable v1.0.0 release notes; READINESS; terminal-matrix worksheet disposition.
 
+## DEC-21: v1.3.1 held-out T2/T3 qualification disposition
+
+**Status: accepted by delegated owner authority, 2026-12-03.** This decision applies only to the v1.3.1 release candidate.
+
+**Direction.** Stop T3 inference attempts for v1.3.1. Record T2 and T3 as unqualified and defer their held-out thresholds from the v1.3.1 release decision. Do not change DEC-05's thresholds or claim that T2/T3 passed. Reassess the qualification policy after the release lands.
+
+**Basis.** The exact-RC5 T3 attempts stopped before producing any result rows and the user has directed that no further attempts be made. The frozen T2 corpus uses legacy hidden-command tests that the current evaluator cannot accept for qualification. Repeating these paths cannot produce valid evidence under the current setup.
+
+**Scope.** This is a release-specific deferral of ACC-QUAL-T2 and ACC-QUAL-T3. It does not waive source-level verifier regression checks, T4 fault-injection evidence, safety checks, exact artifact identity, independent acceptance, or stable publication checks. Records must preserve incomplete attempts and identify these criteria as deferred/unqualified; they must not convert missing results into a pass.
+
+**Qualification applicability:** REQ-AGT-002 = NOT REQUIRED for v1.3.1 T2/T3 held-out thresholds; source verifier checks and T4 remain required. REQ-QUAL-101 = NOT REQUIRED for v1.3.1 held-out T2 qualification. REQ-QUAL-109 = NOT REQUIRED for v1.3.1 held-out T3 qualification. All remain required for a future T2/T3 qualification claim unless the owner changes DEC-05.
+
+**Disclosure.** Release notes and readiness records must say T2/T3 qualification was deferred, not passed. No frontier-grade or held-out performance claim is authorized by this decision.
+
+**Affected:** ACCEPTANCE §§1.1, 3 and 6; exact-RC qualification record; v1.3.1 readiness and release notes; issue #1.
+
 ## Owner and external actions required (not performed by the audit)
 
 | # | Action | Why | When |
