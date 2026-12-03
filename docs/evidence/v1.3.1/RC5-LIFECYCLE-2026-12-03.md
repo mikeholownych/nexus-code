@@ -15,7 +15,7 @@ The exact RC3 installer installed into an isolated temporary prefix. A local HTT
 
 1. Upgrade from RC3 to the RC5 package built from merge `2e6b791c` (`status: success`).
 2. Binary rollback to RC3 (`status: reverted`).
-3. Forced reinstall of RC5 (`status: success`), producing a valid `complete` upgrade journal.
+3. After rollback, invoke `nexus upgrade --version v1.3.1-rc.5 --yes --force` again. It returned `status: success`, `previousVersion: v1.3.1-rc.3`, and `newVersion: v1.3.1-rc.5`, producing a valid `complete` upgrade journal.
 4. Uninstall from the RC5 launcher.
 
 The final uninstall removed the terminal journal, both version package trees, and the launcher. An isolated task sentinel and config sentinel remained intact. The full sequence passed. The local fixture recorded only loopback request paths; no model inference or external provider request was made.
