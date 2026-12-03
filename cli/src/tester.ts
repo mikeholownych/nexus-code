@@ -132,7 +132,7 @@ export function discoverVerifier(workspace: string, filterPattern?: string): Dis
 
   if (has("pyproject.toml") || has("setup.py")) {
     return {
-      command: filter ? `pytest -k "${filter}"` : "pytest",
+      command: filter ? `python3 -m pytest -k "${filter}"` : "python3 -m pytest",
       evidence: has("pyproject.toml") ? "pyproject.toml" : "setup.py",
     };
   }
@@ -588,7 +588,7 @@ export function describeVerifier(workspace: string, commandOverride?: string): V
         if (evidence === "configured") evidence = cargoRel;
       }
     } catch {}
-  } else if (command === "pytest" || command.startsWith("pytest")) {
+  } else if (/^(?:pytest(?:\s|$)|python\d?(?:\.\d+)?\s+-m\s+pytest(?:\s|$))/.test(command)) {
     for (const p of ["pytest.ini", "pyproject.toml", "setup.cfg"]) {
       if (has(p)) {
         try {
