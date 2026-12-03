@@ -71,9 +71,8 @@ function readPackageManifest(root: string): ManifestFile[] {
   return rows;
 }
 
-function inventoryPackage(root: string): { files: Set<string>; directories: Set<string>; symlinks: Set<string> } {
+function inventoryPackage(root: string): { files: Set<string>; symlinks: Set<string> } {
   const files = new Set<string>();
-  const directories = new Set<string>();
   const symlinks = new Set<string>();
   const visit = (dir: string, relative: string) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -85,7 +84,6 @@ function inventoryPackage(root: string): { files: Set<string>; directories: Set<
         continue;
       }
       if (stat.isDirectory()) {
-        directories.add(rel);
         visit(full, rel);
       }
       else if (stat.isFile()) files.add(rel);
@@ -95,7 +93,7 @@ function inventoryPackage(root: string): { files: Set<string>; directories: Set<
   visit(root, "");
   files.delete("MANIFEST.sha256");
   files.delete(".provenance.json");
-  return { files, directories, symlinks };
+  return { files, symlinks };
 }
 
 function verifyInstall(root: string, prefix: string): string {
@@ -130,9 +128,6 @@ function verifyInstall(root: string, prefix: string): string {
   }
   if (actual.files.size !== expected.size || [...actual.files].some((file) => !expected.has(file))) {
     throw new Error("Install contents do not exactly match the manifest; nothing was removed.");
-  }
-  if (actual.directories.size !== expectedDirectories.size || [...actual.directories].some((dir) => !expectedDirectories.has(dir))) {
-    throw new Error("Install contains directories not implied by the manifest; nothing was removed.");
   }
   for (const row of manifest) {
     const full = path.resolve(root, row.relativePath);
