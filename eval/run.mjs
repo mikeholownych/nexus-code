@@ -12,7 +12,8 @@ import { fileURLToPath } from "node:url";
 import { startModelProxy } from "./model_proxy.mjs";
 import { fetchModelEntryThroughProxy } from "./preflight_model.mjs";
 import { asUserSpec, corpusManifestProblem, corpusTaskRows, fetchModelEntry, hiddenTestIsolationProblem, modelFingerprint, nexusLimitsProblem, qualificationBudgetProblem, runtimeCorpusOverlapProblem, taskTreeDigest, validateTask } from "./validate.mjs";
-import { agentIdentityRuntimePaths, agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeRunAsPermissions, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
+import { agentIdentityRuntimePaths, agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
+import { normalizeRunAsPermissions } from "./cleanup.mjs";
 import { runBlackBoxOracle } from "./oracle.mjs";
 import { stageRepoWorkspace } from "./workspace.mjs";
 import { applyAgentChanges, cloneWorkspace } from "./hardened_check.mjs";
@@ -207,6 +208,8 @@ async function runOnce(task, run) {
   const home = fs.mkdtempSync(path.join(scratch, "nexus-eval-home-"));
   const budget = effectiveBudget(task, config);
   const base = { task: task.id, tier: task.tier, ...(task.tier === "T3" ? { t3SteeringItems: task.steering.length } : {}), config: config.name, agent: config.agent ?? "nexus", agentVersion: agentIdentity.record, budget, run, harness: identity.string, model: config.model, startedAt: new Date().toISOString() };
+  let record;
+  let cleanupProblem = null;
   try {
     await prepareWorkspace(task, ws);
     if (needsEvaluatorConfigurationBaseline(task)) {
@@ -312,7 +315,7 @@ async function runOnce(task, run) {
     const claimedComplete = turn
       ? turn.execution === "COMPLETED" && ["VERIFIED", "REGRESSION_FREE", "UNVERIFIED", "NOT_REQUIRED"].includes(turn.outcome)
       : agent.code === 0 && !agent.timedOut && !agent.outputExceeded;
-    return {
+    record = {
       ...base,
       wallMs,
       exitCode: agent.code,
@@ -335,14 +338,21 @@ async function runOnce(task, run) {
       logs: saveLogs(task, run, agent, hidden, regression),
     };
   } catch (err) {
-    return { ...base, wallMs: 0, error: String(err?.message ?? err), hiddenPass: false, regressionPass: null, falseVerified: false, claimedComplete: false, claimedVerified: false };
+    record = { ...base, wallMs: 0, error: String(err?.message ?? err), hiddenPass: false, regressionPass: null, falseVerified: false, claimedComplete: false, claimedVerified: false };
   } finally {
     if (!args.keep) {
-      for (const dir of checkDirs) fs.rmSync(dir, { recursive: true, force: true });
-      fs.rmSync(ws, { recursive: true, force: true });
-      fs.rmSync(home, { recursive: true, force: true });
+      for (const dir of [...checkDirs, ws, home]) {
+        try {
+          if (config.runAs) await normalizeRunAsPermissions(config.runAs, dir, asUserSpec);
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch (error) {
+          cleanupProblem ??= `run cleanup failed for ${path.basename(dir)}: ${String(error?.message ?? error)}`;
+        }
+      }
     }
   }
+  if (cleanupProblem) return { ...record, ...(record.error ? {} : { error: cleanupProblem }), cleanupProblem };
+  return record;
 }
 
 async function prepareWorkspace(task, ws) {
