@@ -215,6 +215,10 @@ fi
 exec node "$NEXUS_HOME/lib/cli/dist/index.js" "$@"
 EOF
 chmod 0755 "$PKG/bin/nexus" "$PKG/lib/core/harness-core" "$PKG/lib/core/nexus-tui"
+# The uninstall verifier derives the directory tree from manifested files. npm can leave
+# empty package-scope directories behind (for example, optional platform packages), so
+# remove those before recording and archiving the package.
+find "$PKG" -depth -mindepth 1 -type d -empty -delete
 (cd "$PKG" && find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > MANIFEST.sha256)
 # The RC build runs on multiple Ubuntu images. Their host tar versions encode
 # the unused PAX device-number fields differently, which changes the archive
