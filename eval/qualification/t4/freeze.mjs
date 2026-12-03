@@ -35,6 +35,7 @@ for (const [suffix, injected] of faults) {
   const oracle = path.join(dir, "oracle");
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(oracle, { recursive: true });
+  fs.writeFileSync(path.join(repo, "README.md"), "Implement solution.js as a Node stdin/stdout program for the task objective.\n");
   const task = {
     id,
     tier: "T4",
