@@ -37,8 +37,23 @@ With the gateway measured idle, a bounded diagnostic used endpoint `https://10.0
 
 Gateway and worker1 journals contained none of these four request IDs and had no request-level access entries for the diagnostic window. Aggregate counter changes are consistent with the successful replays but cannot provide per-request correlation. The comparison shows one intermittent pre-gateway `LocalLlmClient` transport error and successful direct/client streams on retry; it does not identify the cause of the long T3 stream stall.
 
+## Synthetic long-context comparison
+
+After the short-prompt comparison, a separate bounded probe used only synthetic repeated text, never held-out task content. Two initial setup attempts did not reach the gateway because the isolated Node process lacked the correct CA path; gateway counters were unchanged. Those are invalid setup observations.
+
+An oversized synthetic request (453,156-byte captured body, SHA-256 `a996935280c6a9dbf08c45ffe2a0926c43afa7c30fa2a5cccda5a2e88767f5a0`) returned HTTP 400 through both `LocalLlmClient` and direct replay before worker activity. It was not an inference result.
+
+With the gateway idle and the configured local CA, the paired request used a 75,656-byte captured body (SHA-256 `4a42c6a18c5053df72f261732ac781195fb5affca4900c8fb08110e42dc1065a`). Prompt and response contents were not retained.
+
+- `LocalLlmClient` request ID `44ab1eee-a78e-43d5-87f2-22a64b87e44b` received response headers after 421 ms and returned `output_truncated` after 23.981 seconds.
+- Direct replay request ID `a4c679f2-2449-42dc-92c6-2b8df9bd7dff` returned HTTP 200 SSE in 2.669 seconds: 36 chunks, 7,550 bytes, `[DONE]`, finish reason `length`, and zero text-content characters.
+- The immediate metric snapshot lagged. A later read showed chat 2xx counters rising 1,156→1,158, no active chat/scheduler/worker work, and no slow-consumer counter increase. Aggregate metrics cannot associate the pair to individual requests; gateway logs did not provide request-level correlation.
+
+This synthetic stream did not reproduce the long T3 stall. `output_truncated` is a client result for this synthetic response, not evidence of a held-out task outcome or a diagnosis of the zero-byte T3 runs. No response text or task content was retained.
+
+
 ## Disposition
 
 - Exact-RC5 T3 remains unqualified. The two zero-row attempts are incomplete observations, not task failures.
-- The short paired streams do not qualify T3 or explain the long-run stall. No task content, result rows, response body, or credential value is recorded here.
+- Neither the short-prompt nor synthetic long-context pairs qualify T3 or explain the long-run stall. No task content, result rows, model response text, or credential value is recorded here.
 - No production code changed during this investigation. The local gateway is currently idle. Private run config and outputs remain outside the repository.
