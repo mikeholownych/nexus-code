@@ -1,0 +1,12 @@
+scenario	result	measurement
+s1	PASS	endpoint named; /connect guidance; prompt usable
+s2	PASS	stray typing/paste/burst did not approve; deliberate y approved; steering applied
+s3	PASS	file created; displayed Done · not verified with no test command
+s4	PASS	idle 1.35 s after Escape
+s5	PASS	idle 2.21 s after Ctrl-C
+s6	PASS	idle 0.52 s after cancel; queued canceled steer returned to composer
+s7	PASS	prior conversation restored and listed in /sessions
+s8	PASS	workspace process tree empty after quit and after 8 s
+s9	PASS	workspace process tree empty after quit and after 6 s
+r1a	PASS	lone Enter denied; file absent
+r1d	PASS	typed-ahead y did not approve; default Enter denied; file absent
