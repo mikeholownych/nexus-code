@@ -39,3 +39,9 @@ The initial PTY attempt used obsolete paths from the archived harness and failed
 ## Qualification boundary
 
 These E2/E3 results apply to the exact RC4 package above. They do not qualify held-out T2/T3/T4, standalone profiles, independent acceptance, or exact-RC G6. T3 is a separate serialized local-inference run; its live aggregate status is recorded in the readiness summary. No T3 task rows or outputs are included here.
+
+## Cross-environment lifecycle follow-up (measured 2026-12-03)
+
+A containerized Ubuntu 24.04 / Node 24.23.0 lifecycle pilot using the published RC4 archive reached upgrade, rollback, and repair, but nexus uninstall refused before changing anything because both exact package trees contain empty npm package-scope directories absent from MANIFEST.sha256 (@babel, @esbuild, @types, @typescript). An earlier host lifecycle sequence passed; that mismatch is recorded rather than replacing the failure.
+
+PR #1109 merged the packaging fix at 4ac471958be0ac779c35c750f4f3dce697b35c79. Its smoke test rejects empty directories, and the package builder removes empty directories before manifest and archive creation. A derived fixture made from RC3/RC4 file contents with empty directories removed passed package smoke and the Ubuntu 24.04 / Node 24 lifecycle pilot. This is regression evidence only: it is not a workflow-built candidate and does not qualify published RC4 or future RC5. Exact new-candidate lifecycle evidence remains outstanding.
