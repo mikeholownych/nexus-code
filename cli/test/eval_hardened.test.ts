@@ -34,6 +34,20 @@ test("runAsAclArgs scopes evaluator and operator permissions with directory defa
   });
 });
 
+test("setfacl setup has a bounded CI-load allowance and reports the termination cause", async () => {
+  const { runSetfacl } = await import(path.join(ROOT, "eval/isolate.mjs"));
+  let observedTimeout: number | undefined;
+  const timedOut = Object.assign(new Error("spawnSync /usr/bin/setfacl ETIMEDOUT"), { code: "ETIMEDOUT" });
+
+  assert.throws(() => runSetfacl(["-R", "-m", "u:nexus-eval:rwX", "/workspace"], "access ACL", {
+    spawnSyncImpl: (_command: string, _argv: string[], options: { timeout: number }) => {
+      observedTimeout = options.timeout;
+      return { status: null, signal: "SIGTERM", error: timedOut, stderr: "" };
+    },
+  }), /could not apply access ACL: timed out after 30000 ms/);
+  assert.equal(observedTimeout, 30_000);
+});
+
 test("asUserSpec preserves timeout metadata and isolated processes reject missing timeouts", async () => {
   const { asUserSpec } = await import(path.join(ROOT, "eval/validate.mjs"));
   const { runIsolatedProcess } = await import(path.join(ROOT, "eval/isolate.mjs"));
