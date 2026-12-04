@@ -69,19 +69,24 @@ fn execute_tool(tool_name: &str, params: Value, base_dir: &Path) -> Result<Value
 }
 
 /// `key` identifies the RPC request, so a later `cancel` can end the command it started.
-fn execute_request(tool_name: &str, params: Value, base_dir: &Path, key: Option<String>) -> Result<Value, String> {
+fn execute_request(
+    tool_name: &str,
+    params: Value,
+    base_dir: &Path,
+    key: Option<String>,
+) -> Result<Value, String> {
     let files_only = FILES_ONLY.load(std::sync::atomic::Ordering::Relaxed);
     if files_only && COMMAND_METHODS.contains(&tool_name) {
-        return Err(format!("'{tool_name}' is refused: this worker serves file tools only (--files-only) and runs no commands"));
+        return Err(format!(
+            "'{tool_name}' is refused: this worker serves file tools only (--files-only) and runs no commands"
+        ));
     }
     match tool_name {
-        "hello" => {
-            Ok(serde_json::json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocol": 1,
-                "files_only": files_only,
-            }))
-        }
+        "hello" => Ok(serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocol": 1,
+            "files_only": files_only,
+        })),
         "read_file" => {
             let args: file_ops::ReadFileArgs = serde_json::from_value(params)
                 .map_err(|e| format!("Invalid read_file arguments: {e}"))?;
@@ -139,7 +144,11 @@ fn execute_request(tool_name: &str, params: Value, base_dir: &Path, key: Option<
         // Ends the command started by request `request_id` (TERM, then KILL after a grace period).
         #[cfg(unix)]
         "cancel" => {
-            let target = params.get("request_id").cloned().unwrap_or(Value::Null).to_string();
+            let target = params
+                .get("request_id")
+                .cloned()
+                .unwrap_or(Value::Null)
+                .to_string();
             let found = runner::cancel_command(&target, CANCEL_GRACE);
             Ok(serde_json::json!({ "cancelled": found }))
         }
@@ -184,13 +193,13 @@ fn execute_request(tool_name: &str, params: Value, base_dir: &Path, key: Option<
         }
         "git_diff" => {
             let args: git_ops::GitDiffArgs = serde_json::from_value(params)
-                .unwrap_or(git_ops::GitDiffArgs { staged: false, path_filter: None });
+                .map_err(|e| format!("Invalid git_diff arguments: {e}"))?;
             let res = git_ops::git_diff(args, base_dir)?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
         "git_log" => {
             let args: git_ops::GitLogArgs = serde_json::from_value(params)
-                .unwrap_or(git_ops::GitLogArgs { max_commits: 10 });
+                .map_err(|e| format!("Invalid git_log arguments: {e}"))?;
             let res = git_ops::git_log(args, base_dir)?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
@@ -234,8 +243,12 @@ async fn run_rpc_async(workspace: &Path) {
     // command group still running (and every background process they left) is ended before it exits (REQ-SEC-106).
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
-        for kind in [SignalKind::terminate(), SignalKind::hangup(), SignalKind::interrupt()] {
+        use tokio::signal::unix::{SignalKind, signal};
+        for kind in [
+            SignalKind::terminate(),
+            SignalKind::hangup(),
+            SignalKind::interrupt(),
+        ] {
             if let Ok(mut stream) = signal(kind) {
                 tokio::spawn(async move {
                     if stream.recv().await.is_some() {
