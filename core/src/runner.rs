@@ -55,14 +55,32 @@ fn default_timeout() -> u64 {
 fn is_credential_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     const EXACT: &[&str] = &[
-        "GOOGLE_APPLICATION_CREDENTIALS", "KUBECONFIG", "NETRC", "SSH_AUTH_SOCK", "DOCKER_CONFIG",
-        "NPM_CONFIG_USERCONFIG", "GH_TOKEN", "GITHUB_TOKEN", "NPM_TOKEN", "CARGO_REGISTRY_TOKEN", "PGPASSFILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "KUBECONFIG",
+        "NETRC",
+        "SSH_AUTH_SOCK",
+        "DOCKER_CONFIG",
+        "NPM_CONFIG_USERCONFIG",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "NPM_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "PGPASSFILE",
         "PGPASSWORD",
     ];
     const PREFIXES: &[&str] = &["AWS_", "AZURE_", "NEXUS_GATEWAY_TOKEN"];
     const STEMS: &[&str] = &[
-        "API_KEY", "APIKEY", "ACCESS_KEY", "SECRET_KEY", "PRIVATE_KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
-        "CREDENTIAL", "CREDENTIALS",
+        "API_KEY",
+        "APIKEY",
+        "ACCESS_KEY",
+        "SECRET_KEY",
+        "PRIVATE_KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
     ];
     if EXACT.contains(&upper.as_str()) || PREFIXES.iter().any(|p| upper.starts_with(p)) {
         return true;
@@ -72,7 +90,9 @@ fn is_credential_name(name: &str) -> bool {
         .iter()
         .find_map(|suffix| upper.strip_suffix(suffix))
         .unwrap_or(&upper);
-    STEMS.iter().any(|stem| base == *stem || base.ends_with(&format!("_{stem}")))
+    STEMS
+        .iter()
+        .any(|stem| base == *stem || base.ends_with(&format!("_{stem}")))
 }
 
 /// Names the operator opted in with `NEXUS_COMMAND_ENV_PASSTHROUGH` (comma-separated, trailing `*` for a prefix).
@@ -84,16 +104,21 @@ fn command_env_allowed(name: &str, optin: &[String]) -> bool {
 }
 
 /// Inherited variables a spawned command must not see: credential-looking names that the operator did not opt in.
-fn credential_env_to_remove() -> Vec<String> {
+fn credential_env_to_remove() -> Vec<std::ffi::OsString> {
     let optin: Vec<String> = std::env::var("NEXUS_COMMAND_ENV_PASSTHROUGH")
         .unwrap_or_default()
         .split(',')
         .map(|n| n.trim().to_string())
         .filter(|n| !n.is_empty())
         .collect();
-    std::env::vars()
-        .map(|(name, _)| name)
-        .filter(|name| is_credential_name(name) && !command_env_allowed(name, &optin))
+    std::env::vars_os()
+        .filter_map(|(name, _)| {
+            // Classify on a lossy spelling so a non-UTF-8 credential-shaped name still matches,
+            // but remove the real OsString so its value cannot leak to the child. `Command`
+            // inherits the parent environment and only drops the names returned here.
+            let lossy = name.to_string_lossy();
+            (is_credential_name(&lossy) && !command_env_allowed(&lossy, &optin)).then_some(name)
+        })
         .collect()
 }
 
@@ -132,7 +157,11 @@ impl BoundedCapture {
     const HALF: usize = MAX_OUTPUT_CHARS / 2;
 
     fn new() -> Self {
-        Self { head: Vec::new(), tail: std::collections::VecDeque::new(), total: 0 }
+        Self {
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            total: 0,
+        }
     }
 
     fn push(&mut self, bytes: &[u8]) {
@@ -164,7 +193,10 @@ impl BoundedCapture {
         if kept >= self.total {
             format!("{head}{tail}")
         } else {
-            format!("{head}\n\n... [TRUNCATED {} BYTES] ...\n\n{tail}", self.total - kept)
+            format!(
+                "{head}\n\n... [TRUNCATED {} BYTES] ...\n\n{tail}",
+                self.total - kept
+            )
         }
     }
 }
@@ -234,7 +266,13 @@ mod registry {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut st = state().lock().unwrap();
         st.lingering.retain(|&p| alive(p));
-        st.running.insert(key.to_string(), Running { pgid, cancelled: Arc::clone(&cancelled) });
+        st.running.insert(
+            key.to_string(),
+            Running {
+                pgid,
+                cancelled: Arc::clone(&cancelled),
+            },
+        );
         cancelled
     }
 
@@ -254,11 +292,14 @@ mod registry {
                 end_groups(&[old.pgid], Duration::from_millis(500));
             }
         }
-        st.services.insert(name.to_string(), ServiceInfo {
-            name: name.to_string(),
-            pgid,
-            command: command.to_string(),
-        });
+        st.services.insert(
+            name.to_string(),
+            ServiceInfo {
+                name: name.to_string(),
+                pgid,
+                command: command.to_string(),
+            },
+        );
     }
 
     /// Forgets a service only when the recorded process group is still the one being removed.
@@ -342,11 +383,17 @@ mod registry {
 
 #[cfg(unix)]
 #[allow(unused_imports)]
-pub use registry::{cancel as cancel_command, end_all as end_all_commands, end_lingering as end_background_commands, list_services, pgid_alive, register_service, unregister_service, ServiceInfo};
+pub use registry::{
+    ServiceInfo, cancel as cancel_command, end_all as end_all_commands,
+    end_lingering as end_background_commands, list_services, pgid_alive, register_service,
+    unregister_service,
+};
 
 #[cfg(not(unix))]
 #[allow(unused_imports)]
-pub use registry_stub::{list_services, pgid_alive, register_service, unregister_service, ServiceInfo};
+pub use registry_stub::{
+    ServiceInfo, list_services, pgid_alive, register_service, unregister_service,
+};
 
 #[cfg(not(unix))]
 mod registry_stub {
@@ -546,7 +593,9 @@ pub fn is_dangerous_command(cmd: &str) -> Option<&'static str> {
                         || t.eq_ignore_ascii_case("$home")
                         || t.eq_ignore_ascii_case("${home}")
                     {
-                        return Some("Destructive recursive deletion of root, home, or current directory (rm -rf)");
+                        return Some(
+                            "Destructive recursive deletion of root, home, or current directory (rm -rf)",
+                        );
                     }
                 }
             }
@@ -574,12 +623,21 @@ pub fn run_command(args: RunCommandArgs, base_dir: &Path) -> Result<RunCommandRe
 
 /// Runs a command; with `key` (the RPC request id) its process group is registered so `cancel_command(key)` and the
 /// engine's shutdown can end it.
-pub fn run_command_tracked(args: RunCommandArgs, base_dir: &Path, key: Option<&str>) -> Result<RunCommandResult, String> {
+pub fn run_command_tracked(
+    args: RunCommandArgs,
+    base_dir: &Path,
+    key: Option<&str>,
+) -> Result<RunCommandResult, String> {
     if let Some(reason) = is_dangerous_command(&args.command) {
-        return Err(format!("Destructive-command tripwire: Command blocked by safety guard ({reason}): '{}'", args.command));
+        return Err(format!(
+            "Destructive-command tripwire: Command blocked by safety guard ({reason}): '{}'",
+            args.command
+        ));
     }
 
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
 
     let working_dir = match args.cwd {
         Some(ref d) => {
@@ -590,11 +648,18 @@ pub fn run_command_tracked(args: RunCommandArgs, base_dir: &Path, key: Option<&s
                 base_dir.join(p)
             };
             if !target_path.exists() {
-                return Err(format!("Working directory does not exist: {}", target_path.display()));
+                return Err(format!(
+                    "Working directory does not exist: {}",
+                    target_path.display()
+                ));
             }
-            let canon = target_path.canonicalize().map_err(|e| format!("Invalid cwd: {e}"))?;
+            let canon = target_path
+                .canonicalize()
+                .map_err(|e| format!("Invalid cwd: {e}"))?;
             if !canon.starts_with(&base_canon) {
-                return Err(format!("Security Violation: cwd escapes workspace jail: {d}"));
+                return Err(format!(
+                    "Security Violation: cwd escapes workspace jail: {d}"
+                ));
             }
             canon
         }
@@ -614,13 +679,23 @@ pub fn run_command_tracked(args: RunCommandArgs, base_dir: &Path, key: Option<&s
         (args.timeout_secs, false)
     };
     let clamp_notice = if clamped {
-        Some(format!("[Notice: timeout_secs clamped from {} to {} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n", args.timeout_secs, effective_timeout))
+        Some(format!(
+            "[Notice: timeout_secs clamped from {} to {} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n",
+            args.timeout_secs, effective_timeout
+        ))
     } else {
         None
     };
 
     if args.pty {
-        return run_command_pty(&args.command, &working_dir, effective_timeout, &shell_name, args.argv.as_deref(), key);
+        return run_command_pty(
+            &args.command,
+            &working_dir,
+            effective_timeout,
+            &shell_name,
+            args.argv.as_deref(),
+            key,
+        );
     }
 
     let start = Instant::now();
@@ -669,9 +744,9 @@ pub fn run_command_tracked(args: RunCommandArgs, base_dir: &Path, key: Option<&s
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!("Failed to execute '{}' via {shell_name}: {e}", args.command)
-    })?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to execute '{}' via {shell_name}: {e}", args.command))?;
 
     let stdout = child.stdout.take().ok_or("Failed to capture stdout")?;
     let stderr = child.stderr.take().ok_or("Failed to capture stderr")?;
@@ -751,7 +826,9 @@ pub fn run_command_tracked(args: RunCommandArgs, base_dir: &Path, key: Option<&s
                     out = format!("Background service '{sname}' started (pgid {pgid})\n{out}");
                 } else {
                     registry::unregister_service(sname, pgid);
-                    out = format!("Background service '{sname}' exited during startup (pgid {pgid})\n{out}");
+                    out = format!(
+                        "Background service '{sname}' exited during startup (pgid {pgid})\n{out}"
+                    );
                 }
             }
             return Ok(RunCommandResult {
@@ -806,7 +883,11 @@ pub fn run_command_tracked(args: RunCommandArgs, base_dir: &Path, key: Option<&s
 
     // How long to wait for the pipes to close after the shell ended. A process the command left running in the
     // background (`server &`) can hold them open: what was read so far is returned and that process is left alone.
-    let drain = if timed_out { Duration::from_millis(100) } else { Duration::from_millis(500) };
+    let drain = if timed_out {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(500)
+    };
     let drain_deadline = Instant::now() + drain;
     let _ = stdout_done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
     let _ = stderr_done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
@@ -877,16 +958,18 @@ pub fn run_command_pty(
     argv: Option<&[String]>,
     key: Option<&str>,
 ) -> Result<RunCommandResult, String> {
-    use portable_pty::{native_pty_system, PtySize, CommandBuilder};
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
     let start = Instant::now();
 
     let pty_system = native_pty_system();
-    let pair = pty_system.openpty(PtySize {
-        rows: 24,
-        cols: 80,
-        pixel_width: 0,
-        pixel_height: 0,
-    }).map_err(|e| format!("Failed to allocate PTY: {e}"))?;
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("Failed to allocate PTY: {e}"))?;
 
     let mut cmd = if let Some(argv) = argv {
         if let Some((exe, rest)) = argv.split_first() {
@@ -923,11 +1006,15 @@ pub fn run_command_pty(
     }
     cmd.cwd(working_dir);
 
-    let mut child = pair.slave.spawn_command(cmd)
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
         .map_err(|e| format!("Failed to spawn PTY child: {e}"))?;
     drop(pair.slave); // Required to ensure EOF when command terminates
 
-    let mut reader = pair.master.try_clone_reader()
+    let mut reader = pair
+        .master
+        .try_clone_reader()
         .map_err(|e| format!("Failed to clone PTY master reader: {e}"))?;
 
     let output_handle = std::thread::spawn(move || {
@@ -985,7 +1072,10 @@ pub fn run_command_pty(
     drop(pair.master);
     let mut text = output_handle.join().map(|c| c.render()).unwrap_or_default();
     if clamped {
-        text = format!("[Notice: timeout_secs clamped from {} to {} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n{}", timeout_secs, effective_timeout, text);
+        text = format!(
+            "[Notice: timeout_secs clamped from {} to {} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n{}",
+            timeout_secs, effective_timeout, text
+        );
     }
 
     #[cfg(unix)]
@@ -1019,15 +1109,44 @@ mod tests {
     #[test]
     fn credential_names_match_the_typescript_rules() {
         for name in [
-            "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LOCAL_LLM_API_KEY", "NEXUS_GATEWAY_TOKEN", "NEXUS_GATEWAY_TOKEN_FILE",
-            "GH_TOKEN", "GITHUB_TOKEN", "NPM_TOKEN", "CARGO_REGISTRY_TOKEN", "AWS_ACCESS_KEY_ID", "AWS_PROFILE",
-            "GOOGLE_APPLICATION_CREDENTIALS", "DB_PASSWORD", "client_secret", "SERVICE_TOKEN_FILE", "SSH_AUTH_SOCK",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "LOCAL_LLM_API_KEY",
+            "NEXUS_GATEWAY_TOKEN",
+            "NEXUS_GATEWAY_TOKEN_FILE",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "NPM_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_PROFILE",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "DB_PASSWORD",
+            "client_secret",
+            "SERVICE_TOKEN_FILE",
+            "SSH_AUTH_SOCK",
         ] {
-            assert!(is_credential_name(name), "{name} should be treated as a credential");
+            assert!(
+                is_credential_name(name),
+                "{name} should be treated as a credential"
+            );
         }
         for name in [
-            "PATH", "HOME", "LANG", "LC_ALL", "TERM", "USER", "SHELL", "TMPDIR", "CARGO_HOME", "GOPATH", "NODE_OPTIONS",
-            "NEXUS_MAX_TOOL_TIMEOUT_SECS", "MAX_TOKENS", "KEYBOARD", "COMMAND_ENV_ORDINARY",
+            "PATH",
+            "HOME",
+            "LANG",
+            "LC_ALL",
+            "TERM",
+            "USER",
+            "SHELL",
+            "TMPDIR",
+            "CARGO_HOME",
+            "GOPATH",
+            "NODE_OPTIONS",
+            "NEXUS_MAX_TOOL_TIMEOUT_SECS",
+            "MAX_TOKENS",
+            "KEYBOARD",
+            "COMMAND_ENV_ORDINARY",
         ] {
             assert!(!is_credential_name(name), "{name} should be kept");
         }
@@ -1043,6 +1162,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn credential_env_to_remove_includes_non_utf8_credential_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // A non-UTF-8 name must not panic (std::env::vars() panics on one) and must still be
+        // classified as a credential and returned for removal as the real OsString.
+        let non_utf8 = std::ffi::OsString::from_vec(b"NEXUS_GATEWAY_TOKEN\xff".to_vec());
+        unsafe {
+            std::env::set_var(&non_utf8, "sk-non-utf8");
+        }
+        let removed = credential_env_to_remove();
+        unsafe {
+            std::env::remove_var(&non_utf8);
+        }
+        assert!(
+            removed.iter().any(|name| name == &non_utf8),
+            "the non-UTF-8 credential name must be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn run_command_does_not_inherit_credentials() {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
@@ -1050,16 +1190,55 @@ mod tests {
             std::env::set_var("NEXUS_TEST_RUNNER_PLAIN", "plain-visible");
         }
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command(RunCommandArgs { command: "env".to_string(), ..Default::default() }, &cwd);
+        let res = run_command(
+            RunCommandArgs {
+                command: "env".to_string(),
+                ..Default::default()
+            },
+            &cwd,
+        );
         unsafe {
             std::env::remove_var("NEXUS_TEST_RUNNER_API_KEY");
             std::env::remove_var("NEXUS_TEST_RUNNER_PLAIN");
         }
         let res = res.expect("env runs");
-        assert!(!res.stdout.contains("sk-runner-sentinel"), "credential leaked: {}", res.stdout);
+        assert!(
+            !res.stdout.contains("sk-runner-sentinel"),
+            "credential leaked: {}",
+            res.stdout
+        );
         assert!(res.stdout.contains("NEXUS_TEST_RUNNER_PLAIN=plain-visible"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn run_command_does_not_inherit_non_utf8_credentials() {
+        use std::os::unix::ffi::OsStringExt;
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // A credential-shaped name that is not valid UTF-8 must still be stripped from the
+        // child environment, not just skipped when building the removal list.
+        let name = std::ffi::OsString::from_vec(b"NEXUS_GATEWAY_TOKEN\xff".to_vec());
+        unsafe {
+            std::env::set_var(&name, "sk-non-utf8-sentinel");
+        }
+        let cwd = std::env::current_dir().unwrap();
+        let res = run_command(
+            RunCommandArgs {
+                command: "env".to_string(),
+                ..Default::default()
+            },
+            &cwd,
+        );
+        unsafe {
+            std::env::remove_var(&name);
+        }
+        let res = res.expect("env runs");
+        assert!(
+            !res.stdout.contains("sk-non-utf8-sentinel"),
+            "non-UTF-8 credential leaked: {}",
+            res.stdout
+        );
+    }
 
     #[test]
     #[cfg(unix)]
@@ -1068,12 +1247,27 @@ mod tests {
         let dir = std::env::temp_dir();
         let started = Instant::now();
         let result = run_command(
-            RunCommandArgs { command: "echo before; sleep 3 & echo after".into(), cwd: None, timeout_secs: 30, shell: default_shell(), pty: false, argv: None, ..Default::default() },
+            RunCommandArgs {
+                command: "echo before; sleep 3 & echo after".into(),
+                cwd: None,
+                timeout_secs: 30,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
             &dir,
         )
         .unwrap();
-        assert!(started.elapsed() < Duration::from_secs(2), "returned after the drain, not when the background job ended");
-        assert!(result.stdout.contains("before") && result.stdout.contains("after"), "{:?}", result.stdout);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "returned after the drain, not when the background job ended"
+        );
+        assert!(
+            result.stdout.contains("before") && result.stdout.contains("after"),
+            "{:?}",
+            result.stdout
+        );
         assert_eq!(result.exit_code, Some(0));
         assert!(!result.timed_out);
     }
@@ -1119,15 +1313,19 @@ mod tests {
     #[test]
     fn test_run_command_pty() {
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command(RunCommandArgs {
-            command: "echo 'PTY terminal test'".to_string(),
-            cwd: None,
-            timeout_secs: 5,
-            shell: default_shell(),
-            pty: true,
-            argv: None,
-            ..Default::default()
-        }, &cwd).unwrap();
+        let res = run_command(
+            RunCommandArgs {
+                command: "echo 'PTY terminal test'".to_string(),
+                cwd: None,
+                timeout_secs: 5,
+                shell: default_shell(),
+                pty: true,
+                argv: None,
+                ..Default::default()
+            },
+            &cwd,
+        )
+        .unwrap();
 
         assert_eq!(res.exit_code, Some(0));
         assert!(res.stdout.contains("PTY terminal test"));
@@ -1136,15 +1334,19 @@ mod tests {
     #[test]
     fn test_run_command_direct_argv() {
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command(RunCommandArgs {
-            command: "fallback command".into(),
-            cwd: None,
-            timeout_secs: 5,
-            shell: default_shell(),
-            pty: false,
-            argv: Some(vec!["echo".into(), "direct argv output /tmp/a b/'q".into()]),
-            ..Default::default()
-        }, &cwd).unwrap();
+        let res = run_command(
+            RunCommandArgs {
+                command: "fallback command".into(),
+                cwd: None,
+                timeout_secs: 5,
+                shell: default_shell(),
+                pty: false,
+                argv: Some(vec!["echo".into(), "direct argv output /tmp/a b/'q".into()]),
+                ..Default::default()
+            },
+            &cwd,
+        )
+        .unwrap();
 
         assert_eq!(res.exit_code, Some(0));
         assert!(res.stdout.contains("direct argv output /tmp/a b/'q"));
@@ -1162,69 +1364,88 @@ mod tests {
         std::fs::create_dir_all(&external).unwrap();
 
         // 1. None cwd defaults to base_dir
-        let res_none = run_command(RunCommandArgs {
-            command: "pwd".into(),
-            cwd: None,
-            timeout_secs: 5,
-            shell: default_shell(),
-            pty: false,
-            argv: None,
-            ..Default::default()
-        }, &workspace);
+        let res_none = run_command(
+            RunCommandArgs {
+                command: "pwd".into(),
+                cwd: None,
+                timeout_secs: 5,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
+            &workspace,
+        );
         assert!(res_none.is_ok());
 
         // 2. In-workspace relative subdir cwd is permitted
-        let res_sub = run_command(RunCommandArgs {
-            command: "pwd".into(),
-            cwd: Some("subdir".into()),
-            timeout_secs: 5,
-            shell: default_shell(),
-            pty: false,
-            argv: None,
-            ..Default::default()
-        }, &workspace);
+        let res_sub = run_command(
+            RunCommandArgs {
+                command: "pwd".into(),
+                cwd: Some("subdir".into()),
+                timeout_secs: 5,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
+            &workspace,
+        );
         assert!(res_sub.is_ok());
 
         // 3. Absolute path outside workspace is rejected
-        let res_ext = run_command(RunCommandArgs {
-            command: "pwd".into(),
-            cwd: Some(external.to_string_lossy().to_string()),
-            timeout_secs: 5,
-            shell: default_shell(),
-            pty: false,
-            argv: None,
-            ..Default::default()
-        }, &workspace);
+        let res_ext = run_command(
+            RunCommandArgs {
+                command: "pwd".into(),
+                cwd: Some(external.to_string_lossy().to_string()),
+                timeout_secs: 5,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
+            &workspace,
+        );
         assert!(res_ext.is_err());
         assert!(res_ext.unwrap_err().contains("cwd escapes workspace jail"));
 
         // 4. Traversal ../../ outside workspace is rejected
-        let res_traversal = run_command(RunCommandArgs {
-            command: "pwd".into(),
-            cwd: Some("../../".into()),
-            timeout_secs: 5,
-            shell: default_shell(),
-            pty: false,
-            argv: None,
-            ..Default::default()
-        }, &workspace);
+        let res_traversal = run_command(
+            RunCommandArgs {
+                command: "pwd".into(),
+                cwd: Some("../../".into()),
+                timeout_secs: 5,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
+            &workspace,
+        );
         assert!(res_traversal.is_err());
-        assert!(res_traversal.unwrap_err().contains("cwd escapes workspace jail"));
+        assert!(
+            res_traversal
+                .unwrap_err()
+                .contains("cwd escapes workspace jail")
+        );
 
         // 5. Escaping symlink cwd is rejected
         #[cfg(unix)]
         {
             let sym_cwd = workspace.join("sym_ext_cwd");
             let _ = std::os::unix::fs::symlink(&external, &sym_cwd);
-            let res_sym = run_command(RunCommandArgs {
-                command: "pwd".into(),
-                cwd: Some("sym_ext_cwd".into()),
-                timeout_secs: 5,
-                shell: default_shell(),
-                pty: false,
-                argv: None,
-                ..Default::default()
-            }, &workspace);
+            let res_sym = run_command(
+                RunCommandArgs {
+                    command: "pwd".into(),
+                    cwd: Some("sym_ext_cwd".into()),
+                    timeout_secs: 5,
+                    shell: default_shell(),
+                    pty: false,
+                    argv: None,
+                    ..Default::default()
+                },
+                &workspace,
+            );
             assert!(res_sym.is_err());
             assert!(res_sym.unwrap_err().contains("cwd escapes workspace jail"));
         }
@@ -1243,7 +1464,11 @@ mod tests {
         let out = cap.render();
         assert!(out.starts_with(std::str::from_utf8(&data[..half]).unwrap()));
         assert!(out.ends_with(std::str::from_utf8(&data[data.len() - half..]).unwrap()));
-        assert!(out.contains(&format!("[TRUNCATED {} BYTES]", data.len() - 2 * half)), "{}", &out[half..half + 80]);
+        assert!(
+            out.contains(&format!("[TRUNCATED {} BYTES]", data.len() - 2 * half)),
+            "{}",
+            &out[half..half + 80]
+        );
 
         let mut small = BoundedCapture::new();
         small.push(b"hello ");
@@ -1255,17 +1480,28 @@ mod tests {
     #[test]
     fn large_output_is_bounded_and_counted() {
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command(RunCommandArgs {
-            command: "head -c 5000000 /dev/zero | tr '\\0' a".to_string(),
-            cwd: None,
-            timeout_secs: 30,
-            shell: default_shell(),
-            pty: false,
-            argv: None,
-            ..Default::default()
-        }, &cwd).unwrap();
-        assert!(res.stdout.len() < MAX_OUTPUT_CHARS + 200, "{}", res.stdout.len());
-        assert!(res.stdout.contains(&format!("[TRUNCATED {} BYTES]", 5_000_000 - MAX_OUTPUT_CHARS)));
+        let res = run_command(
+            RunCommandArgs {
+                command: "head -c 5000000 /dev/zero | tr '\\0' a".to_string(),
+                cwd: None,
+                timeout_secs: 30,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
+            &cwd,
+        )
+        .unwrap();
+        assert!(
+            res.stdout.len() < MAX_OUTPUT_CHARS + 200,
+            "{}",
+            res.stdout.len()
+        );
+        assert!(res.stdout.contains(&format!(
+            "[TRUNCATED {} BYTES]",
+            5_000_000 - MAX_OUTPUT_CHARS
+        )));
     }
 
     /// REQ-AGT-109: cancelling a request ends its whole process group (background children included), promptly.
@@ -1277,15 +1513,21 @@ mod tests {
         let marker = "sleep 30.123";
         let handle = std::thread::spawn({
             let cwd = cwd.clone();
-            move || run_command_tracked(RunCommandArgs {
-                command: format!("({marker} &); {marker}"),
-                cwd: None,
-                timeout_secs: 120,
-                shell: default_shell(),
-                pty: false,
-                argv: None,
-                ..Default::default()
-            }, &cwd, Some("cancel-test"))
+            move || {
+                run_command_tracked(
+                    RunCommandArgs {
+                        command: format!("({marker} &); {marker}"),
+                        cwd: None,
+                        timeout_secs: 120,
+                        shell: default_shell(),
+                        pty: false,
+                        argv: None,
+                        ..Default::default()
+                    },
+                    &cwd,
+                    Some("cancel-test"),
+                )
+            }
         });
         let started = Instant::now();
         while count_exact(marker) < 2 && started.elapsed() < Duration::from_secs(5) {
@@ -1298,7 +1540,10 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(8));
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(count_exact(marker), 0, "processes survived the cancel");
-        assert!(!cancel_command("cancel-test", Duration::from_secs(1)), "nothing left to cancel");
+        assert!(
+            !cancel_command("cancel-test", Duration::from_secs(1)),
+            "nothing left to cancel"
+        );
     }
 
     /// REQ-SEC-106: background processes a finished command left running are ended on request and at shutdown.
@@ -1308,17 +1553,26 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let cwd = std::env::current_dir().unwrap();
         let marker = "sleep 30.456";
-        let res = run_command_tracked(RunCommandArgs {
-            command: format!("{marker} & echo started"),
-            cwd: None,
-            timeout_secs: 30,
-            shell: default_shell(),
-            pty: false,
-            argv: None,
-            ..Default::default()
-        }, &cwd, Some("background-test")).unwrap();
+        let res = run_command_tracked(
+            RunCommandArgs {
+                command: format!("{marker} & echo started"),
+                cwd: None,
+                timeout_secs: 30,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
+            &cwd,
+            Some("background-test"),
+        )
+        .unwrap();
         assert!(res.stdout.contains("started"));
-        assert_eq!(count_exact(marker), 1, "the background process outlives the call by design");
+        assert_eq!(
+            count_exact(marker),
+            1,
+            "the background process outlives the call by design"
+        );
         assert!(end_background_commands(Duration::from_secs(2)) >= 1);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(count_exact(marker), 0, "background process survived");
@@ -1327,13 +1581,19 @@ mod tests {
     /// Processes whose whole command line is exactly `command` (not the shells that started them).
     #[cfg(unix)]
     fn count_exact(command: &str) -> usize {
-        let out = Command::new("pgrep").args(["-x", "-f", &regex::escape(command)]).output().unwrap();
+        let out = Command::new("pgrep")
+            .args(["-x", "-f", &regex::escape(command)])
+            .output()
+            .unwrap();
         String::from_utf8_lossy(&out.stdout).lines().count()
     }
 
     #[cfg(unix)]
     fn count_processes(pattern: &str) -> usize {
-        let out = Command::new("pgrep").args(["-f", pattern]).output().unwrap();
+        let out = Command::new("pgrep")
+            .args(["-f", pattern])
+            .output()
+            .unwrap();
         String::from_utf8_lossy(&out.stdout).lines().count()
     }
 
@@ -1345,38 +1605,57 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let marker = "sleep 31.417";
         let started = Instant::now();
-        let res = run_command(RunCommandArgs {
-            command: format!("echo before-timeout; (bash -c '{marker}' &) ; {marker}"),
-            cwd: None,
-            timeout_secs: 1,
-            shell: default_shell(),
-            pty: false,
-            argv: None,
-            ..Default::default()
-        }, &cwd).unwrap();
+        let res = run_command(
+            RunCommandArgs {
+                command: format!("echo before-timeout; (bash -c '{marker}' &) ; {marker}"),
+                cwd: None,
+                timeout_secs: 1,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
+            &cwd,
+        )
+        .unwrap();
         let elapsed = started.elapsed();
 
         assert!(res.timed_out, "timeout must be reported as such");
         assert_eq!(res.exit_code, None);
-        assert!(res.stdout.contains("before-timeout"), "partial output must survive: {:?}", res.stdout);
-        assert!(elapsed < Duration::from_secs(6), "returned after {elapsed:?}: a descendant holding the pipe kept the call blocked");
+        assert!(
+            res.stdout.contains("before-timeout"),
+            "partial output must survive: {:?}",
+            res.stdout
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "returned after {elapsed:?}: a descendant holding the pipe kept the call blocked"
+        );
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(count_processes(marker), 0, "descendants survived the timeout");
+        assert_eq!(
+            count_processes(marker),
+            0,
+            "descendants survived the timeout"
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn test_ordinary_failure_is_not_a_timeout() {
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command(RunCommandArgs {
-            command: "echo failing; exit 3".to_string(),
-            cwd: None,
-            timeout_secs: 5,
-            shell: default_shell(),
-            pty: false,
-            argv: None,
-            ..Default::default()
-        }, &cwd).unwrap();
+        let res = run_command(
+            RunCommandArgs {
+                command: "echo failing; exit 3".to_string(),
+                cwd: None,
+                timeout_secs: 5,
+                shell: default_shell(),
+                pty: false,
+                argv: None,
+                ..Default::default()
+            },
+            &cwd,
+        )
+        .unwrap();
         assert!(!res.timed_out);
         assert_eq!(res.exit_code, Some(3));
         assert!(res.stdout.contains("failing"));
@@ -1387,15 +1666,25 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("NEXUS_MAX_TOOL_TIMEOUT_SECS", "5") };
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command(RunCommandArgs {
-            command: "echo clamped test".to_string(),
-            cwd: None,
-            timeout_secs: 3600,
-            ..Default::default()
-        }, &cwd).unwrap();
+        let res = run_command(
+            RunCommandArgs {
+                command: "echo clamped test".to_string(),
+                cwd: None,
+                timeout_secs: 3600,
+                ..Default::default()
+            },
+            &cwd,
+        )
+        .unwrap();
         unsafe { std::env::remove_var("NEXUS_MAX_TOOL_TIMEOUT_SECS") };
 
-        assert!(res.stdout.contains("[Notice: timeout_secs clamped from 3600 to 5 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]"), "stdout was: {}", res.stdout);
+        assert!(
+            res.stdout.contains(
+                "[Notice: timeout_secs clamped from 3600 to 5 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]"
+            ),
+            "stdout was: {}",
+            res.stdout
+        );
         assert!(res.stdout.contains("clamped test"));
     }
 
@@ -1405,29 +1694,52 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let cwd = std::env::current_dir().unwrap();
         let marker = "sleep 33.777";
-        let res = run_command_tracked(RunCommandArgs {
-            command: marker.to_string(),
-            cwd: None,
-            background: true,
-            service_name: Some("my_service".into()),
-            ..Default::default()
-        }, &cwd, Some("svc_req_1")).unwrap();
+        let res = run_command_tracked(
+            RunCommandArgs {
+                command: marker.to_string(),
+                cwd: None,
+                background: true,
+                service_name: Some("my_service".into()),
+                ..Default::default()
+            },
+            &cwd,
+            Some("svc_req_1"),
+        )
+        .unwrap();
 
-        assert!(res.stdout.contains("Background service 'my_service' started") || res.stdout.contains("Background service 'my_service' registered"));
+        assert!(
+            res.stdout
+                .contains("Background service 'my_service' started")
+                || res
+                    .stdout
+                    .contains("Background service 'my_service' registered")
+        );
         assert_eq!(count_exact(marker), 1, "service is running");
 
         // Service is listed in list_services()
         let services = list_services();
-        assert!(services.iter().any(|s| s.name == "my_service"), "services: {:?}", services);
+        assert!(
+            services.iter().any(|s| s.name == "my_service"),
+            "services: {:?}",
+            services
+        );
 
         // Turn cancellation (end_background_commands) does NOT kill registered services
         assert_eq!(end_background_commands(Duration::from_millis(500)), 0);
-        assert_eq!(count_exact(marker), 1, "registered service survived turn cancel");
+        assert_eq!(
+            count_exact(marker),
+            1,
+            "registered service survived turn cancel"
+        );
 
         // Shutdown sweep (end_all_commands) DOES kill registered services
         assert!(end_all_commands(Duration::from_millis(500)) >= 1);
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(count_exact(marker), 0, "registered service was killed on shutdown");
+        assert_eq!(
+            count_exact(marker),
+            0,
+            "registered service was killed on shutdown"
+        );
         assert_eq!(list_services().len(), 0);
     }
 
@@ -1436,23 +1748,40 @@ mod tests {
     fn test_background_service_that_exits_during_startup_is_not_registered() {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command_tracked(RunCommandArgs {
-            command: "true".into(),
-            cwd: None,
-            background: true,
-            service_name: Some("gone_service".into()),
-            ..Default::default()
-        }, &cwd, Some("svc_req_gone")).unwrap();
+        let res = run_command_tracked(
+            RunCommandArgs {
+                command: "true".into(),
+                cwd: None,
+                background: true,
+                service_name: Some("gone_service".into()),
+                ..Default::default()
+            },
+            &cwd,
+            Some("svc_req_gone"),
+        )
+        .unwrap();
 
-        assert!(res.stdout.contains("exited during startup"), "stdout: {}", res.stdout);
+        assert!(
+            res.stdout.contains("exited during startup"),
+            "stdout: {}",
+            res.stdout
+        );
         assert!(
             !res.stdout.contains("registered"),
             "a service that already exited must not be reported registered: {}",
             res.stdout
         );
         // Run the sweep before list_services(): list_services prunes dead entries itself.
-        assert_eq!(registry::service_count_including_dead(), 0, "dead service must not remain registered");
-        assert_eq!(end_all_commands(Duration::from_millis(500)), 0, "no stale service group remains");
+        assert_eq!(
+            registry::service_count_including_dead(),
+            0,
+            "dead service must not remain registered"
+        );
+        assert_eq!(
+            end_all_commands(Duration::from_millis(500)),
+            0,
+            "no stale service group remains"
+        );
         assert!(!list_services().iter().any(|s| s.name == "gone_service"));
     }
 
@@ -1463,13 +1792,18 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let marker = "sleep 34.123";
         // The shell exits during the grace while the backgrounded child keeps the group alive.
-        let res = run_command_tracked(RunCommandArgs {
-            command: format!("{marker} &"),
-            cwd: None,
-            background: true,
-            service_name: Some("desc_service".into()),
-            ..Default::default()
-        }, &cwd, Some("svc_req_desc")).unwrap();
+        let res = run_command_tracked(
+            RunCommandArgs {
+                command: format!("{marker} &"),
+                cwd: None,
+                background: true,
+                service_name: Some("desc_service".into()),
+                ..Default::default()
+            },
+            &cwd,
+            Some("svc_req_desc"),
+        )
+        .unwrap();
 
         assert!(
             res.stdout.contains("started") || res.stdout.contains("registered"),
@@ -1480,8 +1814,11 @@ mod tests {
         assert_eq!(count_exact(marker), 1, "descendant is running");
         assert!(end_all_commands(Duration::from_millis(500)) >= 1);
         std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(count_exact(marker), 0, "shutdown sweep kills the registered group");
+        assert_eq!(
+            count_exact(marker),
+            0,
+            "shutdown sweep kills the registered group"
+        );
         assert_eq!(list_services().len(), 0);
     }
 }
-
