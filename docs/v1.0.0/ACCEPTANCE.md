@@ -57,6 +57,9 @@ The post-RC closure requirements listed below may remain `open`, `partial`, or `
 
 | Requirement | Approved decision | Scope |
 |---|---|---|
+| REQ-AGT-002 | DEC-21 | T2/T3 qualification thresholds are deferred for v1.3.1; source-level verifier checks and T4 evidence remain required and must be reported accurately. |
+| REQ-QUAL-101 | DEC-21 | T2 held-out qualification is deferred for v1.3.1 because the frozen corpus uses an evaluator-ineligible protocol. |
+| REQ-QUAL-109 | DEC-21 | T3 long-task qualification is deferred for v1.3.1; no further T3 inference attempts are authorized for this release. |
 <!-- RC-QUALIFICATION-EXCEPTIONS:END -->
 
 ## 1. Rules

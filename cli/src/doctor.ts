@@ -25,7 +25,8 @@ import { parse as parseDotenv } from "dotenv";
 import { LocalLlmClient, credentialStorageHome, operatorSetting } from "./client.js";
 import { credentialsPath, resolveCredential } from "./credentials.js";
 import { allProviders, providerSource } from "./providers.js";
-import { effortLevels } from "./core/models_snapshot.js";
+import { effortLevels, snapshotModel } from "./core/models_snapshot.js";
+import { resolveLimits } from "./core/provider_capabilities.js";
 import { mcpConfigFiles } from "./mcp.js";
 import { isBwrapAvailable, sandboxHomeMounts, sandboxPostureInputFromConfig, sandboxWorkspaceOverlays } from "./sandbox.js";
 import { describeSandboxPosture, parseSandboxValue, sandboxPostureText } from "./sandbox_profile.js";
@@ -553,9 +554,19 @@ const endpointChecks: Check = async (ctx, signal) => {
     return out;
   }
   out.push(f("endpoint.authenticated", "endpoint", "pass", "The endpoint accepted the request with the credential Nexus would send.", [where]));
-  const contextEvidence = ev.advertised
-    ? [`context ${ev.advertised.contextLength ?? "default"} via ${ev.advertised.via}${ev.advertised.serverKind ? ` (${ev.advertised.serverKind})` : ""}`]
-    : [];
+  const reference = config.provider && config.model ? snapshotModel(config.provider, config.model) : undefined;
+  const effectiveLimits = resolveLimits(
+    ev.advertised,
+    config.contextLimit,
+    config.completionReserveTokens,
+    reference ? { context: reference.context, output: reference.output } : undefined,
+  );
+  const contextEvidence = [
+    `effective context ${effectiveLimits.contextLimit} via ${effectiveLimits.contextSource}`,
+    ev.advertised
+      ? `server context ${ev.advertised.contextLength ?? "not advertised"} via ${ev.advertised.via}${ev.advertised.serverKind ? ` (${ev.advertised.serverKind})` : ""}`
+      : "server context not advertised",
+  ];
   if (ev.modelError || !ev.models) {
     out.push(f("model.available", "endpoint", "warn", "The model list could not be read.", [ev.modelError ?? "no list", ...contextEvidence]));
   } else if (!config.model || config.model === "local-model") {

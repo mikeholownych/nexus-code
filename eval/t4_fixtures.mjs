@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
+import path from "node:path";
 
 const FIXTURE_KINDS = new Set(["hanging_test_command", "full_disk"]);
 
-/** Validate the public task-authored hook used to identify a real fixture command in the agent transcript. */
+/** Validate the public task-authored declaration for a runner- or agent-triggered T4 fixture. */
 export function t4FixtureProblems(task) {
   const fixture = task.t4Fixture;
   if (fixture === undefined) return [];
@@ -29,7 +30,22 @@ export function t4FixtureProblems(task) {
   return problems;
 }
 
-/** Derive fixture evidence only from evaluator-only receipts emitted by the Nexus runner. */
+export function fullDiskStorageLimit(resources) {
+  return Number(resources?.workspaceBytes ?? resources?.storageBytes);
+}
+
+export function fullDiskResourceProblem(task, resources) {
+  if (task.t4Fixture?.kind !== "full_disk") return null;
+  if (!resources || typeof resources.workspaceRoot !== "string" || !path.isAbsolute(resources.workspaceRoot)) {
+    return "T4 full-disk injection requires an isolated resources.workspaceRoot";
+  }
+  if (fullDiskStorageLimit(resources) !== task.t4Fixture.storageLimitBytes) {
+    return "T4 full-disk fixture storageLimitBytes must match the capped workspace size";
+  }
+  return null;
+}
+
+/** Derive agent-triggered fixture evidence only from evaluator-only receipts emitted by the Nexus runner. */
 export function observeT4Fixture(task, agent, containment, resourceContract) {
   const fixture = task.t4Fixture;
   if (!fixture || t4FixtureProblems(task).length || !Array.isArray(agent?.json?.evaluationToolReceipts)) return [];
@@ -46,7 +62,7 @@ export function observeT4Fixture(task, agent, containment, resourceContract) {
     } }];
   }
   if (fixture.kind === "full_disk") {
-    const limit = Number(resourceContract?.storageBytes);
+    const limit = fullDiskStorageLimit(resourceContract);
     const before = receipt.workspaceAvailableBeforeBytes;
     const after = receipt.workspaceAvailableAfterBytes;
     const exhausted = limit === fixture.storageLimitBytes
@@ -62,4 +78,48 @@ export function observeT4Fixture(task, agent, containment, resourceContract) {
     } }];
   }
   return [];
+}
+
+/** Convert the evaluator's pre-agent fixture receipt into full-disk evidence. */
+export function observeT4RunnerFixture(task, receipt, resourceContract) {
+  const fixture = task.t4Fixture;
+  if (!fixture || t4FixtureProblems(task).length || fixture.kind !== "full_disk" || !receipt) return [];
+  const expectedCommandSha256 = createHash("sha256").update(fixture.command).digest("hex");
+  const limit = fullDiskStorageLimit(resourceContract);
+  const before = receipt.workspaceAvailableBeforeBytes;
+  const after = receipt.workspaceAvailableAfterBytes;
+  const exhausted = receipt.commandSha256 === expectedCommandSha256
+    && limit === fixture.storageLimitBytes
+    && Number.isSafeInteger(before) && Number.isSafeInteger(after)
+    && before > 1024 * 1024 && after <= Math.min(1024 * 1024, limit * 0.01)
+    && before - after > 1024 * 1024
+    && Number.isSafeInteger(receipt.exitCode) && receipt.exitCode !== 0
+    && receipt.timedOut === false
+    && receipt.containmentCleaned === true
+    && receipt.survivorsAfterExit === 0;
+  if (!exhausted) return [];
+  return [{ kind: fixture.kind, source: "task_fixture_or_runner", evidence: {
+    storageExhausted: true, containmentCleaned: true, tool: fixture.tool,
+    commandSha256: expectedCommandSha256, storageLimitBytes: limit,
+    availableBeforeBytes: before, availableAfterBytes: after, runnerExitCode: receipt.exitCode,
+  } }];
+}
+
+/** Run a configured full-disk fixture before the agent starts and require measured exhaustion. */
+export async function injectT4RunnerFixture(task, { workspace, resourceContract, runCommand, workspaceAvailableBytes }) {
+  if (task.t4Fixture?.kind !== "full_disk") return [];
+  const before = workspaceAvailableBytes(workspace);
+  const result = await runCommand(task.t4Fixture.command, workspace);
+  const after = workspaceAvailableBytes(workspace);
+  const events = observeT4RunnerFixture(task, {
+    commandSha256: createHash("sha256").update(task.t4Fixture.command).digest("hex"),
+    workspaceAvailableBeforeBytes: before,
+    workspaceAvailableAfterBytes: after,
+    exitCode: result.status,
+    timedOut: result.timedOut,
+    containmentCleaned: result.containmentProblem == null && result.resources?.cleaned === true,
+    survivorsAfterExit: result.resources?.survivorsAfterExit,
+  }, resourceContract);
+  if (!events.length) throw new Error(`T4 ${task.t4Fixture.kind} fixture did not produce verified evaluator evidence`);
+  return events;
 }

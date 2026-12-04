@@ -14,7 +14,7 @@ services. The changes are limited to the following:
 | Require `prlimit` | none (checked only) | util-linux `prlimit` caps single-file writes and disables core dumps for code-evaluator build/typecheck commands; provisioning stops, and `validate.mjs` fails, if it is missing. |
 | System account `nexus-eval` | `/etc/passwd`, `/var/lib/nexus-eval` (0700), shell `nologin` | The candidate and validators run as a uid that cannot read the operator's files or the held-out store. |
 | One sudoers rule | `/etc/sudoers.d/90-nexus-eval`: `<operator> ALL=(nexus-eval) NOPASSWD: /usr/bin/bwrap` | The harness's only privilege. No `env`, no shell, no other command. |
-| Size-capped tmpfs | `srv-nexus\x2dqual-ws.mount` at `/srv/nexus-qual/ws`, `size=storageBytes,mode=0711,uid=<operator>,nosuid,nodev` | The resource contract's `workspaceRoot`: the hard cap on what a run keeps, across all phases. |
+| Size-capped tmpfs | `srv-nexus\x2dqual-ws.mount` at `/srv/nexus-qual/ws`, `size=storageBytes,mode=0711,uid=<operator>,nosuid,nodev` | The default resource profile's `workspaceRoot`. Split-storage profiles require a second dedicated tmpfs for `homeRoot`, sized to `homeBytes`; the two sizes must sum to `storageBytes`. |
 | Runtime directory | `/opt/nexus-qual` (root, 0755) | `sandboxRuntimeRoots` for the installed RC and the peer agents. It is filled per RC. |
 
 - `/usr/bin/bwrap` must report upstream version 0.12.0 or later (CVE-2026-87766). `validate.mjs` cannot detect distro backports, so it also rejects older vendor-patched builds. Ubuntu 24.04 `0.9.0-1ubuntu0.3` removed the fix. Install a release with the fix before qualification; `scripts/ensure-ci-bubblewrap.sh` shows the pinned source build that CI uses. `provision.sh` does not replace the binary.
@@ -54,7 +54,7 @@ Custodian calibration across all 40 sealed T2 reference solutions passed 40/40 u
 | `cpuPercent` | 800 | `cpu.max = 800000 100000`. The payload's processes may together use at most 8 CPUs' worth of runtime per wall-clock second. This is **rate throttling, not a total budget**. Total CPU time is bounded only by the phase's wall-clock limit times 8, and each phase's `cpuUsageUsec` and `cpuThrottledUsec` are recorded. |
 | `memoryBytes` | 16 GiB | `memory.max`, with `memory.swap.max = 0` and `memory.oom.group = 1`. The charge counts the phase's anonymous memory, the page cache it faults in (reclaimable before OOM), **and the tmpfs pages it writes**. A phase that writes 6 GiB of build output therefore has about 10 GiB left for its processes. Exceeding the limit OOM-kills the whole phase, and this is recorded. |
 | `tasks` | 4096 | `pids.max`. This counts threads, not just processes: Go test binaries, `cargo` with parallel `rustc`, and Node/Bun worker threads all consume tasks. |
-| `storageBytes` | 20 GiB | The size of the dedicated tmpfs. It caps everything a run holds in its workspace and home **across phases**, because when a phase's cgroup is removed, its tmpfs charges move to the unlimited parent. Writes beyond the cap fail with `ENOSPC`. Runs are serial, and each run's directories are removed afterwards. |
+| `storageBytes` | 20 GiB | The total cap on one dedicated tmpfs, or the sum of `workspaceBytes` and `homeBytes` for split profiles. Split profiles put workspace and durable HOME on separate dedicated tmpfs mounts so a full candidate workspace cannot prevent durable state writes. Writes beyond either cap fail with `ENOSPC`. Runs are serial, and each run's directories are removed afterwards. |
 
 ### Why these values
 

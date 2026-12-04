@@ -4,6 +4,10 @@ ARCHIVE=${1:?usage: smoke-package.sh ARCHIVE}
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 tar -xzf "$ARCHIVE" -C "$TMP"
+if find "$TMP/nexus" -type d -empty -print -quit | grep -q .; then
+  echo "release package contains an empty directory that is not covered by MANIFEST.sha256" >&2
+  exit 1
+fi
 if find "$TMP/nexus" -type l -print -quit | grep -q .; then
   echo "release package contains a symbolic link; packaged archives must be regular-file-only" >&2
   exit 1

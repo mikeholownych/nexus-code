@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { uninstallManagedInstall } from "../src/uninstall.js";
+import { writeJournal, type UpgradeJournalEntry } from "../src/upgrade_journal.js";
 
 function fixture(): { root: string; home: string; install: string; workspace: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-uninstall-"));
@@ -137,7 +138,6 @@ test("uninstall refuses modified, extra, or escaping files before changing anyth
   for (const mutate of [
     (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "VERSION"), "tampered\n"),
     (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "unlisted.txt"), "extra\n"),
-    (f: ReturnType<typeof fixture>) => fs.mkdirSync(path.join(f.install, "empty-unlisted-directory")),
     (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(f.install, "MANIFEST.sha256"), `${"0".repeat(64)}  ../outside\n`),
     (f: ReturnType<typeof fixture>) => fs.writeFileSync(path.join(path.dirname(f.install), ".upgrade-journal.json"), "{broken\n"),
     (f: ReturnType<typeof fixture>) => fs.mkdirSync(path.join(path.dirname(f.install), ".tmp-upgrade-incomplete")),
@@ -167,6 +167,94 @@ test("uninstall rejects symlinks and a launcher that points outside the selected
     fs.symlinkSync(path.join(f.root, "outside"), path.join(path.dirname(path.dirname(path.dirname(f.install))), "bin", "nexus"));
     assert.throws(() => uninstallManagedInstall({ installRoot: f.install, home: f.home }), /different install/);
     assert.equal(fs.existsSync(f.install), true);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("uninstall permits empty directories left by optional package installs", () => {
+  const f = fixture();
+  try {
+    fs.mkdirSync(path.join(f.install, "lib", "cli", "node_modules", "@babel"), { recursive: true });
+    fs.mkdirSync(path.join(f.install, "lib", "cli", "node_modules", "@typescript"), { recursive: true });
+
+    const result = uninstallManagedInstall({ installRoot: f.install, home: f.home });
+
+    assert.equal(result.removedLauncher, true);
+    assert.equal(fs.existsSync(f.install), false);
+    assert.equal(fs.existsSync(path.join(f.home, ".nexus", "tasks", "task.json")), true);
+    assert.equal(fs.existsSync(path.join(f.home, ".config", "nexus", "config.env")), true);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("uninstall removes a valid terminal upgrade journal with the verified package trees", () => {
+  const f = fixture();
+  const old = addOlderInstall(f.install);
+  const prefix = path.dirname(path.dirname(path.dirname(f.install)));
+  const timestamp = new Date().toISOString();
+  const journal: UpgradeJournalEntry = {
+    formatVersion: 1,
+    id: "completed-upgrade",
+    state: "complete",
+    sourceVersion: "v1.2.0",
+    sourceInstallDir: old,
+    sourceSymlinkTarget: path.join(old, "bin", "nexus"),
+    targetVersion: "v1.2.1",
+    targetInstallDir: f.install,
+    prefix,
+    binPath: path.join(prefix, "bin", "nexus"),
+    startedAt: timestamp,
+    updatedAt: timestamp,
+  };
+  const journalPath = path.join(path.dirname(f.install), ".upgrade-journal.json");
+  try {
+    writeJournal(prefix, journal);
+
+    const result = uninstallManagedInstall({ installRoot: f.install, home: f.home });
+
+    assert.equal(result.removedLauncher, true);
+    assert.equal(fs.existsSync(f.install), false);
+    assert.equal(fs.existsSync(old), false);
+    assert.equal(fs.existsSync(journalPath), false);
+    assert.equal(fs.existsSync(path.dirname(f.install)), false);
+    assert.equal(fs.existsSync(path.join(f.home, ".config", "nexus", "config.env")), true);
+    assert.equal(fs.existsSync(path.join(f.home, ".nexus", "tasks", "task.json")), true);
+    assert.equal(fs.existsSync(path.join(f.workspace, "source.ts")), true);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("uninstall refuses a valid active upgrade journal before changing packages or launcher", () => {
+  const f = fixture();
+  const prefix = path.dirname(path.dirname(path.dirname(f.install)));
+  const timestamp = new Date().toISOString();
+  const journal: UpgradeJournalEntry = {
+    formatVersion: 1,
+    id: "active-upgrade",
+    state: "downloading",
+    sourceVersion: "v1.2.0",
+    sourceInstallDir: path.join(path.dirname(f.install), "v1.2.0"),
+    sourceSymlinkTarget: path.join(path.dirname(f.install), "v1.2.0", "bin", "nexus"),
+    targetVersion: "v1.2.1",
+    targetInstallDir: f.install,
+    prefix,
+    binPath: path.join(prefix, "bin", "nexus"),
+    startedAt: timestamp,
+    updatedAt: timestamp,
+  };
+  const journalPath = path.join(path.dirname(f.install), ".upgrade-journal.json");
+  const launcher = path.join(prefix, "bin", "nexus");
+  try {
+    writeJournal(prefix, journal);
+
+    assert.throws(() => uninstallManagedInstall({ installRoot: f.install, home: f.home }), /journal must be recovered/);
+    assert.equal(fs.existsSync(f.install), true);
+    assert.equal(fs.existsSync(launcher), true);
+    assert.equal(fs.existsSync(journalPath), true);
+    assert.equal(fs.existsSync(path.join(f.home, ".nexus", "tasks", "task.json")), true);
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
   }

@@ -159,8 +159,8 @@ function qualificationExceptions() {
     if (!line.startsWith("| REQ-")) continue;
     const cells = line.slice(1, -1).split("|").map((cell) => cell.trim());
     const [id, decision] = cells;
-    if (!/^REQ-[A-Z]+-\d+[a-z]?$/.test(id) || requiredRows.get(id)?.blocking !== true) {
-      problems.push("qualification exception map references unknown or non-blocking requirement " + id);
+    if (!/^REQ-[A-Z]+-\d+[a-z]?$/.test(id) || !requiredRows.has(id)) {
+      problems.push("qualification exception map references unknown or non-required requirement " + id);
       continue;
     }
     if (result.has(id)) {
@@ -280,8 +280,10 @@ if (qualificationMode && (!enforce || qualificationArg < 0 || artifactArg < 0 ||
         const evidence = qualifiedRequirements[id];
         if (!evidence) throw new Error(`missing qualification evidence for ${id}`);
         if (!Object.hasOwn(RANK, evidence.status) || RANK[evidence.status] < RANK.tested) throw new Error(`${id}: qualification status is below tested`);
-        if (row.blocking && rcQualificationOnly.has(id) && evidence.status !== "product-qualified") throw new Error(`${id}: exact-RC qualification requires product-qualified status`);
-        if (row.blocking && evidence.status !== "product-qualified") {
+        const qualificationOnly = rcQualificationOnly.has(id);
+        const hasQualificationException = rcQualificationExceptions.has(id);
+        if (row.blocking && qualificationOnly && evidence.status !== "product-qualified" && rcQualificationExceptions.get(id) !== evidence.qualificationNotApplicable?.decision) throw new Error(`${id}: exact-RC qualification requires product-qualified status or an approved requirement-specific exception`);
+        if ((row.blocking || (qualificationOnly && hasQualificationException)) && evidence.status !== "product-qualified") {
           const decision = evidence.qualificationNotApplicable?.decision;
           const approvedDecision = rcQualificationExceptions.get(id);
           const decisionExists = new RegExp(`^\\s*[-*]\\s*Qualification applicability:\\s*${id}\\s*=\\s*NOT REQUIRED\\b`, "m").test(decisionSection(decision));

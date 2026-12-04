@@ -16,6 +16,9 @@ export function listCliTestFiles(root = cli) {
     ...fs.readdirSync(path.join(root, "test")).filter((file) => file.endsWith(".test.ts")).sort().map((file) => path.join("test", file)),
     path.resolve(root, "../eval/dataset.test.mjs"),
     path.resolve(root, "../eval/package_runtime.test.mjs"),
+    path.resolve(root, "../eval/resources.test.mjs"),
+    path.resolve(root, "../eval/run_as_access.test.mjs"),
+    path.resolve(root, "../eval/t4_fixtures.test.mjs"),
   ];
 }
 

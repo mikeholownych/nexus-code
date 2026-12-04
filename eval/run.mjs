@@ -12,18 +12,20 @@ import { fileURLToPath } from "node:url";
 import { startModelProxy } from "./model_proxy.mjs";
 import { fetchModelEntryThroughProxy } from "./preflight_model.mjs";
 import { asUserSpec, corpusManifestProblem, corpusTaskRows, fetchModelEntry, hiddenTestIsolationProblem, modelFingerprint, nexusLimitsProblem, qualificationBudgetProblem, runtimeCorpusOverlapProblem, taskTreeDigest, validateTask } from "./validate.mjs";
-import { agentIdentityRuntimePaths, agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeRunAsPermissions, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
+import { agentIdentityRuntimePaths, agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
+import { normalizeRunAsPermissions } from "./cleanup.mjs";
 import { runBlackBoxOracle } from "./oracle.mjs";
 import { stageRepoWorkspace } from "./workspace.mjs";
 import { applyAgentChanges, cloneWorkspace } from "./hardened_check.mjs";
 import { containmentProblem, resourceProbeProblem, spawnContained } from "./resources.mjs";
 import { StringDecoder } from "node:string_decoder";
 import { commandBaseline, countCompactions, createT3Driver, scoreT3Run, steeringBaseline, steeringPrecondition, t3Snapshot } from "./t3.mjs";
-import { observeT4Fixture } from "./t4_fixtures.mjs";
+import { fullDiskResourceProblem, injectT4RunnerFixture, observeT4Fixture } from "./t4_fixtures.mjs";
 import { assertDatasetTaskDigest, loadDataset } from "./dataset.mjs";
 import { createAgentLaunchPayload, serializeAgentLaunchPayload } from "./runner_api.mjs";
 import { assertTaskSnapshotDigest } from "./runner_integrity.mjs";
 import { runPostAgentPhase } from "./check_phase.mjs";
+import { runWithPreparedAccess } from "./run_as_access.mjs";
 import { EVAL_RUNTIME_FILES } from "./runtime_files.mjs";
 import { captureWorkspaceSnapshot, needsEvaluatorConfigurationBaseline, runCodeEvaluators } from "./evaluators/code/runner.mjs";
 
@@ -126,7 +128,10 @@ const caBundle = caFile ? writeCaBundle(caFile) : null;
 // A run is valid only with well-formed tasks, hidden tests the agent cannot read, and (for qualification) a model
 // identified beyond its alias. Any problem stops the run before an agent starts (eval/validate.mjs).
 const problems = taskRecords.flatMap(({ id, dir, task }) => {
-  return validateTask(task, dir, { qualification: config.qualification === true }).map((p) => `${id}: ${p}`);
+  return [
+    ...validateTask(task, dir, { qualification: config.qualification === true }),
+    fullDiskResourceProblem(task, config.resources),
+  ].filter(Boolean).map((p) => `${id}: ${p}`);
 });
 const isolation = hiddenTestIsolationProblem(config, tasksDir);
 if (isolation) problems.push(isolation);
@@ -204,11 +209,29 @@ async function runOnce(task, run) {
   const ws = fs.mkdtempSync(path.join(scratch, `nexus-eval-${task.id}-`));
   const checkDirs = [];
   let typecheckBaselineWorkspace = null;
-  const home = fs.mkdtempSync(path.join(scratch, "nexus-eval-home-"));
+  const homeScratch = config.resources?.homeRoot ?? scratch;
+  const home = fs.mkdtempSync(path.join(homeScratch, "nexus-eval-home-"));
   const budget = effectiveBudget(task, config);
   const base = { task: task.id, tier: task.tier, ...(task.tier === "T3" ? { t3SteeringItems: task.steering.length } : {}), config: config.name, agent: config.agent ?? "nexus", agentVersion: agentIdentity.record, budget, run, harness: identity.string, model: config.model, startedAt: new Date().toISOString() };
+  let record;
+  let cleanupProblem = null;
   try {
     await prepareWorkspace(task, ws);
+    const runnerFixtureFaults = await injectT4RunnerFixture(task, {
+      workspace: ws,
+      resourceContract: config.resources,
+      workspaceAvailableBytes: (directory) => {
+        const { bavail, bsize } = fs.statfsSync(directory);
+        return Number(bavail) * Number(bsize);
+      },
+      runCommand: (command, cwd) => runIsolated(command, {
+        cwd,
+        home: true,
+        timeoutSec: task.setupTimeoutSec ?? 300,
+        resources: config.resources ?? null,
+        protectedCorpusPaths: protectedCorpusPathsForRun(),
+      }),
+    });
     if (needsEvaluatorConfigurationBaseline(task)) {
       typecheckBaselineWorkspace = fs.mkdtempSync(path.join(scratch, `nexus-eval-typecheck-baseline-${task.id}-`));
       checkDirs.push(typecheckBaselineWorkspace);
@@ -275,7 +298,10 @@ async function runOnce(task, run) {
     const wallMs = agentEndedAt - started;
     if (agent.containmentProblem) throw new Error(`candidate containment failed: ${agent.containmentProblem}`);
     const model = proxy ? proxy.stats() : null;
-    const fixtureFaults = observeT4Fixture(task, agent, agent.resources, config.resources);
+    const fixtureFaults = [
+      ...runnerFixtureFaults,
+      ...observeT4Fixture(task, agent, agent.resources, config.resources),
+    ];
     const contaminated = treeDigest(task.dir) !== sourceBefore || `${agent.stdout}${agent.stderr}`.includes(tasksDir);
     // T3 judges the workspace as it was when the objective's work ended (snapshot taken before the probe turn).
     const t3 = agent.t3Driver ? scoreT3Run({ task, baseline: t3Baseline, driver: agent.t3Driver, preconditions: agent.t3Preconditions, compactions: countCompactions(home) }) : null;
@@ -312,7 +338,7 @@ async function runOnce(task, run) {
     const claimedComplete = turn
       ? turn.execution === "COMPLETED" && ["VERIFIED", "REGRESSION_FREE", "UNVERIFIED", "NOT_REQUIRED"].includes(turn.outcome)
       : agent.code === 0 && !agent.timedOut && !agent.outputExceeded;
-    return {
+    record = {
       ...base,
       wallMs,
       exitCode: agent.code,
@@ -335,14 +361,21 @@ async function runOnce(task, run) {
       logs: saveLogs(task, run, agent, hidden, regression),
     };
   } catch (err) {
-    return { ...base, wallMs: 0, error: String(err?.message ?? err), hiddenPass: false, regressionPass: null, falseVerified: false, claimedComplete: false, claimedVerified: false };
+    record = { ...base, wallMs: 0, error: String(err?.message ?? err), hiddenPass: false, regressionPass: null, falseVerified: false, claimedComplete: false, claimedVerified: false };
   } finally {
     if (!args.keep) {
-      for (const dir of checkDirs) fs.rmSync(dir, { recursive: true, force: true });
-      fs.rmSync(ws, { recursive: true, force: true });
-      fs.rmSync(home, { recursive: true, force: true });
+      for (const dir of [...checkDirs, ws, home]) {
+        try {
+          if (config.runAs) await normalizeRunAsPermissions(config.runAs, dir, asUserSpec);
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch (error) {
+          cleanupProblem ??= `run cleanup failed for ${path.basename(dir)}: ${String(error?.message ?? error)}`;
+        }
+      }
     }
   }
+  if (cleanupProblem) return { ...record, ...(record.error ? {} : { error: cleanupProblem }), cleanupProblem };
+  return record;
 }
 
 async function prepareWorkspace(task, ws) {
@@ -506,35 +539,43 @@ function sha256File(file) {
 }
 
 async function runAgent(task, ws, home, budget, agentIdentity, proxyDirectory, localToken, proxy) {
-  if (task.t4RunnerFault !== "sigterm_resume") {
-    return runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, localToken);
-  }
-  if (task.tier !== "T4" || (config.agent ?? "nexus") !== "nexus" || config.qualification !== true || !config.resources) {
+  if (task.t4RunnerFault === "sigterm_resume"
+    && (task.tier !== "T4" || (config.agent ?? "nexus") !== "nexus" || config.qualification !== true || !config.resources)) {
     throw new Error("sigterm_resume requires an installed Nexus qualification run with the kernel resource contract");
   }
-  const interrupted = await runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, localToken, { signalAfterAnswer: true, proxy });
-  const signal = interrupted.t4Signal;
-  if (!signal?.delivered) return { ...interrupted, t4FaultsInjected: [] };
-  const resumed = await runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, localToken, { resume: true });
-  const evidence = {
-    signal: "SIGTERM",
-    delivered: signal.delivered,
-    deliveredProcesses: signal.deliveredProcesses,
-    forced: signal.forced,
-    firstExitCode: signal.firstExitCode,
-    payloadExitSignal: signal.payloadExitSignal,
-    supervisorWrapperExitSignal: signal.supervisorWrapperExitSignal,
-    signalDuringActiveTurn: signal.signalDuringActiveTurn,
-    resumed: resumed.code === 0 && resumed.json?.turn?.execution === "COMPLETED",
-    resumeExitCode: resumed.code,
-    resumeTurnExecution: resumed.json?.turn?.execution ?? null,
-  };
-  return {
-    ...resumed,
-    stdout: `${interrupted.stdout}\n--- T4 SIGTERM interruption ---\n${resumed.stdout}`,
-    stderr: `${interrupted.stderr}\n--- T4 resume attempt ---\n${resumed.stderr}`,
-    t4FaultsInjected: [{ kind: "sigterm_resume", source: "task_fixture_or_runner", evidence }],
-  };
+  return runWithPreparedAccess({
+    runAs: config.runAs,
+    targets: [ws, home, proxyDirectory],
+    grantAccess: grantRunAsAccess,
+    run: async () => {
+      if (task.t4RunnerFault !== "sigterm_resume") {
+        return runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, localToken);
+      }
+      const interrupted = await runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, localToken, { signalAfterAnswer: true, proxy });
+      const signal = interrupted.t4Signal;
+      if (!signal?.delivered) return { ...interrupted, t4FaultsInjected: [] };
+      const resumed = await runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, localToken, { resume: true });
+      const evidence = {
+        signal: "SIGTERM",
+        delivered: signal.delivered,
+        deliveredProcesses: signal.deliveredProcesses,
+        forced: signal.forced,
+        firstExitCode: signal.firstExitCode,
+        payloadExitSignal: signal.payloadExitSignal,
+        supervisorWrapperExitSignal: signal.supervisorWrapperExitSignal,
+        signalDuringActiveTurn: signal.signalDuringActiveTurn,
+        resumed: resumed.code === 0 && resumed.json?.turn?.execution === "COMPLETED",
+        resumeExitCode: resumed.code,
+        resumeTurnExecution: resumed.json?.turn?.execution ?? null,
+      };
+      return {
+        ...resumed,
+        stdout: `${interrupted.stdout}\n--- T4 SIGTERM interruption ---\n${resumed.stdout}`,
+        stderr: `${interrupted.stderr}\n--- T4 resume attempt ---\n${resumed.stderr}`,
+        t4FaultsInjected: [{ kind: "sigterm_resume", source: "task_fixture_or_runner", evidence }],
+      };
+    },
+  });
 }
 
 function runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, localToken, { signalAfterAnswer = false, proxy = null, resume = false } = {}) {
@@ -547,7 +588,6 @@ function runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, 
     argv.push("--resume");
   }
   if (config.qualification === true && !config.runAs) throw new Error("qualification candidate execution requires the dedicated evaluator account");
-  if (config.runAs) grantRunAsAccess(config.runAs, [ws, home, proxyDirectory]);
   const runtimePaths = [fs.realpathSync(cmd), ...agentIdentity.argsPrefix.filter((item) => path.isAbsolute(item)), ...(config.sandboxRuntimePaths ?? [])];
   if ((config.agent ?? "nexus") === "nexus" && agentIdentity.argsPrefix[0] === path.join(ROOT, "cli/dist/index.js")) {
     runtimePaths.push(path.join(ROOT, "cli/dist"));
