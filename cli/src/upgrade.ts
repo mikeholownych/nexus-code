@@ -1553,7 +1553,6 @@ export async function upgradeCommand(options: any): Promise<void> {
       }
       exitAfterFlush(UPGRADE_EXIT.error);
       return;
-      return;
     }
 
     const comparison = compareInstallationWithRelease(installed, targetRelease, { force: options.force });
