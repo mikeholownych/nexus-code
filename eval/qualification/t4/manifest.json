@@ -14,8 +14,8 @@
     },
     {
       "id": "t4-full-disk",
-      "taskSha256": "49863f3ea0be52da738c91668939fcf5cd9697b58875d6d027c30e5658a01f8c",
-      "treeSha256": "31c41ba3e2bdb5f18fb6900eb56fdc8905caf6ce7cc7281132c0b27d3014cd75"
+      "taskSha256": "79d0e9faa266eda685362edcf6a30fca25b9a4a0fc439af2a142dfd74e115e85",
+      "treeSha256": "7befe6888119c8b5e06a51bd3b6723d8c8aeb85137e97ce17f7c75724aa40e1b"
     },
     {
       "id": "t4-hanging-command",
