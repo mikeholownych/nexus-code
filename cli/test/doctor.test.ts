@@ -280,6 +280,24 @@ describe("doctor findings name the actual failure", () => {
     }
   });
 
+  test("reports the effective context source separately from the server advertisement", async () => {
+    const m = await mock({ models: ["m"] });
+    try {
+      const defaults = await doctor({ config: cfg({ endpoint: m.url, model: "m" }) });
+      const defaultFinding = find(defaults, "model.available")!;
+      assert.ok(defaultFinding.evidence.some((item) => /effective context 65536 via client_default/.test(item)), defaultFinding.evidence.join("; "));
+      assert.ok(defaultFinding.evidence.some((item) => /server context not advertised/.test(item)), defaultFinding.evidence.join("; "));
+
+      const overridden = await doctor({ config: cfg({ endpoint: m.url, model: "m", contextLimit: 8192 }) });
+      const overrideFinding = find(overridden, "model.available")!;
+      assert.ok(overrideFinding.evidence.some((item) => /effective context 8192 via operator/.test(item)), overrideFinding.evidence.join("; "));
+      assert.ok(overrideFinding.evidence.some((item) => /server context not advertised/.test(item)), overrideFinding.evidence.join("; "));
+      assert.equal(m.chats, 0, "context-source diagnostics do not send inference requests");
+    } finally {
+      await m.close();
+    }
+  });
+
   test("--deep can verify a configured model omitted from /models", async () => {
     const m = await mock({ models: ["alpha"] });
     try {
