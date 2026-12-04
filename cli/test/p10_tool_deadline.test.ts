@@ -36,7 +36,8 @@ async function waitForProcessExit(pid: number): Promise<boolean> {
       }
       await new Promise((resolve) => setTimeout(resolve, 25));
     } catch (err: any) {
-      if (err?.code === "ESRCH") return true;
+      // The process may exit after kill(pid, 0) succeeds but before Linux opens /proc/<pid>/stat.
+      if (err?.code === "ESRCH" || err?.code === "ENOENT") return true;
       throw err;
     }
   }
