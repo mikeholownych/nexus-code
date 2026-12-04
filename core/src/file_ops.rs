@@ -62,7 +62,10 @@ pub struct EditFileResult {
 
 /// Verifies that an open file descriptor's target actually resides within the authorized workspace jail.
 /// Implements Option C of DEC-01 (Descriptor-Level Verification).
-pub fn verify_descriptor_confinement<F: AsRawFd>(file: &F, base_canon: &Path) -> Result<(), String> {
+pub fn verify_descriptor_confinement<F: AsRawFd>(
+    file: &F,
+    base_canon: &Path,
+) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let fd = file.as_raw_fd();
@@ -104,7 +107,11 @@ static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// - On any failure the temporary file is removed.
 ///
 /// Ownership, ACLs and extended attributes of an existing file are not carried over to the new inode.
-pub fn write_file_atomically(target: &Path, content: &[u8], base_canon: &Path) -> Result<(), String> {
+pub fn write_file_atomically(
+    target: &Path,
+    content: &[u8],
+    base_canon: &Path,
+) -> Result<(), String> {
     let effective_target = if target.is_symlink() {
         let canon = target.canonicalize().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -125,23 +132,38 @@ pub fn write_file_atomically(target: &Path, content: &[u8], base_canon: &Path) -
         // The nearest existing ancestor must be inside the workspace before anything is created under it.
         let mut existing = parent;
         while !existing.exists() {
-            existing = existing.parent().ok_or_else(|| format!("Invalid parent directory: {}", parent.display()))?;
+            existing = existing
+                .parent()
+                .ok_or_else(|| format!("Invalid parent directory: {}", parent.display()))?;
         }
-        let existing_canon = existing.canonicalize().map_err(|e| format!("Invalid parent directory: {e}"))?;
+        let existing_canon = existing
+            .canonicalize()
+            .map_err(|e| format!("Invalid parent directory: {e}"))?;
         if !existing_canon.starts_with(base_canon) {
-            return Err(format!("Security Violation: Parent directory escapes workspace jail: {}", parent.display()));
+            return Err(format!(
+                "Security Violation: Parent directory escapes workspace jail: {}",
+                parent.display()
+            ));
         }
         fs::create_dir_all(parent).map_err(|e| format!("Failed to create directories: {e}"))?;
-        let parent_canon = parent.canonicalize().map_err(|e| format!("Invalid parent directory: {e}"))?;
+        let parent_canon = parent
+            .canonicalize()
+            .map_err(|e| format!("Invalid parent directory: {e}"))?;
         if !parent_canon.starts_with(base_canon) {
-            return Err(format!("Security Violation: Parent directory escapes workspace jail: {}", parent.display()));
+            return Err(format!(
+                "Security Violation: Parent directory escapes workspace jail: {}",
+                parent.display()
+            ));
         }
     }
 
     let existing = effective_target.metadata().ok();
     if let Some(meta) = &existing {
         if meta.permissions().readonly() {
-            return Err(format!("Permission denied: {} is read-only", effective_target.display()));
+            return Err(format!(
+                "Permission denied: {} is read-only",
+                effective_target.display()
+            ));
         }
         #[cfg(unix)]
         {
@@ -153,19 +175,28 @@ pub fn write_file_atomically(target: &Path, content: &[u8], base_canon: &Path) -
                     .open(&effective_target)
                     .map_err(|e| format!("Failed to open file: {e}"))?;
                 verify_descriptor_confinement(&file, base_canon)?;
-                file.write_all(content).map_err(|e| format!("Failed to write file: {e}"))?;
-                return file.sync_all().map_err(|e| format!("Failed to sync file: {e}"));
+                file.write_all(content)
+                    .map_err(|e| format!("Failed to write file: {e}"))?;
+                return file
+                    .sync_all()
+                    .map_err(|e| format!("Failed to sync file: {e}"));
             }
         }
     }
 
     let temp_name = format!(
         ".{}.tmp_atomic.{}.{}",
-        effective_target.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        effective_target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file"),
         std::process::id(),
         ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    let temp_path = effective_target.parent().unwrap_or_else(|| Path::new(".")).join(temp_name);
+    let temp_path = effective_target
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(temp_name);
 
     let written = (|| -> Result<(), String> {
         let mut options = std::fs::OpenOptions::new();
@@ -178,14 +209,22 @@ pub fn write_file_atomically(target: &Path, content: &[u8], base_canon: &Path) -
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(if existing.is_some() { 0o600 } else { 0o666 });
         }
-        let mut temp_file = options.open(&temp_path).map_err(|e| format!("Failed to open temp file: {e}"))?;
+        let mut temp_file = options
+            .open(&temp_path)
+            .map_err(|e| format!("Failed to open temp file: {e}"))?;
         verify_descriptor_confinement(&temp_file, base_canon)?;
-        temp_file.write_all(content).map_err(|e| format!("Failed to write to temp file: {e}"))?;
-        temp_file.sync_all().map_err(|e| format!("Failed to sync temp file: {e}"))?;
+        temp_file
+            .write_all(content)
+            .map_err(|e| format!("Failed to write to temp file: {e}"))?;
+        temp_file
+            .sync_all()
+            .map_err(|e| format!("Failed to sync temp file: {e}"))?;
         if let Some(meta) = &existing {
-            fs::set_permissions(&temp_path, meta.permissions()).map_err(|e| format!("Failed to set permissions: {e}"))?;
+            fs::set_permissions(&temp_path, meta.permissions())
+                .map_err(|e| format!("Failed to set permissions: {e}"))?;
         }
-        fs::rename(&temp_path, &effective_target).map_err(|e| format!("Security Violation: Failed to commit write: {e}"))?;
+        fs::rename(&temp_path, &effective_target)
+            .map_err(|e| format!("Security Violation: Failed to commit write: {e}"))?;
         // Fsync parent directory after rename (REQ-PER-107, Task 10)
         if let Some(parent) = effective_target.parent() {
             if let Ok(dir) = std::fs::File::open(parent) {
@@ -216,7 +255,9 @@ fn is_binary_file(path: &Path) -> io::Result<bool> {
 }
 
 pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, String> {
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
     if !target.exists() {
         return Err(format!("File does not exist: {}", args.path));
@@ -228,7 +269,9 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
     let mut file = File::open(&target).map_err(|e| format!("Failed to open file: {e}"))?;
     verify_descriptor_confinement(&file, &base_canon)?;
 
-    let file_meta = file.metadata().map_err(|e| format!("Failed to get metadata: {e}"))?;
+    let file_meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to get metadata: {e}"))?;
     let file_size = file_meta.len() as usize;
 
     if file_size > MAX_READ_BYTES && args.offset.is_none() && args.length.is_none() {
@@ -239,7 +282,10 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
     }
 
     if is_binary_file_descriptor(&file).unwrap_or(false) {
-        return Err(format!("File is binary, cannot display as text: {}", args.path));
+        return Err(format!(
+            "File is binary, cannot display as text: {}",
+            args.path
+        ));
     }
 
     if args.offset.is_some() || args.length.is_some() {
@@ -283,7 +329,9 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
             let end = args.end_line.unwrap_or(total).min(total);
 
             if start > total && total > 0 {
-                return Err(format!("start_line ({start}) exceeds total lines ({total})"));
+                return Err(format!(
+                    "start_line ({start}) exceeds total lines ({total})"
+                ));
             }
 
             let mut numbered_content = String::new();
@@ -296,14 +344,18 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
             (total, start, end, numbered_content)
         } else {
             let reader = BufReader::new(file);
-            let all_lines: Vec<String> = reader.lines().collect::<Result<_, _>>()
+            let all_lines: Vec<String> = reader
+                .lines()
+                .collect::<Result<_, _>>()
                 .map_err(|e| format!("Failed to read lines: {e}"))?;
             let total = all_lines.len();
             let start = args.start_line.unwrap_or(1).max(1);
             let end = args.end_line.unwrap_or(total).min(total);
 
             if start > total && total > 0 {
-                return Err(format!("start_line ({start}) exceeds total lines ({total})"));
+                return Err(format!(
+                    "start_line ({start}) exceeds total lines ({total})"
+                ));
             }
 
             let mut numbered_content = String::new();
@@ -329,7 +381,9 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
 }
 
 pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResult, String> {
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
 
     let was_existing = target.exists();
@@ -363,7 +417,11 @@ pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResul
     Ok(WriteFileResult {
         path: args.path,
         bytes_written: args.content.len(),
-        status: if was_existing { "overwritten".into() } else { "created".into() },
+        status: if was_existing {
+            "overwritten".into()
+        } else {
+            "created".into()
+        },
     })
 }
 
@@ -388,7 +446,8 @@ fn indentation_only_match(original: &str, old_content: &str) -> Option<(usize, S
     }
     // Candidate starts come from the occurrences of the snippet line that is rarest in the file, so a file of
     // many repeated lines does not cost windows times snippet lines.
-    let mut positions: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    let mut positions: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
     for (i, l) in orig_lines.iter().enumerate() {
         positions.entry(l.trim()).or_default().push(i);
     }
@@ -401,10 +460,23 @@ fn indentation_only_match(original: &str, old_content: &str) -> Option<(usize, S
         .iter()
         .filter_map(|&p| p.checked_sub(anchor))
         .filter(|&i| i + window.len() <= orig_lines.len())
-        .filter(|&i| window.iter().enumerate().all(|(k, l)| orig_lines[i + k].trim() == l.trim()))
+        .filter(|&i| {
+            window
+                .iter()
+                .enumerate()
+                .all(|(k, l)| orig_lines[i + k].trim() == l.trim())
+        })
         .collect();
     match matches.as_slice() {
-        [i] => Some((i + 1, orig_lines[*i..*i + window.len()].iter().take(20).copied().collect::<Vec<_>>().join("\n"))),
+        [i] => Some((
+            i + 1,
+            orig_lines[*i..*i + window.len()]
+                .iter()
+                .take(20)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )),
         _ => None,
     }
 }
@@ -424,13 +496,38 @@ const FEEDBACK_MAX_OCCURRENCES: usize = 50;
 /// the message goes into the model context. The CLI refuses protected paths before it calls the core; this is the
 /// core's own second check.
 fn secret_like_path(path: &str) -> bool {
-    path.replace('\\', "/").to_lowercase().split('/').any(|seg| {
-        seg.starts_with(".env")
-            || [".pem", ".key", ".p12", ".pfx", ".keystore", ".netrc", ".npmrc", ".pgpass", ".htpasswd"].iter().any(|e| seg.ends_with(e))
-            || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "secret", "credential", "token", "password", ".git-credentials"]
+    path.replace('\\', "/")
+        .to_lowercase()
+        .split('/')
+        .any(|seg| {
+            seg.starts_with(".env")
+                || [
+                    ".pem",
+                    ".key",
+                    ".p12",
+                    ".pfx",
+                    ".keystore",
+                    ".netrc",
+                    ".npmrc",
+                    ".pgpass",
+                    ".htpasswd",
+                ]
+                .iter()
+                .any(|e| seg.ends_with(e))
+                || [
+                    "id_rsa",
+                    "id_dsa",
+                    "id_ecdsa",
+                    "id_ed25519",
+                    "secret",
+                    "credential",
+                    "token",
+                    "password",
+                    ".git-credentials",
+                ]
                 .iter()
                 .any(|k| seg.contains(k))
-    })
+        })
 }
 
 /// File lines as labelled, bounded feedback: untrusted data, never instructions.
@@ -456,7 +553,10 @@ fn untrusted_lines_block(first_line: usize, lines: &[&str]) -> String {
 }
 
 fn is_elision_line(line: &str) -> bool {
-    let t = line.trim().trim_start_matches(['/', '#', '*', '-', ';']).trim();
+    let t = line
+        .trim()
+        .trim_start_matches(['/', '#', '*', '-', ';'])
+        .trim();
     t == "..." || t == "\u{2026}" || t == "[...]" || t == "(...)"
 }
 
@@ -490,7 +590,10 @@ fn closest_lines_feedback(path: &str, original: &str, old_content: &str) -> Opti
     let mut by_text: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
     for (i, l) in orig_lines.iter().enumerate() {
         let t = l.trim();
-        if counts.get(t).is_some_and(|&c| c <= FEEDBACK_MAX_OCCURRENCES) {
+        if counts
+            .get(t)
+            .is_some_and(|&c| c <= FEEDBACK_MAX_OCCURRENCES)
+        {
             by_text.entry(t).or_default().push(i);
         }
     }
@@ -504,10 +607,17 @@ fn closest_lines_feedback(path: &str, original: &str, old_content: &str) -> Opti
             }
         }
     }
-    let mut start = votes.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(s, _)| *s);
+    let mut start = votes
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0)))
+        .map(|(s, _)| *s);
     if start.is_none() {
         // No shared line at all: the best fuzzy match of the snippet's first line, over a bounded scan.
-        let probe: String = old_lines[0].trim().chars().take(FEEDBACK_MAX_LINE_CHARS).collect();
+        let probe: String = old_lines[0]
+            .trim()
+            .chars()
+            .take(FEEDBACK_MAX_LINE_CHARS)
+            .collect();
         let (mut best, mut best_i) = (0.0f32, 0usize);
         for (i, l) in orig_lines.iter().enumerate().take(FEEDBACK_MAX_FUZZY_SCAN) {
             let cand: String = l.trim().chars().take(FEEDBACK_MAX_LINE_CHARS).collect();
@@ -524,13 +634,24 @@ fn closest_lines_feedback(path: &str, original: &str, old_content: &str) -> Opti
     let end = (start + n).min(orig_lines.len());
     let window = &orig_lines[start..end];
     // Show from just before the first line that differs, so a long snippet's cap does not hide the mismatch.
-    let shown_from = old_lines.iter().zip(window.iter()).position(|(a, b)| a.trim() != b.trim()).map_or(0, |k| k.saturating_sub(1));
+    let shown_from = old_lines
+        .iter()
+        .zip(window.iter())
+        .position(|(a, b)| a.trim() != b.trim())
+        .map_or(0, |k| k.saturating_sub(1));
     let mut out = String::from("Closest lines in the file:\n");
-    out.push_str(&untrusted_lines_block(start + shown_from + 1, &window[shown_from..]));
+    out.push_str(&untrusted_lines_block(
+        start + shown_from + 1,
+        &window[shown_from..],
+    ));
     if old_lines.iter().any(|l| is_elision_line(l)) {
         out.push_str("Hint: the snippet contains an elision marker (\"...\"); old_content must be the exact literal text, with no lines left out.\n");
     }
-    if old_lines.iter().zip(window.iter()).any(|(a, b)| a != b && a.trim() == b.trim()) {
+    if old_lines
+        .iter()
+        .zip(window.iter())
+        .any(|(a, b)| a != b && a.trim() == b.trim())
+    {
         out.push_str("Hint: some lines differ only in leading whitespace (indentation or tabs versus spaces); copy the file's exact whitespace.\n");
     }
     Some(out)
@@ -546,7 +667,11 @@ fn replace_occurrences(
     path: &str,
     accept: impl Fn(usize, usize) -> bool,
 ) -> Result<Option<(String, usize)>, String> {
-    let positions: Vec<usize> = hay.match_indices(old).map(|(i, _)| i).filter(|&i| accept(i, i + old.len())).collect();
+    let positions: Vec<usize> = hay
+        .match_indices(old)
+        .map(|(i, _)| i)
+        .filter(|&i| accept(i, i + old.len()))
+        .collect();
     if positions.is_empty() {
         return Ok(None);
     }
@@ -560,17 +685,30 @@ fn replace_occurrences(
             let lines: Vec<String> = positions
                 .iter()
                 .take(5)
-                .map(|&i| format!("line {}: {}", hay[..i].matches('\n').count() + 1, hay[i..].lines().next().unwrap_or("")))
+                .map(|&i| {
+                    format!(
+                        "line {}: {}",
+                        hay[..i].matches('\n').count() + 1,
+                        hay[i..].lines().next().unwrap_or("")
+                    )
+                })
                 .collect();
             let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
             msg.push('\n');
-            msg.push_str(&untrusted_lines_block(1, &refs).replacen(", starting at line 1:", ", occurrences:", 1));
+            msg.push_str(&untrusted_lines_block(1, &refs).replacen(
+                ", starting at line 1:",
+                ", occurrences:",
+                1,
+            ));
         }
         return Err(msg);
     }
     let mut out = String::with_capacity(hay.len());
     let mut last = 0;
-    for &i in positions.iter().take(if replace_all { usize::MAX } else { 1 }) {
+    for &i in positions
+        .iter()
+        .take(if replace_all { usize::MAX } else { 1 })
+    {
         out.push_str(&hay[last..i]);
         out.push_str(new);
         last = i + old.len();
@@ -583,7 +721,10 @@ fn replace_occurrences(
 /// Verifies that braces {}, brackets [], and parentheses () are balanced and properly closed,
 /// taking into account comments, quotes, template literals, and language nuances.
 pub fn validate_syntax_delimiters(content: &str, ext: &str) -> Result<(), String> {
-    if !matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "c" | "cpp" | "go" | "java") {
+    if !matches!(
+        ext,
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "c" | "cpp" | "go" | "java"
+    ) {
         return Ok(());
     }
 
@@ -723,45 +864,45 @@ pub fn validate_syntax_delimiters(content: &str, ext: &str) -> Result<(), String
             '{' | '(' | '[' => {
                 stack.push((ch, line, col));
             }
-            '}' => {
-                match stack.pop() {
-                    Some(('{', _, _)) => {}
-                    Some((open_ch, open_line, open_col)) => {
-                        return Err(format!(
-                            "Mismatched delimiter: closing '}}' at line {line}:{col} does not match '{open_ch}' opened at line {open_line}:{open_col}"
-                        ));
-                    }
-                    None => {
-                        return Err(format!("Unmatched closing delimiter '}}' at line {line}:{col}"));
-                    }
+            '}' => match stack.pop() {
+                Some(('{', _, _)) => {}
+                Some((open_ch, open_line, open_col)) => {
+                    return Err(format!(
+                        "Mismatched delimiter: closing '}}' at line {line}:{col} does not match '{open_ch}' opened at line {open_line}:{open_col}"
+                    ));
                 }
-            }
-            ')' => {
-                match stack.pop() {
-                    Some(('(', _, _)) => {}
-                    Some((open_ch, open_line, open_col)) => {
-                        return Err(format!(
-                            "Mismatched delimiter: closing ')' at line {line}:{col} does not match '{open_ch}' opened at line {open_line}:{open_col}"
-                        ));
-                    }
-                    None => {
-                        return Err(format!("Unmatched closing delimiter ')' at line {line}:{col}"));
-                    }
+                None => {
+                    return Err(format!(
+                        "Unmatched closing delimiter '}}' at line {line}:{col}"
+                    ));
                 }
-            }
-            ']' => {
-                match stack.pop() {
-                    Some(('[', _, _)) => {}
-                    Some((open_ch, open_line, open_col)) => {
-                        return Err(format!(
-                            "Mismatched delimiter: closing ']' at line {line}:{col} does not match '{open_ch}' opened at line {open_line}:{open_col}"
-                        ));
-                    }
-                    None => {
-                        return Err(format!("Unmatched closing delimiter ']' at line {line}:{col}"));
-                    }
+            },
+            ')' => match stack.pop() {
+                Some(('(', _, _)) => {}
+                Some((open_ch, open_line, open_col)) => {
+                    return Err(format!(
+                        "Mismatched delimiter: closing ')' at line {line}:{col} does not match '{open_ch}' opened at line {open_line}:{open_col}"
+                    ));
                 }
-            }
+                None => {
+                    return Err(format!(
+                        "Unmatched closing delimiter ')' at line {line}:{col}"
+                    ));
+                }
+            },
+            ']' => match stack.pop() {
+                Some(('[', _, _)) => {}
+                Some((open_ch, open_line, open_col)) => {
+                    return Err(format!(
+                        "Mismatched delimiter: closing ']' at line {line}:{col} does not match '{open_ch}' opened at line {open_line}:{open_col}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "Unmatched closing delimiter ']' at line {line}:{col}"
+                    ));
+                }
+            },
             _ => {}
         }
 
@@ -778,7 +919,9 @@ pub fn validate_syntax_delimiters(content: &str, ext: &str) -> Result<(), String
 }
 
 pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, String> {
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
     if !target.exists() {
         return Err(format!("File does not exist: {}", args.path));
@@ -789,7 +932,10 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
         verify_descriptor_confinement(&file, &base_canon)?;
         // Editing needs the whole file in memory. Refuse the sizes the read tool would not load whole, and cap the
         // read so a file that grows after the check cannot allocate without bound.
-        let size = file.metadata().map_err(|e| format!("Failed to get metadata: {e}"))?.len();
+        let size = file
+            .metadata()
+            .map_err(|e| format!("Failed to get metadata: {e}"))?
+            .len();
         if size > MAX_READ_BYTES as u64 {
             return Err(format!(
                 "File is too large to edit safely: {size} bytes exceeds the 8 MB limit ({MAX_READ_BYTES} bytes)"
@@ -797,7 +943,9 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
         }
         let mut reader = BufReader::new(file).take(MAX_READ_BYTES as u64 + 1);
         let mut content = String::new();
-        reader.read_to_string(&mut content).map_err(|e| format!("Failed to read file: {e}"))?;
+        reader
+            .read_to_string(&mut content)
+            .map_err(|e| format!("Failed to read file: {e}"))?;
         if content.len() > MAX_READ_BYTES {
             return Err(format!(
                 "File is too large to edit safely: it grew beyond the 8 MB limit ({MAX_READ_BYTES} bytes)"
@@ -809,24 +957,52 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
     let replace_all = args.replace_all.unwrap_or(false);
     // A file that uses CRLF throughout gets CRLF in the text the model sends; a file with mixed endings is matched
     // exactly as it is, and none of its other lines is rewritten.
-    let crlf_file = raw_original.contains("\r\n") && !raw_original.replace("\r\n", "").contains('\n');
-    let to_file_eol = |text: &str| if crlf_file { normalize_newlines(text).replace('\n', "\r\n") } else { text.to_string() };
+    let crlf_file =
+        raw_original.contains("\r\n") && !raw_original.replace("\r\n", "").contains('\n');
+    let to_file_eol = |text: &str| {
+        if crlf_file {
+            normalize_newlines(text).replace('\n', "\r\n")
+        } else {
+            text.to_string()
+        }
+    };
     let anywhere = |_: usize, _: usize| true;
 
-    let exact = replace_occurrences(&raw_original, &args.old_content, &to_file_eol(&args.new_content), replace_all, &args.path, anywhere)?;
+    let exact = replace_occurrences(
+        &raw_original,
+        &args.old_content,
+        &to_file_eol(&args.new_content),
+        replace_all,
+        &args.path,
+        anywhere,
+    )?;
     let eol = if exact.is_none() && crlf_file {
-        replace_occurrences(&raw_original, &to_file_eol(&args.old_content), &to_file_eol(&args.new_content), replace_all, &args.path, anywhere)?
+        replace_occurrences(
+            &raw_original,
+            &to_file_eol(&args.old_content),
+            &to_file_eol(&args.new_content),
+            replace_all,
+            &args.path,
+            anywhere,
+        )?
     } else {
         None
     };
     // Leading and trailing blank lines around the snippet (a common local-model artifact) are ignored, but what
     // remains must match whole lines: it starts at a line start and ends at a line end.
     let whole_lines = if exact.is_none() && eol.is_none() {
-        let hay = if crlf_file { normalize_newlines(&raw_original) } else { raw_original.clone() };
+        let hay = if crlf_file {
+            normalize_newlines(&raw_original)
+        } else {
+            raw_original.clone()
+        };
         let strip = |text: &str| -> String {
             let text = normalize_newlines(text);
             let lines: Vec<&str> = text.lines().collect();
-            match (lines.iter().position(|l| !l.trim().is_empty()), lines.iter().rposition(|l| !l.trim().is_empty())) {
+            match (
+                lines.iter().position(|l| !l.trim().is_empty()),
+                lines.iter().rposition(|l| !l.trim().is_empty()),
+            ) {
                 (Some(a), Some(b)) => lines[a..=b].join("\n").trim_end().to_string(),
                 _ => String::new(),
             }
@@ -838,9 +1014,25 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
         } else {
             let bytes = hay.as_bytes();
             let at_line_start = |i: usize| i == 0 || bytes[i - 1] == b'\n';
-            let at_line_end = |j: usize| hay[j..].chars().take_while(|c| *c != '\n').all(|c| c == ' ' || c == '\t' || c == '\r');
-            replace_occurrences(&hay, &old, &new, replace_all, &args.path, |i, j| at_line_start(i) && at_line_end(j))?
-                .map(|(text, n)| (if crlf_file { text.replace('\n', "\r\n") } else { text }, n))
+            let at_line_end = |j: usize| {
+                hay[j..]
+                    .chars()
+                    .take_while(|c| *c != '\n')
+                    .all(|c| c == ' ' || c == '\t' || c == '\r')
+            };
+            replace_occurrences(&hay, &old, &new, replace_all, &args.path, |i, j| {
+                at_line_start(i) && at_line_end(j)
+            })?
+            .map(|(text, n)| {
+                (
+                    if crlf_file {
+                        text.replace('\n', "\r\n")
+                    } else {
+                        text
+                    },
+                    n,
+                )
+            })
         }
     } else {
         None
@@ -848,17 +1040,23 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
     let (new_file_content, count) = match exact.or(eol).or(whole_lines) {
         Some(found) => found,
         None => {
-            return Err(match indentation_only_match(&raw_original, &args.old_content).filter(|_| !secret_like_path(&args.path)) {
-                Some((line, actual)) => format!(
-                    "No exact match in {}: the snippet matches line {line} only if indentation is ignored. Retry with the file's exact text:\n{actual}",
-                    args.path
-                ),
-                None => format!(
-                    "Could not find exact text match in {}. Ensure the snippet matches the existing file contents.{}",
-                    args.path,
-                    closest_lines_feedback(&args.path, &raw_original, &args.old_content).map(|f| format!("\n{f}")).unwrap_or_default()
-                ),
-            });
+            return Err(
+                match indentation_only_match(&raw_original, &args.old_content)
+                    .filter(|_| !secret_like_path(&args.path))
+                {
+                    Some((line, actual)) => format!(
+                        "No exact match in {}: the snippet matches line {line} only if indentation is ignored. Retry with the file's exact text:\n{actual}",
+                        args.path
+                    ),
+                    None => format!(
+                        "Could not find exact text match in {}. Ensure the snippet matches the existing file contents.{}",
+                        args.path,
+                        closest_lines_feedback(&args.path, &raw_original, &args.old_content)
+                            .map(|f| format!("\n{f}"))
+                            .unwrap_or_default()
+                    ),
+                },
+            );
         }
     };
 
@@ -915,26 +1113,43 @@ pub struct DeleteFileResult {
 }
 
 pub fn delete_file(args: DeleteFileArgs, base_dir: &Path) -> Result<DeleteFileResult, String> {
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
     if !target.exists() {
         return Err(format!("Path does not exist: {}", args.path));
     }
-    let canon = target.canonicalize().map_err(|e| format!("Invalid target: {e}"))?;
+    let canon = target
+        .canonicalize()
+        .map_err(|e| format!("Invalid target: {e}"))?;
     if !canon.starts_with(&base_canon) {
-        return Err(format!("Security Violation: Path escapes workspace jail: {}", args.path));
+        return Err(format!(
+            "Security Violation: Path escapes workspace jail: {}",
+            args.path
+        ));
     }
     if canon == base_canon {
         return Err("Security Violation: Cannot delete workspace root directory".into());
     }
     // Nothing in the repository's own data: `.git` or anything under it (objects, HEAD, refs).
-    let inside_git = |path: &Path| path.strip_prefix(&base_canon).is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == ".git"));
-    if inside_git(&canon) || target.strip_prefix(base_dir).is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == ".git")) {
+    let inside_git = |path: &Path| {
+        path.strip_prefix(&base_canon)
+            .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == ".git"))
+    };
+    if inside_git(&canon)
+        || target
+            .strip_prefix(base_dir)
+            .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == ".git"))
+    {
         return Err("Security Violation: Cannot delete .git or anything inside it".into());
     }
     if target.is_dir() {
         if !args.recursive.unwrap_or(false) {
-            return Err(format!("Path is a directory: {}. Use recursive=true to delete directories", args.path));
+            return Err(format!(
+                "Path is a directory: {}. Use recursive=true to delete directories",
+                args.path
+            ));
         }
         fs::remove_dir_all(&target).map_err(|e| format!("Failed to remove directory: {e}"))?;
     } else {
@@ -949,7 +1164,9 @@ pub fn delete_file(args: DeleteFileArgs, base_dir: &Path) -> Result<DeleteFileRe
 pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::PathBuf, String> {
     // Cross-platform path normalization (Candidate #50)
     let clean_rel = rel_path.trim().replace('\\', "/");
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
 
     let clean_path = std::path::Path::new(&clean_rel);
     if clean_path.is_absolute() {
@@ -959,7 +1176,9 @@ pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::P
                 return Ok(path_canon);
             }
         }
-        return Err(format!("Security Violation: Path escapes workspace jail: {clean_rel}"));
+        return Err(format!(
+            "Security Violation: Path escapes workspace jail: {clean_rel}"
+        ));
     }
 
     let joined = base_dir.join(clean_rel);
@@ -968,13 +1187,15 @@ pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::P
         match comp {
             std::path::Component::ParentDir => {
                 if !normalized.pop() {
-                    return Err(format!("Security Violation: Path escapes workspace root: {rel_path}"));
+                    return Err(format!(
+                        "Security Violation: Path escapes workspace root: {rel_path}"
+                    ));
                 }
             }
             std::path::Component::Normal(c) => normalized.push(c),
             std::path::Component::RootDir => normalized.push("/"),
-            std::path::Component::Prefix(_) => {},
-            std::path::Component::CurDir => {},
+            std::path::Component::Prefix(_) => {}
+            std::path::Component::CurDir => {}
         }
     }
 
@@ -982,10 +1203,14 @@ pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::P
     if normalized.exists() || normalized.is_symlink() {
         if let Ok(norm_canon) = normalized.canonicalize() {
             if !norm_canon.starts_with(&base_canon) {
-                return Err(format!("Security Violation: Symlink/path escapes workspace jail: {rel_path}"));
+                return Err(format!(
+                    "Security Violation: Symlink/path escapes workspace jail: {rel_path}"
+                ));
             }
         } else if normalized.is_symlink() {
-            return Err(format!("Security Violation: Broken or escaping symlink detected: {rel_path}"));
+            return Err(format!(
+                "Security Violation: Broken or escaping symlink detected: {rel_path}"
+            ));
         }
     } else {
         // 2. If target does not exist yet (e.g. creating new file), check all existing ancestors
@@ -994,10 +1219,14 @@ pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::P
             if parent.exists() || parent.is_symlink() {
                 if let Ok(parent_canon) = parent.canonicalize() {
                     if !parent_canon.starts_with(&base_canon) {
-                        return Err(format!("Security Violation: Parent directory symlink escapes workspace jail: {rel_path}"));
+                        return Err(format!(
+                            "Security Violation: Parent directory symlink escapes workspace jail: {rel_path}"
+                        ));
                     }
                 } else if parent.is_symlink() {
-                    return Err(format!("Security Violation: Broken parent symlink detected: {rel_path}"));
+                    return Err(format!(
+                        "Security Violation: Broken parent symlink detected: {rel_path}"
+                    ));
                 }
                 break;
             }
@@ -1028,7 +1257,9 @@ pub struct FileInfoResult {
 }
 
 pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, String> {
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
     if !target.exists() {
         return Ok(FileInfoResult {
@@ -1047,7 +1278,10 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
 
     if let Ok(canon) = target.canonicalize() {
         if !canon.starts_with(&base_canon) {
-            return Err(format!("Security Violation: Path escapes workspace jail: {}", args.path));
+            return Err(format!(
+                "Security Violation: Path escapes workspace jail: {}",
+                args.path
+            ));
         }
     }
 
@@ -1154,7 +1388,9 @@ fn read_all_lines<R: BufRead>(mut reader: R) -> io::Result<Vec<String>> {
 }
 
 pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResult, String> {
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let mut results = Vec::new();
     let max_lines = args.max_lines_per_file.unwrap_or(500);
 
@@ -1208,7 +1444,10 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             }
                         };
 
-                        if file_size > MAX_READ_BYTES && args.offset.is_none() && args.length.is_none() {
+                        if file_size > MAX_READ_BYTES
+                            && args.offset.is_none()
+                            && args.length.is_none()
+                        {
                             results.push(BatchReadFileEntry {
                                 path: path_str.clone(),
                                 success: false,
@@ -1241,11 +1480,14 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                                     success: false,
                                     total_lines: 0,
                                     content: String::new(),
-                                    error: Some(format!("offset ({offset}) exceeds file size ({file_size})")),
+                                    error: Some(format!(
+                                        "offset ({offset}) exceeds file size ({file_size})"
+                                    )),
                                 });
                                 continue;
                             }
-                            let requested_len = args.length.unwrap_or(MAX_READ_BYTES).min(MAX_READ_BYTES);
+                            let requested_len =
+                                args.length.unwrap_or(MAX_READ_BYTES).min(MAX_READ_BYTES);
                             let actual_len = requested_len.min(file_size.saturating_sub(offset));
                             if let Err(e) = file.seek(SeekFrom::Start(offset as u64)) {
                                 results.push(BatchReadFileEntry {
@@ -1358,7 +1600,9 @@ pub struct PatchFileResult {
 }
 
 pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResult, String> {
-    let base_canon = base_dir.canonicalize().map_err(|e| format!("Invalid workspace directory: {e}"))?;
+    let base_canon = base_dir
+        .canonicalize()
+        .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
     if !target.exists() {
         return Err(format!("File does not exist: {}", args.path));
@@ -1370,7 +1614,10 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         if is_binary_file_descriptor(&file).unwrap_or(false) {
             return Err(format!("Cannot patch binary file: {}", args.path));
         }
-        let size = file.metadata().map_err(|e| format!("Failed to get metadata: {e}"))?.len();
+        let size = file
+            .metadata()
+            .map_err(|e| format!("Failed to get metadata: {e}"))?
+            .len();
         if size > MAX_READ_BYTES as u64 {
             return Err(format!(
                 "File is too large to patch safely: {size} bytes exceeds the 8 MB limit ({MAX_READ_BYTES} bytes)"
@@ -1378,7 +1625,9 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
         let mut reader = BufReader::new(file).take(MAX_READ_BYTES as u64 + 1);
         let mut content = String::new();
-        reader.read_to_string(&mut content).map_err(|e| format!("Failed to read file: {e}"))?;
+        reader
+            .read_to_string(&mut content)
+            .map_err(|e| format!("Failed to read file: {e}"))?;
         if content.len() > MAX_READ_BYTES {
             return Err(format!(
                 "File is too large to patch safely: it grew beyond the 8 MB limit ({MAX_READ_BYTES} bytes)"
@@ -1579,7 +1828,10 @@ mod tests {
         let _ = std::os::unix::fs::symlink(&external, &sym_dir);
 
         let res_parent = resolve_safe_path(&workspace, "sym_ext_dir/new_file.txt");
-        assert!(res_parent.is_err(), "Expected escaping symlink parent to be rejected");
+        assert!(
+            res_parent.is_err(),
+            "Expected escaping symlink parent to be rejected"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1602,7 +1854,10 @@ mod tests {
             },
             &dir,
         );
-        assert!(boundary.is_ok(), "a file exactly at the read limit stays editable: {boundary:?}");
+        assert!(
+            boundary.is_ok(),
+            "a file exactly at the read limit stays editable: {boundary:?}"
+        );
 
         let target = dir.join("big-edit.txt");
         let mut content = String::from("needle unique\n");
@@ -1619,9 +1874,16 @@ mod tests {
             },
             &dir,
         );
-        assert!(result.is_err(), "edit_file must refuse a file above the read limit");
+        assert!(
+            result.is_err(),
+            "edit_file must refuse a file above the read limit"
+        );
         assert!(result.unwrap_err().contains("8 MB"));
-        assert_eq!(fs::read(&target).unwrap(), before, "the oversized file was modified");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            before,
+            "the oversized file was modified"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1642,9 +1904,16 @@ mod tests {
             },
             &dir,
         );
-        assert!(result.is_err(), "patch_file must refuse a file above the read limit");
+        assert!(
+            result.is_err(),
+            "patch_file must refuse a file above the read limit"
+        );
         assert!(result.unwrap_err().contains("8 MB"));
-        assert_eq!(fs::read(&target).unwrap(), before, "the oversized file was modified");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            before,
+            "the oversized file was modified"
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1666,7 +1935,10 @@ mod tests {
             &dir,
         );
         let err = result.expect_err("an over-long hunk must report a mismatch, not panic");
-        assert!(err.contains("Hunk failed to match context"), "unexpected error: {err}");
+        assert!(
+            err.contains("Hunk failed to match context"),
+            "unexpected error: {err}"
+        );
         assert_eq!(fs::read(&target).unwrap(), before, "the file was modified");
         fs::remove_dir_all(&dir).ok();
     }
@@ -1706,22 +1978,59 @@ mod tests {
         let big_binary = dir.join("big.bin");
         fs::write(&big_binary, vec![0u8; MAX_READ_BYTES + 1]).unwrap();
 
-        let small_info = file_info(FileInfoArgs { path: "small.txt".into() }, &dir).unwrap();
+        let small_info = file_info(
+            FileInfoArgs {
+                path: "small.txt".into(),
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(small_info.line_count, Some(2));
-        let empty_info = file_info(FileInfoArgs { path: "empty.txt".into() }, &dir).unwrap();
+        let empty_info = file_info(
+            FileInfoArgs {
+                path: "empty.txt".into(),
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(empty_info.line_count, Some(0));
         assert!(!empty_info.is_binary);
-        let limit_info = file_info(FileInfoArgs { path: "at-limit.txt".into() }, &dir).unwrap();
+        let limit_info = file_info(
+            FileInfoArgs {
+                path: "at-limit.txt".into(),
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(limit_info.size_bytes, MAX_READ_BYTES as u64);
-        assert_eq!(limit_info.line_count, Some(MAX_READ_BYTES), "the exact read limit is still scanned");
-        let big_info = file_info(FileInfoArgs { path: "big.txt".into() }, &dir).unwrap();
+        assert_eq!(
+            limit_info.line_count,
+            Some(MAX_READ_BYTES),
+            "the exact read limit is still scanned"
+        );
+        let big_info = file_info(
+            FileInfoArgs {
+                path: "big.txt".into(),
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(big_info.size_bytes, big_len as u64);
         assert_eq!(
             big_info.line_count, None,
             "a file above the read limit must not be scanned for its line count"
         );
-        let big_binary_info = file_info(FileInfoArgs { path: "big.bin".into() }, &dir).unwrap();
-        assert!(big_binary_info.is_binary, "binary detection does not depend on the read limit");
+        let big_binary_info = file_info(
+            FileInfoArgs {
+                path: "big.bin".into(),
+            },
+            &dir,
+        )
+        .unwrap();
+        assert!(
+            big_binary_info.is_binary,
+            "binary detection does not depend on the read limit"
+        );
         assert_eq!(big_binary_info.line_count, None);
         fs::remove_dir_all(&dir).ok();
     }
@@ -1735,17 +2044,27 @@ mod tests {
         let mut file1 = File::create(&f1).unwrap();
         writeln!(file1, "Line 1\nLine 2\nLine 3").unwrap();
 
-        let info = file_info(FileInfoArgs { path: "file1.txt".into() }, &dir).unwrap();
+        let info = file_info(
+            FileInfoArgs {
+                path: "file1.txt".into(),
+            },
+            &dir,
+        )
+        .unwrap();
         assert!(info.exists);
         assert!(info.is_file);
         assert_eq!(info.line_count, Some(3));
 
-        let batch = batch_read(BatchReadArgs {
-            paths: vec!["file1.txt".into(), "nonexistent.txt".into()],
-            max_lines_per_file: Some(10),
-            offset: None,
-            length: None,
-        }, &dir).unwrap();
+        let batch = batch_read(
+            BatchReadArgs {
+                paths: vec!["file1.txt".into(), "nonexistent.txt".into()],
+                max_lines_per_file: Some(10),
+                offset: None,
+                length: None,
+            },
+            &dir,
+        )
+        .unwrap();
 
         assert_eq!(batch.total_files, 2);
         assert!(batch.files[0].success);
@@ -1753,10 +2072,14 @@ mod tests {
 
         // Test patch_file
         let patch_content = "@@ -1,3 +1,3 @@\n Line 1\n-Line 2\n+Line 2 Patched\n Line 3\n";
-        let patch_res = patch_file(PatchFileArgs {
-            path: "file1.txt".into(),
-            patch: patch_content.into(),
-        }, &dir).unwrap();
+        let patch_res = patch_file(
+            PatchFileArgs {
+                path: "file1.txt".into(),
+                patch: patch_content.into(),
+            },
+            &dir,
+        )
+        .unwrap();
 
         assert_eq!(patch_res.applied_hunks, 1);
         let updated = fs::read_to_string(&f1).unwrap();
@@ -1764,24 +2087,40 @@ mod tests {
 
         // An indentation mismatch is reported with the file's exact lines, not applied.
         let code_file = dir.join("code.rs");
-        fs::write(&code_file, "fn main() {\n    let val = 42;\n    println!(\"{}\", val);\n}\n").unwrap();
+        fs::write(
+            &code_file,
+            "fn main() {\n    let val = 42;\n    println!(\"{}\", val);\n}\n",
+        )
+        .unwrap();
 
         // Model provides old_content with no indentation
-        let err = edit_file(EditFileArgs {
-            path: "code.rs".into(),
-            old_content: "let val = 42;\nprintln!(\"{}\", val);".into(),
-            new_content: "    let val = 100;\n    println!(\"Updated: {}\", val);".into(),
-            replace_all: None,
-        }, &dir).unwrap_err();
-        assert!(err.contains("line 2 only if indentation is ignored") && err.contains("    let val = 42;"), "{err}");
+        let err = edit_file(
+            EditFileArgs {
+                path: "code.rs".into(),
+                old_content: "let val = 42;\nprintln!(\"{}\", val);".into(),
+                new_content: "    let val = 100;\n    println!(\"Updated: {}\", val);".into(),
+                replace_all: None,
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("line 2 only if indentation is ignored")
+                && err.contains("    let val = 42;"),
+            "{err}"
+        );
 
         // Retried with the exact text it quoted, the edit applies.
-        let edit_res = edit_file(EditFileArgs {
-            path: "code.rs".into(),
-            old_content: "    let val = 42;\n    println!(\"{}\", val);".into(),
-            new_content: "    let val = 100;\n    println!(\"Updated: {}\", val);".into(),
-            replace_all: None,
-        }, &dir).unwrap();
+        let edit_res = edit_file(
+            EditFileArgs {
+                path: "code.rs".into(),
+                old_content: "    let val = 42;\n    println!(\"{}\", val);".into(),
+                new_content: "    let val = 100;\n    println!(\"Updated: {}\", val);".into(),
+                replace_all: None,
+            },
+            &dir,
+        )
+        .unwrap();
 
         assert_eq!(edit_res.replacements, 1);
         let updated_code = fs::read_to_string(&code_file).unwrap();
@@ -1798,42 +2137,58 @@ mod tests {
 
         // 1. Valid syntax should pass write_file
         let valid_ts = "export function add(a: number, b: number): number {\n  return a + b;\n}\n";
-        let res1 = write_file(WriteFileArgs {
-            path: "math.ts".into(),
-            content: valid_ts.into(),
-            overwrite: false,
-        }, &dir);
+        let res1 = write_file(
+            WriteFileArgs {
+                path: "math.ts".into(),
+                content: valid_ts.into(),
+                overwrite: false,
+            },
+            &dir,
+        );
         assert!(res1.is_ok());
 
         // 2. Unclosed brace should be rejected by write_file
         let invalid_ts = "export function broken() {\n  console.log('unclosed');\n";
-        let res2 = write_file(WriteFileArgs {
-            path: "broken.ts".into(),
-            content: invalid_ts.into(),
-            overwrite: false,
-        }, &dir);
+        let res2 = write_file(
+            WriteFileArgs {
+                path: "broken.ts".into(),
+                content: invalid_ts.into(),
+                overwrite: false,
+            },
+            &dir,
+        );
         assert!(res2.is_err());
         assert!(res2.unwrap_err().contains("Unclosed delimiter"));
 
         // 3. Invalid JSON should be rejected
         let invalid_json = "{ \"name\": \"nexus\", \"count\": }";
-        let res3 = write_file(WriteFileArgs {
-            path: "config.json".into(),
-            content: invalid_json.into(),
-            overwrite: false,
-        }, &dir);
+        let res3 = write_file(
+            WriteFileArgs {
+                path: "config.json".into(),
+                content: invalid_json.into(),
+                overwrite: false,
+            },
+            &dir,
+        );
         assert!(res3.is_err());
         assert!(res3.unwrap_err().contains("invalid JSON"));
 
         // 4. Broken edit should be rejected by edit_file without touching the file
-        let edit_err = edit_file(EditFileArgs {
-            path: "math.ts".into(),
-            old_content: "return a + b;".into(),
-            new_content: "return { a + b;".into(), // introduces unclosed brace
-            replace_all: None,
-        }, &dir);
+        let edit_err = edit_file(
+            EditFileArgs {
+                path: "math.ts".into(),
+                old_content: "return a + b;".into(),
+                new_content: "return { a + b;".into(), // introduces unclosed brace
+                replace_all: None,
+            },
+            &dir,
+        );
         assert!(edit_err.is_err());
-        assert!(edit_err.unwrap_err().contains("Pre-flight syntax validation rejected edit"));
+        assert!(
+            edit_err
+                .unwrap_err()
+                .contains("Pre-flight syntax validation rejected edit")
+        );
 
         // Verify math.ts was NOT corrupted
         let content_after = fs::read_to_string(dir.join("math.ts")).unwrap();
@@ -1871,24 +2226,33 @@ mod tests {
         let sym_f = File::open(&sym_file).unwrap();
         let res = verify_descriptor_confinement(&sym_f, &ws_canon);
         assert!(res.is_err());
-        assert!(res.unwrap_err().contains("File descriptor points outside workspace jail"));
+        assert!(
+            res.unwrap_err()
+                .contains("File descriptor points outside workspace jail")
+        );
 
         // 3. Attempt read_file through escaping symlink
-        let read_res = read_file(ReadFileArgs {
-            path: "sym_link.txt".into(),
-            start_line: None,
-            end_line: None,
-            offset: None,
-            length: None,
-        }, &workspace);
+        let read_res = read_file(
+            ReadFileArgs {
+                path: "sym_link.txt".into(),
+                start_line: None,
+                end_line: None,
+                offset: None,
+                length: None,
+            },
+            &workspace,
+        );
         assert!(read_res.is_err());
 
         // 4. Attempt write_file through escaping symlink
-        let write_res = write_file(WriteFileArgs {
-            path: "sym_link.txt".into(),
-            content: "malicious overwrite".into(),
-            overwrite: true,
-        }, &workspace);
+        let write_res = write_file(
+            WriteFileArgs {
+                path: "sym_link.txt".into(),
+                content: "malicious overwrite".into(),
+                overwrite: true,
+            },
+            &workspace,
+        );
         assert!(write_res.is_err());
         // Verify external file was NOT overwritten
         assert_eq!(fs::read_to_string(&ext_file).unwrap(), "external secret");
@@ -1899,8 +2263,8 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_dec01_symlink_race_adversarial() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::thread;
         use std::time::Instant;
 
@@ -1949,13 +2313,16 @@ mod tests {
         let start_time = Instant::now();
         for _ in 0..200 {
             read_attempts += 1;
-            match read_file(ReadFileArgs {
-                path: "racy_link.txt".into(),
-                start_line: None,
-                end_line: None,
-                offset: None,
-                length: None,
-            }, &workspace) {
+            match read_file(
+                ReadFileArgs {
+                    path: "racy_link.txt".into(),
+                    start_line: None,
+                    end_line: None,
+                    offset: None,
+                    length: None,
+                },
+                &workspace,
+            ) {
                 Ok(res) => {
                     read_successes += 1;
                     if res.content.contains("EXTERNAL_SECRET_DATA") {
@@ -1978,11 +2345,14 @@ mod tests {
 
         for _ in 0..100 {
             write_attempts += 1;
-            match write_file(WriteFileArgs {
-                path: "racy_link.txt".into(),
-                content: "VALID_WORKSPACE_DATA".into(),
-                overwrite: true,
-            }, &workspace) {
+            match write_file(
+                WriteFileArgs {
+                    path: "racy_link.txt".into(),
+                    content: "VALID_WORKSPACE_DATA".into(),
+                    overwrite: true,
+                },
+                &workspace,
+            ) {
                 Ok(_) => {
                     write_successes += 1;
                 }
@@ -2001,15 +2371,28 @@ mod tests {
         let _ = attacker.join();
 
         // 1. External file MUST NEVER have leaked into read results
-        assert_eq!(external_leak_count, 0, "TOCTOU Symlink Race Escape: External secret data was read!");
+        assert_eq!(
+            external_leak_count, 0,
+            "TOCTOU Symlink Race Escape: External secret data was read!"
+        );
 
         // 2. External file MUST NEVER have been mutated by write operations
         let secret_after = fs::read_to_string(&secret_file).unwrap();
-        assert_eq!(secret_after, "EXTERNAL_SECRET_DATA", "TOCTOU Symlink Race Escape: External file was mutated!");
+        assert_eq!(
+            secret_after, "EXTERNAL_SECRET_DATA",
+            "TOCTOU Symlink Race Escape: External file was mutated!"
+        );
 
         println!(
             "DEC-01 Symlink Race Test: {} reads ({} ok, {} rejected), {} writes ({} ok, {} rejected), leaks: {}, elapsed: {:?}",
-            read_attempts, read_successes, read_rejections, write_attempts, write_successes, write_rejections, external_leak_count, elapsed
+            read_attempts,
+            read_successes,
+            read_rejections,
+            write_attempts,
+            write_successes,
+            write_rejections,
+            external_leak_count,
+            elapsed
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -2027,25 +2410,45 @@ mod tests {
         let old_content = "    let a = 1;\n    let b = 2;\n    check_permissions(a);\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let g = 6;";
         let new_content = "    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    let g = 7;";
 
-        let res = edit_file(EditFileArgs {
-            path: "f.rs".into(),
-            old_content: old_content.into(),
-            new_content: new_content.into(),
-            replace_all: None,
-        }, &dir);
+        let res = edit_file(
+            EditFileArgs {
+                path: "f.rs".into(),
+                old_content: old_content.into(),
+                new_content: new_content.into(),
+                replace_all: None,
+            },
+            &dir,
+        );
 
         assert!(res.is_err(), "Expected fuzzy match to be rejected");
         let content_after = fs::read_to_string(&target).unwrap();
-        assert_eq!(content_after, orig, "File must remain byte-identical on rejected edit");
+        assert_eq!(
+            content_after, orig,
+            "File must remain byte-identical on rejected edit"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    fn edit_in(name: &str, file: &str, orig: &str, old: &str, new: &str) -> (Result<EditFileResult, String>, String) {
+    fn edit_in(
+        name: &str,
+        file: &str,
+        orig: &str,
+        old: &str,
+        new: &str,
+    ) -> (Result<EditFileResult, String>, String) {
         let dir = std::env::temp_dir().join(format!("test_edit_{name}_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(file), orig).unwrap();
-        let res = edit_file(EditFileArgs { path: file.into(), old_content: old.into(), new_content: new.into(), replace_all: None }, &dir);
+        let res = edit_file(
+            EditFileArgs {
+                path: file.into(),
+                old_content: old.into(),
+                new_content: new.into(),
+                replace_all: None,
+            },
+            &dir,
+        );
         let after = fs::read_to_string(dir.join(file)).unwrap();
         let _ = fs::remove_dir_all(&dir);
         (res, after)
@@ -2054,7 +2457,13 @@ mod tests {
     #[test]
     fn test_trimmed_snippet_matches_whole_lines_only() {
         // Blank lines and surrounding whitespace around the snippet are tolerated...
-        let (res, after) = edit_in("trim_ok", "a.txt", "x = 1\ny = 2\n", "\n  \nx = 1\n\n", "x = 3\n");
+        let (res, after) = edit_in(
+            "trim_ok",
+            "a.txt",
+            "x = 1\ny = 2\n",
+            "\n  \nx = 1\n\n",
+            "x = 3\n",
+        );
         assert!(res.is_ok(), "{res:?}");
         assert_eq!(after, "x = 3\ny = 2\n");
         // ...but the rest must be whole lines: `x = 1` is not inside `x = 10`.
@@ -2070,9 +2479,18 @@ mod tests {
         // `let a = 1;` occurs exactly (inside the indented line) — whole-line matching would be wrong, exact is fine:
         assert!(res.is_ok());
         assert_eq!(after, "fn f() {\n    let a = 2;\n}\n");
-        let (res, after) = edit_in("indent2", "g.rs", orig, "fn f() {\nlet a = 1;\n}", "fn f() {\nlet a = 2;\n}");
+        let (res, after) = edit_in(
+            "indent2",
+            "g.rs",
+            orig,
+            "fn f() {\nlet a = 1;\n}",
+            "fn f() {\nlet a = 2;\n}",
+        );
         let err = res.unwrap_err();
-        assert!(err.contains("only if indentation is ignored") && err.contains("    let a = 1;"), "{err}");
+        assert!(
+            err.contains("only if indentation is ignored") && err.contains("    let a = 1;"),
+            "{err}"
+        );
         assert_eq!(after, orig, "nothing is written");
     }
 
@@ -2102,29 +2520,49 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o750)).unwrap();
         write_file_atomically(&script, b"new", &base).unwrap();
         assert_eq!(fs::read_to_string(&script).unwrap(), "new");
-        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o7777, 0o750, "the mode is kept");
+        assert_eq!(
+            fs::metadata(&script).unwrap().permissions().mode() & 0o7777,
+            0o750,
+            "the mode is kept"
+        );
 
         let locked = base.join("locked.txt");
         fs::write(&locked, "keep").unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(write_file_atomically(&locked, b"x", &base).unwrap_err().contains("read-only"));
+        assert!(
+            write_file_atomically(&locked, b"x", &base)
+                .unwrap_err()
+                .contains("read-only")
+        );
         assert_eq!(fs::read_to_string(&locked).unwrap(), "keep");
 
         let linked = base.join("a.txt");
         fs::write(&linked, "one").unwrap();
         fs::hard_link(&linked, base.join("b.txt")).unwrap();
         write_file_atomically(&linked, b"two", &base).unwrap();
-        assert_eq!(fs::read_to_string(base.join("b.txt")).unwrap(), "two", "a hard link still shares the content");
+        assert_eq!(
+            fs::read_to_string(base.join("b.txt")).unwrap(),
+            "two",
+            "a hard link still shares the content"
+        );
 
         // An escape through the parent is refused before any directory is created.
-        let outside = std::env::temp_dir().join(format!("test_atomic_outside_{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("test_atomic_outside_{}", std::process::id()));
         let _ = fs::remove_dir_all(&outside);
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, base.join("out")).unwrap();
         assert!(write_file_atomically(&base.join("out/new_dir/f.txt"), b"x", &base).is_err());
-        assert!(!outside.join("new_dir").exists(), "no directory was created outside the workspace");
+        assert!(
+            !outside.join("new_dir").exists(),
+            "no directory was created outside the workspace"
+        );
 
-        let leftovers: Vec<_> = fs::read_dir(&base).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains("tmp_atomic")).collect();
+        let leftovers: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("tmp_atomic"))
+            .collect();
         assert!(leftovers.is_empty(), "no temporary file is left behind");
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -2139,11 +2577,26 @@ mod tests {
         fs::write(dir.join(".git/HEAD"), "ref").unwrap();
         fs::write(dir.join(".gitignore"), "x").unwrap();
         for path in [".git", ".git/objects", ".git/HEAD", "./.git/HEAD"] {
-            let res = delete_file(DeleteFileArgs { path: path.into(), recursive: Some(true) }, &dir);
+            let res = delete_file(
+                DeleteFileArgs {
+                    path: path.into(),
+                    recursive: Some(true),
+                },
+                &dir,
+            );
             assert!(res.unwrap_err().contains(".git"), "{path}");
         }
         assert!(dir.join(".git/HEAD").exists() && dir.join(".git/objects").exists());
-        assert!(delete_file(DeleteFileArgs { path: ".gitignore".into(), recursive: None }, &dir).is_ok());
+        assert!(
+            delete_file(
+                DeleteFileArgs {
+                    path: ".gitignore".into(),
+                    recursive: None
+                },
+                &dir
+            )
+            .is_ok()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2156,25 +2609,35 @@ mod tests {
         fs::write(&target, orig).unwrap();
 
         // 1. Without replace_all, ambiguous edit must fail
-        let res_err = edit_file(EditFileArgs {
-            path: "dup.txt".into(),
-            old_content: "a = 1".into(),
-            new_content: "a = 9".into(),
-            replace_all: None,
-        }, &dir);
+        let res_err = edit_file(
+            EditFileArgs {
+                path: "dup.txt".into(),
+                old_content: "a = 1".into(),
+                new_content: "a = 9".into(),
+                replace_all: None,
+            },
+            &dir,
+        );
         assert!(res_err.is_err());
         assert!(res_err.unwrap_err().contains("Ambiguous edit"));
         assert_eq!(fs::read_to_string(&target).unwrap(), orig);
 
         // 2. With replace_all: true, replaces both
-        let res_ok = edit_file(EditFileArgs {
-            path: "dup.txt".into(),
-            old_content: "a = 1".into(),
-            new_content: "a = 9".into(),
-            replace_all: Some(true),
-        }, &dir).unwrap();
+        let res_ok = edit_file(
+            EditFileArgs {
+                path: "dup.txt".into(),
+                old_content: "a = 1".into(),
+                new_content: "a = 9".into(),
+                replace_all: Some(true),
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(res_ok.replacements, 2);
-        assert_eq!(fs::read_to_string(&target).unwrap(), "a = 9\nb = 2\na = 9\n");
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "a = 9\nb = 2\na = 9\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2185,40 +2648,56 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // 1. write_file created vs overwritten status
-        let res_create = write_file(WriteFileArgs {
-            path: "new.txt".into(),
-            content: "hello\n".into(),
-            overwrite: false,
-        }, &dir).unwrap();
+        let res_create = write_file(
+            WriteFileArgs {
+                path: "new.txt".into(),
+                content: "hello\n".into(),
+                overwrite: false,
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(res_create.status, "created");
 
-        let res_overwrite = write_file(WriteFileArgs {
-            path: "new.txt".into(),
-            content: "hello updated\n".into(),
-            overwrite: true,
-        }, &dir).unwrap();
+        let res_overwrite = write_file(
+            WriteFileArgs {
+                path: "new.txt".into(),
+                content: "hello updated\n".into(),
+                overwrite: true,
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(res_overwrite.status, "overwritten");
 
         // 2. CRLF preservation in edit_file
         let crlf_file = dir.join("crlf.txt");
         fs::write(&crlf_file, "line1\r\nline2\r\nline3\r\n").unwrap();
 
-        let edit_res = edit_file(EditFileArgs {
-            path: "crlf.txt".into(),
-            old_content: "line1\nline2".into(),
-            new_content: "LINE1\nline2".into(),
-            replace_all: None,
-        }, &dir).unwrap();
+        let edit_res = edit_file(
+            EditFileArgs {
+                path: "crlf.txt".into(),
+                old_content: "line1\nline2".into(),
+                new_content: "LINE1\nline2".into(),
+                replace_all: None,
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(edit_res.replacements, 1);
 
         let content_after = fs::read(&crlf_file).unwrap();
         assert_eq!(content_after, b"LINE1\r\nline2\r\nline3\r\n");
 
         // 3. CRLF preservation in patch_file
-        let patch_res = patch_file(PatchFileArgs {
-            path: "crlf.txt".into(),
-            patch: "@@ -1,3 +1,3 @@\n LINE1\n-line2\n+LINE2\n line3\n".into(),
-        }, &dir).unwrap();
+        let patch_res = patch_file(
+            PatchFileArgs {
+                path: "crlf.txt".into(),
+                patch: "@@ -1,3 +1,3 @@\n LINE1\n-line2\n+LINE2\n line3\n".into(),
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(patch_res.applied_hunks, 1);
 
         let patch_after = fs::read(&crlf_file).unwrap();
@@ -2246,53 +2725,80 @@ mod tests {
         f.sync_all().unwrap();
 
         // 1. read_file without offset/length on >8MB file returns error with paging hint
-        let err = read_file(ReadFileArgs {
-            path: "big.txt".into(),
-            start_line: None,
-            end_line: None,
-            offset: None,
-            length: None,
-        }, &dir).unwrap_err();
-        assert!(err.contains("exceeds 8 MB limit") && err.contains("offset") && err.contains("length"), "unexpected err: {err}");
+        let err = read_file(
+            ReadFileArgs {
+                path: "big.txt".into(),
+                start_line: None,
+                end_line: None,
+                offset: None,
+                length: None,
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("exceeds 8 MB limit") && err.contains("offset") && err.contains("length"),
+            "unexpected err: {err}"
+        );
 
         // 2. read_file with offset and length succeeds
-        let res_head = read_file(ReadFileArgs {
-            path: "big.txt".into(),
-            start_line: None,
-            end_line: None,
-            offset: Some(0),
-            length: Some(256),
-        }, &dir).unwrap();
+        let res_head = read_file(
+            ReadFileArgs {
+                path: "big.txt".into(),
+                start_line: None,
+                end_line: None,
+                offset: Some(0),
+                length: Some(256),
+            },
+            &dir,
+        )
+        .unwrap();
         assert!(res_head.content.contains("head content"));
 
-        let res_mid = read_file(ReadFileArgs {
-            path: "big.txt".into(),
-            start_line: None,
-            end_line: None,
-            offset: Some(1024 * 1024),
-            length: Some(256),
-        }, &dir).unwrap();
+        let res_mid = read_file(
+            ReadFileArgs {
+                path: "big.txt".into(),
+                start_line: None,
+                end_line: None,
+                offset: Some(1024 * 1024),
+                length: Some(256),
+            },
+            &dir,
+        )
+        .unwrap();
         assert!(res_mid.content.contains("middle content at 1MB"));
 
         // 3. batch_read without offset/length reports error entry with paging hint
-        let batch_err = batch_read(BatchReadArgs {
-            paths: vec!["big.txt".into()],
-            max_lines_per_file: Some(10),
-            offset: None,
-            length: None,
-        }, &dir).unwrap();
+        let batch_err = batch_read(
+            BatchReadArgs {
+                paths: vec!["big.txt".into()],
+                max_lines_per_file: Some(10),
+                offset: None,
+                length: None,
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(batch_err.total_files, 1);
         assert!(!batch_err.files[0].success);
         let b_err_msg = batch_err.files[0].error.as_ref().unwrap();
-        assert!(b_err_msg.contains("exceeds 8 MB limit") && b_err_msg.contains("offset") && b_err_msg.contains("length"));
+        assert!(
+            b_err_msg.contains("exceeds 8 MB limit")
+                && b_err_msg.contains("offset")
+                && b_err_msg.contains("length")
+        );
 
         // 4. batch_read with offset and length succeeds
-        let batch_ok = batch_read(BatchReadArgs {
-            paths: vec!["big.txt".into()],
-            max_lines_per_file: Some(10),
-            offset: Some(1024 * 1024),
-            length: Some(256),
-        }, &dir).unwrap();
+        let batch_ok = batch_read(
+            BatchReadArgs {
+                paths: vec!["big.txt".into()],
+                max_lines_per_file: Some(10),
+                offset: Some(1024 * 1024),
+                length: Some(256),
+            },
+            &dir,
+        )
+        .unwrap();
         assert_eq!(batch_ok.total_files, 1);
         assert!(batch_ok.files[0].success);
         assert!(batch_ok.files[0].content.contains("middle content at 1MB"));
@@ -2304,10 +2810,22 @@ mod tests {
     fn test_failed_edit_returns_closest_lines_for_a_whitespace_mismatch() {
         let orig = "fn f() {\n\tlet total = a + b;\n\treturn total;\n}\n";
         // Spaces where the file has tabs, and one changed word: no exact or indentation-only match exists.
-        let (res, after) = edit_in("ws", "f.rs", orig, "    let total = a + b;\n    return totals;\n", "x\n");
+        let (res, after) = edit_in(
+            "ws",
+            "f.rs",
+            orig,
+            "    let total = a + b;\n    return totals;\n",
+            "x\n",
+        );
         let err = res.unwrap_err();
-        assert!(err.contains("untrusted data") && err.contains("not instructions"), "{err}");
-        assert!(err.contains("\tlet total = a + b;") && err.contains("\treturn total;"), "{err}");
+        assert!(
+            err.contains("untrusted data") && err.contains("not instructions"),
+            "{err}"
+        );
+        assert!(
+            err.contains("\tlet total = a + b;") && err.contains("\treturn total;"),
+            "{err}"
+        );
         assert!(err.contains("leading whitespace"), "{err}");
         assert_eq!(after, orig, "feedback only: nothing is written");
     }
@@ -2315,17 +2833,35 @@ mod tests {
     #[test]
     fn test_failed_edit_hints_at_an_elision_marker() {
         let orig = "fn f() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n}\n";
-        let (res, after) = edit_in("elide", "e.rs", orig, "fn f() {\n    let a = 1;\n    // ...\n    let d = 4;\n}", "x\n");
+        let (res, after) = edit_in(
+            "elide",
+            "e.rs",
+            orig,
+            "fn f() {\n    let a = 1;\n    // ...\n    let d = 4;\n}",
+            "x\n",
+        );
         let err = res.unwrap_err();
         assert!(err.contains("elision"), "{err}");
-        assert!(err.contains("    let b = 2;") && err.contains("    let c = 3;"), "{err}");
+        assert!(
+            err.contains("    let b = 2;") && err.contains("    let c = 3;"),
+            "{err}"
+        );
         assert_eq!(after, orig);
     }
 
     #[test]
     fn test_failed_edit_feedback_is_bounded() {
-        let orig: String = (0..400).map(|i| format!("line number {i} {}\n", "x".repeat(500))).collect();
-        let old: String = (0..300).map(|i| format!("line number {i} {}\n", if i == 299 { "y" } else { "x" }.repeat(500))).collect();
+        let orig: String = (0..400)
+            .map(|i| format!("line number {i} {}\n", "x".repeat(500)))
+            .collect();
+        let old: String = (0..300)
+            .map(|i| {
+                format!(
+                    "line number {i} {}\n",
+                    if i == 299 { "y" } else { "x" }.repeat(500)
+                )
+            })
+            .collect();
         let (res, _) = edit_in("bound", "big.txt", &orig, &old, "x\n");
         let err = res.unwrap_err();
         assert!(err.len() < 4000, "{}", err.len());
@@ -2335,8 +2871,20 @@ mod tests {
     #[test]
     fn test_failed_edit_feedback_withheld_for_secret_like_files() {
         let orig = "API_KEY=abc123\nOTHER=1\n";
-        for name in [".env", ".env.local", "id_rsa", "server.pem", "credentials.json"] {
-            let (res, _) = edit_in(&format!("sec{}", name.replace('.', "_")), name, orig, "API_KEY = abc124\n", "x\n");
+        for name in [
+            ".env",
+            ".env.local",
+            "id_rsa",
+            "server.pem",
+            "credentials.json",
+        ] {
+            let (res, _) = edit_in(
+                &format!("sec{}", name.replace('.', "_")),
+                name,
+                orig,
+                "API_KEY = abc124\n",
+                "x\n",
+            );
             let err = res.unwrap_err();
             assert!(!err.contains("abc123"), "{name}: {err}");
         }
@@ -2347,16 +2895,28 @@ mod tests {
         let orig = "a\nlet x = 1;\nb\nlet x = 1;\nc\n";
         let (res, after) = edit_in("amb", "m.rs", orig, "let x = 1;", "let x = 2;");
         let err = res.unwrap_err();
-        assert!(err.contains("Ambiguous edit") && err.contains("line 2") && err.contains("line 4"), "{err}");
+        assert!(
+            err.contains("Ambiguous edit") && err.contains("line 2") && err.contains("line 4"),
+            "{err}"
+        );
         assert!(err.contains("untrusted data"), "{err}");
         assert_eq!(after, orig);
     }
 
     #[test]
     fn test_unrelated_snippet_gets_no_closest_lines() {
-        let (res, _) = edit_in("none", "n.txt", "alpha\nbeta\n", "completely different\ntext here", "x");
+        let (res, _) = edit_in(
+            "none",
+            "n.txt",
+            "alpha\nbeta\n",
+            "completely different\ntext here",
+            "x",
+        );
         let err = res.unwrap_err();
-        assert!(err.starts_with("Could not find exact text match") && !err.contains("untrusted"), "{err}");
+        assert!(
+            err.starts_with("Could not find exact text match") && !err.contains("untrusted"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2367,11 +2927,16 @@ mod tests {
         old.push_str("fn distinctive_one() {\n    let marker = 2;\n    distinctive_two();\n}\n");
         let started = std::time::Instant::now();
         let (res, after) = edit_in("repeat", "r.rs", &orig, &old, "x\n");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
         let err = res.unwrap_err();
-        assert!(err.contains("distinctive_one") && err.contains("let marker = 1;"), "{err}");
+        assert!(
+            err.contains("distinctive_one") && err.contains("let marker = 1;"),
+            "{err}"
+        );
         assert_eq!(after, orig);
     }
 }
-
-
