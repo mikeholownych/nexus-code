@@ -79,6 +79,10 @@ This is not a finding that the tasks are necessarily poor. Their contents were d
 
 Evidence: T3 source inventory and metadata; `eval/T3.md` task-author contract; `cli/test/eval_t3.test.ts` scripted integration test.
 
+There is also historical evidence that realism defects can survive task authoring and mechanical hidden-test validation: the T2 custody report records three tasks whose hidden tests depended on API names or signatures missing from the objective, plus one task where the names were only hinted at by a grep. The objectives were corrected and revalidated before sealing. This does not establish a defect in the final sealed corpus, but it shows why a task needs an independent objective-to-oracle review rather than relying on baseline/reference behavior alone.
+
+Evidence: `docs/reviews/evidence/v1/HELDOUT_CUSTODY/custody-report-2026-10-18.md:52-54`.
+
 ### EVAL-REALISM-04 — T3 custody ACL contradicts the sealed-store claim
 
 **Status: confirmed access-path defect; actual prior access unknown.** The custody report says the T3 store root is `0700` and its task/reference directories are `0500`. Current filesystem metadata shows an ACL granting the ordinary `mike` account read/traverse rights on the store, task/reference directories, and sampled task, oracle, and reference files. `mike` is the account used by local agent shells. Therefore the documented root-only boundary was not actually enforced against processes running as that account.
