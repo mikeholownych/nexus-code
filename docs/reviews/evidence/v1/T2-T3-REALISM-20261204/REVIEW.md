@@ -79,6 +79,10 @@ This is not a finding that the tasks are necessarily poor. Their contents were d
 
 Evidence: T3 source inventory and metadata; `eval/T3.md` task-author contract; `cli/test/eval_t3.test.ts` scripted integration test.
 
+The generic task validator only requires a nonempty `objective` and a well-formed pinned source/oracle; it does not test that the requested outcome is described by the objective or that the hidden oracle measures that outcome. The T3-specific validator checks steering and fact structure, not objective-to-oracle alignment. This is a review responsibility today, not an enforced task admission invariant.
+
+Evidence: `eval/validate.mjs:23-45`; `eval/t3.mjs` (`t3TaskProblems`); `cli/test/eval_integrity.test.ts` task validation cases.
+
 There is also historical evidence that realism defects can survive task authoring and mechanical hidden-test validation: the T2 custody report records three tasks whose hidden tests depended on API names or signatures missing from the objective, plus one task where the names were only hinted at by a grep. The objectives were corrected and revalidated before sealing. This does not establish a defect in the final sealed corpus, but it shows why a task needs an independent objective-to-oracle review rather than relying on baseline/reference behavior alone.
 
 Evidence: `docs/reviews/evidence/v1/HELDOUT_CUSTODY/custody-report-2026-10-18.md:52-54`.
