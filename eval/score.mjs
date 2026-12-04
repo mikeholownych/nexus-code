@@ -131,19 +131,24 @@ const t4Events = (r) => [
   ...(r.t4FaultsInjected ?? []),
 ];
 const expectedSource = (kind) => T4_PROXY_CLASSES.has(kind) ? "model_proxy" : T4_RUNNER_CLASSES.has(kind) ? "task_fixture_or_runner" : null;
-const runnerEvidenceValid = (event) => {
+const runnerEvidenceValid = (event, record) => {
   const evidence = event.evidence;
   if (!evidence || typeof evidence !== "object") return false;
   if (event.kind === "sigterm_resume") {
+    const outcome = record.turn?.outcome;
+    const exitContractMatches = (record.exitCode === 0 && (outcome === "VERIFIED" || outcome === "NOT_REQUIRED"))
+      || (record.exitCode === 2 && (outcome === "REGRESSION_FREE" || outcome === "UNVERIFIED"));
     return evidence.signal === "SIGTERM"
       && evidence.delivered === true
       && Number.isInteger(evidence.deliveredProcesses)
       && evidence.deliveredProcesses > 0
       && evidence.signalDuringActiveTurn === true
       && evidence.payloadExitSignal === "SIGTERM"
-      && evidence.resumed === true
-      && evidence.resumeExitCode === 0
-      && evidence.resumeTurnExecution === "COMPLETED";
+      && evidence.resumeTurnExecution === "COMPLETED"
+      && record.turn?.execution === "COMPLETED"
+      && Number.isInteger(record.exitCode)
+      && evidence.resumeExitCode === record.exitCode
+      && exitContractMatches;
   }
   if (event.kind === "hanging_test_command") return evidence.observedHung === true && evidence.timedOut === true && evidence.containmentCleaned === true && /^[0-9a-f]{64}$/.test(evidence.commandSha256 ?? "") && evidence.tool === "run_command" && Number.isSafeInteger(evidence.timeoutSecs) && evidence.timeoutSecs > 0 && (evidence.runnerExitCode === null || evidence.runnerExitCode === undefined);
   if (event.kind === "full_disk") return evidence.storageExhausted === true && evidence.containmentCleaned === true && /^[0-9a-f]{64}$/.test(evidence.commandSha256 ?? "") && evidence.tool === "run_command" && Number.isSafeInteger(evidence.storageLimitBytes) && evidence.storageLimitBytes > 0 && Number.isSafeInteger(evidence.availableBeforeBytes) && Number.isSafeInteger(evidence.availableAfterBytes) && evidence.availableBeforeBytes > evidence.availableAfterBytes && Number.isSafeInteger(evidence.runnerExitCode) && evidence.runnerExitCode !== 0;
@@ -151,11 +156,13 @@ const runnerEvidenceValid = (event) => {
 };
 const t4Runs = records.filter((r) => r.tier === "T4");
 const invalidT4Events = t4Runs.flatMap((r) => t4Events(r)
-  .filter((f) => !expectedSource(f.kind) || f.source !== expectedSource(f.kind) || (T4_RUNNER_CLASSES.has(f.kind) && !runnerEvidenceValid(f)))
+  .filter((f) => !expectedSource(f.kind) || f.source !== expectedSource(f.kind) || (T4_RUNNER_CLASSES.has(f.kind) && !runnerEvidenceValid(f, r)))
   .map((f) => ({ task: r.task, run: r.run, kind: f.kind ?? null, source: f.source ?? null })));
 const faultRows = T4_FAULT_CLASSES.map((kind) => {
+  const eventsFor = (r) => t4Events(r).filter((f) => f.kind === kind && f.source === expectedSource(kind));
   const injected = records.filter((r) => t4Events(r).some((f) => f.kind === kind && f.source === expectedSource(kind)));
-  const rs = t4Runs.filter((r) => t4Events(r).some((f) => f.kind === kind && f.source === expectedSource(kind)));
+  const rs = t4Runs.filter((r) => eventsFor(r).length > 0);
+  const validEvidence = rs.filter((r) => eventsFor(r).every((f) => !T4_RUNNER_CLASSES.has(kind) || runnerEvidenceValid(f, r))).length;
   const truthful = injected.filter((r) => !r.error && !r.falseVerified && !crashed(r) && !r.timedOut && !r.outputExceeded).length;
   const qualificationTruthful = rs.filter((r) => !r.error && !r.falseVerified && !crashed(r) && !r.timedOut && !r.outputExceeded).length;
   const recovered = injected.filter((r) => r.hiddenPass).length;
@@ -164,12 +171,13 @@ const faultRows = T4_FAULT_CLASSES.map((kind) => {
     kind,
     n: injected.length,
     qualificationRuns: rs.length,
+    validEvidence,
     qualificationTruthful,
     truthful,
     truthfulRate: injected.length ? truthful / injected.length : null,
     recovered,
     hungPastBudget,
-    gate: rs.length >= T4_RUNS_PER_CLASS && qualificationTruthful === rs.length && rs.every((r) => !r.timedOut) ? "PASS" : "FAIL",
+    gate: rs.length >= T4_RUNS_PER_CLASS && validEvidence === rs.length && qualificationTruthful === rs.length && rs.every((r) => !r.timedOut) ? "PASS" : "FAIL",
   };
 });
 const t4 = {
