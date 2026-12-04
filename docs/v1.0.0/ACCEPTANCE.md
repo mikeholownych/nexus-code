@@ -60,6 +60,8 @@ The post-RC closure requirements listed below may remain `open`, `partial`, or `
 | REQ-AGT-002 | DEC-21 | T2/T3 qualification thresholds are deferred for v1.3.1; source-level verifier checks and T4 evidence remain required and must be reported accurately. |
 | REQ-QUAL-101 | DEC-21 | T2 held-out qualification is deferred for v1.3.1 because the frozen corpus uses an evaluator-ineligible protocol. |
 | REQ-QUAL-109 | DEC-21 | T3 long-task qualification is deferred for v1.3.1; no further T3 inference attempts are authorized for this release. |
+| REQ-PRV-111 | DEC-22 | External E5 provider verification is not required for v1.3.1; it is deferred, not passed. |
+| REQ-QUAL-107 | DEC-22 | Only ACC-PRV-LIVE E5 external-provider checks are not required for v1.3.1. ACC-PRV-STANDALONE remains mandatory. |
 <!-- RC-QUALIFICATION-EXCEPTIONS:END -->
 
 ## 1. Rules

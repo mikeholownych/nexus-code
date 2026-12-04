@@ -288,6 +288,22 @@ This amendment is **narrow by design**. It applies only to corpora where the mea
 
 **Affected:** ACCEPTANCE §§1.1, 3 and 6; exact-RC qualification record; v1.3.1 readiness and release notes; issue #1.
 
+## DEC-22: v1.3.1 external provider checks deferred under no-spend instruction
+
+**Status: accepted by owner instruction, 2026-12-04.** This decision applies only to v1.3.1.
+
+**Direction.** Do not make paid or external-provider inference calls for v1.3.1. Run applicable inference validation through the configured local gateway. Defer the E5 external-provider verification checks for this release and report them as not required under this decision, not as passed.
+
+**Basis.** The owner has directed that no money be spent and authorized tests to use local inference. E5 is a separate external-provider matrix and is not satisfied by local-gateway checks.
+
+**Scope.** `REQ-PRV-111`'s external E5 verification and `REQ-QUAL-107`'s `ACC-PRV-LIVE` E5 portion are not required for v1.3.1. `ACC-PRV-STANDALONE`, local gateway checks, profile-specific tests, T4, safety, artifact identity, independent acceptance, and stable publication checks remain required. This does not change DEC-05 thresholds, DEC-06 provider classifications for future releases, or authorize a claim that an external provider passed.
+
+**Qualification applicability:** REQ-PRV-111 = NOT REQUIRED for v1.3.1 external E5 provider verification; no pass is claimed. REQ-QUAL-107 = NOT REQUIRED only for v1.3.1 ACC-PRV-LIVE external E5 provider checks; ACC-PRV-STANDALONE remains required.
+
+**Disclosure.** Readiness records and release notes must identify the E5 external-provider checks as deferred by DEC-22. Do not infer provider compatibility or qualification from local-gateway evidence.
+
+**Affected:** ACCEPTANCE §§1.1, 3.1, 4.3 and 6; exact-RC qualification record; v1.3.1 readiness and RC notes; issue #1.
+
 ## Owner and external actions required (not performed by the audit)
 
 | # | Action | Why | When |
