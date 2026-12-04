@@ -1116,14 +1116,6 @@ export function grantRunAsAccess(user, targets) {
   }
 }
 
-/** Make evaluator-owned workspace files readable to the operator through the scoped ACL mask. */
-export async function normalizeRunAsPermissions(user, dir, wrapSpec) {
-  const spec = isolatedProcessArgv({ cwd: dir, command: "/usr/bin/chmod", argv: ["-R", "u+rwX,g+rwX,o-rwx", "/workspace"], timeoutMs: 60_000 });
-  const result = await runIsolatedProcess(wrapSpec(user, spec), { outputLimit: 1_000_000 });
-  if (result.timedOut || result.error) throw new Error(`could not normalise evaluator file permissions (${result.error ?? "timeout"})`);
-  return result;
-}
-
 export function stageHiddenFiles(source, ws, relativeTarget, { readOnlyHidden = false } = {}) {
   assertNoSymlinks(source);
   const relFiles = [];
