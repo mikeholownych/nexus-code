@@ -172,6 +172,23 @@ describe("CLI nexus upgrade command execution and exit codes", () => {
     assert.equal(parsed.release.tag, NEWER_STABLE_TAG);
   });
 
+  it("flushes the complete JSON error before exiting when stdout is a pipe", async () => {
+    // execFile gives the child a pipe (not a TTY), so an immediate process.exit() could drop
+    // buffered output. The whole JSON document must still arrive intact.
+    const res = await runCliAsync(["upgrade", "--check", "--json", "--version", MISSING_RELEASE_TAG], {
+      env: {
+        ...process.env,
+        NEXUS_RELEASES_API: `http://127.0.0.1:${port}/api/releases`,
+        NEXUS_RELEASE_BASE_URL: `http://127.0.0.1:${port}/download`,
+      },
+    });
+    assert.equal(res.code, 2);
+    const parsed = JSON.parse(res.stdout); // throws if any buffered output was lost or appended
+    assert.equal(parsed.tool, "nexus upgrade");
+    assert.equal(parsed.status, "error");
+    assert.ok(parsed.error.includes(MISSING_RELEASE_TAG));
+  });
+
   it("returns exit code 2 on operational error (release not found)", async () => {
     const res = await runCliAsync(["upgrade", "--check", "--version", MISSING_RELEASE_TAG], {
       env: {
