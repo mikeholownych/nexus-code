@@ -52,7 +52,8 @@ export function resourceConfigProblem(resources) {
   if (mountProblem) return mountProblem;
   const workspaceSize = stat.blocks * stat.bsize;
   if (splitStorage ? workspaceSize !== workspaceLimit : workspaceSize > workspaceLimit) {
-    return `resources.workspaceRoot tmpfs is ${workspaceSize} bytes; expected ${splitStorage ? "exactly" : "at most"} ${workspaceLimit} bytes`;
+    if (!splitStorage) return `resources.workspaceRoot tmpfs is ${workspaceSize} bytes; mount a dedicated tmpfs with size<=storageBytes (${storageBytes})`;
+    return `resources.workspaceRoot tmpfs is ${workspaceSize} bytes; expected exactly ${workspaceLimit} bytes`;
   }
   if (splitStorage) {
     let homeStat;
