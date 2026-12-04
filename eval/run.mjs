@@ -14,6 +14,7 @@ import { fetchModelEntryThroughProxy } from "./preflight_model.mjs";
 import { asUserSpec, corpusManifestProblem, corpusTaskRows, fetchModelEntry, hiddenTestIsolationProblem, modelFingerprint, nexusLimitsProblem, qualificationBudgetProblem, runtimeCorpusOverlapProblem, taskTreeDigest, validateTask } from "./validate.mjs";
 import { agentIdentityRuntimePaths, agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
 import { cleanupRunDirectory, normalizeRunAsPermissions } from "./cleanup.mjs";
+import { executeTaskMatrix } from "./run_matrix.mjs";
 import { runBlackBoxOracle } from "./oracle.mjs";
 import { stageRepoWorkspace } from "./workspace.mjs";
 import { applyAgentChanges, cloneWorkspace } from "./hardened_check.mjs";
@@ -192,15 +193,24 @@ fs.writeFileSync(path.join(args.out, "manifest.json"), JSON.stringify({
 }, null, 2) + "\n");
 
 // Run-major order (every task once, then again): a pass cut short still has the same number of runs per task.
+const selectedRows = [];
 for (let run = 1; run <= runs; run++) {
-  for (const { id, dir, treeSha256, task: taskData, versionedDataset } of taskRecords) {
-    if (pairs && !pairs.some(([t, r]) => t === id && Number(r) === run)) continue;
-    assertTaskSnapshotDigest({ dir, treeSha256, id, versionedDataset });
-    const task = { ...taskData, dir };
-    const record = await runOnce(task, run);
-    fs.appendFileSync(resultsFile, JSON.stringify(record) + "\n");
-    console.log(`${new Date().toISOString()} ${config.name} ${id} run ${run}: ${record.turn?.outcome ?? record.error ?? `exit ${record.exitCode}`} hidden=${record.hiddenPass} regression=${record.regressionPass} ${Math.round(record.wallMs / 1000)}s`);
+  for (const taskRecord of taskRecords) {
+    if (pairs && !pairs.some(([t, r]) => t === taskRecord.id && Number(r) === run)) continue;
+    selectedRows.push({ run, taskRecord });
   }
+}
+const matrixResult = await executeTaskMatrix(selectedRows, async ({ run, taskRecord: { id, dir, treeSha256, task: taskData, versionedDataset } }) => {
+  assertTaskSnapshotDigest({ dir, treeSha256, id, versionedDataset });
+  const task = { ...taskData, dir };
+  const record = await runOnce(task, run);
+  fs.appendFileSync(resultsFile, JSON.stringify(record) + "\n");
+  console.log(`${new Date().toISOString()} ${config.name} ${id} run ${run}: ${record.turn?.outcome ?? record.error ?? `exit ${record.exitCode}`} hidden=${record.hiddenPass} regression=${record.regressionPass} ${Math.round(record.wallMs / 1000)}s`);
+  return record;
+});
+if (!matrixResult.complete) {
+  console.error(`eval/run.mjs: stopping matrix after ${matrixResult.completedRows} row(s); ${matrixResult.reason} prevents safe continuation`);
+  process.exitCode = 2;
 }
 
 async function runOnce(task, run) {
