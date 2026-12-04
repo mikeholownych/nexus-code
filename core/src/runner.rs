@@ -104,7 +104,7 @@ fn command_env_allowed(name: &str, optin: &[String]) -> bool {
 }
 
 /// Inherited variables a spawned command must not see: credential-looking names that the operator did not opt in.
-fn credential_env_to_remove() -> Vec<String> {
+fn credential_env_to_remove() -> Vec<std::ffi::OsString> {
     let optin: Vec<String> = std::env::var("NEXUS_COMMAND_ENV_PASSTHROUGH")
         .unwrap_or_default()
         .split(',')
@@ -112,8 +112,13 @@ fn credential_env_to_remove() -> Vec<String> {
         .filter(|n| !n.is_empty())
         .collect();
     std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|name| is_credential_name(name) && !command_env_allowed(name, &optin))
+        .filter_map(|(name, _)| {
+            // Classify on a lossy spelling so a non-UTF-8 credential-shaped name still matches,
+            // but remove the real OsString so its value cannot leak to the child. `Command`
+            // inherits the parent environment and only drops the names returned here.
+            let lossy = name.to_string_lossy();
+            (is_credential_name(&lossy) && !command_env_allowed(&lossy, &optin)).then_some(name)
+        })
         .collect()
 }
 
@@ -1157,25 +1162,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn credential_env_to_remove_skips_non_utf8_names() {
+    fn credential_env_to_remove_includes_non_utf8_credential_names() {
         use std::os::unix::ffi::OsStringExt;
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let non_utf8 = std::ffi::OsString::from_vec(vec![
-            b'N', b'E', b'X', b'_', 0xff, b'_', b'K', b'E', b'Y',
-        ]);
+        // A non-UTF-8 name must not panic (std::env::vars() panics on one) and must still be
+        // classified as a credential and returned for removal as the real OsString.
+        let non_utf8 = std::ffi::OsString::from_vec(b"NEXUS_GATEWAY_TOKEN\xff".to_vec());
         unsafe {
             std::env::set_var(&non_utf8, "sk-non-utf8");
-            std::env::set_var("NEXUS_TEST_RUNNER_API_KEY", "sk-utf8-sentinel");
         }
-        // A non-UTF-8 variable name must be skipped, not panic (std::env::vars() panics on one).
         let removed = credential_env_to_remove();
         unsafe {
             std::env::remove_var(&non_utf8);
-            std::env::remove_var("NEXUS_TEST_RUNNER_API_KEY");
         }
         assert!(
-            removed.contains(&"NEXUS_TEST_RUNNER_API_KEY".to_string()),
-            "the UTF-8 credential is still removed"
+            removed.iter().any(|name| name == &non_utf8),
+            "the non-UTF-8 credential name must be removed"
         );
     }
 
@@ -1206,6 +1208,36 @@ mod tests {
             res.stdout
         );
         assert!(res.stdout.contains("NEXUS_TEST_RUNNER_PLAIN=plain-visible"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_command_does_not_inherit_non_utf8_credentials() {
+        use std::os::unix::ffi::OsStringExt;
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        // A credential-shaped name that is not valid UTF-8 must still be stripped from the
+        // child environment, not just skipped when building the removal list.
+        let name = std::ffi::OsString::from_vec(b"NEXUS_GATEWAY_TOKEN\xff".to_vec());
+        unsafe {
+            std::env::set_var(&name, "sk-non-utf8-sentinel");
+        }
+        let cwd = std::env::current_dir().unwrap();
+        let res = run_command(
+            RunCommandArgs {
+                command: "env".to_string(),
+                ..Default::default()
+            },
+            &cwd,
+        );
+        unsafe {
+            std::env::remove_var(&name);
+        }
+        let res = res.expect("env runs");
+        assert!(
+            !res.stdout.contains("sk-non-utf8-sentinel"),
+            "non-UTF-8 credential leaked: {}",
+            res.stdout
+        );
     }
 
     #[test]
