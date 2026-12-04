@@ -1455,11 +1455,15 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
 
         let mut match_idx = None;
-        for i in 0..=file_lines.len().saturating_sub(old_block.len()) {
-            let slice = &file_lines[i..i + old_block.len()];
-            if slice == old_block.as_slice() {
-                match_idx = Some(i);
-                break;
+        // A hunk longer than the file can never match; guard the slice so the
+        // `i..i + old_block.len()` range below cannot run past the end and panic.
+        if old_block.len() <= file_lines.len() {
+            for i in 0..=file_lines.len() - old_block.len() {
+                let slice = &file_lines[i..i + old_block.len()];
+                if slice == old_block.as_slice() {
+                    match_idx = Some(i);
+                    break;
+                }
             }
         }
 
@@ -1641,6 +1645,29 @@ mod tests {
         assert!(result.is_err(), "patch_file must refuse a file above the read limit");
         assert!(result.unwrap_err().contains("8 MB"));
         assert_eq!(fs::read(&target).unwrap(), before, "the oversized file was modified");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_patch_file_hunk_longer_than_the_file_is_an_error_not_a_panic() {
+        let dir = std::env::temp_dir().join(format!("test_patch_long_hunk_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("small.txt");
+        fs::write(&target, "a\n").unwrap();
+        let before = fs::read(&target).unwrap();
+
+        // The hunk has three old/context lines but the file has only one: this used to
+        // slice past the end of `file_lines` and panic (exit 101).
+        let result = patch_file(
+            PatchFileArgs {
+                path: "small.txt".into(),
+                patch: "@@ -1,3 +1,3 @@\n a\n b\n c\n".into(),
+            },
+            &dir,
+        );
+        let err = result.expect_err("an over-long hunk must report a mismatch, not panic");
+        assert!(err.contains("Hunk failed to match context"), "unexpected error: {err}");
+        assert_eq!(fs::read(&target).unwrap(), before, "the file was modified");
         fs::remove_dir_all(&dir).ok();
     }
 

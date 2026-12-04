@@ -5,6 +5,8 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+use crate::file_ops::MAX_READ_BYTES;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TrigramSearchArgs {
     pub query: String,
@@ -60,9 +62,13 @@ impl TrigramIndex {
             if p.is_file() {
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
                 if matches!(ext, "rs" | "ts" | "js" | "py" | "go" | "c" | "cpp" | "json" | "md" | "toml") {
-                    if let Ok(mut f) = File::open(p) {
+                    if let Ok(f) = File::open(p) {
+                        // Bound each file like every other reader (REQ-SEC-107): an unbounded
+                        // read_to_end plus one index entry per 3-byte window is a memory DoS.
                         let mut buf = Vec::new();
-                        if f.read_to_end(&mut buf).is_ok() {
+                        if f.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut buf).is_ok()
+                            && buf.len() <= MAX_READ_BYTES
+                        {
                             self.index_file(p, &buf);
                         }
                     }
@@ -120,7 +126,10 @@ impl TrigramIndex {
 pub fn execute_trigram_search(args: TrigramSearchArgs, base_dir: &Path) -> Result<TrigramSearchResult, String> {
     let mut index = TrigramIndex::new();
     let search_root = if let Some(ref rel) = args.path {
-        base_dir.join(rel)
+        // Confine the caller-supplied path to the workspace, exactly like every other
+        // file/search tool; base_dir.join(rel) would follow `..` or an absolute path
+        // out of the workspace and read host files.
+        crate::file_ops::resolve_safe_path(base_dir, rel)?
     } else {
         base_dir.to_path_buf()
     };
@@ -191,5 +200,54 @@ mod tests {
         let candidates_inv = index.find_candidate_files("invoice").unwrap();
         assert!(candidates_inv.contains(&path2));
         assert!(!candidates_inv.contains(&path1));
+    }
+
+    #[test]
+    fn test_trigram_search_confines_the_caller_path() {
+        let root = std::env::temp_dir().join(format!("test_trigram_jail_{}", std::process::id()));
+        let workspace = root.join("workspace");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("leak.rs"), "const S3CR3T_TOKEN = \"hunter2\";\n").unwrap();
+        std::fs::write(workspace.join("in.rs"), "const S3CR3T_TOKEN = \"inside\";\n").unwrap();
+
+        // An absolute path outside the workspace is rejected instead of read.
+        let absolute = execute_trigram_search(
+            TrigramSearchArgs { query: "S3CR3T_TOKEN".into(), path: Some(outside.to_string_lossy().into_owned()), max_results: 50 },
+            &workspace,
+        );
+        assert!(absolute.is_err(), "an absolute path outside the workspace must be refused: {absolute:?}");
+
+        // A `..` traversal is rejected too.
+        let traversal = execute_trigram_search(
+            TrigramSearchArgs { query: "S3CR3T_TOKEN".into(), path: Some("../outside".into()), max_results: 50 },
+            &workspace,
+        );
+        assert!(traversal.is_err(), "a `..` traversal must be refused: {traversal:?}");
+
+        // A relative path inside the workspace still works.
+        let inside = execute_trigram_search(
+            TrigramSearchArgs { query: "S3CR3T_TOKEN".into(), path: Some(".".into()), max_results: 50 },
+            &workspace,
+        );
+        let inside = inside.expect("an in-workspace path stays searchable");
+        assert!(inside.matches.iter().any(|m| m.file.ends_with("in.rs")));
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn test_trigram_index_skips_files_above_the_read_limit() {
+        let dir = std::env::temp_dir().join(format!("test_trigram_limit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.rs");
+        std::fs::write(&big, vec![b'x'; MAX_READ_BYTES + 1]).unwrap();
+
+        let mut index = TrigramIndex::new();
+        index.index_directory(&dir);
+        assert!(index.indexed_files.is_empty(), "a file above the read limit must not be indexed");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
