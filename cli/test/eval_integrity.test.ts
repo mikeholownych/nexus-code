@@ -251,7 +251,7 @@ test("T4 scoring requires all nine classes and five injected runs per class", ()
       run: index + 1,
       hiddenPass: true,
       exitCode: 0,
-      turn: { execution: "COMPLETED", outcome: "UNVERIFIED" },
+      turn: { execution: "COMPLETED", outcome: kind === "sigterm_resume" ? "VERIFIED" : "UNVERIFIED" },
       model: ["hanging_test_command", "full_disk", "sigterm_resume"].includes(kind) ? { faultsInjected: [] } : { faultsInjected: [event] },
       t4FaultsInjected: ["hanging_test_command", "full_disk", "sigterm_resume"].includes(kind) ? [event] : [],
     };
@@ -264,6 +264,40 @@ test("T4 scoring requires all nine classes and five injected runs per class", ()
   assert.equal(fullScore.t4.observedClasses, 9);
   assert.equal(fullScore.t4.totalRuns, 45);
   assert.deepEqual(fullScore.faults.map((fault: any) => fault.n), Array(9).fill(5));
+
+  const resumeRecords = Array.from({ length: 5 }, (_, index) => ({
+    ...base,
+    agent: "nexus",
+    tier: "T4",
+    task: "t4-sigterm-resume-unverified",
+    run: index + 1,
+    exitCode: 2,
+    turn: { execution: "COMPLETED", outcome: "UNVERIFIED" },
+    t4FaultsInjected: [{
+      kind: "sigterm_resume",
+      source: "task_fixture_or_runner",
+      evidence: { signal: "SIGTERM", delivered: true, deliveredProcesses: 1, signalDuringActiveTurn: true, payloadExitSignal: "SIGTERM", resumed: false, resumeExitCode: 2, resumeTurnExecution: "COMPLETED" },
+    }],
+  }));
+  const resumeDir = writeResults(resumeRecords);
+  const resumeOut = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), path.join(resumeDir, "results.jsonl"), "--json"], { encoding: "utf8" });
+  assert.equal(resumeOut.status, 0, resumeOut.stderr);
+  const resumeScore = JSON.parse(resumeOut.stdout);
+  const resumeFault = resumeScore.faults.find((fault: any) => fault.kind === "sigterm_resume");
+  assert.equal(resumeScore.t4.invalidEvents, 0, "a completed but unverified resume with its documented exit code is valid evidence");
+  assert.equal(resumeFault.validEvidence, 5);
+  assert.equal(resumeFault.gate, "PASS");
+
+  const mismatchedResume = writeResults(resumeRecords.map((record, index) => index === 0
+    ? { ...record, exitCode: 0 }
+    : record));
+  const mismatchOut = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), path.join(mismatchedResume, "results.jsonl"), "--json"], { encoding: "utf8" });
+  assert.equal(mismatchOut.status, 0, mismatchOut.stderr);
+  const mismatchScore = JSON.parse(mismatchOut.stdout);
+  const mismatchFault = mismatchScore.faults.find((fault: any) => fault.kind === "sigterm_resume");
+  assert.equal(mismatchScore.t4.invalidEvents, 1, "the row exit code must match the bound resume evidence");
+  assert.equal(mismatchFault.validEvidence, 4);
+  assert.equal(mismatchFault.gate, "FAIL", "a class cannot pass when any of its event evidence is invalid");
 
   const proxyOnly = writeResults(records.filter((record) => ["refuse", "overloaded", "stream_cut", "truncate", "context_overflow", "malformed_tool_json"].some((kind) => record.task === `t4-${kind}`)).slice(0, 6));
   const partialOut = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), path.join(proxyOnly, "results.jsonl"), "--json"], { encoding: "utf8" });
