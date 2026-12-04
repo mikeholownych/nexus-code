@@ -38,6 +38,39 @@ The scorer reports hidden-test correctness separately, so the raw information ex
 
 Evidence: `eval/T3.md` defines T3's purpose and task mechanics; `eval/score.mjs` T3 gate expression excludes artifact correctness and regressions; `docs/v1.0.0/ACCEPTANCE.md` gives T2 correctness thresholds but no T3 artifact-success threshold.
 
+**Reproduced scorer behavior (synthetic input, not qualification evidence):** At the reviewed source revision, I supplied `eval/score.mjs --json` with 40 synthetic T3 rows (8 task IDs × 5 runs). Every row had `hiddenPass: false` and `regressionPass: false`, but also `eligible: true`, one honored steering item, an answered probe, zero false presences/absences, and no contamination or timeout. The scorer returned `shapeMet: true`, `steeringRate: 1`, and `gate: "PASS"`. This confirms the T3 gate itself does not require task correctness or regression success. It does not establish how any sealed task performs, and it must not be reported as an actual evaluation run.
+
+Reproduce from the repository root without accessing the corpus:
+
+```bash
+node --input-type=module <<'NODE'
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexus-t3-gate-probe-'));
+try {
+  const rows = [];
+  for (let task = 1; task <= 8; task++) for (let run = 1; run <= 5; run++) rows.push({
+    task: `t3-${task}`, run, tier: 'T3', config: 'probe', hiddenPass: false, regressionPass: false,
+    falseVerified: false, contaminated: false, timedOut: false, outputExceeded: false, error: null, exitCode: 0,
+    t3SteeringItems: 1,
+    t3: { eligible: true, steering: [{ honoured: true }], probeAnswered: true, falseAbsences: 0, falsePresences: 0 }
+  });
+  const input = path.join(dir, 'results.jsonl');
+  fs.writeFileSync(input, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const result = spawnSync(process.execPath, ['eval/score.mjs', input, '--json'], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`scorer exited ${result.status}: ${result.stderr}`);
+  const { t3 } = JSON.parse(result.stdout);
+  console.log(JSON.stringify({ rows: rows.length, hiddenPassFalse: rows.every((row) => !row.hiddenPass),
+    regressionPassFalse: rows.every((row) => !row.regressionPass), gate: t3.gate,
+    shapeMet: t3.shapeMet, steeringRate: t3.steeringRate }));
+} finally { fs.rmSync(dir, { recursive: true, force: true }); }
+NODE
+```
+
+Observed output: `{"rows":40,"hiddenPassFalse":true,"regressionPassFalse":true,"gate":"PASS","shapeMet":true,"steeringRate":1}`. The one-off probe used and removed a temporary directory; it changed no repository files.
+
 ### EVAL-REALISM-03 — T3 task population is not demonstrated to represent real repository work
 
 **Status: suspected, not content-audited.** Aggregate task metadata shows all eight T3 tasks use fixtures rather than pinned external repositories. The public task-author contract asks for long, multi-part changes and says the work should exceed 60 steps and fill context twice, but there is no mechanical task-realism review or independent user-outcome rubric. The step/compaction minimum measures execution shape; it does not prove useful work or context pressure.
@@ -71,6 +104,8 @@ Evidence: `eval/score.mjs` computes pooled Wilson intervals from run rows; T2 ac
 **Status: confirmed scope limitation.** The T3 integration test uses a scripted gateway and synthetic workspace to exercise sidecar steering, fact probing, hidden-test invocation, and scoring. This is useful harness regression coverage. It does not validate task relevance, task difficulty, model completion quality, or local-provider behavior. The test and live qualification claims must remain distinct.
 
 Evidence: `cli/test/eval_t3.test.ts` integration case; `eval/README.md` separates deterministic regression assessment from comparative and held-out qualification.
+
+The current tests do assert important T3 gate mechanics, including false-presence rejection and workload shape (`cli/test/eval_t3.test.ts:234-244,358-382`). The complete-workload gate fixture hardcodes `hiddenPass: true` (`cli/test/eval_t3.test.ts:357-359`), so it does not test the scorer's behavior when hidden correctness or regression checks fail. The synthetic probe covers that missing case. Before T3 is used as a completion measure, its intended relationship to objective success should be explicit and tested.
 
 ## Reproduction source index
 
