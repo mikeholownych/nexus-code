@@ -29,6 +29,10 @@ export function t4FixtureProblems(task) {
   return problems;
 }
 
+export function fullDiskStorageLimit(resources) {
+  return Number(resources?.workspaceBytes ?? resources?.storageBytes);
+}
+
 /** Derive fixture evidence only from evaluator-only receipts emitted by the Nexus runner. */
 export function observeT4Fixture(task, agent, containment, resourceContract) {
   const fixture = task.t4Fixture;
@@ -46,7 +50,7 @@ export function observeT4Fixture(task, agent, containment, resourceContract) {
     } }];
   }
   if (fixture.kind === "full_disk") {
-    const limit = Number(resourceContract?.storageBytes);
+    const limit = fullDiskStorageLimit(resourceContract);
     const before = receipt.workspaceAvailableBeforeBytes;
     const after = receipt.workspaceAvailableAfterBytes;
     const exhausted = limit === fixture.storageLimitBytes
