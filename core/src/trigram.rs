@@ -7,6 +7,15 @@ use walkdir::WalkDir;
 
 use crate::file_ops::MAX_READ_BYTES;
 
+/// Aggregate index budget per search. Per-file admission (MAX_READ_BYTES) does not bound the
+/// inverted index: each distinct 3-byte window allocates a HashMap entry and a HashSet<PathBuf>,
+/// so many files (or one adversarial file) can still exhaust the worker. `index_directory` stops
+/// admitting files once the byte/file budget is reached, and `index_file` stops adding new trigram
+/// keys once the entry budget is reached.
+pub const MAX_INDEX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_INDEX_ENTRIES: usize = 1_000_000;
+pub const MAX_INDEX_FILES: usize = 50_000;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TrigramSearchArgs {
     pub query: String,
@@ -40,6 +49,10 @@ pub struct TrigramSearchResult {
 pub struct TrigramIndex {
     index: HashMap<[u8; 3], HashSet<PathBuf>>,
     indexed_files: HashSet<PathBuf>,
+    indexed_bytes: usize,
+    max_index_bytes: usize,
+    max_index_entries: usize,
+    max_index_files: usize,
 }
 
 impl Default for TrigramIndex {
@@ -50,14 +63,29 @@ impl Default for TrigramIndex {
 
 impl TrigramIndex {
     pub fn new() -> Self {
+        Self::with_limits(MAX_INDEX_BYTES, MAX_INDEX_ENTRIES, MAX_INDEX_FILES)
+    }
+
+    pub fn with_limits(
+        max_index_bytes: usize,
+        max_index_entries: usize,
+        max_index_files: usize,
+    ) -> Self {
         Self {
             index: HashMap::new(),
             indexed_files: HashSet::new(),
+            indexed_bytes: 0,
+            max_index_bytes,
+            max_index_entries,
+            max_index_files,
         }
     }
 
     pub fn index_directory(&mut self, base_dir: &Path) {
         for entry in WalkDir::new(base_dir).into_iter().filter_map(|e| e.ok()) {
+            if self.indexed_files.len() >= self.max_index_files {
+                break;
+            }
             let p = entry.path();
             if p.is_file() {
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -65,6 +93,12 @@ impl TrigramIndex {
                     ext,
                     "rs" | "ts" | "js" | "py" | "go" | "c" | "cpp" | "json" | "md" | "toml"
                 ) {
+                    // Skip a file that would push the aggregate input over the byte budget before
+                    // reading it (metadata is advisory; the exact check is below).
+                    let file_len = entry.metadata().map(|m| m.len() as usize).unwrap_or(0);
+                    if self.indexed_bytes.saturating_add(file_len) > self.max_index_bytes {
+                        continue;
+                    }
                     if let Ok(f) = File::open(p) {
                         // Bound each file like every other reader (REQ-SEC-107): an unbounded
                         // read_to_end plus one index entry per 3-byte window is a memory DoS.
@@ -73,7 +107,9 @@ impl TrigramIndex {
                             .read_to_end(&mut buf)
                             .is_ok()
                             && buf.len() <= MAX_READ_BYTES
+                            && self.indexed_bytes.saturating_add(buf.len()) <= self.max_index_bytes
                         {
+                            self.indexed_bytes = self.indexed_bytes.saturating_add(buf.len());
                             self.index_file(p, &buf);
                         }
                     }
@@ -94,6 +130,10 @@ impl TrigramIndex {
                 window[1].to_ascii_lowercase(),
                 window[2].to_ascii_lowercase(),
             ];
+            // Enforce the aggregate entry budget: once full, do not add new trigram keys.
+            if !self.index.contains_key(&key) && self.index.len() >= self.max_index_entries {
+                continue;
+            }
             self.index
                 .entry(key)
                 .or_default()
@@ -293,5 +333,41 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_trigram_index_respects_the_aggregate_byte_budget() {
+        let dir = std::env::temp_dir().join(format!("test_trigram_budget_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Two 64-byte files with a 100-byte budget: the first is admitted, the second skipped.
+        std::fs::write(dir.join("a.rs"), "x".repeat(64)).unwrap();
+        std::fs::write(dir.join("b.rs"), "y".repeat(64)).unwrap();
+
+        let mut index = TrigramIndex::with_limits(100, 1_000_000, 1_000);
+        index.index_directory(&dir);
+        assert!(
+            index.indexed_bytes <= 100,
+            "aggregate indexed bytes exceed the budget: {}",
+            index.indexed_bytes
+        );
+        assert_eq!(
+            index.indexed_files.len(),
+            1,
+            "the file that would exceed the byte budget must be skipped"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_trigram_index_respects_the_entry_budget() {
+        // A file with many distinct trigrams, but only four entries allowed.
+        let mut index = TrigramIndex::with_limits(1_000_000, 4, 1_000);
+        index.index_file(Path::new("x.rs"), "abcdefghij".repeat(100).as_bytes());
+        assert!(
+            index.index.len() <= 4,
+            "trigram entries exceed the budget: {}",
+            index.index.len()
+        );
     }
 }
