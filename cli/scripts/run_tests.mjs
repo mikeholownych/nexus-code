@@ -21,6 +21,9 @@ const files = process.argv.length > 2
       ...fs.readdirSync(path.join(cli, "test")).filter((f) => f.endsWith(".test.ts")).sort().map((f) => path.join("test", f)),
       path.resolve(cli, "../eval/dataset.test.mjs"),
       path.resolve(cli, "../eval/package_runtime.test.mjs"),
+      path.resolve(cli, "../eval/resources.test.mjs"),
+      path.resolve(cli, "../eval/run_as_access.test.mjs"),
+      path.resolve(cli, "../eval/t4_fixtures.test.mjs"),
     ];
 
 const env = {

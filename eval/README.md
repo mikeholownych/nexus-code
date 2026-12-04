@@ -308,6 +308,11 @@ A config's `resources` object — `{ "cpuPercent", "memoryBytes", "tasks", "stor
 task-controlled execution: setup commands, the candidate agent, legacy hidden and regression commands, every black-box
 oracle case and the agent version probe. Qualification refuses to start without it.
 
+Qualification profiles may split the total storage cap between the candidate workspace and the durable Nexus HOME by
+also setting `{ "workspaceBytes", "homeBytes", "homeRoot" }`. Both roots must be separate, exact dedicated tmpfs mounts;
+`workspaceBytes + homeBytes` must equal `storageBytes`. The runner creates each task workspace under `workspaceRoot` and
+its fresh HOME under `homeRoot`. Existing profiles without these optional fields keep the single-root layout.
+
 - Each execution runs under `eval/cgroup_supervisor.mjs` as the only process of its own delegated transient
   `systemd-run --user --scope`. The supervisor writes cgroup v2 `cpu.max` (`cpuPercent`% of one CPU), `memory.max`
   (`memoryBytes`), `memory.swap.max` (0), `memory.oom.group` (1) and `pids.max` (`tasks`) on a `payload` leaf, reads them back, and refuses to
@@ -316,12 +321,14 @@ oracle case and the agent version probe. Qualification refuses to start without 
 - `workspaceRoot` must itself be a dedicated tmpfs mount, not a directory on a shared mount or a bind mount. It must be
   owned by the evaluator harness uid, with owner `rwx` and no group/other read or write permission. Group/other execute
   permission is allowed so a separate evaluator uid can traverse to its per-run ACL-protected directory. For example:
-  `mount -t tmpfs -o size=<storageBytes>,mode=0711,uid=<harness-uid>,gid=<harness-gid> tmpfs <dir>`.
+  `mount -t tmpfs -o size=<workspaceBytes-or-storageBytes>,mode=0711,uid=<harness-uid>,gid=<harness-gid> tmpfs <dir>`.
   The preflight checks `/proc/self/mountinfo`, the mount root and options, the effective tmpfs size, and the cgroup
-  probe. A shared tmpfs such as `/dev/shm` fails even when `storageBytes` is set to its full size. Workspaces and homes
-  are created on this mount. Its filesystem size hard-caps files retained across phases; writes beyond it fail with
-  `ENOSPC`. Runs are serial and each workspace is removed afterwards; `--keep` is refused under the contract.
-- Within that cap, tmpfs pages, including the sandbox's own `/tmp`, are charged to the writing phase's memory cgroup and
+  probe. A shared tmpfs such as `/dev/shm` fails even when `storageBytes` is set to its full size. With the single-root
+  layout, workspaces and homes share this cap. With split storage, `homeRoot` must independently pass the same dedicated
+  tmpfs checks at exactly `homeBytes`; this keeps durable task state writable when the candidate workspace is full. Each
+  filesystem hard-caps its files across phases; writes beyond the workspace cap fail with `ENOSPC`. Runs are serial and
+  each workspace and HOME is removed afterwards; `--keep` is refused under the contract.
+- In either layout, tmpfs pages, including the sandbox's own `/tmp`, are charged to the writing phase's memory cgroup and
   cannot be swapped. A phase therefore also cannot hold more than `memoryBytes` of memory and new writes together. When
   it reaches that bound the whole phase is OOM-killed (`memory.oom.group`), and this is recorded. When a phase's cgroup
   is removed, the kernel moves its charges to the unlimited parent cgroup. Later phases get their own `memoryBytes`,
