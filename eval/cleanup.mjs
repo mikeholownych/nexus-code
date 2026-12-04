@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import { isolatedProcessArgv, runIsolatedProcess } from "./isolate.mjs";
 
 export function permissionNormalizationSpec(uid) {
@@ -27,4 +28,22 @@ export async function normalizeRunAsPermissions(user, dir, wrapSpec) {
     throw new Error(`could not normalise evaluator file permissions (${result.error ?? result.stderr?.trim() ?? `exit ${result.status}`})`);
   }
   return result;
+}
+
+/** Normalize evaluator-owned files when access was prepared, then always try to remove the disposable run directory. */
+export async function cleanupRunDirectory(dir, normalizePermissions = null) {
+  const problems = [];
+  if (normalizePermissions) {
+    try {
+      await normalizePermissions();
+    } catch (error) {
+      problems.push(`permission normalization failed: ${String(error?.message ?? error)}`);
+    }
+  }
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (error) {
+    problems.push(`directory removal failed: ${String(error?.message ?? error)}`);
+  }
+  return problems.length ? `run cleanup failed for ${path.basename(dir)}: ${problems.join("; ")}` : null;
 }
