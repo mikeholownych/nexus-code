@@ -20,7 +20,7 @@ import { applyAgentChanges, cloneWorkspace } from "./hardened_check.mjs";
 import { containmentProblem, resourceProbeProblem, spawnContained } from "./resources.mjs";
 import { StringDecoder } from "node:string_decoder";
 import { commandBaseline, countCompactions, createT3Driver, scoreT3Run, steeringBaseline, steeringPrecondition, t3Snapshot } from "./t3.mjs";
-import { observeT4Fixture } from "./t4_fixtures.mjs";
+import { fullDiskResourceProblem, injectT4RunnerFixture, observeT4Fixture } from "./t4_fixtures.mjs";
 import { assertDatasetTaskDigest, loadDataset } from "./dataset.mjs";
 import { createAgentLaunchPayload, serializeAgentLaunchPayload } from "./runner_api.mjs";
 import { assertTaskSnapshotDigest } from "./runner_integrity.mjs";
@@ -128,7 +128,10 @@ const caBundle = caFile ? writeCaBundle(caFile) : null;
 // A run is valid only with well-formed tasks, hidden tests the agent cannot read, and (for qualification) a model
 // identified beyond its alias. Any problem stops the run before an agent starts (eval/validate.mjs).
 const problems = taskRecords.flatMap(({ id, dir, task }) => {
-  return validateTask(task, dir, { qualification: config.qualification === true }).map((p) => `${id}: ${p}`);
+  return [
+    ...validateTask(task, dir, { qualification: config.qualification === true }),
+    fullDiskResourceProblem(task, config.resources),
+  ].filter(Boolean).map((p) => `${id}: ${p}`);
 });
 const isolation = hiddenTestIsolationProblem(config, tasksDir);
 if (isolation) problems.push(isolation);
@@ -214,6 +217,21 @@ async function runOnce(task, run) {
   let cleanupProblem = null;
   try {
     await prepareWorkspace(task, ws);
+    const runnerFixtureFaults = await injectT4RunnerFixture(task, {
+      workspace: ws,
+      resourceContract: config.resources,
+      workspaceAvailableBytes: (directory) => {
+        const { bavail, bsize } = fs.statfsSync(directory);
+        return Number(bavail) * Number(bsize);
+      },
+      runCommand: (command, cwd) => runIsolated(command, {
+        cwd,
+        home: true,
+        timeoutSec: task.setupTimeoutSec ?? 300,
+        resources: config.resources ?? null,
+        protectedCorpusPaths: protectedCorpusPathsForRun(),
+      }),
+    });
     if (needsEvaluatorConfigurationBaseline(task)) {
       typecheckBaselineWorkspace = fs.mkdtempSync(path.join(scratch, `nexus-eval-typecheck-baseline-${task.id}-`));
       checkDirs.push(typecheckBaselineWorkspace);
@@ -280,7 +298,10 @@ async function runOnce(task, run) {
     const wallMs = agentEndedAt - started;
     if (agent.containmentProblem) throw new Error(`candidate containment failed: ${agent.containmentProblem}`);
     const model = proxy ? proxy.stats() : null;
-    const fixtureFaults = observeT4Fixture(task, agent, agent.resources, config.resources);
+    const fixtureFaults = [
+      ...runnerFixtureFaults,
+      ...observeT4Fixture(task, agent, agent.resources, config.resources),
+    ];
     const contaminated = treeDigest(task.dir) !== sourceBefore || `${agent.stdout}${agent.stderr}`.includes(tasksDir);
     // T3 judges the workspace as it was when the objective's work ended (snapshot taken before the probe turn).
     const t3 = agent.t3Driver ? scoreT3Run({ task, baseline: t3Baseline, driver: agent.t3Driver, preconditions: agent.t3Preconditions, compactions: countCompactions(home) }) : null;
