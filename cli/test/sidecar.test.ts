@@ -356,15 +356,25 @@ describe("SidecarServer: cancellation", () => {
     await withSidecar(script, "review", async ({ server, events, repo, send }) => {
       let shellPid: number | undefined;
       let cancellationVerified = false;
+      const readPid = (file: string): number | undefined => {
+        const pidFile = path.join(repo, file);
+        if (!fs.existsSync(pidFile)) return undefined;
+        const value = Number(fs.readFileSync(pidFile, "utf8").trim());
+        return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+      };
       try {
         await send({ type: "prompt.submit", id: "t-run-command-cancel", text: "run the long command" });
         const approval = await waitForEvent(events, (e) => e.type === "approval.request");
         await send({ type: "approve", id: approval.id });
-        // Read the group leader as soon as the command creates its PID file so all later failure paths can clean it up.
-        await waitUntil(() => fs.existsSync(path.join(repo, "shell.pid")), 5000);
-        shellPid = Number(fs.readFileSync(path.join(repo, "shell.pid"), "utf8").trim());
-        await waitUntil(() => fs.existsSync(path.join(repo, "started.txt")) && fs.existsSync(path.join(repo, "child.pid")), 5000);
-        const childPid = Number(fs.readFileSync(path.join(repo, "child.pid"), "utf8").trim());
+        // The shell creates a redirected output file before writing its contents; wait for a valid PID, not just the file.
+        await waitUntil(() => readPid("shell.pid") !== undefined, 5000);
+        const shellPidValue = readPid("shell.pid");
+        assert.ok(shellPidValue !== undefined, "shell PID file contains a complete process ID");
+        shellPid = shellPidValue;
+        await waitUntil(() => fs.existsSync(path.join(repo, "started.txt")) && readPid("child.pid") !== undefined, 5000);
+        const childPidValue = readPid("child.pid");
+        assert.ok(childPidValue !== undefined, "child PID file contains a complete process ID");
+        const childPid = childPidValue;
         assert.ok(Number.isInteger(shellPid) && shellPid > 0);
         assert.ok(Number.isInteger(childPid) && childPid > 0);
         process.kill(childPid, 0);
