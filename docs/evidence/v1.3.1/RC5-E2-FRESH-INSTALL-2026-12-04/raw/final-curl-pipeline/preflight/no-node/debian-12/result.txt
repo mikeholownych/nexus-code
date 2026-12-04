@@ -1,0 +1,2 @@
+docker_exit=0
+http_requests=1
