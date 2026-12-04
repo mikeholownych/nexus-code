@@ -39,6 +39,18 @@ import {
   upgradeLockHolderLive,
 } from "./upgrade_journal.js";
 
+/**
+ * Exits once stdout and stderr have accepted everything written so far. A write to a pipe is asynchronous, so an
+ * immediate `process.exit()` drops whatever the pipe has not yet taken (65,536 bytes on Linux) while still exiting
+ * with the intended code. Mirrors `exitAfterFlush` in index.ts.
+ */
+function exitAfterFlush(code: number): void {
+  let pending = 2;
+  const done = () => { if (--pending === 0) process.exit(code); };
+  process.stdout.write("", done);
+  process.stderr.write("", done);
+}
+
 export const CANONICAL_REPO = "mikeholownych/nexus-code";
 export const DEFAULT_RELEASES_API = `https://api.github.com/repos/${CANONICAL_REPO}/releases`;
 export const DEFAULT_RELEASE_BASE_URL = `https://github.com/${CANONICAL_REPO}/releases`;
@@ -1397,7 +1409,8 @@ export async function upgradeCommand(options: any): Promise<void> {
 
   if (isCheckOnly && (options.rollbackBinary || options.restoreBackup || options.recover)) {
     console.error("--check cannot be combined with modifying recovery operations.");
-    process.exit(UPGRADE_EXIT.error);
+    exitAfterFlush(UPGRADE_EXIT.error);
+    return;
   }
 
   // 1. Rollback binary command
@@ -1425,7 +1438,8 @@ export async function upgradeCommand(options: any): Promise<void> {
         console.error(`Rollback failed: ${formatDiagnosticForOutput(outcome.error)}`);
       }
     }
-    process.exit(outcome.success ? UPGRADE_EXIT.ok : UPGRADE_EXIT.error);
+    exitAfterFlush(outcome.success ? UPGRADE_EXIT.ok : UPGRADE_EXIT.error);
+    return;
   }
 
   // 2. Restore backup command
@@ -1460,13 +1474,15 @@ export async function upgradeCommand(options: any): Promise<void> {
           : `Restore failed: backup path ${formatDiagnosticForOutput(backupPath)} was not accepted or is unavailable.`);
       }
     }
-    process.exit(restored ? UPGRADE_EXIT.ok : UPGRADE_EXIT.error);
+    exitAfterFlush(restored ? UPGRADE_EXIT.ok : UPGRADE_EXIT.error);
+    return;
   }
 
   // 3. Crash recovery command
   if (options.recover && isCheckOnly) {
     console.error("--check cannot be combined with recovery or restore operations.");
-    process.exit(UPGRADE_EXIT.error);
+    exitAfterFlush(UPGRADE_EXIT.error);
+    return;
   }
   if (options.recover) {
     const outcome = recoverUpgrade(prefix);
@@ -1491,7 +1507,8 @@ export async function upgradeCommand(options: any): Promise<void> {
         console.log(`Recovery check: ${formatDiagnosticForOutput(outcome.details)}`);
       }
     }
-    process.exit(outcome.recovered || outcome.action === "none" ? UPGRADE_EXIT.ok : UPGRADE_EXIT.error);
+    exitAfterFlush(outcome.recovered || outcome.action === "none" ? UPGRADE_EXIT.ok : UPGRADE_EXIT.error);
+    return;
   }
 
   // 4. Automatic crash recovery check at startup
@@ -1506,7 +1523,8 @@ export async function upgradeCommand(options: any): Promise<void> {
     }
     if (!recoveryOutcome.recovered && recoveryOutcome.action !== "none") {
       if (isJson) console.log(JSON.stringify({ schemaVersion:1, tool:"nexus upgrade", status:"error", error:formatDiagnosticForOutput(recoveryOutcome.details) }));
-      process.exit(UPGRADE_EXIT.error);
+      exitAfterFlush(UPGRADE_EXIT.error);
+      return;
     }
   }
 
@@ -1533,7 +1551,9 @@ export async function upgradeCommand(options: any): Promise<void> {
       } else {
         console.error(`nexus upgrade: ${formatDiagnosticForOutput(err)}`);
       }
-      process.exit(UPGRADE_EXIT.error);
+      exitAfterFlush(UPGRADE_EXIT.error);
+      return;
+      return;
     }
 
     const comparison = compareInstallationWithRelease(installed, targetRelease, { force: options.force });
@@ -1593,7 +1613,8 @@ export async function upgradeCommand(options: any): Promise<void> {
           console.log(`\nNexus is already up to date (${installed.version}).`);
         }
       }
-      process.exit(comparison.action === "upgrade" ? UPGRADE_EXIT.updateAvailableOrDeclined : UPGRADE_EXIT.ok);
+      exitAfterFlush(comparison.action === "upgrade" ? UPGRADE_EXIT.updateAvailableOrDeclined : UPGRADE_EXIT.ok);
+      return;
     }
 
     // Modify / installation mode:
@@ -1617,7 +1638,8 @@ export async function upgradeCommand(options: any): Promise<void> {
       } else {
         console.error(`nexus upgrade: ${errorMsg}`);
       }
-      process.exit(UPGRADE_EXIT.error);
+      exitAfterFlush(UPGRADE_EXIT.error);
+      return;
     }
 
     if (comparison.action === "none" && !options.force) {
@@ -1639,7 +1661,8 @@ export async function upgradeCommand(options: any): Promise<void> {
       } else {
         console.log(`Nexus is already up to date (${installed.version}). Use --force to reinstall.`);
       }
-      process.exit(UPGRADE_EXIT.ok);
+      exitAfterFlush(UPGRADE_EXIT.ok);
+      return;
     }
 
     if (comparison.action === "downgrade" && !options.allowDowngrade && !options.yes) {
@@ -1650,7 +1673,8 @@ export async function upgradeCommand(options: any): Promise<void> {
         } else {
           console.error(`nexus upgrade: ${formatDiagnosticForOutput(msg)}`);
         }
-        process.exit(UPGRADE_EXIT.updateAvailableOrDeclined);
+        exitAfterFlush(UPGRADE_EXIT.updateAvailableOrDeclined);
+        return;
       }
     }
 
@@ -1664,7 +1688,8 @@ export async function upgradeCommand(options: any): Promise<void> {
         } else {
           console.error(formatDiagnosticForOutput(msg));
         }
-        process.exit(UPGRADE_EXIT.updateAvailableOrDeclined);
+        exitAfterFlush(UPGRADE_EXIT.updateAvailableOrDeclined);
+        return;
       }
 
       console.log(`Proposed ${comparison.action}:`);
@@ -1686,7 +1711,8 @@ export async function upgradeCommand(options: any): Promise<void> {
 
       if (answer !== "y" && answer !== "yes") {
         console.log(`Upgrade cancelled.`);
-        process.exit(UPGRADE_EXIT.updateAvailableOrDeclined);
+        exitAfterFlush(UPGRADE_EXIT.updateAvailableOrDeclined);
+        return;
       }
     }
 
@@ -1730,7 +1756,8 @@ export async function upgradeCommand(options: any): Promise<void> {
       console.log(`Launcher: ${result.binPath}`);
       console.log(`\nNote: ${result.restartNotice}\n`);
     }
-    process.exit(UPGRADE_EXIT.ok);
+    exitAfterFlush(UPGRADE_EXIT.ok);
+    return;
   } catch (err: any) {
     if (isJson) {
       console.log(
@@ -1748,6 +1775,7 @@ export async function upgradeCommand(options: any): Promise<void> {
     } else {
       console.error(`nexus upgrade failed: ${formatDiagnosticForOutput(err)}`);
     }
-    process.exit(UPGRADE_EXIT.error);
+    exitAfterFlush(UPGRADE_EXIT.error);
+    return;
   }
 }
