@@ -1,0 +1,2 @@
+e415321553630d4b102bb19ca3e93813bc8ac6f148d2eae1e63a1876f5cf33b2  /home/mike/nexus-qualification-private/e2-rc5-20261204-ubuntu24-node22-current-attempt4/install.sh
+c43f50cec6f7ebbc60049b8837f9672c0ccd7e97151aa779ec9435614c9d5b2f  /home/mike/nexus-qualification-private/e2-rc5-20261204-ubuntu24-node22-current-attempt4/release/download/v1.3.1-rc.5/nexus-linux-x86_64-v1.3.1-rc.5.tar.gz
