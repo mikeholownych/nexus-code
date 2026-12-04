@@ -1,5 +1,12 @@
 # v1.3.1 HIR and Release Gate Evidence (measured)
 
+## Current release reconciliation (measured 2026-12-04 14:03 UTC)
+
+- Release head `3c345e806cbb78f2f5b8ba722f4bf27150be2ae0` passed post-merge CI [47342115692](https://github.com/mikeholownych/nexus-code/actions/runs/47342115692) and CodeQL [47342115799](https://github.com/mikeholownych/nexus-code/actions/runs/47342115799). Main is still at `01bae93b5ef9f8e8e4e8222b7b87396f5b49aa28`.
+- PRs #1125, #1126, and #1127 fix deterministic full-disk injection, validate SIGTERM/resume evidence against the actual bounded outcome, and remove a cancellation-test worker-exit race. Their post-merge release CI and CodeQL runs passed. PR #1128 records the exact private RC5 candidate's 8/8 supported fresh-install cells and 12/12 unsupported-runtime refusal cells.
+- T4 attempt 12 passed the corrected scorer at `c564632db2ba473162f4ae4278a7bdda375d459c`: 45/45 rows, 9/9 fault classes, five valid injected events and truthful bounded outcomes per class, zero false VERIFIED, errors, crashes, timeouts, contamination, replacements, or invalid events. Recovery was 4/5 for refusal and stream-cut; all other classes recovered 5/5. Results, manifest, score, config and frozen task-manifest hashes are recorded in the current entry of [`v1.3.1 readiness`](../../releases/v1.3.1-READINESS.md). The run used private CI-built RC5 package SHA-256 `c43f50cec6f7ebbc60049b8837f9672c0ccd7e97151aa779ec9435614c9d5b2f`, bound to source `0c7dc112b4585e4a203778a4aeceb517f65a634d`; it is not yet the published, tag-triggered artifact.
+- DEC-21 defers held-out T2/T3 for v1.3.1. No T3 inference was run in attempt 12, and no further T3 inference will be run for this release. T2/T3 remain unqualified, and this disposition does not waive the remaining standalone, independent-acceptance, exact-RC, or release-publication work.
+
 Snapshot date: 2026-12-02 (UTC). Release branch: `release/v1.3.1`.
 
 ## Current candidate boundary (measured 2026-12-02 16:15 UTC)
