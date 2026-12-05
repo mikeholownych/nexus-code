@@ -25,7 +25,7 @@ const TOOLS: ToolDefinition[] = [{ type: "function", function: { name: "read_fil
 const msgs: ChatMessage[] = [{ role: "system", content: "sys" }, { role: "user", content: "hi" }];
 const KEY = "sk-matrix-key-0001";
 
-type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel" | "incomplete";
+type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel" | "incomplete" | "mid-event" | "malformed" | "stall";
 
 /** The streamed reply a provider of this protocol sends for a scenario. */
 function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): string {
@@ -75,7 +75,7 @@ async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario
       try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
       seen.push({ method: req.method!, url: req.url!, headers: req.headers, body });
       received();
-      if (scenario === "cancel" || scenario === "incomplete") {
+      if (scenario === "cancel" || scenario === "incomplete" || scenario === "mid-event" || scenario === "malformed" || scenario === "stall") {
         res.on("close", closed);
         let partial: string | Buffer;
         if (protocol === "bedrock-converse") {
@@ -94,7 +94,18 @@ async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario
                 : sse({ candidates: [{ content: { parts: [{ text: "partial" }] } }] });
         }
         if (scenario === "incomplete") res.end(partial);
-        else res.write(partial);
+        else if (scenario === "mid-event") {
+          const unfinished = protocol === "bedrock-converse"
+            ? encodeFrame({ ":event-type": "contentBlockDelta", ":message-type": "event" }, JSON.stringify({ contentBlockIndex: 1, delta: { text: "unfinished" } })).subarray(0, 20)
+            : "data: {\"unfinished\":";
+          res.end(protocol === "bedrock-converse" ? Buffer.concat([Buffer.from(partial), Buffer.from(unfinished)]) : `${partial}${unfinished}`);
+        }
+        else if (scenario === "malformed") {
+          const invalid = protocol === "bedrock-converse"
+            ? encodeFrame({ ":event-type": "contentBlockDelta", ":message-type": "event" }, "{")
+            : "data: {invalid-json\n\n";
+          res.end(protocol === "bedrock-converse" ? Buffer.concat([partial, invalid]) : `${partial}${invalid}`);
+        } else res.write(partial);
         return;
       }
       if (scenario === "error") {
@@ -170,6 +181,33 @@ describe("provider stream cancellation conformance", () => {
           (error: unknown) => error instanceof InferenceError && error.kind === "stream_incomplete",
         );
         assert.equal(m.seen.length, 1, "the partial request is not silently retried");
+      } finally {
+        await m.close();
+        if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+        if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+        if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+      }
+    });
+
+    test(`${protocol}: EOF inside an event cannot complete a response`, { timeout: 10_000 }, async () => {
+      const m = await mock(protocol, "mid-event");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock cancellation fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const config = { provider: d.id, endpoint: `${m.origin}${basePathOf(d)}`, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: os.tmpdir(), shell: "bash" } as HarnessConfig;
+        await assert.rejects(
+          new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-mid-event"),
+          (error: unknown) => error instanceof InferenceError && error.kind === "malformed_event",
+        );
+        assert.equal(m.seen.length, 1, "an incomplete event is not replayed");
       } finally {
         await m.close();
         if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
@@ -274,6 +312,72 @@ describe("provider stream cancellation conformance", () => {
         if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
         if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
         if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+      }
+    });
+
+    test(`${protocol}: malformed event after partial output fails closed`, { timeout: 10_000 }, async () => {
+      const m = await mock(protocol, "malformed");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock cancellation fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const config = { provider: d.id, endpoint: `${m.origin}${basePathOf(d)}`, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: os.tmpdir(), shell: "bash" } as HarnessConfig;
+        await assert.rejects(
+          new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-malformed"),
+          (error: unknown) => error instanceof InferenceError && error.kind === "malformed_event",
+        );
+        assert.equal(m.seen.length, 1, "a malformed provider response is not replayed");
+      } finally {
+        await m.close();
+        if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+        if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+        if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+      }
+    });
+
+    test(`${protocol}: a stalled stream stops at the finite total timeout without replay`, { timeout: 10_000 }, async () => {
+      const m = await mock(protocol, "stall");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      const timeoutEnv = {
+        total: process.env.LOCAL_LLM_TIMEOUT_MS,
+        idle: process.env.LOCAL_LLM_IDLE_TIMEOUT_MS,
+        firstByte: process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS,
+      };
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock cancellation fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        process.env.LOCAL_LLM_TIMEOUT_MS = "300";
+        process.env.LOCAL_LLM_IDLE_TIMEOUT_MS = "1000";
+        process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS = "1000";
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const config = { provider: d.id, endpoint: `${m.origin}${basePathOf(d)}`, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: os.tmpdir(), shell: "bash" } as HarnessConfig;
+        await assert.rejects(
+          new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-stall"),
+          (error: unknown) => error instanceof InferenceError && error.kind === "timeout",
+        );
+        assert.equal(m.seen.length, 1, "a timed-out response is not replayed");
+        await m.responseClosed;
+      } finally {
+        await m.close();
+        if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+        if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+        if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+        if (timeoutEnv.total === undefined) delete process.env.LOCAL_LLM_TIMEOUT_MS; else process.env.LOCAL_LLM_TIMEOUT_MS = timeoutEnv.total;
+        if (timeoutEnv.idle === undefined) delete process.env.LOCAL_LLM_IDLE_TIMEOUT_MS; else process.env.LOCAL_LLM_IDLE_TIMEOUT_MS = timeoutEnv.idle;
+        if (timeoutEnv.firstByte === undefined) delete process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS; else process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS = timeoutEnv.firstByte;
       }
     });
   }
