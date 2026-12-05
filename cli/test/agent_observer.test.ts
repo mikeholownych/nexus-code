@@ -428,6 +428,11 @@ describe("Agent local tracing", () => {
         // The exact total is pinned only where the failure is forced; without it a transient CI retry adds a span.
         if (failFirstParent) assert.equal(requests.length, 4, "every attempt, including the retried one, has a span");
         if (failFirstParent) assert.equal(requests.filter((span: any) => span.status?.code === 2).length, 1, "the 503 attempt produced exactly one errored span");
+        if (failFirstParent) {
+          const tracedRequestIds = requests.map((span) => spanAttribute(span, "nexus.inference.request_id"));
+          assert.deepEqual([...tracedRequestIds].sort(), [...gw.requestIds].sort(), "each inference attempt span is bound to the exact dispatched request ID");
+          assert.equal(new Set(tracedRequestIds).size, tracedRequestIds.length, "separate attempts have separate request IDs");
+        }
         const serialized = fs.readFileSync(traceFileFor(agent.getTaskId()), "utf8");
         for (const secret of ["Inspect the workspace", "subagent-response-marker", "parent-response-marker"]) {
           assert.equal(serialized.includes(secret), false);

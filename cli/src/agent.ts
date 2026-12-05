@@ -3415,7 +3415,8 @@ export class AutonomousAgent {
       ];
       let text = "";
       try {
-        const res = await this.submitGenAiRequest(client, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, prompt, (request) => client.chatCompletion(request, [], randomUUID(), signal)));
+        const requestId = randomUUID();
+        const res = await this.submitGenAiRequest(client, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, prompt, (request) => client.chatCompletion(request, [], requestId, signal)));
         text = typeof res.content === "string" ? res.content.trim() : "";
         const reported = client.getProviderId?.() ? client.getLastUsage?.() : undefined;
         this.totalTokens.prompt += reported?.inputTokens ?? calculateContextBudget(prompt, [], contextLimit).totalActiveTokens;
@@ -3923,7 +3924,7 @@ export class AutonomousAgent {
     try {
       const requestId = randomUUID();
       const prompt = buildProbePrompt(requirements, summary);
-      const answer = await this.submitGenAiRequest(this.client, () => this.submitGuardingLength({ step: 0, cutAfterMs: 0 }, prompt, (request) => this.client.chatCompletion(request, [], requestId, probeSignal, "compaction")));
+      const answer = await this.submitGenAiRequest(this.client, requestId, () => this.submitGuardingLength({ step: 0, cutAfterMs: 0 }, prompt, (request) => this.client.chatCompletion(request, [], requestId, probeSignal, "compaction")));
       return parseProbeAnswer(answer.content, requirements);
     } catch (err: any) {
       if (signal?.aborted) throw err;
@@ -3962,7 +3963,7 @@ export class AutonomousAgent {
           this.messages = original;
           this.pendingCompaction = undefined;
         }
-        const res = await this.submitGenAiRequest(this.client, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => this.client.chatCompletion(request, [], requestId, signal, "compaction")));
+        const res = await this.submitGenAiRequest(this.client, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => this.client.chatCompletion(request, [], requestId, signal, "compaction")));
         if (typeof res.content === "string" && res.content.trim()) {
           // CX-3: a second bounded call checks the model's summary against the gating requirements before it is used.
           const verdict = await this.probeCompactionSummary(res.content.trim(), signal);
@@ -4957,7 +4958,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
         }).run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, () =>
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
             this.submitGuardingLength(lengthGuard, this.messages, (request) =>
               activeClient.chatCompletion(request, this.getEffectiveTools(), s.requestId, signal))),
           probe: (probeSignal, opts) =>
@@ -5120,7 +5121,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     }
   }
 
-  private safeStartGenAiInference(options: { operationName: string; providerName: string; requestModel?: string }): SpanHandle | undefined {
+  private safeStartGenAiInference(options: { operationName: string; providerName: string; requestModel?: string; attributes?: TraceAttributes }): SpanHandle | undefined {
     try {
       const recorder = this.getTraceRecorder();
       return recorder?.startGenAiInference({ ...options, ...(this.activeTraceSpanId ? { parentSpanId: this.activeTraceSpanId } : {}) });
@@ -5129,7 +5130,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     }
   }
 
-  private async submitGenAiRequest<T>(client: LocalLlmClient, submit: () => Promise<T>): Promise<T> {
+  private async submitGenAiRequest<T>(client: LocalLlmClient, requestId: string, submit: () => Promise<T>): Promise<T> {
     let providerName = "unknown";
     let requestModel = this.config.model;
     try {
@@ -5138,7 +5139,12 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     } catch {
       // Provider metadata is optional telemetry and must not interrupt inference.
     }
-    const span = this.safeStartGenAiInference({ operationName: "chat", providerName, requestModel });
+    const span = this.safeStartGenAiInference({
+      operationName: "chat",
+      providerName,
+      requestModel,
+      attributes: { "nexus.inference.request_id": requestId },
+    });
     try {
       const response = await submit();
       this.safeEndTraceSpan(span, "ok");

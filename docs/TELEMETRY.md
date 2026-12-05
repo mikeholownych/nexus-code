@@ -20,7 +20,7 @@ Each line is one finished span: a name, a start and end time, a random trace id 
 |---|---|
 | `nexus.agent.turn` (one per turn) | `nexus.task.id`, `nexus.turn.execution`, `nexus.turn.outcome` |
 | `nexus.agent.tool` (one per tool call) | `nexus.tool.name`, `nexus.tool.actor` (agent or subagent), `nexus.tool.step`, `nexus.tool.success`, `nexus.tool.duration_ms` |
-| model request, named `<operation> <model>` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model` |
+| model request, named `<operation> <model>` | `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.request.model`, `nexus.inference.request_id` |
 | `nexus.context.compaction` | `nexus.compaction.trigger`, `nexus.compaction.step`, `nexus.compaction.before_tokens`, `nexus.compaction.after_tokens`, `nexus.compaction.pressure_only`, `nexus.compaction.archived_messages`, `nexus.compaction.durable`, `nexus.compaction.committed` |
 
 What is **not** in it: prompts, model replies, tool arguments, tool output, file contents, file paths, commands, environment variables or credentials. The writer refuses the attribute names that would carry message content or the superseded GenAI names (`gen_ai.prompt`, `gen_ai.completion`, `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system`, `gen_ai.usage.prompt_tokens`, `gen_ai.usage.completion_tokens`). Every span name and attribute value also passes through the same secret classifier that protects outbound requests, and a classified value is replaced irreversibly before the line is written.
