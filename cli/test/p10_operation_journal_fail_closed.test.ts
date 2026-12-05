@@ -5,6 +5,7 @@ import { test } from "node:test";
 import "./helpers/leak_guard.js";
 import { CORE_PROTOCOL_VERSION } from "../src/tools.js";
 import { getBuildIdentity } from "../src/build_identity.js";
+import { parseAnswers } from "../src/core/needs_input.js";
 import { makeAgent, makeWorld } from "./helpers/tool_characterization.js";
 import { startGateway } from "./helpers/fixtures.js";
 
@@ -120,14 +121,18 @@ input.on("line", (line) => {
   } else if (request.method === "write_file") {
     fs.appendFileSync(${JSON.stringify(writeLog)}, "write\\n");
     fs.writeFileSync(${JSON.stringify(effectPath)}, request.params.content);
-    process.exit(23);
+    const count = fs.readFileSync(${JSON.stringify(writeLog)}, "utf8").trim().split("\\n").length;
+    if (count === 1) process.exit(23);
+    process.stdout.write(JSON.stringify({ id: request.id, result: { path: request.params.path, bytes_written: Buffer.byteLength(request.params.content), status: "created" } }) + "\\n");
   }
 });
 `, { mode: 0o755 });
 
-  const gateway = await startGateway(() => ({
+  const gateway = await startGateway((requestNumber) => ({
     kind: "tools",
-    calls: [{ name: "write_file", id: "lost-ack-write", args: { path: "lost-ack-spine.txt", content: "effect happened before RPC acknowledgement\n" } }],
+    calls: [requestNumber === 2
+      ? { name: "write_file", id: "unrelated-write", args: { path: "unrelated.txt", content: "must not run while the first effect is unresolved\n" } }
+      : { name: "write_file", id: "lost-ack-write", args: { path: "lost-ack-spine.txt", content: "effect happened before RPC acknowledgement\n" } }],
   }));
   t.after(() => gateway.close());
 
@@ -165,7 +170,13 @@ input.on("line", (line) => {
   await recoveredAgent.runTurn("Continue the task using the recovered conversation.");
 
   assert.equal(gateway.requests.length, 2, "the new process can ask the provider for the next step");
-  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 1, "a model-requested retry of the same unknown effect must require operator reconciliation");
+  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 1, "a different model-requested side effect cannot replace the unresolved operation");
+  assert.equal(fs.existsSync(path.join(world.repo, "unrelated.txt")), false, "unrelated side effects stay blocked until reconciliation");
+  assert.equal(recoveredAgent.pendingNeedsInput, undefined, "the system does not ask approval for a different operation as a substitute for reconciling the unknown one");
+
+  await recoveredAgent.runTurn("Repeat the original write only after inspection.");
+  assert.equal(gateway.requests.length, 3);
+  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 1, "the exact retry waits for explicit operator approval too");
   assert.equal(fs.readFileSync(effectPath, "utf8"), "effect happened before RPC acknowledgement\n");
   assert.ok(recoveredAgent.pendingNeedsInput, "the repeated call should be blocked for an explicit operator decision");
   const afterRecovery = recoveredAgent.getStateManager().loadTaskState(taskId);
@@ -173,4 +184,15 @@ input.on("line", (line) => {
     afterRecovery.currentOperation?.status === "outcome_unknown" || afterRecovery.currentOperation?.status === "interrupted",
     "a blocked retry must not replace the durable unknown-outcome operation record",
   );
+
+  recoveredAgent.setOperatorAnswers(parseAnswers([`${recoveredAgent.pendingNeedsInput.id}=approve`]));
+  await recoveredAgent.runTurn("I inspected the file and approve retrying that exact operation once.");
+
+  assert.equal(gateway.requests.length, 4, "the exact retry is admitted only after the bound operator answer");
+  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 2, "operator approval permits one explicit retry");
+  const reconciled = recoveredAgent.getStateManager().loadTaskState(taskId);
+  assert.equal(recoveredAgent.lastToolReceipts.at(-1)?.success, true, "the approved retry returns a successful execution receipt");
+  assert.equal(reconciled.currentOperation, null, "the successful result is saved before the settled journal entry is cleared");
+  assert.ok(reconciled.messages.some((message) => message.role === "tool" && message.name === "write_file" && /bytes_written/.test(String(message.content))));
+  assert.equal(recoveredAgent.pendingNeedsInput, undefined);
 });
