@@ -473,6 +473,104 @@ export interface IntegrationReceipt {
   verificationBinding?: IntegrationVerificationBinding;
 }
 
+export type QualityCheckOutcome = "PENDING" | "PASSED" | "FAILED" | "SKIPPED" | "UNAVAILABLE" | "NOT_APPLICABLE" | "TIMED_OUT" | "CANCELLED" | "ERROR";
+export type QualityReviewOutcome = "PENDING" | "SUBMITTED" | "UNAVAILABLE" | "FAILED" | "TIMED_OUT" | "CANCELLED" | "MALFORMED" | "ERROR";
+export type QualityDisposition = "UNRESOLVED" | "FIXED" | "ACCEPTED_WITH_RATIONALE" | "REJECTED_WITH_REASON";
+export type QualityDeliveryOutcome = "PENDING" | "DELIVERED" | "FAILED";
+
+/** Immutable source identity to which all quality evidence for one candidate is bound. */
+export interface QualityChangeBinding {
+  changeId: string;
+  workspaceId: string;
+  baseTree: string;
+  headTree: string;
+  patchSha256: string;
+  acceptanceDigest: string;
+  instructionsDigest: string;
+  checkConfigDigest: string;
+  bindingSha256: string;
+}
+
+export interface QualityCheckRun {
+  runId: string;
+  checkId: string;
+  required: boolean;
+  applicability: "APPLICABLE" | "NOT_APPLICABLE";
+  applicabilityReason?: string;
+  command: string;
+  workingDirectory: string;
+  configurationSha256: string;
+  tool: string;
+  toolVersion: string;
+  startedAt: string;
+  completedAt?: string;
+  outcome: QualityCheckOutcome;
+  exitCode?: number | null;
+  outputSha256?: string;
+  failureReason?: string;
+}
+
+export type QualityReviewerRole = "ai_slop" | "security" | "code";
+export interface QualityFinding {
+  findingId: string;
+  summary: string;
+  sourceLocation?: string;
+  trigger?: string;
+  impact?: string;
+  severity?: "critical" | "high" | "medium" | "low";
+  confidence?: number;
+}
+
+export interface QualityReviewRun {
+  runId: string;
+  role: QualityReviewerRole;
+  invocationId: string;
+  provider: string;
+  model: string;
+  promptSha256: string;
+  instructionsSha256: string;
+  bindingSha256: string;
+  startedAt: string;
+  completedAt?: string;
+  outcome: QualityReviewOutcome;
+  signal?: boolean;
+  slopRating?: "Low" | "Medium" | "Large";
+  reportSha256?: string;
+  failureReason?: string;
+  findings: QualityFinding[];
+}
+
+export interface QualityFindingDisposition {
+  dispositionId: string;
+  reviewRunId: string;
+  findingId: string;
+  decision: QualityDisposition;
+  actor: string;
+  reason: string;
+  at: string;
+  replacementReviewRunId?: string;
+}
+
+export interface QualityDeliveryAttempt {
+  attemptId: string;
+  evidenceKind: "check" | "finding";
+  evidenceId: string;
+  targetUnitId: string;
+  attemptedAt: string;
+  outcome: QualityDeliveryOutcome;
+  failureReason?: string;
+}
+
+/** Per-change quality evidence. Eligibility is derived from this record and is never persisted as a pass flag. */
+export interface QualityChangeRecord {
+  formatVersion: 1;
+  binding: QualityChangeBinding;
+  checkRuns: QualityCheckRun[];
+  reviewRuns: QualityReviewRun[];
+  findingDispositions: QualityFindingDisposition[];
+  deliveryAttempts: QualityDeliveryAttempt[];
+}
+
 export interface DurableOperationState {
   /** Operation document version; see `operation_schema.ts`. Independent of the task-store envelope version. */
   schemaVersion: typeof CURRENT_OPERATION_SCHEMA_VERSION;
@@ -500,6 +598,8 @@ export interface DurableOperationState {
   startCommit?: string;
   /** Accepted unit integrations, oldest first. */
   integrations?: IntegrationReceipt[];
+  /** Per-candidate quality records, oldest first; merge eligibility is derived, never stored as a mutable flag. */
+  qualityChanges: QualityChangeRecord[];
   /** Operator-created conversation snapshots, oldest first. */
   contextCheckpoints?: ContextCheckpoint[];
   /** Typed inter-unit messages, oldest first; bounded (see `operation_messages.ts`). */
@@ -753,6 +853,7 @@ export function newOperation(
     resources: resources.map((r) => ({ ...r })),
     conditions: [],
     events: [],
+    qualityChanges: [],
     policy: { ...DEFAULT_OPERATION_POLICY, ...policy },
   };
 }

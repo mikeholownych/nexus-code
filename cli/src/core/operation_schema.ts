@@ -25,13 +25,15 @@
  *      verification waivers. Older builds must refuse records carrying that acceptance decision. v13 binds typed
  *      verification to bounded material inputs; a legacy receipt can be read but cannot satisfy that gate. v15 adds an
  *      operator-set per-unit tool-dispatch ceiling so older builds cannot resume a task while ignoring its expanded cap.
+ *      v16 adds per-change quality evidence; older records migrate to an empty collection and cannot inherit a pass.
  *   3. A record from a newer build is refused. It is not corrupt: a build that wrote it can still read it, and
  *      quarantining it would destroy evidence. It is also never interpreted as if it were current.
  *
  * Migration is deliberately additive and lossless: the store writes a byte-identical `.pre-migration-vN` copy of the
  * whole record before the first write at a newer schema version (see `OperationStore.save`).
  */
-import { MAX_VERIFICATION_OUTPUT_PREVIEW, unresolvedAssumptionsProblem, type DurableOperationState, type MergedCheckRun, type OperationPolicy, type WorkUnit } from "./operation.js";
+import { createHash } from "node:crypto";
+import { MAX_VERIFICATION_OUTPUT_PREVIEW, unresolvedAssumptionsProblem, type DurableOperationState, type MergedCheckRun, type OperationPolicy, type QualityChangeBinding, type QualityChangeRecord, type QualityReviewRun, type WorkUnit } from "./operation.js";
 import { specialistInputsProblem } from "./specialist_profiles.js";
 import { parseBoundaryRules } from "./boundary_rules.js";
 import { MAX_TOOL_INVOCATIONS } from "../types.js";
@@ -46,7 +48,7 @@ import {
 export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 15;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 16;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -54,6 +56,42 @@ export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
 const OPERATION_STATUSES = new Set(["RUNNING", "WAITING", "BLOCKED", "PAUSED", "COMPLETE", "CANCELLED"]);
 const WORK_UNIT_STATUSES = new Set(["RUNNABLE", "RUNNING", "PARKED", "WAITING_ON_DEPENDENCY", "COMPLETE", "BLOCKED"]);
 const MERGED_CHECK_STATUSES = new Set(["PASSED", "FAILED", "ENVIRONMENT", "TIMED_OUT", "CANCELLED"]);
+const QUALITY_CHECK_OUTCOMES = new Set(["PENDING", "PASSED", "FAILED", "SKIPPED", "UNAVAILABLE", "NOT_APPLICABLE", "TIMED_OUT", "CANCELLED", "ERROR"]);
+const QUALITY_REVIEW_OUTCOMES = new Set(["PENDING", "SUBMITTED", "UNAVAILABLE", "FAILED", "TIMED_OUT", "CANCELLED", "MALFORMED", "ERROR"]);
+const QUALITY_DISPOSITIONS = new Set(["UNRESOLVED", "FIXED", "ACCEPTED_WITH_RATIONALE", "REJECTED_WITH_REASON"]);
+const QUALITY_DELIVERY_OUTCOMES = new Set(["PENDING", "DELIVERED", "FAILED"]);
+const SHA256 = /^[a-f0-9]{64}$/;
+const GIT_OBJECT_ID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+
+/** Digest the ordered, immutable fields of a quality change binding. */
+export function qualityChangeBindingSha256(binding: Omit<QualityChangeBinding, "bindingSha256">): string {
+  return createHash("sha256").update(JSON.stringify([
+    binding.changeId,
+    binding.workspaceId,
+    binding.baseTree,
+    binding.headTree,
+    binding.patchSha256,
+    binding.acceptanceDigest,
+    binding.instructionsDigest,
+    binding.checkConfigDigest,
+  ])).digest("hex");
+}
+
+function qualityObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function qualityText(value: unknown, max = 4096): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= max && value.trim() === value;
+}
+
+function qualityTimestamp(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function qualityHash(value: unknown): value is string {
+  return typeof value === "string" && SHA256.test(value);
+}
 function validMergedCheckRun(run: MergedCheckRun, passed: boolean): boolean {
   return Boolean(run && typeof run.command === "string" && run.command.trim()
     && typeof run.startedAt === "string" && Number.isFinite(Date.parse(run.startedAt))
@@ -138,6 +176,7 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
     migrated.inferenceOutcomeUnknowns ??= 0;
     migrated.pendingInferenceCalls ??= [];
     migrated.historyKnown ??= false;
+    migrated.qualityChanges ??= [];
   }
   validateOperationState(migrated);
   return migrated;
@@ -146,6 +185,160 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
 /** True when the document on disk is older than this build: the store must keep a pre-migration copy before writing. */
 export function needsMigrationBackup(operationSchemaVersion: unknown): boolean {
   return operationSchemaVersion !== CURRENT_OPERATION_SCHEMA_VERSION;
+}
+
+function validateQualityChanges(state: DurableOperationState): void {
+  if (!Array.isArray(state.qualityChanges)) throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges is not an array`);
+  const changeIds = new Set<string>();
+  const unitIds = new Set(state.units.map((unit) => unit.id));
+  const allRunIds = new Set<string>();
+  const allInvocationIds = new Set<string>();
+  const allFindingIds = new Set<string>();
+  const allDispositionIds = new Set<string>();
+  const allDeliveryIds = new Set<string>();
+  const reviewById = new Map<string, { run: QualityReviewRun; binding: QualityChangeBinding }>();
+  const fixedReviewReferences: Array<{ runId: string | undefined; oldBinding: QualityChangeBinding; changeId: string }> = [];
+  for (const value of state.qualityChanges as unknown[]) {
+    const fail = (message: string): never => { throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges ${message}`); };
+    if (!qualityObject(value) || value.formatVersion !== 1 || !qualityObject(value.binding)) fail("contains an invalid record or binding");
+    const record = value as unknown as QualityChangeRecord;
+    const binding = record.binding;
+    if (!qualityText(binding.changeId, 256) || changeIds.has(binding.changeId)) fail("has a missing or duplicate changeId");
+    changeIds.add(binding.changeId);
+    if (!qualityText(binding.workspaceId, 4096)
+        || !GIT_OBJECT_ID.test(binding.baseTree) || !GIT_OBJECT_ID.test(binding.headTree)
+        || !qualityHash(binding.patchSha256) || !qualityHash(binding.acceptanceDigest)
+        || !qualityHash(binding.instructionsDigest) || !qualityHash(binding.checkConfigDigest)
+        || !qualityHash(binding.bindingSha256)
+        || qualityChangeBindingSha256(binding) !== binding.bindingSha256) fail(`'${binding.changeId}' has an invalid immutable binding`);
+    for (const field of ["checkRuns", "reviewRuns", "findingDispositions", "deliveryAttempts"] as const) {
+      if (!Array.isArray(record[field])) fail(`'${binding.changeId}' has no ${field} array`);
+    }
+
+    const runIds = new Set<string>();
+    const checkRunIds = new Set<string>();
+    for (const run of record.checkRuns) {
+      if (!qualityObject(run) || !qualityText(run.runId, 256) || runIds.has(run.runId) || allRunIds.has(run.runId)
+          || !qualityText(run.checkId, 256) || typeof run.required !== "boolean"
+          || !["APPLICABLE", "NOT_APPLICABLE"].includes(run.applicability)
+          || (run.applicabilityReason !== undefined && !qualityText(run.applicabilityReason, 2048))
+          || !qualityText(run.command, 16_384) || !qualityText(run.workingDirectory, 4096)
+          || !qualityHash(run.configurationSha256) || !qualityText(run.tool, 256) || !qualityText(run.toolVersion, 256)
+          || !qualityTimestamp(run.startedAt) || !QUALITY_CHECK_OUTCOMES.has(run.outcome)) {
+        fail(`'${binding.changeId}' has an invalid check run`);
+      }
+      runIds.add(run.runId);
+      allRunIds.add(run.runId);
+      checkRunIds.add(run.runId);
+      if ((run.outcome === "PENDING") !== (run.completedAt === undefined)
+          || (run.completedAt !== undefined && !qualityTimestamp(run.completedAt))
+          || (run.completedAt !== undefined && Date.parse(run.completedAt) < Date.parse(run.startedAt))
+          || (run.exitCode !== undefined && run.exitCode !== null && !Number.isSafeInteger(run.exitCode))
+          || (run.outputSha256 !== undefined && !qualityHash(run.outputSha256))
+          || (run.failureReason !== undefined && !qualityText(run.failureReason, 2048))
+          || (run.outcome === "PASSED" && (run.exitCode !== 0 || !run.outputSha256))
+          || (run.outcome === "FAILED" && !((typeof run.exitCode === "number" && run.exitCode !== 0) || run.failureReason))
+          || (run.applicability === "NOT_APPLICABLE") !== (run.outcome === "NOT_APPLICABLE")
+          || (run.outcome === "SKIPPED" && !run.applicabilityReason)
+          || (run.applicability === "NOT_APPLICABLE" && !run.applicabilityReason)
+          || (["UNAVAILABLE", "TIMED_OUT", "CANCELLED", "ERROR"].includes(run.outcome) && !run.failureReason)
+          || (run.outcome === "PENDING" && (run.exitCode !== undefined || run.outputSha256 !== undefined || run.failureReason !== undefined))) {
+        fail(`'${binding.changeId}' has inconsistent check evidence for '${run.runId}'`);
+      }
+    }
+
+    const reviewRunIds = new Set<string>();
+    const invocationIds = new Set<string>();
+    const findingIds = new Set<string>();
+    const findingOwner = new Map<string, QualityReviewRun>();
+    for (const run of record.reviewRuns) {
+      if (!qualityObject(run) || !qualityText(run.runId, 256) || runIds.has(run.runId) || allRunIds.has(run.runId)
+          || !["ai_slop", "security", "code"].includes(run.role)
+          || !qualityText(run.invocationId, 256) || invocationIds.has(run.invocationId) || allInvocationIds.has(run.invocationId)
+          || !qualityText(run.provider, 256) || !qualityText(run.model, 256)
+          || !qualityHash(run.promptSha256) || !qualityHash(run.instructionsSha256)
+          || run.bindingSha256 !== binding.bindingSha256 || !qualityTimestamp(run.startedAt)
+          || !QUALITY_REVIEW_OUTCOMES.has(run.outcome) || !Array.isArray(run.findings)) {
+        fail(`'${binding.changeId}' has an invalid review run`);
+      }
+      runIds.add(run.runId);
+      allRunIds.add(run.runId);
+      reviewRunIds.add(run.runId);
+      invocationIds.add(run.invocationId);
+      allInvocationIds.add(run.invocationId);
+      if ((run.outcome === "PENDING") !== (run.completedAt === undefined)
+          || (run.completedAt !== undefined && !qualityTimestamp(run.completedAt))
+          || (run.completedAt !== undefined && Date.parse(run.completedAt) < Date.parse(run.startedAt))
+          || (run.reportSha256 !== undefined && !qualityHash(run.reportSha256))
+          || (run.outcome === "SUBMITTED" && (!run.reportSha256 || !run.completedAt))
+          || (run.outcome !== "SUBMITTED" && run.reportSha256 !== undefined)
+          || (run.outcome !== "SUBMITTED" && (run.signal !== undefined || run.slopRating !== undefined || run.findings.length !== 0))
+          || (["UNAVAILABLE", "FAILED", "TIMED_OUT", "CANCELLED", "MALFORMED", "ERROR"].includes(run.outcome)
+            && !qualityText(run.failureReason, 2048))) {
+        fail(`'${binding.changeId}' has inconsistent review evidence for '${run.runId}'`);
+      }
+      if ((run.role === "ai_slop" && (!run.slopRating || run.findings.length !== 2 || run.signal !== undefined))
+          || (run.role !== "ai_slop" && run.slopRating !== undefined)
+          || (run.role !== "ai_slop" && typeof run.signal !== "boolean")
+          || (run.signal === false && run.findings.length !== 0)
+          || (run.signal === true && run.findings.length === 0)) {
+        fail(`'${binding.changeId}' has a report with invalid role-specific fields in '${run.runId}'`);
+      }
+      reviewById.set(run.runId, { run, binding });
+      for (const finding of run.findings) {
+        if (run.outcome !== "SUBMITTED" || !qualityObject(finding) || !qualityText(finding.findingId, 256)
+            || findingIds.has(finding.findingId) || allFindingIds.has(finding.findingId) || !qualityText(finding.summary, 8192)
+            || !qualityText(finding.sourceLocation, 4096)
+            || (run.role !== "ai_slop" && (!qualityText(finding.trigger, 4096) || !qualityText(finding.impact, 4096)
+              || typeof finding.severity !== "string" || !["critical", "high", "medium", "low"].includes(finding.severity)
+              || typeof finding.confidence !== "number" || !Number.isFinite(finding.confidence) || finding.confidence < 0 || finding.confidence > 1))) {
+          fail(`'${binding.changeId}' has an invalid finding in '${run.runId}'`);
+        }
+        findingIds.add(finding.findingId);
+        allFindingIds.add(finding.findingId);
+        findingOwner.set(finding.findingId, run);
+      }
+    }
+
+    const dispositionIds = new Set<string>();
+    for (const disposition of record.findingDispositions) {
+      if (!qualityObject(disposition) || !qualityText(disposition.dispositionId, 256) || dispositionIds.has(disposition.dispositionId) || allDispositionIds.has(disposition.dispositionId)
+          || !reviewRunIds.has(disposition.reviewRunId) || !findingIds.has(disposition.findingId)
+          || findingOwner.get(disposition.findingId)?.runId !== disposition.reviewRunId
+          || !QUALITY_DISPOSITIONS.has(disposition.decision) || !qualityText(disposition.actor, 256)
+          || !qualityText(disposition.reason, 4096) || !qualityTimestamp(disposition.at)) {
+        fail(`'${binding.changeId}' has an invalid finding disposition`);
+      }
+      dispositionIds.add(disposition.dispositionId);
+      allDispositionIds.add(disposition.dispositionId);
+      if (disposition.decision === "FIXED") {
+        fixedReviewReferences.push({ runId: disposition.replacementReviewRunId, oldBinding: binding, changeId: binding.changeId });
+      } else if (disposition.replacementReviewRunId !== undefined) {
+        fail(`'${binding.changeId}' has a replacement review on a non-FIXED disposition`);
+      }
+    }
+
+    const deliveryIds = new Set<string>();
+    for (const attempt of record.deliveryAttempts) {
+      const evidenceExists = attempt?.evidenceKind === "check" ? checkRunIds.has(attempt.evidenceId)
+        : attempt?.evidenceKind === "finding" ? findingIds.has(attempt.evidenceId) : false;
+      if (!qualityObject(attempt) || !qualityText(attempt.attemptId, 256) || deliveryIds.has(attempt.attemptId) || allDeliveryIds.has(attempt.attemptId)
+          || !evidenceExists || !unitIds.has(attempt.targetUnitId)
+          || !qualityTimestamp(attempt.attemptedAt) || !QUALITY_DELIVERY_OUTCOMES.has(attempt.outcome)
+          || (attempt.failureReason !== undefined && !qualityText(attempt.failureReason, 2048))
+          || (attempt.outcome === "FAILED" && !attempt.failureReason)) {
+        fail(`'${binding.changeId}' has an invalid delivery attempt`);
+      }
+      deliveryIds.add(attempt.attemptId);
+      allDeliveryIds.add(attempt.attemptId);
+    }
+  }
+  for (const fixed of fixedReviewReferences) {
+    const replacement = fixed.runId ? reviewById.get(fixed.runId) : undefined;
+    if (!replacement || replacement.run.outcome !== "SUBMITTED" || replacement.binding.headTree === fixed.oldBinding.headTree) {
+      throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges '${fixed.changeId}' marks a finding fixed without a submitted review of a new head`);
+    }
+  }
 }
 
 /** The effective concurrency for a state: an unset policy is the v1.0.0 behaviour, one unit at a time. */
@@ -183,9 +376,10 @@ export function validateOperationState(state: DurableOperationState): void {
     throw new InvalidOperationStateError(`operation ${state.id}: invalid status (${String(state.status)})`);
   }
   if (!Array.isArray(state.units)) throw new InvalidOperationStateError("operation record has no units array");
-  for (const field of ["resources", "conditions", "events"] as const) {
+  for (const field of ["resources", "conditions", "events", "qualityChanges"] as const) {
     if (!Array.isArray(state[field])) throw new InvalidOperationStateError(`operation ${state.id}: ${field} is not an array`);
   }
+  validateQualityChanges(state);
   if (!state.policy || typeof state.policy !== "object" || Array.isArray(state.policy)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy is not an object`);
   }
