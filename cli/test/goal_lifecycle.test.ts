@@ -10,6 +10,7 @@ import { findSlash } from "../src/slash/catalog.js";
 import { replReadOnlyAllowed } from "../src/repl.js";
 import { applyRequirementUpdates, createLedger } from "../src/core/objective.js";
 import { newOperation } from "../src/core/operation.js";
+import { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "../src/core/inference_admission.js";
 import { OperationStore, currentBootId, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
@@ -103,6 +104,51 @@ test("a full goal uses the existing team DAG, waits for verification before inde
     const task = f.store.manager.loadTaskState(result.id, f.workspace);
     assert.equal(task.objective?.objective, "Implement a verified Unicode task: naïve path handling");
     assert.equal(task.objective?.requirements[0]?.status, "open");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("/goal persists the operator inference cap before executor dispatch and pauses at the cap", async () => {
+  const f = fixture();
+  f.config.operationPolicy = { maxInferenceCalls: 1 };
+  let dispatches = 0;
+  let denials = 0;
+  try {
+    const executor: WorkUnitExecutor = {
+      async run(unit, _resource, context) {
+        const currentGoalId = context.operationId;
+        assert.ok(currentGoalId);
+        const saved = f.store.load(currentGoalId);
+        assert.equal(saved.policy.maxInferenceCalls, 1, "effective operator policy is durable before work dispatch");
+        let admission;
+        try {
+          admission = beginCurrentInferenceSubmission();
+        } catch (error) {
+          if (error instanceof OperationInferenceAdmissionError) denials += 1;
+          throw error;
+        }
+        markCurrentInferenceSubmissionDispatched(admission.lease);
+        dispatches += 1;
+        settleCurrentInferenceSubmission(admission.lease, "response_received");
+        return { kind: "completed", summary: `${unit.id} fixture response`, outcome: "COMPLETED" };
+      },
+    };
+    const orchestrator = new GoalOrchestrator(f.config, {
+      store: f.store,
+      executor,
+      resources: f.resources,
+      maxInProcessWaitMs: 10_000,
+    });
+    const result = await orchestrator.start("Exercise the durable goal inference submission cap");
+    const saved = f.store.load(result.id);
+    assert.equal(dispatches, 1);
+    assert.equal(denials, 1);
+    assert.equal(saved.inferenceCalls, 1);
+    assert.equal(saved.policy.maxInferenceCalls, 1);
+    assert.deepEqual(saved.pendingInferenceCalls, []);
+    assert.equal(result.status, "PAUSED");
+    assert.match(result.reason ?? "", /inference submission budget/i);
   } finally {
     f.cleanup();
   }

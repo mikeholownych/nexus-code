@@ -12,6 +12,7 @@ import { providerApiKey } from "./credentials.js";
 import { validateBranchName } from "./worktrunk/paths.js";
 import { validateBaseUrl } from "./provider_safety.js";
 import { DEFAULT_OPERATION_POLICY } from "./core/operation.js";
+import { MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./core/operation_schema.js";
 import { setSandboxNetworkFlag, setSandboxNetworkProfile } from "./sandbox_network.js";
 import { clampApprovalRequest, clampSandbox, clampSandboxNetwork, type EffectivePolicy } from "./core/managed_policy.js";
 import { managedPolicy } from "./core/policy_runtime.js";
@@ -668,6 +669,7 @@ export function configuredOperationPolicy(setting: (key: string) => string | und
     ["NEXUS_OPERATION_MAX_RUNS_PER_UNIT", "maxRunsPerUnit", 1],
     ["NEXUS_OPERATION_MIN_WAIT_MS", "minWaitMs", 1],
     ["NEXUS_OPERATION_MAX_TOTAL_TOKENS", "maxTotalTokens", 1],
+    ["NEXUS_OPERATION_MAX_INFERENCE_CALLS", "maxInferenceCalls", 1],
   ] as const;
   const policy: NonNullable<HarnessConfig["operationPolicy"]> = {};
   for (const [key, property, minimum] of fields) {
@@ -696,6 +698,9 @@ export function configuredOperationPolicy(setting: (key: string) => string | und
     }
     if (property === "maxTotalTokens" && value > 10_000_000_000) {
       throw new Error(`Invalid ${key}='${raw}': expected a safe integer from 1 to 10000000000.`);
+    }
+    if (property === "maxInferenceCalls" && value > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+      throw new Error(`Invalid ${key}='${raw}': expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
     }
     policy[property] = value;
   }
@@ -786,6 +791,7 @@ function parseOperationPolicy(raw: unknown): HarnessConfig["operationPolicy"] {
     ["maxRunsPerUnit", 1],
     ["minWaitMs", 1],
     ["maxTotalTokens", 1],
+    ["maxInferenceCalls", 1],
   ] as const;
   for (const key of Object.keys(rawPolicy)) {
     if (!fields.some(([field]) => field === key)) throw new Error(`Unsupported Nexus config.json operationPolicy field '${key}'.`);
@@ -801,6 +807,9 @@ function parseOperationPolicy(raw: unknown): HarnessConfig["operationPolicy"] {
     }
     if (field === "maxTotalTokens" && value > 10_000_000_000) {
       throw new Error(`Invalid Nexus config.json operationPolicy.${field}: expected a safe integer from 1 to 10000000000.`);
+    }
+    if (field === "maxInferenceCalls" && value > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+      throw new Error(`Invalid Nexus config.json operationPolicy.${field}: expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
     }
     policy[field] = value;
   }
@@ -834,6 +843,9 @@ export function mergeOperationPolicy(
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 10_000_000_000) {
       throw new Error("Invalid operation policy maxTotalTokens: expected a safe integer from 1 to 10000000000.");
     }
+  }
+  if (!Number.isSafeInteger(effective.maxInferenceCalls) || effective.maxInferenceCalls < 1 || effective.maxInferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+    throw new Error(`Invalid operation policy maxInferenceCalls: expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
   }
   const { maxWaitMs, minWaitMs } = effective;
   if (minWaitMs > maxWaitMs) {
