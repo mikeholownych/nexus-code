@@ -31,6 +31,14 @@ export class OperationInferenceAdmissionError extends Error {
   }
 }
 
+/** A durable dispatch or settlement boundary failed; retrying could duplicate an external request. */
+export class InferenceAdmissionPersistenceError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "InferenceAdmissionPersistenceError";
+  }
+}
+
 const scopes = new AsyncLocalStorage<readonly InferenceSubmissionAdmissionScope[]>();
 
 /**
@@ -80,7 +88,11 @@ export function markCurrentInferenceSubmissionDispatched(lease: InferenceSubmiss
   if (lease.settled || lease.dispatched) throw new Error("Inference submission lease cannot be dispatched in its current state.");
   for (const { scope, reservation } of lease.entries) {
     if (scope.closed || !scope.active) throw new Error("Inference request outlived its active turn scope; refusing dispatch.");
-    scope.markDispatched?.(reservation);
+    try {
+      scope.markDispatched?.(reservation);
+    } catch (cause) {
+      throw new InferenceAdmissionPersistenceError("Could not persist the provider dispatch boundary; refusing dispatch or retry.", { cause });
+    }
   }
   lease.dispatched = true;
 }
@@ -91,13 +103,15 @@ export function settleCurrentInferenceSubmission(lease: InferenceSubmissionLease
   let failure: unknown;
   for (const { scope, reservation } of lease.entries) {
     if (scope.closed || !scope.active) {
-      failure ??= new Error("Inference response outlived its active turn scope; refusing settlement.");
+      failure ??= new InferenceAdmissionPersistenceError("Inference response outlived its active turn scope; refusing settlement and retry.");
       continue;
     }
     try {
       scope.settle?.(reservation, outcome);
     } catch (error) {
-      failure ??= error;
+      failure ??= error instanceof InferenceAdmissionPersistenceError
+        ? error
+        : new InferenceAdmissionPersistenceError("Could not persist the provider outcome; refusing retry because the external outcome may already exist.", { cause: error });
     }
   }
   lease.settled = true;

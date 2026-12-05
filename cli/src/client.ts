@@ -43,7 +43,7 @@ import { refreshStoredSignIn } from "./oauth_shared_refresh.js";
 import { providerDefinition } from "./providers.js";
 import { ServerKindCache } from "./core/server_kind_cache.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
-import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
+import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, InferenceAdmissionPersistenceError, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
 
 
 /** Longest a request waits for an expired server identity to be re-read before proceeding without it. */
@@ -1298,6 +1298,7 @@ export class LocalLlmClient {
       } catch (err: any) {
         lastError = err;
         if (err instanceof SubmissionAdmissionDenied) throw err;
+        if (err instanceof InferenceAdmissionPersistenceError) throw err;
         if (err instanceof InferenceError && !err.failoverEligible) throw err;
         if (total > 1 && attempt < total - 1) {
           const nextIdx = (idx + 1) % total;
@@ -1930,6 +1931,7 @@ export class LocalLlmClient {
         data = await res.json();
       } catch (err: any) {
         watchdog.done();
+        if (err instanceof InferenceAdmissionPersistenceError) throw err;
         connectFailure = classifyTransportError(err, signal, requestId, "connect");
         throw connectFailure;
       } finally {
@@ -2113,6 +2115,10 @@ export class LocalLlmClient {
         });
       } catch (err: any) {
         watchdog.done();
+        if (err instanceof InferenceAdmissionPersistenceError) {
+          settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
+          throw err;
+        }
         const classified = classifyTransportError(err, signal, requestId, "connect");
         settleCurrentInferenceSubmission(outputLimit.lease, connectFailureAdmissionOutcome(classified, dispatchMarked));
         // A resend happens only inside fetchResendingStale (stale keep-alive, before any response byte); any other
@@ -2318,6 +2324,10 @@ export class LocalLlmClient {
         });
       } catch (err: any) {
         watchdog.done();
+        if (err instanceof InferenceAdmissionPersistenceError) {
+          settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
+          throw err;
+        }
         const classified = classifyTransportError(err, signal, requestId, "connect");
         settleCurrentInferenceSubmission(outputLimit.lease, connectFailureAdmissionOutcome(classified, dispatchMarked));
         throw classified;
