@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { AutonomousAgent } from "../src/agent.js";
 import { newOperation } from "../src/core/operation.js";
 import { parseToolInvocationCap, setOperationBudget } from "../src/core/operation_budget.js";
-import { OperationRunner } from "../src/core/operation_runner.js";
+import { AgentWorkUnitExecutor, OperationRunner } from "../src/core/operation_runner.js";
 import { OperationStore } from "../src/core/operation_runner_persistence.js";
 import { MAX_TOOL_INVOCATIONS } from "../src/types.js";
 import { makeRepo, startGateway, type Reply } from "./helpers/fixtures.js";
@@ -223,4 +223,72 @@ test("a separate process reloads the operation cap and keeps the objective dispa
   assert.notEqual(resumed.reason, "TOOL_INVOCATION_BUDGET_EXHAUSTED");
   assert.equal(fs.readFileSync(path.join(workspace, "process-resumed.txt"), "utf8"), "continued");
   assert.equal(request, 3);
+});
+
+test("raising the saved cap does not bypass inspection after an interrupted side effect", async () => {
+  const appliedCaps: number[] = [];
+  let modelTurns = 0;
+  let boundTask = false;
+  const agent = {
+    durable: true,
+    getTaskId: () => "task-after-unknown-tool",
+    recoverFromTaskState: async () => ({
+      success: true,
+      state: { currentOperation: { toolName: "run_command", status: "interrupted", argsSummary: "deploy" } },
+      obligationRecordPresent: true,
+      interrupted: true,
+      interruptedOperation: { toolName: "run_command", status: "interrupted", argsSummary: "deploy" },
+      worktreeStatus: "none",
+      candidateStatus: "no_candidate",
+      invalidatedReceiptCount: 0,
+      reconstructedStateSummary: { milestonesRecovered: 0, planPhasesRecovered: 0, messagesRecovered: 2, ephemeralPidsCleared: false, authorityResurrected: false },
+      diagnostics: [],
+    }),
+    getMessages: () => [{ role: "system", content: "system" }],
+    applyOperationToolInvocationCap: (cap: number) => { appliedCaps.push(cap); },
+    setProviderRecoveryHooks: () => undefined,
+    runTurn: async () => { modelTurns += 1; throw new Error("must not continue before inspection"); },
+    shutdown: () => undefined,
+  };
+  const executor = new AgentWorkUnitExecutor({
+    baseConfig: { workspace: "/tmp/workspace", endpoint: "http://127.0.0.1:1", model: "test-model" } as any,
+    createAgent: () => agent as any,
+  });
+  const result = await executor.run({
+    id: "unit",
+    title: "Deployment",
+    prompt: "Deploy the change",
+    dependsOn: [],
+    requires: {},
+    status: "RUNNING",
+    reroutes: [],
+    runs: 1,
+    unknownResumes: 0,
+    modelsUsed: [],
+    agentTaskId: "task-after-unknown-tool",
+  } as any, {
+    id: "primary",
+    provider: "https://provider.invalid",
+    endpoint: "https://provider.invalid/v1",
+    model: "test-model",
+    capabilities: ["tools"],
+    rank: 0,
+  } as any, {
+    objective: "Deploy safely",
+    operationId: "op-tool-budget-unknown",
+    maxToolInvocations: 10,
+    dependencies: [],
+    bindAgentTask: () => { boundTask = true; },
+    observeFailure: () => null,
+    observeSuccess: () => undefined,
+    shouldYield: () => false,
+  } as any);
+
+  assert.equal(result.kind, "failed");
+  if (result.kind !== "failed") assert.fail("expected inspection gate");
+  assert.equal(result.cause, "INTERRUPTED");
+  assert.match(result.question, /may have partially run/);
+  assert.deepEqual(appliedCaps, [], "the raised cap is not applied before the operator acknowledges the unknown effect");
+  assert.equal(modelTurns, 0, "no model turn resumes the work before inspection");
+  assert.equal(boundTask, false, "the executor does not bind a new execution before the inspection decision");
 });
