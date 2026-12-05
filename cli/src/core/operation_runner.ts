@@ -1401,6 +1401,34 @@ function pauseForStaleDriver(state: DurableOperationState): string | undefined {
   return verdict.reason;
 }
 
+/** A cancelled operation may still contain a provider request whose response was never durably observed. */
+function pauseForCancelledPendingProviderRequests(state: DurableOperationState, store: OperationStore): boolean {
+  if (state.status !== "CANCELLED") return false;
+  const pending = state.pendingInferenceCalls ?? [];
+  if (pending.length === 0) return false;
+
+  state.inferenceOutcomeUnknowns += pending.length;
+  state.pendingInferenceCalls = [];
+  state.status = "PAUSED";
+  state.pauseReason = `Paused after cancellation: ${pending.length} provider request outcome(s) are unknown because no response was durably observed. Review this state before explicitly resuming.`;
+  clearDriver(state);
+  delete state.activeSinceMs;
+  state.updatedAt = new Date().toISOString();
+  state.events.push({
+    type: "OPERATION_PAUSED",
+    at: state.updatedAt,
+    message: state.pauseReason,
+    detail: {
+      reason: "cancelled_pending_provider_request",
+      unknownProviderOutcomes: pending.length,
+      requestReservations: [...pending],
+    },
+  });
+  if (state.events.length > 300) state.events.splice(0, state.events.length - 300);
+  store.save(state);
+  return true;
+}
+
 /** A record naming another live process as its driver is not ours to drive, even when its lock file has gone. */
 function refuseLiveForeignDriver(state: DurableOperationState): void {
   const pid = liveForeignDriver(state);
@@ -1459,6 +1487,9 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
       if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
       refuseLiveForeignDriver(state);
       pauseForStaleDriver(state);
+      // The first explicit resume after cancellation only records any dispatched request whose outcome is unknown.
+      // A subsequent resume is a separate operator action after this pause has been persisted and displayed.
+      if (pauseForCancelledPendingProviderRequests(state, store)) return state;
       if (shouldBlockStalePause(state, resumeAfterDecision)) {
         return blockStaleDriverRecovery(state, store, runnerOpts);
       }
