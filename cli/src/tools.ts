@@ -771,6 +771,8 @@ function runReadOnlySandbox(
 const RPC_CANCEL_CONFIRM_MS = 5_000;
 /** Allow the Rust worker to process stdin EOF and clean up owned child process groups before forcing its exit. */
 const RPC_WORKER_SHUTDOWN_GRACE_MS = 5_000;
+/** Rust serializes these bounded model-facing results within its byte cap; pretty printing would expand them past it. */
+const COMPACT_MODEL_RESULT_TOOLS: ReadonlySet<string> = new Set(["git_diff", "list_dir", "file_tree"]);
 
 type WorkerRole = "all" | "files" | "commands";
 
@@ -780,7 +782,7 @@ interface WorkerChannel {
   /** A worker asked to shut down after a timeout; do not dispatch or start a replacement until it exits. */
   retiring: ChildProcess | null;
   retireTimer: NodeJS.Timeout | null;
-  pending: Map<number, { resolve: (res: ExecutionResult) => void; timeoutTimer: NodeJS.Timeout }>;
+  pending: Map<number, { resolve: (res: ExecutionResult) => void; timeoutTimer: NodeJS.Timeout; toolName: string }>;
   buffer: string;
   handshakePromise: Promise<{ version: string; protocol: number }> | null;
   handshakeError: Error | null;
@@ -1116,7 +1118,7 @@ export class RustCoreBridge {
         const msg = JSON.parse(trimmed);
         const reqId = msg.id;
         if (reqId !== undefined && channel.pending.has(reqId)) {
-          const { resolve, timeoutTimer } = channel.pending.get(reqId)!;
+          const { resolve, timeoutTimer, toolName } = channel.pending.get(reqId)!;
           clearTimeout(timeoutTimer);
           channel.pending.delete(reqId);
 
@@ -1129,7 +1131,7 @@ export class RustCoreBridge {
           } else {
             const outStr = typeof msg.result === "string"
               ? msg.result
-              : JSON.stringify(msg.result, null, 2);
+              : JSON.stringify(msg.result, null, COMPACT_MODEL_RESULT_TOOLS.has(toolName) ? undefined : 2);
             resolve({
               success: true,
               output: outStr,
@@ -1386,7 +1388,7 @@ export class RustCoreBridge {
         }
       }, timeoutMs);
 
-      channel.pending.set(id, { resolve, timeoutTimer });
+      channel.pending.set(id, { resolve, timeoutTimer, toolName });
 
       try {
         daemon.stdin!.write(payload + "\n");
