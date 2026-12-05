@@ -4,7 +4,7 @@
 
 The v1.3.1 release record reports exact-artifact T4 fault injection passing 45/45 with truthful `UNVERIFIED` outcomes and zero false `VERIFIED` claims. T2/T3 task-quality thresholds remain deferred and unqualified by owner decision; they are not a v1.3.1 release blocker and require no paid infrastructure. External E5 checks remain deferred. npm contains v1.3.0 but not v1.3.1: the Dec 5 trusted-publish attempt (`47456824564`) failed with registry E404 after producing the intended package and provenance. The user-provided npm settings screenshot showed that trusted-publisher setup's first-publish deadline had passed; renew that external npm setting before retrying publication. Do not claim npm distribution complete.
 
-This plan continues v1.3.2 work without modifying the v1.3.1 tag or release. Current implementation work is isolated in `codex/v132-durable-execution`; no source changes have yet been made in this worktree.
+This plan continues v1.3.2 work without modifying the v1.3.1 tag or release. Implementation work is isolated in `codex/v132-durable-execution`, based on `30cde8859f6015ed28c01f4e60fe71ce8ecd5066`. Local commits now cover typed pre-dispatch failure settlement (`64918cd26`), prevention of hidden POST replay (`78a7b230f`), atomic `/goal` operation/ledger creation (`1d1f71dd9`), bounded model-visible tool output (`89d2f58bd`), and two `/loop` persistence-recovery cases (`d43b3bb6e`, `08028f1ec`). None have been pushed or merged.
 
 ## Product objective
 
