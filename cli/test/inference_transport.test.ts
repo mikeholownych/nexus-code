@@ -333,7 +333,14 @@ describe("inference transport: TLS with a private trust root", { skip: !haveOpen
     server = https.createServer({ key: fs.readFileSync(path.join(dir, "srv.key")), cert: fs.readFileSync(path.join(dir, "srv.crt")) }, (req, res) => {
       receivedHttpRequests++;
       req.resume();
-      req.on("end", () => { sseHead(res); res.end(text("over tls") + finish() + "data: [DONE]\n\n"); });
+      req.on("end", () => {
+        if (req.method === "GET" && req.url?.endsWith("/models")) {
+          res.end(JSON.stringify({ data: [{ id: "m" }] }));
+        } else {
+          sseHead(res);
+          res.end(text("over tls") + finish() + "data: [DONE]\n\n");
+        }
+      });
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     base = `https://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -462,6 +469,51 @@ process.stdout.write(String(m.content));`;
     const status = await new Promise<number | null>((r) => child.on("exit", r));
     assert.equal(status, 0, stderr);
     assert.equal(stdout, "over tls");
+  });
+
+  test("the npm launcher rejects an unconfigured private CA and loads the configured CA before Node starts", async (t) => {
+    const launcher = path.resolve("bin/nexus.js");
+    const runModels = async (home: string) => {
+      const child = spawn(process.execPath, [launcher, "models", "--endpoint", `${base}/v1`, "--api-key", "local"], {
+        cwd: home,
+        env: {
+          PATH: process.env.PATH,
+          HOME: home,
+          XDG_CONFIG_HOME: path.join(home, ".config"),
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+      child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+      const status = await new Promise<number | null>((resolve) => child.once("exit", resolve));
+      return { status, stdout, stderr };
+    };
+
+    const untrustedHome = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-npm-bin-no-ca-home-"));
+    t.after(() => fs.rmSync(untrustedHome, { recursive: true, force: true }));
+    const beforeUntrusted = receivedHttpRequests;
+    const untrusted = await runModels(untrustedHome);
+    // The CLI intentionally reports fetch failure without exposing Node's low-level TLS error.
+    // This HTTPS fixture only records a request after TLS completes, so no request proves rejection.
+    assert.match(`${untrusted.stdout}\n${untrusted.stderr}`, /Error: fetch failed/);
+    assert.equal(receivedHttpRequests, beforeUntrusted, "TLS rejection happens before the server receives an HTTP request");
+
+    const trustedHome = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-npm-bin-ca-home-"));
+    t.after(() => fs.rmSync(trustedHome, { recursive: true, force: true }));
+    const configDir = path.join(trustedHome, ".config", "nexus");
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(configDir, "config.env"), [
+      `NODE_EXTRA_CA_CERTS=${path.join(dir, "ca.crt")}`,
+      "",
+    ].join("\n"), { mode: 0o600 });
+    const beforeTrusted = receivedHttpRequests;
+    const trusted = await runModels(trustedHome);
+    assert.equal(trusted.status, 0, `npm bin models command failed with configured CA: ${trusted.stdout}\n${trusted.stderr}`);
+    assert.match(trusted.stdout, /Available Models \(1\)/, `status ${trusted.status}: ${trusted.stdout}\n${trusted.stderr}`);
+    assert.match(trusted.stdout, /\bm\b/, trusted.stdout);
+    assert.ok(receivedHttpRequests > beforeTrusted, "the npm launcher established TLS and reached the local endpoint");
   });
 
   test("ACC-INF-09: doctor validates NODE_EXTRA_CA_CERTS in ~/.config/nexus/config.env", async () => {

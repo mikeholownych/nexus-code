@@ -14,8 +14,8 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "nexus": "./dist/index.js",
-    "harness": "./dist/index.js"
+    "nexus": "./bin/nexus.js",
+    "harness": "./bin/nexus.js"
   },
   "scripts": {
     "build": "tsc && tsc -p tsconfig.lib.json && node scripts/copy_data.mjs && node scripts/write_build_info.mjs",
@@ -62,6 +62,7 @@
     "access": "public"
   },
   "files": [
+    "bin/",
     "dist/",
     "README.md",
     "LICENSE"
