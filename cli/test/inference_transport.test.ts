@@ -1294,6 +1294,110 @@ test("a process crash while the provider response is in flight recovers as unkno
   });
 });
 
+test("a process crash after partial SSE output recovers as unknown without accepting or replaying it", { timeout: 45_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-partial-sse-crash-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const providerAcceptedMarker = path.join(root, "provider-accepted-request");
+  const partialReceivedMarker = path.join(root, "partial-output-received");
+  await withServer((_req, res) => {
+    fs.writeFileSync(providerAcceptedMarker, "provider accepted streamed request");
+    sseHead(res);
+    res.write(text("partial output before crash"));
+  }, async (base, seen) => {
+    const workspace = path.join(root, "workspace");
+    const stateDir = path.join(root, "state");
+    const home = path.join(root, "home");
+    fs.mkdirSync(workspace);
+    fs.mkdirSync(home);
+    const store = new OperationStore(workspace, stateDir, home);
+    const state = newOperation(
+      "op-provider-partial-sse-crash",
+      "Recover a streamed response interrupted after partial output",
+      [{ id: "unit", prompt: "one bounded streamed request" }],
+      [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+      Date.now(),
+      { maxInferenceCalls: 2 },
+    );
+    store.save(state);
+
+    const script = `
+      import fs from "node:fs";
+      import { LocalLlmClient } from "./src/client.js";
+      import { driveOperation, OperationStore } from "./src/core/operation_runner.js";
+      const store = new OperationStore(process.env.TEST_WORKSPACE, process.env.TEST_STATE_DIR, process.env.TEST_HOME);
+      const state = store.load("op-provider-partial-sse-crash");
+      await driveOperation(state, {
+        store,
+        entry: "existing",
+        executor: { run: async () => {
+          await new LocalLlmClient({ endpoint: process.env.TEST_GATEWAY, model: "m", apiKey: "test-key" })
+            .chatCompletionStream([{ role: "user", content: "request" }], [], (chunk) => {
+              fs.writeFileSync(process.env.TEST_PARTIAL_MARKER, chunk);
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+            });
+          return { kind: "completed", summary: "unexpectedly reached unit completion", outcome: "NOT_REQUIRED" };
+        } },
+      });
+    `;
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        TEST_GATEWAY: base,
+        TEST_WORKSPACE: workspace,
+        TEST_STATE_DIR: stateDir,
+        TEST_HOME: home,
+        TEST_PARTIAL_MARKER: partialReceivedMarker,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let childOutput = "";
+    child.stdout.on("data", (chunk) => { childOutput += String(chunk); });
+    child.stderr.on("data", (chunk) => { childOutput += String(chunk); });
+    const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    });
+
+    const deadline = Date.now() + 30_000;
+    while ((!fs.existsSync(providerAcceptedMarker) || !fs.existsSync(partialReceivedMarker)) && child.exitCode === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.existsSync(providerAcceptedMarker), `provider did not receive the streamed request: ${childOutput}`);
+    assert.ok(fs.existsSync(partialReceivedMarker), `client did not consume partial SSE output after provider acceptance: ${childOutput}`);
+    assert.equal(fs.readFileSync(partialReceivedMarker, "utf8"), "partial output before crash");
+    assert.equal(seen.length, 1, "the provider received one streamed request");
+    assert.equal(seen[0]?.stream, true);
+    child.kill("SIGKILL");
+    const exited = await childExit;
+    assert.equal(exited.signal, "SIGKILL");
+
+    const crashedState = store.load(state.id);
+    assert.equal(crashedState.activePid, child.pid, "the durable record names the killed child as its driver");
+    assert.equal(crashedState.status, "RUNNING");
+    assert.deepEqual(crashedState.pendingInferenceCalls, [1]);
+    let resumedExecutions = 0;
+    const recovered = await driveOperation(crashedState, {
+      store,
+      entry: "existing",
+      executor: { run: async () => {
+        resumedExecutions++;
+        return { kind: "completed", summary: "partial provider output must not be accepted", outcome: "NOT_REQUIRED" };
+      } },
+    });
+    assert.equal(resumedExecutions, 0, "recovery blocks before accepting partial output as completed work");
+    assert.equal(seen.length, 1, "recovery does not resend the streamed request");
+    assert.equal(recovered.inferenceOutcomeUnknowns, 1);
+    assert.deepEqual(recovered.pendingInferenceCalls, []);
+    assert.equal(recovered.status, "BLOCKED");
+    assert.match(recovered.pauseReason ?? "", /provider request outcome.*unknown/i);
+  });
+});
+
 test("a process crash after a complete SSE response before durable settlement recovers as unknown without replay", { timeout: 30_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-sse-settlement-crash-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
