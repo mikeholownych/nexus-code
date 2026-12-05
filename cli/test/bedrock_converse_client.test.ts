@@ -43,6 +43,7 @@ test("Bedrock Converse through the client: signed request, event-stream response
     const m = await client.chatCompletionStream([{ role: "user", content: "hi" }], tools);
     assert.equal(m.tool_calls![0].function.name, "ls");
     assert.deepEqual(client.getLastUsage(), { inputTokens: 3, outputTokens: 2 }, "Bedrock usage metadata stays distinct from estimates");
+    assert.equal(client.getLastEffectiveModel(), undefined, "the current Bedrock adapter exposes no response-native effective model");
     assert.equal(seen[0].path, "/model/anthropic.claude-x-v1%3A0/converse-stream");
     assert.match(String(seen[0].headers.authorization), /^AWS4-HMAC-SHA256 Credential=AKIDTEST\/\d{8}\/us-east-1\/bedrock\/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=[0-9a-f]{64}$/);
     assert.match(String(seen[0].headers["x-amz-date"]), /^\d{8}T\d{6}Z$/);

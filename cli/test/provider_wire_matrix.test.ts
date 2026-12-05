@@ -33,11 +33,11 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
     if (scenario === "reasoning") return sse({ id: "c1", choices: [{ index: 0, delta: { reasoning_content: "thinking it over" } }] }) + sse({ id: "c1", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: "stop" }] }) + "data: [DONE]\n\n";
     if (scenario === "truncated") return sse({ id: "c1", choices: [{ index: 0, delta: { content: "he" }, finish_reason: "length" }] }) + "data: [DONE]\n\n";
     return scenario === "text"
-      ? sse({ id: "c1", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } }) + "data: [DONE]\n\n"
+      ? sse({ id: "chat-response-1", model: "chat-effective-model", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } }) + "data: [DONE]\n\n"
       : sse({ id: "c1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] }, finish_reason: "tool_calls" }] }) + "data: [DONE]\n\n";
   }
   if (protocol === "anthropic-messages") {
-    const start = sse({ type: "message_start", message: { id: "m1", model: "m", usage: { input_tokens: 3, output_tokens: 1 } } }, "message_start");
+    const start = sse({ type: "message_start", message: { id: "anthropic-message-1", model: "anthropic-effective-model", usage: { input_tokens: 3, output_tokens: 1 } } }, "message_start");
     const stopReason = scenario === "truncated" ? "max_tokens" : scenario === "text" ? "end_turn" : "tool_use";
     const end = sse({ type: "message_delta", delta: { stop_reason: stopReason }, usage: { output_tokens: 2 } }) + sse({ type: "message_stop" });
     const body = scenario === "text" || scenario === "truncated"
@@ -49,7 +49,7 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
     const part = scenario === "text" || scenario === "truncated"
       ? { text: "hello" }
       : { functionCall: { id: "call_1", name: "read_file", args: { path: "a.txt" } } };
-    return sse({ candidates: [{ content: { role: "model", parts: [part] }, finishReason: scenario === "truncated" ? "MAX_TOKENS" : "STOP" }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2 } });
+    return sse({ responseId: "gemini-response-1", modelVersion: "gemini-effective-model", candidates: [{ content: { role: "model", parts: [part] }, finishReason: scenario === "truncated" ? "MAX_TOKENS" : "STOP" }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2 } });
   }
   const item = scenario === "text" || scenario === "truncated"
     ? { type: "message", content: [{ type: "output_text", text: "hello" }] }
@@ -57,7 +57,7 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
   const incomplete = scenario === "truncated";
   return (scenario === "text" || incomplete ? sse({ type: "response.output_text.delta", output_index: 0, delta: "hello" }) : "")
     + sse({ type: "response.output_item.done", output_index: 0, item })
-    + sse({ type: incomplete ? "response.incomplete" : "response.completed", response: { id: "r1", model: "m", status: incomplete ? "incomplete" : "completed", ...(incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}), output: [item], usage: { input_tokens: 3, output_tokens: 2 } } });
+    + sse({ type: incomplete ? "response.incomplete" : "response.completed", response: { id: "responses-response-1", model: "responses-effective-model", status: incomplete ? "incomplete" : "completed", ...(incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}), output: [item], usage: { input_tokens: 3, output_tokens: 2 } } });
 }
 
 interface Seen { method: string; url: string; headers: http.IncomingHttpHeaders; body: any }
@@ -409,7 +409,21 @@ describe("per-definition request shape and reply parsing", () => {
             if (scenario === "tool") assert.deepEqual(out.tool_calls, [{ id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }]);
             else {
               assert.equal(out.content, "hello", scenario === "reasoning" ? "reasoning text is not part of the answer" : undefined);
-              if (scenario === "text") assert.deepEqual(client.getLastUsage(), { inputTokens: 3, outputTokens: 2 }, "provider usage is normalized without changing its input/output provenance");
+              if (scenario === "text") {
+                assert.deepEqual(client.getLastUsage(), { inputTokens: 3, outputTokens: 2 }, "provider usage is normalized without changing its input/output provenance");
+                const expected = {
+                  "openai-chat": ["chat-response-1", "chat-effective-model"],
+                  "openai-responses": ["responses-response-1", "responses-effective-model"],
+                  "anthropic-messages": ["anthropic-message-1", "anthropic-effective-model"],
+                  "gemini-generate-content": ["gemini-response-1", "gemini-effective-model"],
+                  "bedrock-converse": [undefined, undefined],
+                }[d.protocol];
+                assert.ok(expected, `identity expectation exists for ${d.protocol}`);
+                assert.equal(client.getLastEffectiveModel(), expected[1], "provider-reported model identity remains available through the client");
+                const receipt = UsageLedger.global().all()[0];
+                assert.equal(receipt.providerRequestId, expected[0], "provider request identity is recorded in the inference receipt");
+                assert.equal(receipt.effectiveModel, expected[1], "effective model identity is recorded in the inference receipt");
+              }
             }
           }
 
