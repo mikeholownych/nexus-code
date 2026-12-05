@@ -1,0 +1,43 @@
+# Local provider research-budget and gateway readiness attempt
+
+**Classification:** `NOT_ESTABLISHED`
+**Date:** 2026-12-05 UTC
+**Operation:** `goal-e24f9fbd-4f9d-439e-a8b3-38604cb0d66a`
+**Disposable source baseline:** `2a45a8ebd7ea9720f9827adf6d4b8b2785d608e4`
+**Qualification target:** Nexus CLI regression task for rejecting an incorrect `operation reconcile-effect` sequence.
+**Provider:** configured local gateway at `10.0.8.5:8443`; planner alias `engineering/deep`, primary/coder alias `engineering/auto`.
+
+## Result
+
+The task did not produce a candidate change. It stopped first at the persisted estimated-token cap during research, then a bounded resume could not connect because the local gateway had no listener while its service was in `start-pre`. The provider client classified the connection refusal as `NOT_EXECUTED`; the durable operation had no unknown or pending request. The operator cancelled the isolated operation with its state preserved. No cloud provider was used and no user workspace or production configuration was changed.
+
+This is a failed qualification attempt, not a pass and not evidence that local inference cannot complete the task. The reason the gateway readiness check remained in `start-pre` was not determined.
+
+## Attempt record
+
+| Phase | Setup and observation | Outcome |
+|---|---|---|
+| Initial run | Supported `cli/bin/nexus.js` REPL; disposable worktree at the baseline above; isolated temporary `HOME` and state; operator config and private CA referenced by symlink, without reading or copying credentials; sandbox `auto`; 24 inference submissions, 300,000 estimated tokens, 1,800,000 ms active time, 60 tool invocations, finite turn/task limits. | Research began. After the initial source-discovery call remained pending for more than three minutes, the operator interrupted the run. Nexus recorded `INTERRUPTED / NOT_ESTABLISHED`; no tool-call side effect was dispatched and the disposable worktree remained clean. |
+| Budget pause | The resumed researcher made local-model calls and remained in source discovery. Nexus paused because `281,756` tokens were reserved and the next request estimate was `23,916`, exceeding the `300,000` cap. The CLI then reported `153,495` estimated tokens, `0` provider-reported tokens and `10` requests; the operation status readback reported `11/24` submissions. | No implementation unit started and no workspace change occurred. The one-submission difference between the displayed request count and durable submission count is retained as an accounting discrepancy; this record does not infer its cause. |
+| Bounded budget increase | Using the existing audited operator command, the disposable operation cap was raised to `600,000` estimated tokens. The persisted limits remained 24 submissions and 1,800,000 ms active time. | The limit stayed finite. The operation was resumed explicitly; no unlimited token setting was used. |
+| Provider resume | A first CLI invocation placed `--workspace` at the wrong command level and failed the workspace identity check before provider dispatch. The corrected invocation resumed the same operation against its recorded disposable workspace. | Research resumed. Request `92ac0dd5-203a-4357-bade-aff02bf44550` failed with `ECONNREFUSED` to `10.0.8.5:8443`. Nexus classified the failure as `network_error / NOT_EXECUTED`, handed it to the operation scheduler, and parked the researcher. No TLS handshake or HTTP request occurred. |
+| Gateway check | SSH was used only for read-only status inspection. `curl --cacert <configured-private-CA> https://10.0.8.5:8443/v1/models` returned curl exit 7 and HTTP status `000`. Read-only systemd inspection showed `aihost-orchestrator-gateway.service` `ActiveState=activating`, `SubState=start-pre`, `Result=success`, `NRestarts=0`; the readiness helper had started at `14:52:30 UTC` and the service had no listener on port 8443. `aihost-vllm-worker1.service` was `active/running` with zero restarts. The readiness helper remained in `start-pre` at the subsequent check. No service restart or configuration change was performed. | The gateway process was not ready to accept connections. Worker health alone did not establish gateway readiness. The readiness delay's cause remains unknown. |
+| Stop and durable state | The operator stopped the resume process after observing the gateway boundary. Final operation state: `CANCELLED`; 12 durable inference submissions; `313,942` estimated tokens reserved against the raised `600,000` cap; zero unknown outcomes; no pending submissions. The preserved pause reason still describes the earlier token-cap pause. | Disposable repository stayed clean at baseline `2a45a8e`. No diff, candidate identity, verifier receipt, reviewer receipt or accepted terminal state was produced. The pinned verifier and independent review units did not run. |
+
+## Evidence separation
+
+The following deterministic checks were run separately on work branch commit `b7809aa97f930d5bf95c97dbed8f8cad7d1153cc`; they do **not** qualify the local-provider operation above:
+
+- `node --import tsx --test test/operation_reconcile_effect_sequence.test.ts`: 1/1 passed. The wrong sequence returned CLI status 2, retained sequence 4 and `outcome_unknown`, and wrote neither a reconciliation record nor a tool result.
+- `node --import tsx --test test/operation_reconcile_effect.test.ts`: 1/1 passed.
+- `npm run build`: exit 0.
+
+The wrong-sequence regression is committed as `b7809aa97f930d5bf95c97dbed8f8cad7d1153cc`. It was written and self-reviewed outside the failed Nexus coding run; it is not that run's candidate diff. The task's independent review work unit did not execute.
+
+## Reproduction and next action
+
+1. Confirm `aihost-orchestrator-gateway.service` is `active/running` and port 8443 accepts TLS using the configured CA. Do not disable certificate checks or restart infrastructure just to pass this qualification.
+2. Re-read the operation record and preserved task workspace before resuming. The operation has a 600,000 estimated-token cap, 24-submission cap, and 30-minute active-time cap; do not raise these automatically.
+3. Resume explicitly through the supported CLI once the gateway is ready. Keep the pinned verifier unchanged. Record implementation, verifier, review, interruption and final-state evidence separately.
+
+Until that run reaches a non-empty candidate, passes its independently selected verifier, obtains the required review receipt and settles durably, V132-05 remains `NOT_ESTABLISHED`.
