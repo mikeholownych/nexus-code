@@ -66,8 +66,9 @@ test("GITHUB_TOKEN is used only for the real GitHub API and is never echoed", ()
 });
 
 test("existing package verification and unmanaged-path refusals remain in place", () => {
-  assert.ok(has('sha256sum --check --status expected.sha256'));
-  assert.ok(has('"$TRUSTED_GH" attestation verify "$TMP/$ARCHIVE"'));
+  assert.ok(has('sha256sum "$LOCAL_ARCHIVE"'), "the archive digest is computed before install");
+  assert.ok(has("SHA-256 verification failed"), "a checksum mismatch fails closed");
+  assert.ok(has('"$TRUSTED_GH" attestation verify "$LOCAL_ARCHIVE"'));
   assert.ok(has('(cd "$VERSION_DIR" && sha256sum --check --status MANIFEST.sha256'));
   assert.ok(has("points outside the Nexus installation"));
   assert.ok(has("exists and is not a symlink"));

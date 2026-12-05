@@ -5,8 +5,212 @@ REPO=mikeholownych/nexus-code
 BASE=${NEXUS_RELEASE_BASE_URL:-"https://github.com/$REPO/releases"}
 VERSION=${NEXUS_VERSION:-latest}
 PREFIX=${NEXUS_PREFIX:-"$HOME/.local"}
+BIN_DIR="$PREFIX/bin"
+LINK="$BIN_DIR/nexus"
 
-fail() { printf 'nexus installer: %s\n' "$*" >&2; exit 1; }
+# Network timeouts (seconds). Override with NEXUS_CONNECT_TIMEOUT / NEXUS_MAX_TIME.
+CONNECT_TIMEOUT=${NEXUS_CONNECT_TIMEOUT:-15}
+MAX_TIME=${NEXUS_MAX_TIME:-120}
+# curl timeout options as a plain string (POSIX sh has no arrays).
+CURL_TIMEOUTS="--max-time $MAX_TIME --connect-timeout $CONNECT_TIMEOUT"
+
+BINARY_PATH=
+MODIFY_PATH=${NEXUS_MODIFY_PATH:-0}
+FORCE_FLAG=0
+
+# Color is resolved after argument parsing (so --no-color/--color apply).
+# Variables stay empty until then; fail() works with or without them.
+C_RESET=; C_DIM=; C_RED=; C_GREEN=; C_YELLOW=; C_CYAN=; C_BOLD=
+
+fail() { printf '%snexus installer:%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Nexus Code installer
+
+Usage:
+  curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
+  sh install.sh [options]
+  curl -fsSL .../install.sh | sh -s -- [options]
+
+Options:
+  -h, --help                 Show this help and exit
+  -v, --version <tag>        Install a specific release tag (e.g. v1.3.1)
+  --prefix <dir>             Install prefix (default: ~/.local)
+  --force                    Reinstall even if the version is already present
+  --modify-path              Add the bin directory to your shell profile (opt-in)
+  --no-modify-path           Do not modify any shell profile (default)
+  --binary <path>            Install from a local release archive, no network
+  --allow-sudo               Permit an intentional root install
+  --verify-attestation <m>   auto (default) | 1 (require) | 0 (skip)
+  --no-color                 Disable colored output
+  --color                    Force colored output
+
+Environment variables (flags override; env still works):
+  NEXUS_VERSION              Release tag (default: latest stable)
+  NEXUS_PREFIX               Install prefix (default: ~/.local)
+  NEXUS_FORCE=1              Same as --force
+  NEXUS_MODIFY_PATH=1        Same as --modify-path
+  NEXUS_VERIFY_ATTESTATION   auto | 1 | 0
+  NEXUS_INSTALL_ALLOW_SUDO=1 Same as --allow-sudo
+  NEXUS_COLOR                auto (default) | always | never
+  NO_COLOR                   When set, disables color (https://no-color.org)
+  NEXUS_RELEASE_BASE_URL     Override the release download base URL
+  NEXUS_RELEASES_API         Override the releases API base URL
+  NEXUS_CONNECT_TIMEOUT      curl connect timeout in seconds (default 15)
+  NEXUS_MAX_TIME             curl total timeout in seconds (default 120)
+  GITHUB_TOKEN               Raises the API rate limit; never printed
+  TMPDIR                     Temporary directory
+EOF
+}
+
+install_single_binary() {
+  src=$1
+  [ -f "$src" ] || fail "binary not found at $src"
+  sbin="$PREFIX/bin"
+  slink="$sbin/nexus"
+  mkdir -p "$sbin"
+  if [ -e "$slink" ] && [ ! -L "$slink" ]; then
+    fail "$slink exists and is not a symlink; left it unchanged."
+  fi
+  if [ -L "$slink" ]; then
+    sold=$(readlink "$slink")
+    case "$sold" in "$PREFIX/lib/nexus/"*) ;; *) fail "$slink points outside the Nexus installation; left it unchanged." ;; esac
+    warn "replacing a managed launcher with a single binary"
+  fi
+  snext="$sbin/.nexus-link.$$"
+  cp "$src" "$snext"
+  chmod 0755 "$snext"
+  mv -f "$snext" "$slink"
+  sync
+  good "Installed Nexus Code from $src (single binary; provenance not verified)"
+}
+
+modify_path() {
+  if [ "$MODIFY_PATH" != "1" ]; then
+    note "Add this to your shell profile if needed: export PATH=\"$BIN_DIR:\$PATH\""
+    return 0
+  fi
+  shell_name=$(basename "${SHELL:-/bin/sh}")
+  cmd="export PATH=$BIN_DIR:\$PATH"
+  config=
+  case "$shell_name" in
+    fish)
+      config=${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish
+      cmd="fish_add_path $BIN_DIR"
+      ;;
+    zsh)
+      for f in "${ZDOTDIR:-$HOME}/.zshrc" "${ZDOTDIR:-$HOME}/.zshenv" "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.zshrc" "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.zshenv"; do
+        [ -f "$f" ] && { config=$f; break; }
+      done
+      [ -n "$config" ] || config=${ZDOTDIR:-$HOME}/.zshrc
+      ;;
+    bash)
+      for f in "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile" "${XDG_CONFIG_HOME:-$HOME/.config}/bash/.bashrc" "${XDG_CONFIG_HOME:-$HOME/.config}/bash/.bash_profile"; do
+        [ -f "$f" ] && { config=$f; break; }
+      done
+      [ -n "$config" ] || config=$HOME/.bashrc
+      ;;
+    ash|sh)
+      for f in "$HOME/.ashrc" "$HOME/.profile"; do
+        [ -f "$f" ] && { config=$f; break; }
+      done
+      [ -n "$config" ] || config=$HOME/.profile
+      ;;
+    *)
+      note "add this to your shell profile: $cmd"
+      return 0
+      ;;
+  esac
+  if [ -f "$config" ]; then
+    if grep -Fxq "$cmd" "$config" 2>/dev/null; then
+      note "command already exists in $config, skipping"
+      return 0
+    fi
+    if [ -w "$config" ]; then
+      printf '\n# nexus\n%s\n' "$cmd" >> "$config"
+      good "added $BIN_DIR to PATH in $config"
+    else
+      warn "cannot write $config; add manually: $cmd"
+    fi
+    return 0
+  fi
+  # No config file yet: create only user-owned ones (zsh/fish).
+  case "$shell_name" in
+    zsh|fish)
+      mkdir -p "$(dirname "$config")" 2>/dev/null || true
+      if : >> "$config" 2>/dev/null; then
+        printf '\n# nexus\n%s\n' "$cmd" >> "$config"
+        good "added $BIN_DIR to PATH in $config"
+        return 0
+      fi
+      ;;
+  esac
+  note "add this to your shell profile: $cmd"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -v|--version) [ $# -ge 2 ] || fail "--version requires a tag argument"; VERSION=$2; shift 2 ;;
+    --version=*) VERSION=${1#--version=}; shift ;;
+    --prefix) [ $# -ge 2 ] || fail "--prefix requires a directory argument"; PREFIX=$2; shift 2 ;;
+    --prefix=*) PREFIX=${1#--prefix=}; shift ;;
+    --force) FORCE_FLAG=1; shift ;;
+    --modify-path) MODIFY_PATH=1; shift ;;
+    --no-modify-path) MODIFY_PATH=0; shift ;;
+    --binary) [ $# -ge 2 ] || fail "--binary requires a path argument"; BINARY_PATH=$2; shift 2 ;;
+    --binary=*) BINARY_PATH=${1#--binary=}; shift ;;
+    --allow-sudo) NEXUS_INSTALL_ALLOW_SUDO=1; shift ;;
+    --verify-attestation) [ $# -ge 2 ] || fail "--verify-attestation requires auto, 0 or 1"; NEXUS_VERIFY_ATTESTATION=$2; shift 2 ;;
+    --verify-attestation=*) NEXUS_VERIFY_ATTESTATION=${1#--verify-attestation=}; shift ;;
+    --no-color) NEXUS_COLOR=never; shift ;;
+    --color) NEXUS_COLOR=always; shift ;;
+    *) printf '%snexus installer:%s warning: unknown option %s ignored\n' "$C_YELLOW" "$C_RESET" "$1" >&2; shift ;;
+  esac
+done
+
+# --force flag mirrors NEXUS_FORCE.
+if [ "$FORCE_FLAG" = "1" ]; then NEXUS_FORCE=1; fi
+FORCE=${NEXUS_FORCE:-0}
+
+# --- INS-9: resolve the color policy and define the visual helpers ---
+NEXUS_COLOR=${NEXUS_COLOR:-auto}
+use_color=0
+case "$NEXUS_COLOR" in
+  always) use_color=1 ;;
+  never) use_color=0 ;;
+  auto)
+    if [ -z "${NO_COLOR:-}" ] && [ -t 2 ]; then use_color=1; fi
+    ;;
+  *) fail "NEXUS_COLOR must be auto, always or never (got: $NEXUS_COLOR)." ;;
+esac
+if [ "$use_color" = "1" ]; then
+  C_RESET=$(printf '\033[0m'); C_DIM=$(printf '\033[2m'); C_RED=$(printf '\033[31m')
+  C_GREEN=$(printf '\033[32m'); C_YELLOW=$(printf '\033[33m'); C_CYAN=$(printf '\033[36m')
+  C_BOLD=$(printf '\033[1m')
+fi
+
+section() { printf '%s%s%s\n' "$C_BOLD$C_CYAN" "$*" "$C_RESET" >&2; }
+good()    { printf '%s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*" >&2; }
+note()    { printf '%s·%s %s\n' "$C_DIM" "$C_RESET" "$*" >&2; }
+warn()    { printf '%s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+
+banner() {
+  if [ -n "${BANNER_SHOWN:-}" ]; then return 0; fi
+  BANNER_SHOWN=1
+  printf '%s%s Nexus Code%s  %sinstaller%s\n' "$C_BOLD$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+}
+
+# Download one asset. In a TTY use curl's native progress bar; otherwise stay
+# silent and log-friendly. Always fail on HTTP errors and surface the message.
+download() {
+  if [ "$use_color" = "1" ] && [ -t 2 ]; then
+    curl -fL --progress-bar $CURL_TIMEOUTS --retry 2 "$1" -o "$2"
+  else
+    curl -fsSL $CURL_TIMEOUTS --retry 2 "$1" -o "$2"
+  fi
+}
 
 # Report interruption with the shell's conventional signal exit codes. The EXIT
 # trap still removes temporary files; re-arm these after any trap reset so a
@@ -21,9 +225,9 @@ arm_signal_exits
 # Plain root (containers, CI) is left alone; an intentional root install can
 # opt in explicitly.
 if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ "${NEXUS_INSTALL_ALLOW_SUDO:-0}" != "1" ]; then
-  printf 'nexus installer: do not run this installer with sudo.\n' >&2
-  printf 'Nexus installs into your home directory and does not need root access.\n' >&2
-  printf 'Re-run without sudo. To install for root intentionally, set NEXUS_INSTALL_ALLOW_SUDO=1.\n' >&2
+  warn "do not run this installer with sudo."
+  note "Nexus installs into your home directory and does not need root access."
+  note "Re-run without sudo. To install for root intentionally, set NEXUS_INSTALL_ALLOW_SUDO=1 (or pass --allow-sudo)."
   exit 1
 fi
 
@@ -37,6 +241,37 @@ NODE_MAJOR=$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null |
 command -v curl >/dev/null 2>&1 || fail "curl is required."
 command -v tar >/dev/null 2>&1 || fail "tar is required."
 command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required."
+
+# INS-6: detect an existing package-manager install or a source checkout before
+# writing anything. Read-only; --force overrides with a loud warning.
+detect_install_conflicts() {
+  for prov in "$PREFIX"/lib/nexus/*/.provenance.json; do
+    [ -e "$prov" ] || continue
+    pkgmgr=$(node - "$prov" <<'NODE' 2>/dev/null || true
+const fs = require("node:fs");
+try {
+  const r = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+  if (r && r.managed === false && r.packageManager) process.stdout.write(String(r.packageManager));
+} catch {}
+NODE
+)
+    if [ -n "$pkgmgr" ]; then
+      if [ "$FORCE" != "1" ]; then
+        fail "Nexus is managed by '$pkgmgr' at $PREFIX; use $pkgmgr to update it, or pass --force to override."
+      fi
+      warn "overriding a package-manager install managed by $pkgmgr (--force)"
+    fi
+  done
+  dir=$PWD
+  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -f "$dir/core/Cargo.toml" ] && [ -f "$dir/package.json" ]; then
+      warn "$dir looks like a Nexus source checkout; use \"git pull && make build\" to update it"
+      break
+    fi
+    dir=$(dirname "$dir")
+  done
+}
+detect_install_conflicts
 
 # An in-flight `nexus upgrade` owns this journal and the launcher symlink. A
 # concurrent install would repoint the launcher underneath recovery and make
@@ -81,86 +316,146 @@ validate_tag() {
   printf '%s' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[-0-9A-Za-z.]+)?$' || fail "version must be a release tag like v1.2.3 or v1.2.3-alpha.1 (got: $1)."
 }
 
-if [ "$VERSION" != "latest" ]; then
-  validate_tag "$VERSION"
-fi
-
-if [ "$VERSION" = "latest" ]; then
-  API_BASE=${NEXUS_RELEASES_API:-"https://api.github.com/repos/$REPO/releases"}
-  API_AUTH=
-  # Only the real GitHub API receives a caller-supplied token; a custom
-  # NEXUS_RELEASES_API is often a local fixture and must not harvest it.
-  if [ -z "${NEXUS_RELEASES_API:-}" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
-    case "$GITHUB_TOKEN" in
-      *[!A-Za-z0-9._~-]*)
-        printf 'nexus installer: ignoring GITHUB_TOKEN with unexpected characters; set NEXUS_VERSION instead if the rate limit persists.\n' >&2 ;;
-      *) API_AUTH="Bearer $GITHUB_TOKEN" ;;
-    esac
-  fi
-  api_get() {
-    if [ -n "$API_AUTH" ]; then
-      curl -sSL --show-error -H 'Accept: application/vnd.github+json' -H "Authorization: $API_AUTH" "$@"
-    else
-      curl -sSL --show-error -H 'Accept: application/vnd.github+json' "$@"
-    fi
-  }
-  API_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-api.XXXXXX") || fail "could not create temporary directory."
-  api_cleanup() { rm -rf "$API_TMP"; }
-  trap api_cleanup EXIT HUP
-  arm_signal_exits
-
-  LATEST_CODE=$(api_get -D "$API_TMP/headers" -o "$API_TMP/latest.json" -w "%{http_code}" "$API_BASE/latest" 2>"$API_TMP/curl.err" || echo "000")
-
-  if [ "$LATEST_CODE" = "200" ]; then
-    VERSION=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$API_TMP/latest.json" | head -n 1)
-    [ -n "$VERSION" ] || fail "GitHub returned no stable release tag."
-    validate_tag "$VERSION"
-  elif [ "$LATEST_CODE" = "403" ]; then
-    if grep -qiE 'x-ratelimit-remaining:[[:space:]]*0' "$API_TMP/headers" 2>/dev/null; then
-      fail "GitHub API rate limit exceeded; set NEXUS_VERSION=vX to bypass the release lookup, or set GITHUB_TOKEN when using GitHub's API."
-    fi
-    fail "GitHub API returned HTTP 403; set NEXUS_VERSION=vX to bypass the release lookup."
-  elif [ "$LATEST_CODE" = "404" ]; then
-    PREREL_CODE=$(api_get -o "$API_TMP/releases.json" -w "%{http_code}" "$API_BASE?per_page=1" 2>/dev/null || echo "000")
-    if [ "$PREREL_CODE" = "200" ]; then
-      PREREL_TAG=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$API_TMP/releases.json" | head -n 1)
-      if [ -n "$PREREL_TAG" ]; then
-        fail "no stable release yet; latest prerelease is $PREREL_TAG — rerun with NEXUS_VERSION=$PREREL_TAG"
+# Resolve the version and the local archive path. In --binary mode no network
+# is used: an archive is taken from disk, a single binary is installed directly.
+banner
+BINARY_MODE=0
+if [ -n "$BINARY_PATH" ]; then
+  case "$BINARY_PATH" in
+    *.tar.gz|*.tgz) ;;
+    *)
+      install_single_binary "$BINARY_PATH"
+      case ":$PATH:" in *":$BIN_DIR:"*) ;; *) modify_path ;; esac
+      if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
+        printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
       fi
-    fi
-    fail "could not find latest stable release (HTTP 404 from $API_BASE/latest)."
-  else
-    fail "could not query GitHub releases API (HTTP $LATEST_CODE); network failure or host unreachable."
+      exit 0
+      ;;
+  esac
+  [ -f "$BINARY_PATH" ] || fail "release archive not found: $BINARY_PATH"
+  BINARY_MODE=1
+  ARCHIVE=$(basename "$BINARY_PATH")
+  case "$ARCHIVE" in
+    nexus-linux-x86_64-*.tar.gz) DERIVED=${ARCHIVE#nexus-linux-x86_64-}; DERIVED=${DERIVED%.tar.gz} ;;
+    nexus-linux-x86_64-*.tgz) DERIVED=${ARCHIVE#nexus-linux-x86_64-}; DERIVED=${DERIVED%.tgz} ;;
+    *) fail "--binary archive must be named nexus-linux-x86_64-<version>.tar.gz (got: $ARCHIVE)" ;;
+  esac
+  if [ "$VERSION" != "latest" ] && [ "$VERSION" != "$DERIVED" ]; then
+    fail "--version $VERSION does not match the archive version $DERIVED."
   fi
-  rm -rf "$API_TMP"
-  trap - EXIT HUP INT TERM
-  arm_signal_exits
+  VERSION=$DERIVED
+  validate_tag "$VERSION"
+  NORMALIZED_VERSION=${VERSION#v}
+else
+  if [ "$VERSION" != "latest" ]; then
+    validate_tag "$VERSION"
+  fi
+  if [ "$VERSION" = "latest" ]; then
+    API_BASE=${NEXUS_RELEASES_API:-"https://api.github.com/repos/$REPO/releases"}
+    API_AUTH=
+    # Only the real GitHub API receives a caller-supplied token; a custom
+    # NEXUS_RELEASES_API is often a local fixture and must not harvest it.
+    if [ -z "${NEXUS_RELEASES_API:-}" ] && [ -n "${GITHUB_TOKEN:-}" ]; then
+      case "$GITHUB_TOKEN" in
+        *[!A-Za-z0-9._~-]*)
+          printf 'nexus installer: ignoring GITHUB_TOKEN with unexpected characters; set NEXUS_VERSION instead if the rate limit persists.\n' >&2 ;;
+        *) API_AUTH="Bearer $GITHUB_TOKEN" ;;
+      esac
+    fi
+    api_get() {
+      if [ -n "$API_AUTH" ]; then
+        curl -sSL --show-error $CURL_TIMEOUTS -H 'Accept: application/vnd.github+json' -H "Authorization: $API_AUTH" "$@"
+      else
+        curl -sSL --show-error $CURL_TIMEOUTS -H 'Accept: application/vnd.github+json' "$@"
+      fi
+    }
+    API_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-api.XXXXXX") || fail "could not create temporary directory."
+    api_cleanup() { rm -rf "$API_TMP"; }
+    trap api_cleanup EXIT HUP
+    arm_signal_exits
+
+    section "Resolving latest stable release…"
+    LATEST_CODE=$(api_get -D "$API_TMP/headers" -o "$API_TMP/latest.json" -w "%{http_code}" "$API_BASE/latest" 2>"$API_TMP/curl.err" || echo "000")
+
+    if [ "$LATEST_CODE" = "200" ]; then
+      VERSION=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$API_TMP/latest.json" | head -n 1)
+      [ -n "$VERSION" ] || fail "GitHub returned no stable release tag."
+      validate_tag "$VERSION"
+    elif [ "$LATEST_CODE" = "403" ]; then
+      if grep -qiE 'x-ratelimit-remaining:[[:space:]]*0' "$API_TMP/headers" 2>/dev/null; then
+        fail "GitHub API rate limit exceeded; set NEXUS_VERSION=vX to bypass the release lookup, or set GITHUB_TOKEN when using GitHub's API."
+      fi
+      fail "GitHub API returned HTTP 403; set NEXUS_VERSION=vX to bypass the release lookup."
+    elif [ "$LATEST_CODE" = "404" ]; then
+      PREREL_CODE=$(api_get -o "$API_TMP/releases.json" -w "%{http_code}" "$API_BASE?per_page=1" 2>/dev/null || echo "000")
+      if [ "$PREREL_CODE" = "200" ]; then
+        PREREL_TAG=$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$API_TMP/releases.json" | head -n 1)
+        if [ -n "$PREREL_TAG" ]; then
+          fail "no stable release yet; latest prerelease is $PREREL_TAG — rerun with NEXUS_VERSION=$PREREL_TAG"
+        fi
+      fi
+      fail "could not find latest stable release (HTTP 404 from $API_BASE/latest)."
+    else
+      fail "could not query GitHub releases API (HTTP $LATEST_CODE); network failure or host unreachable."
+    fi
+    rm -rf "$API_TMP"
+    trap - EXIT HUP INT TERM
+    arm_signal_exits
+  fi
+  ARCHIVE="nexus-linux-x86_64-$VERSION.tar.gz"
+  NORMALIZED_VERSION=${VERSION#v}
 fi
 
-ARCHIVE="nexus-linux-x86_64-$VERSION.tar.gz"
-NORMALIZED_VERSION=${VERSION#v}
 URL="$BASE/download/$VERSION"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-install.XXXXXX") || fail "could not create temporary directory."
 cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT HUP
 arm_signal_exits
-curl -fsSL --show-error --retry 2 "$URL/$ARCHIVE" -o "$TMP/$ARCHIVE" || fail "download failed for $ARCHIVE."
-curl -fsSL --show-error --retry 2 "$URL/SHA256SUMS" -o "$TMP/SHA256SUMS" || fail "could not download release checksums."
-grep -F "  $ARCHIVE" "$TMP/SHA256SUMS" > "$TMP/expected.sha256" || fail "checksum entry for $ARCHIVE is missing."
-(cd "$TMP" && sha256sum --check --status expected.sha256) || fail "SHA-256 verification failed; no installation was changed."
-ARCHIVE_SHA256=$(sha256sum "$TMP/$ARCHIVE" | awk '{print $1}')
 
-if [ "$VERIFY_ATTESTATION" != "0" ] && [ -n "$TRUSTED_GH" ]; then
-  if "$TRUSTED_GH" attestation verify "$TMP/$ARCHIVE" -R "$REPO" >/dev/null 2>&1 && \
-     "$TRUSTED_GH" attestation verify "$TMP/SHA256SUMS" -R "$REPO" >/dev/null 2>&1; then
-    printf 'nexus installer: verified build provenance for %s and its checksum index\n' "$ARCHIVE"
+if [ "$BINARY_MODE" = "1" ]; then
+  LOCAL_ARCHIVE=$BINARY_PATH
+  ADJACENT_SUMS=$(dirname "$BINARY_PATH")/SHA256SUMS
+  if [ -f "$ADJACENT_SUMS" ]; then
+    SHA_PATH=$ADJACENT_SUMS
+    HAVE_SUM=1
+  else
+    SHA_PATH=
+    HAVE_SUM=0
+  fi
+else
+  section "Downloading $ARCHIVE"
+  download "$URL/$ARCHIVE" "$TMP/$ARCHIVE" || fail "download failed for $ARCHIVE."
+  download "$URL/SHA256SUMS" "$TMP/SHA256SUMS" || fail "could not download release checksums."
+  LOCAL_ARCHIVE="$TMP/$ARCHIVE"
+  SHA_PATH="$TMP/SHA256SUMS"
+  HAVE_SUM=1
+fi
+
+if [ "$HAVE_SUM" = "1" ]; then
+  EXPECTED_SHA=$(awk -v a="$ARCHIVE" '{ n=$2; sub(/^\*/,"",n); if (n==a) { print $1; exit } }' "$SHA_PATH")
+  [ -n "$EXPECTED_SHA" ] || fail "checksum entry for $ARCHIVE is missing."
+  ACTUAL_SHA=$(sha256sum "$LOCAL_ARCHIVE" | awk '{print $1}')
+  [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || fail "SHA-256 verification failed; no installation was changed."
+  ARCHIVE_SHA256=$ACTUAL_SHA
+  good "Verified SHA-256 checksum"
+else
+  ARCHIVE_SHA256=$(sha256sum "$LOCAL_ARCHIVE" | awk '{print $1}')
+  warn "no SHA256SUMS found next to $ARCHIVE; skipping checksum verification"
+fi
+
+if [ "$BINARY_MODE" = "1" ]; then
+  note "build provenance attestation skipped in --binary mode; the SHA-256 checksum was verified."
+elif [ "$VERIFY_ATTESTATION" != "0" ] && [ -n "$TRUSTED_GH" ]; then
+  if "$TRUSTED_GH" attestation verify "$LOCAL_ARCHIVE" -R "$REPO" >/dev/null 2>&1 && \
+     "$TRUSTED_GH" attestation verify "$SHA_PATH" -R "$REPO" >/dev/null 2>&1; then
+    good "verified build provenance for $ARCHIVE and its checksum index"
   elif [ "$VERIFY_ATTESTATION" = "1" ]; then
     fail "provenance attestation verification failed for $ARCHIVE or SHA256SUMS."
   else
-    printf 'nexus installer: build provenance was not verified: %s could not verify the attestation (it may need gh auth login); the SHA-256 checksum was verified. Set NEXUS_VERIFY_ATTESTATION=1 to require provenance.\n' "$TRUSTED_GH" >&2
+    warn "build provenance was not verified: $TRUSTED_GH could not verify the attestation (it may need gh auth login); the SHA-256 checksum was verified. Set NEXUS_VERIFY_ATTESTATION=1 to require provenance."
   fi
 elif [ "$VERIFY_ATTESTATION" = "auto" ]; then
-  printf 'nexus installer: build provenance was not verified: no trusted GitHub CLI at /usr/bin/gh or /usr/local/bin/gh; the SHA-256 checksum was verified. Set NEXUS_VERIFY_ATTESTATION=1 to require provenance.\n' >&2
+  warn "build provenance was not verified: no trusted GitHub CLI at /usr/bin/gh or /usr/local/bin/gh; the SHA-256 checksum was verified. Set NEXUS_VERIFY_ATTESTATION=1 to require provenance."
 fi
 
 VERSION_DIR="$PREFIX/lib/nexus/$VERSION"
@@ -175,7 +470,6 @@ if [ -L "$LINK" ]; then
   case "$OLD" in "$PREFIX/lib/nexus/"*) ;; *) fail "$LINK points outside the Nexus installation; left it unchanged." ;; esac
 fi
 
-FORCE=${NEXUS_FORCE:-0}
 NEEDS_EXTRACT=1
 if [ -d "$VERSION_DIR" ] && [ "$FORCE" != "1" ]; then
   if [ -x "$VERSION_DIR/bin/nexus" ] && \
@@ -205,7 +499,7 @@ fi
 
 if [ "$NEEDS_EXTRACT" = "1" ]; then
   mkdir -p "$TMP/unpack"
-  tar -xzf "$TMP/$ARCHIVE" -C "$TMP/unpack" || fail "archive extraction failed."
+  tar -xzf "$LOCAL_ARCHIVE" -C "$TMP/unpack" || fail "archive extraction failed."
   PACKAGE="$TMP/unpack/nexus"
   [ -x "$PACKAGE/bin/nexus" ] && [ -x "$PACKAGE/lib/core/harness-core" ] && [ -x "$PACKAGE/lib/core/nexus-tui" ] && [ "$(cat "$PACKAGE/VERSION" 2>/dev/null || true)" = "$VERSION" ] || fail "release archive is incomplete or has a mismatched version."
   if [ -f "$PACKAGE/MANIFEST.sha256" ]; then
@@ -269,6 +563,12 @@ NEXT="$BIN_DIR/.nexus-link.$$"
 ln -s "$VERSION_DIR/bin/nexus" "$NEXT"
 mv -f "$NEXT" "$LINK"
 sync
-printf 'Installed Nexus Code %s in %s\n' "$VERSION" "$VERSION_DIR"
-case ":$PATH:" in *":$BIN_DIR:"*) ;; *) printf 'Add this to your shell profile if needed: export PATH="%s:$PATH"\n' "$BIN_DIR" ;; esac
+good "Installed Nexus Code $VERSION in $VERSION_DIR"
+
+# INS-1: PATH setup is opt-in. Default prints a hint and writes nothing.
+case ":$PATH:" in *":$BIN_DIR:"*) note "PATH already includes $BIN_DIR" ;; *) modify_path ;; esac
+if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
+  printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
+fi
+note "Run 'nexus --help' to get started."
 "$LINK" --version

@@ -19,7 +19,7 @@ const indexOf = (statement: string) => {
 const syncBetween = (from: number, to: number) => lines.slice(from + 1, to).includes("sync");
 
 test("installer flushes the extracted package before it replaces the installed version", () => {
-  assert.ok(syncBetween(indexOf('tar -xzf "$TMP/$ARCHIVE" -C "$TMP/unpack" || fail "archive extraction failed."'), indexOf('rm -rf "$VERSION_DIR"')));
+  assert.ok(syncBetween(indexOf('tar -xzf "$LOCAL_ARCHIVE" -C "$TMP/unpack" || fail "archive extraction failed."'), indexOf('rm -rf "$VERSION_DIR"')));
 });
 
 test("installer flushes the package move before and the launcher switch after repointing", () => {
