@@ -2162,11 +2162,18 @@ export class AutonomousAgent {
     if (!fresh && ledger.execution?.toolInvocationHistoryComplete !== true) {
       throw new Error("Cannot raise this unit's saved tool-dispatch cap because prior tool history is incomplete.");
     }
+    const previousLimit = ledger.continuation.maxToolInvocations;
     ledger.continuation.maxToolInvocations = limit;
-    this.checkpointDurableState("operator raised the operation tool-dispatch cap");
-    const saved = this.stateManager.loadTaskState(this.currentTaskId).objective;
-    if (saved?.continuation.maxToolInvocations !== limit) {
-      throw new Error("The raised tool-dispatch cap was not durably persisted; refusing to continue.");
+    try {
+      this.checkpointDurableState("operator raised the operation tool-dispatch cap");
+      const saved = this.stateManager.loadTaskState(this.currentTaskId).objective;
+      if (saved?.continuation.maxToolInvocations !== limit) {
+        throw new Error("The raised tool-dispatch cap was not durably persisted; refusing to continue.");
+      }
+    } catch (error) {
+      // A failed checkpoint must not leave this live agent able to dispatch with an unconfirmed increase.
+      ledger.continuation.maxToolInvocations = previousLimit;
+      throw error;
     }
     return true;
   }

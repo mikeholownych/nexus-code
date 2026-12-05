@@ -116,6 +116,14 @@ test("raising a persisted objective cap after agent recovery preserves prior too
     execution.toolInvocationHistoryComplete = false;
     assert.throws(() => resumed.applyOperationToolInvocationCap(5), /history is incomplete/);
     execution.toolInvocationHistoryComplete = true;
+
+    const stateManager = (resumed as any).stateManager;
+    const saveTaskState = stateManager.saveTaskState.bind(stateManager);
+    stateManager.saveTaskState = () => { throw new Error("injected durable write failure"); };
+    assert.throws(() => resumed.applyOperationToolInvocationCap(5), /injected durable write failure/);
+    assert.equal(resumed.getObjective()?.continuation.maxToolInvocations, 2);
+    stateManager.saveTaskState = saveTaskState;
+
     assert.equal(resumed.applyOperationToolInvocationCap(5), true);
     assert.equal(resumed.getObjective()?.continuation.maxToolInvocations, 5);
     assert.equal(resumed.getObjective()?.execution?.toolInvocations, 2);
