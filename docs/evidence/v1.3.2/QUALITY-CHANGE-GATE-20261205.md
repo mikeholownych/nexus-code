@@ -1,0 +1,34 @@
+# V132-09 derived quality gate evaluator
+
+**Status:** Implemented as a pure evaluator with focused deterministic tests. This is an intermediate V132-09 slice, not a live review workflow or merge gate.
+
+**Base:** `a43f0aa71e935ddd5e6c6aa7fd1bcc525d5d0bb5` (`codex/v132-quality-evidence-schema`), which contains the operation schema v16 evidence foundation.
+
+## Behavior added
+
+`cli/src/core/quality_gate.ts` derives candidate eligibility from an existing operation's `qualityChanges` record. The caller supplies the expected candidate binding digest and required check list from trusted configuration. The evaluator does not persist an `eligible` flag.
+
+- Each policy-required check needs a recorded latest run. Pending, failed, skipped, unavailable, cancelled, timed-out, and error outcomes block. `NOT_APPLICABLE` satisfies a required check only when policy explicitly allows it.
+- Unexpected checks marked required in the record, duplicate policy IDs, and missing policy-required checks block.
+- The latest run for each AI Slop, Security, and Code role must be submitted against the expected binding. Reviewer invocation IDs must be distinct and can be rejected when the caller supplies known implementation/previous-review IDs.
+- Every finding in the current candidate and its directly tree-linked prior candidates needs a closing disposition. A high or critical finding cannot be closed as accepted risk. `FIXED` must reference a submitted report bound to the current candidate; `REJECTED_WITH_REASON` requires the schema's nonempty reason.
+- Ambiguous prior-candidate links fail closed. Disposition history is evaluated by timestamp; equal timestamps use the last stored entry.
+
+The evaluator assumes it receives a schema-validated `DurableOperationState`, an expected digest computed from the frozen candidate, and policy read from a trusted source. It cannot establish those facts itself.
+
+## Verification
+
+From `cli/`, with a throwaway `HOME` and `XDG_CONFIG_HOME`:
+
+- `node --import tsx --test test/quality_gate.test.ts` — **7 passed, 0 failed** on Node 24.11.1.
+- `npm run typecheck` — **exit 0**.
+
+The deterministic tests cover accepted complete evidence, missing and nonpassing checks, explicitly allowed not-applicable checks, stale bindings, reused and duplicate reviewer invocations, unresolved/high finding behavior, review after a fix, and missing/duplicate required policy checks. Initial fixture failures exposed a schema requirement that reviewer finding locations be present; the fixtures were corrected and the focused suite then passed.
+
+## Still required for V132-09
+
+No runtime path creates or freezes a `QualityChangeRecord`; the required-check policy is not yet sourced from the base tree by an orchestrator; reviewers are not launched; read-only/no-delegation boundaries are not enforced; evidence writes are not append-only; reports are not canonically hash-checked; eligibility is not connected to `nexus verify`, worktree integration, or merge; and stale evidence invalidation is not integrated into change mutation. No local-provider run or V132-05 task qualification is established by this slice. The evaluator is a reusable decision function and must not be treated as proof that its inputs are authentic or complete.
+
+## Reference coding
+
+XERJ was queried against `nexus-cli` for operation persistence, verification, and quality-gate patterns. The index is `origin/main` only and may not include this unmerged schema branch. It located `OperationStore` and existing verification/quality paths; current branch source was inspected directly. No peer code was copied. Search output reinforced keeping the eligibility calculation pure and distinct from operation orchestration. The required XERJ field report was submitted after dry-run preview.
