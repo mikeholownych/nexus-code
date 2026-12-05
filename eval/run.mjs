@@ -13,7 +13,8 @@ import { startModelProxy } from "./model_proxy.mjs";
 import { fetchModelEntryThroughProxy } from "./preflight_model.mjs";
 import { asUserSpec, corpusManifestProblem, corpusTaskRows, fetchModelEntry, hiddenTestIsolationProblem, modelFingerprint, nexusLimitsProblem, qualificationBudgetProblem, runtimeCorpusOverlapProblem, taskTreeDigest, validateTask } from "./validate.mjs";
 import { agentIdentityRuntimePaths, agentSandboxArgv, assertNoSymlinks, confinedPath, grantRunAsAccess, hiddenOutputHasTests, isolatedProcessArgv, normalizeTaskSnapshotDirectoryPermissions, runIsolated, runIsolatedProcess, sandboxAvailable, stageHiddenFiles } from "./isolate.mjs";
-import { normalizeRunAsPermissions } from "./cleanup.mjs";
+import { cleanupRunDirectory, normalizeRunAsPermissions } from "./cleanup.mjs";
+import { executeTaskMatrix } from "./run_matrix.mjs";
 import { runBlackBoxOracle } from "./oracle.mjs";
 import { stageRepoWorkspace } from "./workspace.mjs";
 import { applyAgentChanges, cloneWorkspace } from "./hardened_check.mjs";
@@ -192,15 +193,24 @@ fs.writeFileSync(path.join(args.out, "manifest.json"), JSON.stringify({
 }, null, 2) + "\n");
 
 // Run-major order (every task once, then again): a pass cut short still has the same number of runs per task.
+const selectedRows = [];
 for (let run = 1; run <= runs; run++) {
-  for (const { id, dir, treeSha256, task: taskData, versionedDataset } of taskRecords) {
-    if (pairs && !pairs.some(([t, r]) => t === id && Number(r) === run)) continue;
-    assertTaskSnapshotDigest({ dir, treeSha256, id, versionedDataset });
-    const task = { ...taskData, dir };
-    const record = await runOnce(task, run);
-    fs.appendFileSync(resultsFile, JSON.stringify(record) + "\n");
-    console.log(`${new Date().toISOString()} ${config.name} ${id} run ${run}: ${record.turn?.outcome ?? record.error ?? `exit ${record.exitCode}`} hidden=${record.hiddenPass} regression=${record.regressionPass} ${Math.round(record.wallMs / 1000)}s`);
+  for (const taskRecord of taskRecords) {
+    if (pairs && !pairs.some(([t, r]) => t === taskRecord.id && Number(r) === run)) continue;
+    selectedRows.push({ run, taskRecord });
   }
+}
+const matrixResult = await executeTaskMatrix(selectedRows, async ({ run, taskRecord: { id, dir, treeSha256, task: taskData, versionedDataset } }) => {
+  assertTaskSnapshotDigest({ dir, treeSha256, id, versionedDataset });
+  const task = { ...taskData, dir };
+  const record = await runOnce(task, run);
+  fs.appendFileSync(resultsFile, JSON.stringify(record) + "\n");
+  console.log(`${new Date().toISOString()} ${config.name} ${id} run ${run}: ${record.turn?.outcome ?? record.error ?? `exit ${record.exitCode}`} hidden=${record.hiddenPass} regression=${record.regressionPass} ${Math.round(record.wallMs / 1000)}s`);
+  return record;
+});
+if (!matrixResult.complete) {
+  console.error(`eval/run.mjs: stopping matrix after ${matrixResult.completedRows} row(s); ${matrixResult.reason} prevents safe continuation`);
+  process.exitCode = 2;
 }
 
 async function runOnce(task, run) {
@@ -209,6 +219,7 @@ async function runOnce(task, run) {
   const ws = fs.mkdtempSync(path.join(scratch, `nexus-eval-${task.id}-`));
   const checkDirs = [];
   let typecheckBaselineWorkspace = null;
+  let runAsAccessPrepared = false;
   const homeScratch = config.resources?.homeRoot ?? scratch;
   const home = fs.mkdtempSync(path.join(homeScratch, "nexus-eval-home-"));
   const budget = effectiveBudget(task, config);
@@ -286,7 +297,7 @@ async function runOnce(task, run) {
     let agent;
     let agentEndedAt;
     try {
-      agent = await runAgent(task, ws, home, budget, agentIdentity, proxyDir, localToken, proxy);
+      agent = await runAgent(task, ws, home, budget, agentIdentity, proxyDir, localToken, proxy, () => { runAsAccessPrepared = true; });
       agentEndedAt = Date.now();
       if (config.runAs) {
         for (const dir of [ws, home]) await normalizeRunAsPermissions(config.runAs, dir, asUserSpec);
@@ -365,12 +376,11 @@ async function runOnce(task, run) {
   } finally {
     if (!args.keep) {
       for (const dir of [...checkDirs, ws, home]) {
-        try {
-          if (config.runAs) await normalizeRunAsPermissions(config.runAs, dir, asUserSpec);
-          fs.rmSync(dir, { recursive: true, force: true });
-        } catch (error) {
-          cleanupProblem ??= `run cleanup failed for ${path.basename(dir)}: ${String(error?.message ?? error)}`;
-        }
+        const needsPermissionNormalization = config.runAs && runAsAccessPrepared && (dir === ws || dir === home);
+        const problem = await cleanupRunDirectory(dir, needsPermissionNormalization
+          ? () => normalizeRunAsPermissions(config.runAs, dir, asUserSpec)
+          : null);
+        cleanupProblem ??= problem;
       }
     }
   }
@@ -538,7 +548,7 @@ function sha256File(file) {
   });
 }
 
-async function runAgent(task, ws, home, budget, agentIdentity, proxyDirectory, localToken, proxy) {
+async function runAgent(task, ws, home, budget, agentIdentity, proxyDirectory, localToken, proxy, onAccessPrepared = () => {}) {
   if (task.t4RunnerFault === "sigterm_resume"
     && (task.tier !== "T4" || (config.agent ?? "nexus") !== "nexus" || config.qualification !== true || !config.resources)) {
     throw new Error("sigterm_resume requires an installed Nexus qualification run with the kernel resource contract");
@@ -547,6 +557,7 @@ async function runAgent(task, ws, home, budget, agentIdentity, proxyDirectory, l
     runAs: config.runAs,
     targets: [ws, home, proxyDirectory],
     grantAccess: grantRunAsAccess,
+    onPrepared: onAccessPrepared,
     run: async () => {
       if (task.t4RunnerFault !== "sigterm_resume") {
         return runAgentAttempt(task, ws, home, budget, agentIdentity, proxyDirectory, localToken);
