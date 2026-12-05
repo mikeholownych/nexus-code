@@ -371,7 +371,7 @@ test("a non-streaming response body timeout is durably unknown after headers arr
   }
 });
 
-test("a native non-streaming response body timeout is durably unknown after headers arrive", async (t) => {
+test("native non-streaming response body timeouts are durably unknown across supported adapters", async (t) => {
   const savedTimeout = process.env.LOCAL_LLM_TIMEOUT_MS;
   const savedAws = {
     id: process.env.AWS_ACCESS_KEY_ID,
@@ -385,58 +385,67 @@ test("a native non-streaming response body timeout is durably unknown after head
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-native-body-timeout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   try {
+    const adapters = [
+      { id: "timeout-openai-responses", protocol: "openai-responses", auth: "bearer" },
+      { id: "timeout-anthropic-messages", protocol: "anthropic-messages", auth: "bearer" },
+      { id: "timeout-gemini", protocol: "gemini-generate-content", auth: "bearer" },
+      { id: "timeout-bedrock-native", protocol: "bedrock-converse", auth: "sigv4" },
+    ] as const;
     await withServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
-      res.write('{"output":');
+      res.write('{"partial":');
     }, async (base, seen) => {
-      setOperatorProviders([{
-        id: "timeout-bedrock-native",
-        label: "Bedrock timeout fixture",
-        protocol: "bedrock-converse",
-        auth: "sigv4",
-        baseUrl: base,
-        usage: "native",
-        methods: [],
-      }]);
       const workspace = path.join(root, "workspace");
       const stateDir = path.join(root, "state");
       const home = path.join(root, "home");
       fs.mkdirSync(workspace);
       fs.mkdirSync(home);
       const store = new OperationStore(workspace, stateDir, home);
-      const state = newOperation(
-        "op-native-body-timeout",
-        "Classify an incomplete native provider response body",
-        [{ id: "unit", prompt: "one bounded request" }],
-        [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
-        Date.now(),
-        { maxInferenceCalls: 1 },
-      );
-      let failure: unknown;
-      const runner = new OperationRunner(state, {
-        executor: {
-          run: async () => {
-            try {
-              await client(base, { provider: "timeout-bedrock-native" }).chatCompletion(msgs, []);
-              return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
-            } catch (error) {
-              failure = error;
-              return { kind: "failed", cause: "EXECUTION_FAILED", reason: "native provider response body timed out", question: "The native provider response was incomplete.", options: [] };
-            }
+      for (const [index, adapter] of adapters.entries()) {
+        setOperatorProviders([{
+          id: adapter.id,
+          label: `${adapter.protocol} timeout fixture`,
+          protocol: adapter.protocol,
+          auth: adapter.auth,
+          baseUrl: base,
+          usage: "native",
+          methods: [],
+        }]);
+        const state = newOperation(
+          `op-native-body-timeout-${index}`,
+          `Classify an incomplete ${adapter.protocol} response body`,
+          [{ id: "unit", prompt: "one bounded request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 1 },
+        );
+        let failure: unknown;
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              try {
+                await client(base, { provider: adapter.id, apiKey: "fixture-key" }).chatCompletion(msgs, []);
+                return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+              } catch (error) {
+                failure = error;
+                return { kind: "failed", cause: "EXECUTION_FAILED", reason: "native provider response body timed out", question: "The native provider response was incomplete.", options: [] };
+              }
+            },
           },
-        },
-        persist: (saved) => store.save(saved),
-      });
-      const result = await runner.run();
-      const durable = store.load(state.id);
-      assert.ok(failure instanceof InferenceError, "the native timeout remains a typed inference failure");
-      assert.equal((failure as InferenceError).kind, "timeout");
-      assert.equal((failure as InferenceError).execution, "UNKNOWN");
-      assert.notEqual(result.status, "COMPLETE", "headers alone cannot complete a native inference step");
-      assert.equal(seen.length, 1, "an incomplete native response body is not replayed");
-      assert.equal(durable.inferenceCalls, 1, "the admitted native request remains charged");
-      assert.equal(durable.inferenceOutcomeUnknowns, 1, "the incomplete post-dispatch native response is durably unknown");
-      assert.deepEqual(durable.pendingInferenceCalls, [], "the native unknown outcome is settled, not left pending");
+          persist: (saved) => store.save(saved),
+        });
+        const requestCount = seen.length;
+        const result = await runner.run();
+        const durable = store.load(state.id);
+        assert.ok(failure instanceof InferenceError, `${adapter.protocol}: timeout remains a typed inference failure`);
+        assert.equal((failure as InferenceError).kind, "timeout", `${adapter.protocol}: partial body ends in timeout`);
+        assert.equal((failure as InferenceError).execution, "UNKNOWN", `${adapter.protocol}: post-dispatch outcome is unknown`);
+        assert.notEqual(result.status, "COMPLETE", `${adapter.protocol}: headers alone cannot complete an inference step`);
+        assert.equal(seen.length - requestCount, 1, `${adapter.protocol}: incomplete response is not replayed`);
+        assert.equal(durable.inferenceCalls, 1, `${adapter.protocol}: admitted request remains charged`);
+        assert.equal(durable.inferenceOutcomeUnknowns, 1, `${adapter.protocol}: incomplete post-dispatch response is durably unknown`);
+        assert.deepEqual(durable.pendingInferenceCalls, [], `${adapter.protocol}: unknown outcome is settled, not left pending`);
+      }
       setOperatorProviders([]);
     });
   } finally {
