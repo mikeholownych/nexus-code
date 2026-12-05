@@ -315,6 +315,69 @@ describe("inference transport: failures are classified, keep their cause, and ar
   });
 });
 
+test("DNS failures settle as NOT_EXECUTED in chat, stream, and native dispatch", async (t) => {
+  // RFC 2606 reserves .invalid, so these requests cannot reach a provider even when external DNS is enabled.
+  const endpoint = "https://nexus-v132-dns-probe.invalid/v1";
+  const resource = {
+    id: "dns-provider",
+    provider: endpoint,
+    endpoint,
+    model: "m",
+    capabilities: ["tools"],
+    rank: 0,
+  };
+  const run = async (id: string, request: () => Promise<unknown>) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-dns-admission-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const workspace = path.join(root, "workspace");
+    const stateDir = path.join(root, "state");
+    const home = path.join(root, "home");
+    fs.mkdirSync(workspace);
+    fs.mkdirSync(home);
+    const store = new OperationStore(workspace, stateDir, home);
+    const state = newOperation(`op-${id}`, "Classify provider DNS failures", [{ id: "unit", prompt: "one bounded request" }], [resource], Date.now(), { maxInferenceCalls: 1 });
+    let failure: unknown;
+    const runner = new OperationRunner(state, {
+      executor: {
+        run: async () => {
+          try {
+            await request();
+            return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+          } catch (error) {
+            failure = error;
+            throw error;
+          }
+        },
+      },
+      persist: (saved) => store.save(saved),
+    });
+    await runner.run();
+    const durable = store.load(state.id);
+    assert.ok(failure instanceof InferenceError, `${id} should preserve a typed transport failure`);
+    assert.equal((failure as InferenceError).execution, "NOT_EXECUTED", `${id} should prove DNS failed before dispatch`);
+    assert.equal(durable.inferenceCalls, 1, `${id} keeps the conservative admission charge`);
+    assert.equal(durable.inferenceOutcomeUnknowns, 0, `${id} must not create a false unknown outcome`);
+    assert.deepEqual(durable.pendingInferenceCalls, [], `${id} must settle the pending reservation`);
+  };
+
+  await run("dns-chat", () => client(endpoint).chatCompletion(msgs, []));
+  await run("dns-stream", () => client(endpoint).chatCompletionStream(msgs, [], () => {}));
+
+  const saved = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+  process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+  process.env.AWS_REGION = "us-east-1";
+  setOperatorProviders([{ id: "bedrock-dns", label: "Bedrock DNS fixture", protocol: "bedrock-converse", auth: "sigv4", baseUrl: endpoint, usage: "native", methods: [] }]);
+  try {
+    await run("dns-native", () => client(endpoint, { provider: "bedrock-dns" }).chatCompletionStream(msgs, [], () => {}));
+  } finally {
+    setOperatorProviders([]);
+    for (const [key, value] of [["AWS_ACCESS_KEY_ID", saved.id], ["AWS_SECRET_ACCESS_KEY", saved.key], ["AWS_REGION", saved.region]] as const) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
 const haveOpenssl = spawnSync("openssl", ["version"]).status === 0;
 
 describe("inference transport: TLS with a private trust root", { skip: !haveOpenssl && "openssl not available" }, () => {
