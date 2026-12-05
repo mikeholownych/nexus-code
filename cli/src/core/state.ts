@@ -97,6 +97,15 @@ export interface InFlightOperationRecord {
   error?: string;
 }
 
+export interface NoEffectReconciliationRecord {
+  invocationId: string;
+  seq: number;
+  toolName: string;
+  argsHash?: string;
+  reason: string;
+  reconciledAt: string;
+}
+
 export interface DurableWorktreeBinding {
   taskId: string;
   worktreePath: string;
@@ -165,6 +174,9 @@ export interface DurableTaskState {
   // In-flight operation tracking for interrupted-state detection (PERS-002, F-07). Cleared once the operation's
   // result is part of the durable conversation; a record still present at recovery means the result was not saved.
   currentOperation?: InFlightOperationRecord | null;
+
+  /** Most recent operator-confirmed no-effect reconciliation for an unresolved tool operation. */
+  lastNoEffectReconciliation?: NoEffectReconciliationRecord | null;
 
   // Workspace changes this task made that no verifier has established yet. Recorded when the change happens and
   // restored on every resume, so a later attempt that changes nothing cannot finish as NOT_REQUIRED.
@@ -809,6 +821,35 @@ export class DurableStateManager {
         if (result.outcomeUnknown) op.outcomeUnknown = true;
         op.error = result.error;
       }
+      return this.saveTaskStateLocked(state, this.workspacePaths);
+    });
+  }
+
+  /**
+   * Clears one unresolved side-effect marker only after the operator confirms it had no effect.
+   * The sequence check and durable write happen under the state-store guard so a concurrent operation cannot be cleared.
+   */
+  public reconcileOperationNoEffect(taskId: string, seq: number, reason: string, expectedWorkspace?: string): DurableTaskState {
+    const note = reason.trim();
+    if (!Number.isSafeInteger(seq) || seq <= 0) throw new Error("operation sequence must be a positive integer");
+    if (!note || note.length > 500) throw new Error("reconciliation reason must contain 1 to 500 characters");
+    return withStateStoreGuard(this.baseDir, () => {
+      const state = this.loadTaskStateLocked(taskId, expectedWorkspace, this.workspacePaths, false);
+      const op = state.currentOperation;
+      if (!op || op.seq !== seq) throw new Error("the task does not have the requested unresolved operation sequence");
+      if (!["outcome_unknown", "interrupted"].includes(op.status)) {
+        throw new Error(`operation ${seq} is ${op.status}; only unknown or interrupted outcomes can be reconciled`);
+      }
+      state.lastNoEffectReconciliation = {
+        invocationId: op.invocationId,
+        seq: op.seq,
+        toolName: op.toolName,
+        ...(op.argsHash ? { argsHash: op.argsHash } : {}),
+        reason: note,
+        reconciledAt: new Date().toISOString(),
+      };
+      state.currentOperation = null;
+      if (state.status === "interrupted") state.status = "in_progress";
       return this.saveTaskStateLocked(state, this.workspacePaths);
     });
   }

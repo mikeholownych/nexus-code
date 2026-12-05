@@ -35,8 +35,10 @@ test("durable operation state preserves unknown outcome through recovery", () =>
     manager.saveTaskState(state);
     manager.recordOperationStart(state.taskId, {
       invocationId: "call-unknown",
+      seq: 1,
       toolName: "write_file",
       argsSummary: "{path:a.txt}",
+      argsHash: "a".repeat(64),
     });
     const ended = manager.recordOperationEnd(state.taskId, "call-unknown", {
       success: false,
@@ -50,6 +52,26 @@ test("durable operation state preserves unknown outcome through recovery", () =>
     assert.equal(recovered.interrupted, true);
     assert.equal(recovered.interruptedOperation?.outcomeUnknown, true);
     assert.match(recovered.interruptedOperation?.error ?? "", /outcome was unknown/i);
+
+    assert.throws(() => manager.reconcileOperationNoEffect(state.taskId, 2, "checked destination"), /requested unresolved operation sequence/);
+    assert.equal(manager.loadTaskState(state.taskId).currentOperation?.status, "interrupted", "a wrong sequence cannot clear the unresolved marker");
+    assert.throws(() => manager.reconcileOperationNoEffect(state.taskId, 1, "checked destination", path.join(root, "other-workspace")), /workspace/i);
+    assert.equal(manager.loadTaskState(state.taskId).currentOperation?.status, "interrupted", "a workspace mismatch cannot clear the unresolved marker");
+    assert.throws(() => manager.reconcileOperationNoEffect(state.taskId, 1, "  "), /reason must contain/);
+
+    const reconciled = manager.reconcileOperationNoEffect(state.taskId, 1, "Inspected the target path; the file was not created.");
+    assert.equal(reconciled.currentOperation, null);
+    assert.equal(reconciled.status, "in_progress", "the explicitly reconciled task can resume");
+    assert.deepEqual(reconciled.lastNoEffectReconciliation, {
+      invocationId: "call-unknown",
+      seq: 1,
+      toolName: "write_file",
+      argsHash: "a".repeat(64),
+      reason: "Inspected the target path; the file was not created.",
+      reconciledAt: reconciled.lastNoEffectReconciliation?.reconciledAt,
+    });
+    assert.ok(Number.isFinite(Date.parse(reconciled.lastNoEffectReconciliation!.reconciledAt)));
+    assert.equal(manager.loadTaskState(state.taskId).lastNoEffectReconciliation?.seq, 1, "the operator decision survives a reload");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

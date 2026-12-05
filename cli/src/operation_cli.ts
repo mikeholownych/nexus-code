@@ -347,6 +347,45 @@ export function registerOperationCommands(program: Command): void {
       .option("--discover", "Read provider /v1/models metadata (capabilities, context, serving capacity)")
       .option("-j, --json", "Print the final operation state as JSON");
 
+  op.command("reconcile-effect")
+    .argument("<task-id>", "Durable task whose side-effect outcome is unresolved")
+    .option("--seq <number>", "Nexus operation sequence shown by the preview")
+    .option("--confirm-no-effect", "Confirm that inspection established the operation had no effect")
+    .option("--reason <text>", "Record what was inspected and why no effect was confirmed")
+    .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
+    .description("Record an operator-confirmed no-effect result before resuming a task")
+    .action(operationAction(async (taskId: string, options: any) => {
+      const workspace = path.resolve(options.workspace ?? process.cwd());
+      const store = new OperationStore(workspace);
+      const state = store.manager.loadTaskState(taskId, workspace);
+      const current = state.currentOperation;
+      if (!current) throw new OperationSpecError(`task ${taskId} has no unresolved operation`);
+      if (options.seq !== undefined) {
+        const seq = Number(options.seq);
+        if (!Number.isSafeInteger(seq) || seq <= 0) throw new OperationSpecError("--seq must be a positive integer");
+        if (current.seq !== seq) throw new OperationSpecError(`task ${taskId} has no current operation with sequence ${seq}`);
+      }
+      if (!["outcome_unknown", "interrupted"].includes(current.status)) {
+        throw new OperationSpecError(`operation ${current.seq ?? "?"} is ${current.status}; only unknown or interrupted outcomes can be reconciled`);
+      }
+      if (!options.confirmNoEffect) {
+        console.log(`Unresolved operation ${current.seq ?? "unavailable"}: ${safeTerminal(current.toolName)}; outcome may be unknown.`);
+        console.log(`Argument fingerprint: ${current.argsHash ?? "unavailable"}`);
+        console.log("Inspect the external effect first. To clear this exact marker after confirming no effect, rerun with --confirm-no-effect --reason <what-you-checked>.");
+        process.exitCode = 2;
+        return;
+      }
+      if (options.seq === undefined) throw new OperationSpecError("pass the exact --seq shown by the preview when confirming reconciliation");
+      const seq = Number(options.seq);
+      if (typeof options.reason !== "string" || !options.reason.trim() || options.reason.trim().length > 500) {
+        throw new OperationSpecError("--reason must contain 1 to 500 characters describing the no-effect inspection");
+      }
+      const saved = store.manager.reconcileOperationNoEffect(taskId, seq, options.reason, workspace);
+      if (saved.currentOperation !== null) throw new Error("reconciliation did not clear the matching operation");
+      console.log(pc.green(`Recorded no-effect reconciliation for ${safeTerminal(taskId)} operation ${seq}.`));
+      console.log("The task may now be resumed; the recorded decision does not prove any later retry will succeed.");
+    }));
+
   common(op.command("validate").argument("<spec>", "Operation spec JSON file"))
     .description("Validate an operation spec without starting work")
     .action(operationAction(async (specPath: string, options: any) => {
