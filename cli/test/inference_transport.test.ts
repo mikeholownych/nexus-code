@@ -1188,6 +1188,112 @@ test("a process crash after provider response before durable settlement recovers
   });
 });
 
+test("a process crash while the provider response is in flight recovers as unknown without replay", { timeout: 30_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-inflight-crash-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dispatchMarker = path.join(root, "dispatch-marker-persisted");
+  const providerAcceptedMarker = path.join(root, "provider-accepted-request");
+  await withServer((_req, _res) => {
+    fs.writeFileSync(providerAcceptedMarker, "provider accepted request; response intentionally withheld");
+    // Keep the response open until the test kills the client process.
+  }, async (base, seen) => {
+    const workspace = path.join(root, "workspace");
+    const stateDir = path.join(root, "state");
+    const home = path.join(root, "home");
+    fs.mkdirSync(workspace);
+    fs.mkdirSync(home);
+    const store = new OperationStore(workspace, stateDir, home);
+    const state = newOperation(
+      "op-provider-inflight-crash",
+      "Recover a provider request interrupted in flight",
+      [{ id: "unit", prompt: "one bounded request" }],
+      [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+      Date.now(),
+      { maxInferenceCalls: 2 },
+    );
+    store.save(state);
+
+    const script = `
+      import fs from "node:fs";
+      import { LocalLlmClient } from "./src/client.js";
+      import { driveOperation, OperationStore } from "./src/core/operation_runner.js";
+      const store = new OperationStore(process.env.TEST_WORKSPACE, process.env.TEST_STATE_DIR, process.env.TEST_HOME);
+      const state = store.load("op-provider-inflight-crash");
+      const originalSave = store.save.bind(store);
+      store.save = (saved) => {
+        originalSave(saved);
+        if (saved.pendingInferenceCalls?.includes(1)) {
+          fs.writeFileSync(process.env.TEST_DISPATCH_MARKER, "dispatch intent durably saved");
+        }
+      };
+      await driveOperation(state, {
+        store,
+        entry: "existing",
+        executor: { run: async () => {
+          await new LocalLlmClient({ endpoint: process.env.TEST_GATEWAY, model: "m", apiKey: "test-key" })
+            .chatCompletion([{ role: "user", content: "request" }], []);
+          return { kind: "completed", summary: "unexpectedly reached unit completion", outcome: "NOT_REQUIRED" };
+        } },
+      });
+    `;
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        TEST_GATEWAY: base,
+        TEST_WORKSPACE: workspace,
+        TEST_STATE_DIR: stateDir,
+        TEST_HOME: home,
+        TEST_DISPATCH_MARKER: dispatchMarker,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let childOutput = "";
+    child.stdout.on("data", (chunk) => { childOutput += String(chunk); });
+    child.stderr.on("data", (chunk) => { childOutput += String(chunk); });
+    const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    });
+
+    const deadline = Date.now() + 15_000;
+    while ((!fs.existsSync(dispatchMarker) || !fs.existsSync(providerAcceptedMarker)) && child.exitCode === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.existsSync(dispatchMarker), `child did not persist the dispatch marker: ${childOutput}`);
+    assert.ok(fs.existsSync(providerAcceptedMarker), `provider did not accept the request: ${childOutput}`);
+    assert.equal(seen.length, 1, "the provider accepted exactly one request and withheld its response");
+    child.kill("SIGKILL");
+    const exited = await childExit;
+    assert.equal(exited.signal, "SIGKILL");
+
+    const crashedState = store.load(state.id);
+    assert.equal(crashedState.activePid, child.pid, "the durable record names the killed child as its driver");
+    assert.equal(crashedState.status, "RUNNING");
+    assert.deepEqual(crashedState.pendingInferenceCalls, [1], "the pre-crash durable record identifies the in-flight request");
+    assert.ok(staleDriver(crashedState), "the terminated child must be recognized as stale");
+    let resumedExecutions = 0;
+    const recovered = await driveOperation(crashedState, {
+      store,
+      entry: "existing",
+      executor: { run: async () => {
+        resumedExecutions++;
+        return { kind: "completed", summary: "must not replay", outcome: "NOT_REQUIRED" };
+      } },
+    });
+    assert.equal(resumedExecutions, 0, "recovery blocks before rerunning work with an unknown provider outcome");
+    assert.equal(seen.length, 1, "recovery does not send a duplicate provider request");
+    assert.equal(recovered.inferenceOutcomeUnknowns, 1);
+    assert.deepEqual(recovered.pendingInferenceCalls, []);
+    assert.equal(recovered.status, "BLOCKED");
+    assert.match(recovered.pauseReason ?? "", /provider request outcome.*unknown/i);
+  });
+});
+
 test("a process crash after a complete SSE response before durable settlement recovers as unknown without replay", { timeout: 30_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-sse-settlement-crash-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
