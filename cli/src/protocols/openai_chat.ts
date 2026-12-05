@@ -22,11 +22,37 @@ export function chatUsage(u: any): UsageReport | undefined {
   return r;
 }
 
+/** OpenAI-compatible chat endpoints expect system instructions at the start of the conversation. */
+function canonicalChatMessages(messages: ChatMessage[]): ChatMessage[] {
+  const systems = messages.filter((message) => message.role === "system");
+  if (systems.length === 0 || (systems.length === 1 && messages[0] === systems[0])) return messages;
+
+  const content: any[] = [];
+  systems.forEach((message, index) => {
+    if (index > 0) content.push({ type: "text", text: "\n\n" });
+    if (typeof message.content === "string") {
+      if (message.content) content.push({ type: "text", text: message.content });
+    } else if (Array.isArray(message.content)) {
+      content.push(...message.content);
+    } else if (message.content != null) {
+      content.push({ type: "text", text: String(message.content) });
+    }
+  });
+  const systemContent = content.every((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string")
+    ? content.map((part) => part.text).join("")
+    : content;
+  const firstSystem = systems[0];
+  return [
+    { ...firstSystem, role: "system", content: systemContent },
+    ...messages.filter((message) => message.role !== "system"),
+  ];
+}
+
 export function buildChatRequest(input: NativeRequestInput): NativeRequest {
   const opts = input.chat ?? { toolChoice: "auto", capOutput: false, usage: "native" };
   const body: Record<string, unknown> = {
     model: input.model,
-    messages: input.messages.map((m) => ({
+    messages: canonicalChatMessages(input.messages).map((m) => ({
       role: m.role,
       content: m.content ?? null,
       ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
