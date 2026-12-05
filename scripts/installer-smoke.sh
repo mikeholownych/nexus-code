@@ -393,25 +393,25 @@ grep -q 'version must be a release tag' "$TMP/flag-bad.out" || { echo "bad --ver
 # ---------------------------------------------------------------------------
 unset NEXUS_MODIFY_PATH
 PATHHOME="$TMP/path-home"; mkdir -p "$PATHHOME"
-if ! HOME="$PATHHOME" SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
+if ! HOME="$PATHHOME" XDG_CONFIG_HOME= ZDOTDIR= SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
    NEXUS_PREFIX="$TMP/path-prefix" NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
    sh "$INSTALLER" --modify-path > "$TMP/path1.out" 2>&1; then
   echo "modify-path install failed" >&2; cat "$TMP/path1.out" >&2; exit 1
 fi
 grep -q 'export PATH=' "$PATHHOME/.zshrc" || { echo "modify-path did not write zshrc" >&2; exit 1; }
-HOME="$PATHHOME" SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
+HOME="$PATHHOME" XDG_CONFIG_HOME= ZDOTDIR= SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
   NEXUS_PREFIX="$TMP/path-prefix" NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
   sh "$INSTALLER" --modify-path > "$TMP/path2.out" 2>&1
 [ "$(grep -c 'export PATH=' "$PATHHOME/.zshrc")" -eq 1 ] || { echo "modify-path duplicated the PATH line" >&2; exit 1; }
 grep -q 'already exists' "$TMP/path2.out" || { echo "modify-path idempotency message missing" >&2; exit 1; }
 NOFLAGHOME="$TMP/noflag-home"; mkdir -p "$NOFLAGHOME"
-HOME="$NOFLAGHOME" SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
+HOME="$NOFLAGHOME" XDG_CONFIG_HOME= ZDOTDIR= SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
   NEXUS_PREFIX="$TMP/noflag-prefix" NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
   sh "$INSTALLER" > "$TMP/noflag.out" 2>&1
 [ ! -e "$NOFLAGHOME/.zshrc" ] || { echo "default install modified a shell profile" >&2; exit 1; }
 grep -q 'Add this to your shell profile' "$TMP/noflag.out" || { echo "default PATH hint missing" >&2; exit 1; }
 FISHHOME="$TMP/fish-home"; mkdir -p "$FISHHOME"
-HOME="$FISHHOME" SHELL=/usr/bin/fish NEXUS_VERSION="$VERSION" \
+HOME="$FISHHOME" XDG_CONFIG_HOME= SHELL=/usr/bin/fish NEXUS_VERSION="$VERSION" \
   NEXUS_PREFIX="$TMP/fish-prefix" NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
   sh "$INSTALLER" --modify-path > "$TMP/fish.out" 2>&1
 grep -q 'fish_add_path' "$FISHHOME/.config/fish/config.fish" || { echo "fish PATH setup missing" >&2; exit 1; }
