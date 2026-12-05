@@ -34,6 +34,19 @@ The deterministic tests cover accepted complete evidence, missing and nonpassing
 
 No live Nexus Change path creates/finalizes these records or supplies the frozen binding inputs; the required-check policy is not yet sourced from the base tree by an orchestrator; reviewers are not launched; read-only/no-delegation boundaries are not enforced; snapshot rewrites are not tamper-evident; reports are not canonically hash-checked; eligibility is not connected to `nexus verify`, worktree integration, or merge; and stale evidence invalidation is not integrated into change mutation. No local-provider run or V132-05 task qualification is established by this slice. The evaluator is a reusable decision function and must not be treated as proof that its inputs are authentic or complete.
 
+## Prompt source review
+
+The three v1 prompt files were read and compared with the operation evidence types and validation on this branch. Their review boundaries are sound: they require frozen candidate context, treat repository content as untrusted, prohibit edits/commands/network/delegation, require concise evidence-based reports, and do not claim that an empty finding set proves correctness.
+
+**Runtime dispatch must wait for a compatible persisted report contract.** The checked-in prompt outputs cannot currently be represented losslessly by `QualityReviewRun`:
+
+- AI Slop requires `topReasons` with two evidence entries, a nullable `slopConcern`, and may return an empty `findings` array. The current validator instead requires exactly two findings, disallows a slop signal, and stores only `slopRating` plus findings (`cli/src/core/operation_schema.ts:280-285`; prompt `ai-slop.md:51-74`).
+- Security and Code output `reviewStatus`, prompt version, base/candidate revisions, context digest, evidence ranges and limitations; Code also outputs navigation coverage (`security.md:42-65`, `code.md:40-69`). The current run record omits those fields and permits only a single `sourceLocation` per finding. It stores a report hash without the canonical report content needed to recompute that hash (`cli/src/core/operation.ts:513-541`).
+- The prompts use categorical confidence (`low|medium|high`), while `QualityFinding.confidence` is numeric. The current outcome set has no explicit `INCOMPLETE` review state, so a correctly cautious incomplete report has no faithful representation (`cli/src/core/operation.ts:513-540`; schema `operation_schema.ts:269-285`).
+- The binding stores tree IDs and digests but not the prompt-required base/candidate commit revisions as distinct fields (`cli/src/core/operation.ts:481-492`).
+
+Mapping these reports into the current schema would either reject valid prompt output or discard evidence required by the accepted contract. The next V132-09 slice should version the persisted report contract, preserve the structured report fields and canonical hash inputs, distinguish incomplete from submitted reviews, and ensure pre-contract records cannot satisfy the gate. The prompts have received source review; they are not yet runtime-approved.
+
 ## Reference coding
 
 XERJ was queried against `nexus-cli` for operation persistence, verification, and quality-gate patterns. The index is `origin/main` only and may not include this unmerged schema branch. It located `OperationStore` and existing verification/quality paths; current branch source was inspected directly. No peer code was copied. Search output reinforced keeping the eligibility calculation pure and distinct from operation orchestration. The required XERJ field report was submitted after dry-run preview.
