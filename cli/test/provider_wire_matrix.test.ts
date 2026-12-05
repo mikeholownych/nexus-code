@@ -422,6 +422,66 @@ describe("provider stream cancellation conformance", () => {
       }
     });
 
+    test(`${protocol}: malformed event settles durable operation as unknown without replay`, { timeout: 10_000 }, async (t) => {
+      const m = await mock(protocol, "malformed");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-malformed-op-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock malformed fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const endpoint = `${m.origin}${basePathOf(d)}`;
+        const config = { provider: d.id, endpoint, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: root, shell: "bash" } as HarnessConfig;
+        const workspace = path.join(root, "workspace");
+        const stateDir = path.join(root, "state");
+        const home = path.join(root, "home");
+        fs.mkdirSync(workspace);
+        fs.mkdirSync(home);
+        const store = new OperationStore(workspace, stateDir, home);
+        const state = newOperation(
+          `op-provider-malformed-${protocol}`,
+          "Persist malformed provider response as an unknown outcome",
+          [{ id: "unit", prompt: "one bounded provider request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint, model: "model-x", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 1 },
+        );
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              try {
+                await new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-malformed-operation");
+                return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+              } catch {
+                return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider stream was malformed after dispatch", question: "The provider response was malformed.", options: [] };
+              }
+            },
+          },
+          persist: (saved) => store.save(saved),
+        });
+
+        const result = await runner.run();
+        const durable = store.load(state.id);
+        assert.notEqual(result.status, "COMPLETE", "malformed provider output cannot complete the unit");
+        assert.equal(m.seen.length, 1, "a malformed dispatched request is not replayed");
+        assert.equal(durable.inferenceCalls, 1, "the admitted request remains charged");
+        assert.equal(durable.inferenceOutcomeUnknowns, 1, "the dispatched malformed response is durably unknown");
+        assert.deepEqual(durable.pendingInferenceCalls, [], "the unknown outcome is settled, not left pending");
+      } finally {
+        await m.close();
+        if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+        if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+        if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+      }
+    });
+
     test(`${protocol}: a stalled stream stops at the finite total timeout without replay`, { timeout: 10_000 }, async () => {
       const m = await mock(protocol, "stall");
       const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
