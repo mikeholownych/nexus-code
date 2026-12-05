@@ -16,6 +16,7 @@ const tsxLoader = fileURLToPath(new URL("../node_modules/tsx/dist/esm/index.mjs"
 
 const DRIVER = `
   import fs from "node:fs";
+  import path from "node:path";
   import { LoopOrchestrator } from "./src/loop.ts";
   import { OperationStore } from "./src/core/operation_runner.ts";
   const { MODE: mode, WORKSPACE: workspace, STATE_DIR: stateDir, MARKER: marker, RESUME_MARKER: resumeMarker, RESULT: resultPath, LOOP_ID: loopId } = process.env;
@@ -24,6 +25,7 @@ const DRIVER = `
   const store = new OperationStore(workspace, stateDir);
   const executor = {
     async run(unit) {
+      fs.appendFileSync(path.join(workspace, "crash-effect.txt"), mode + ":" + unit.id + "\\n");
       if (mode === "start") {
         fs.writeFileSync(marker, JSON.stringify({ pid: process.pid, unitId: unit.id }));
         await new Promise(() => { setInterval(() => {}, 1_000); });
@@ -123,6 +125,7 @@ test("V132-01: a real process kill during loop child execution becomes UNKNOWN_E
     const resumedExit = await waitForExit(resumed, "loop recovery after process death");
     assert.equal(resumedExit.code, 0, resumed.output());
     assert.equal(fs.existsSync(resumeMarker), false, "recovery must not replay the RUNNING work unit");
+    assert.equal(fs.readFileSync(path.join(workspace, "crash-effect.txt"), "utf8").trim().split("\n").length, 1, "the workspace side effect remains single after recovery");
     const recovered = JSON.parse(fs.readFileSync(resultPath, "utf8"));
     assert.equal(recovered.status, "UNKNOWN_EFFECT");
     assert.equal(recovered.state.currentOperationId, childId);
