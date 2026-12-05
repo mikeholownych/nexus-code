@@ -19,6 +19,8 @@ function operation() {
 function change(): QualityChangeRecord {
   const binding = {
     changeId: "change-1", workspaceId: "/workspace/project", baseTree: "b".repeat(40), headTree: "c".repeat(40),
+    repositoryIdentity: "github.com/mikeholownych/nexus-code", taskIntent: "Implement the requested change safely.",
+    acceptanceCriteria: ["The relevant behavior is verified."], changedPaths: ["src/file.ts"],
     baseRevision: "1".repeat(40), candidateRevision: "2".repeat(40),
     patchSha256: digest, acceptanceDigest: "d".repeat(64), instructionsDigest: "e".repeat(64), checkConfigDigest: "f".repeat(64),
   };
@@ -58,6 +60,15 @@ test("quality change creation is operation-locked, idempotent, and read back exa
     conflict.binding.bindingSha256 = qualityChangeBindingSha256(conflict.binding);
     assert.throws(() => store.createQualityChange(opId, conflict), /already exists with different evidence/);
     assert.deepEqual(store.load(opId).qualityChanges, [record]);
+  });
+});
+
+test("quality change creation refuses records without frozen reviewer context", (t) => {
+  withStore(t, (store, opId) => {
+    const record = change();
+    delete record.binding.taskIntent;
+    assert.throws(() => store.createQualityChange(opId, record), /complete frozen repository review context/);
+    assert.deepEqual(store.load(opId).qualityChanges, []);
   });
 });
 

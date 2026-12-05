@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { credentialStorageHome } from "../client.js";
 import { AccountIdentityError, createOperationAccountIdentity, isLegacyCredentialFingerprint, type OperationAccountIdentity } from "./account_identity.js";
 import type { DurableOperationState, QualityChangeRecord } from "./operation.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
+import { CURRENT_OPERATION_SCHEMA_VERSION, hasFrozenQualityReviewContext, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
 import { writePrivateFile } from "./durable_file.js";
 import { CURRENT_STATE_SCHEMA_VERSION, DurableStateManager, type DurableTaskState, UnsupportedSchemaVersionError } from "./state.js";
 import { WorkspacePath } from "./workspace_path.js";
@@ -113,6 +113,9 @@ export class OperationStore {
    * change ID for different evidence fails closed. The operation file remains a snapshot, not a tamper-evident log.
    */
   createQualityChange(operationId: string, record: QualityChangeRecord): QualityChangeRecord {
+    if (!hasFrozenQualityReviewContext(record.binding)) {
+      throw new Error(`Quality change '${record.binding.changeId}' requires a complete frozen repository review context.`);
+    }
     const release = this.acquire(operationId);
     try {
       const operation = this.load(operationId);

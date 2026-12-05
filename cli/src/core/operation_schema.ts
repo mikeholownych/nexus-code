@@ -27,7 +27,8 @@
  *      operator-set per-unit tool-dispatch ceiling so older builds cannot resume a task while ignoring its expanded cap.
  *      v16 adds per-change quality evidence; older records migrate to an empty collection and cannot inherit a pass.
  *      v17 binds canonical reviewer reports to their prompt contract; v16 reports are retained as legacy evidence but
- *      cannot satisfy the new gate without a fresh report.
+ *      cannot satisfy the new gate without a fresh report. v18 binds repository identity, task intent, acceptance
+ *      criteria and changed paths into quality context; older reviewer reports are preserved but marked unbound.
  *   3. A record from a newer build is refused. It is not corrupt: a build that wrote it can still read it, and
  *      quarantining it would destroy evidence. It is also never interpreted as if it were current.
  *
@@ -50,7 +51,7 @@ import {
 export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 17;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 18;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -80,6 +81,11 @@ export function qualityChangeBindingSha256(binding: Omit<QualityChangeBinding, "
   if (binding.baseRevision !== undefined || binding.candidateRevision !== undefined) {
     fields.push(binding.baseRevision ?? null, binding.candidateRevision ?? null);
   }
+  if (binding.repositoryIdentity !== undefined || binding.taskIntent !== undefined
+      || binding.acceptanceCriteria !== undefined || binding.changedPaths !== undefined) {
+    fields.push(binding.repositoryIdentity ?? null, binding.taskIntent ?? null,
+      binding.acceptanceCriteria ?? null, binding.changedPaths ?? null);
+  }
   return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
@@ -97,6 +103,37 @@ function qualityTimestamp(value: unknown): value is string {
 
 function qualityHash(value: unknown): value is string {
   return typeof value === "string" && SHA256.test(value);
+}
+
+function qualityRepositoryIdentity(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 512 || value.trim() !== value) return false;
+  const parts = value.split("/");
+  const namespace = parts.slice(1);
+  return parts.length >= 2 && parts.length <= 16
+    && /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?$/.test(parts[0])
+    && namespace.every((part) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(part) && part !== "." && part !== "..");
+}
+
+function qualityRepositoryPath(value: unknown): value is string {
+  if (typeof value !== "string" || !value || value.length > 4096 || value.trim() !== value
+      || value.startsWith("/") || value.includes("\\") || value.includes("\0") || /^[A-Za-z]:/.test(value)) return false;
+  const parts = value.split("/");
+  return parts.every((part) => part.length > 0 && part !== "." && part !== "..");
+}
+
+function qualityUniqueTextList(value: unknown, maxItems: number, maxText: number): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.length <= maxItems
+    && value.every((item) => qualityText(item, maxText)) && new Set(value).size === value.length;
+}
+
+export function hasFrozenQualityReviewContext(binding: QualityChangeBinding): boolean {
+  return qualityRepositoryIdentity(binding.repositoryIdentity)
+    && qualityText(binding.taskIntent, 16_384)
+    && qualityUniqueTextList(binding.acceptanceCriteria, 256, 4096)
+    && Array.isArray(binding.changedPaths) && binding.changedPaths.length > 0 && binding.changedPaths.length <= 4096
+    && binding.changedPaths.every(qualityRepositoryPath)
+    && new Set(binding.changedPaths).size === binding.changedPaths.length
+    && binding.changedPaths.every((value, index, values) => index === 0 || values[index - 1] <= value);
 }
 
 function canonicalJson(value: unknown): string {
@@ -126,15 +163,17 @@ function migrateLegacyQualityReviews(records: QualityChangeRecord[]): void {
     for (const run of change.reviewRuns ?? []) {
       const old = run as unknown as Record<string, unknown>;
       if (old.outcome === "SUBMITTED") {
+        const structuredReport = qualityObject(old.report) ? old.report as unknown as QualityReviewerReport : undefined;
         const legacy: LegacyQualityReviewEvidence = {
           findings: Array.isArray(old.findings) ? old.findings as LegacyQualityFinding[] : [],
           ...(typeof old.reportSha256 === "string" ? { legacyReportSha256: old.reportSha256 } : {}),
           ...(typeof old.signal === "boolean" ? { signal: old.signal } : {}),
           ...(old.slopRating === "Low" || old.slopRating === "Medium" || old.slopRating === "Large" ? { slopRating: old.slopRating } : {}),
+          ...(structuredReport ? { structuredReport } : {}),
         };
         run.legacy = legacy;
         run.outcome = "LEGACY_UNBOUND";
-        run.failureReason = "This report predates the versioned prompt report contract; obtain a fresh bound report.";
+        run.failureReason = "This report predates the full frozen quality context binding; obtain a fresh bound report.";
       }
       delete old.findings;
       delete old.signal;
@@ -228,7 +267,16 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
     migrated.inferenceOutcomeUnknowns ??= 0;
     migrated.pendingInferenceCalls ??= [];
     migrated.historyKnown ??= false;
-    migrated.qualityChanges ??= [];
+    if (migrated.qualityChanges === undefined) migrated.qualityChanges = [];
+    else if (!Array.isArray(migrated.qualityChanges)) {
+      throw new InvalidOperationStateError("operation qualityChanges is not an array during migration");
+    } else {
+      try {
+        migrated.qualityChanges = structuredClone(migrated.qualityChanges);
+      } catch {
+        throw new InvalidOperationStateError("operation qualityChanges cannot be copied safely during migration");
+      }
+    }
     migrateLegacyQualityReviews(migrated.qualityChanges);
   }
   validateOperationState(migrated);
@@ -354,10 +402,14 @@ function validateQualityChanges(state: DurableOperationState): void {
     const binding = record.binding;
     if (!qualityText(binding.changeId, 256) || changeIds.has(binding.changeId)) fail("has a missing or duplicate changeId");
     changeIds.add(binding.changeId);
+    const contextFieldCount = [binding.repositoryIdentity, binding.taskIntent, binding.acceptanceCriteria, binding.changedPaths]
+      .filter((field) => field !== undefined).length;
     if (!qualityText(binding.workspaceId, 4096)
         || !GIT_OBJECT_ID.test(binding.baseTree) || !GIT_OBJECT_ID.test(binding.headTree)
         || ((binding.baseRevision === undefined) !== (binding.candidateRevision === undefined))
         || (binding.baseRevision !== undefined && (!GIT_OBJECT_ID.test(binding.baseRevision) || !GIT_OBJECT_ID.test(binding.candidateRevision!)))
+        || (contextFieldCount !== 0 && contextFieldCount !== 4)
+        || (contextFieldCount === 4 && !hasFrozenQualityReviewContext(binding))
         || !qualityHash(binding.patchSha256) || !qualityHash(binding.acceptanceDigest)
         || !qualityHash(binding.instructionsDigest) || !qualityHash(binding.checkConfigDigest)
         || !qualityHash(binding.bindingSha256)
@@ -439,13 +491,19 @@ function validateQualityChanges(state: DurableOperationState): void {
 
       const runFindings: Array<{ id: string; value: unknown }> = report && Array.isArray(report.findings)
         ? report.findings.map((finding) => ({ id: finding.id, value: finding }))
-        : (Array.isArray(legacy?.findings) ? legacy.findings : []).map((finding) => ({ id: finding.findingId, value: finding }));
+        : legacy?.structuredReport ? legacy.structuredReport.findings.map((finding) => ({ id: finding.id, value: finding }))
+          : (Array.isArray(legacy?.findings) ? legacy.findings : []).map((finding) => ({ id: finding.findingId, value: finding }));
       if (run.outcome === "LEGACY_UNBOUND") {
-        if (!legacy || !Array.isArray(legacy.findings)
+        if (!legacy) throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges '${binding.changeId}' has no legacy report evidence`);
+        if (!Array.isArray(legacy.findings)
             || (legacy.legacyReportSha256 !== undefined && !qualityHash(legacy.legacyReportSha256))
             || (legacy.signal !== undefined && typeof legacy.signal !== "boolean")
             || (legacy.slopRating !== undefined && !["Low", "Medium", "Large"].includes(legacy.slopRating))) {
           fail(`'${binding.changeId}' has invalid legacy reviewer evidence in '${run.runId}'`);
+        }
+        if (legacy.structuredReport) {
+          const legacyOutcome = legacy.structuredReport.reviewStatus === "COMPLETE" ? "SUBMITTED" : "INCOMPLETE";
+          validateQualityReviewReport(legacy.structuredReport, { ...run, outcome: legacyOutcome }, binding, fail);
         }
       }
       if (report) validateQualityReviewReport(report, run, binding, fail);
@@ -454,6 +512,7 @@ function validateQualityChanges(state: DurableOperationState): void {
           fail(`'${binding.changeId}' has an invalid or duplicate finding in '${run.runId}'`);
         }
         if (report) validateQualityFinding(value as QualityReviewFinding, run.role, fail);
+        else if (legacy?.structuredReport) validateQualityFinding(value as QualityReviewFinding, run.role, fail);
         else if (!qualityText((value as LegacyQualityFinding).summary, 8192)
             || ((value as LegacyQualityFinding).sourceLocation !== undefined
               && !qualityText((value as LegacyQualityFinding).sourceLocation, 4096))) {

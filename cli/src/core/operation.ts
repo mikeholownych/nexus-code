@@ -482,6 +482,13 @@ export type QualityDeliveryOutcome = "PENDING" | "DELIVERED" | "FAILED";
 export interface QualityChangeBinding {
   changeId: string;
   workspaceId: string;
+  /** Sanitized host/namespace/repository identity, without credentials or transport query data. */
+  repositoryIdentity?: string;
+  /** Frozen task goal and acceptance criteria supplied to each reviewer. */
+  taskIntent?: string;
+  acceptanceCriteria?: string[];
+  /** Exact repository-relative paths included in the frozen candidate diff. */
+  changedPaths?: string[];
   baseTree: string;
   headTree: string;
   /** Commit identities are required for a complete reviewer report; absent only on pre-v17 records. */
@@ -587,6 +594,8 @@ export interface LegacyQualityReviewEvidence {
   signal?: boolean;
   slopRating?: "Low" | "Medium" | "Large";
   findings: LegacyQualityFinding[];
+  /** Structured v17 reports preserved for history after their incomplete context binding is retired. */
+  structuredReport?: QualityReviewerReport;
 }
 
 export interface QualityReviewRun {

@@ -16,6 +16,8 @@ function makeOperation() {
 function makeRecord(changeId = "change-1", baseTree = "b".repeat(40), headTree = "c".repeat(40), workspaceId = "/workspace/project"): QualityChangeRecord {
   const binding = {
     changeId, workspaceId, baseTree, headTree,
+    repositoryIdentity: "github.com/mikeholownych/nexus-code", taskIntent: "Implement the requested change safely.",
+    acceptanceCriteria: ["The relevant behavior is verified."], changedPaths: ["src/file.ts"],
     baseRevision: "1".repeat(40), candidateRevision: "2".repeat(40),
     patchSha256: digest, acceptanceDigest: "d".repeat(64), instructionsDigest: "e".repeat(64), checkConfigDigest: "f".repeat(64),
   };
@@ -197,7 +199,9 @@ test("FIXED findings carry forward and close only when the linked current candid
     decision: "FIXED", actor: "operator", reason: "Corrected on current candidate", at: new Date(now + 2000).toISOString(),
     replacementReviewRunId: currentSecurity.runId,
   });
-  const unrelated = makeRecord("same-tree-other-workspace", "d".repeat(40), old.binding.headTree, "/workspace/other");
+  const unrelated = makeRecord("same-tree-other-repository", "d".repeat(40), old.binding.headTree);
+  unrelated.binding.repositoryIdentity = "github.com/other/project";
+  unrelated.binding.bindingSha256 = qualityChangeBindingSha256(unrelated.binding);
   op.qualityChanges.push(old, current, unrelated);
 
   validateOperationState(op);

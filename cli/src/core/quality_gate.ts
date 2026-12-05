@@ -22,6 +22,7 @@ export interface QualityGatePolicy {
 export type QualityGateReasonCode =
   | "CHANGE_NOT_FOUND"
   | "BINDING_MISMATCH"
+  | "CHANGE_CONTEXT_INCOMPLETE"
   | "DUPLICATE_POLICY_CHECK"
   | "REQUIRED_CHECK_MISSING"
   | "REQUIRED_CHECK_INCOMPLETE"
@@ -70,7 +71,11 @@ function newestDisposition(values: readonly QualityFindingDisposition[]): Qualit
 }
 
 function submittedReviewsFor(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun[] {
-  return record.reviewRuns.filter((run) => run.role === role && run.outcome === "SUBMITTED"
+  const binding = record.binding;
+  const hasFrozenContext = Boolean(binding.repositoryIdentity && binding.taskIntent
+    && binding.acceptanceCriteria?.length && binding.changedPaths?.length);
+  return record.reviewRuns.filter((run) => hasFrozenContext
+    && run.role === role && run.outcome === "SUBMITTED"
     && run.bindingSha256 === record.binding.bindingSha256 && run.report?.contextDigest === record.binding.bindingSha256);
 }
 
@@ -102,6 +107,10 @@ export function evaluateQualityGate(
   }
   if (record.binding.bindingSha256 !== expectedBindingSha256) {
     add("BINDING_MISMATCH", "Quality evidence is bound to a different candidate or acceptance context.");
+  }
+  if (!record.binding.repositoryIdentity || !record.binding.taskIntent
+      || !record.binding.acceptanceCriteria?.length || !record.binding.changedPaths?.length) {
+    add("CHANGE_CONTEXT_INCOMPLETE", "The frozen change lacks repository identity, task intent, acceptance criteria, or changed paths.");
   }
 
   const policyIds = new Set<string>();
@@ -173,6 +182,7 @@ export function evaluateQualityGate(
     const predecessors = operation.qualityChanges.filter((candidate) =>
       !seenChanges.has(candidate.binding.changeId)
         && candidate.binding.workspaceId === record.binding.workspaceId
+        && candidate.binding.repositoryIdentity === record.binding.repositoryIdentity
         && candidate.binding.headTree === priorHead,
     );
     if (predecessors.length > 1) {
@@ -189,6 +199,7 @@ export function evaluateQualityGate(
     .filter((run) => (run.outcome === "SUBMITTED" || run.outcome === "LEGACY_UNBOUND")
       && run.bindingSha256 === sourceRecord.binding.bindingSha256)
     .flatMap((run) => run.report?.findings.map((finding) => ({ sourceRecord, run, findingId: finding.id, severity: finding.severity }))
+      ?? run.legacy?.structuredReport?.findings.map((finding) => ({ sourceRecord, run, findingId: finding.id, severity: finding.severity }))
       ?? run.legacy?.findings.map((finding) => ({ sourceRecord, run, findingId: finding.findingId, severity: finding.severity }))
       ?? []));
   for (const { sourceRecord, run, findingId, severity } of findings) {

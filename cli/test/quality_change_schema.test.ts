@@ -21,6 +21,10 @@ function qualityChange(changeId = "change-1"): QualityChangeRecord {
   const binding = {
     changeId,
     workspaceId: "/workspace/project",
+    repositoryIdentity: "github.com/mikeholownych/nexus-code",
+    taskIntent: "Implement the requested change safely.",
+    acceptanceCriteria: ["The relevant behavior is verified."],
+    changedPaths: ["src/file.ts"],
     baseTree: "b".repeat(40),
     headTree: "c".repeat(40),
     baseRevision: "1".repeat(40),
@@ -78,7 +82,7 @@ test("v15 operation migration adds an empty quality collection without inventing
   assert.equal(legacy.qualityChanges, undefined, "migration must not mutate its input");
 });
 
-test("a v17 record missing the quality collection is rejected", () => {
+test("a v18 record missing the quality collection is rejected", () => {
   const current = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
   delete current.qualityChanges;
   assert.throws(() => migrateOperationState(current), InvalidOperationStateError, "current records must carry the schema field");
@@ -109,6 +113,19 @@ test("quality evidence rejects malformed digests, duplicate identity, and mismat
   const cases: Array<[string, (record: QualityChangeRecord) => void, RegExp]> = [
     ["malformed digest", (record) => { record.binding.patchSha256 = "not-a-digest"; }, /invalid immutable binding/],
     ["bad binding digest", (record) => { record.binding.bindingSha256 = "2".repeat(64); }, /invalid immutable binding/],
+    ["partial frozen reviewer context", (record) => { delete record.binding.taskIntent; }, /invalid immutable binding/],
+    ["repository identity with credentials", (record) => {
+      record.binding.repositoryIdentity = "https://user:secret@github.com/org/repo";
+      record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
+    }, /invalid immutable binding/],
+    ["path escaping frozen repository", (record) => {
+      record.binding.changedPaths = ["../outside.ts"];
+      record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
+    }, /invalid immutable binding/],
+    ["nondeterministically ordered changed paths", (record) => {
+      record.binding.changedPaths = ["src/z.ts", "src/a.ts"];
+      record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
+    }, /invalid immutable binding/],
     ["successful check without output evidence", (record) => { record.checkRuns.push({
       runId: "check-1", checkId: "unit", required: true, applicability: "APPLICABLE", command: "npm test", workingDirectory: ".",
       configurationSha256: digest, tool: "node", toolVersion: "24", startedAt: new Date(NOW).toISOString(),
@@ -136,6 +153,16 @@ test("quality evidence rejects malformed digests, duplicate identity, and mismat
     mutate(record);
     assert.throws(() => validateOperationState(op), (error) => error instanceof InvalidOperationStateError && expected.test(error.message), label);
   }
+});
+
+test("self-hosted repository identities with ports are valid frozen context", () => {
+  const op = operation();
+  const record = qualityChange();
+  record.binding.repositoryIdentity = "git.internal:3000/platform/nexus";
+  record.binding.changedPaths = ["src/a.ts", "src/b.ts"];
+  record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
+  op.qualityChanges.push(record);
+  assert.doesNotThrow(() => validateOperationState(op));
 });
 
 test("quality evidence rejects duplicate change IDs and invalid delivery references", () => {
@@ -235,6 +262,10 @@ test("v16 submitted summaries migrate to legacy-unbound evidence and cannot reta
   const record = qualityChange();
   delete record.binding.baseRevision;
   delete record.binding.candidateRevision;
+  delete record.binding.repositoryIdentity;
+  delete record.binding.taskIntent;
+  delete record.binding.acceptanceCriteria;
+  delete record.binding.changedPaths;
   record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
   record.reviewRuns.push({
     runId: "old-review", role: "code", invocationId: "old-invocation", provider: "local", model: "old-model",
@@ -254,6 +285,32 @@ test("v16 submitted summaries migrate to legacy-unbound evidence and cannot reta
   const gate = evaluateQualityGate(migrated, record.binding.changeId, record.binding.bindingSha256, { requiredChecks: [] });
   assert.equal(gate.eligible, false);
   assert.ok(gate.reasons.some((reason) => reason.code === "REVIEW_INCOMPLETE" && reason.evidenceId === "old-review"));
+});
+
+test("v17 structured reports migrate intact but cannot satisfy the v18 context-bound gate", () => {
+  const legacy = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
+  legacy.schemaVersion = 17;
+  const record = qualityChange();
+  delete record.binding.repositoryIdentity;
+  delete record.binding.taskIntent;
+  delete record.binding.acceptanceCriteria;
+  delete record.binding.changedPaths;
+  record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
+  const reportRun = submittedCodeReview("review-v17", "invoke-v17", record);
+  const originalReport = structuredClone(reportRun.report);
+  record.reviewRuns.push(reportRun);
+  legacy.qualityChanges = [record];
+
+  const migrated = migrateOperationState(legacy);
+  const migratedRun = migrated.qualityChanges[0].reviewRuns[0];
+  assert.equal(migratedRun.outcome, "LEGACY_UNBOUND");
+  assert.deepEqual(migratedRun.legacy?.structuredReport, reportRun.report);
+  assert.equal(migratedRun.legacy?.legacyReportSha256, reportRun.reportSha256);
+  assert.equal(migrated.qualityChanges[0].binding.repositoryIdentity, undefined);
+  assert.deepEqual(reportRun.report, originalReport, "migration must leave the caller's original report untouched");
+  const gate = evaluateQualityGate(migrated, record.binding.changeId, record.binding.bindingSha256, { requiredChecks: [] });
+  assert.equal(gate.eligible, false);
+  assert.ok(gate.reasons.some((reason) => reason.code === "CHANGE_CONTEXT_INCOMPLETE"));
 });
 
 test("FIXED disposition must reference a submitted review of a new candidate head", () => {
