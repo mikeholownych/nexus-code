@@ -788,6 +788,12 @@ function persistOperationStart(
     if (!agent.stateManager.hasTaskState(durableTaskId)) {
       throw new Error("durable task state is still unavailable after checkpoint");
     }
+    const prior = agent.stateManager.loadTaskState(durableTaskId).currentOperation;
+    if (prior && ["in_flight", "outcome_unknown", "interrupted"].includes(prior.status) && !reissuesInterrupted) {
+      throw new Error(
+        `a prior ${prior.status.replaceAll("_", " ")} operation (${prior.toolName}) may already have taken effect; inspect and reconcile it before starting another side effect`,
+      );
+    }
     const targetResources = toolName === "browser_screenshot"
       ? [path.resolve(
         agent.config.workspace,
@@ -887,7 +893,15 @@ function recordOperationEndIfStarted(
     if (saved.currentOperation?.seq !== operationSeq || saved.currentOperation.status === "in_flight") {
       throw new Error("durable operation-end write did not settle the matching operation");
     }
-    agent.unresolvedOperation = null;
+    if (saved.currentOperation.status === "outcome_unknown" || saved.currentOperation.status === "interrupted") {
+      agent.unresolvedOperation = saved.currentOperation;
+      agent.interruptedCall = {
+        toolName: saved.currentOperation.toolName || "*",
+        ...(saved.currentOperation.argsHash ? { argsHash: saved.currentOperation.argsHash } : {}),
+      };
+    } else {
+      agent.unresolvedOperation = null;
+    }
     return undefined;
   } catch (err: any) {
     agent.reportPersistenceFailure("operation_end", err);

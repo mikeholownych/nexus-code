@@ -834,7 +834,11 @@ export class DurableStateManager {
       const state = this.loadTaskStateLocked(taskId, undefined, this.workspacePaths, false);
       if (progress.messages) {
         state.messages = progress.messages;
-        if (state.currentOperation && state.currentOperation.status !== "in_flight") state.currentOperation = null;
+        // Keep an unknown/interrupted side effect until an explicitly approved retry replaces it. Clearing it just
+        // because the error receipt reached the conversation would make a resumed agent forget the replay gate.
+        if (state.currentOperation && !["in_flight", "outcome_unknown", "interrupted"].includes(state.currentOperation.status)) {
+          state.currentOperation = null;
+        }
       }
       if (progress.findings) state.findings = progress.findings;
       if (progress.objective !== undefined) state.objective = progress.objective;

@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import "./helpers/leak_guard.js";
+import { CORE_PROTOCOL_VERSION } from "../src/tools.js";
+import { getBuildIdentity } from "../src/build_identity.js";
 import { makeAgent, makeWorld } from "./helpers/tool_characterization.js";
 import { startGateway } from "./helpers/fixtures.js";
 
@@ -96,4 +98,79 @@ test("a mutating tool result is not accepted when its durable end journal cannot
   assert.equal(recovered.interrupted, true);
   assert.equal(recovered.interruptedOperation?.toolName, "write_file");
   assert.match(recovered.interruptedOperation?.error ?? "", /outcome (?:is|was) unknown/i);
+});
+
+test("a lost RPC acknowledgement remains operator-gated through the spine receipt and task recovery", async (t) => {
+  const world = makeWorld();
+  t.after(() => world.close());
+  const effectPath = path.join(world.repo, "lost-ack-spine.txt");
+  const writeLog = path.join(world.home, "lost-ack-write-count.log");
+  const fakeCore = path.join(world.home, "lost-ack-core");
+  const version = getBuildIdentity().version;
+  fs.writeFileSync(fakeCore, `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const path = require("node:path");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  let request;
+  try { request = JSON.parse(line); } catch { return; }
+  if (request.method === "hello") {
+    process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+  } else if (request.method === "write_file") {
+    fs.appendFileSync(${JSON.stringify(writeLog)}, "write\\n");
+    fs.writeFileSync(${JSON.stringify(effectPath)}, request.params.content);
+    process.exit(23);
+  }
+});
+`, { mode: 0o755 });
+
+  const gateway = await startGateway(() => ({
+    kind: "tools",
+    calls: [{ name: "write_file", id: "lost-ack-write", args: { path: "lost-ack-spine.txt", content: "effect happened before RPC acknowledgement\n" } }],
+  }));
+  t.after(() => gateway.close());
+
+  const makeLostAckAgent = () => makeAgent(world, {
+    mode: "auto",
+    fullAccess: true,
+    config: { endpoint: gateway.url, maxSteps: 1, coreBinaryPath: fakeCore, sandbox: "none" },
+  });
+  const firstAgent = makeLostAckAgent();
+  const firstTurn = await firstAgent.runTurn("Write lost-ack-spine.txt once and report the outcome.");
+  const taskId = (firstAgent as any).currentTaskId as string;
+  const firstReceipt = firstAgent.lastToolReceipts.at(-1)!;
+
+  assert.equal(fs.readFileSync(effectPath, "utf8"), "effect happened before RPC acknowledgement\n");
+  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 1, "the fake worker performed the effect once before exiting");
+  assert.equal(firstReceipt.success, false);
+  assert.equal(firstReceipt.outcomeUnknown, true);
+  assert.equal(firstReceipt.status, "UNKNOWN");
+  assert.equal(firstReceipt.candidateMutated, true);
+  assert.notEqual(firstTurn.outcome, "VERIFIED", "an unknown mutating tool result cannot be accepted as success");
+  assert.equal(gateway.requests.length, 1);
+
+  const saved = firstAgent.getStateManager().loadTaskState(taskId);
+  assert.ok(saved.messages.some((message) =>
+    message.role === "tool" && message.name === "write_file" && /outcome unknown|RPC daemon disconnected/i.test(String(message.content)),
+  ), "the durable conversation must retain the spine's unknown-outcome receipt");
+
+  const recoveredAgent = makeLostAckAgent();
+  const recovery = await recoveredAgent.recoverFromTaskState(taskId, { revalidateCandidate: false });
+  assert.equal(recovery.state.taskId, taskId);
+  assert.ok(recoveredAgent.messages.some((message) =>
+    message.role === "tool" && message.name === "write_file" && /outcome unknown|RPC daemon disconnected/i.test(String(message.content)),
+  ), "a fresh agent must restore the unknown result before asking the model for another step");
+
+  await recoveredAgent.runTurn("Continue the task using the recovered conversation.");
+
+  assert.equal(gateway.requests.length, 2, "the new process can ask the provider for the next step");
+  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 1, "a model-requested retry of the same unknown effect must require operator reconciliation");
+  assert.equal(fs.readFileSync(effectPath, "utf8"), "effect happened before RPC acknowledgement\n");
+  assert.ok(recoveredAgent.pendingNeedsInput, "the repeated call should be blocked for an explicit operator decision");
+  const afterRecovery = recoveredAgent.getStateManager().loadTaskState(taskId);
+  assert.ok(
+    afterRecovery.currentOperation?.status === "outcome_unknown" || afterRecovery.currentOperation?.status === "interrupted",
+    "a blocked retry must not replace the durable unknown-outcome operation record",
+  );
 });
