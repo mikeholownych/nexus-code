@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { OperationStore } from "../src/core/operation_runner.js";
+import { OperationSpecError, validateOperationSpec } from "../src/operation_cli.js";
 
 const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -224,7 +225,6 @@ test("CLI operation run enforces its persisted per-unit tool cap at dispatch", {
   fs.writeFileSync(specPath, JSON.stringify({
     id: operationId,
     objective: "Enforce the saved tool-dispatch limit through the real CLI runner",
-    policy: { maxToolInvocationsPerUnit: 1 },
     units: [{ id: "one", prompt: "Write the two requested files." }],
   }));
 
@@ -293,6 +293,7 @@ test("CLI operation run enforces its persisted per-unit tool cap at dispatch", {
       XDG_CONFIG_HOME: path.join(root, ".config"),
       NEXUS_STATE_DIR: stateDir,
       NEXUS_APPROVAL_MODE: "auto",
+      NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT: "1",
       NO_COLOR: "1",
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -325,4 +326,11 @@ test("CLI operation run enforces its persisted per-unit tool cap at dispatch", {
   assert.equal(final.units[0].status, "BLOCKED");
   assert.match(final.units[0].blocked?.decision.question ?? "", /tool-dispatch limit.*1\/1/i);
   assert.match(stdout, /BLOCKED/);
+});
+
+test("project operation specs cannot set the operator-only tool-dispatch cap", () => {
+  assert.throws(
+    () => validateOperationSpec({ objective: "bounded work", units: [{ id: "one", prompt: "work" }], policy: { maxToolInvocationsPerUnit: 1 } }),
+    (error) => error instanceof OperationSpecError && /unknown policy key 'maxToolInvocationsPerUnit'/.test(error.message),
+  );
 });
