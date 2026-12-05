@@ -38,24 +38,26 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
   }
   if (protocol === "anthropic-messages") {
     const start = sse({ type: "message_start", message: { id: "m1", model: "m", usage: { input_tokens: 3, output_tokens: 1 } } }, "message_start");
-    const end = sse({ type: "message_delta", delta: { stop_reason: scenario === "text" ? "end_turn" : "tool_use" }, usage: { output_tokens: 2 } }) + sse({ type: "message_stop" });
-    const body = scenario === "text"
+    const stopReason = scenario === "truncated" ? "max_tokens" : scenario === "text" ? "end_turn" : "tool_use";
+    const end = sse({ type: "message_delta", delta: { stop_reason: stopReason }, usage: { output_tokens: 2 } }) + sse({ type: "message_stop" });
+    const body = scenario === "text" || scenario === "truncated"
       ? sse({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) + sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "hello" } }) + sse({ type: "content_block_stop", index: 0 })
       : sse({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call_1", name: "read_file", input: {} } }) + sse({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' } }) + sse({ type: "content_block_stop", index: 0 });
     return start + body + end;
   }
   if (protocol === "gemini-generate-content") {
-    const part = scenario === "text"
+    const part = scenario === "text" || scenario === "truncated"
       ? { text: "hello" }
       : { functionCall: { id: "call_1", name: "read_file", args: { path: "a.txt" } } };
-    return sse({ candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }] });
+    return sse({ candidates: [{ content: { role: "model", parts: [part] }, finishReason: scenario === "truncated" ? "MAX_TOKENS" : "STOP" }] });
   }
-  const item = scenario === "text"
+  const item = scenario === "text" || scenario === "truncated"
     ? { type: "message", content: [{ type: "output_text", text: "hello" }] }
     : { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: '{"path":"a.txt"}', status: "completed" };
-  return (scenario === "text" ? sse({ type: "response.output_text.delta", output_index: 0, delta: "hello" }) : "")
+  const incomplete = scenario === "truncated";
+  return (scenario === "text" || incomplete ? sse({ type: "response.output_text.delta", output_index: 0, delta: "hello" }) : "")
     + sse({ type: "response.output_item.done", output_index: 0, item })
-    + sse({ type: "response.completed", response: { id: "r1", model: "m", status: "completed", output: [item], usage: { input_tokens: 3, output_tokens: 2 } } });
+    + sse({ type: incomplete ? "response.incomplete" : "response.completed", response: { id: "r1", model: "m", status: incomplete ? "incomplete" : "completed", ...(incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}), output: [item], usage: { input_tokens: 3, output_tokens: 2 } } });
 }
 
 interface Seen { method: string; url: string; headers: http.IncomingHttpHeaders; body: any }
@@ -283,7 +285,7 @@ describe("per-definition request shape and reply parsing", () => {
   });
 
   for (const def of allProviders().filter((d) => d.auth !== "oauth").concat(OPERATOR_FIXTURES)) {
-    const scenarios: Scenario[] = def.protocol === "openai-chat" ? ["text", "tool", "reasoning", "truncated", "error"] : ["text", "tool"];
+    const scenarios: Scenario[] = def.protocol === "openai-chat" ? ["text", "tool", "reasoning", "truncated", "error"] : ["text", "tool", "truncated"];
     for (const scenario of scenarios) {
       test(`${def.id}: ${scenario}`, async () => {
         setOperatorProviders(OPERATOR_FIXTURES);
@@ -297,6 +299,7 @@ describe("per-definition request shape and reply parsing", () => {
             await assert.rejects(client.chatCompletionStream(msgs, TOOLS, undefined, "req-matrix"), (e: any) => e instanceof InferenceError && e.httpStatus === 429);
           } else if (scenario === "truncated") {
             await assert.rejects(client.chatCompletionStream(msgs, TOOLS, undefined, "req-matrix"), (e: any) => e instanceof InferenceError && e.kind === "output_truncated");
+            assert.equal(m.seen.length, 1, "reported truncation is not retried");
           } else {
             const out = await client.chatCompletionStream(msgs, TOOLS, undefined, "req-matrix");
             if (scenario === "tool") assert.deepEqual(out.tool_calls, [{ id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }]);
