@@ -48,6 +48,14 @@ const frame = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
 const text = (s: string) => frame({ choices: [{ index: 0, delta: { content: s } }] });
 const finish = (r = "stop") => frame({ choices: [{ index: 0, delta: {}, finish_reason: r }] });
 const sseHead = (res: http.ServerResponse) => res.writeHead(200, { "Content-Type": "text/event-stream", Connection: "close" });
+function respondToChatRequest(res: http.ServerResponse, body: string, content: string): void {
+  if (JSON.parse(body).stream) {
+    sseHead(res);
+    res.end(text(content) + finish() + "data: [DONE]\n\n");
+  } else {
+    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }] }));
+  }
+}
 
 async function writeSlowly(res: http.ServerResponse, parts: (string | Buffer)[], gapMs: number): Promise<void> {
   for (const p of parts) {
@@ -533,20 +541,12 @@ test("a response lost after provider dispatch remains a durable unknown outcome"
 test("a failed durable response settlement does not fail over and replay a completed provider request", async (t) => {
   let primaryResponded = false;
   let settlementFailureInjected = false;
-  const respond = (content: string, res: http.ServerResponse, body: string) => {
-    if (JSON.parse(body).stream) {
-      sseHead(res);
-      res.end(text(content) + finish() + "data: [DONE]\n\n");
-    } else {
-      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }] }));
-    }
-  };
   await withServer((_req, res, body) => {
     primaryResponded = true;
-    respond("primary completed", res, body);
+    respondToChatRequest(res, body, "primary completed");
   }, async (primary, primarySeen) => {
     await withServer((_req, res, body) => {
-      respond("fallback completed", res, body);
+      respondToChatRequest(res, body, "fallback completed");
     }, async (fallback, fallbackSeen) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-settlement-failover-"));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -594,6 +594,66 @@ test("a failed durable response settlement does not fail over and replay a compl
         assert.notEqual(result.status, "COMPLETE", `${mode}: failed request settlement must not be accepted as completed work`);
         const durable = store.load(state.id);
         assert.equal(durable.inferenceCalls, 1, `${mode}: only the primary request was durably admitted`);
+      }
+    });
+  });
+});
+
+test("a failed durable dispatch marker sends no provider request and does not fail over", async (t) => {
+  await withServer((_req, res, body) => {
+    respondToChatRequest(res, body, "should not reach primary");
+  }, async (primary, primarySeen) => {
+    await withServer((_req, res, body) => {
+      respondToChatRequest(res, body, "should not reach fallback");
+    }, async (fallback, fallbackSeen) => {
+      for (const mode of ["chat", "stream"] as const) {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-dispatch-marker-failure-"));
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        const workspace = path.join(root, "workspace");
+        const stateDir = path.join(root, "state");
+        const home = path.join(root, "home");
+        fs.mkdirSync(workspace);
+        fs.mkdirSync(home);
+        const store = new OperationStore(workspace, stateDir, home);
+        const state = newOperation(
+          `op-dispatch-marker-${mode}`,
+          "Do not dispatch without a durable marker",
+          [{ id: "unit", prompt: "one bounded request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint: primary, model: "m", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 1 },
+        );
+        let injected = false;
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              const llm = client(primary, { fallbackEndpoints: [fallback] });
+              const answer = mode === "chat"
+                ? await llm.chatCompletion(msgs, [])
+                : await llm.chatCompletionStream(msgs, [], () => {});
+              return { kind: "completed", summary: answer.content ?? "", outcome: "NOT_REQUIRED" };
+            },
+          },
+          persist: (saved) => {
+            if (!injected && saved.pendingInferenceCalls?.includes(1)) {
+              injected = true;
+              throw new Error("injected durable dispatch-marker failure");
+            }
+            store.save(saved);
+          },
+        });
+
+        const primaryStart = primarySeen.length;
+        const fallbackStart = fallbackSeen.length;
+        const result = await runner.run();
+        assert.equal(injected, true, `${mode}: the dispatch-marker save failure was exercised`);
+        assert.equal(primarySeen.length - primaryStart, 0, `${mode}: no primary request is sent without a durable dispatch marker`);
+        assert.equal(fallbackSeen.length - fallbackStart, 0, `${mode}: the failure cannot trigger provider failover`);
+        assert.notEqual(result.status, "COMPLETE", `${mode}: work cannot complete after dispatch admission failed`);
+        const durable = store.load(state.id);
+        assert.equal(durable.inferenceCalls, 1, `${mode}: the admission remains charged`);
+        assert.equal(durable.inferenceOutcomeUnknowns, 0, `${mode}: a pre-dispatch failure is not an unknown provider outcome`);
+        assert.deepEqual(durable.pendingInferenceCalls, [], `${mode}: the unsent request has no pending reservation`);
       }
     });
   });
