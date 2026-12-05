@@ -466,4 +466,38 @@ grep -q 'overriding a package-manager install' "$TMP/pm-force.out" || { echo "pa
 grep -q -- '--connect-timeout' "$INSTALLER" || { echo "installer missing --connect-timeout" >&2; exit 1; }
 grep -q -- '--max-time' "$INSTALLER" || { echo "installer missing --max-time" >&2; exit 1; }
 
+# ---------------------------------------------------------------------------
+# INS-9: TTY-aware visual experience
+# ---------------------------------------------------------------------------
+VISHOME="$TMP/vis-home"; mkdir -p "$VISHOME"
+HOME="$VISHOME" NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix" \
+  NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" > "$TMP/vis.out" 2>&1
+if grep -q $'\033' "$TMP/vis.out"; then
+  echo "non-TTY output contained ANSI escape bytes" >&2; exit 1
+fi
+grep -q 'Installed Nexus Code' "$TMP/vis.out" || { echo "visual install message missing" >&2; exit 1; }
+grep -q 'Run .nexus --help. to get started' "$TMP/vis.out" || { echo "next-steps hint missing" >&2; exit 1; }
+# NEXUS_COLOR=always forces color even when stderr is not a TTY.
+HOME="$VISHOME" NEXUS_COLOR=always NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix2" \
+  NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" > "$TMP/vis-color.out" 2>&1
+grep -q $'\033' "$TMP/vis-color.out" || { echo "NEXUS_COLOR=always did not emit color" >&2; exit 1; }
+# --no-color beats NEXUS_COLOR=always.
+HOME="$VISHOME" NEXUS_COLOR=always NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix3" \
+  NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" --no-color > "$TMP/vis-nocolor.out" 2>&1
+if grep -q $'\033' "$TMP/vis-nocolor.out"; then
+  echo "--no-color did not disable color" >&2; exit 1
+fi
+# NO_COLOR disables color under auto even if a TTY is simulated via script(1).
+if command -v script >/dev/null 2>&1; then
+  HOME="$VISHOME" NO_COLOR=1 NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix4" \
+    NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+    script -qec "sh '$INSTALLER'" "$TMP/vis-tty.out" >/dev/null 2>&1 || true
+  if grep -q $'\033' "$TMP/vis-tty.out"; then
+    echo "NO_COLOR did not disable color on a TTY" >&2; exit 1
+  fi
+fi
+
 printf 'INSTALLER_SMOKE_PASS\n'

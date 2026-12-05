@@ -235,6 +235,26 @@ Priority: **P0** = must ship together (low-risk, high-value), **P1** = core desi
 - **N4 Signal codes** preserved (C8); the smoke suite's INT/TERM cases still pass.
 - **N5 Full `scripts/installer-smoke.sh` green**, plus new cases for each requirement.
 
+### INS-9 — TTY-aware visual experience (parity-or-better with the reference) — P1
+
+**Statement.** When stderr is a terminal, `install.sh` MUST present a polished, staged, colorized experience at least as clear as the reference installer; when it is not a terminal (pipes, CI, logs) it MUST emit plain, escape-free text. Color MUST be disableable.
+
+**Behavior.**
+- **Color policy:** `NEXUS_COLOR=auto|always|never` (default `auto`), the `--no-color`/`--color` flags, and the `NO_COLOR` convention. `auto` enables color only when `2` is a TTY and `NO_COLOR` is unset. `never`/`--no-color` force color off; `always`/`--color` force it on (an explicit override that also beats `NO_COLOR`).
+- **Staged status:** a compact wordmark banner, then labeled stages — resolve → download → checksum → provenance → install → PATH — each with a status glyph (`✓` success, `!` warning, `·` note) and a clear message. All existing message substrings (e.g. `Installed Nexus Code`, `build provenance was not verified`, `Add this to your shell profile`) MUST remain present verbatim so scripts and the smoke suite keep matching.
+- **Download progress:** in a TTY, asset downloads use curl's native progress bar; in a non-TTY they stay silent (`-fsSL`). No cursor tricks or background-curl polling (which would fight `set -e` and the signal traps).
+- **Next steps:** a short closing block that states the install location, the exact version, and the PATH status (added, already present, or the command to run).
+- **No semantic change:** the visual layer MUST NOT alter what is downloaded, verified, written, or executed, nor any exit code.
+
+**Rationale.** Review recommendation: match or exceed the reference's look and feel. "Better" = `NO_COLOR`/non-TTY correctness, robust native progress, and clearer verification/PATH reporting, without importing the reference's bash-isms.
+
+**Acceptance criteria.**
+1. Non-TTY run (captured output) contains zero `\033` escape bytes and still contains the key substrings.
+2. `NO_COLOR=1` (or `--no-color`) forces plain output even when a TTY is simulated.
+3. `NEXUS_COLOR=always` forces color even when not a TTY (assert `\033` present).
+4. TTY run shows the staged glyphs and a progress bar (manual/`script`-based check).
+5. Exit codes and install behavior are unchanged; full smoke green.
+
 ---
 
 ## 6. Out of scope / explicitly unchanged

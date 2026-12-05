@@ -20,6 +20,10 @@
 
 Merge order: **1 → 2 → 3 → 4 → 5 → 6.** INSTALL-1 lands first because every later slice adds a flag/env var that INSTALL-1's `usage()` and docs must already know how to list. INSTALL-5 is last because it reuses the timeout/flag plumbing from 1–2. INSTALL-6 is a final docs pass so the "Installer options" section is written once, complete.
 
+| INSTALL-7 | TTY-aware visual experience | INS-9 | M | INSTALL-1, INSTALL-2 | Medium |
+
+INSTALL-7 layers a TTY-aware, `NO_COLOR`-respecting visual treatment (banner, staged glyphs, native curl progress, next-steps) on top of the installer without changing behavior or exit codes; it is the "parity-or-better" polish slice.
+
 Each slice: branch `v1/install-<n>-<slug>` from `origin/main`, PR against `main` (no `release/v1.3.x` branch exists on origin at baseline; if the owner creates one, retarget per `AGENTS.md`).
 
 ---

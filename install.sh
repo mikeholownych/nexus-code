@@ -18,7 +18,11 @@ BINARY_PATH=
 MODIFY_PATH=${NEXUS_MODIFY_PATH:-0}
 FORCE_FLAG=0
 
-fail() { printf 'nexus installer: %s\n' "$*" >&2; exit 1; }
+# Color is resolved after argument parsing (so --no-color/--color apply).
+# Variables stay empty until then; fail() works with or without them.
+C_RESET=; C_DIM=; C_RED=; C_GREEN=; C_YELLOW=; C_CYAN=; C_BOLD=
+
+fail() { printf '%snexus installer:%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
@@ -39,6 +43,8 @@ Options:
   --binary <path>            Install from a local release archive, no network
   --allow-sudo               Permit an intentional root install
   --verify-attestation <m>   auto (default) | 1 (require) | 0 (skip)
+  --no-color                 Disable colored output
+  --color                    Force colored output
 
 Environment variables (flags override; env still works):
   NEXUS_VERSION              Release tag (default: latest stable)
@@ -47,6 +53,8 @@ Environment variables (flags override; env still works):
   NEXUS_MODIFY_PATH=1        Same as --modify-path
   NEXUS_VERIFY_ATTESTATION   auto | 1 | 0
   NEXUS_INSTALL_ALLOW_SUDO=1 Same as --allow-sudo
+  NEXUS_COLOR                auto (default) | always | never
+  NO_COLOR                   When set, disables color (https://no-color.org)
   NEXUS_RELEASE_BASE_URL     Override the release download base URL
   NEXUS_RELEASES_API         Override the releases API base URL
   NEXUS_CONNECT_TIMEOUT      curl connect timeout in seconds (default 15)
@@ -68,19 +76,19 @@ install_single_binary() {
   if [ -L "$slink" ]; then
     sold=$(readlink "$slink")
     case "$sold" in "$PREFIX/lib/nexus/"*) ;; *) fail "$slink points outside the Nexus installation; left it unchanged." ;; esac
-    printf 'nexus installer: warning: replacing a managed launcher with a single binary\n' >&2
+    warn "replacing a managed launcher with a single binary"
   fi
   snext="$sbin/.nexus-link.$$"
   cp "$src" "$snext"
   chmod 0755 "$snext"
   mv -f "$snext" "$slink"
   sync
-  printf 'Installed Nexus Code from %s (single binary; provenance not verified)\n' "$src"
+  good "Installed Nexus Code from $src (single binary; provenance not verified)"
 }
 
 modify_path() {
   if [ "$MODIFY_PATH" != "1" ]; then
-    printf 'Add this to your shell profile if needed: export PATH="%s:$PATH"\n' "$BIN_DIR"
+    note "Add this to your shell profile if needed: export PATH=\"$BIN_DIR:\$PATH\""
     return 0
   fi
   shell_name=$(basename "${SHELL:-/bin/sh}")
@@ -110,20 +118,20 @@ modify_path() {
       [ -n "$config" ] || config=$HOME/.profile
       ;;
     *)
-      printf 'nexus installer: add this to your shell profile: %s\n' "$cmd" >&2
+      note "add this to your shell profile: $cmd"
       return 0
       ;;
   esac
   if [ -f "$config" ]; then
     if grep -Fxq "$cmd" "$config" 2>/dev/null; then
-      printf 'nexus installer: command already exists in %s, skipping\n' "$config"
+      note "command already exists in $config, skipping"
       return 0
     fi
     if [ -w "$config" ]; then
       printf '\n# nexus\n%s\n' "$cmd" >> "$config"
-      printf 'nexus installer: added %s to PATH in %s\n' "$BIN_DIR" "$config"
+      good "added $BIN_DIR to PATH in $config"
     else
-      printf 'nexus installer: cannot write %s; add manually: %s\n' "$config" "$cmd" >&2
+      warn "cannot write $config; add manually: $cmd"
     fi
     return 0
   fi
@@ -133,12 +141,12 @@ modify_path() {
       mkdir -p "$(dirname "$config")" 2>/dev/null || true
       if : >> "$config" 2>/dev/null; then
         printf '\n# nexus\n%s\n' "$cmd" >> "$config"
-        printf 'nexus installer: added %s to PATH in %s\n' "$BIN_DIR" "$config"
+        good "added $BIN_DIR to PATH in $config"
         return 0
       fi
       ;;
   esac
-  printf 'nexus installer: add this to your shell profile: %s\n' "$cmd" >&2
+  note "add this to your shell profile: $cmd"
 }
 
 while [ $# -gt 0 ]; do
@@ -156,13 +164,53 @@ while [ $# -gt 0 ]; do
     --allow-sudo) NEXUS_INSTALL_ALLOW_SUDO=1; shift ;;
     --verify-attestation) [ $# -ge 2 ] || fail "--verify-attestation requires auto, 0 or 1"; NEXUS_VERIFY_ATTESTATION=$2; shift 2 ;;
     --verify-attestation=*) NEXUS_VERIFY_ATTESTATION=${1#--verify-attestation=}; shift ;;
-    *) printf 'nexus installer: warning: unknown option %s ignored\n' "$1" >&2; shift ;;
+    --no-color) NEXUS_COLOR=never; shift ;;
+    --color) NEXUS_COLOR=always; shift ;;
+    *) printf '%snexus installer:%s warning: unknown option %s ignored\n' "$C_YELLOW" "$C_RESET" "$1" >&2; shift ;;
   esac
 done
 
 # --force flag mirrors NEXUS_FORCE.
 if [ "$FORCE_FLAG" = "1" ]; then NEXUS_FORCE=1; fi
 FORCE=${NEXUS_FORCE:-0}
+
+# --- INS-9: resolve the color policy and define the visual helpers ---
+NEXUS_COLOR=${NEXUS_COLOR:-auto}
+use_color=0
+case "$NEXUS_COLOR" in
+  always) use_color=1 ;;
+  never) use_color=0 ;;
+  auto)
+    if [ -z "${NO_COLOR:-}" ] && [ -t 2 ]; then use_color=1; fi
+    ;;
+  *) fail "NEXUS_COLOR must be auto, always or never (got: $NEXUS_COLOR)." ;;
+esac
+if [ "$use_color" = "1" ]; then
+  C_RESET=$(printf '\033[0m'); C_DIM=$(printf '\033[2m'); C_RED=$(printf '\033[31m')
+  C_GREEN=$(printf '\033[32m'); C_YELLOW=$(printf '\033[33m'); C_CYAN=$(printf '\033[36m')
+  C_BOLD=$(printf '\033[1m')
+fi
+
+section() { printf '%s%s%s\n' "$C_BOLD$C_CYAN" "$*" "$C_RESET" >&2; }
+good()    { printf '%s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*" >&2; }
+note()    { printf '%s·%s %s\n' "$C_DIM" "$C_RESET" "$*" >&2; }
+warn()    { printf '%s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+
+banner() {
+  if [ -n "${BANNER_SHOWN:-}" ]; then return 0; fi
+  BANNER_SHOWN=1
+  printf '%s%s Nexus Code%s  %sinstaller%s\n' "$C_BOLD$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+}
+
+# Download one asset. In a TTY use curl's native progress bar; otherwise stay
+# silent and log-friendly. Always fail on HTTP errors and surface the message.
+download() {
+  if [ "$use_color" = "1" ] && [ -t 2 ]; then
+    curl -fL --progress-bar $CURL_TIMEOUTS --retry 2 "$1" -o "$2"
+  else
+    curl -fsSL $CURL_TIMEOUTS --retry 2 "$1" -o "$2"
+  fi
+}
 
 # Report interruption with the shell's conventional signal exit codes. The EXIT
 # trap still removes temporary files; re-arm these after any trap reset so a
@@ -177,9 +225,9 @@ arm_signal_exits
 # Plain root (containers, CI) is left alone; an intentional root install can
 # opt in explicitly.
 if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ "${NEXUS_INSTALL_ALLOW_SUDO:-0}" != "1" ]; then
-  printf 'nexus installer: do not run this installer with sudo.\n' >&2
-  printf 'Nexus installs into your home directory and does not need root access.\n' >&2
-  printf 'Re-run without sudo. To install for root intentionally, set NEXUS_INSTALL_ALLOW_SUDO=1 (or pass --allow-sudo).\n' >&2
+  warn "do not run this installer with sudo."
+  note "Nexus installs into your home directory and does not need root access."
+  note "Re-run without sudo. To install for root intentionally, set NEXUS_INSTALL_ALLOW_SUDO=1 (or pass --allow-sudo)."
   exit 1
 fi
 
@@ -211,13 +259,13 @@ NODE
       if [ "$FORCE" != "1" ]; then
         fail "Nexus is managed by '$pkgmgr' at $PREFIX; use $pkgmgr to update it, or pass --force to override."
       fi
-      printf 'nexus installer: warning: overriding a package-manager install managed by %s (--force)\n' "$pkgmgr" >&2
+      warn "overriding a package-manager install managed by $pkgmgr (--force)"
     fi
   done
   dir=$PWD
   while [ -n "$dir" ] && [ "$dir" != "/" ]; do
     if [ -f "$dir/core/Cargo.toml" ] && [ -f "$dir/package.json" ]; then
-      printf 'nexus installer: warning: %s looks like a Nexus source checkout; use "git pull && make build" to update it\n' "$dir" >&2
+      warn "$dir looks like a Nexus source checkout; use \"git pull && make build\" to update it"
       break
     fi
     dir=$(dirname "$dir")
@@ -270,6 +318,7 @@ validate_tag() {
 
 # Resolve the version and the local archive path. In --binary mode no network
 # is used: an archive is taken from disk, a single binary is installed directly.
+banner
 BINARY_MODE=0
 if [ -n "$BINARY_PATH" ]; then
   case "$BINARY_PATH" in
@@ -325,6 +374,7 @@ else
     trap api_cleanup EXIT HUP
     arm_signal_exits
 
+    section "Resolving latest stable release…"
     LATEST_CODE=$(api_get -D "$API_TMP/headers" -o "$API_TMP/latest.json" -w "%{http_code}" "$API_BASE/latest" 2>"$API_TMP/curl.err" || echo "000")
 
     if [ "$LATEST_CODE" = "200" ]; then
@@ -373,8 +423,9 @@ if [ "$BINARY_MODE" = "1" ]; then
     HAVE_SUM=0
   fi
 else
-  curl -fsSL --show-error $CURL_TIMEOUTS --retry 2 "$URL/$ARCHIVE" -o "$TMP/$ARCHIVE" || fail "download failed for $ARCHIVE."
-  curl -fsSL --show-error $CURL_TIMEOUTS --retry 2 "$URL/SHA256SUMS" -o "$TMP/SHA256SUMS" || fail "could not download release checksums."
+  section "Downloading $ARCHIVE"
+  download "$URL/$ARCHIVE" "$TMP/$ARCHIVE" || fail "download failed for $ARCHIVE."
+  download "$URL/SHA256SUMS" "$TMP/SHA256SUMS" || fail "could not download release checksums."
   LOCAL_ARCHIVE="$TMP/$ARCHIVE"
   SHA_PATH="$TMP/SHA256SUMS"
   HAVE_SUM=1
@@ -386,24 +437,25 @@ if [ "$HAVE_SUM" = "1" ]; then
   ACTUAL_SHA=$(sha256sum "$LOCAL_ARCHIVE" | awk '{print $1}')
   [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || fail "SHA-256 verification failed; no installation was changed."
   ARCHIVE_SHA256=$ACTUAL_SHA
+  good "Verified SHA-256 checksum"
 else
   ARCHIVE_SHA256=$(sha256sum "$LOCAL_ARCHIVE" | awk '{print $1}')
-  printf 'nexus installer: warning: no SHA256SUMS found next to %s; skipping checksum verification\n' "$ARCHIVE" >&2
+  warn "no SHA256SUMS found next to $ARCHIVE; skipping checksum verification"
 fi
 
 if [ "$BINARY_MODE" = "1" ]; then
-  printf 'nexus installer: build provenance attestation skipped in --binary mode; the SHA-256 checksum was verified.\n' >&2
+  note "build provenance attestation skipped in --binary mode; the SHA-256 checksum was verified."
 elif [ "$VERIFY_ATTESTATION" != "0" ] && [ -n "$TRUSTED_GH" ]; then
   if "$TRUSTED_GH" attestation verify "$LOCAL_ARCHIVE" -R "$REPO" >/dev/null 2>&1 && \
      "$TRUSTED_GH" attestation verify "$SHA_PATH" -R "$REPO" >/dev/null 2>&1; then
-    printf 'nexus installer: verified build provenance for %s and its checksum index\n' "$ARCHIVE"
+    good "verified build provenance for $ARCHIVE and its checksum index"
   elif [ "$VERIFY_ATTESTATION" = "1" ]; then
     fail "provenance attestation verification failed for $ARCHIVE or SHA256SUMS."
   else
-    printf 'nexus installer: build provenance was not verified: %s could not verify the attestation (it may need gh auth login); the SHA-256 checksum was verified. Set NEXUS_VERIFY_ATTESTATION=1 to require provenance.\n' "$TRUSTED_GH" >&2
+    warn "build provenance was not verified: $TRUSTED_GH could not verify the attestation (it may need gh auth login); the SHA-256 checksum was verified. Set NEXUS_VERIFY_ATTESTATION=1 to require provenance."
   fi
 elif [ "$VERIFY_ATTESTATION" = "auto" ]; then
-  printf 'nexus installer: build provenance was not verified: no trusted GitHub CLI at /usr/bin/gh or /usr/local/bin/gh; the SHA-256 checksum was verified. Set NEXUS_VERIFY_ATTESTATION=1 to require provenance.\n' >&2
+  warn "build provenance was not verified: no trusted GitHub CLI at /usr/bin/gh or /usr/local/bin/gh; the SHA-256 checksum was verified. Set NEXUS_VERIFY_ATTESTATION=1 to require provenance."
 fi
 
 VERSION_DIR="$PREFIX/lib/nexus/$VERSION"
@@ -511,11 +563,12 @@ NEXT="$BIN_DIR/.nexus-link.$$"
 ln -s "$VERSION_DIR/bin/nexus" "$NEXT"
 mv -f "$NEXT" "$LINK"
 sync
-printf 'Installed Nexus Code %s in %s\n' "$VERSION" "$VERSION_DIR"
+good "Installed Nexus Code $VERSION in $VERSION_DIR"
 
 # INS-1: PATH setup is opt-in. Default prints a hint and writes nothing.
-case ":$PATH:" in *":$BIN_DIR:"*) ;; *) modify_path ;; esac
+case ":$PATH:" in *":$BIN_DIR:"*) note "PATH already includes $BIN_DIR" ;; *) modify_path ;; esac
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
   printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
 fi
+note "Run 'nexus --help' to get started."
 "$LINK" --version
