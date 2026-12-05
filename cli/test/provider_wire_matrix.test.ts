@@ -15,6 +15,7 @@ import { InferenceError, LocalLlmClient, setCredentialAuthority } from "../src/c
 import { parseProvidersDocument } from "../src/provider_file.js";
 import { allProviders, connectionFor, setOperatorProviders, type ProviderDefinition } from "../src/providers.js";
 import { UsageLedger } from "../src/usage.js";
+import { encodeFrame } from "../src/protocols/aws_eventstream.js";
 import type { ChatMessage, HarnessConfig, ToolDefinition } from "../src/types.js";
 
 const sse = (o: unknown, name?: string) => `${name ? `event: ${name}\n` : ""}data: ${JSON.stringify(o)}\n\n`;
@@ -22,7 +23,7 @@ const TOOLS: ToolDefinition[] = [{ type: "function", function: { name: "read_fil
 const msgs: ChatMessage[] = [{ role: "system", content: "sys" }, { role: "user", content: "hi" }];
 const KEY = "sk-matrix-key-0001";
 
-type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error";
+type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel";
 
 /** The streamed reply a provider of this protocol sends for a scenario. */
 function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): string {
@@ -41,6 +42,12 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
       : sse({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call_1", name: "read_file", input: {} } }) + sse({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"path":"a.txt"}' } }) + sse({ type: "content_block_stop", index: 0 });
     return start + body + end;
   }
+  if (protocol === "gemini-generate-content") {
+    const part = scenario === "text"
+      ? { text: "hello" }
+      : { functionCall: { id: "call_1", name: "read_file", args: { path: "a.txt" } } };
+    return sse({ candidates: [{ content: { role: "model", parts: [part] }, finishReason: "STOP" }] });
+  }
   const item = scenario === "text"
     ? { type: "message", content: [{ type: "output_text", text: "hello" }] }
     : { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: '{"path":"a.txt"}', status: "completed" };
@@ -52,6 +59,10 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
 interface Seen { method: string; url: string; headers: http.IncomingHttpHeaders; body: any }
 async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario) {
   const seen: Seen[] = [];
+  let received!: () => void;
+  let closed!: () => void;
+  const requestReceived = new Promise<void>((resolve) => { received = resolve; });
+  const responseClosed = new Promise<void>((resolve) => { closed = resolve; });
   const server = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
@@ -59,6 +70,27 @@ async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario
       let body: any;
       try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
       seen.push({ method: req.method!, url: req.url!, headers: req.headers, body });
+      received();
+      if (scenario === "cancel") {
+        res.on("close", closed);
+        if (protocol === "bedrock-converse") {
+          res.writeHead(200, { "Content-Type": "application/vnd.amazon.eventstream" });
+          res.write(encodeFrame({ ":event-type": "contentBlockDelta", ":message-type": "event" }, JSON.stringify({ contentBlockIndex: 0, delta: { text: "partial" } })));
+        } else {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          const partial = protocol === "openai-chat"
+            ? sse({ choices: [{ index: 0, delta: { content: "partial" } }] })
+            : protocol === "openai-responses"
+              ? sse({ type: "response.output_text.delta", delta: "partial" })
+              : protocol === "anthropic-messages"
+                ? sse({ type: "message_start", message: { id: "m-cancel", model: "m", usage: { input_tokens: 1, output_tokens: 0 } } }, "message_start")
+                  + sse({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, "content_block_start")
+                  + sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } }, "content_block_delta")
+                : sse({ candidates: [{ content: { parts: [{ text: "partial" }] } }] });
+          res.write(partial);
+        }
+        return;
+      }
       if (scenario === "error") {
         res.writeHead(429, { "Content-Type": "application/json", "retry-after": "1" });
         return res.end(JSON.stringify({ error: { type: "rate_limit_exceeded", message: "slow down" } }));
@@ -69,7 +101,7 @@ async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const port = (server.address() as AddressInfo).port;
-  return { origin: `http://127.0.0.1:${port}`, seen, close: () => new Promise<void>((r) => { server.closeAllConnections?.(); server.close(() => r()); }) };
+  return { origin: `http://127.0.0.1:${port}`, seen, requestReceived, responseClosed, close: () => new Promise<void>((r) => { server.closeAllConnections?.(); server.close(() => r()); }) };
 }
 
 const OPERATOR_FIXTURES = parseProvidersDocument({
@@ -78,6 +110,7 @@ const OPERATOR_FIXTURES = parseProvidersDocument({
     "groq-like": { label: "Groq-like", baseUrl: "http://127.0.0.1/openai/v1", credentialEnv: "GROQ_LIKE_KEY", headers: { "X-Client": "nexus" } },
     "xapi-like": { label: "x-api-key style", protocol: "anthropic-messages", baseUrl: "http://127.0.0.1/v1", auth: "x-api-key", credentialEnv: "XAPI_LIKE_KEY", headers: { "anthropic-version": "2023-06-01" } },
     "responses-like": { label: "Responses style", protocol: "openai-responses", baseUrl: "http://127.0.0.1/v1", credentialEnv: "RESP_LIKE_KEY", omitParams: ["temperature"] },
+    "gemini-like": { label: "Gemini style", protocol: "gemini-generate-content", baseUrl: "http://127.0.0.1/v1", credentialEnv: "GEMINI_LIKE_KEY" },
   },
 });
 
@@ -102,9 +135,54 @@ const basePathOf = (def: ProviderDefinition) => (def.baseUrl ? new URL(def.baseU
 
 const CATALOG = ["mistral", "groq", "togetherai", "deepseek", "xai", "fireworks-ai", "cerebras", "perplexity", "gemini", "cloudflare-workers-ai", "azure-openai", "bedrock-openai"];
 
+describe("provider stream cancellation conformance", () => {
+  const protocols: Array<{ id: string; protocol: ProviderDefinition["protocol"] }> = [
+    { id: "compatible", protocol: "openai-chat" },
+    { id: "openai", protocol: "openai-responses" },
+    { id: "anthropic", protocol: "anthropic-messages" },
+    { id: "gemini-like", protocol: "gemini-generate-content" },
+    { id: "bedrock-cancel", protocol: "bedrock-converse" },
+  ];
+
+  for (const { id, protocol } of protocols) {
+    test(`${protocol}: abort after partial output closes the provider stream without returning a result`, { timeout: 10_000 }, async () => {
+      const m = await mock(protocol, "cancel");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      const controller = new AbortController();
+      let tokenReceived!: () => void;
+      const partialOutputReceived = new Promise<void>((resolve) => { tokenReceived = resolve; });
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock cancellation fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const config = { provider: d.id, endpoint: `${m.origin}${basePathOf(d)}`, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: os.tmpdir(), shell: "bash" } as HarnessConfig;
+        const pending = new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, () => tokenReceived(), "req-cancel", controller.signal);
+        const rejected = assert.rejects(pending, (error: any) => error instanceof InferenceError && error.kind === "aborted" && error.origin === "operator");
+        await Promise.all([m.requestReceived, partialOutputReceived]);
+        assert.equal(m.seen.length, 1, "the server accepted exactly one provider request");
+        controller.abort();
+        await m.responseClosed;
+        await rejected;
+      } finally {
+        setOperatorProviders([]);
+        for (const [key, value] of [["AWS_ACCESS_KEY_ID", savedAws.id], ["AWS_SECRET_ACCESS_KEY", savedAws.key], ["AWS_REGION", savedAws.region]] as const) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+        await m.close();
+      }
+    });
+  }
+});
+
 describe("per-definition request shape and reply parsing", () => {
   test("the matrix covers every key-authenticated definition: built-in, shipped catalog and operator", () => {
-    assert.deepEqual(keyed().map((d) => d.id), ["openrouter", "openai", "anthropic", "compatible", ...CATALOG, "azure-like", "groq-like", "xapi-like", "responses-like"]);
+    assert.deepEqual(keyed().map((d) => d.id), ["openrouter", "openai", "anthropic", "compatible", ...CATALOG, "azure-like", "groq-like", "xapi-like", "responses-like", "gemini-like"]);
   });
 
   for (const def of allProviders().filter((d) => d.auth !== "oauth").concat(OPERATOR_FIXTURES)) {
@@ -133,14 +211,17 @@ describe("per-definition request shape and reply parsing", () => {
           assert.equal(req.method, "POST");
           const url = new URL(req.url, "http://x");
           assert.equal(url.pathname, `${basePath}${OPERATION[conn.protocol]}`);
-          assert.deepEqual(Object.fromEntries(url.searchParams), d.query ?? {});
+          assert.deepEqual(Object.fromEntries(url.searchParams), {
+            ...(d.query ?? {}),
+            ...(conn.protocol === "gemini-generate-content" ? { alt: "sse" } : {}),
+          });
           // Exactly the credential header the definition declares carries the key; no other header does.
           const carrying = Object.entries(req.headers).filter(([, v]) => String(v).includes(KEY)).map(([k]) => k);
           const expected = conn.auth === "x-api-key" ? "x-api-key" : conn.auth === "header" ? conn.authHeader!.toLowerCase() : "authorization";
           assert.deepEqual(carrying, [expected]);
           for (const [k, v] of Object.entries(d.staticHeaders ?? {})) assert.equal(req.headers[k.toLowerCase()], v);
           assert.equal(req.headers["x-task-class"], undefined);
-          assert.equal(req.body.stream, true);
+          if (conn.protocol !== "gemini-generate-content") assert.equal(req.body.stream, true);
           for (const p of d.omitParams ?? []) assert.equal(req.body[p], undefined, `${p} is never sent`);
         } finally { await m.close(); }
       });
