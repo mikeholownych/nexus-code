@@ -516,6 +516,48 @@ process.stdout.write(String(m.content));`;
     assert.ok(receivedHttpRequests > beforeTrusted, "the npm launcher established TLS and reached the local endpoint");
   });
 
+  test("harness.sh rejects an unconfigured private CA and loads a tilde path before Node starts", async (t) => {
+    const launcher = path.resolve("..", "harness.sh");
+    const runModels = async (home: string) => {
+      const child = spawn("bash", [launcher, "models", "--endpoint", `${base}/v1`, "--api-key", "local"], {
+        cwd: home,
+        env: {
+          PATH: process.env.PATH,
+          HOME: home,
+          XDG_CONFIG_HOME: path.join(home, ".config"),
+          NODE_EXEC: process.execPath,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+      child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+      const status = await new Promise<number | null>((resolve) => child.once("exit", resolve));
+      return { status, stdout, stderr };
+    };
+
+    const untrustedHome = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-harness-no-ca-home-"));
+    t.after(() => fs.rmSync(untrustedHome, { recursive: true, force: true }));
+    const beforeUntrusted = receivedHttpRequests;
+    const untrusted = await runModels(untrustedHome);
+    assert.match(`${untrusted.stdout}\n${untrusted.stderr}`, /Error: fetch failed/);
+    assert.equal(receivedHttpRequests, beforeUntrusted, "harness.sh must fail TLS before the endpoint receives an HTTP request");
+
+    const trustedHome = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-harness-ca-home-"));
+    t.after(() => fs.rmSync(trustedHome, { recursive: true, force: true }));
+    fs.copyFileSync(path.join(dir, "ca.crt"), path.join(trustedHome, "nexus-ca.crt"));
+    const configDir = path.join(trustedHome, ".config", "nexus");
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(configDir, "config.env"), "NODE_EXTRA_CA_CERTS=~/nexus-ca.crt\n", { mode: 0o600 });
+    const beforeTrusted = receivedHttpRequests;
+    const trusted = await runModels(trustedHome);
+    assert.equal(trusted.status, 0, `harness.sh models command failed with configured CA: ${trusted.stdout}\n${trusted.stderr}`);
+    assert.match(trusted.stdout, /Available Models \(1\)/, `status ${trusted.status}: ${trusted.stdout}\n${trusted.stderr}`);
+    assert.match(trusted.stdout, /\bm\b/, trusted.stdout);
+    assert.ok(receivedHttpRequests > beforeTrusted, "harness.sh loaded the private CA before Node started and reached the endpoint");
+  });
+
   test("ACC-INF-09: doctor validates NODE_EXTRA_CA_CERTS in ~/.config/nexus/config.env", async () => {
     const { runDoctor } = await import("../src/doctor.js");
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-ca-home-"));
