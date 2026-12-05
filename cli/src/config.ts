@@ -12,7 +12,7 @@ import { providerApiKey } from "./credentials.js";
 import { validateBranchName } from "./worktrunk/paths.js";
 import { validateBaseUrl } from "./provider_safety.js";
 import { DEFAULT_OPERATION_POLICY } from "./core/operation.js";
-import { MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./core/operation_schema.js";
+import { MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./core/operation_schema.js";
 import { setSandboxNetworkFlag, setSandboxNetworkProfile } from "./sandbox_network.js";
 import { clampApprovalRequest, clampSandbox, clampSandboxNetwork, type EffectivePolicy } from "./core/managed_policy.js";
 import { managedPolicy } from "./core/policy_runtime.js";
@@ -669,6 +669,7 @@ export function configuredOperationPolicy(setting: (key: string) => string | und
     ["NEXUS_OPERATION_MAX_RUNS_PER_UNIT", "maxRunsPerUnit", 1],
     ["NEXUS_OPERATION_MIN_WAIT_MS", "minWaitMs", 1],
     ["NEXUS_OPERATION_MAX_TOTAL_TOKENS", "maxTotalTokens", 1],
+    ["NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS", "maxTotalActiveMs", 1],
     ["NEXUS_OPERATION_MAX_INFERENCE_CALLS", "maxInferenceCalls", 1],
   ] as const;
   const policy: NonNullable<HarnessConfig["operationPolicy"]> = {};
@@ -701,6 +702,9 @@ export function configuredOperationPolicy(setting: (key: string) => string | und
     }
     if (property === "maxInferenceCalls" && value > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
       throw new Error(`Invalid ${key}='${raw}': expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
+    }
+    if (property === "maxTotalActiveMs" && value > MAX_OPERATION_ACTIVE_MS) {
+      throw new Error(`Invalid ${key}='${raw}': expected a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS}.`);
     }
     policy[property] = value;
   }
@@ -791,6 +795,7 @@ function parseOperationPolicy(raw: unknown): HarnessConfig["operationPolicy"] {
     ["maxRunsPerUnit", 1],
     ["minWaitMs", 1],
     ["maxTotalTokens", 1],
+    ["maxTotalActiveMs", 1],
     ["maxInferenceCalls", 1],
   ] as const;
   for (const key of Object.keys(rawPolicy)) {
@@ -811,6 +816,9 @@ function parseOperationPolicy(raw: unknown): HarnessConfig["operationPolicy"] {
     if (field === "maxInferenceCalls" && value > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
       throw new Error(`Invalid Nexus config.json operationPolicy.${field}: expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
     }
+    if (field === "maxTotalActiveMs" && value > MAX_OPERATION_ACTIVE_MS) {
+      throw new Error(`Invalid Nexus config.json operationPolicy.${field}: expected a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS}.`);
+    }
     policy[field] = value;
   }
   return Object.keys(policy).length ? policy : undefined;
@@ -829,6 +837,7 @@ export function mergeOperationPolicy(
     ["unknownResumeBudget", effective.unknownResumeBudget, 0],
     ["maxRunsPerUnit", effective.maxRunsPerUnit, 1],
     ["minWaitMs", effective.minWaitMs, 1],
+    ["maxTotalActiveMs", effective.maxTotalActiveMs, 1],
   ] as const;
   for (const [field, value, minimum] of fields) {
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
@@ -836,6 +845,9 @@ export function mergeOperationPolicy(
     }
     if ((field === "maxWaitMs" || field === "minWaitMs") && value > maxTimerDelayMs) {
       throw new Error(`Invalid operation policy ${field}: must not exceed Node's timer limit (${maxTimerDelayMs} ms).`);
+    }
+    if (field === "maxTotalActiveMs" && value > MAX_OPERATION_ACTIVE_MS) {
+      throw new Error(`Invalid operation policy maxTotalActiveMs: expected a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS}.`);
     }
   }
   if (effective.maxTotalTokens !== undefined) {

@@ -759,7 +759,10 @@ Operation defaults can be set in the operator-owned `~/.config/nexus/config.json
     "maxWaitMs": 43200000,
     "unknownResumeBudget": 2,
     "maxRunsPerUnit": 25,
-    "minWaitMs": 1000
+    "minWaitMs": 1000,
+    "maxTotalTokens": 1000000,
+    "maxTotalActiveMs": 14400000,
+    "maxInferenceCalls": 1000
   }
 }
 ```
@@ -773,10 +776,16 @@ NEXUS_OPERATION_MAX_WAIT_MS=43200000
 NEXUS_OPERATION_UNKNOWN_RESUME_BUDGET=2
 NEXUS_OPERATION_MAX_RUNS_PER_UNIT=25
 NEXUS_OPERATION_MIN_WAIT_MS=1000
+NEXUS_OPERATION_MAX_TOTAL_TOKENS=1000000
+NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS=14400000
+NEXUS_OPERATION_MAX_INFERENCE_CALLS=1000
 ```
 
 These values configure the maximum time an operation waits without runnable work, the automatic replay budget after
 an unknown execution outcome, the per-unit run limit, and the minimum delay between wait wake-ups.
+`maxTotalTokens` limits cumulative reported usage plus conservative pre-dispatch estimates; estimates are reservations,
+not provider-reported usage. `maxTotalActiveMs` is a finite active wall-time limit in milliseconds (up to 259,200,000 ms,
+72 hours). `maxInferenceCalls` caps all provider submissions across operation units and resumes (up to 10,000).
 Values must be safe integers; wait values and the run limit must be positive, while the unknown-resume budget may be
 zero. Each wait value is capped at 2,147,483,647 ms, the maximum delay supported by Node.js timers, and the minimum
 wait may not exceed the maximum wait. Malformed or unsupported operator configuration in `~/.config/nexus/config.json` prevents client commands that load this file from starting, with a `Configuration error` naming the problem. `nexus doctor` and `nexus check` remain available for recovery guidance, as do `--help` and `--version` requests. Run `nexus doctor`, then fix or remove `~/.config/nexus/config.json` as directed.

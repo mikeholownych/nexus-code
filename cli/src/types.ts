@@ -141,6 +141,7 @@ export interface HarnessConfig {
     maxRunsPerUnit: number;
     minWaitMs: number;
     maxTotalTokens: number;
+    maxTotalActiveMs: number;
     maxInferenceCalls: number;
   }>;
   /** Execute one model/tool cycle and pause deterministically for operator confirmation (WP-1106). */

@@ -111,7 +111,7 @@ test("a full goal uses the existing team DAG, waits for verification before inde
 
 test("/goal persists the operator inference cap before executor dispatch and pauses at the cap", async () => {
   const f = fixture();
-  f.config.operationPolicy = { maxInferenceCalls: 1 };
+  f.config.operationPolicy = { maxInferenceCalls: 1, maxTotalTokens: 1_000, maxTotalActiveMs: 60_000 };
   let dispatches = 0;
   let denials = 0;
   try {
@@ -120,10 +120,12 @@ test("/goal persists the operator inference cap before executor dispatch and pau
         const currentGoalId = context.operationId;
         assert.ok(currentGoalId);
         const saved = f.store.load(currentGoalId);
-        assert.equal(saved.policy.maxInferenceCalls, 1, "effective operator policy is durable before work dispatch");
+        assert.equal(saved.policy.maxInferenceCalls, 1, "effective submission cap is durable before work dispatch");
+        assert.equal(saved.policy.maxTotalTokens, 1_000, "effective token cap is durable before work dispatch");
+        assert.equal(saved.policy.maxTotalActiveMs, 60_000, "effective active-time cap is durable before work dispatch");
         let admission;
         try {
-          admission = beginCurrentInferenceSubmission();
+          admission = beginCurrentInferenceSubmission(10, 10);
         } catch (error) {
           if (error instanceof OperationInferenceAdmissionError) denials += 1;
           throw error;
@@ -131,7 +133,13 @@ test("/goal persists the operator inference cap before executor dispatch and pau
         markCurrentInferenceSubmissionDispatched(admission.lease);
         dispatches += 1;
         settleCurrentInferenceSubmission(admission.lease, "response_received");
-        return { kind: "completed", summary: `${unit.id} fixture response`, outcome: "COMPLETED" };
+        try {
+          beginCurrentInferenceSubmission(10, 10);
+          assert.fail("a second provider request must be denied at the persisted submission cap");
+        } catch (error) {
+          if (error instanceof OperationInferenceAdmissionError) denials += 1;
+          throw error;
+        }
       },
     };
     const orchestrator = new GoalOrchestrator(f.config, {
@@ -146,6 +154,9 @@ test("/goal persists the operator inference cap before executor dispatch and pau
     assert.equal(denials, 1);
     assert.equal(saved.inferenceCalls, 1);
     assert.equal(saved.policy.maxInferenceCalls, 1);
+    assert.equal(saved.policy.maxTotalTokens, 1_000);
+    assert.equal(saved.policy.maxTotalActiveMs, 60_000);
+    assert.equal(saved.tokenReservations, 20, "the estimate is reserved before the fake provider dispatch");
     assert.deepEqual(saved.pendingInferenceCalls, []);
     assert.equal(result.status, "PAUSED");
     assert.match(result.reason ?? "", /inference submission budget/i);
