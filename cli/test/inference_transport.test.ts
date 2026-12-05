@@ -533,12 +533,20 @@ test("a response lost after provider dispatch remains a durable unknown outcome"
 test("a failed durable response settlement does not fail over and replay a completed provider request", async (t) => {
   let primaryResponded = false;
   let settlementFailureInjected = false;
-  await withServer((_req, res) => {
+  const respond = (content: string, res: http.ServerResponse, body: string) => {
+    if (JSON.parse(body).stream) {
+      sseHead(res);
+      res.end(text(content) + finish() + "data: [DONE]\n\n");
+    } else {
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }] }));
+    }
+  };
+  await withServer((_req, res, body) => {
     primaryResponded = true;
-    res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "primary completed" }, finish_reason: "stop" }] }));
+    respond("primary completed", res, body);
   }, async (primary, primarySeen) => {
-    await withServer((_req, res) => {
-      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "fallback completed" }, finish_reason: "stop" }] }));
+    await withServer((_req, res, body) => {
+      respond("fallback completed", res, body);
     }, async (fallback, fallbackSeen) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-settlement-failover-"));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -548,37 +556,45 @@ test("a failed durable response settlement does not fail over and replay a compl
       fs.mkdirSync(workspace);
       fs.mkdirSync(home);
       const store = new OperationStore(workspace, stateDir, home);
-      const state = newOperation(
-        "op-settlement-failover",
-        "Do not replay a settled provider request",
-        [{ id: "unit", prompt: "one bounded request" }],
-        [{ id: "provider", provider: "https://provider.invalid", endpoint: primary, model: "m", capabilities: ["tools"], rank: 0 }],
-        Date.now(),
-        { maxInferenceCalls: 2 },
-      );
-      const runner = new OperationRunner(state, {
-        executor: {
-          run: async () => {
-            const llm = client(primary, { fallbackEndpoints: [fallback] });
-            const answer = await llm.chatCompletion(msgs, []);
-            return { kind: "completed", summary: answer.content ?? "", outcome: "NOT_REQUIRED" };
+      for (const mode of ["chat", "stream"] as const) {
+        primaryResponded = false;
+        settlementFailureInjected = false;
+        const state = newOperation(
+          `op-settlement-failover-${mode}`,
+          "Do not replay a settled provider request",
+          [{ id: "unit", prompt: "one bounded request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint: primary, model: "m", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 2 },
+        );
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              const llm = client(primary, { fallbackEndpoints: [fallback] });
+              const answer = mode === "chat"
+                ? await llm.chatCompletion(msgs, [])
+                : await llm.chatCompletionStream(msgs, [], () => {});
+              return { kind: "completed", summary: answer.content ?? "", outcome: "NOT_REQUIRED" };
+            },
           },
-        },
-        persist: (saved) => {
-          if (!settlementFailureInjected && primaryResponded && saved.inferenceCalls === 1 && saved.pendingInferenceCalls?.length === 0) {
-            settlementFailureInjected = true;
-            throw new Error("injected durable response-settlement failure");
-          }
-          store.save(saved);
-        },
-      });
+          persist: (saved) => {
+            if (!settlementFailureInjected && primaryResponded && saved.inferenceCalls === 1 && saved.pendingInferenceCalls?.length === 0) {
+              settlementFailureInjected = true;
+              throw new Error("injected durable response-settlement failure");
+            }
+            store.save(saved);
+          },
+        });
 
-      const result = await runner.run();
-      assert.equal(primarySeen.length, 1, "the primary provider completed one request");
-      assert.equal(fallbackSeen.length, 0, "persistence failure after response must not trigger a second provider request");
-      assert.notEqual(result.status, "COMPLETE", "a failed request settlement must not be accepted as completed work");
-      const durable = store.load(state.id);
-      assert.equal(durable.inferenceCalls, 1, "only the primary request was durably admitted");
+        const primaryStart = primarySeen.length;
+        const fallbackStart = fallbackSeen.length;
+        const result = await runner.run();
+        assert.equal(primarySeen.length - primaryStart, 1, `${mode}: the primary provider completed one request`);
+        assert.equal(fallbackSeen.length - fallbackStart, 0, `${mode}: persistence failure after response must not trigger a second provider request`);
+        assert.notEqual(result.status, "COMPLETE", `${mode}: failed request settlement must not be accepted as completed work`);
+        const durable = store.load(state.id);
+        assert.equal(durable.inferenceCalls, 1, `${mode}: only the primary request was durably admitted`);
+      }
     });
   });
 });
