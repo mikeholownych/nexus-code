@@ -95,12 +95,14 @@ test("quality evidence is validated and survives an operation store rewrite", (t
     configurationSha256: digest, tool: "node", toolVersion: "24", startedAt: new Date(NOW).toISOString(),
     completedAt: new Date(NOW + 1000).toISOString(), outcome: "PASSED", exitCode: 0, outputSha256: digest,
   });
+  record.reviewRuns.push(submittedCodeReview("review-persist", "invoke-persist", record));
   op.qualityChanges.push(record);
 
   store.save(op);
   const reopened = store.load(op.id);
 
   assert.deepEqual(reopened.qualityChanges, op.qualityChanges);
+  assert.deepEqual(reopened.qualityChanges[0].reviewRuns[0].report, record.reviewRuns[0].report);
 });
 
 test("quality evidence rejects malformed digests, duplicate identity, and mismatched outcomes", () => {
@@ -159,6 +161,29 @@ test("canonical reviewer report digest ignores object key order", () => {
       : value;
   const reordered = reverseKeys(report) as typeof report;
   assert.equal(qualityReviewReportSha256(reordered), qualityReviewReportSha256(report));
+});
+
+test("incomplete reviewer reports are retained but cannot satisfy the gate", () => {
+  const op = operation();
+  const record = qualityChange();
+  const run = submittedCodeReview("review-incomplete", "invoke-incomplete", record);
+  const report = run.report as Extract<NonNullable<QualityReviewRun["report"]>, { role: "code" }>;
+  run.outcome = "INCOMPLETE";
+  report.reviewStatus = "INCOMPLETE";
+  report.baseRevision = null;
+  report.candidateRevision = null;
+  report.contextDigest = null;
+  report.defectFound = null;
+  report.findings = [];
+  report.limitations = ["Candidate diff could not be fully inspected."];
+  run.reportSha256 = qualityReviewReportSha256(report);
+  record.reviewRuns.push(run);
+  op.qualityChanges.push(record);
+
+  assert.doesNotThrow(() => validateOperationState(op));
+  const gate = evaluateQualityGate(op, record.binding.changeId, record.binding.bindingSha256, { requiredChecks: [] });
+  assert.equal(gate.eligible, false);
+  assert.ok(gate.reasons.some((reason) => reason.code === "REVIEW_INCOMPLETE" && reason.evidenceId === run.runId));
 });
 
 test("v16 submitted summaries migrate to legacy-unbound evidence and cannot retain gate status", () => {
