@@ -83,6 +83,41 @@ test("an unanswered RPC retires its worker and does not leave pending calls behi
   }
 });
 
+test("a workspace side effect followed by worker exit before the RPC reply is reported as unknown", { skip: process.platform === "win32", timeout: 10_000 }, async () => {
+  const effectPath = path.join(workspace, "rpc-effect-before-lost-ack.txt");
+  const lostAckCore = path.join(root, "lost-ack-core");
+  fs.writeFileSync(lostAckCore, `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  let request;
+  try { request = JSON.parse(line); } catch { return; }
+  if (request.method === "hello") {
+    process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+  } else if (request.method === "write_file") {
+    fs.writeFileSync(${JSON.stringify(effectPath)}, request.params.content);
+    process.exit(23);
+  }
+});
+`, { mode: 0o755 });
+
+  const bridge = new RustCoreBridge(workspace, "bash", lostAckCore, false, false, false);
+  try {
+    const result = await (bridge as any).executeViaRpc("write_file", {
+      path: path.basename(effectPath),
+      content: "effect completed before acknowledgement was lost\n",
+    });
+
+    assert.equal(fs.readFileSync(effectPath, "utf8"), "effect completed before acknowledgement was lost\n");
+    assert.equal(result.success, false, "the lost reply is not a successful RPC result");
+    assert.equal(result.outcomeUnknown, true, "a side effect may have happened before the worker exited");
+    assert.match(result.error, /RPC daemon disconnected/i);
+  } finally {
+    bridge.shutdown();
+  }
+});
+
 test("a per-tool deadline retires a hung RPC worker and reports its outcome as unknown", { skip: process.platform === "win32", timeout: 12_000 }, async () => {
   const name = "NEXUS_TOOL_TIMEOUT_SECS_READ_FILE";
   const saved = process.env[name];
