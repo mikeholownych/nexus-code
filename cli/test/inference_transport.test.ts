@@ -1024,6 +1024,32 @@ test("a failed durable response settlement does not fail over and replay a compl
         assert.notEqual(result.status, "COMPLETE", `${mode}: failed request settlement must not be accepted as completed work`);
         const durable = store.load(state.id);
         assert.equal(durable.inferenceCalls, 1, `${mode}: only the primary request was durably admitted`);
+        assert.deepEqual(
+          durable.pendingInferenceCalls,
+          [1],
+          `${mode}: a response whose settlement was not persisted must remain pending for recovery`,
+        );
+        assert.equal(
+          durable.inferenceOutcomeUnknowns,
+          0,
+          `${mode}: the outcome is not durably unknown until recovery records that fact`,
+        );
+        assert.equal(durable.status, "PAUSED", `${mode}: a failed settlement must stop the operation`);
+
+        let prepared = false;
+        const recovered = await driveOperation(durable, {
+          store,
+          executor: { run: async () => { throw new Error("recovery must not dispatch before reconciliation"); } },
+          entry: "existing",
+          resumeAfterDecision: true,
+          prepare: () => { prepared = true; },
+        });
+        assert.equal(recovered.status, "PAUSED", `${mode}: first resume only records the uncertain outcome`);
+        assert.deepEqual(recovered.pendingInferenceCalls, [], `${mode}: recovery clears the pending marker only after recording uncertainty`);
+        assert.equal(recovered.inferenceOutcomeUnknowns, 1, `${mode}: recovery records the uncertain provider outcome`);
+        assert.equal(recovered.inferenceCalls, 1, `${mode}: recovery keeps the dispatched request charged`);
+        assert.equal(prepared, false, `${mode}: no unit preparation or replay occurs during reconciliation`);
+        assert.equal(primarySeen.length - primaryStart, 1, `${mode}: reconciliation does not repeat the provider request`);
       }
     });
   });
@@ -1084,6 +1110,7 @@ test("a failed durable dispatch marker sends no provider request and does not fa
         assert.equal(durable.inferenceCalls, 1, `${mode}: the admission remains charged`);
         assert.equal(durable.inferenceOutcomeUnknowns, 0, `${mode}: a pre-dispatch failure is not an unknown provider outcome`);
         assert.deepEqual(durable.pendingInferenceCalls, [], `${mode}: the unsent request has no pending reservation`);
+        assert.equal(durable.units[0]?.status, "RUNNABLE", `${mode}: a request that was not dispatched remains safe to retry after operator resume`);
       }
     });
   });

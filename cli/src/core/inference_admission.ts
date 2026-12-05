@@ -33,7 +33,7 @@ export class OperationInferenceAdmissionError extends Error {
 
 /** A durable dispatch or settlement boundary failed; retrying could duplicate an external request. */
 export class InferenceAdmissionPersistenceError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
+  constructor(message: string, options?: ErrorOptions, readonly boundary: "dispatch" | "settlement" = "settlement") {
     super(message, options);
     this.name = "InferenceAdmissionPersistenceError";
   }
@@ -91,7 +91,7 @@ export function markCurrentInferenceSubmissionDispatched(lease: InferenceSubmiss
     try {
       scope.markDispatched?.(reservation);
     } catch (cause) {
-      throw new InferenceAdmissionPersistenceError("Could not persist the provider dispatch boundary; refusing dispatch or retry.", { cause });
+      throw new InferenceAdmissionPersistenceError("Could not persist the provider dispatch boundary; refusing dispatch or retry.", { cause }, "dispatch");
     }
   }
   lease.dispatched = true;
@@ -103,7 +103,7 @@ export function settleCurrentInferenceSubmission(lease: InferenceSubmissionLease
   let failure: unknown;
   for (const { scope, reservation } of lease.entries) {
     if (scope.closed || !scope.active) {
-      failure ??= new InferenceAdmissionPersistenceError("Inference response outlived its active turn scope; refusing settlement and retry.");
+      failure ??= new InferenceAdmissionPersistenceError("Inference response outlived its active turn scope; refusing settlement and retry.", undefined, "settlement");
       continue;
     }
     try {
@@ -111,7 +111,7 @@ export function settleCurrentInferenceSubmission(lease: InferenceSubmissionLease
     } catch (error) {
       failure ??= error instanceof InferenceAdmissionPersistenceError
         ? error
-        : new InferenceAdmissionPersistenceError("Could not persist the provider outcome; refusing retry because the external outcome may already exist.", { cause: error });
+        : new InferenceAdmissionPersistenceError("Could not persist the provider outcome; refusing retry because the external outcome may already exist.", { cause: error }, "settlement");
     }
   }
   lease.settled = true;

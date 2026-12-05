@@ -34,6 +34,7 @@ import { SharedResourceAdmission, type ExecutionResourceVector, type ResourceSlo
 import { collectOperationUsage } from "./operation_usage.js";
 import {
   activateInferenceSubmissionAdmissionScope,
+  InferenceAdmissionPersistenceError,
   OperationInferenceAdmissionError,
   withInferenceSubmissionAdmissionScope,
 } from "./inference_admission.js";
@@ -193,6 +194,7 @@ export class OperationRunner {
   private activeBudgetController?: AbortController;
   private activeBudgetExpired = false;
   private operationBudgetAdmissionPaused = false;
+  private preservePendingProviderRequestOnPause = false;
 
   constructor(
     readonly state: DurableOperationState,
@@ -657,6 +659,7 @@ export class OperationRunner {
         }
         return;
       }
+      if (this.preservePendingProviderRequestOnPause) return;
       this.scheduler.apply(assignment.unit.id, result);
       if (result.kind === "completed") this.publishCompletion(assignment.unit);
       this.save();
@@ -779,15 +782,31 @@ export class OperationRunner {
             reserve: () => this.state.inferenceCalls,
             markDispatched: (reservation) => {
               if (typeof reservation !== "number") throw new Error("Provider request was dispatched without a durable operation reservation.");
+              const pendingBefore = [...(this.state.pendingInferenceCalls ?? [])];
               this.state.pendingInferenceCalls ??= [];
               if (!this.state.pendingInferenceCalls.includes(reservation)) this.state.pendingInferenceCalls.push(reservation);
-              this.save();
+              try {
+                this.save();
+              } catch (error) {
+                this.state.pendingInferenceCalls = pendingBefore;
+                throw error;
+              }
             },
             settle: (reservation, outcome) => {
               if (typeof reservation !== "number") throw new Error("Provider request outcome has no durable operation reservation.");
+              const pendingBefore = [...(this.state.pendingInferenceCalls ?? [])];
+              const unknownBefore = this.state.inferenceOutcomeUnknowns;
               this.state.pendingInferenceCalls = (this.state.pendingInferenceCalls ?? []).filter((call) => call !== reservation);
               if (outcome === "unknown") this.state.inferenceOutcomeUnknowns += 1;
-              this.save();
+              try {
+                this.save();
+              } catch (error) {
+                // Keep memory aligned with the last durable record so a later checkpoint cannot
+                // erase the pending marker recovery needs to prevent unsafe replay.
+                this.state.pendingInferenceCalls = pendingBefore;
+                this.state.inferenceOutcomeUnknowns = unknownBefore;
+                throw error;
+              }
             },
           },
         );
@@ -838,6 +857,34 @@ export class OperationRunner {
           detail: { reason: "inference_admission", failure: err.failure },
         });
         return { kind: "admission_denied", reason: err.message, failure: err.failure };
+      }
+      if (err instanceof InferenceAdmissionPersistenceError) {
+        if (err.boundary === "dispatch") {
+          this.state.status = "PAUSED";
+          this.state.pauseReason = `Paused: ${err.message} No provider request was sent because its dispatch marker was not saved.`;
+          this.operationBudgetAdmissionPaused = true;
+          delete this.state.wait;
+          delete this.state.blocked;
+          this.scheduler.emit("OPERATION_PAUSED", this.state.pauseReason, {
+            unitId: unit.id,
+            detail: { reason: "inference_dispatch_persistence" },
+          });
+          this.save();
+          return { kind: "admission_denied", reason: this.state.pauseReason, failure: "persistence_failed" };
+        }
+        this.state.status = "PAUSED";
+        this.state.pauseReason = `Paused: ${err.message} Any dispatched request remains pending until an explicit resume records its outcome as unknown.`;
+        this.operationBudgetAdmissionPaused = true;
+        this.preservePendingProviderRequestOnPause = true;
+        delete this.state.wait;
+        delete this.state.blocked;
+        this.scheduler.emit("OPERATION_PAUSED", this.state.pauseReason, {
+          unitId: unit.id,
+          detail: { reason: "inference_outcome_persistence" },
+        });
+        // If this checkpoint also fails, the durable in-flight marker still makes the next driver fail closed.
+        this.save();
+        return { kind: "admission_denied", reason: this.state.pauseReason, failure: "persistence_failed" };
       }
       return {
         kind: "failed",
@@ -1401,16 +1448,16 @@ function pauseForStaleDriver(state: DurableOperationState): string | undefined {
   return verdict.reason;
 }
 
-/** A cancelled operation may still contain a provider request whose response was never durably observed. */
-function pauseForCancelledPendingProviderRequests(state: DurableOperationState, store: OperationStore): boolean {
-  if (state.status !== "CANCELLED") return false;
+/** A paused/cancelled operation may still contain a provider request whose response was never durably observed. */
+function pauseForPendingProviderRequests(state: DurableOperationState, store: OperationStore): boolean {
+  if (state.status !== "CANCELLED" && state.status !== "PAUSED") return false;
   const pending = state.pendingInferenceCalls ?? [];
   if (pending.length === 0) return false;
 
   state.inferenceOutcomeUnknowns += pending.length;
   state.pendingInferenceCalls = [];
   state.status = "PAUSED";
-  state.pauseReason = `Paused after cancellation: ${pending.length} provider request outcome(s) are unknown because no response was durably observed. Review this state before explicitly resuming.`;
+  state.pauseReason = `Paused: ${pending.length} provider request outcome(s) are unknown because no response was durably observed. Review this state before explicitly resuming.`;
   clearDriver(state);
   delete state.activeSinceMs;
   state.updatedAt = new Date().toISOString();
@@ -1419,7 +1466,7 @@ function pauseForCancelledPendingProviderRequests(state: DurableOperationState, 
     at: state.updatedAt,
     message: state.pauseReason,
     detail: {
-      reason: "cancelled_pending_provider_request",
+      reason: "pending_provider_request_recovery",
       unknownProviderOutcomes: pending.length,
       requestReservations: [...pending],
     },
@@ -1487,9 +1534,9 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
       if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
       refuseLiveForeignDriver(state);
       pauseForStaleDriver(state);
-      // The first explicit resume after cancellation only records any dispatched request whose outcome is unknown.
+      // The first explicit resume after cancellation or a failed settlement only records an outstanding request as unknown.
       // A subsequent resume is a separate operator action after this pause has been persisted and displayed.
-      if (pauseForCancelledPendingProviderRequests(state, store)) return state;
+      if (pauseForPendingProviderRequests(state, store)) return state;
       if (shouldBlockStalePause(state, resumeAfterDecision)) {
         return blockStaleDriverRecovery(state, store, runnerOpts);
       }
