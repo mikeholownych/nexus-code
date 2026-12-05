@@ -116,6 +116,52 @@ test("deadline expiry produces EXHAUSTED even when evidence arrives on the deadl
   } finally { f.cleanup(); }
 });
 
+test("loop resume reuses its checkpointed child id when child persistence fails before dispatch", async () => {
+  const f = fixture();
+  let executorCalls = 0;
+  const executor: WorkUnitExecutor = {
+    async run(unit) {
+      executorCalls++;
+      return {
+        kind: "completed",
+        summary: unit.id === "review" ? "ACCEPT: independent evidence review passed" : `${unit.id} complete`,
+        outcome: unit.id === "verify" ? "VERIFIED" : "COMPLETED",
+        ...(unit.id === "verify" ? { verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } } : {}),
+      };
+    },
+  };
+  const originalSave = f.store.save.bind(f.store);
+  let failNextChildSave = true;
+  f.store.save = (operation, objective) => {
+    if (failNextChildSave) {
+      failNextChildSave = false;
+      throw new Error("injected child operation persistence failure");
+    }
+    originalSave(operation, objective);
+  };
+  try {
+    await assert.rejects(
+      () => new LoopOrchestrator(f.config, { store: f.store, executor, resources }).start("Resume after child persistence failed", { maxIterations: 2 }),
+      /injected child operation persistence failure/,
+    );
+    assert.equal(executorCalls, 0, "no child work starts before the child record is saved");
+
+    const interrupted = new LoopOrchestrator(f.config, { store: f.store }).list()[0];
+    assert.ok(interrupted);
+    const expectedChildId = `${interrupted.id}-i001`;
+    assert.equal(interrupted.state.currentOperationId, expectedChildId);
+    assert.equal(f.store.has(expectedChildId), false);
+
+    const restartedStore = new OperationStore(f.workspace, f.store.manager.getBaseDir());
+    const resumed = await new LoopOrchestrator(f.config, { store: restartedStore, executor, resources, maxInProcessWaitMs: 10_000 }).resume(interrupted.id);
+    assert.equal(resumed.status, "COMPLETE");
+    assert.equal(resumed.state.iterations.length, 1);
+    assert.equal(resumed.state.iterations[0].operationId, expectedChildId);
+    assert.equal(restartedStore.has(expectedChildId), true);
+    assert.ok(executorCalls > 0);
+  } finally { f.cleanup(); }
+});
+
 test("pause is acknowledged at the durable child boundary and resume starts the next iteration", async () => {
   const f = fixture();
   let enter!: () => void;
