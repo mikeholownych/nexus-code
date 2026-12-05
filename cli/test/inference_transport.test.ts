@@ -25,7 +25,9 @@ async function withServer<T>(handler: Handler, fn: (base: string, seen: Seen[]) 
     let body = "";
     req.on("data", (c) => (body += c));
     req.on("end", () => {
-      if (req.method !== "POST" || !req.headers.authorization?.startsWith("Bearer ")) {
+      const authorization = req.headers.authorization ?? "";
+      const authenticated = authorization.startsWith("Bearer ") || authorization.startsWith("AWS4-HMAC-SHA256 ");
+      if (req.method !== "POST" || !authenticated) {
         res.writeHead(404);
         res.end();
         return;
@@ -313,6 +315,132 @@ describe("inference transport: failures are classified, keep their cause, and ar
       },
     );
   });
+});
+
+test("a non-streaming response body timeout is durably unknown after headers arrive", async (t) => {
+  const savedTimeout = process.env.LOCAL_LLM_TIMEOUT_MS;
+  process.env.LOCAL_LLM_TIMEOUT_MS = "300";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-chat-body-timeout-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  try {
+    await withServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      res.write('{"choices":');
+    }, async (base, seen) => {
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      const state = newOperation(
+        "op-chat-body-timeout",
+        "Classify an incomplete provider response body",
+        [{ id: "unit", prompt: "one bounded request" }],
+        [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+        Date.now(),
+        { maxInferenceCalls: 1 },
+      );
+      let failure: unknown;
+      const runner = new OperationRunner(state, {
+        executor: {
+          run: async () => {
+            try {
+              await client(base).chatCompletion(msgs, []);
+              return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+            } catch (error) {
+              failure = error;
+              return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider response body timed out", question: "The provider response was incomplete.", options: [] };
+            }
+          },
+        },
+        persist: (saved) => store.save(saved),
+      });
+      const result = await runner.run();
+      const durable = store.load(state.id);
+      assert.ok(failure instanceof InferenceError, "the timeout remains a typed inference failure");
+      assert.equal((failure as InferenceError).kind, "timeout");
+      assert.notEqual(result.status, "COMPLETE", "headers alone cannot complete an inference step");
+      assert.equal(seen.length, 1, "an incomplete response body is not replayed");
+      assert.equal(durable.inferenceCalls, 1, "the admitted request remains charged");
+      assert.equal(durable.inferenceOutcomeUnknowns, 1, "the incomplete post-dispatch response is durably unknown");
+      assert.deepEqual(durable.pendingInferenceCalls, [], "the unknown outcome is settled, not left pending");
+    });
+  } finally {
+    if (savedTimeout === undefined) delete process.env.LOCAL_LLM_TIMEOUT_MS; else process.env.LOCAL_LLM_TIMEOUT_MS = savedTimeout;
+  }
+});
+
+test("HTTP failure settlement follows provider execution classification across chat and native paths", async (t) => {
+  const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+  process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+  process.env.AWS_REGION = "us-east-1";
+  const modes = ["chat", "chat-stream", "native", "native-stream"] as const;
+  try {
+    for (const mode of modes) for (const { status, expectedExecution, expectedUnknowns } of [
+      { status: 400, expectedExecution: "NOT_EXECUTED", expectedUnknowns: 0 },
+      { status: 429, expectedExecution: "NOT_EXECUTED", expectedUnknowns: 0 },
+      { status: 500, expectedExecution: "UNKNOWN", expectedUnknowns: 1 },
+    ] as const) {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), `nexus-${mode}-http-${status}-`));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      await withServer((_req, res) => {
+        res.writeHead(status, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify({ error: { message: "fixture rejection" } }));
+      }, async (base, seen) => {
+        if (mode.startsWith("native")) {
+          setOperatorProviders([{ id: "bedrock-status", label: "Bedrock status fixture", protocol: "bedrock-converse", auth: "sigv4", baseUrl: base, usage: "native", methods: [] }]);
+        }
+        const workspace = path.join(root, "workspace");
+        const stateDir = path.join(root, "state");
+        const home = path.join(root, "home");
+        fs.mkdirSync(workspace);
+        fs.mkdirSync(home);
+        const store = new OperationStore(workspace, stateDir, home);
+        const state = newOperation(
+          `op-${mode}-http-${status}`,
+          "Classify an HTTP provider failure",
+          [{ id: "unit", prompt: "one bounded request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 1 },
+        );
+        let failure: unknown;
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              try {
+                const llm = client(base, mode.startsWith("native") ? { provider: "bedrock-status" } : {});
+                if (mode.endsWith("stream")) await llm.chatCompletionStream(msgs, [], () => {});
+                else await llm.chatCompletion(msgs, []);
+                return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+              } catch (error) {
+                failure = error;
+                return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider returned an HTTP error", question: "The provider rejected or failed the request.", options: [] };
+              }
+            },
+          },
+          persist: (saved) => store.save(saved),
+        });
+        const result = await runner.run();
+        const durable = store.load(state.id);
+        assert.ok(failure instanceof InferenceError, `${mode} HTTP ${status} should remain a typed inference failure`);
+        assert.equal((failure as InferenceError).execution, expectedExecution);
+        assert.notEqual(result.status, "COMPLETE");
+        assert.equal(seen.length, 1, `${mode} HTTP ${status} must not trigger replay`);
+        assert.equal(durable.inferenceCalls, 1, `${mode} HTTP ${status} keeps the conservative admission charge`);
+        assert.equal(durable.inferenceOutcomeUnknowns, expectedUnknowns, `${mode} HTTP ${status} settlement follows its execution classification`);
+        assert.deepEqual(durable.pendingInferenceCalls, []);
+        setOperatorProviders([]);
+      });
+    }
+  } finally {
+    setOperatorProviders([]);
+    if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+    if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+    if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+  }
 });
 
 test("DNS failures settle as NOT_EXECUTED in chat, stream, and native dispatch", async (t) => {

@@ -625,7 +625,7 @@ function classifyTransportError(err: any, operatorSignal: AbortSignal | undefine
 }
 
 /** Preserve the charged admission, but use typed transport evidence to avoid a false unknown outcome. */
-function connectFailureAdmissionOutcome(error: InferenceError, dispatchMarked: boolean): "unknown" | "not_dispatched" {
+function failureAdmissionOutcome(error: InferenceError, dispatchMarked: boolean): "unknown" | "not_dispatched" {
   return !dispatchMarked || error.execution === "NOT_EXECUTED" ? "not_dispatched" : "unknown";
 }
 
@@ -1897,9 +1897,9 @@ export class LocalLlmClient {
       const watchdog = this.createWatchdog(signal, currentEp);
       let res: Response;
       let data: any;
-      let responseReceived = false;
+      let responseHeadersReceived = false;
       let dispatchMarked = false;
-      let connectFailure: InferenceError | undefined;
+      let requestFailure: InferenceError | undefined;
       try {
         markCurrentInferenceSubmissionDispatched(outputLimit.lease);
         dispatchMarked = true;
@@ -1916,7 +1916,7 @@ export class LocalLlmClient {
           signal: watchdog.signal,
           ...this.fetchPolicy(),
         });
-        responseReceived = true;
+        responseHeadersReceived = true;
 
         if (res.status === 401 && this.reloadAuthToken(url)) {
           watchdog.done();
@@ -1932,13 +1932,13 @@ export class LocalLlmClient {
       } catch (err: any) {
         watchdog.done();
         if (err instanceof InferenceAdmissionPersistenceError) throw err;
-        connectFailure = classifyTransportError(err, signal, requestId, "connect");
-        throw connectFailure;
+        requestFailure = classifyTransportError(err, signal, requestId, "connect");
+        throw requestFailure;
       } finally {
         watchdog.done();
         settleCurrentInferenceSubmission(
           outputLimit.lease,
-          responseReceived ? "response_received" : connectFailure ? connectFailureAdmissionOutcome(connectFailure, dispatchMarked) : dispatchMarked ? "unknown" : "not_dispatched",
+          requestFailure ? failureAdmissionOutcome(requestFailure, dispatchMarked) : responseHeadersReceived ? "response_received" : dispatchMarked ? "unknown" : "not_dispatched",
         );
       }
       const executions = this.pending?.executions;
@@ -2120,7 +2120,7 @@ export class LocalLlmClient {
           throw err;
         }
         const classified = classifyTransportError(err, signal, requestId, "connect");
-        settleCurrentInferenceSubmission(outputLimit.lease, connectFailureAdmissionOutcome(classified, dispatchMarked));
+        settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
         // A resend happens only inside fetchResendingStale (stale keep-alive, before any response byte); any other
         // rejection goes to the agent loop.
         throw classified;
@@ -2134,13 +2134,16 @@ export class LocalLlmClient {
       }
 
       if (!res.ok || !res.body) {
-        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         try {
           const errText = await res.text();
-          throw this.httpError(res.status, errText, requestId, res.headers);
+          const failure = this.httpError(res.status, errText, requestId, res.headers);
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         } catch (err: any) {
-          if (err instanceof InferenceError) throw err;
-          throw classifyTransportError(err, signal, requestId, "stream");
+          if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
+          const classified = classifyTransportError(err, signal, requestId, "stream");
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
+          throw classified;
         } finally {
           watchdog.done();
         }
@@ -2163,12 +2166,14 @@ export class LocalLlmClient {
       } catch (streamErr: any) {
         syncReported();
         if (streamErr instanceof ChatErrorFrame) {
-          settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-          throw this.fromChatErrorFrame(streamErr, requestId);
+          const failure = this.fromChatErrorFrame(streamErr, requestId);
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         }
         if (streamErr instanceof ProviderStreamError) {
-          settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-          throw this.fromStreamError(streamErr, requestId);
+          const failure = this.fromStreamError(streamErr, requestId);
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         }
         const classified = classifyTransportError(streamErr, signal, requestId, "stream", parser.text());
         // A transport error after the terminal event cannot change the (already complete) response.
@@ -2329,17 +2334,20 @@ export class LocalLlmClient {
           throw err;
         }
         const classified = classifyTransportError(err, signal, requestId, "connect");
-        settleCurrentInferenceSubmission(outputLimit.lease, connectFailureAdmissionOutcome(classified, dispatchMarked));
+        settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
         throw classified;
       }
       if (!res.ok || (stream && !res.body)) {
-        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         try {
           const errText = await res.text();
-          throw this.httpError(res.status, errText, requestId, res.headers);
+          const failure = this.httpError(res.status, errText, requestId, res.headers);
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         } catch (err: any) {
-          if (err instanceof InferenceError) throw err;
-          throw classifyTransportError(err, signal, requestId, "stream");
+          if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
+          const classified = classifyTransportError(err, signal, requestId, "stream");
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
+          throw classified;
         } finally {
           watchdog.done();
         }
@@ -2381,9 +2389,12 @@ export class LocalLlmClient {
             () => watchdog.onChunk(),
           );
         } catch (err: any) {
-          settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
-          if (err instanceof ProviderStreamError) throw this.fromStreamError(err, requestId);
-          throw classifyTransportError(err, signal, requestId, "stream", parser.text());
+          if (err instanceof InferenceAdmissionPersistenceError) throw err;
+          const failure = err instanceof ProviderStreamError
+            ? this.fromStreamError(err, requestId)
+            : classifyTransportError(err, signal, requestId, "stream", parser.text());
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         } finally {
           watchdog.done();
         }
