@@ -323,6 +323,78 @@ describe("provider stream cancellation conformance", () => {
       }
     });
 
+    test(`${protocol}: a post-dispatch stream timeout settles durable state as unknown without replay`, { timeout: 10_000 }, async (t) => {
+      const m = await mock(protocol, "stall");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      const timeoutEnv = {
+        total: process.env.LOCAL_LLM_TIMEOUT_MS,
+        idle: process.env.LOCAL_LLM_IDLE_TIMEOUT_MS,
+        firstByte: process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS,
+      };
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-timeout-op-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock timeout fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        process.env.LOCAL_LLM_TIMEOUT_MS = "300";
+        process.env.LOCAL_LLM_IDLE_TIMEOUT_MS = "1000";
+        process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS = "1000";
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const endpoint = `${m.origin}${basePathOf(d)}`;
+        const config = { provider: d.id, endpoint, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: root, shell: "bash" } as HarnessConfig;
+        const workspace = path.join(root, "workspace");
+        const stateDir = path.join(root, "state");
+        const home = path.join(root, "home");
+        fs.mkdirSync(workspace);
+        fs.mkdirSync(home);
+        const store = new OperationStore(workspace, stateDir, home);
+        const state = newOperation(
+          `op-provider-timeout-${protocol}`,
+          "Persist provider stream timeout as an unknown outcome",
+          [{ id: "unit", prompt: "one bounded provider request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint, model: "model-x", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 1 },
+        );
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              try {
+                await new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-timeout");
+                return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+              } catch {
+                return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider stream timed out after dispatch", question: "The provider response timed out.", options: [] };
+              }
+            },
+          },
+          persist: (saved) => store.save(saved),
+        });
+
+        const result = await runner.run();
+        const durable = store.load(state.id);
+        assert.notEqual(result.status, "COMPLETE", "a timed-out partial response cannot complete the unit");
+        assert.equal(m.seen.length, 1, "a timed-out request is not replayed");
+        assert.equal(durable.inferenceCalls, 1, "the admitted request remains charged");
+        assert.equal(durable.inferenceOutcomeUnknowns, 1, "the dispatched incomplete response is durably unknown");
+        assert.deepEqual(durable.pendingInferenceCalls, [], "the unknown outcome is settled, not left pending");
+        await m.responseClosed;
+      } finally {
+        await m.close();
+        if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+        if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+        if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+        if (timeoutEnv.total === undefined) delete process.env.LOCAL_LLM_TIMEOUT_MS; else process.env.LOCAL_LLM_TIMEOUT_MS = timeoutEnv.total;
+        if (timeoutEnv.idle === undefined) delete process.env.LOCAL_LLM_IDLE_TIMEOUT_MS; else process.env.LOCAL_LLM_IDLE_TIMEOUT_MS = timeoutEnv.idle;
+        if (timeoutEnv.firstByte === undefined) delete process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS; else process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS = timeoutEnv.firstByte;
+      }
+    });
+
     test(`${protocol}: malformed event after partial output fails closed`, { timeout: 10_000 }, async () => {
       const m = await mock(protocol, "malformed");
       const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
