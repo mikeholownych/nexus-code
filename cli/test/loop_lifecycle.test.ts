@@ -9,6 +9,7 @@ import { LoopOrchestrator } from "../src/loop.js";
 import { routeSlash } from "../src/slash/router.js";
 import { findSlash } from "../src/slash/catalog.js";
 import { replReadOnlyAllowed } from "../src/repl.js";
+import { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission } from "../src/core/inference_admission.js";
 import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
@@ -75,6 +76,45 @@ test("a bounded loop completes only with the configured deterministic verifier a
     assert.deepEqual(result.operation?.units.find((unit) => unit.id === "review")?.dependsOn.sort(), ["implement", "verify"]);
     assert.equal(f.store.manager.loadTaskState(result.id, f.workspace).loop?.status, "COMPLETE");
     assert.equal(new LoopOrchestrator(f.config, { store: f.store }).load(result.id).originalObjective, "Converge on a verified implementation");
+  } finally { f.cleanup(); }
+});
+
+test("loop child persists configured operation budgets before its first executor dispatch", async () => {
+  const f = fixture();
+  f.config.operationPolicy = { maxInferenceCalls: 10, maxTotalActiveMs: 60_000 };
+  fs.writeFileSync(path.join(f.workspace, "ready.txt"), "ready");
+  let firstDispatch = true;
+  const executor: WorkUnitExecutor = {
+    async run(unit, _resource, context) {
+      if (firstDispatch) {
+        firstDispatch = false;
+        assert.ok(context.operationId);
+        const saved = f.store.load(context.operationId);
+        assert.equal(saved.policy.maxInferenceCalls, 10);
+        assert.equal(saved.policy.maxTotalActiveMs, 60_000);
+        const admission = beginCurrentInferenceSubmission(10, 10);
+        markCurrentInferenceSubmissionDispatched(admission.lease);
+        settleCurrentInferenceSubmission(admission.lease, "response_received");
+      }
+      return {
+        kind: "completed",
+        summary: unit.id === "review" ? "ACCEPT: independent evidence review passed" : `${unit.id} complete`,
+        outcome: unit.id === "verify" ? "VERIFIED" : "COMPLETED",
+        ...(unit.id === "verify" ? { verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } } : {}),
+      };
+    },
+  };
+  try {
+    const result = await new LoopOrchestrator(f.config, { store: f.store, executor, resources, maxInProcessWaitMs: 10_000 }).start("Persist loop child limits before work", {
+      condition: { kind: "artifact", path: "ready.txt", command: "npm test" },
+      maxIterations: 1,
+    });
+    const child = f.store.load(result.state.iterations[0].operationId);
+    assert.equal(firstDispatch, false);
+    assert.equal(child.inferenceCalls, 1);
+    assert.equal(child.policy.maxInferenceCalls, 10);
+    assert.equal(child.policy.maxTotalActiveMs, 60_000);
+    assert.equal(result.status, "COMPLETE");
   } finally { f.cleanup(); }
 });
 
