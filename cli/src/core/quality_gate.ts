@@ -170,7 +170,9 @@ export function evaluateQualityGate(
   let priorHead = record.binding.baseTree;
   while (true) {
     const predecessors = operation.qualityChanges.filter((candidate) =>
-      !seenChanges.has(candidate.binding.changeId) && candidate.binding.headTree === priorHead,
+      !seenChanges.has(candidate.binding.changeId)
+        && candidate.binding.workspaceId === record.binding.workspaceId
+        && candidate.binding.headTree === priorHead,
     );
     if (predecessors.length > 1) {
       add("CHANGE_HISTORY_AMBIGUOUS", `More than one prior quality change matches candidate base tree ${priorHead}.`);

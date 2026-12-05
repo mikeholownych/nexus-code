@@ -13,9 +13,9 @@ function makeOperation() {
   ], now);
 }
 
-function makeRecord(changeId = "change-1", baseTree = "b".repeat(40), headTree = "c".repeat(40)): QualityChangeRecord {
+function makeRecord(changeId = "change-1", baseTree = "b".repeat(40), headTree = "c".repeat(40), workspaceId = "/workspace/project"): QualityChangeRecord {
   const binding = {
-    changeId, workspaceId: "/workspace/project", baseTree, headTree,
+    changeId, workspaceId, baseTree, headTree,
     patchSha256: digest, acceptanceDigest: "d".repeat(64), instructionsDigest: "e".repeat(64), checkConfigDigest: "f".repeat(64),
   };
   return {
@@ -173,7 +173,8 @@ test("FIXED findings carry forward and close only when the linked current candid
     decision: "FIXED", actor: "operator", reason: "Corrected on current candidate", at: new Date(now + 2000).toISOString(),
     replacementReviewRunId: currentSecurity.runId,
   });
-  op.qualityChanges.push(old, current);
+  const unrelated = makeRecord("same-tree-other-workspace", "d".repeat(40), old.binding.headTree, "/workspace/other");
+  op.qualityChanges.push(old, current, unrelated);
 
   validateOperationState(op);
   assert.equal(evaluateQualityGate(op, current.binding.changeId, current.binding.bindingSha256, policy).eligible, true);
