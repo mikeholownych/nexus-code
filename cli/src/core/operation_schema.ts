@@ -23,7 +23,8 @@
  *      v11 adds operator-accepted typed verification checks and their exact-candidate receipts. Older builds must
  *      refuse these records rather than run a graph without its declared checks. v12 adds candidate-scoped deliberate
  *      verification waivers. Older builds must refuse records carrying that acceptance decision. v13 binds typed
- *      verification to bounded material inputs. A legacy receipt can be read but cannot satisfy that gate.
+ *      verification to bounded material inputs; a legacy receipt can be read but cannot satisfy that gate. v15 adds an
+ *      operator-set per-unit tool-dispatch ceiling so older builds cannot resume a task while ignoring its expanded cap.
  *   3. A record from a newer build is refused. It is not corrupt: a build that wrote it can still read it, and
  *      quarantining it would destroy evidence. It is also never interpreted as if it were current.
  *
@@ -33,6 +34,7 @@
 import { MAX_VERIFICATION_OUTPUT_PREVIEW, unresolvedAssumptionsProblem, type DurableOperationState, type MergedCheckRun, type OperationPolicy, type WorkUnit } from "./operation.js";
 import { specialistInputsProblem } from "./specialist_profiles.js";
 import { parseBoundaryRules } from "./boundary_rules.js";
+import { MAX_TOOL_INVOCATIONS } from "../types.js";
 import {
   MAX_INTEGRATION_CHECKS, matchingVerificationWaiver, operationVerificationDefinitionDigest, parseOperationVerificationChecks, verificationApprovalStateProblem,
 } from "./operation_verification.js";
@@ -44,7 +46,7 @@ import {
 export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 14;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 15;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -337,6 +339,9 @@ export function validateOperationState(state: DurableOperationState): void {
   if (state.policy.maxTotalTokens !== undefined && (!Number.isSafeInteger(state.policy.maxTotalTokens) || state.policy.maxTotalTokens < 1 || state.policy.maxTotalTokens > MAX_TOTAL_TOKENS)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy.maxTotalTokens must be a safe integer from 1 to ${MAX_TOTAL_TOKENS} (got ${String(state.policy.maxTotalTokens)})`);
   }
+  if (state.policy.maxToolInvocationsPerUnit !== undefined && (!Number.isSafeInteger(state.policy.maxToolInvocationsPerUnit) || state.policy.maxToolInvocationsPerUnit < 1 || state.policy.maxToolInvocationsPerUnit > MAX_TOOL_INVOCATIONS)) {
+    throw new InvalidOperationStateError(`operation ${state.id}: policy.maxToolInvocationsPerUnit must be a safe integer from 1 to ${MAX_TOOL_INVOCATIONS} (got ${String(state.policy.maxToolInvocationsPerUnit)})`);
+  }
   if (!Number.isSafeInteger(state.policy.maxTotalActiveMs) || state.policy.maxTotalActiveMs < 1 || state.policy.maxTotalActiveMs > MAX_OPERATION_ACTIVE_MS) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy.maxTotalActiveMs must be a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS} (got ${String(state.policy.maxTotalActiveMs)})`);
   }
@@ -479,6 +484,9 @@ export function validateOperationPolicy(policy: Partial<OperationPolicy>): void 
   }
   if (policy.maxTotalTokens !== undefined && (!Number.isSafeInteger(policy.maxTotalTokens) || policy.maxTotalTokens < 1 || policy.maxTotalTokens > MAX_TOTAL_TOKENS)) {
     throw new InvalidOperationStateError(`(new): policy.maxTotalTokens must be a safe integer from 1 to ${MAX_TOTAL_TOKENS} (got ${String(policy.maxTotalTokens)})`);
+  }
+  if (policy.maxToolInvocationsPerUnit !== undefined && (!Number.isSafeInteger(policy.maxToolInvocationsPerUnit) || policy.maxToolInvocationsPerUnit < 1 || policy.maxToolInvocationsPerUnit > MAX_TOOL_INVOCATIONS)) {
+    throw new InvalidOperationStateError(`(new): policy.maxToolInvocationsPerUnit must be a safe integer from 1 to ${MAX_TOOL_INVOCATIONS} (got ${String(policy.maxToolInvocationsPerUnit)})`);
   }
   if (policy.maxTotalActiveMs !== undefined && (!Number.isSafeInteger(policy.maxTotalActiveMs) || policy.maxTotalActiveMs < 1 || policy.maxTotalActiveMs > MAX_OPERATION_ACTIVE_MS)) {
     throw new InvalidOperationStateError(`(new): policy.maxTotalActiveMs must be a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS} (got ${String(policy.maxTotalActiveMs)})`);

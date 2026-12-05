@@ -48,6 +48,8 @@ export interface UnitRunContext {
   objective: string;
   /** The durable operation this unit belongs to. */
   operationId?: string;
+  /** Persisted operator cap; applies to this unit before any inference or tool dispatch. */
+  maxToolInvocations?: number;
   /** Each dependency's result; `failed` marks one that is BLOCKED on a failed verifier run (failure_debugger units of isolated operations only). */
   dependencies: Array<{ id: string; title: string; summary: string; outcome?: string; verification?: UnitVerificationReceipt; failed?: true }>;
   /** Isolated operations: the commit the operation started from, which a review unit diffs against. */
@@ -712,6 +714,9 @@ export class OperationRunner {
       signal,
       objective: this.state.objective,
       operationId: this.state.id,
+      ...(this.state.policy.maxToolInvocationsPerUnit !== undefined
+        ? { maxToolInvocations: this.state.policy.maxToolInvocationsPerUnit }
+        : {}),
       dependencies: unit.dependsOn.map((id) => {
         const dep = this.scheduler.unit(id);
         // The verifier a dependency ran: its integration receipt (isolated operations) or, where nothing was

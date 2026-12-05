@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, ToolCall, ToolDefinition } from "./types.js";
+import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ToolCall, ToolDefinition } from "./types.js";
 import { LocalLlmClient } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
 import { RustCoreBridge } from "./tools.js";
@@ -2146,6 +2146,29 @@ export class AutonomousAgent {
 
   public getObjective(): ObjectiveLedger | undefined {
     return this.objective;
+  }
+
+  /**
+   * Applies an explicitly persisted operation-level increase to this objective's tool cap. The execution tracker is
+   * retained; if prior dispatch history is missing, widening is refused before the next model or tool dispatch.
+   */
+  public applyOperationToolInvocationCap(limit: number): boolean {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_TOOL_INVOCATIONS) {
+      throw new Error(`Invalid operation tool-dispatch cap: expected an integer from 1 to ${MAX_TOOL_INVOCATIONS}.`);
+    }
+    const ledger = this.objective;
+    if (!ledger || (ledger.continuation.maxToolInvocations ?? 0) >= limit) return false;
+    const fresh = !ledger.execution && this.messages.length === 1;
+    if (!fresh && ledger.execution?.toolInvocationHistoryComplete !== true) {
+      throw new Error("Cannot raise this unit's saved tool-dispatch cap because prior tool history is incomplete.");
+    }
+    ledger.continuation.maxToolInvocations = limit;
+    this.checkpointDurableState("operator raised the operation tool-dispatch cap");
+    const saved = this.stateManager.loadTaskState(this.currentTaskId).objective;
+    if (saved?.continuation.maxToolInvocations !== limit) {
+      throw new Error("The raised tool-dispatch cap was not durably persisted; refusing to continue.");
+    }
+    return true;
   }
 
   /**
