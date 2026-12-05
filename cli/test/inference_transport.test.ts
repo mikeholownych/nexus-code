@@ -820,6 +820,114 @@ test("a process crash after provider response before durable settlement recovers
   });
 });
 
+test("a process crash after a complete SSE response before durable settlement recovers as unknown without replay", { timeout: 30_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-sse-settlement-crash-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const providerResponseMarker = path.join(root, "provider-response-received");
+  const settlementMarker = path.join(root, "settlement-reached");
+  await withServer((_req, res, body) => {
+    fs.writeFileSync(providerResponseMarker, "server accepted streaming request before responding");
+    respondToChatRequest(res, body, "complete SSE response before the crash");
+  }, async (base, seen) => {
+    const workspace = path.join(root, "workspace");
+    const stateDir = path.join(root, "state");
+    const home = path.join(root, "home");
+    fs.mkdirSync(workspace);
+    fs.mkdirSync(home);
+    const store = new OperationStore(workspace, stateDir, home);
+    const state = newOperation(
+      "op-provider-sse-settlement-crash",
+      "Recover a streamed response not durably settled",
+      [{ id: "unit", prompt: "one bounded streaming request" }],
+      [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+      Date.now(),
+      { maxInferenceCalls: 2 },
+    );
+    store.save(state);
+
+    const script = `
+      import fs from "node:fs";
+      import { LocalLlmClient } from "./src/client.js";
+      import { driveOperation, OperationStore } from "./src/core/operation_runner.js";
+      const store = new OperationStore(process.env.TEST_WORKSPACE, process.env.TEST_STATE_DIR, process.env.TEST_HOME);
+      const state = store.load("op-provider-sse-settlement-crash");
+      const originalSave = store.save.bind(store);
+      store.save = (saved) => {
+        if (fs.existsSync(process.env.TEST_PROVIDER_RESPONSE_MARKER) && saved.inferenceCalls === 1 && saved.pendingInferenceCalls?.length === 0) {
+          fs.writeFileSync(process.env.TEST_SETTLEMENT_MARKER, "complete SSE response received; settlement save not yet attempted");
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+        }
+        originalSave(saved);
+      };
+      await driveOperation(state, {
+        store,
+        entry: "existing",
+        executor: { run: async () => {
+          await new LocalLlmClient({ endpoint: process.env.TEST_GATEWAY, model: "m", apiKey: "test-key" })
+            .chatCompletionStream([{ role: "user", content: "request" }], [], () => {});
+          return { kind: "completed", summary: "unexpectedly reached unit completion", outcome: "NOT_REQUIRED" };
+        } },
+      });
+    `;
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        TEST_GATEWAY: base,
+        TEST_WORKSPACE: workspace,
+        TEST_STATE_DIR: stateDir,
+        TEST_HOME: home,
+        TEST_PROVIDER_RESPONSE_MARKER: providerResponseMarker,
+        TEST_SETTLEMENT_MARKER: settlementMarker,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let childOutput = "";
+    child.stdout.on("data", (chunk) => { childOutput += String(chunk); });
+    child.stderr.on("data", (chunk) => { childOutput += String(chunk); });
+    const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    });
+
+    const deadline = Date.now() + 15_000;
+    while (!fs.existsSync(settlementMarker) && child.exitCode === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.existsSync(settlementMarker), `child did not reach the complete SSE response-settlement barrier: ${childOutput}`);
+    assert.equal(fs.existsSync(providerResponseMarker), true, "the test provider observed the streaming request");
+    assert.equal(seen.length, 1, "the provider returned one complete SSE response before the crash");
+    assert.equal(seen[0]?.stream, true, "the request exercised the streaming transport");
+    child.kill("SIGKILL");
+    const exited = await childExit;
+    assert.equal(exited.signal, "SIGKILL");
+
+    const crashedState = store.load(state.id);
+    assert.equal(crashedState.activePid, child.pid, "the durable record names the killed child as its driver");
+    assert.equal(crashedState.status, "RUNNING");
+    assert.deepEqual(crashedState.pendingInferenceCalls, [1], "the pre-crash durable record still identifies the dispatched request");
+    let resumedExecutions = 0;
+    const recovered = await driveOperation(crashedState, {
+      store,
+      entry: "existing",
+      executor: { run: async () => {
+        resumedExecutions++;
+        return { kind: "completed", summary: "must not replay", outcome: "NOT_REQUIRED" };
+      } },
+    });
+    assert.equal(resumedExecutions, 0, "recovery pauses for reconciliation before rerunning the unit");
+    assert.equal(seen.length, 1, "recovery does not send a duplicate provider request");
+    assert.equal(recovered.inferenceOutcomeUnknowns, 1);
+    assert.deepEqual(recovered.pendingInferenceCalls, []);
+    assert.equal(recovered.status, "BLOCKED");
+    assert.match(recovered.pauseReason ?? "", /provider request outcome.*unknown/i);
+  });
+});
+
 test("native non-streaming response settlement preserves the durable persistence error", async () => {
   await withServer((_req, res) => {
     res.end(JSON.stringify({
