@@ -10,6 +10,10 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { InferenceError, LocalLlmClient } from "../src/client.js";
 import { activateInferenceSubmissionAdmissionScope, withInferenceSubmissionAdmissionScope } from "../src/core/inference_admission.js";
+import { newOperation } from "../src/core/operation.js";
+import { OperationRunner } from "../src/core/operation_runner.js";
+import { OperationStore } from "../src/core/operation_runner_persistence.js";
+import { setOperatorProviders } from "../src/providers.js";
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void;
 interface Seen { id?: string; stream: boolean; remotePort?: number }
@@ -308,6 +312,7 @@ describe("inference transport: TLS with a private trust root", { skip: !haveOpen
   let dir = "";
   let server: https.Server;
   let base = "";
+  let receivedHttpRequests = 0;
 
   test("setup: private CA, server certificate for 127.0.0.1, HTTPS SSE server", async () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-tls-"));
@@ -317,6 +322,7 @@ describe("inference transport: TLS with a private trust root", { skip: !haveOpen
     fs.writeFileSync(path.join(dir, "ext.cnf"), "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n");
     o(["x509", "-req", "-in", "srv.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out", "srv.crt", "-days", "2", "-extfile", "ext.cnf"]);
     server = https.createServer({ key: fs.readFileSync(path.join(dir, "srv.key")), cert: fs.readFileSync(path.join(dir, "srv.crt")) }, (req, res) => {
+      receivedHttpRequests++;
       req.resume();
       req.on("end", () => { sseHead(res); res.end(text("over tls") + finish() + "data: [DONE]\n\n"); });
     });
@@ -353,6 +359,82 @@ describe("inference transport: TLS with a private trust root", { skip: !haveOpen
     );
     assert.equal(attempts, 1, "TLS verification failure must not be retried");
     assert.equal(controller.record?.state, "NOT_RECOVERABLE");
+  });
+
+  test("typed TLS NOT_EXECUTED failures do not become durable unknowns in chat, stream, or native dispatch", async (t) => {
+    const resource = {
+      id: "tls-provider",
+      provider: "https://127.0.0.1",
+      endpoint: base,
+      model: "m",
+      capabilities: ["tools"],
+      rank: 0,
+    };
+    const assertNoUnknown = async (id: string, request: () => Promise<unknown>) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-tls-admission-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      const state = newOperation(
+        `op-${id}`,
+        "Classify provider transport outcomes",
+        [{ id: "unit", prompt: "one bounded request" }],
+        [resource],
+        Date.now(),
+        { maxInferenceCalls: 1 },
+      );
+      const runner = new OperationRunner(state, {
+        executor: {
+          run: async () => {
+            await request();
+            return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+          },
+        },
+        persist: (saved) => store.save(saved),
+      });
+      const result = await runner.run();
+      const durable = store.load(state.id);
+      return {
+        id,
+        calls: durable.inferenceCalls,
+        unknowns: durable.inferenceOutcomeUnknowns,
+        pending: durable.pendingInferenceCalls,
+      };
+    };
+
+    const outcomes = [];
+    outcomes.push(await assertNoUnknown("tls-chat", () => client(base).chatCompletion(msgs, [])));
+    outcomes.push(await assertNoUnknown("tls-stream", () => client(base).chatCompletionStream(msgs, [], () => {})));
+
+    const saved = {
+      id: process.env.AWS_ACCESS_KEY_ID,
+      key: process.env.AWS_SECRET_ACCESS_KEY,
+      region: process.env.AWS_REGION,
+    };
+    process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+    process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+    process.env.AWS_REGION = "us-east-1";
+    setOperatorProviders([{ id: "bedrock", label: "Bedrock", protocol: "bedrock-converse", auth: "sigv4", baseUrl: base, usage: "native", methods: [] }]);
+    try {
+      const native = client(base, { provider: "bedrock" });
+      outcomes.push(await assertNoUnknown("tls-native", () => native.chatCompletionStream(msgs, [], () => {})));
+    } finally {
+      setOperatorProviders([]);
+      for (const [key, value] of [["AWS_ACCESS_KEY_ID", saved.id], ["AWS_SECRET_ACCESS_KEY", saved.key], ["AWS_REGION", saved.region]] as const) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+    assert.deepEqual(outcomes, ["tls-chat", "tls-stream", "tls-native"].map((id) => ({
+      id,
+      calls: 1,
+      unknowns: 0,
+      pending: [],
+    })));
+    assert.equal(receivedHttpRequests, 0, "TLS verification rejected each connection before any HTTP request reached the server");
   });
 
   test("the same server succeeds when the root is trusted through NODE_EXTRA_CA_CERTS (how Nexus is deployed)", async () => {
@@ -403,4 +485,47 @@ process.stdout.write(String(m.content));`;
     await new Promise<void>((r) => (server ? server.close(() => r()) : r()));
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
   });
+});
+
+test("a response lost after provider dispatch remains a durable unknown outcome", async (t) => {
+  await withServer(
+    (_req, res) => {
+      sseHead(res);
+      res.write(text("partial response"));
+      res.destroy();
+    },
+    async (base, seen) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-response-loss-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      const state = newOperation(
+        "op-lost-provider-response",
+        "Retain uncertain provider outcome",
+        [{ id: "unit", prompt: "one bounded request" }],
+        [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+        Date.now(),
+        { maxInferenceCalls: 1 },
+      );
+      const runner = new OperationRunner(state, {
+        executor: {
+          run: async () => {
+            await client(base).chatCompletionStream(msgs, [], () => {});
+            return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+          },
+        },
+        persist: (saved) => store.save(saved),
+      });
+      const result = await runner.run();
+      const durable = store.load(state.id);
+      assert.equal(seen.length, 1, "the server accepted the request before losing the response");
+      assert.equal(durable.inferenceCalls, 1, "the request reservation stays charged");
+      assert.equal(durable.inferenceOutcomeUnknowns, 1, "a post-dispatch loss remains unknown");
+      assert.deepEqual(durable.pendingInferenceCalls, []);
+    },
+  );
 });

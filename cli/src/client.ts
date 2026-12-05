@@ -624,6 +624,11 @@ function classifyTransportError(err: any, operatorSignal: AbortSignal | undefine
     : new InferenceError("network_error", "transport", `Inference request failed: ${msg}`, { requestId, transportCause, ...classification });
 }
 
+/** Preserve the charged admission, but use typed transport evidence to avoid a false unknown outcome. */
+function connectFailureAdmissionOutcome(error: InferenceError, dispatchMarked: boolean): "unknown" | "not_dispatched" {
+  return !dispatchMarked || error.execution === "NOT_EXECUTED" ? "not_dispatched" : "unknown";
+}
+
 /** A connection reset or closed this soon after the attempt began, on an endpoint that answered before, is a keep-alive race. */
 const STALE_CONNECTION_WINDOW_MS = 2_000;
 /** A server that idle-closes one pooled connection has usually closed its siblings too: each resend uses one up. */
@@ -1895,6 +1900,7 @@ export class LocalLlmClient {
       let data: any;
       let responseReceived = false;
       let dispatchMarked = false;
+      let connectFailure: InferenceError | undefined;
       try {
         markCurrentInferenceSubmissionDispatched(outputLimit.lease);
         dispatchMarked = true;
@@ -1926,10 +1932,14 @@ export class LocalLlmClient {
         data = await res.json();
       } catch (err: any) {
         watchdog.done();
-        throw classifyTransportError(err, signal, requestId, "connect");
+        connectFailure = classifyTransportError(err, signal, requestId, "connect");
+        throw connectFailure;
       } finally {
         watchdog.done();
-        settleCurrentInferenceSubmission(outputLimit.lease, responseReceived ? "response_received" : dispatchMarked ? "unknown" : "not_dispatched");
+        settleCurrentInferenceSubmission(
+          outputLimit.lease,
+          responseReceived ? "response_received" : connectFailure ? connectFailureAdmissionOutcome(connectFailure, dispatchMarked) : dispatchMarked ? "unknown" : "not_dispatched",
+        );
       }
       const executions = this.pending?.executions;
       this.pending = {
@@ -2105,10 +2115,11 @@ export class LocalLlmClient {
         });
       } catch (err: any) {
         watchdog.done();
-        settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
+        const classified = classifyTransportError(err, signal, requestId, "connect");
+        settleCurrentInferenceSubmission(outputLimit.lease, connectFailureAdmissionOutcome(classified, dispatchMarked));
         // A resend happens only inside fetchResendingStale (stale keep-alive, before any response byte); any other
         // rejection goes to the agent loop.
-        throw classifyTransportError(err, signal, requestId, "connect");
+        throw classified;
       }
 
       if (res.status === 401 && this.reloadAuthToken(url)) {
@@ -2309,8 +2320,9 @@ export class LocalLlmClient {
         });
       } catch (err: any) {
         watchdog.done();
-        settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
-        throw classifyTransportError(err, signal, requestId, "connect");
+        const classified = classifyTransportError(err, signal, requestId, "connect");
+        settleCurrentInferenceSubmission(outputLimit.lease, connectFailureAdmissionOutcome(classified, dispatchMarked));
+        throw classified;
       }
       if (!res.ok || (stream && !res.body)) {
         settleCurrentInferenceSubmission(outputLimit.lease, "response_received");

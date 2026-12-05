@@ -1,0 +1,240 @@
+# Nexus Code v1.3.2: Durable Completion Plan
+
+**Status: ACTIVE IMPLEMENTATION.** The owner explicitly directed that work continue from the landed v1.3.1 release. This does not assert that every optional v1.3.1 qualification row passed. The stable tag `v1.3.1` points to `6d50b1826e1fce620a769dc967908c783e27a1a0`; GitHub release workflow `47450693836` passed and published the signed Linux artifact. The accepted working baseline for this plan is `main` at `30cde8859f6015ed28c01f4e60fe71ce8ecd5066`, including merged post-tag release documentation PR #1151. Post-merge CodeQL and CI workflow `47459560317` both passed on that exact main SHA.
+
+The v1.3.1 release record reports exact-artifact T4 fault injection passing 45/45 with truthful `UNVERIFIED` outcomes and zero false `VERIFIED` claims. T2/T3 task-quality thresholds remain deferred and unqualified by owner decision; they are not a v1.3.1 release blocker and require no paid infrastructure. External E5 checks remain deferred. npm contains v1.3.0 but not v1.3.1: the Dec 5 trusted-publish attempt (`47456824564`) failed with registry E404 after producing the intended package and provenance. The user-provided npm settings screenshot showed that trusted-publisher setup's first-publish deadline had passed; renew that external npm setting before retrying publication. Do not claim npm distribution complete.
+
+This plan continues v1.3.2 work without modifying the v1.3.1 tag or release. Current implementation work is isolated in `codex/v132-durable-execution`; no source changes have yet been made in this worktree.
+
+## Product objective
+
+Make locally run, long-running Nexus Code engineering tasks finish with a reviewable workspace change, independently selected verification, durable recovery state and an explicit terminal result most of the time. Correctness and durable completion take priority over speed. Cloud inference remains supported as an option; no component may require Homelab-AI, paid APIs, or one provider.
+
+The first v1.3.2 qualification must be one bounded task against the Nexus repository using the configured local provider, from exact accepted source through a real diff, independent verifier and review. If a local provider is unavailable or fails, record the boundary and leave the qualification gate open.
+
+## Architecture decisions
+
+1. **Reuse the operation store.** Use `OperationStore`, `DurableStateManager`, operation schemas and existing atomic durable file helpers. Add no second journal/database. Version only a state shape that needs migration.
+2. **Make effect outcomes explicit.** Preserve existing operation-level `RUNNING`/unknown handling. Add finer top-level tool attempt state only if characterization proves the existing boundary cannot distinguish `not dispatched`, `dispatched/outcome unknown`, `completed`, `reconciled` and `safely retryable`. A pending side effect is never automatically replayed without idempotency proof or operator reconciliation.
+3. **Treat provider responses as step results.** A model request is not complete until a validated terminal response is joined to the durable task state. Partial output never becomes a successful assistant message. Retry only according to bounded operation policy and only where request replay is safe; an unknown provider outcome remains visible and charged.
+4. **Persist/read back effective policy before work.** Preserve existing submission, active-time and token-reservation controls. Every harness/live attempt must load the created operation and assert effective policy exactly matches requested limits before it can issue the first request. Admission reservations remain labeled estimates; provider-reported usage remains a separate metric.
+5. **Keep objectives and schedulers distinct.** Retain `/goal`, `/loop`, `/batch` purpose and state machines. Restart never auto-resumes uncertain work. A durable active goal does not itself authorize another run.
+6. **Keep provider-neutral adapters.** Preserve provider/model identity, cancellation, terminal reason, usage (when reported) and typed transport errors through the existing client/protocol seam. Add conformance tests to supported protocols rather than claiming universal support or requiring a provider-specific Nexus fork.
+7. **Extend existing evaluation, do not self-promote.** Reuse PA-3, HIR and CERI evidence practices. Retrospectives may propose a regression test or code change; only normal review and release checks can adopt it. No autonomous policy rewrite or self-approval.
+8. **Document durability scope.** State precisely whether a checkpoint survives process termination, OS/host restart or hardware/power loss. Existing file sync and directory sync are local filesystem guarantees; do not claim universal storage durability or exactly-once external side effects.
+
+## DeepSeek Harness comparison (reviewed 2026-12-05)
+
+Reviewed `deepseek-ai/deepseek-harness` `master` at `841f76d3c51966375ebed9b25512ebce4ac02079`. The project labels itself developer-preview software with breaking changes (`README.md:11-13`) and says it has not undergone a security audit (`SAFETY.md:7`); its mechanisms are reference evidence, not a reliability or security certification.
+
+| Reference behavior and evidence at pinned SHA | Nexus equivalent / observed gap | Decision | Priority and acceptance evidence |
+|---|---|---|---|
+| Persistence defines `flush` as the durability barrier; readers reject torn tails, and append visibility is distinguished from cross-process materialization (`docs/subsystems/persistence.md:393-397`; JSONL provider under `packages/session/session-persistence-jsonl/`). | Nexus uses `OperationStore`, `DurableStateManager`, and atomic durable files. Existing operation admission persists before dispatch. Do not claim filesystem sync covers host or power loss without evidence. | **Adapt:** preserve current stores and clarify each durability boundary; no new event-log framework. | P1. Fault-inject store failures before dispatch and settlement; restart a process and verify acknowledged state, pending unknown effects, and truthful recovery. |
+| Provider retry occurs at a durable agent-step boundary; a failed attempt has no surface assistant message or tool effect until a complete response is accepted (`docs/agent-lifecycle.md:84-86`; `docs/subsystems/llm-streaming.md:304,308`; `packages/llm/llm-retry/`). | Nexus has `ProviderRecoveryController` and `LocalLlmClient`, but the current non-streaming, streaming and native connect-error catches settle a request as `unknown` whenever dispatch was marked, even if typed transport evidence says `NOT_EXECUTED` (`cli/src/client.ts:1932,2108,2312`; `cli/src/core/provider_recovery.ts:138-144`). | **Adopt semantics, adapt implementation:** settle from the same typed failure contract; never replay partial streams as raw retries. | P1. Regression tests prove TLS/DNS/connect-never-completed outcomes are not charged as unknown in all three request paths, while post-dispatch response loss remains unknown and is never silently replayed. |
+| Goal state is separate from continuation; resume and fork disarm continuation until explicit human resume, a durability flush precedes the next round, and abnormal provider/persistence failures do not auto-retry (`packages/goal/goal-round-driver/README.md:55-57,73,129`; `tests/goal-round-driver.spec.ts`). | Nexus has distinct `/goal`, `/loop` and `/batch` flows, operation recovery and explicit pause/resume. No one-goal-per-session behavior is assumed. | **Adapt:** test Nexus transitions and preserve each command's purpose; do not copy the plugin or its session rule. | P1. Restart, fork, cancellation, pause, blocked and exhausted-budget tests must show no continuation without explicit authorization. |
+| Provider-neutral LLM contract preserves terminal and error states; docs/testing distinguish deterministic fixtures from provider-run evidence (`packages/llm/README.md:12`; `docs/subsystems/llm-streaming.md:304`; `docs/testing.md`). | Nexus already normalizes provider protocols through `LocalLlmClient`, wire adapters and typed `InferenceError`; current integration must be tested across supported adapters. | **Adapt:** keep the existing seam, add conformance cases only where current contracts are not covered. | P1. Local protocol conformance covers success, partial stream, cancellation and transport errors; an end-to-end local-provider run remains separate from unit results. |
+| The reference's goal/retry/session packages are modular plugins and its docs describe the project as preview software. | Nexus is a coupled TypeScript/Rust application with existing persistence, recovery and evaluation subsystems. | **Reject wholesale architecture transfer:** no plugin rewrite, second persistence layer, or claim borrowed behavior makes Nexus production-ready. | No package/framework addition. Acceptance is a Nexus test or observed end-to-end result, not similarity to reference code. |
+
+The direct implementation work from this comparison is the settlement inconsistency in V132-02. The remaining rows constrain design and acceptance; they do not authorize broad rewrites.
+
+## Work packages and dependencies
+
+### V132-01 — Baseline refresh and boundary characterization
+
+**Priority:** P1; **complexity:** medium; **dependency:** v1.3.1 accepted and landed.
+
+**Status:** IN PROGRESS. Baseline refresh is complete at `main` `30cde8859`; the v1.3.1 release record at `docs/releases/v1.3.1-READINESS.md` says released with qualification limits and npm publication pending. Current characterization confirms the same provider settlement mismatch in the non-streaming, streaming and native dispatch paths. The full entry-point and checkpoint map in steps 2–3 remains outstanding.
+
+**Gap/evidence:** The existing operation admission and unknown-outcome controls are strong, but prior PA-3 attempts include invalid budget setup, provider stream loss, core RPC failure, phase ownership and verifier-binding failure. We need a current baseline and a reproducible boundary map before changing implementation.
+
+**Reuse/integration:** `docs/releases/v1.3.1-READINESS.md`, PA-3 acceptance records, `OperationStore`, provider recovery, existing `p10_*_recovery` and workflow tests.
+
+**Steps:**
+
+1. Refresh accepted base SHA, CI state, branch/release record and any changed PA-3 attempts.
+2. Enumerate every operation-entry path (`/goal`, `/loop`, `/batch`, direct operation) and effective policy source.
+3. Trace objective/policy save, request reserve, dispatch marker, provider settlement, response checkpoint, tool-call checkpoint, tool result, verification receipt, reviewer receipt and terminal status.
+4. Run deterministic characterization at each boundary and record source SHA; do not issue local-provider inference during characterization.
+5. Keep gaps confirmed, suspected or not tested separately.
+
+**Acceptance:** Every boundary has an implementation location, test location and stated crash semantics. The created operation record read back by the harness exactly matches requested submission, active-time and token caps before any model dispatch. Any mismatch aborts with zero provider requests.
+
+**Rollback:** Documentation/test-only; revert the plan branch without touching v1.3.1.
+
+### V132-02 — Durable request settlement and bounded retry
+
+**Priority:** P1; **complexity:** medium/high; **dependency:** V132-01.
+
+**Status:** PARTIAL. **Gap/evidence:** At baseline `30cde8859`, `classifyTransportFailure()` returns `NOT_EXECUTED` for TLS verification, DNS and connect-never-completed failures (`cli/src/core/provider_recovery.ts:138-144`). However, the three `LocalLlmClient` connect catches settled from `dispatchMarked` before applying that typed result (`cli/src/client.ts:1932,2108,2312` at baseline). A real HTTPS fault-injection test reproduced all three paths through `OperationRunner` and `OperationStore`: each durable record had one charged submission, no pending call, and an incorrect unknown count of one. A second test proved that a server-accepted request whose stream response is lost correctly remains unknown. The focused fix settles from the classified error without refunding the admission. On branch `codex/v132-durable-execution` at baseline `30cde8859`, tests now pass for TLS unknown classification and post-dispatch response loss; broader recovery boundaries remain incomplete.
+
+**Reuse/integration:** `OperationRunner` admission callbacks, `LocalLlmClient`, provider recovery controller, task-state persistence, existing request/receipt records and `p10_provider_crash_recovery.test.ts`. Do not add an independent retry subsystem.
+
+**Steps:**
+
+1. Add a minimal sanitized attempt record or extend existing state only if V132-01 finds a missing durable join. Record operation, unit, attempt ordinal, opaque request ID, provider/model identity, dispatch state, finish/error class and usage provenance; never store credentials or full prompt content in the record.
+2. Persist dispatch intent immediately before network dispatch. On fetch rejection, classify first, then settle the admission outcome from that same typed result: `NOT_EXECUTED` is a known no-send outcome; `UNKNOWN` remains unknown. Keep conservative submission/token reservations charged unless a separate, explicit budget policy proves a refund is safe.
+3. Ensure a terminal response is durably attached to the step before a later model request is allowed.
+4. Keep unknown outcomes charged; no automatic retry after partial bytes unless the adapter contract proves the provider rejected execution before generation.
+5. Ensure retry count/backoff is finite and shares the persisted operation submission cap across nested/resumed work.
+6. Inject state-save failure before intent and before result settlement; both must stop safely and produce truthful user-facing status.
+
+**Tests/fault injection:** Kill child process before dispatch, after dispatch, mid-stream, after finish frame, after settlement before task save; inject TLS validation failure, DNS/connect-never-completed failure, network timeout, malformed event, cancellation and persistence failure; restart and inspect operation/task files. Exercise the non-streaming, streaming and native request paths. With a loopback HTTPS server and private test CA, assert each path receives zero HTTP requests, surfaces `NOT_EXECUTED`, and does not count an unknown outcome. Separately drop a response after accepting the HTTP request and assert each applicable path remains unknown. Verify no false success or silent replay.
+
+**Completed in this slice:** A durable-store integration regression covers TLS `NOT_EXECUTED` across non-streaming, streaming and Bedrock native dispatch, plus response loss after server receipt. On 2026-12-05, `node --import tsx --test test/inference_transport.test.ts` passed 21/21; `node --import tsx --test test/p10_operation_inference_budget.test.ts` passed 7/7; `npm run build` passed in `cli/`. Post-merge v1.3.1 CI and CodeQL also passed on `30cde8859f6015ed28c01f4e60fe71ce8ecd5066`. The broader process-death, DNS, timeout, cancellation, malformed-event and persistence-failure matrix remains untested in this slice.
+
+**Acceptance:** Each attempt is exactly one of not-dispatched, dispatched/unknown, response-received-unsettled, settled-success, settled-failure, or safely-retryable with documented proof. Across non-streaming, streaming and native request paths, a transport classification of `NOT_EXECUTED` cannot increment the operation's unknown-outcome counter; genuinely uncertain post-dispatch failures still do. Submission/token reservations remain within the documented budget semantics. No resume submits beyond persisted caps. No incomplete response is accepted as success. Durable evidence joins request to operation and outcome.
+
+**Rollback:** Preserve old reader compatibility; additive versioned optional fields with migration tests; downgrade must refuse newer schema without overwriting it.
+
+### V132-03 — Side-effect intent and reconciliation
+
+**Priority:** P1; **complexity:** high; **dependency:** V132-01; coordinate with V132-02 state representation.
+
+**Gap/evidence:** Release source now has tested fail-closed behavior at selected tool boundaries. `cli/src/core/spine.ts:652-708` converts timeout/cancellation/`outcomeUnknown` into an `UNKNOWN` execution receipt and treats possible workspace mutation as a candidate change. `cli/test/p10_operation_journal_fail_closed.test.ts` verifies a mutating call is not dispatched when its start journal cannot be written, and that when `write_file` takes effect but the end journal fails, the receipt and recovered task remain `outcome_unknown`. `cli/test/p10_tool_deadline.test.ts` verifies fallback-worker timeout/cancellation returns unknown and terminates the process group; shutdown waits for cleanup. These tests cover important local-file and subprocess cases, but not every top-level side-effect family, RPC loss, host restart, or external/MCP ambiguity. The user-facing status must distinguish “not run” from unknown external result.
+
+**Reuse/integration:** `spine.ts` execution receipts, `DurableStateManager.recordOperationStart/recordOperationEnd`, operation recovery decisions, existing `p10_operation_journal_fail_closed.test.ts`, `p10_tool_deadline.test.ts`, idempotency metadata where available, timeout/cancellation contracts, and worktree candidate records. Extend these seams and tests first; add no parallel journal. Do not promise exactly-once execution.
+
+**Steps:**
+
+1. Characterize one idempotent read, one workspace mutation, one subprocess and one external/MCP-style call.
+2. If current per-unit unknown state is sufficient to prevent replay and permit useful reconciliation, add characterization tests only.
+3. If insufficient, add a bounded top-level intent/result record in existing task/operation state; include invocation ID, tool/capability, safe argument digest, idempotency/reconciliation capability, dispatch time and outcome class. Avoid copying sensitive argument bodies into evidence.
+4. Persist intent before entering the side-effect body; persist result before admitting the next inference request.
+5. On restart, unmatched intent becomes `UNKNOWN`; only idempotent calls or explicit operator reconciliation can proceed. Preserve `LoopOrchestrator`'s existing `UNKNOWN_EFFECT` guard.
+
+**Tests/fault injection:** Kill process immediately before tool body, after effect but before receipt, and after receipt; simulate cancellation during tool RPC; simulate lost acknowledgement; verify no unsafe auto-replay, record integrity and readable operator explanation.
+
+**Acceptance:** For each selected tool family, restart yields either not-dispatched, completed with receipt, or explicit unknown. No test observes a duplicate non-idempotent effect after automatic recovery. Reconciliation requires evidence or explicit operator confirmation.
+
+**Rollback:** Additive state migration; old records remain readable; feature remains fail-closed if new record cannot be saved.
+
+### V132-04 — Provider-neutral stream conformance
+
+**Priority:** P1; **complexity:** medium; **dependency:** V132-02.
+
+**Gap/evidence:** Release-head development pilots on 2026-12-02 reached the local gateway but ended with incomplete SSE responses and HTTP 408 `request body read timeout`; no request-correlated gateway evidence establishes the cause. A TLS-only check on the agent host also reproduced `UNABLE_TO_VERIFY_LEAF_SIGNATURE` with no startup CA and a verified handshake with the configured CA supplied through `NODE_EXTRA_CA_CERTS`. The Linux/source launchers export this value before Node starts, but the npm `bin` points directly to `dist/index.js`; the test suite only proves explicitly passing the CA in a spawned child environment, not the installed npm launch path.
+
+**Reuse/integration:** Existing `WireProtocol`, `ResolvedConnection`, `LocalLlmClient`, parser modules, `provider_wire_matrix`, `provider_robustness`, `stream_stall` and `provider_recovery` tests.
+
+**Steps:**
+
+1. Build a protocol conformance table for each supported stream adapter: identity, finish reason, usage provenance, transport failure, partial bytes, malformed event, cancellation and timeout.
+2. Add only missing cases to existing matrix; use local loopback fixtures for deterministic failure cases and keep adapter implementation real.
+3. Add a request-correlated fixture that can pause reads, close mid-event, send an invalid terminal sequence, and acknowledge cancellation.
+4. Exercise private-CA trust through each shipped entry point. Reuse the existing safe pre-Node export behavior in `harness.sh` and the Linux package; for npm, either provide an equivalent shell launcher or state the shell environment requirement clearly. Test the installed command, not only a direct `LocalLlmClient` child with a hand-constructed environment. Never disable certificate verification.
+5. Preserve routing/authentication/retry inside the existing provider configuration/client boundary; do not add provider-specific orchestration branches.
+
+**Acceptance:** Every officially supported stream protocol passes the same minimum conformance contract, with explicitly unsupported capability reported as such. Incomplete streams classify as incomplete/unknown, never a completed assistant result. The installed npm command passes a local HTTPS fixture signed by the configured private CA through its documented setup path; the same test without that CA fails verification before an HTTP request. At least one local-provider real run is recorded in V132-05; fixture-only results cannot satisfy it.
+
+**Rollback:** Protocol additions are isolated; keep existing error enum and add compatible variants only with versioned serialization handling.
+
+### V132-05 — Local-provider end-to-end coding task and evaluation record
+
+**Priority:** P1; **complexity:** medium; **dependencies:** V132-01 through V132-04.
+
+**Gap/evidence:** Prior bounded local inference attempts ended blocked before the full verifier/review/acceptance chain. A prior successful artifact and `run_tests` receipt did not constitute the dedicated durable verifier receipt or reviewer acceptance. The merged v1.3.1 evidence records a TLS trust failure from a direct `node --import tsx` invocation without confirmed process-start CA configuration; a TLS-only probe later succeeded when Node started with the configured CA. A separate 2026-12-02 public-fixture pilot passed TLS setup but ended `NOT_ESTABLISHED` after incomplete SSE responses and HTTP 408 `request body read timeout` responses. Preserve both attempts as distinct boundary results, not as proof of gateway outage or successful task completion. Use the supported Nexus launcher and its documented custom-CA path for qualification. Some temporary attempt artifacts were later unavailable.
+
+**Reuse/integration:** Existing PA-3 fixture methodology, provider configuration, operation budgets, worktree isolation, deterministic verifier selection, independent review unit and sanitized release evidence. No paid service and no live user workspace.
+
+**Steps:**
+
+1. Select a small Nexus repository change with an existing baseline verifier and objective-visible acceptance conditions; do not write the verifier during the agent run.
+2. Use disposable workspace/worktree and isolated HOME; capture exact accepted source SHA, runtime, local provider/model label, operation ID and effective limits. Start through the supported Nexus entry point and validate the configured trust source before the first request (`nexus doctor` for a custom CA). Never disable TLS verification.
+3. Execute through the normal user-facing `/goal` or CLI path with finite persisted submissions, estimated token reservation and active time.
+4. Force one restart or controlled interruption at a declared durable boundary; resume only through explicit operator action and record manual intervention.
+5. Require actual diff, baseline verifier receipt bound to the post-change candidate, independent review receipt and durable terminal status.
+6. Independently re-read/hash the workspace artifact and verifier inputs after the operation, outside model-authored summary.
+7. Store sanitized logs/state extracts and artifact digests under `docs/evidence/v1.3.2/`; redact credentials, raw prompts and irrelevant user data.
+8. Repeat the task class enough times to report a numerator/denominator only if practical; otherwise report a single observed outcome and no reliability percentage.
+
+**Acceptance:** One local-provider run reaches a reviewable accepted state with non-empty diff, independently executed passing verifier, review receipt after verification, and exact candidate/source/evidence identity. Restart recovery does not repeat any uncertain non-idempotent side effect. Record failures, blocked outcomes, interventions and timeouts as outcomes, not exclusions.
+
+**Rollback:** Evaluation-only. Preserve failed run records; do not rewrite or delete them to turn a failure into a pass.
+
+### V132-06 — Evidence-driven retrospective loop
+
+**Priority:** P2; **complexity:** low/medium; **dependency:** V132-05.
+
+**Gap/evidence:** Existing HIR/CERI facilities already support bounded review/proposal work. The requirement is to preserve governance while linking failures to regressions.
+
+**Reuse/integration:** HIR report/library and CERI regression record; normal PR and CI gates. No new engine unless characterization demonstrates no existing record type can hold sanitized run linkage.
+
+**Steps:** For each classified failure or recovery, retain a sanitized run record; create one proposed regression case; run it against accepted baseline and candidate; attach the comparison and exact commands; submit changes through the normal review and release process.
+
+**Acceptance:** Retrospective output is a proposal linked to source run ID and regression evidence. It cannot change runtime policy, modify tests automatically on the release branch, or approve itself. Every adopted change passes normal tests/review/gates.
+
+**Rollback:** Revert the proposal artifact; preserve underlying run evidence.
+
+## Public-repository comparison dispositions (2026-12-04)
+
+The broader public-repository review and its original comparison table were prepared against an older RC baseline. Treat that review as historical context only; this plan's current implementation baseline is `main` at `30cde8859f6015ed28c01f4e60fe71ce8ecd5066`. The DeepSeek comparison above is pinned independently to its exact master SHA and is the current reference analysis for this commission.
+
+Citation-quality note: the historical review contains inconsistent revision-specific line references. They are not relied on for the current finding below; implementation facts here cite the current source paths and are rechecked at the current baseline.
+
+Decision-gate result: **the plan is active, and product implementation may proceed.** V132-01 is being refreshed against the landed baseline; its full entry-point and checkpoint map remains outstanding. Source inspection at `30cde8859` confirmed V132-02's settlement gap in all three request paths; the focused fix and regression are implemented in the isolated worktree. Dependencies were installed there, and the focused transport (21/21), budget (7/7), and TypeScript build checks passed on 2026-12-05. These checks do not complete V132-01 or V132-02's broader acceptance matrix.
+
+| Finding | Disposition | Status | Dependency/order |
+|---|---|---|---|
+| A. Bounded model-visible tool output (`git_diff`/`list_dir`/`file_tree` uncapped) | Add to v1.3.2 scope (new V132-07) | Planned (not implemented) | After V132-01; independent of V132-02/03 |
+| B. Optional repository structure map | Add as a gated experiment / decision gate | Gated (after A) | After V132-07 |
+| C. Event-log redesign | Defer pending specific evidence | Deferred | Reopen only on demonstrated acknowledged-state loss |
+| D. Cross-process approval persistence | Defer pending specific evidence | Deferred | Reopen only on a workflow failure + design preserving reapproval |
+| E. Transcript push / LangGraph stack / recursive LLM summarization / duplicate usage / SWE-bench assumptions | Reject | Rejected | — |
+
+### V132-07 — Bounded model-visible tool output (Finding A)
+
+**Priority:** P1; **complexity:** medium; **dependency:** V132-01. **Status:** PLANNED (not implemented in this pass).
+
+**Gap/evidence (reproduced at `d6ba4748e`):** `run_command` is capped at 32,000 bytes/stream (`core/src/runner.rs` `MAX_OUTPUT_CHARS`) and `read_file` at 8 MiB (`core/src/file_ops.rs` `MAX_READ_BYTES`), but `git_diff` (`core/src/git_ops.rs`, `GitDiffResult.diff`) and `list_dir`/`file_tree` (`core/src/search.rs`, `ListDirResult.entries` / `FileTreeResult.tree`) have **no output-size cap** (grep for `TRUNCATED|MAX_OUTPUT|MAX_DIFF|MAX_ENTRIES|MAX_TREE` returns 0). All three are in `READ_ONLY_TOOLS` (`cli/src/core/agent_support.ts`), so the parallel read-only batch appends them without folding, and the sequential path folds only `run_command`/`run_tests` (`cli/src/core/run_turn.ts`, `foldVoluminousOutput(finalContent)`). One large `git_diff`/tree can consume the context window, force compaction and evict earlier evidence — a durable-completion/evidence-quality harm, not mere token reduction.
+
+**Steps:**
+1. Add a hard bound on the model-visible result for `git_diff`, `list_dir`, `file_tree`, applied as close to production as practical (stream / stop-accumulating, not allocate-then-truncate), with explicit truncation metadata (e.g. `truncated`, `omitted_*`) and next-step guidance (page/limit, narrow the path).
+2. Identical behavior on the sequential and parallel read-only paths.
+3. Do **not** persist raw output by default. Durable spill/reference is out of scope until a security/lifecycle review defines redaction, access control, integrity/reference binding, retention and cleanup.
+
+**Acceptance:** each affected tool's model-visible result is bounded by a fixed cap; truncation metadata is present and accurate; sequential and parallel paths agree; no task-correctness loss, no increase in false completion claims, no evidence-reference mismatch, no redaction bypass, bounded memory/context. Token reduction is secondary.
+**Failure criteria:** any existing core/TS test breaks; any path can return unbounded output; metadata absent/incorrect; any redaction bypass.
+**Non-goals:** durable spill storage; changing the `run_command`/`read_file` caps; redesigning retrieval or `context_inventory`.
+**Rollback:** additive result fields; old readers ignore them; revert the core change without touching v1.3.1.
+
+### B — Optional repository structure map (gated experiment)
+
+`context_inventory` (`cli/src/core/context_inventory.ts`) is content-free provenance, not a ranked structural map; the distinction is confirmed in source. A Nexus-native, optional structure map (no Aider code, no framework lock-in) may be evaluated **only after V132-07**, comparing artifact correctness on representative large-repo tasks across a constrained local model and a stronger model, with small-repo non-regression. Token count/speed are secondary; reject it if it does not improve correctness, evidence quality or reliable completion. It must handle deterministic output, unsupported-language fallback, stale-index/cache invalidation and workspace trust. **Status:** gated; not scheduled ahead of V132-07.
+
+### C — Event-log redesign (deferred)
+
+Nexus already has durable task state, operation recovery, checkpoints, receipts and hash-chained audit (`DurableStateManager`, `recoverTaskState`, `CheckpointManager`, `ValidationReceipt`, `hash_chain`). No acknowledged state is shown lost, ambiguously replayed or unrecoverable. **Reopen threshold:** a reproduced case where acknowledged state is lost, ambiguously replayed, or cannot be recovered by existing mechanisms. **Status:** deferred.
+
+### D — Cross-process approval persistence (deferred)
+
+Current behavior: socket-reconnect re-sends `pendingApproval` (`cli/src/sidecar.ts`); process resume clears approvals and headless decisions use a content-bound `--answer` (`cli/src/core/needs_input.ts`). This is a workflow/UX decision, not a safety gap. **Reopen only if** a specific user workflow failure justifies it **and** the design preserves explicit reapproval, exact operation binding, workspace/state binding, expiry, fail-closed behavior and no grant-scope widening. **Status:** deferred.
+
+### E — Explicit non-adoptions (rejected)
+
+- Do not push full agent transcripts to Git or another remote as a provenance mechanism (privacy).
+- Do not adopt the Deep Agents LangChain/LangGraph middleware stack (framework lock-in); consider only separable ideas that solve a verified Nexus gap.
+- Do not replace deterministic compaction with recursive LLM summarization (Aider).
+- Do not duplicate provider-reported usage, context-limit resolution or v1.3.1 content-free context provenance (already implemented).
+- Do not transfer SWE-bench/container assumptions that do not fit Nexus's provider-neutral local/cloud execution model.
+
+The reference comparison and V132-07 remain separate from the V132-02 provider-settlement fix; they do not justify a parallel persistence system or framework migration.
+
+## Dependency order
+
+`v1.3.1 accepted + exact base refresh` → V132-01 characterization → V132-02 durable request settlement and V132-03 side-effect reconciliation (coordinate schema) → V132-04 provider conformance → V132-05 local end-to-end task → V132-06 retrospective adoption.
+
+The no-cost local inference run is a qualification gate for V132-05, not a reason to substitute a mock. If unavailable, stop that gate and report the exact endpoint/runtime boundary. Cloud inference may be an optional comparison but cannot replace local qualification.
+
+## Risks and release limits
+
+- Additive durable state may affect task-state schema migration and old CLI downgrade behavior; migration/refusal tests are required before any schema change.
+- Provider request IDs may be absent or rewritten by an endpoint; use an opaque Nexus request ID and explicitly mark provider IDs missing rather than inventing a join.
+- Inference token reservations are conservative estimates, not exact spend. Do not label them actual usage.
+- Tool effects across non-idempotent external systems cannot be guaranteed exactly once without provider idempotency or reconciliation support.
+- Local gateway counters without request IDs are aggregate observations; they cannot establish a specific request failure.
+- A passing local run does not qualify every provider, host, workload class or supported OS.
+- Single-maintainer review is the operating model. Required automated gates, exact evidence and owner approval remain; lack of a second reviewer is not a release blocker.
+
+## Completion gate
+
+The implementation work packages are complete only when V132-01..06 applicable acceptance criteria are evidenced and all run outcomes are retained. The v1.3.2 local-provider qualification and release claim are complete only after the required real local-provider end-to-end cell passes with exact-candidate evidence, independent verification and review. If local inference is unavailable or fails, record the exact boundary and keep qualification open; do not waive the cell or substitute a mock or cloud provider. Exact-candidate CI, implementation tests, live-provider qualification, independent verification, review and release readiness remain separate results.
