@@ -82,6 +82,37 @@ const callIds = (agent: AutonomousAgent, pred: (name: string, args: any) => bool
   agent.getMessages().flatMap((m: any) => (m.role === "assistant" ? m.tool_calls ?? [] : [])).filter((c: any) => pred(c.function.name, typeof c.function.arguments === "string" ? JSON.parse(c.function.arguments) : c.function.arguments)).map((c: any) => c.id);
 
 describe("regression fixture NONPROGRESS-20261101-DOCTOR", () => {
+  test("bounded read-tool truncation metadata survives sequential and parallel dispatch", async () => {
+    const outputs: Record<string, string> = {
+      file_tree: JSON.stringify({ root: ".", total_directories: 0, total_files: 1_000, tree: "partial tree", truncated: true, omitted_entries: 400 }),
+      git_diff: JSON.stringify({ staged: false, diff: "partial diff", files_changed: 3, truncated: true, omitted_bytes: 8_192 }),
+    };
+    const executePlan = async (plan: Call[][]) => {
+      const repo = makeRepo({ "a.txt": "fixture\n" });
+      const gw = await startGateway((n) => n <= plan.length ? tools(plan[n - 1]) : text("Done."));
+      const agent = quiet(new AutonomousAgent(cfg(gw.url, repo)));
+      (agent as any).bridge.executeTool = async (name: string) => ({ success: true, output: outputs[name] ?? "unexpected tool" });
+      try {
+        const result = await agent.runTurn("Inspect the bounded directory and diff results.");
+        assert.equal(result.execution, "COMPLETED", JSON.stringify(result));
+        return new Map(toolMessages(agent).map((message) => [message.name, String(message.content)]));
+      } finally {
+        agent.shutdown();
+        await gw.close();
+        fs.rmSync(repo, { recursive: true, force: true });
+      }
+    };
+
+    const fileTree = { name: "file_tree", args: { path: ".", max_depth: 4 } };
+    const gitDiff = { name: "git_diff", args: { staged: false } };
+    const sequential = await executePlan([[fileTree], [gitDiff]]);
+    const parallel = await executePlan([[fileTree, gitDiff]]);
+    for (const [name, expected] of Object.entries(outputs)) {
+      assert.equal(sequential.get(name), expected, `sequential ${name} result remains intact`);
+      assert.equal(parallel.get(name), expected, `parallel ${name} result remains intact`);
+    }
+  });
+
   test("the incident's tool-call sequence escalates to constrained recovery, refuses the repeats before they run, and stops boundedly", { timeout: 120_000 }, async () => {
     const files = Object.fromEntries(Object.entries(fixture.files as Record<string, { lines: number; prefix: string }>).map(([p, f]) => [p, lines(f.prefix, f.lines)]));
     const repo = makeRepo(files);
