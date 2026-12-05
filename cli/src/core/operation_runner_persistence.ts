@@ -2,9 +2,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { credentialStorageHome } from "../client.js";
 import { AccountIdentityError, createOperationAccountIdentity, isLegacyCredentialFingerprint, type OperationAccountIdentity } from "./account_identity.js";
-import type { DurableOperationState } from "./operation.js";
+import type { DurableOperationState, QualityChangeRecord } from "./operation.js";
 import { CURRENT_OPERATION_SCHEMA_VERSION, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
 import { writePrivateFile } from "./durable_file.js";
 import { CURRENT_STATE_SCHEMA_VERSION, DurableStateManager, type DurableTaskState, UnsupportedSchemaVersionError } from "./state.js";
@@ -25,6 +26,22 @@ const LIFECYCLE: Record<DurableOperationState["status"], DurableTaskState["statu
   COMPLETE: "completed",
   CANCELLED: "interrupted",
 };
+
+export type QualityChangeEvidenceAppend = {
+  checkRuns?: QualityChangeRecord["checkRuns"];
+  reviewRuns?: QualityChangeRecord["reviewRuns"];
+  findingDispositions?: QualityChangeRecord["findingDispositions"];
+  deliveryAttempts?: QualityChangeRecord["deliveryAttempts"];
+};
+
+function qualityAppendIdentity(kind: keyof QualityChangeEvidenceAppend, value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${kind} evidence item.`);
+  const record = value as Record<string, unknown>;
+  const id = kind === "findingDispositions" ? record.dispositionId
+    : kind === "deliveryAttempts" ? record.attemptId : record.runId;
+  if (typeof id !== "string" || !id) throw new Error(`Invalid ${kind} evidence identity.`);
+  return id;
+}
 
 /** Operations are durable tasks: the same atomic, workspace-bound task store that turn recovery uses. */
 export class OperationStore {
@@ -89,6 +106,75 @@ export class OperationStore {
       operation: op,
     };
     this.manager.saveTaskState(state, [this.workspace]);
+  }
+
+  /**
+   * Create one per-change quality record under the operation lock. Repeating the same write is safe; reusing a
+   * change ID for different evidence fails closed. The operation file remains a snapshot, not a tamper-evident log.
+   */
+  createQualityChange(operationId: string, record: QualityChangeRecord): QualityChangeRecord {
+    const release = this.acquire(operationId);
+    try {
+      const operation = this.load(operationId);
+      const existing = operation.qualityChanges.find((candidate) => candidate.binding.changeId === record.binding.changeId);
+      if (existing) {
+        if (!isDeepStrictEqual(existing, record)) throw new Error(`Quality change '${record.binding.changeId}' already exists with different evidence.`);
+        return existing;
+      }
+      operation.qualityChanges.push(record);
+      this.save(operation);
+      const persisted = this.load(operationId).qualityChanges.find((candidate) => candidate.binding.changeId === record.binding.changeId);
+      if (!persisted || !isDeepStrictEqual(persisted, record)) throw new Error(`Quality change '${record.binding.changeId}' did not persist exactly.`);
+      return persisted;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Append evidence without allowing an existing item or binding to be rewritten. Exact retries are idempotent,
+   * while an identity collision with different content is rejected. The operation lock coordinates this API with
+   * execution paths that hold the same lock; direct callers of `save()` and external edits remain outside this
+   * guarantee, and the underlying operation file is still a rewriteable snapshot.
+   */
+  appendQualityChangeEvidence(operationId: string, changeId: string, additions: QualityChangeEvidenceAppend): QualityChangeRecord {
+    const release = this.acquire(operationId);
+    try {
+      const operation = this.load(operationId);
+      const change = operation.qualityChanges.find((candidate) => candidate.binding.changeId === changeId);
+      if (!change) throw new Error(`Quality change '${changeId}' does not exist.`);
+      const keys = ["checkRuns", "reviewRuns", "findingDispositions", "deliveryAttempts"] as const;
+      if (!keys.some((key) => (additions[key]?.length ?? 0) > 0)) throw new Error("At least one quality evidence item is required.");
+
+      let changed = false;
+      for (const key of keys) {
+        const current = change[key] as unknown[];
+        for (const item of additions[key] ?? []) {
+          const id = qualityAppendIdentity(key, item);
+          const sameKind = current.find((candidate) => qualityAppendIdentity(key, candidate) === id);
+          const otherRun = key === "checkRuns"
+            ? change.reviewRuns.find((candidate) => candidate.runId === id)
+            : key === "reviewRuns" ? change.checkRuns.find((candidate) => candidate.runId === id) : undefined;
+          const existing = sameKind ?? otherRun;
+          if (existing) {
+            if (!isDeepStrictEqual(existing, item)) throw new Error(`Quality evidence identity '${id}' already exists with different content.`);
+            continue;
+          }
+          current.push(item);
+          changed = true;
+        }
+      }
+      if (!changed) return change;
+      this.save(operation);
+      const persisted = this.load(operationId).qualityChanges.find((candidate) => candidate.binding.changeId === changeId);
+      if (!persisted || keys.some((key) => (additions[key] ?? []).some((item) => {
+        const id = qualityAppendIdentity(key, item);
+        return !(persisted[key] as unknown[]).some((candidate) => qualityAppendIdentity(key, candidate) === id && isDeepStrictEqual(candidate, item));
+      }))) throw new Error(`Quality evidence append for '${changeId}' did not persist exactly.`);
+      return persisted;
+    } finally {
+      release();
+    }
   }
 
   load(id: string): DurableOperationState {

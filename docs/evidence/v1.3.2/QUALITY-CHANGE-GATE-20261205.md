@@ -1,12 +1,16 @@
 # V132-09 derived quality gate evaluator
 
-**Status:** Implemented as a pure evaluator with focused deterministic tests. This is an intermediate V132-09 slice, not a live review workflow or merge gate.
+**Status:** Implemented as operation-store creation/append APIs plus a pure evaluator, with focused deterministic tests. This is an intermediate V132-09 slice, not a live review workflow or merge gate.
 
 **Base:** `a43f0aa71e935ddd5e6c6aa7fd1bcc525d5d0bb5` (`codex/v132-quality-evidence-schema`), which contains the operation schema v16 evidence foundation.
 
 ## Behavior added
 
 `cli/src/core/quality_gate.ts` derives candidate eligibility from an existing operation's `qualityChanges` record. The caller supplies the expected candidate binding digest and required check list from trusted configuration. The evaluator does not persist an `eligible` flag.
+
+`OperationStore.createQualityChange` creates one bound record under the operation lock. `appendQualityChangeEvidence` adds check runs, reviewer reports, finding dispositions, and delivery attempts without replacing prior items or changing the binding. Repeating an identical create or append is safe after a lost acknowledgement; reusing an evidence ID with different content fails closed. The write is read back and compared before returning.
+
+These APIs coordinate with the operation driver and other callers that hold the same operation lock. Direct `OperationStore.save()` calls and external edits do not use this append contract. The operation document remains a rewriteable snapshot, not an immutable or tamper-evident log.
 
 - Each policy-required check needs a recorded latest run. Pending, failed, skipped, unavailable, cancelled, timed-out, and error outcomes block. `NOT_APPLICABLE` satisfies a required check only when policy explicitly allows it.
 - Unexpected checks marked required in the record, duplicate policy IDs, and missing policy-required checks block.
@@ -21,13 +25,14 @@ The evaluator assumes it receives a schema-validated `DurableOperationState`, an
 From `cli/`, with a throwaway `HOME` and `XDG_CONFIG_HOME`:
 
 - `node --import tsx --test test/quality_gate.test.ts` — **7 passed, 0 failed** on Node 24.11.1.
+- `node --import tsx --test test/quality_change_schema.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **16 passed, 0 failed** after adding store APIs.
 - `npm run typecheck` — **exit 0**.
 
-The deterministic tests cover accepted complete evidence, missing and nonpassing checks, explicitly allowed not-applicable checks, stale bindings, reused and duplicate reviewer invocations, unresolved/high finding behavior, review after a fix, and missing/duplicate required policy checks. Initial fixture failures exposed a schema requirement that reviewer finding locations be present; the fixtures were corrected and the focused suite then passed.
+The deterministic tests cover accepted complete evidence, missing and nonpassing checks, explicitly allowed not-applicable checks, stale bindings, reused and duplicate reviewer invocations, unresolved/high finding behavior, review after a fix, missing/duplicate required policy checks, locked creation, exact retry after acknowledgement loss, identity conflicts, and refusal while the operation driver owns its lock. Initial fixture failures exposed a schema requirement that reviewer finding locations be present; the fixtures were corrected and the focused suite then passed.
 
 ## Still required for V132-09
 
-No runtime path creates or freezes a `QualityChangeRecord`; the required-check policy is not yet sourced from the base tree by an orchestrator; reviewers are not launched; read-only/no-delegation boundaries are not enforced; evidence writes are not append-only; reports are not canonically hash-checked; eligibility is not connected to `nexus verify`, worktree integration, or merge; and stale evidence invalidation is not integrated into change mutation. No local-provider run or V132-05 task qualification is established by this slice. The evaluator is a reusable decision function and must not be treated as proof that its inputs are authentic or complete.
+No live Nexus Change path creates/finalizes these records or supplies the frozen binding inputs; the required-check policy is not yet sourced from the base tree by an orchestrator; reviewers are not launched; read-only/no-delegation boundaries are not enforced; snapshot rewrites are not tamper-evident; reports are not canonically hash-checked; eligibility is not connected to `nexus verify`, worktree integration, or merge; and stale evidence invalidation is not integrated into change mutation. No local-provider run or V132-05 task qualification is established by this slice. The evaluator is a reusable decision function and must not be treated as proof that its inputs are authentic or complete.
 
 ## Reference coding
 
