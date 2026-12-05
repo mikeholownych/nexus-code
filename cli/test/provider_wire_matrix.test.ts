@@ -17,6 +17,8 @@ import { allProviders, connectionFor, setOperatorProviders, type ProviderDefinit
 import { UsageLedger } from "../src/usage.js";
 import { encodeFrame } from "../src/protocols/aws_eventstream.js";
 import type { ChatMessage, HarnessConfig, ToolDefinition } from "../src/types.js";
+import { newOperation } from "../src/core/operation.js";
+import { OperationRunner, OperationStore } from "../src/core/operation_runner.js";
 
 const sse = (o: unknown, name?: string) => `${name ? `event: ${name}\n` : ""}data: ${JSON.stringify(o)}\n\n`;
 const TOOLS: ToolDefinition[] = [{ type: "function", function: { name: "read_file", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }];
@@ -175,6 +177,72 @@ describe("provider stream cancellation conformance", () => {
           if (value === undefined) delete process.env[key]; else process.env[key] = value;
         }
         await m.close();
+      }
+    });
+
+    test(`${protocol}: cancellation after partial output settles the durable operation as unknown`, { timeout: 10_000 }, async (t) => {
+      const m = await mock(protocol, "cancel");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-wire-cancel-op-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const controller = new AbortController();
+      let partialReceived!: () => void;
+      const partial = new Promise<void>((resolve) => { partialReceived = resolve; });
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock cancellation fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const endpoint = `${m.origin}${basePathOf(d)}`;
+        const config = { provider: d.id, endpoint, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: root, shell: "bash" } as HarnessConfig;
+        const workspace = path.join(root, "workspace");
+        const stateDir = path.join(root, "state");
+        const home = path.join(root, "home");
+        fs.mkdirSync(workspace);
+        fs.mkdirSync(home);
+        const store = new OperationStore(workspace, stateDir, home);
+        const state = newOperation(
+          `op-provider-cancel-${protocol}`,
+          "Persist provider cancellation as an unknown outcome",
+          [{ id: "unit", prompt: "one bounded provider request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint, model: "model-x", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 1 },
+        );
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              try {
+                await new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, () => partialReceived(), "req-cancel", controller.signal);
+                return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+              } catch {
+                return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider stream cancelled after dispatch", question: "The provider response was interrupted.", options: [] };
+              }
+            },
+          },
+          persist: (saved) => store.save(saved),
+        });
+
+        const running = runner.run();
+        await partial;
+        controller.abort(new Error("operator cancelled provider stream"));
+        const result = await running;
+        const durable = store.load(state.id);
+        assert.notEqual(result.status, "COMPLETE", "partial provider output cannot complete the unit");
+        assert.equal(m.seen.length, 1, "cancellation does not dispatch another provider request");
+        assert.equal(durable.inferenceCalls, 1, "the admitted request remains charged");
+        assert.equal(durable.inferenceOutcomeUnknowns, 1, "the incomplete dispatched stream is durably unknown");
+        assert.deepEqual(durable.pendingInferenceCalls, [], "the unknown outcome is settled, not left pending");
+      } finally {
+        await m.close();
+        if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+        if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+        if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
       }
     });
   }
