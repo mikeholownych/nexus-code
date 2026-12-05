@@ -1894,7 +1894,7 @@ export class LocalLlmClient {
       this.requireSerializedOutputTokenLimit(payload, requestId, outputLimit.required, outputLimit.maxOutputTokens);
       this.applyToolGrammar(currentEp, requestId, payload, outboundTools);
 
-      const watchdog = this.createWatchdog(signal, currentEp);
+      let watchdog: StreamWatchdog | undefined;
       let res: Response;
       let data: any;
       let responseHeadersReceived = false;
@@ -1903,6 +1903,9 @@ export class LocalLlmClient {
       try {
         markCurrentInferenceSubmissionDispatched(outputLimit.lease);
         dispatchMarked = true;
+        // The dispatch marker is a durability barrier and may be slow on a loaded filesystem. Start the
+        // provider request deadline only after it is saved, so checkpoint latency cannot expire an unsent request.
+        watchdog = this.createWatchdog(signal, currentEp);
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers: {
@@ -1930,12 +1933,12 @@ export class LocalLlmClient {
         }
         data = await res.json();
       } catch (err: any) {
-        watchdog.done();
+        watchdog?.done();
         if (err instanceof InferenceAdmissionPersistenceError) throw err;
         requestFailure = classifyTransportError(err, signal, requestId, "connect");
         throw requestFailure;
       } finally {
-        watchdog.done();
+        watchdog?.done();
         settleCurrentInferenceSubmission(
           outputLimit.lease,
           requestFailure ? failureAdmissionOutcome(requestFailure, dispatchMarked) : responseHeadersReceived ? "response_received" : dispatchMarked ? "unknown" : "not_dispatched",
@@ -2094,12 +2097,14 @@ export class LocalLlmClient {
 
       const payload = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
 
-      const watchdog = this.createWatchdog(signal, currentEp, true);
+      let watchdog: StreamWatchdog | undefined;
       let res: Response;
       let dispatchMarked = false;
       try {
         markCurrentInferenceSubmissionDispatched(outputLimit.lease);
         dispatchMarked = true;
+        // Do not charge the durable dispatch-marker write against the provider's response deadline.
+        watchdog = this.createWatchdog(signal, currentEp, true);
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers: {
@@ -2114,7 +2119,7 @@ export class LocalLlmClient {
           ...this.fetchPolicy(),
         });
       } catch (err: any) {
-        watchdog.done();
+        watchdog?.done();
         if (err instanceof InferenceAdmissionPersistenceError) {
           settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
           throw err;
@@ -2126,9 +2131,10 @@ export class LocalLlmClient {
         throw classified;
       }
 
+      const requestWatchdog = watchdog!;
       if (res.status === 401 && this.reloadAuthToken(url)) {
         settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-        watchdog.done();
+        requestWatchdog.done();
         await this.reverifyExpiredKind(signal);
         return this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal);
       }
@@ -2145,7 +2151,7 @@ export class LocalLlmClient {
           settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
           throw classified;
         } finally {
-          watchdog.done();
+          requestWatchdog.done();
         }
       }
 
@@ -2162,7 +2168,7 @@ export class LocalLlmClient {
       };
 
       try {
-        await readChatStream(res.body, parser, () => watchdog.onChunk());
+        await readChatStream(res.body, parser, () => requestWatchdog.onChunk());
       } catch (streamErr: any) {
         syncReported();
         if (streamErr instanceof ChatErrorFrame) {
@@ -2183,7 +2189,7 @@ export class LocalLlmClient {
           throw classified;
         }
       } finally {
-        watchdog.done();
+        requestWatchdog.done();
       }
       settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
       syncReported();
@@ -2304,7 +2310,7 @@ export class LocalLlmClient {
       }
       const url = this.endpointUrl(currentEp, req.path);
       this.pending = { endpoint: currentEp };
-      const watchdog = this.createWatchdog(signal, currentEp, stream);
+      let watchdog: StreamWatchdog | undefined;
       let res: Response;
       let dispatchMarked = false;
       const payload = JSON.stringify(req.body);
@@ -2313,13 +2319,14 @@ export class LocalLlmClient {
         try {
           Object.assign(headers, wire.sign({ url, method: "POST", headers, body: payload }, process.env));
         } catch (err: any) {
-          watchdog.done();
           throw new InferenceError("configuration_error", "client", `Cannot sign the request for provider '${this.conn.providerId}': ${err?.message ?? "signing failed"}`, { requestId, failoverEligible: false, condition: "AUTH_FAILURE" });
         }
       }
       try {
         markCurrentInferenceSubmissionDispatched(outputLimit.lease);
         dispatchMarked = true;
+        // The durable dispatch marker must be saved before starting the per-request deadline.
+        watchdog = this.createWatchdog(signal, currentEp, stream);
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers,
@@ -2328,7 +2335,7 @@ export class LocalLlmClient {
           ...this.fetchPolicy(),
         });
       } catch (err: any) {
-        watchdog.done();
+        watchdog?.done();
         if (err instanceof InferenceAdmissionPersistenceError) {
           settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
           throw err;
@@ -2337,6 +2344,7 @@ export class LocalLlmClient {
         settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
         throw classified;
       }
+      const requestWatchdog = watchdog!;
       if (!res.ok || (stream && !res.body)) {
         try {
           const errText = await res.text();
@@ -2349,7 +2357,7 @@ export class LocalLlmClient {
           settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
           throw classified;
         } finally {
-          watchdog.done();
+          requestWatchdog.done();
         }
       }
       const keepReasoning = Boolean(this.reasoningEffort);
@@ -2386,7 +2394,7 @@ export class LocalLlmClient {
               }
               parser.event(name, data);
             },
-            () => watchdog.onChunk(),
+            () => requestWatchdog.onChunk(),
           );
         } catch (err: any) {
           if (err instanceof InferenceAdmissionPersistenceError) throw err;
@@ -2396,7 +2404,7 @@ export class LocalLlmClient {
           settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
           throw failure;
         } finally {
-          watchdog.done();
+          requestWatchdog.done();
         }
         settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         result = parser.result();

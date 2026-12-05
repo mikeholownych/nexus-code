@@ -371,6 +371,83 @@ test("a non-streaming response body timeout is durably unknown after headers arr
   }
 });
 
+test("a native non-streaming response body timeout is durably unknown after headers arrive", async (t) => {
+  const savedTimeout = process.env.LOCAL_LLM_TIMEOUT_MS;
+  const savedAws = {
+    id: process.env.AWS_ACCESS_KEY_ID,
+    key: process.env.AWS_SECRET_ACCESS_KEY,
+    region: process.env.AWS_REGION,
+  };
+  process.env.LOCAL_LLM_TIMEOUT_MS = "300";
+  process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+  process.env.AWS_REGION = "us-east-1";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-native-body-timeout-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  try {
+    await withServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      res.write('{"output":');
+    }, async (base, seen) => {
+      setOperatorProviders([{
+        id: "timeout-bedrock-native",
+        label: "Bedrock timeout fixture",
+        protocol: "bedrock-converse",
+        auth: "sigv4",
+        baseUrl: base,
+        usage: "native",
+        methods: [],
+      }]);
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      const state = newOperation(
+        "op-native-body-timeout",
+        "Classify an incomplete native provider response body",
+        [{ id: "unit", prompt: "one bounded request" }],
+        [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+        Date.now(),
+        { maxInferenceCalls: 1 },
+      );
+      let failure: unknown;
+      const runner = new OperationRunner(state, {
+        executor: {
+          run: async () => {
+            try {
+              await client(base, { provider: "timeout-bedrock-native" }).chatCompletion(msgs, []);
+              return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+            } catch (error) {
+              failure = error;
+              return { kind: "failed", cause: "EXECUTION_FAILED", reason: "native provider response body timed out", question: "The native provider response was incomplete.", options: [] };
+            }
+          },
+        },
+        persist: (saved) => store.save(saved),
+      });
+      const result = await runner.run();
+      const durable = store.load(state.id);
+      assert.ok(failure instanceof InferenceError, "the native timeout remains a typed inference failure");
+      assert.equal((failure as InferenceError).kind, "timeout");
+      assert.equal((failure as InferenceError).execution, "UNKNOWN");
+      assert.notEqual(result.status, "COMPLETE", "headers alone cannot complete a native inference step");
+      assert.equal(seen.length, 1, "an incomplete native response body is not replayed");
+      assert.equal(durable.inferenceCalls, 1, "the admitted native request remains charged");
+      assert.equal(durable.inferenceOutcomeUnknowns, 1, "the incomplete post-dispatch native response is durably unknown");
+      assert.deepEqual(durable.pendingInferenceCalls, [], "the native unknown outcome is settled, not left pending");
+      setOperatorProviders([]);
+    });
+  } finally {
+    setOperatorProviders([]);
+    if (savedTimeout === undefined) delete process.env.LOCAL_LLM_TIMEOUT_MS; else process.env.LOCAL_LLM_TIMEOUT_MS = savedTimeout;
+    if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+    if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+    if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+  }
+});
+
 test("HTTP failure settlement follows provider execution classification across chat and native paths", async (t) => {
   const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
   process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
