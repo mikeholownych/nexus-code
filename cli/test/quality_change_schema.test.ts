@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { newOperation, type QualityChangeRecord, type QualityReviewRun } from "../src/core/operation.js";
 import { OperationStore } from "../src/core/operation_runner.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, InvalidOperationStateError, migrateOperationState, qualityChangeBindingSha256, validateOperationState } from "../src/core/operation_schema.js";
+import { CURRENT_OPERATION_SCHEMA_VERSION, InvalidOperationStateError, migrateOperationState, qualityChangeBindingSha256, qualityReviewReportSha256, validateOperationState } from "../src/core/operation_schema.js";
+import { evaluateQualityGate } from "../src/core/quality_gate.js";
 
 const NOW = Date.parse("2026-12-05T18:00:00.000Z");
 const digest = "a".repeat(64);
@@ -22,6 +23,8 @@ function qualityChange(changeId = "change-1"): QualityChangeRecord {
     workspaceId: "/workspace/project",
     baseTree: "b".repeat(40),
     headTree: "c".repeat(40),
+    baseRevision: "1".repeat(40),
+    candidateRevision: "2".repeat(40),
     patchSha256: digest,
     acceptanceDigest: "d".repeat(64),
     instructionsDigest: "e".repeat(64),
@@ -37,14 +40,28 @@ function qualityChange(changeId = "change-1"): QualityChangeRecord {
   };
 }
 
-function submittedCodeReview(runId: string, invocationId: string, bindingSha256: string): QualityReviewRun {
+function submittedCodeReview(runId: string, invocationId: string, record: QualityChangeRecord): QualityReviewRun {
+  const report = {
+    role: "code" as const,
+    promptVersion: "1",
+    changeId: record.binding.changeId,
+    baseRevision: record.binding.baseRevision!,
+    candidateRevision: record.binding.candidateRevision!,
+    contextDigest: record.binding.bindingSha256,
+    reviewStatus: "COMPLETE" as const,
+    defectFound: true,
+    findings: [{
+      id: `${runId}-finding`, title: "A concrete defect", severity: "medium" as const, confidence: "high" as const,
+      trigger: "A malformed input", impact: "The handler returns an incorrect result", path: "src/file.ts", lineStart: 12, lineEnd: 12,
+      evidence: [{ path: "src/file.ts", lineStart: 12, lineEnd: 12, kind: "diff" as const }],
+    }],
+    navigation: { changedSymbols: ["handle"], callersInspected: [], calleesInspected: [], constraintsAndTestsInspected: ["test/file.test.ts"], untracedAreas: [] },
+    limitations: [],
+  };
   return {
     runId, role: "code", invocationId, provider: "local", model: "test", promptSha256: digest, instructionsSha256: digest,
-    bindingSha256, startedAt: new Date(NOW).toISOString(), completedAt: new Date(NOW + 1000).toISOString(),
-    outcome: "SUBMITTED", reportSha256: digest, signal: true, findings: [{
-      findingId: `${runId}-finding`, summary: "A concrete defect", sourceLocation: "src/file.ts:12", trigger: "A malformed input",
-      impact: "The handler returns an incorrect result", severity: "medium", confidence: 0.9,
-    }],
+    bindingSha256: record.binding.bindingSha256, startedAt: new Date(NOW).toISOString(), completedAt: new Date(NOW + 1000).toISOString(),
+    outcome: "SUBMITTED", report, reportSha256: qualityReviewReportSha256(report),
   };
 }
 
@@ -61,7 +78,7 @@ test("v15 operation migration adds an empty quality collection without inventing
   assert.equal(legacy.qualityChanges, undefined, "migration must not mutate its input");
 });
 
-test("a v16 record missing the quality collection is rejected", () => {
+test("a v17 record missing the quality collection is rejected", () => {
   const current = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
   delete current.qualityChanges;
   assert.throws(() => migrateOperationState(current), InvalidOperationStateError, "current records must carry the schema field");
@@ -102,7 +119,7 @@ test("quality evidence rejects malformed digests, duplicate identity, and mismat
     ["submitted report without digest", (record) => { record.reviewRuns.push({
       runId: "review-1", role: "code", invocationId: "invocation-1", provider: "local", model: "test", promptSha256: digest,
       instructionsSha256: digest, bindingSha256: record.binding.bindingSha256, startedAt: new Date(NOW).toISOString(),
-      completedAt: new Date(NOW + 1000).toISOString(), outcome: "SUBMITTED", findings: [],
+      completedAt: new Date(NOW + 1000).toISOString(), outcome: "SUBMITTED", report: {} as any,
     }); }, /inconsistent review evidence/],
     ["disposition for an absent finding", (record) => { record.findingDispositions.push({
       dispositionId: "disp-1", reviewRunId: "missing-review", findingId: "missing-finding", decision: "ACCEPTED",
@@ -134,26 +151,66 @@ test("quality evidence rejects duplicate change IDs and invalid delivery referen
   assert.throws(() => validateOperationState(invalidDelivery), /invalid delivery attempt/);
 });
 
+test("canonical reviewer report digest ignores object key order", () => {
+  const record = qualityChange();
+  const report = submittedCodeReview("review-hash", "invoke-hash", record).report!;
+  const reverseKeys = (value: unknown): unknown => Array.isArray(value) ? value.map(reverseKeys)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).reverse().map(([key, item]) => [key, reverseKeys(item)]))
+      : value;
+  const reordered = reverseKeys(report) as typeof report;
+  assert.equal(qualityReviewReportSha256(reordered), qualityReviewReportSha256(report));
+});
+
+test("v16 submitted summaries migrate to legacy-unbound evidence and cannot retain gate status", () => {
+  const legacy = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
+  legacy.schemaVersion = 16;
+  const record = qualityChange();
+  delete record.binding.baseRevision;
+  delete record.binding.candidateRevision;
+  record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
+  record.reviewRuns.push({
+    runId: "old-review", role: "code", invocationId: "old-invocation", provider: "local", model: "old-model",
+    promptSha256: digest, instructionsSha256: digest, bindingSha256: record.binding.bindingSha256,
+    startedAt: new Date(NOW).toISOString(), completedAt: new Date(NOW + 1000).toISOString(), outcome: "SUBMITTED",
+    reportSha256: digest, signal: true, findings: [{ findingId: "old-finding", summary: "Old summary" }],
+  } as any);
+  legacy.qualityChanges = [record];
+
+  const migrated = migrateOperationState(legacy);
+  const run = migrated.qualityChanges[0].reviewRuns[0];
+  assert.equal(migrated.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
+  assert.equal(run.outcome, "LEGACY_UNBOUND");
+  assert.equal(run.legacy?.legacyReportSha256, digest);
+  assert.equal(run.report, undefined);
+  assert.equal(run.reportSha256, undefined);
+  const gate = evaluateQualityGate(migrated, record.binding.changeId, record.binding.bindingSha256, { requiredChecks: [] });
+  assert.equal(gate.eligible, false);
+  assert.ok(gate.reasons.some((reason) => reason.code === "REVIEW_INCOMPLETE" && reason.evidenceId === "old-review"));
+});
+
 test("FIXED disposition must reference a submitted review of a new candidate head", () => {
   const op = operation();
   const oldChange = qualityChange("change-1");
-  const oldReview = submittedCodeReview("review-old", "invocation-old", oldChange.binding.bindingSha256);
+  const oldReview = submittedCodeReview("review-old", "invocation-old", oldChange);
   oldChange.reviewRuns.push(oldReview);
   oldChange.findingDispositions.push({
-    dispositionId: "disp-fixed", reviewRunId: oldReview.runId, findingId: oldReview.findings[0].findingId,
+    dispositionId: "disp-fixed", reviewRunId: oldReview.runId, findingId: oldReview.report!.findings[0].id,
     decision: "FIXED", actor: "operator", reason: "Corrected and re-reviewed", at: new Date(NOW + 2000).toISOString(),
     replacementReviewRunId: "review-new",
   });
   const newChange = qualityChange("change-2");
-  const newBinding = { ...newChange.binding, headTree: "9".repeat(40) };
+  const newBinding = { ...newChange.binding, headTree: "9".repeat(40), candidateRevision: "8".repeat(40) };
   newChange.binding = { ...newBinding, bindingSha256: qualityChangeBindingSha256(newBinding) };
-  newChange.reviewRuns.push(submittedCodeReview("review-new", "invocation-new", newChange.binding.bindingSha256));
+  newChange.reviewRuns.push(submittedCodeReview("review-new", "invocation-new", newChange));
   op.qualityChanges.push(oldChange, newChange);
 
   assert.doesNotThrow(() => validateOperationState(op));
 
-  newChange.binding = { ...newChange.binding, headTree: oldChange.binding.headTree };
+  newChange.binding = { ...newChange.binding, headTree: oldChange.binding.headTree, candidateRevision: oldChange.binding.candidateRevision };
   newChange.binding.bindingSha256 = qualityChangeBindingSha256(newChange.binding);
   newChange.reviewRuns[0].bindingSha256 = newChange.binding.bindingSha256;
+  newChange.reviewRuns[0].report!.candidateRevision = newChange.binding.candidateRevision!;
+  newChange.reviewRuns[0].report!.contextDigest = newChange.binding.bindingSha256;
+  newChange.reviewRuns[0].reportSha256 = qualityReviewReportSha256(newChange.reviewRuns[0].report!);
   assert.throws(() => validateOperationState(op), /submitted review of a new head/);
 });

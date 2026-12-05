@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { newOperation, type QualityChangeRecord, type QualityFinding, type QualityReviewRun } from "../src/core/operation.js";
-import { qualityChangeBindingSha256, validateOperationState } from "../src/core/operation_schema.js";
+import { newOperation, type QualityChangeRecord, type QualityReviewFinding, type QualityReviewRun } from "../src/core/operation.js";
+import { qualityChangeBindingSha256, qualityReviewReportSha256, validateOperationState } from "../src/core/operation_schema.js";
 import { evaluateQualityGate, type QualityGatePolicy } from "../src/core/quality_gate.js";
 
 const now = Date.parse("2026-12-05T18:00:00.000Z");
@@ -16,6 +16,7 @@ function makeOperation() {
 function makeRecord(changeId = "change-1", baseTree = "b".repeat(40), headTree = "c".repeat(40), workspaceId = "/workspace/project"): QualityChangeRecord {
   const binding = {
     changeId, workspaceId, baseTree, headTree,
+    baseRevision: "1".repeat(40), candidateRevision: "2".repeat(40),
     patchSha256: digest, acceptanceDigest: "d".repeat(64), instructionsDigest: "e".repeat(64), checkConfigDigest: "f".repeat(64),
   };
   return {
@@ -25,16 +26,37 @@ function makeRecord(changeId = "change-1", baseTree = "b".repeat(40), headTree =
   };
 }
 
-function review(role: "ai_slop" | "security" | "code", runId: string, bindingSha256: string, finding?: QualityFinding): QualityReviewRun {
+function review(role: "ai_slop" | "security" | "code", runId: string, record: QualityChangeRecord, finding?: QualityReviewFinding): QualityReviewRun {
+  const slopFindings: QualityReviewFinding[] = role === "ai_slop" ? ["slop-a", "slop-b"].map((id) => ({
+    id, title: "Review observation", severity: "low" as const, confidence: "medium" as const, trigger: "Changed maintenance path",
+    impact: "Could add avoidable maintenance work", evidence: [{ path: "src/file.ts", lineStart: 1, lineEnd: 1, kind: "diff" as const }],
+  })) : [];
+  const report = {
+    role,
+    promptVersion: "1",
+    changeId: record.binding.changeId,
+    baseRevision: record.binding.baseRevision!,
+    candidateRevision: record.binding.candidateRevision!,
+    contextDigest: record.binding.bindingSha256,
+    reviewStatus: "COMPLETE" as const,
+    findings: role === "ai_slop" ? slopFindings : finding ? [finding] : [],
+    limitations: [],
+    ...(role === "ai_slop" ? {
+      rating: "Low" as const, slopConcern: true,
+      topReasons: [
+        { reason: "First review observation", evidence: [{ path: "src/file.ts", lineStart: 1, lineEnd: 1, kind: "diff" as const }] },
+        { reason: "Second review observation", evidence: [{ path: "src/file.ts", lineStart: 1, lineEnd: 2, kind: "source" as const }] },
+      ] as const,
+    } : role === "security" ? { securityConcern: Boolean(finding) }
+      : { defectFound: Boolean(finding), navigation: {
+        changedSymbols: ["handle"], callersInspected: [], calleesInspected: [],
+        constraintsAndTestsInspected: ["test/quality.test.ts"], untracedAreas: [],
+      } }),
+  };
   return {
     runId, role, invocationId: `invoke-${role}`, provider: "local", model: "model-1", promptSha256: digest,
-    instructionsSha256: digest, bindingSha256, startedAt: new Date(now).toISOString(),
-    completedAt: new Date(now + 1000).toISOString(), outcome: "SUBMITTED", reportSha256: digest,
-    ...(role === "ai_slop" ? { slopRating: "Low" as const } : { signal: Boolean(finding) }),
-    findings: role === "ai_slop" ? [
-      { findingId: "slop-a", summary: "First required review observation", sourceLocation: "src/a.ts:1" },
-      { findingId: "slop-b", summary: "Second required review observation", sourceLocation: "src/b.ts:1" },
-    ] : finding ? [finding] : [],
+    instructionsSha256: digest, bindingSha256: record.binding.bindingSha256, startedAt: new Date(now).toISOString(),
+    completedAt: new Date(now + 1000).toISOString(), outcome: "SUBMITTED", report, reportSha256: qualityReviewReportSha256(report),
   };
 }
 
@@ -44,13 +66,13 @@ function addPassingEvidence(record: QualityChangeRecord): void {
     configurationSha256: digest, tool: "node", toolVersion: "24", startedAt: new Date(now).toISOString(),
     completedAt: new Date(now + 1000).toISOString(), outcome: "PASSED", exitCode: 0, outputSha256: digest,
   });
-  const slop = review("ai_slop", "review-slop", record.binding.bindingSha256);
-  const security = review("security", "review-security", record.binding.bindingSha256);
-  const code = review("code", "review-code", record.binding.bindingSha256);
+  const slop = review("ai_slop", "review-slop", record);
+  const security = review("security", "review-security", record);
+  const code = review("code", "review-code", record);
   record.reviewRuns.push(slop, security, code);
-  for (const finding of slop.findings) {
+  for (const finding of slop.report!.findings) {
     record.findingDispositions.push({
-      dispositionId: `disposition-${finding.findingId}`, reviewRunId: slop.runId, findingId: finding.findingId,
+      dispositionId: `disposition-${finding.id}`, reviewRunId: slop.runId, findingId: finding.id,
       decision: "ACCEPTED_WITH_RATIONALE", actor: "operator", reason: "Reviewed; no actionable defect", at: new Date(now + 2000).toISOString(),
     });
   }
@@ -134,14 +156,15 @@ test("high severity findings need evidence-backed rejection or a current-candida
   const op = makeOperation();
   const record = makeRecord();
   addPassingEvidence(record);
-  const finding: QualityFinding = {
-    findingId: "security-high", summary: "High impact issue", sourceLocation: "src/auth.ts:4", trigger: "Untrusted request",
-    impact: "Access bypass", severity: "high", confidence: 0.95,
+  const finding: QualityReviewFinding = {
+    id: "security-high", title: "High impact issue", path: "src/auth.ts", lineStart: 4, lineEnd: 4,
+    trigger: "Untrusted request", impact: "Access bypass", severity: "high", confidence: "high",
+    evidence: [{ path: "src/auth.ts", lineStart: 4, lineEnd: 4, kind: "diff" }],
   };
-  const security = review("security", "review-security-high", record.binding.bindingSha256, finding);
+  const security = review("security", "review-security-high", record, finding);
   record.reviewRuns.push(security);
   record.findingDispositions.push({
-    dispositionId: "accepted-risk", reviewRunId: security.runId, findingId: finding.findingId,
+    dispositionId: "accepted-risk", reviewRunId: security.runId, findingId: finding.id,
     decision: "ACCEPTED_WITH_RATIONALE", actor: "operator", reason: "Accept risk", at: new Date(now + 2000).toISOString(),
   });
   op.qualityChanges.push(record);
@@ -156,11 +179,12 @@ test("high severity findings need evidence-backed rejection or a current-candida
 test("FIXED findings carry forward and close only when the linked current candidate has a fresh submitted review", () => {
   const op = makeOperation();
   const old = makeRecord("change-old");
-  const finding: QualityFinding = {
-    findingId: "old-high", summary: "High impact issue", sourceLocation: "src/auth.ts:4", trigger: "Untrusted request",
-    impact: "Access bypass", severity: "high", confidence: 0.95,
+  const finding: QualityReviewFinding = {
+    id: "old-high", title: "High impact issue", path: "src/auth.ts", lineStart: 4, lineEnd: 4,
+    trigger: "Untrusted request", impact: "Access bypass", severity: "high", confidence: "high",
+    evidence: [{ path: "src/auth.ts", lineStart: 4, lineEnd: 4, kind: "diff" }],
   };
-  const oldReview = review("security", "review-old", old.binding.bindingSha256, finding);
+  const oldReview = review("security", "review-old", old, finding);
   old.reviewRuns.push(oldReview);
 
   const current = makeRecord("change-current", old.binding.headTree, "9".repeat(40));
@@ -169,7 +193,7 @@ test("FIXED findings carry forward and close only when the linked current candid
   currentSecurity.runId = "review-security-current";
   currentSecurity.invocationId = "invoke-security-current";
   old.findingDispositions.push({
-    dispositionId: "fixed-old-high", reviewRunId: oldReview.runId, findingId: finding.findingId,
+    dispositionId: "fixed-old-high", reviewRunId: oldReview.runId, findingId: finding.id,
     decision: "FIXED", actor: "operator", reason: "Corrected on current candidate", at: new Date(now + 2000).toISOString(),
     replacementReviewRunId: currentSecurity.runId,
   });

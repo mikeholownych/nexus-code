@@ -474,7 +474,7 @@ export interface IntegrationReceipt {
 }
 
 export type QualityCheckOutcome = "PENDING" | "PASSED" | "FAILED" | "SKIPPED" | "UNAVAILABLE" | "NOT_APPLICABLE" | "TIMED_OUT" | "CANCELLED" | "ERROR";
-export type QualityReviewOutcome = "PENDING" | "SUBMITTED" | "UNAVAILABLE" | "FAILED" | "TIMED_OUT" | "CANCELLED" | "MALFORMED" | "ERROR";
+export type QualityReviewOutcome = "PENDING" | "SUBMITTED" | "INCOMPLETE" | "LEGACY_UNBOUND" | "UNAVAILABLE" | "FAILED" | "TIMED_OUT" | "CANCELLED" | "MALFORMED" | "ERROR";
 export type QualityDisposition = "UNRESOLVED" | "FIXED" | "ACCEPTED_WITH_RATIONALE" | "REJECTED_WITH_REASON";
 export type QualityDeliveryOutcome = "PENDING" | "DELIVERED" | "FAILED";
 
@@ -484,6 +484,9 @@ export interface QualityChangeBinding {
   workspaceId: string;
   baseTree: string;
   headTree: string;
+  /** Commit identities are required for a complete reviewer report; absent only on pre-v17 records. */
+  baseRevision?: string;
+  candidateRevision?: string;
   patchSha256: string;
   acceptanceDigest: string;
   instructionsDigest: string;
@@ -511,7 +514,66 @@ export interface QualityCheckRun {
 }
 
 export type QualityReviewerRole = "ai_slop" | "security" | "code";
-export interface QualityFinding {
+export type QualityConfidence = "low" | "medium" | "high";
+export type QualityReviewEvidenceKind = "diff" | "source" | "test" | "supplied_check";
+export interface QualityReviewEvidence {
+  path: string;
+  lineStart: number;
+  lineEnd: number;
+  kind: QualityReviewEvidenceKind;
+}
+export interface QualityReviewFinding {
+  id: string;
+  title: string;
+  severity?: "critical" | "high" | "medium" | "low";
+  confidence?: QualityConfidence;
+  trigger?: string;
+  impact?: string;
+  /** Security and Code reports identify their primary changed-code location here. */
+  path?: string;
+  lineStart?: number;
+  lineEnd?: number;
+  evidence: QualityReviewEvidence[];
+}
+export interface QualityReviewTopReason {
+  reason: string;
+  evidence: QualityReviewEvidence[];
+}
+export interface QualityReviewNavigation {
+  changedSymbols: string[];
+  callersInspected: string[];
+  calleesInspected: string[];
+  constraintsAndTestsInspected: string[];
+  untracedAreas: string[];
+}
+interface QualityReviewReportBase {
+  role: QualityReviewerRole;
+  promptVersion: string;
+  changeId: string;
+  baseRevision: string | null;
+  candidateRevision: string | null;
+  contextDigest: string | null;
+  reviewStatus: "COMPLETE" | "INCOMPLETE";
+  findings: QualityReviewFinding[];
+  limitations: string[];
+}
+export interface QualityAiSlopReport extends QualityReviewReportBase {
+  role: "ai_slop";
+  rating: "Low" | "Medium" | "Large" | null;
+  slopConcern: boolean | null;
+  topReasons: [QualityReviewTopReason, QualityReviewTopReason];
+}
+export interface QualitySecurityReport extends QualityReviewReportBase {
+  role: "security";
+  securityConcern: boolean | null;
+}
+export interface QualityCodeReport extends QualityReviewReportBase {
+  role: "code";
+  defectFound: boolean | null;
+  navigation: QualityReviewNavigation;
+}
+export type QualityReviewerReport = QualityAiSlopReport | QualitySecurityReport | QualityCodeReport;
+export interface LegacyQualityFinding {
   findingId: string;
   summary: string;
   sourceLocation?: string;
@@ -519,6 +581,12 @@ export interface QualityFinding {
   impact?: string;
   severity?: "critical" | "high" | "medium" | "low";
   confidence?: number;
+}
+export interface LegacyQualityReviewEvidence {
+  legacyReportSha256?: string;
+  signal?: boolean;
+  slopRating?: "Low" | "Medium" | "Large";
+  findings: LegacyQualityFinding[];
 }
 
 export interface QualityReviewRun {
@@ -533,11 +601,11 @@ export interface QualityReviewRun {
   startedAt: string;
   completedAt?: string;
   outcome: QualityReviewOutcome;
-  signal?: boolean;
-  slopRating?: "Low" | "Medium" | "Large";
+  report?: QualityReviewerReport;
   reportSha256?: string;
+  /** Pre-v17 summaries lack the canonical reviewer output and can never satisfy eligibility. */
+  legacy?: LegacyQualityReviewEvidence;
   failureReason?: string;
-  findings: QualityFinding[];
 }
 
 export interface QualityFindingDisposition {

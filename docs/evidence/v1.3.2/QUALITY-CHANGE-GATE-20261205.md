@@ -1,6 +1,6 @@
 # V132-09 derived quality gate evaluator
 
-**Status:** Implemented as operation-store creation/append APIs plus a pure evaluator, with focused deterministic tests. This is an intermediate V132-09 slice, not a live review workflow or merge gate.
+**Status:** Implemented as operation-store creation/append APIs, a pure evaluator, and a v17 prompt-native reviewer report contract, with focused deterministic tests. This remains an intermediate V132-09 slice, not a live review workflow or merge gate.
 
 **Base:** `a43f0aa71e935ddd5e6c6aa7fd1bcc525d5d0bb5` (`codex/v132-quality-evidence-schema`), which contains the operation schema v16 evidence foundation.
 
@@ -20,33 +20,47 @@ These APIs coordinate with the operation driver and other callers that hold the 
 
 The evaluator assumes it receives a schema-validated `DurableOperationState`, an expected digest computed from the frozen candidate, and policy read from a trusted source. It cannot establish those facts itself.
 
+## Versioned reviewer report contract
+
+Operation schema v17 persists the prompt-native AI Slop, Security, and Code report fields, including prompt version, frozen base/candidate revisions, context digest, review status, role-specific fields, evidence ranges, limitations, and Code navigation coverage. The full structured report is retained and its SHA-256 is recomputed from canonical JSON during state validation. A complete report is accepted only when its revisions and context digest match the immutable quality binding. An incomplete report is stored as `INCOMPLETE` and cannot satisfy review eligibility.
+
+Schema migration preserves old summary findings and their prior digest as `LEGACY_UNBOUND`, but removes their former submitted status and digest field. These records remain readable for historical dispositions and cannot count as fresh reviews. Binding hashes preserve the old v16 calculation when commit revision fields are absent, so existing quality records can migrate without changing their prior binding identity.
+
+The checked-in prompt outputs previously could not be represented faithfully by `QualityReviewRun`: AI Slop's two `topReasons` were incorrectly conflated with exactly two findings, and Security/Code report context, evidence ranges, and Code navigation were not persisted. Schema v17 addresses that representation gap; it does not launch the reviewers or establish that their prompts were actually followed at runtime.
+
 ## Verification
 
 From `cli/`, with a throwaway `HOME` and `XDG_CONFIG_HOME`:
 
 - `node --import tsx --test test/quality_gate.test.ts` — **7 passed, 0 failed** on Node 24.11.1.
-- `node --import tsx --test test/quality_change_schema.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **16 passed, 0 failed** after adding store APIs.
+- `node --import tsx --test test/quality_change_schema.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **16 passed, 0 failed** after adding store APIs, before the v17 report-contract additions.
 - `npm run typecheck` — **exit 0**.
 
 The deterministic tests cover accepted complete evidence, missing and nonpassing checks, explicitly allowed not-applicable checks, stale bindings, reused and duplicate reviewer invocations, unresolved/high finding behavior, review after a fix, missing/duplicate required policy checks, locked creation, exact retry after acknowledgement loss, identity conflicts, and refusal while the operation driver owns its lock. Initial fixture failures exposed a schema requirement that reviewer finding locations be present; the fixtures were corrected and the focused suite then passed.
 
+Final v17 report-contract verification, from `cli/` with a temporary `HOME` and `XDG_CONFIG_HOME`, on Node v24.11.1:
+
+- `node --import tsx --test test/quality_change_schema.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **18 passed, 0 failed**.
+- `npm run typecheck` — **exit 0**.
+- `git diff --check` — **exit 0**.
+
 ## Still required for V132-09
 
-No live Nexus Change path creates/finalizes these records or supplies the frozen binding inputs; the required-check policy is not yet sourced from the base tree by an orchestrator; reviewers are not launched; read-only/no-delegation boundaries are not enforced; snapshot rewrites are not tamper-evident; reports are not canonically hash-checked; eligibility is not connected to `nexus verify`, worktree integration, or merge; and stale evidence invalidation is not integrated into change mutation. No local-provider run or V132-05 task qualification is established by this slice. The evaluator is a reusable decision function and must not be treated as proof that its inputs are authentic or complete.
+No live Nexus Change path creates/finalizes these records or supplies the frozen binding inputs; the required-check policy is not yet sourced from the base tree by an orchestrator; reviewers are not launched; read-only/no-delegation boundaries are not enforced; snapshot rewrites are not tamper-evident; eligibility is not connected to `nexus verify`, worktree integration, or merge; and stale evidence invalidation is not integrated into change mutation. No local-provider run or V132-05 task qualification is established by this slice. The evaluator is a reusable decision function and must not be treated as proof that its inputs are authentic or complete.
 
 ## Prompt source review
 
 The three v1 prompt files were read and compared with the operation evidence types and validation on this branch. Their review boundaries are sound: they require frozen candidate context, treat repository content as untrusted, prohibit edits/commands/network/delegation, require concise evidence-based reports, and do not claim that an empty finding set proves correctness.
 
-**Runtime dispatch must wait for a compatible persisted report contract.** The checked-in prompt outputs cannot currently be represented losslessly by `QualityReviewRun`:
+The checked-in prompt outputs exposed the following schema gaps, now addressed by the v17 report contract:
 
-- AI Slop requires `topReasons` with two evidence entries, a nullable `slopConcern`, and may return an empty `findings` array. The current validator instead requires exactly two findings, disallows a slop signal, and stores only `slopRating` plus findings (`cli/src/core/operation_schema.ts:280-285`; prompt `ai-slop.md:51-74`).
-- Security and Code output `reviewStatus`, prompt version, base/candidate revisions, context digest, evidence ranges and limitations; Code also outputs navigation coverage (`security.md:42-65`, `code.md:40-69`). The current run record omits those fields and permits only a single `sourceLocation` per finding. It stores a report hash without the canonical report content needed to recompute that hash (`cli/src/core/operation.ts:513-541`).
-- The prompts use categorical confidence (`low|medium|high`), while `QualityFinding.confidence` is numeric. The current outcome set has no explicit `INCOMPLETE` review state, so a correctly cautious incomplete report has no faithful representation (`cli/src/core/operation.ts:513-540`; schema `operation_schema.ts:269-285`).
-- The binding stores tree IDs and digests but not the prompt-required base/candidate commit revisions as distinct fields (`cli/src/core/operation.ts:481-492`).
+- AI Slop separates two `topReasons` from its findings and may return no findings; the v17 type stores both independently.
+- Security and Code now retain `reviewStatus`, prompt version, base/candidate revisions, context digest, evidence ranges and limitations; Code also persists navigation coverage.
+- Reports retain categorical confidence and use an explicit `INCOMPLETE` outcome; those reports are persistable but not eligible.
+- The immutable quality binding now includes optional commit revisions for the upgraded contract; v16 bindings without them preserve their original digest.
 
-Mapping these reports into the current schema would either reject valid prompt output or discard evidence required by the accepted contract. The next V132-09 slice should version the persisted report contract, preserve the structured report fields and canonical hash inputs, distinguish incomplete from submitted reviews, and ensure pre-contract records cannot satisfy the gate. The prompts have received source review; they are not yet runtime-approved.
+The prompts have received source review; they are not yet runtime-approved. The schema contract alone does not establish report authenticity, reviewer independence, or runtime adherence to the prompts.
 
 ## Reference coding
 
-XERJ was queried against `nexus-cli` for operation persistence, verification, and quality-gate patterns. The index is `origin/main` only and may not include this unmerged schema branch. It located `OperationStore` and existing verification/quality paths; current branch source was inspected directly. No peer code was copied. Search output reinforced keeping the eligibility calculation pure and distinct from operation orchestration. The required XERJ field report was submitted after dry-run preview.
+XERJ was queried against `nexus-cli` for operation persistence, verification, and quality-gate patterns. The index is `origin/main` only and may not include this unmerged schema branch. It located `OperationStore` and existing verification/quality paths; current branch source was inspected directly. No peer code was copied. Search output reinforced keeping the eligibility calculation pure and distinct from operation orchestration. The sanitized field report was submitted after dry-run preview; GitHub fork/PR creation was unavailable, and XERJ confirmed API storage with HTTP 200.

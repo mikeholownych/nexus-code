@@ -70,7 +70,8 @@ function newestDisposition(values: readonly QualityFindingDisposition[]): Qualit
 }
 
 function submittedReviewsFor(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun[] {
-  return record.reviewRuns.filter((run) => run.role === role && run.bindingSha256 === record.binding.bindingSha256);
+  return record.reviewRuns.filter((run) => run.role === role && run.outcome === "SUBMITTED"
+    && run.bindingSha256 === record.binding.bindingSha256 && run.report?.contextDigest === record.binding.bindingSha256);
 }
 
 /**
@@ -147,7 +148,7 @@ export function evaluateQualityGate(
       add("REVIEW_INCOMPLETE", `Latest ${role} reviewer outcome is ${latest.outcome}.`, latest.runId);
       continue;
     }
-    if (latest.bindingSha256 !== expectedBindingSha256 || !runs.includes(latest)) {
+    if (latest.bindingSha256 !== expectedBindingSha256 || latest.report?.contextDigest !== expectedBindingSha256 || !runs.includes(latest)) {
       add("REVIEW_STALE", `Latest ${role} report is not bound to the selected candidate.`, latest.runId);
       continue;
     }
@@ -185,26 +186,30 @@ export function evaluateQualityGate(
     priorHead = predecessor.binding.baseTree;
   }
   const findings = relatedRecords.flatMap((sourceRecord) => sourceRecord.reviewRuns
-    .filter((run) => run.outcome === "SUBMITTED" && run.bindingSha256 === sourceRecord.binding.bindingSha256)
-    .flatMap((run) => run.findings.map((finding) => ({ sourceRecord, run, finding }))));
-  for (const { sourceRecord, run, finding } of findings) {
-    const decisions = sourceRecord.findingDispositions.filter((item) => item.reviewRunId === run.runId && item.findingId === finding.findingId);
+    .filter((run) => (run.outcome === "SUBMITTED" || run.outcome === "LEGACY_UNBOUND")
+      && run.bindingSha256 === sourceRecord.binding.bindingSha256)
+    .flatMap((run) => run.report?.findings.map((finding) => ({ sourceRecord, run, findingId: finding.id, severity: finding.severity }))
+      ?? run.legacy?.findings.map((finding) => ({ sourceRecord, run, findingId: finding.findingId, severity: finding.severity }))
+      ?? []));
+  for (const { sourceRecord, run, findingId, severity } of findings) {
+    const decisions = sourceRecord.findingDispositions.filter((item) => item.reviewRunId === run.runId && item.findingId === findingId);
     const disposition = newestDisposition(decisions);
     if (!disposition || disposition.decision === "UNRESOLVED") {
-      add("FINDING_UNDISPOSITIONED", `Finding '${finding.findingId}' has no closing disposition.`, finding.findingId);
+      add("FINDING_UNDISPOSITIONED", `Finding '${findingId}' has no closing disposition.`, findingId);
       continue;
     }
     if (disposition.decision === "FIXED") {
       const replacement = disposition.replacementReviewRunId
         ? operation.qualityChanges.flatMap((candidate) => candidate.reviewRuns).find((review) => review.runId === disposition.replacementReviewRunId)
         : undefined;
-      if (!replacement || replacement.outcome !== "SUBMITTED" || replacement.bindingSha256 !== expectedBindingSha256) {
-        add("FIX_NOT_REVIEWED", `Finding '${finding.findingId}' has no submitted review of the current candidate after the fix.`, finding.findingId);
+      if (!replacement || replacement.outcome !== "SUBMITTED" || replacement.bindingSha256 !== expectedBindingSha256
+          || replacement.report?.contextDigest !== expectedBindingSha256) {
+        add("FIX_NOT_REVIEWED", `Finding '${findingId}' has no submitted review of the current candidate after the fix.`, findingId);
       }
     }
-    if (finding.severity === "critical" || finding.severity === "high") {
+    if ((run.role === "security" || run.role === "code") && (severity === "critical" || severity === "high")) {
       if (disposition.decision !== "FIXED" && disposition.decision !== "REJECTED_WITH_REASON") {
-        add("HIGH_FINDING_NOT_CLOSED", `High-severity finding '${finding.findingId}' cannot be cleared by accepted risk.`, finding.findingId);
+        add("HIGH_FINDING_NOT_CLOSED", `High-severity finding '${findingId}' cannot be cleared by accepted risk.`, findingId);
       }
     }
   }

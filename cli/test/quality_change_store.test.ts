@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { newOperation, type QualityChangeRecord } from "../src/core/operation.js";
 import { OperationStore } from "../src/core/operation_runner.js";
-import { qualityChangeBindingSha256 } from "../src/core/operation_schema.js";
+import { qualityChangeBindingSha256, qualityReviewReportSha256 } from "../src/core/operation_schema.js";
 
 const now = Date.parse("2026-12-05T18:00:00.000Z");
 const digest = "a".repeat(64);
@@ -19,6 +19,7 @@ function operation() {
 function change(): QualityChangeRecord {
   const binding = {
     changeId: "change-1", workspaceId: "/workspace/project", baseTree: "b".repeat(40), headTree: "c".repeat(40),
+    baseRevision: "1".repeat(40), candidateRevision: "2".repeat(40),
     patchSha256: digest, acceptanceDigest: "d".repeat(64), instructionsDigest: "e".repeat(64), checkConfigDigest: "f".repeat(64),
   };
   return {
@@ -65,14 +66,20 @@ test("quality evidence append preserves the binding, is idempotent after lost ac
     const record = change();
     store.createQualityChange(opId, record);
     const first = check();
+    const report = {
+      role: "security" as const, promptVersion: "1", changeId: "change-1", baseRevision: record.binding.baseRevision!,
+      candidateRevision: record.binding.candidateRevision!, contextDigest: record.binding.bindingSha256, reviewStatus: "COMPLETE" as const,
+      securityConcern: true, limitations: [], findings: [{
+        id: "finding-1", title: "Potential issue", path: "src/a.ts", lineStart: 4, lineEnd: 4,
+        trigger: "Untrusted input", impact: "Incorrect response", severity: "medium" as const, confidence: "high" as const,
+        evidence: [{ path: "src/a.ts", lineStart: 4, lineEnd: 4, kind: "diff" as const }],
+      }],
+    };
     const review = {
       runId: "review-1", role: "security" as const, invocationId: "invocation-1", provider: "local", model: "test",
       promptSha256: digest, instructionsSha256: digest, bindingSha256: record.binding.bindingSha256,
       startedAt: new Date(now).toISOString(), completedAt: new Date(now + 1000).toISOString(), outcome: "SUBMITTED" as const,
-      reportSha256: digest, signal: true, findings: [{
-        findingId: "finding-1", summary: "Potential issue", sourceLocation: "src/a.ts:4", trigger: "Untrusted input",
-        impact: "Incorrect response", severity: "medium" as const, confidence: 0.8,
-      }],
+      report, reportSha256: qualityReviewReportSha256(report),
     };
     const disposition = {
       dispositionId: "disposition-1", reviewRunId: review.runId, findingId: "finding-1", decision: "UNRESOLVED" as const,
