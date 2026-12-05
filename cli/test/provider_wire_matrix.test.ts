@@ -33,7 +33,7 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
     if (scenario === "reasoning") return sse({ id: "c1", choices: [{ index: 0, delta: { reasoning_content: "thinking it over" } }] }) + sse({ id: "c1", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: "stop" }] }) + "data: [DONE]\n\n";
     if (scenario === "truncated") return sse({ id: "c1", choices: [{ index: 0, delta: { content: "he" }, finish_reason: "length" }] }) + "data: [DONE]\n\n";
     return scenario === "text"
-      ? sse({ id: "c1", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: "stop" }] }) + "data: [DONE]\n\n"
+      ? sse({ id: "c1", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: "stop" }], usage: { prompt_tokens: 3, completion_tokens: 2 } }) + "data: [DONE]\n\n"
       : sse({ id: "c1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }] }, finish_reason: "tool_calls" }] }) + "data: [DONE]\n\n";
   }
   if (protocol === "anthropic-messages") {
@@ -49,7 +49,7 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
     const part = scenario === "text" || scenario === "truncated"
       ? { text: "hello" }
       : { functionCall: { id: "call_1", name: "read_file", args: { path: "a.txt" } } };
-    return sse({ candidates: [{ content: { role: "model", parts: [part] }, finishReason: scenario === "truncated" ? "MAX_TOKENS" : "STOP" }] });
+    return sse({ candidates: [{ content: { role: "model", parts: [part] }, finishReason: scenario === "truncated" ? "MAX_TOKENS" : "STOP" }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2 } });
   }
   const item = scenario === "text" || scenario === "truncated"
     ? { type: "message", content: [{ type: "output_text", text: "hello" }] }
@@ -407,7 +407,10 @@ describe("per-definition request shape and reply parsing", () => {
           } else {
             const out = await client.chatCompletionStream(msgs, TOOLS, undefined, "req-matrix");
             if (scenario === "tool") assert.deepEqual(out.tool_calls, [{ id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }]);
-            else assert.equal(out.content, "hello", scenario === "reasoning" ? "reasoning text is not part of the answer" : undefined);
+            else {
+              assert.equal(out.content, "hello", scenario === "reasoning" ? "reasoning text is not part of the answer" : undefined);
+              if (scenario === "text") assert.deepEqual(client.getLastUsage(), { inputTokens: 3, outputTokens: 2 }, "provider usage is normalized without changing its input/output provenance");
+            }
           }
 
           const req = m.seen[0];
