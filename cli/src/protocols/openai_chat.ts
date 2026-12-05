@@ -107,6 +107,7 @@ export function chatStreamParser(onToken?: (t: string) => void): ChatStreamParse
     line(raw) {
       const trimmed = raw.trim();
       if (!trimmed || trimmed.startsWith(":")) return;
+      if (sawDone) throw new ProviderStreamError("Received stream data after the [DONE] terminal marker", undefined, text, true);
       if (trimmed === "data: [DONE]" || trimmed === "data:[DONE]") {
         sawDone = true;
         return;
@@ -125,6 +126,9 @@ export function chatStreamParser(onToken?: (t: string) => void): ChatStreamParse
       if (chunk && typeof chunk === "object" && chunk.error) {
         const em = typeof chunk.error === "string" ? chunk.error : chunk.error.message || JSON.stringify(chunk.error);
         throw new ChatErrorFrame(em, text, chunk.error, output);
+      }
+      if (finishReason && chunk?.choices?.some((choice: any) => choice?.finish_reason || (choice?.delta && Object.keys(choice.delta).length > 0))) {
+        throw new ProviderStreamError("Received choice data after the finish_reason terminal marker", undefined, text, true);
       }
       if (chunk && typeof chunk === "object") {
         if (chunk.usage) usage = chatUsage(chunk.usage);

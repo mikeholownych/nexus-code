@@ -25,10 +25,18 @@ const TOOLS: ToolDefinition[] = [{ type: "function", function: { name: "read_fil
 const msgs: ChatMessage[] = [{ role: "system", content: "sys" }, { role: "user", content: "hi" }];
 const KEY = "sk-matrix-key-0001";
 
-type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel" | "incomplete" | "mid-event" | "malformed" | "stall";
+type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel" | "incomplete" | "mid-event" | "malformed" | "stall" | "post-terminal";
 
 /** The streamed reply a provider of this protocol sends for a scenario. */
 function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): string {
+  if (scenario === "post-terminal") {
+    const complete = reply(protocol, "text");
+    if (protocol === "openai-chat") return `${complete}${sse({ id: "late", choices: [{ index: 0, delta: { content: "late" } }] })}`;
+    if (protocol === "openai-responses") return `${complete}${sse({ type: "response.output_text.delta", delta: "late" })}`;
+    if (protocol === "anthropic-messages") return `${complete}${sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "late" } })}`;
+    if (protocol === "gemini-generate-content") return `${complete}${sse({ candidates: [{ content: { role: "model", parts: [{ text: "late" }] } }] })}`;
+    throw new Error(`post-terminal fixture is not defined for ${protocol}`);
+  }
   if (protocol === "openai-chat") {
     if (scenario === "reasoning") return sse({ id: "c1", choices: [{ index: 0, delta: { reasoning_content: "thinking it over" } }] }) + sse({ id: "c1", choices: [{ index: 0, delta: { content: "hello" }, finish_reason: "stop" }] }) + "data: [DONE]\n\n";
     if (scenario === "truncated") return sse({ id: "c1", choices: [{ index: 0, delta: { content: "he" }, finish_reason: "length" }] }) + "data: [DONE]\n\n";
@@ -389,7 +397,7 @@ describe("per-definition request shape and reply parsing", () => {
   });
 
   for (const def of allProviders().filter((d) => d.auth !== "oauth").concat(OPERATOR_FIXTURES)) {
-    const scenarios: Scenario[] = def.protocol === "openai-chat" ? ["text", "tool", "reasoning", "truncated", "error"] : ["text", "tool", "truncated"];
+    const scenarios: Scenario[] = def.protocol === "openai-chat" ? ["text", "tool", "reasoning", "truncated", "error", "post-terminal"] : ["text", "tool", "truncated", "post-terminal"];
     for (const scenario of scenarios) {
       test(`${def.id}: ${scenario}`, async () => {
         setOperatorProviders(OPERATOR_FIXTURES);
@@ -404,6 +412,9 @@ describe("per-definition request shape and reply parsing", () => {
           } else if (scenario === "truncated") {
             await assert.rejects(client.chatCompletionStream(msgs, TOOLS, undefined, "req-matrix"), (e: any) => e instanceof InferenceError && e.kind === "output_truncated");
             assert.equal(m.seen.length, 1, "reported truncation is not retried");
+          } else if (scenario === "post-terminal") {
+            await assert.rejects(client.chatCompletionStream(msgs, TOOLS, undefined, "req-matrix"), (e: any) => e instanceof InferenceError && e.kind === "malformed_event");
+            assert.equal(m.seen.length, 1, "invalid events after a terminal marker are not replayed");
           } else {
             const out = await client.chatCompletionStream(msgs, TOOLS, undefined, "req-matrix");
             if (scenario === "tool") assert.deepEqual(out.tool_calls, [{ id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }]);

@@ -91,3 +91,35 @@ test("Bedrock Converse provider max_tokens is rejected as truncated output", asy
     await new Promise<void>((r) => server.close(() => r()));
   }
 });
+
+test("Bedrock Converse rejects content after messageStop even when trailing usage metadata is valid", async () => {
+  let requests = 0;
+  const server = http.createServer((_req, res) => {
+    requests++;
+    res.writeHead(200, { "Content-Type": "application/vnd.amazon.eventstream" });
+    res.end(Buffer.concat([
+      ev("contentBlockDelta", { contentBlockIndex: 0, delta: { text: "complete" } }),
+      ev("messageStop", { stopReason: "end_turn" }),
+      ev("metadata", { usage: { inputTokens: 3, outputTokens: 2 } }),
+      ev("contentBlockDelta", { contentBlockIndex: 0, delta: { text: "late" } }),
+    ]));
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const saved = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+  process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+  process.env.AWS_REGION = "us-east-1";
+  setOperatorProviders([{ id: "bedrock", label: "Bedrock", protocol: "bedrock-converse", auth: "sigv4", baseUrl: url, usage: "native", methods: [] }]);
+  try {
+    const cfg = { provider: "bedrock", endpoint: url, model: "anthropic.claude-x-v1:0", maxSteps: 4, workspace: os.tmpdir(), shell: "bash" } as HarnessConfig;
+    await assert.rejects(new LocalLlmClient(cfg).chatCompletionStream([{ role: "user", content: "hi" }], []), (e: any) => e instanceof InferenceError && e.kind === "malformed_event");
+    assert.equal(requests, 1, "post-terminal content is rejected without replaying the inference request");
+  } finally {
+    setOperatorProviders([]);
+    for (const [k, v] of [["AWS_ACCESS_KEY_ID", saved.id], ["AWS_SECRET_ACCESS_KEY", saved.key], ["AWS_REGION", saved.region]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+});
