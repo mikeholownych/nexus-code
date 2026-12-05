@@ -9,7 +9,7 @@
 
 **Nexus Code exists to make AI-assisted coding work recoverable, isolated, and verifiable before merge.** Supported long-running jobs persist progress and allow bounded recovery after a crash. Agents can work in separate Git worktrees. Before `nexus worktree merge`, Nexus requires a passing verification record bound to the exact Git tree; verification receipts carry a SHA-256 digest. Skipping the merge gate requires an explicit waiver with a recorded reason.
 
-> **Status:** the latest stable release is [v1.3.0](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.0). External qualification is pending; see [`docs/releases/v1.3.0.md`](docs/releases/v1.3.0.md) for the release scope, evidence, and known limits. A stable tag alone does not establish release readiness or frontier-grade performance; see [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases) and [`docs/releases/`](docs/releases/).
+> **Status:** the latest stable release is [v1.3.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.1). Exact-artifact T4 fault injection passed; held-out T2/T3 and external E5 provider checks remain deferred and unqualified. This single-maintainer release has no independent human review and does not claim G6 completion or frontier-grade performance. See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for evidence and known limits.
 >
 ---
 
@@ -100,7 +100,7 @@ export PATH="$HOME/.local/bin:$PATH"
 > [!NOTE]
 > To pin a release or install a prerelease, set `NEXUS_VERSION` to a tag from [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases):
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.0 sh
+> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.1 sh
 > ```
 
 ### 2. Inference Setup

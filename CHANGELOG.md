@@ -6,6 +6,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Detailed per-release documentation is maintained in [`docs/releases/`](docs/releases/).
 
+## [v1.3.1] - 2026-12-05
+
+Stable v1.3.1 release. Candidate and release scope: [`docs/releases/v1.3.1-rc.6.md`](docs/releases/v1.3.1-rc.6.md). Exact-artifact T4 fault injection passed 45/45 cases; held-out T2/T3 and external E5 provider checks remain deferred and unqualified. See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for evidence and limits. This release does not claim G6 completion, independent human review, or frontier-grade performance.
+
+### Changed
+- Bounded trigram-index memory, safer malformed Git-operation handling, non-UTF-8 environment handling, and flushed upgrade output.
+- Evaluator cleanup now continues after workspace-normalization failure, and a qualification matrix stops after a cleanup failure.
+- Effective context-limit diagnostics identify the source of the reported limit.
+
 ## [v1.3.0] - 2026-11-25
 
 Stable v1.3.0 release. Candidate scope and known limits: [`docs/releases/v1.3.0-rc.1.md`](docs/releases/v1.3.0-rc.1.md). Stable-release note: [`docs/releases/v1.3.0.md`](docs/releases/v1.3.0.md). External qualification was pending when the notes were written; this is not a frontier-grade claim.
