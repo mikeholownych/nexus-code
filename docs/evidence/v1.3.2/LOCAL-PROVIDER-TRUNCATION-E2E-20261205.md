@@ -22,7 +22,7 @@ At `2026-12-05T06:46:57Z`, the operator cancelled the operation after a provider
 - researcher still in the read-only research phase; architect, implementation, verification, and review units did not run;
 - no candidate diff, verifier result, review receipt, or acceptance.
 
-The local gateway service `aihost-orchestrator-gateway.service` was active. Its configured worker `aihost-vllm-worker1.service` was failed with `Result=exit-code`, `ExecMainStatus=2`, `NRestarts=3`, and last exit timestamp `2026-12-05 06:45:32 UTC`. A TCP connection from the CLI to the gateway was established but had no recent data when inspected. This is a concrete provider-host readiness problem observed during the attempt. There is no request-correlated gateway trace proving that the worker failure caused all three unknown outcomes, so their individual cause remains unassigned.
+The local gateway service `aihost-orchestrator-gateway.service` was active. Its configured worker `aihost-vllm-worker1.service` was failed with `Result=exit-code`, `ExecMainStatus=2`, `NRestarts=3`, and last exit timestamp `2026-12-05 06:45:32 UTC`. A read-only journal check showed vLLM rejecting the configured `--speculative-config` value `{method:qwen3_5_mtp,num_speculative_tokens:3}` because it could not parse it as JSON (`status=2/INVALIDARGUMENT`); after three restarts systemd stopped retrying. A TCP connection from the CLI to the gateway was established but had no recent data when inspected. This identifies a local inference worker configuration failure during the attempt. There is no request-correlated gateway trace proving that the worker failure caused all three unknown outcomes, so their individual cause remains unassigned.
 
 ## Reproduction and evidence commands
 
@@ -48,6 +48,13 @@ Worker state was checked read-only:
 ```sh
 ssh -o BatchMode=yes -o ConnectTimeout=4 10.0.8.5 \
   'systemctl show aihost-vllm-worker1.service -p ActiveState -p SubState -p Result -p ExecMainStatus -p ExecMainExitTimestamp -p NRestarts'
+```
+
+The worker error was confirmed from the service journal:
+
+```sh
+ssh -o BatchMode=yes -o ConnectTimeout=4 10.0.8.5 \
+  'journalctl -u aihost-vllm-worker1.service -n 40 --no-pager -o cat'
 ```
 
 ## Interpretation and next action
