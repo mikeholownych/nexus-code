@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { newOperation, type QualityChangeRecord, type QualityReviewRun } from "../src/core/operation.js";
+import { newOperation, type QualityAiSlopReport, type QualityChangeRecord, type QualityReviewRun } from "../src/core/operation.js";
 import { OperationStore } from "../src/core/operation_runner.js";
 import { CURRENT_OPERATION_SCHEMA_VERSION, InvalidOperationStateError, migrateOperationState, qualityChangeBindingSha256, qualityReviewReportSha256, validateOperationState } from "../src/core/operation_schema.js";
 import { evaluateQualityGate } from "../src/core/quality_gate.js";
@@ -184,6 +184,35 @@ test("incomplete reviewer reports are retained but cannot satisfy the gate", () 
   const gate = evaluateQualityGate(op, record.binding.changeId, record.binding.bindingSha256, { requiredChecks: [] });
   assert.equal(gate.eligible, false);
   assert.ok(gate.reasons.some((reason) => reason.code === "REVIEW_INCOMPLETE" && reason.evidenceId === run.runId));
+});
+
+test("a complete AI Slop report may have no findings but needs evidence for both top reasons", () => {
+  const op = operation();
+  const record = qualityChange();
+  const evidence = [{ path: "src/file.ts", lineStart: 1, lineEnd: 2, kind: "diff" as const }];
+  const report: QualityAiSlopReport = {
+    role: "ai_slop", promptVersion: "1", changeId: record.binding.changeId,
+    baseRevision: record.binding.baseRevision!, candidateRevision: record.binding.candidateRevision!,
+    contextDigest: record.binding.bindingSha256, reviewStatus: "COMPLETE", rating: "Low", slopConcern: false,
+    topReasons: [
+      { reason: "No actionable slop was found in the changed implementation.", evidence: [...evidence] },
+      { reason: "No second distinct concern is supported by the diff.", evidence: [...evidence] },
+    ],
+    findings: [], limitations: [],
+  };
+  const run: QualityReviewRun = {
+    runId: "review-slop-empty", role: "ai_slop", invocationId: "invoke-slop-empty", provider: "local", model: "test",
+    promptSha256: digest, instructionsSha256: digest, bindingSha256: record.binding.bindingSha256,
+    startedAt: new Date(NOW).toISOString(), completedAt: new Date(NOW + 1000).toISOString(),
+    outcome: "SUBMITTED", report, reportSha256: qualityReviewReportSha256(report),
+  };
+  record.reviewRuns.push(run);
+  op.qualityChanges.push(record);
+  assert.doesNotThrow(() => validateOperationState(op));
+
+  report.topReasons[0].evidence = [];
+  run.reportSha256 = qualityReviewReportSha256(report);
+  assert.throws(() => validateOperationState(op), /invalid AI Slop role fields/);
 });
 
 test("v16 submitted summaries migrate to legacy-unbound evidence and cannot retain gate status", () => {

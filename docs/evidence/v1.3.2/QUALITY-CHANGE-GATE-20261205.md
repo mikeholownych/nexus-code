@@ -40,7 +40,7 @@ The deterministic tests cover accepted complete evidence, missing and nonpassing
 
 Final v17 report-contract verification, from `cli/` with a temporary `HOME` and `XDG_CONFIG_HOME`, on Node v24.11.1:
 
-- `node --import tsx --test test/quality_change_schema.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **19 passed, 0 failed**.
+- `node --import tsx --test test/quality_change_schema.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **20 passed, 0 failed**.
 - `npm run typecheck` — **exit 0**.
 - `git diff --check` — **exit 0**.
 

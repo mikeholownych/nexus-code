@@ -313,7 +313,8 @@ function validateQualityReviewReport(
     if (!Array.isArray(report.topReasons) || report.topReasons.length !== 2
         || report.topReasons.some((reason) => !qualityObject(reason) || !exactKeys(reason, ["reason", "evidence"])
           || !qualityText(reason.reason, 4096) || !Array.isArray(reason.evidence) || reason.evidence.length > 64
-          || !reason.evidence.every(validEvidenceReference))
+          || !reason.evidence.every(validEvidenceReference)
+          || (complete && reason.evidence.length === 0))
         || (complete && ((report.rating !== "Low" && report.rating !== "Medium" && report.rating !== "Large")
           || typeof report.slopConcern !== "boolean" || report.slopConcern !== (report.findings.length > 0)))
         || (!complete && (report.rating !== null || report.slopConcern !== null))) {
