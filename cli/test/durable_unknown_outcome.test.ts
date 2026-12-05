@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DurableStateManager, type DurableTaskState } from "../src/core/state.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
+import { argsFingerprint } from "../src/core/operation_identity.js";
 
 test("durable operation state preserves unknown outcome through recovery", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-unknown-operation-"));
@@ -28,7 +29,10 @@ test("durable operation state preserves unknown outcome through recovery", () =>
     activePlan: [],
     milestones: [],
     validationReceipts: [],
-    messages: [{ role: "user", content: "perform an operation" }],
+    messages: [
+      { role: "user", content: "perform an operation" },
+      { role: "assistant", content: "", tool_calls: [{ id: "call-unknown", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "a.txt" }) } }] },
+    ],
   };
 
   try {
@@ -38,7 +42,7 @@ test("durable operation state preserves unknown outcome through recovery", () =>
       seq: 1,
       toolName: "write_file",
       argsSummary: "{path:a.txt}",
-      argsHash: "a".repeat(64),
+      argsHash: argsFingerprint("write_file", { path: "a.txt" }),
     });
     const ended = manager.recordOperationEnd(state.taskId, "call-unknown", {
       success: false,
@@ -66,12 +70,36 @@ test("durable operation state preserves unknown outcome through recovery", () =>
       invocationId: "call-unknown",
       seq: 1,
       toolName: "write_file",
-      argsHash: "a".repeat(64),
+      argsHash: argsFingerprint("write_file", { path: "a.txt" }),
       reason: "Inspected the target path; the file was not created.",
       reconciledAt: reconciled.lastNoEffectReconciliation?.reconciledAt,
     });
     assert.ok(Number.isFinite(Date.parse(reconciled.lastNoEffectReconciliation!.reconciledAt)));
     assert.equal(manager.loadTaskState(state.taskId).lastNoEffectReconciliation?.seq, 1, "the operator decision survives a reload");
+    const reconciledToolResult = manager.loadTaskState(state.taskId).messages.find((message) => message.role === "tool");
+    assert.match(reconciledToolResult?.role === "tool" ? reconciledToolResult.content : "", /operator inspected this call and reports that it had no effect/i);
+    assert.match(reconciledToolResult?.role === "tool" ? reconciledToolResult.content : "", /did not independently verify/i);
+
+    const noMatchingCall: DurableTaskState = {
+      ...state,
+      taskId: "task-no-matching-call",
+      sessionId: "session-no-matching-call",
+      id: "session-no-matching-call",
+      messages: [],
+      status: "interrupted",
+      currentOperation: {
+        invocationId: "call-no-message",
+        seq: 7,
+        toolName: "write_file",
+        argsHash: argsFingerprint("write_file", { path: "missing.txt" }),
+        startedAt: new Date(0).toISOString(),
+        status: "outcome_unknown",
+        outcomeUnknown: true,
+      },
+    };
+    manager.saveTaskState(noMatchingCall);
+    assert.throws(() => manager.reconcileOperationNoEffect(noMatchingCall.taskId, 7, "checked target"), /cannot safely bind reconciliation/i);
+    assert.equal(manager.loadTaskState(noMatchingCall.taskId).currentOperation?.seq, 7, "a missing matching call leaves the unknown marker intact");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

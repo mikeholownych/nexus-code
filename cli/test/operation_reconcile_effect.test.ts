@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { DurableStateManager, type DurableTaskState } from "../src/core/state.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
+import { argsFingerprint } from "../src/core/operation_identity.js";
 
 const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -31,12 +32,12 @@ test("operation reconcile-effect is bound to an unresolved task sequence and req
     activePlan: [],
     milestones: [],
     validationReceipts: [],
-    messages: [],
+    messages: [{ role: "assistant", content: "", tool_calls: [{ id: "call-1", type: "function", function: { name: "run_command", arguments: JSON.stringify({ command: "touch target" }) } }] }],
     currentOperation: {
       invocationId: "call-1",
       seq: 4,
       toolName: "run_command",
-      argsHash: "b".repeat(64),
+      argsHash: argsFingerprint("run_command", { command: "touch target" }),
       startedAt: new Date(0).toISOString(),
       status: "outcome_unknown",
       outcomeUnknown: true,
@@ -57,7 +58,8 @@ test("operation reconcile-effect is bound to an unresolved task sequence and req
   assert.equal(previewStatus, 2);
   assert.match(previewStdout, /Unresolved operation 4/);
   assert.match(previewStdout, /run_command/);
-  assert.match(previewStdout, new RegExp("b".repeat(64)));
+  assert.match(previewStdout, /--seq <shown-sequence> --confirm-no-effect --reason/);
+  assert.match(previewStdout, new RegExp(argsFingerprint("run_command", { command: "touch target" })));
   assert.equal(manager.loadTaskState(task.taskId).currentOperation?.seq, 4, "preview cannot clear the marker");
 
   let missingReasonStatus = 0;
@@ -85,4 +87,7 @@ test("operation reconcile-effect is bound to an unresolved task sequence and req
   assert.equal(saved.lastNoEffectReconciliation?.seq, 4);
   assert.equal(saved.lastNoEffectReconciliation?.toolName, "run_command");
   assert.equal(saved.lastNoEffectReconciliation?.reason, "Checked the target; no change occurred.");
+  const result = saved.messages.find((message) => message.role === "tool");
+  assert.match(result?.role === "tool" ? result.content : "", /no effect/i);
+  assert.match(result?.role === "tool" ? result.content : "", /did not independently verify/i);
 });

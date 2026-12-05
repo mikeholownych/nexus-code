@@ -27,6 +27,7 @@ import { writeFileDurably, writePrivateFile, appendLinesDurably, readArchiveLine
 import { protectArchivedMessages } from "./persistence_protection.js";
 import { updateTaskMessages, readTaskMessages, TaskMessageLogError, type TaskMessageCursor } from "./task_message_log.js";
 import { withStateStoreGuard } from "./state_store_guard.js";
+import { argsFingerprint } from "./operation_identity.js";
 import type { VerificationConfigAttempt } from "../security.js";
 import type { CommandRuleDecision } from "./command_rules.js";
 import type { ContextInventorySnapshot, InferenceContextManifest } from "./context_inventory.js";
@@ -104,6 +105,31 @@ export interface NoEffectReconciliationRecord {
   argsHash?: string;
   reason: string;
   reconciledAt: string;
+}
+
+function recordNoEffectToolResult(messages: ChatMessage[], operation: InFlightOperationRecord, reason: string): boolean {
+  if (!operation.argsHash) return false;
+  let matchedCall: { id: string; name: string } | undefined;
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const call of message.tool_calls ?? []) {
+      const name = call?.function?.name;
+      if (typeof call?.id !== "string" || !call.id || typeof name !== "string" || name !== operation.toolName) continue;
+      const rawArgs = call.function.arguments;
+      let args: unknown = rawArgs;
+      if (typeof rawArgs === "string") {
+        try { args = JSON.parse(rawArgs); }
+        catch { args = { raw: rawArgs }; }
+      }
+      if (argsFingerprint(name, args) === operation.argsHash) matchedCall = { id: call.id, name };
+    }
+  }
+  if (!matchedCall) return false;
+  const content = `Operator reconciliation: the operator inspected this call and reports that it had no effect. Nexus did not independently verify that claim. Reason recorded by the operator: ${reason}`;
+  const existing = messages.find((message) => message.role === "tool" && message.tool_call_id === matchedCall!.id);
+  if (existing && existing.role === "tool") existing.content = content;
+  else messages.push({ role: "tool", tool_call_id: matchedCall.id, name: matchedCall.name, content });
+  return true;
 }
 
 export interface DurableWorktreeBinding {
@@ -839,6 +865,9 @@ export class DurableStateManager {
       if (!op || op.seq !== seq) throw new Error("the task does not have the requested unresolved operation sequence");
       if (!["outcome_unknown", "interrupted"].includes(op.status)) {
         throw new Error(`operation ${seq} is ${op.status}; only unknown or interrupted outcomes can be reconciled`);
+      }
+      if (!op.argsHash || !recordNoEffectToolResult(state.messages, op, note)) {
+        throw new Error("cannot safely bind reconciliation to the unresolved tool call; its saved call or argument fingerprint is unavailable");
       }
       state.lastNoEffectReconciliation = {
         invocationId: op.invocationId,

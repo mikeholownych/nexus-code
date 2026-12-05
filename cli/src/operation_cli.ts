@@ -371,7 +371,7 @@ export function registerOperationCommands(program: Command): void {
       if (!options.confirmNoEffect) {
         console.log(`Unresolved operation ${current.seq ?? "unavailable"}: ${safeTerminal(current.toolName)}; outcome may be unknown.`);
         console.log(`Argument fingerprint: ${current.argsHash ?? "unavailable"}`);
-        console.log("Inspect the external effect first. To clear this exact marker after confirming no effect, rerun with --confirm-no-effect --reason <what-you-checked>.");
+        console.log("Inspect the external effect first. To clear this exact marker after confirming no effect, rerun with --seq <shown-sequence> --confirm-no-effect --reason <what-you-checked>.");
         process.exitCode = 2;
         return;
       }
