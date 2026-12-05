@@ -16,6 +16,12 @@ The installer downloads the matching versioned client archive and `SHA256SUMS` f
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+Or pass `--modify-path` to have the installer add it to your shell profile for you (opt-in; nothing outside `~/.local` is written otherwise):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh -s -- --modify-path
+```
+
 Without `NEXUS_VERSION`, the installer follows the latest stable release. To pin a version or install a prerelease, set `NEXUS_VERSION` to a tag already published on [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases). The `v1.3.1` examples below use the current stable tag; replace it with another published tag if you need a different version:
 
 ```sh
@@ -25,6 +31,40 @@ curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/insta
 For inspect-before-running, download [install.sh](https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh), read it, then run `sh install.sh`.
 
 The release package includes the TypeScript client, production Node dependencies, `harness-core`, and the Ratatui `nexus-tui` binary. Node is an external runtime prerequisite. Current release support is limited to Linux x86-64/glibc; macOS, Windows, ARM, musl, and other architectures are not claimed.
+
+### Installer options
+
+The installer accepts flags (pass them after `sh -s --` when piping) and the equivalent environment variables. Flags override environment variables.
+
+| Flag | Environment variable | Default | Purpose |
+|---|---|---|---|
+| `-h`, `--help` | — | — | Print usage and exit |
+| `-v`, `--version <tag>` | `NEXUS_VERSION` | latest stable | Install a specific release tag |
+| `--prefix <dir>` | `NEXUS_PREFIX` | `~/.local` | Install prefix |
+| `--force` | `NEXUS_FORCE=1` | off | Reinstall even if the version is present |
+| `--modify-path` | `NEXUS_MODIFY_PATH=1` | off | Add the bin dir to your shell profile |
+| `--no-modify-path` | — | on | Never modify a shell profile |
+| `--binary <path>` | — | — | Install from a local release archive (no network) |
+| `--allow-sudo` | `NEXUS_INSTALL_ALLOW_SUDO=1` | off | Permit an intentional root install |
+| `--verify-attestation <auto\|0\|1>` | `NEXUS_VERIFY_ATTESTATION` | `auto` | Provenance verification policy |
+| — | `NEXUS_RELEASE_BASE_URL` | GitHub releases | Override the download base URL |
+| — | `NEXUS_RELEASES_API` | GitHub API | Override the releases API URL |
+| — | `NEXUS_CONNECT_TIMEOUT` | `15` | curl connect timeout (seconds) |
+| — | `NEXUS_MAX_TIME` | `120` | curl total timeout (seconds) |
+| — | `GITHUB_TOKEN` | — | Raises the API rate limit; never printed |
+| — | `TMPDIR` | `/tmp` | Temporary directory |
+
+Examples:
+
+```sh
+# Pin a version and install into a custom prefix
+curl -fsSL .../install.sh | sh -s -- --version v1.3.1 --prefix "$HOME/.local-nexus"
+
+# Offline install from an archive you already downloaded and verified
+sh install.sh --binary ./nexus-linux-x86_64-v1.3.1.tar.gz
+```
+
+The installer refuses to overwrite a package-manager-managed install (use that package manager instead) and warns when run from inside a Nexus source checkout (use `git pull && make build`). Pass `--force` to override either.
 
 ## Configure an inference endpoint
 
