@@ -198,12 +198,6 @@ export class GoalOrchestrator {
     throw new Error(`no active goal can be selected; choose one id from: ${goals.map((goal) => goal.id).join(", ")}`);
   }
 
-  private persistInitialLedger(id: string, objective: string): void {
-    const task = this.store.manager.loadTaskState(id, this.config.workspace);
-    task.objective = createLedger(objective, new Date(this.options.now?.() ?? Date.now()).toISOString());
-    this.store.manager.saveTaskState(task);
-  }
-
   private usage(operation: DurableOperationState): GoalUsage {
     return collectOperationUsage(operation, (taskId) => this.store.manager.loadTaskState(taskId, this.config.workspace).tokenStats);
   }
@@ -257,8 +251,7 @@ export class GoalOrchestrator {
     if (!reviewer || !operation.units.some((unit) => unit.id === "verify")) throw new Error("goal workflow is missing its verification or independent review unit");
     // Independent acceptance review must inspect the post-verification candidate, including any test changes.
     reviewer.dependsOn = ["verify"];
-    this.store.save(operation);
-    this.persistInitialLedger(id, text);
+    this.store.save(operation, createLedger(text, new Date(this.options.now?.() ?? Date.now()).toISOString()));
     const result = await driveOperation(operation, {
       store: this.store,
       executor: this.executor,

@@ -108,6 +108,62 @@ test("a full goal uses the existing team DAG, waits for verification before inde
   }
 });
 
+test("the initial objective ledger and operation publish together before goal work is dispatched", async () => {
+  const f = fixture();
+  const objective = "Recover the saved goal before beginning work";
+  const manager = f.store.manager as any;
+  const saveTaskState = manager.saveTaskState.bind(manager);
+  let failInitialSave = true;
+  let initialStateIncludedLedger = false;
+  let executorCalls = 0;
+  manager.saveTaskState = (...args: unknown[]) => {
+    const task = args[0] as any;
+    if (task.title?.startsWith("Operation: ")) {
+      initialStateIncludedLedger = task.objective?.objective === objective && task.operation?.objective === objective;
+      if (failInitialSave) throw new Error("injected initial goal persistence failure");
+    }
+    return saveTaskState(...args);
+  };
+  try {
+    const executor: WorkUnitExecutor = {
+      async run(unit) {
+        executorCalls++;
+        assert.equal(initialStateIncludedLedger, true, "the first durable operation record includes its objective ledger");
+        const savedGoal = f.store.list().find((operation) => operation.id.startsWith("goal-"));
+        assert.ok(savedGoal);
+        assert.equal(f.store.manager.loadTaskState(savedGoal.id, f.workspace).objective?.objective, objective);
+        return {
+          kind: "completed",
+          summary: unit.id === "review" ? "ACCEPT: persisted objective evidence" : `${unit.id} complete`,
+          outcome: unit.id === "verify" ? "VERIFIED" : "COMPLETED",
+          ...(unit.id === "verify" ? { verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } } : {}),
+        };
+      },
+    };
+    const orchestrator = new GoalOrchestrator(f.config, {
+      store: f.store,
+      resources: f.resources,
+      executor,
+      maxInProcessWaitMs: 10_000,
+    });
+
+    await assert.rejects(orchestrator.start(objective));
+    assert.equal(executorCalls, 0, "failed initial persistence prevents dispatch");
+    assert.equal(f.store.list().some((operation) => operation.id.startsWith("goal-")), false, "no half-created goal is visible");
+
+    failInitialSave = false;
+    const result = await orchestrator.start(objective);
+    assert.equal(initialStateIncludedLedger, true);
+    assert.ok(executorCalls > 0);
+    assert.equal(result.operation.units.every((unit) => unit.status === "COMPLETE"), true);
+    assert.equal(result.status, "BLOCKED", "an atomically saved initial ledger does not close unaccepted requirements");
+    assert.match(result.reason ?? "", /Requirements remain open/);
+  } finally {
+    manager.saveTaskState = saveTaskState;
+    f.cleanup();
+  }
+});
+
 test("a goal completes only with a closed requirement ledger, passing verifier and independent ACCEPT receipt", () => {
   const f = fixture();
   try {
