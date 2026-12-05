@@ -443,6 +443,64 @@ test("HTTP failure settlement follows provider execution classification across c
   }
 });
 
+test("a local chat endpoint finish_reason=error cannot complete a durable operation", async (t) => {
+  for (const streaming of [false, true]) {
+    const mode = streaming ? "stream" : "chat";
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), `nexus-local-finish-error-${mode}-`));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    await withServer((_req, res, body) => {
+      if (JSON.parse(body).stream) {
+        sseHead(res);
+        res.end(frame({ choices: [{ index: 0, delta: { content: "backend failed" }, finish_reason: "error" }] }) + "data: [DONE]\n\n");
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+        res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "backend failed" }, finish_reason: "error" }] }));
+      }
+    }, async (base, seen) => {
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      const state = newOperation(
+        `op-local-finish-error-${mode}`,
+        "Reject a provider-reported failed completion",
+        [{ id: "unit", prompt: "one bounded request" }],
+        [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+        Date.now(),
+        { maxInferenceCalls: 1 },
+      );
+      let failure: unknown;
+      const runner = new OperationRunner(state, {
+        executor: {
+          run: async () => {
+            try {
+              const llm = client(base);
+              if (streaming) await llm.chatCompletionStream(msgs, [], () => {});
+              else await llm.chatCompletion(msgs, []);
+              return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+            } catch (error) {
+              failure = error;
+              return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider returned finish_reason=error", question: "The provider reported a failed completion.", options: [] };
+            }
+          },
+        },
+        persist: (saved) => store.save(saved),
+      });
+      const result = await runner.run();
+      const durable = store.load(state.id);
+      assert.ok(failure instanceof InferenceError, "the provider failure must remain typed");
+      assert.equal((failure as InferenceError).kind, "provider_error_frame");
+      assert.notEqual(result.status, "COMPLETE", "a provider-reported error is not a successful answer");
+      assert.equal(seen.length, 1, "the completed error response is not replayed");
+      assert.equal(durable.inferenceCalls, 1, "the admitted request remains charged");
+      assert.equal(durable.inferenceOutcomeUnknowns, 0, "a complete provider error response is not an unknown transport outcome");
+      assert.deepEqual(durable.pendingInferenceCalls, []);
+    });
+  }
+});
+
 test("DNS failures settle as NOT_EXECUTED in chat, stream, and native dispatch", async (t) => {
   // RFC 2606 reserves .invalid, so these requests cannot reach a provider even when external DNS is enabled.
   const endpoint = "https://nexus-v132-dns-probe.invalid/v1";
