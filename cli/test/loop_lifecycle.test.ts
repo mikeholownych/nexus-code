@@ -162,6 +162,57 @@ test("loop resume reuses its checkpointed child id when child persistence fails 
   } finally { f.cleanup(); }
 });
 
+test("loop recovery does not rerun a completed child when the parent settlement write fails", async () => {
+  const f = fixture();
+  let executorCalls = 0;
+  const executor: WorkUnitExecutor = {
+    async run(unit) {
+      executorCalls++;
+      return {
+        kind: "completed",
+        summary: unit.id === "review" ? "ACCEPT: independent evidence review passed" : `${unit.id} complete`,
+        outcome: unit.id === "verify" ? "VERIFIED" : "COMPLETED",
+        ...(unit.id === "verify" ? { verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } } : {}),
+      };
+    },
+  };
+  const manager = f.store.manager as any;
+  const saveTaskState = manager.saveTaskState.bind(manager);
+  let failParentSettlement = true;
+  manager.saveTaskState = (...args: unknown[]) => {
+    const task = args[0] as any;
+    if (failParentSettlement && task.loop?.iterations?.[0]?.status === "COMPLETE") {
+      failParentSettlement = false;
+      throw new Error("injected loop parent settlement failure");
+    }
+    return saveTaskState(...args);
+  };
+  try {
+    await assert.rejects(
+      () => new LoopOrchestrator(f.config, { store: f.store, executor, resources, maxInProcessWaitMs: 10_000 }).start("Recover completed child settlement", { maxIterations: 2 }),
+      /injected loop parent settlement failure/,
+    );
+    assert.ok(executorCalls > 0, "the child completed before the parent save failed");
+
+    const interrupted = new LoopOrchestrator(f.config, { store: f.store }).list()[0];
+    assert.ok(interrupted);
+    const childId = `${interrupted.id}-i001`;
+    assert.equal(interrupted.state.currentOperationId, childId);
+    const restartedStore = new OperationStore(f.workspace, f.store.manager.getBaseDir());
+    assert.equal(restartedStore.load(childId).status, "COMPLETE");
+    const completedCalls = executorCalls;
+
+    const resumed = await new LoopOrchestrator(f.config, { store: restartedStore, executor, resources, maxInProcessWaitMs: 10_000 }).resume(interrupted.id);
+    assert.equal(resumed.status, "COMPLETE");
+    assert.equal(resumed.state.iterations.length, 1);
+    assert.equal(resumed.state.iterations[0].operationId, childId);
+    assert.equal(executorCalls, completedCalls, "resume reconciles the settled child without rerunning its work units");
+  } finally {
+    manager.saveTaskState = saveTaskState;
+    f.cleanup();
+  }
+});
+
 test("pause is acknowledged at the durable child boundary and resume starts the next iteration", async () => {
   const f = fixture();
   let enter!: () => void;
