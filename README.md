@@ -97,6 +97,13 @@ The installer verifies SHA-256 checksums, installs the client package into `~/.l
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+> [!TIP]
+> Pass `--modify-path` to add `~/.local/bin` to your shell profile automatically, or see the [installer options](quickstart.md#installer-options) for all flags and environment variables (`--version`, `--prefix`, `--force`, `--binary`, `--verify-attestation`, and more).
+>
+> ```sh
+> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh -s -- --modify-path
+> ```
+
 > [!NOTE]
 > To pin a release or install a prerelease, set `NEXUS_VERSION` to a tag from [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases):
 > ```sh

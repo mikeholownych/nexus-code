@@ -363,4 +363,141 @@ if grep -F 'Authorization:' "$TMP/http.headers" >/dev/null; then
   exit 1
 fi
 
+# ---------------------------------------------------------------------------
+# INS-2: --help and flag parsing
+# ---------------------------------------------------------------------------
+if ! sh "$INSTALLER" --help > "$TMP/help.out" 2>&1; then
+  echo "--help did not exit 0" >&2; cat "$TMP/help.out" >&2; exit 1
+fi
+grep -q 'Usage:' "$TMP/help.out" || { echo "--help missing usage block" >&2; exit 1; }
+grep -q 'NEXUS_VERSION' "$TMP/help.out" || { echo "--help missing env var documentation" >&2; exit 1; }
+grep -q -- '--modify-path' "$TMP/help.out" || { echo "--help missing new flags" >&2; exit 1; }
+
+# Unknown flag is a non-fatal warning (documented policy) and still installs.
+if ! NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/unknown-prefix" \
+   NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+   sh "$INSTALLER" --bogus > "$TMP/unknown.out" 2>&1; then
+  echo "unknown flag aborted the install" >&2; cat "$TMP/unknown.out" >&2; exit 1
+fi
+grep -q 'unknown option --bogus ignored' "$TMP/unknown.out" || { echo "unknown flag warning missing" >&2; exit 1; }
+[ -L "$TMP/unknown-prefix/bin/nexus" ] || { echo "unknown flag did not install" >&2; exit 1; }
+
+# --version behaves like NEXUS_VERSION (a bad tag is rejected).
+if sh "$INSTALLER" --version not-a-tag > "$TMP/flag-bad.out" 2>&1; then
+  echo "bad --version accepted" >&2; exit 1
+fi
+grep -q 'version must be a release tag' "$TMP/flag-bad.out" || { echo "bad --version message missing" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# INS-1: opt-in PATH modification (idempotent, default off)
+# ---------------------------------------------------------------------------
+unset NEXUS_MODIFY_PATH
+PATHHOME="$TMP/path-home"; mkdir -p "$PATHHOME"
+if ! HOME="$PATHHOME" XDG_CONFIG_HOME= ZDOTDIR= SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
+   NEXUS_PREFIX="$TMP/path-prefix" NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+   sh "$INSTALLER" --modify-path > "$TMP/path1.out" 2>&1; then
+  echo "modify-path install failed" >&2; cat "$TMP/path1.out" >&2; exit 1
+fi
+grep -q 'export PATH=' "$PATHHOME/.zshrc" || { echo "modify-path did not write zshrc" >&2; exit 1; }
+HOME="$PATHHOME" XDG_CONFIG_HOME= ZDOTDIR= SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
+  NEXUS_PREFIX="$TMP/path-prefix" NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" --modify-path > "$TMP/path2.out" 2>&1
+[ "$(grep -c 'export PATH=' "$PATHHOME/.zshrc")" -eq 1 ] || { echo "modify-path duplicated the PATH line" >&2; exit 1; }
+grep -q 'already exists' "$TMP/path2.out" || { echo "modify-path idempotency message missing" >&2; exit 1; }
+NOFLAGHOME="$TMP/noflag-home"; mkdir -p "$NOFLAGHOME"
+HOME="$NOFLAGHOME" XDG_CONFIG_HOME= ZDOTDIR= SHELL=/bin/zsh NEXUS_VERSION="$VERSION" \
+  NEXUS_PREFIX="$TMP/noflag-prefix" NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" > "$TMP/noflag.out" 2>&1
+[ ! -e "$NOFLAGHOME/.zshrc" ] || { echo "default install modified a shell profile" >&2; exit 1; }
+grep -q 'Add this to your shell profile' "$TMP/noflag.out" || { echo "default PATH hint missing" >&2; exit 1; }
+FISHHOME="$TMP/fish-home"; mkdir -p "$FISHHOME"
+HOME="$FISHHOME" XDG_CONFIG_HOME= SHELL=/usr/bin/fish NEXUS_VERSION="$VERSION" \
+  NEXUS_PREFIX="$TMP/fish-prefix" NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" --modify-path > "$TMP/fish.out" 2>&1
+grep -q 'fish_add_path' "$FISHHOME/.config/fish/config.fish" || { echo "fish PATH setup missing" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# INS-5: offline --binary install (archive verified, single binary warned)
+# ---------------------------------------------------------------------------
+BINHOME="$TMP/bin-home"; mkdir -p "$BINHOME"
+if ! HOME="$BINHOME" NEXUS_PREFIX="$TMP/bin-prefix" \
+   sh "$INSTALLER" --binary "$TMP/release/download/$VERSION/$NAME" > "$TMP/bin1.out" 2>&1; then
+  echo "--binary archive install failed" >&2; cat "$TMP/bin1.out" >&2; exit 1
+fi
+"$TMP/bin-prefix/bin/nexus" --version | grep -F "${VERSION#v}" >/dev/null || { echo "--binary version mismatch" >&2; exit 1; }
+mkdir -p "$TMP/badbin"
+cp "$TMP/release/download/$VERSION/$NAME" "$TMP/badbin/$NAME"
+printf 'bad  %s\n' "$NAME" > "$TMP/badbin/SHA256SUMS"
+if HOME="$BINHOME" NEXUS_PREFIX="$TMP/badbin-prefix" \
+   sh "$INSTALLER" --binary "$TMP/badbin/$NAME" > "$TMP/binbad.out" 2>&1; then
+  echo "--binary accepted a bad checksum" >&2; exit 1
+fi
+grep -q 'SHA-256 verification failed' "$TMP/binbad.out" || { echo "--binary bad-checksum message missing" >&2; exit 1; }
+printf '#!/bin/sh\necho single 9.9.9\n' > "$TMP/single"; chmod +x "$TMP/single"
+HOME="$BINHOME" NEXUS_PREFIX="$TMP/single-prefix" \
+  sh "$INSTALLER" --binary "$TMP/single" > "$TMP/single.out" 2>&1
+grep -q 'single binary; provenance not verified' "$TMP/single.out" || { echo "single-binary warning missing" >&2; exit 1; }
+"$TMP/single-prefix/bin/nexus" --version | grep -F 9.9.9 >/dev/null || { echo "single-binary install failed" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# INS-6: source-checkout warning and package-manager protection
+# ---------------------------------------------------------------------------
+CO="$TMP/co"; mkdir -p "$CO/core"; : > "$CO/core/Cargo.toml"; printf '{}\n' > "$CO/package.json"
+( cd "$CO" && NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/co-prefix" \
+  NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" sh "$INSTALLER" ) > "$TMP/co.out" 2>&1
+grep -q 'looks like a Nexus source checkout' "$TMP/co.out" || { echo "source-checkout warning missing" >&2; exit 1; }
+PMPREFIX="$TMP/pm-prefix"; mkdir -p "$PMPREFIX/lib/nexus/v9.9.9"
+printf '{"formatVersion":1,"method":"package-manager","product":"nexus-code","version":"v9.9.9","prefix":"%s","installedPath":"%s","binPath":"x","managed":false,"packageManager":"apt"}\n' \
+  "$PMPREFIX" "$PMPREFIX/lib/nexus/v9.9.9" > "$PMPREFIX/lib/nexus/v9.9.9/.provenance.json"
+if NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$PMPREFIX" \
+   NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+   sh "$INSTALLER" > "$TMP/pm.out" 2>&1; then
+  echo "installer overwrote a package-manager install" >&2; exit 1
+fi
+grep -q "managed by 'apt'" "$TMP/pm.out" || { echo "package-manager refusal message missing" >&2; exit 1; }
+NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$PMPREFIX" NEXUS_FORCE=1 \
+  NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" > "$TMP/pm-force.out" 2>&1
+grep -q 'overriding a package-manager install' "$TMP/pm-force.out" || { echo "package-manager override warning missing" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# INS-4: curl timeout flags present
+# ---------------------------------------------------------------------------
+grep -q -- '--connect-timeout' "$INSTALLER" || { echo "installer missing --connect-timeout" >&2; exit 1; }
+grep -q -- '--max-time' "$INSTALLER" || { echo "installer missing --max-time" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# INS-9: TTY-aware visual experience
+# ---------------------------------------------------------------------------
+VISHOME="$TMP/vis-home"; mkdir -p "$VISHOME"
+HOME="$VISHOME" NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix" \
+  NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" > "$TMP/vis.out" 2>&1
+if grep -q $'\033' "$TMP/vis.out"; then
+  echo "non-TTY output contained ANSI escape bytes" >&2; exit 1
+fi
+grep -q 'Installed Nexus Code' "$TMP/vis.out" || { echo "visual install message missing" >&2; exit 1; }
+grep -q 'Run .nexus --help. to get started' "$TMP/vis.out" || { echo "next-steps hint missing" >&2; exit 1; }
+# NEXUS_COLOR=always forces color even when stderr is not a TTY.
+HOME="$VISHOME" NEXUS_COLOR=always NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix2" \
+  NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" > "$TMP/vis-color.out" 2>&1
+grep -q $'\033' "$TMP/vis-color.out" || { echo "NEXUS_COLOR=always did not emit color" >&2; exit 1; }
+# --no-color beats NEXUS_COLOR=always.
+HOME="$VISHOME" NEXUS_COLOR=always NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix3" \
+  NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+  sh "$INSTALLER" --no-color > "$TMP/vis-nocolor.out" 2>&1
+if grep -q $'\033' "$TMP/vis-nocolor.out"; then
+  echo "--no-color did not disable color" >&2; exit 1
+fi
+# NO_COLOR disables color under auto even if a TTY is simulated via script(1).
+if command -v script >/dev/null 2>&1; then
+  HOME="$VISHOME" NO_COLOR=1 NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix4" \
+    NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
+    script -qec "sh '$INSTALLER'" "$TMP/vis-tty.out" >/dev/null 2>&1 || true
+  if grep -q $'\033' "$TMP/vis-tty.out"; then
+    echo "NO_COLOR did not disable color on a TTY" >&2; exit 1
+  fi
+fi
+
 printf 'INSTALLER_SMOKE_PASS\n'
