@@ -100,6 +100,36 @@ test("durable operation state preserves unknown outcome through recovery", () =>
     manager.saveTaskState(noMatchingCall);
     assert.throws(() => manager.reconcileOperationNoEffect(noMatchingCall.taskId, 7, "checked target"), /cannot safely bind reconciliation/i);
     assert.equal(manager.loadTaskState(noMatchingCall.taskId).currentOperation?.seq, 7, "a missing matching call leaves the unknown marker intact");
+
+    const writeFailure: DurableTaskState = {
+      ...noMatchingCall,
+      taskId: "task-reconciliation-write-failure",
+      sessionId: "session-reconciliation-write-failure",
+      id: "session-reconciliation-write-failure",
+      messages: [{ role: "assistant", content: "", tool_calls: [{ id: "call-write-failure", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "retry.txt" }) } }] }],
+      currentOperation: {
+        invocationId: "call-write-failure",
+        seq: 8,
+        toolName: "write_file",
+        argsHash: argsFingerprint("write_file", { path: "retry.txt" }),
+        startedAt: new Date(0).toISOString(),
+        status: "outcome_unknown",
+        outcomeUnknown: true,
+      },
+    };
+    manager.saveTaskState(writeFailure);
+    const mutableManager = manager as any;
+    const originalSaveLocked = mutableManager.saveTaskStateLocked;
+    mutableManager.saveTaskStateLocked = () => { throw new Error("injected reconciliation checkpoint failure"); };
+    try {
+      assert.throws(() => manager.reconcileOperationNoEffect(writeFailure.taskId, 8, "inspected target"), /injected reconciliation checkpoint failure/);
+    } finally {
+      mutableManager.saveTaskStateLocked = originalSaveLocked;
+    }
+    const afterFailedWrite = manager.loadTaskState(writeFailure.taskId);
+    assert.equal(afterFailedWrite.currentOperation?.seq, 8, "a failed durable write leaves the prior marker in place");
+    assert.equal(afterFailedWrite.lastNoEffectReconciliation, undefined, "a failed durable write does not publish the reconciliation record");
+    assert.equal(afterFailedWrite.messages.some((message) => message.role === "tool"), false, "a failed durable write does not publish the reconciled tool result");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
