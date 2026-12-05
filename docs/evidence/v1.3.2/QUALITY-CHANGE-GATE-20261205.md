@@ -22,7 +22,7 @@ The evaluator assumes it receives a schema-validated `DurableOperationState`, an
 
 ## Versioned reviewer report contract
 
-Operation schema v17 persists the prompt-native AI Slop, Security, and Code report fields, including prompt version, frozen base/candidate revisions, context digest, review status, role-specific fields, evidence ranges, limitations, and Code navigation coverage. The full structured report is retained and its SHA-256 is recomputed from canonical JSON during state validation. A complete report is accepted only when its revisions and context digest match the immutable quality binding. An incomplete report is stored as `INCOMPLETE` and cannot satisfy review eligibility.
+Operation schema v17 persists the prompt-native AI Slop, Security, and Code report fields, including prompt version, frozen base/candidate revisions, context digest, review status, role-specific fields, evidence ranges, limitations, and Code navigation coverage. The full structured report is retained and its SHA-256 is recomputed from canonical JSON during state validation. A complete report is accepted only when its revisions and context digest match the immutable quality binding. Non-blocking limits can be disclosed in a complete report; missing material context must be reported as `INCOMPLETE`, which cannot satisfy review eligibility. Complete AI Slop reports may have no findings, but both top reasons must carry source evidence.
 
 Schema migration preserves old summary findings and their prior digest as `LEGACY_UNBOUND`, but removes their former submitted status and digest field. These records remain readable for historical dispositions and cannot count as fresh reviews. Binding hashes preserve the old v16 calculation when commit revision fields are absent, so existing quality records can migrate without changing their prior binding identity.
 
@@ -40,7 +40,7 @@ The deterministic tests cover accepted complete evidence, missing and nonpassing
 
 Final v17 report-contract verification, from `cli/` with a temporary `HOME` and `XDG_CONFIG_HOME`, on Node v24.11.1:
 
-- `node --import tsx --test test/quality_change_schema.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **20 passed, 0 failed**.
+- `node --import tsx --test test/quality_change_schema.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **21 passed, 0 failed**.
 - `npm run typecheck` — **exit 0**.
 - `git diff --check` — **exit 0**.
 

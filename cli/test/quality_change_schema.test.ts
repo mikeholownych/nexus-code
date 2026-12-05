@@ -186,6 +186,20 @@ test("incomplete reviewer reports are retained but cannot satisfy the gate", () 
   assert.ok(gate.reasons.some((reason) => reason.code === "REVIEW_INCOMPLETE" && reason.evidenceId === run.runId));
 });
 
+test("a complete report may disclose a non-blocking untraced area", () => {
+  const op = operation();
+  const record = qualityChange();
+  const run = submittedCodeReview("review-limited", "invoke-limited", record);
+  const report = run.report as Extract<NonNullable<QualityReviewRun["report"]>, { role: "code" }>;
+  report.limitations = ["The unchanged generated client was outside the candidate scope."];
+  report.navigation.untracedAreas = ["unchanged generated client"];
+  run.reportSha256 = qualityReviewReportSha256(report);
+  record.reviewRuns.push(run);
+  op.qualityChanges.push(record);
+
+  assert.doesNotThrow(() => validateOperationState(op));
+});
+
 test("a complete AI Slop report may have no findings but needs evidence for both top reasons", () => {
   const op = operation();
   const record = qualityChange();

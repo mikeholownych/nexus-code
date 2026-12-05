@@ -298,7 +298,7 @@ function validateQualityReviewReport(
   }
   if (complete && (value.baseRevision === null || value.candidateRevision === null || !qualityHash(value.contextDigest)
       || binding.baseRevision !== value.baseRevision || binding.candidateRevision !== value.candidateRevision
-      || value.contextDigest !== binding.bindingSha256 || value.limitations.length > 0)) {
+      || value.contextDigest !== binding.bindingSha256)) {
     fail("claims completion without matching frozen revisions and context");
   }
   if (value.contextDigest !== null && value.contextDigest !== binding.bindingSha256) fail("context digest does not match its quality binding");
