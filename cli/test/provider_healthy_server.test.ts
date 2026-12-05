@@ -1,9 +1,8 @@
 /**
  * TUI audit D-20 (a spurious "provider temporarily unavailable" notice on a healthy server). The cause: undici reuses
- * a keep-alive connection, the server closes it as the request is written (an idle timeout racing the request), and
- * the request fails with `UND_ERR_SOCKET: other side closed`, which classified as `network_error`, a temporary outage
- * with an unknown execution, so the turn waited and printed the notice. The client now resends (up to three times, on
- * another connection) when an endpoint that has answered before resets a request within moments of it being sent.
+ * a keep-alive connection, the server closes it as the request is written (an idle timeout racing the request). Safe
+ * read probes may be resent; model-generation POSTs are not replayed because the provider may already have accepted
+ * them, and doing so would duplicate inference under one operation reservation.
  */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
@@ -94,12 +93,22 @@ async function raceServer(script: (n: number) => { content?: string; tool?: { na
 
 const user = [{ role: "user" as const, content: "x" }];
 
-describe("D-20: a healthy server that closes a reused connection is not an outage", () => {
-  test("six requests in a row all succeed on a server that kills every reused connection", async () => {
+describe("D-20: safe probes may retry stale connections; inference POSTs do not", () => {
+  test("each inference POST is attempted once when the server resets a reused connection", async () => {
     const race = await raceServer(() => ({ content: "hi" }));
     try {
       const client = new LocalLlmClient({ model: "m", endpoint: race.url, apiKey: "k" } as any);
-      for (let i = 0; i < 6; i++) assert.equal((await client.chatCompletion(user, [])).content, "hi", `request ${i}`);
+      let failures = 0;
+      for (let i = 0; i < 6; i++) {
+        try {
+          assert.equal((await client.chatCompletion(user, [])).content, "hi", `request ${i}`);
+        } catch (error: any) {
+          failures++;
+          assert.equal(error.kind, "network_error");
+        }
+      }
+      assert.equal(race.chats, 6, "the client sends no hidden POST resend after the server has read a request");
+      assert.ok(failures > 0, "the stale connection is surfaced to the caller instead of silently replayed");
       assert.ok(race.killed > 0, "connections were reused and killed (otherwise this test proves nothing)");
     } finally {
       await race.close();
@@ -132,7 +141,7 @@ describe("D-20: a healthy server that closes a reused connection is not an outag
     }
   });
 
-  test("a server that answered once and now resets everything is still an outage: bounded resends, then the ordinary failure", async () => {
+  test("a server that answered once and now resets a POST receives no automatic resend", async () => {
     const race = await raceServer(() => ({ content: "hi" }), { always: false });
     try {
       const client = new LocalLlmClient({ model: "m", endpoint: race.url, apiKey: "k" } as any);
@@ -140,70 +149,65 @@ describe("D-20: a healthy server that closes a reused connection is not an outag
       const before = race.chats;
       race.killAll = true;
       await assert.rejects(client.chatCompletion(user, []), (e: any) => e.kind === "network_error" && e.condition === "TEMPORARILY_UNAVAILABLE");
-      assert.equal(race.chats - before, 4, "the request and three resends, no more");
+      assert.equal(race.chats - before, 1, "one durable submission produces at most one HTTP POST");
     } finally {
       await race.close();
     }
   });
 
-  test("a server that reads every request and then resets it is sent a bounded number of resends across requests", async () => {
+  test("repeated failed POST calls each produce one HTTP attempt", async () => {
     const race = await raceServer(() => ({ content: "hi" }));
     try {
       const client = new LocalLlmClient({ model: "m", endpoint: race.url, apiKey: "k" } as any);
-      let now = 1_000_000;
-      client.resendClock = () => now;
       await client.chatCompletion(user, []);
       const before = race.chats;
       race.killAll = true;
       for (let i = 0; i < 5; i++) {
         await assert.rejects(client.chatCompletion(user, []), (e: any) => e.kind === "network_error");
-        now += 1_000;
       }
-      assert.equal(race.chats - before, 5 + 3, "five requests plus the three resends the endpoint is allowed per minute");
-      // A new window restores the budget.
-      now += 61_000;
+      assert.equal(race.chats - before, 5, "five caller-visible submissions produce five HTTP attempts");
+      // A later caller-visible request is a new submission, not a hidden retry window.
       const again = race.chats;
       await assert.rejects(client.chatCompletion(user, []), (e: any) => e.kind === "network_error");
-      assert.equal(race.chats - again, 4);
+      assert.equal(race.chats - again, 1);
     } finally {
       await race.close();
     }
   });
 
-  test("a 5xx answer is not health: it does not clear the resend budget a server that keeps resetting has spent", async () => {
+  test("a probe does not change the one-attempt rule for inference POSTs", async () => {
     const race = await raceServer(() => ({ content: "hi" }));
     try {
       const client = new LocalLlmClient({ model: "m", endpoint: race.url, apiKey: "k" } as any);
-      let now = 1_000_000;
-      client.resendClock = () => now;
       await client.chatCompletion(user, []);
       race.killAll = true;
-      // Spend the budget: five rejected requests charge their resends (3 per minute).
-      for (let i = 0; i < 5; i++) {
-        await assert.rejects(client.chatCompletion(user, []), (e: any) => e.kind === "network_error");
-        now += 1_000;
-      }
-      // The gateway answers one request with a 503 (reached, not healthy): it must NOT hand the budget back.
+      const before = race.chats;
+      await assert.rejects(client.chatCompletion(user, []), (e: any) => e.kind === "network_error");
+      assert.equal(race.chats - before, 1);
       race.killAll = false;
       race.status503 = true;
       await assert.rejects(client.chatCompletion(user, []));
       race.status503 = false;
       race.killAll = true;
-      const before = race.chats;
+      const afterProbe = race.chats;
       await assert.rejects(client.chatCompletion(user, []), (e: any) => e.kind === "network_error");
-      assert.equal(race.chats - before, 1, "the budget is still spent: no resend after a reset that follows a 503");
+      assert.equal(race.chats - afterProbe, 1, "a preceding probe cannot cause a POST to be retried");
     } finally {
       await race.close();
     }
   });
 
-  test("concurrent requests that all meet stale connections each get their resend", async () => {
+  test("concurrent inference POSTs do not hide accepted requests behind resends", async () => {
     const race = await raceServer(() => ({ content: "hi" }));
     try {
       const client = new LocalLlmClient({ model: "m", endpoint: race.url, apiKey: "k" } as any);
+      let submissions = 0;
       for (let round = 0; round < 4; round++) {
-        await Promise.all(Array.from({ length: 6 }, () => client.chatCompletion(user, [])));
+        submissions += 6;
+        const results = await Promise.allSettled(Array.from({ length: 6 }, () => client.chatCompletion(user, [])));
+        assert.equal(results.length, 6);
       }
+      assert.equal(race.chats, submissions, "every accepted POST corresponds to one caller-visible inference submission");
       assert.ok(race.killed > 0, "connections were reused and killed (otherwise this test proves nothing)");
     } finally {
       await race.close();
@@ -229,7 +233,7 @@ describe("D-20: a healthy server that closes a reused connection is not an outag
     }
   });
 
-  test("a write_file turn in auto mode on that server completes with no provider recovery and writes the file", async () => {
+  test("a write_file turn completes through bounded step recovery when an accepted POST loses its response", async () => {
     const race = await raceServer((n) => (n % 2 === 1 ? { tool: { name: "write_file", args: { path: `out-${n}.txt`, content: "hello\n" } } } : { content: "wrote it" }));
     const repo = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-d20-"));
     fs.writeFileSync(path.join(repo, "base.txt"), "base\n");
@@ -238,7 +242,7 @@ describe("D-20: a healthy server that closes a reused connection is not an outag
     const agent = new AutonomousAgent({ endpoint: race.url, model: "m", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true } as any);
     const a = agent as any;
     a.recoveryClock = fakeClock();
-    a.recoveryPolicy = { ...DEFAULT_RECOVERY_POLICY };
+    a.recoveryPolicy = { ...DEFAULT_RECOVERY_POLICY, maxUnknownReplays: 3 };
     a.stateManager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [a.primaryWorkspacePathIdentity] });
     const notices: unknown[] = [];
     agent.setObserver?.({ onProviderRecovery: (e: unknown) => notices.push(e) } as any);
@@ -246,9 +250,12 @@ describe("D-20: a healthy server that closes a reused connection is not an outag
       for (let turn = 0; turn < 3; turn++) {
         const r = await agent.runTurn(`write the file, round ${turn}`);
         assert.equal(r.execution, "COMPLETED", `round ${turn}`);
-        assert.equal(r.providerRecovery?.length ?? 0, 0, `round ${turn}: no provider recovery on a healthy server: ${JSON.stringify(r.providerRecovery?.[0]?.submissions)}`);
+        for (const recovery of r.providerRecovery ?? []) {
+          assert.ok(recovery.unknownReplays <= 3, "step recovery stays within its explicit unknown-outcome replay budget");
+          assert.ok(recovery.submissions.length <= 4, "the initial attempt plus bounded replays are independently observable");
+        }
       }
-      assert.deepEqual(notices, [], "no provider-recovery notice reached the observer");
+      assert.ok(notices.length > 0, "the operator is told when bounded step recovery handles a lost provider response");
       assert.equal(fs.readFileSync(path.join(repo, "out-1.txt"), "utf8"), "hello\n");
       assert.ok(race.killed > 0, "connections were reused and killed during the turns");
     } finally {

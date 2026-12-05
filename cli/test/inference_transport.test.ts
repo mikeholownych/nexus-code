@@ -529,3 +529,61 @@ test("a response lost after provider dispatch remains a durable unknown outcome"
     },
   );
 });
+
+test("a stale keep-alive reset cannot send an operation POST more than once", async (t) => {
+  let requests = 0;
+  await withServer((_req, res) => {
+    requests++;
+    if (requests === 1) {
+      res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "first response" }, finish_reason: "stop" }] }));
+    } else {
+      // The server has consumed the full POST, then loses the connection before returning a response.
+      _req.socket.destroy();
+    }
+  }, async (base, seen) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-stale-post-admission-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const workspace = path.join(root, "workspace");
+    const stateDir = path.join(root, "state");
+    const home = path.join(root, "home");
+    fs.mkdirSync(workspace);
+    fs.mkdirSync(home);
+    const store = new OperationStore(workspace, stateDir, home);
+    const state = newOperation(
+      "op-stale-post-once",
+      "Charge every inference submission",
+      [{ id: "unit", prompt: "two bounded requests" }],
+      [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+      Date.now(),
+      { maxInferenceCalls: 2 },
+    );
+    const llm = client(base);
+    const runner = new OperationRunner(state, {
+      executor: {
+        run: async () => {
+          await llm.chatCompletion(msgs, []);
+          try {
+            await llm.chatCompletion(msgs, []);
+          } catch {
+            return {
+              kind: "failed",
+              cause: "EXECUTION_FAILED",
+              reason: "second provider outcome is unknown",
+              question: "The second provider response was lost. Stop or resume the operation?",
+              options: [],
+            };
+          }
+          return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+        },
+      },
+      persist: (saved) => store.save(saved),
+    });
+
+    await runner.run();
+    const durable = store.load(state.id);
+    assert.equal(seen.length, 2, "the second POST was accepted once and not hiddenly replayed");
+    assert.equal(durable.inferenceCalls, 2, "the persisted submission counter equals the actual provider POST count");
+    assert.equal(durable.inferenceOutcomeUnknowns, 1, "the lost second response is recorded as unknown");
+    assert.deepEqual(durable.pendingInferenceCalls, []);
+  });
+});

@@ -909,22 +909,19 @@ export class LocalLlmClient {
   }
 
   /**
-   * `fetch` that resends when a reused keep-alive connection was closed under the request (TUI audit D-20). On a healthy
-   * server an idle timeout can fire as the next request is written; the request then fails with `UND_ERR_SOCKET: other
-   * side closed` or ECONNRESET, which classified as a temporary outage and made the turn wait and print a notice.
-   * RFC 9112 section 9.3.1 allows resending in that case. It is done only for a URL under a configured endpoint (the
-   * tokenize fallback is not) that has answered before (a first-use reset is a real failure), within moments of the
-   * attempt (a server that dies mid-generation fails later), and not after an abort or timeout; only a thrown fetch is
-   * resent, never a response. A server that reads a request and then dies would see it again and again, so resends are
-   * budgeted: a resend that fails again is charged to its endpoint and kind of request (probe or POST), at most
-   * `STALE_RESEND_BUDGET` such failures in `STALE_RESEND_WINDOW_MS`, counted across requests and cleared when that
-   * kind of request succeeds without a resend. A first failure is free, so a burst of concurrent requests that all meet
-   * stale connections each still get their resend. Once the budget is spent the failure is reported as any other.
+   * `fetch` that resends safe read requests when a reused keep-alive connection closes under them (TUI audit D-20).
+   * A healthy server's idle timeout can race a request and produce `UND_ERR_SOCKET` or ECONNRESET. Retry only GET,
+   * HEAD, or OPTIONS: a POST may already have reached the provider, and replaying it can duplicate inference work while
+   * consuming only one durable operation reservation. Retrying is also limited to a configured endpoint that has
+   * answered before, within moments of the attempt, and not after abort or timeout. Resend failures are budgeted per
+   * endpoint and method; a successful request without a resend clears that method's budget.
    */
   private async fetchResendingStale(url: string, init: RequestInit): Promise<Response> {
     const started = Date.now();
+    const method = (init.method ?? "GET").toUpperCase();
+    const replaySafe = method === "GET" || method === "HEAD" || method === "OPTIONS";
     const endpoint = this.endpoints.find((ep) => url === ep || url.startsWith(`${ep}/`));
-    const key = endpoint && `${endpoint} ${init.method ?? "GET"}`;
+    const key = replaySafe && endpoint && `${endpoint} ${method}`;
     for (let resends = 0; ; resends++) {
       try {
         const response = await fetch(url, init);
@@ -932,6 +929,7 @@ export class LocalLlmClient {
         if (key && resends === 0 && response.status < 500) this.staleResends.delete(key);
         return response;
       } catch (err: any) {
+        if (!replaySafe) throw err;
         const closed = err?.name !== "TimeoutError" && err?.name !== "AbortError" && transportCauseChain(err).some((c) => c.code !== undefined && CONNECTION_CLOSED_CODES.has(c.code));
         if (!closed || init.signal?.aborted || Date.now() - started > STALE_CONNECTION_WINDOW_MS || !endpoint || !key || !this.hasEverSucceeded(endpoint)) throw err;
         if (!this.mayResend(key, resends > 0) || resends >= STALE_RESEND_BUDGET) throw err;
