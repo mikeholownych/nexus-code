@@ -530,6 +530,67 @@ test("a response lost after provider dispatch remains a durable unknown outcome"
   );
 });
 
+test("operator cancellation after a partial provider stream persists an unknown outcome and does not retry", async (t) => {
+  let markAccepted!: () => void;
+  const accepted = new Promise<void>((resolve) => { markAccepted = resolve; });
+  const abort = new AbortController();
+  await withServer(
+    (_req, res) => {
+      sseHead(res);
+      res.write(text("partial response"));
+      markAccepted();
+    },
+    async (base, seen) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-cancelled-stream-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      const state = newOperation(
+        "op-cancelled-provider-stream",
+        "Retain an interrupted provider outcome",
+        [{ id: "unit", prompt: "one bounded request" }],
+        [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+        Date.now(),
+        { maxInferenceCalls: 1 },
+      );
+      const runner = new OperationRunner(state, {
+        executor: {
+          run: async () => {
+            try {
+              await client(base).chatCompletionStream(msgs, [], () => {}, undefined, abort.signal);
+              return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+            } catch {
+              return {
+                kind: "failed",
+                cause: "EXECUTION_FAILED",
+                reason: "provider stream was cancelled after dispatch",
+                question: "The provider response was interrupted. Stop or resume the operation?",
+                options: [],
+              };
+            }
+          },
+        },
+        persist: (saved) => store.save(saved),
+      });
+
+      const running = runner.run();
+      await accepted;
+      abort.abort(new Error("operator cancelled provider stream"));
+      const result = await running;
+      const durable = store.load(state.id);
+      assert.notEqual(result.status, "COMPLETE", "partial output cannot complete the unit");
+      assert.equal(seen.length, 1, "cancellation does not trigger a resubmission");
+      assert.equal(durable.inferenceCalls, 1, "the admitted provider request remains charged");
+      assert.equal(durable.inferenceOutcomeUnknowns, 1, "the dispatched partial stream is recorded as unknown");
+      assert.deepEqual(durable.pendingInferenceCalls, []);
+    },
+  );
+});
+
 test("a stale keep-alive reset cannot send an operation POST more than once", async (t) => {
   let requests = 0;
   await withServer((_req, res) => {
