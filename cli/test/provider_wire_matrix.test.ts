@@ -25,7 +25,7 @@ const TOOLS: ToolDefinition[] = [{ type: "function", function: { name: "read_fil
 const msgs: ChatMessage[] = [{ role: "system", content: "sys" }, { role: "user", content: "hi" }];
 const KEY = "sk-matrix-key-0001";
 
-type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel";
+type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel" | "incomplete";
 
 /** The streamed reply a provider of this protocol sends for a scenario. */
 function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): string {
@@ -73,14 +73,15 @@ async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario
       try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
       seen.push({ method: req.method!, url: req.url!, headers: req.headers, body });
       received();
-      if (scenario === "cancel") {
+      if (scenario === "cancel" || scenario === "incomplete") {
         res.on("close", closed);
+        let partial: string | Buffer;
         if (protocol === "bedrock-converse") {
           res.writeHead(200, { "Content-Type": "application/vnd.amazon.eventstream" });
-          res.write(encodeFrame({ ":event-type": "contentBlockDelta", ":message-type": "event" }, JSON.stringify({ contentBlockIndex: 0, delta: { text: "partial" } })));
+          partial = encodeFrame({ ":event-type": "contentBlockDelta", ":message-type": "event" }, JSON.stringify({ contentBlockIndex: 0, delta: { text: "partial" } }));
         } else {
           res.writeHead(200, { "Content-Type": "text/event-stream" });
-          const partial = protocol === "openai-chat"
+          partial = protocol === "openai-chat"
             ? sse({ choices: [{ index: 0, delta: { content: "partial" } }] })
             : protocol === "openai-responses"
               ? sse({ type: "response.output_text.delta", delta: "partial" })
@@ -89,8 +90,9 @@ async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario
                   + sse({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, "content_block_start")
                   + sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } }, "content_block_delta")
                 : sse({ candidates: [{ content: { parts: [{ text: "partial" }] } }] });
-          res.write(partial);
         }
+        if (scenario === "incomplete") res.end(partial);
+        else res.write(partial);
         return;
       }
       if (scenario === "error") {
@@ -147,6 +149,33 @@ describe("provider stream cancellation conformance", () => {
   ];
 
   for (const { id, protocol } of protocols) {
+    test(`${protocol}: EOF without a terminal event is rejected as an incomplete stream`, { timeout: 10_000 }, async () => {
+      const m = await mock(protocol, "incomplete");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock cancellation fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const config = { provider: d.id, endpoint: `${m.origin}${basePathOf(d)}`, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: os.tmpdir(), shell: "bash" } as HarnessConfig;
+        await assert.rejects(
+          new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-incomplete"),
+          (error: unknown) => error instanceof InferenceError && error.kind === "stream_incomplete",
+        );
+        assert.equal(m.seen.length, 1, "the partial request is not silently retried");
+      } finally {
+        await m.close();
+        if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+        if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+        if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+      }
+    });
+
     test(`${protocol}: abort after partial output closes the provider stream without returning a result`, { timeout: 10_000 }, async () => {
       const m = await mock(protocol, "cancel");
       const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
