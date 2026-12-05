@@ -1,9 +1,25 @@
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+
+/// Maximum serialized result size for model-visible directory tools.
+const MAX_MODEL_RESULT_BYTES: usize = 32 * 1024;
+const MAX_LISTED_ENTRIES: usize = 512;
+
+fn json_string_bytes(value: &str) -> usize {
+    2 + value
+        .chars()
+        .map(|ch| match ch {
+            '"' | '\\' | '\u{0008}' | '\u{000c}' | '\n' | '\r' | '\t' => 2,
+            ch if ch <= '\u{001f}' => 6,
+            ch => ch.len_utf8(),
+        })
+        .sum::<usize>()
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListDirArgs {
@@ -33,6 +49,8 @@ pub struct ListDirResult {
     pub base_path: String,
     pub total_entries: usize,
     pub entries: Vec<FileEntry>,
+    pub truncated: bool,
+    pub omitted_entries: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -76,6 +94,9 @@ pub fn list_dir(args: ListDirArgs, base_dir: &Path) -> Result<ListDirResult, Str
         .build();
 
     let mut entries = Vec::new();
+    let mut total_entries = 0;
+    let mut result_bytes = json_string_bytes(&args.path) + 256;
+    let mut omitted_entries = 0;
 
     for result in walker {
         match result {
@@ -94,7 +115,16 @@ pub fn list_dir(args: ListDirArgs, base_dir: &Path) -> Result<ListDirResult, Str
                 let metadata = entry.metadata().ok();
                 let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
                 let size = metadata.as_ref().map(|m| m.len());
-
+                total_entries += 1;
+                // The fixed allowance covers the JSON field names, booleans, size and separators.
+                let entry_bytes = json_string_bytes(&rel_path) + 64;
+                if entries.len() >= MAX_LISTED_ENTRIES
+                    || result_bytes + entry_bytes > MAX_MODEL_RESULT_BYTES
+                {
+                    omitted_entries += 1;
+                    continue;
+                }
+                result_bytes += entry_bytes;
                 entries.push(FileEntry {
                     path: rel_path,
                     is_dir,
@@ -110,8 +140,10 @@ pub fn list_dir(args: ListDirArgs, base_dir: &Path) -> Result<ListDirResult, Str
 
     Ok(ListDirResult {
         base_path: args.path,
-        total_entries: entries.len(),
+        total_entries,
         entries,
+        truncated: omitted_entries > 0,
+        omitted_entries,
     })
 }
 
@@ -381,6 +413,8 @@ pub struct FileTreeResult {
     pub total_directories: usize,
     pub total_files: usize,
     pub tree: String,
+    pub truncated: bool,
+    pub omitted_entries: usize,
 }
 
 pub fn file_tree(args: FileTreeArgs, base_dir: &Path) -> Result<FileTreeResult, String> {
@@ -389,9 +423,28 @@ pub fn file_tree(args: FileTreeArgs, base_dir: &Path) -> Result<FileTreeResult, 
         return Err(format!("Path does not exist: {}", args.path));
     }
 
-    let mut total_dirs = 0;
-    let mut total_files = 0;
+    let (mut total_dirs, mut total_files) = (0, 0);
+    for entry in WalkBuilder::new(&target)
+        .max_depth(Some(args.max_depth))
+        .hidden(true)
+        .git_ignore(true)
+        .build()
+        .flatten()
+    {
+        if entry.path() == target {
+            continue;
+        }
+        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            total_dirs += 1;
+        } else {
+            total_files += 1;
+        }
+    }
     let mut output = format!("{}\n", args.path);
+    let mut output_bytes = json_string_bytes(&output) + json_string_bytes(&args.path) + 256;
+    let mut truncated = false;
+    let mut output_full = false;
+    let mut included_entries = 0;
 
     fn build_tree(
         dir: &Path,
@@ -399,33 +452,43 @@ pub fn file_tree(args: FileTreeArgs, base_dir: &Path) -> Result<FileTreeResult, 
         depth: usize,
         max_depth: usize,
         out: &mut String,
-        total_dirs: &mut usize,
-        total_files: &mut usize,
+        output_bytes: &mut usize,
+        truncated: &mut bool,
+        output_full: &mut bool,
+        included_entries: &mut usize,
     ) {
-        if depth >= max_depth {
+        if depth >= max_depth || *output_full {
             return;
         }
 
-        let walker = match WalkBuilder::new(dir)
+        let walker = WalkBuilder::new(dir)
             .max_depth(Some(1))
             .hidden(true)
             .git_ignore(true)
-            .build()
-            .collect::<Result<Vec<_>, _>>() {
-                Ok(w) => w,
-                Err(_) => return,
-            };
+            .build();
+        let mut entries = BTreeMap::new();
+        let mut directory_truncated = false;
+        for entry in walker.flatten().filter(|entry| entry.path() != dir) {
+            let path = entry.path().to_path_buf();
+            if entries.len() < MAX_LISTED_ENTRIES {
+                entries.insert(path, entry);
+            } else {
+                directory_truncated = true;
+                let largest = entries.last_key_value().map(|(path, _)| path.clone());
+                if largest.as_ref().is_some_and(|largest| path < *largest) {
+                    entries.pop_last();
+                    entries.insert(path, entry);
+                }
+            }
+        }
 
-        let mut entries: Vec<_> = walker
-            .into_iter()
-            .filter(|e| e.path() != dir)
-            .collect();
-
-        entries.sort_by_key(|e| e.path().to_path_buf());
+        if directory_truncated {
+            *truncated = true;
+        }
         let count = entries.len();
 
-        for (i, entry) in entries.iter().enumerate() {
-            let is_last = i == count - 1;
+        for (i, entry) in entries.values().enumerate() {
+            let is_last = i == count - 1 && !directory_truncated;
             let branch = if is_last { "└── " } else { "├── " };
             let child_prefix = if is_last { "    " } else { "│   " };
 
@@ -433,24 +496,67 @@ pub fn file_tree(args: FileTreeArgs, base_dir: &Path) -> Result<FileTreeResult, 
             let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
 
             if is_dir {
-                *total_dirs += 1;
-                out.push_str(&format!("{}{}{}/\n", prefix, branch, file_name));
+                let line = format!("{}{}{}/\n", prefix, branch, file_name);
+                if *output_full || *output_bytes + json_string_bytes(&line) > MAX_MODEL_RESULT_BYTES
+                {
+                    *truncated = true;
+                    *output_full = true;
+                } else {
+                    *output_bytes += json_string_bytes(&line);
+                    out.push_str(&line);
+                    *included_entries += 1;
+                }
                 let next_prefix = format!("{}{}", prefix, child_prefix);
-                build_tree(entry.path(), &next_prefix, depth + 1, max_depth, out, total_dirs, total_files);
+                build_tree(
+                    entry.path(),
+                    &next_prefix,
+                    depth + 1,
+                    max_depth,
+                    out,
+                    output_bytes,
+                    truncated,
+                    output_full,
+                    included_entries,
+                );
             } else {
-                *total_files += 1;
-                out.push_str(&format!("{}{}{}\n", prefix, branch, file_name));
+                let line = format!("{}{}{}\n", prefix, branch, file_name);
+                if *output_full || *output_bytes + json_string_bytes(&line) > MAX_MODEL_RESULT_BYTES
+                {
+                    *truncated = true;
+                    *output_full = true;
+                } else {
+                    *output_bytes += json_string_bytes(&line);
+                    out.push_str(&line);
+                    *included_entries += 1;
+                }
             }
         }
     }
 
-    build_tree(&target, "", 0, args.max_depth, &mut output, &mut total_dirs, &mut total_files);
+    build_tree(
+        &target,
+        "",
+        0,
+        args.max_depth,
+        &mut output,
+        &mut output_bytes,
+        &mut truncated,
+        &mut output_full,
+        &mut included_entries,
+    );
+    let omitted_entries = total_dirs + total_files - included_entries;
+    truncated |= omitted_entries > 0;
+    if truncated {
+        output.push_str(&format!("\n[TRUNCATED: {omitted_entries} entries omitted; narrow the path or reduce max_depth]\n"));
+    }
 
     Ok(FileTreeResult {
         root: args.path,
         total_directories: total_dirs,
         total_files,
         tree: output,
+        truncated,
+        omitted_entries,
     })
 }
 
@@ -491,6 +597,52 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn directory_results_are_bounded_and_report_omissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "test_search_bounded_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..2_000 {
+            fs::write(dir.join(format!("entry-{index:04}.txt")), b"").unwrap();
+        }
+
+        let listed = list_dir(
+            ListDirArgs {
+                path: ".".into(),
+                max_depth: 1,
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(listed.total_entries, 2_000);
+        assert!(listed.truncated);
+        assert_eq!(
+            listed.omitted_entries,
+            listed.total_entries - listed.entries.len()
+        );
+        assert!(serde_json::to_vec(&listed).unwrap().len() <= MAX_MODEL_RESULT_BYTES);
+
+        let tree = file_tree(
+            FileTreeArgs {
+                path: ".".into(),
+                max_depth: 2,
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(tree.total_files, 2_000);
+        assert!(tree.truncated);
+        assert!(tree.omitted_entries > 0);
+        assert!(tree.tree.contains("[TRUNCATED:"));
+        assert!(serde_json::to_vec(&tree).unwrap().len() <= MAX_MODEL_RESULT_BYTES);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
-
-

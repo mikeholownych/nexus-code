@@ -2,6 +2,10 @@ use git2::{DiffOptions, Repository, StatusOptions};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Maximum serialized result size for the model-visible diff tool.
+const MAX_MODEL_RESULT_BYTES: usize = 32 * 1024;
+const DIFF_METADATA_RESERVE_BYTES: usize = 256;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GitStatusResult {
     pub branch: String,
@@ -24,6 +28,40 @@ pub struct GitDiffResult {
     pub staged: bool,
     pub diff: String,
     pub files_changed: usize,
+    pub truncated: bool,
+    pub omitted_bytes: usize,
+}
+
+fn append_bounded_diff_part(
+    part: &str,
+    output: &mut String,
+    encoded_bytes: &mut usize,
+    truncated: &mut bool,
+    omitted_bytes: &mut usize,
+) {
+    if *truncated {
+        *omitted_bytes += part.len();
+        return;
+    }
+    let available = MAX_MODEL_RESULT_BYTES - DIFF_METADATA_RESERVE_BYTES;
+    let mut prefix_end = 0;
+    for (index, ch) in part.char_indices() {
+        let encoded = match ch {
+            '"' | '\\' | '\u{0008}' | '\u{000c}' | '\n' | '\r' | '\t' => 2,
+            ch if ch <= '\u{001f}' => 6,
+            ch => ch.len_utf8(),
+        };
+        if *encoded_bytes + encoded > available {
+            break;
+        }
+        prefix_end = index + ch.len_utf8();
+        *encoded_bytes += encoded;
+    }
+    output.push_str(&part[..prefix_end]);
+    if prefix_end < part.len() {
+        *omitted_bytes += part.len() - prefix_end;
+        *truncated = true;
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -119,29 +157,45 @@ pub fn git_diff(args: GitDiffArgs, base_dir: &Path) -> Result<GitDiffResult, Str
 
     let mut diff_text = String::new();
     let mut files_changed = 0;
+    let mut diff_json_bytes = 2;
+    let mut truncated = false;
+    let mut omitted_bytes = 0;
 
     let _ = diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
         let origin = line.origin();
-        match origin {
-            '+' | '-' | ' ' => {
-                diff_text.push(origin);
-                diff_text.push_str(&String::from_utf8_lossy(line.content()));
-            }
-            'F' => {
-                files_changed += 1;
-                diff_text.push_str(&String::from_utf8_lossy(line.content()));
-            }
-            _ => {
-                diff_text.push_str(&String::from_utf8_lossy(line.content()));
-            }
+        if matches!(origin, '+' | '-' | ' ') {
+            append_bounded_diff_part(
+                &origin.to_string(),
+                &mut diff_text,
+                &mut diff_json_bytes,
+                &mut truncated,
+                &mut omitted_bytes,
+            );
         }
+        if origin == 'F' {
+            files_changed += 1;
+        }
+        let content = String::from_utf8_lossy(line.content());
+        append_bounded_diff_part(
+            content.as_ref(),
+            &mut diff_text,
+            &mut diff_json_bytes,
+            &mut truncated,
+            &mut omitted_bytes,
+        );
         true
     });
+
+    if truncated {
+        diff_text.push_str(&format!("\n[TRUNCATED: {omitted_bytes} bytes omitted; use a path filter or inspect smaller changes]\n"));
+    }
 
     Ok(GitDiffResult {
         staged: args.staged,
         diff: diff_text,
         files_changed,
+        truncated,
+        omitted_bytes,
     })
 }
 
@@ -179,6 +233,7 @@ pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn test_git_status_and_log() {
@@ -189,5 +244,53 @@ mod tests {
         if let Ok(log) = git_log(GitLogArgs { max_commits: 5 }, repo_path) {
             assert!(log.total_returned <= 5);
         }
+    }
+
+    #[test]
+    fn large_diff_is_bounded_and_marks_omitted_bytes() {
+        let repo_path = std::env::temp_dir().join(format!(
+            "test_git_diff_bounded_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&repo_path).unwrap();
+        let repo = Repository::init(&repo_path).unwrap();
+        let file_path = repo_path.join("large.txt");
+        fs::write(&file_path, "initial\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("large.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature = repo
+            .signature()
+            .unwrap_or_else(|_| git2::Signature::now("Test", "test@example.invalid").unwrap());
+        repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
+            .unwrap();
+        fs::write(
+            &file_path,
+            format!("{}\n", "x".repeat(MAX_MODEL_RESULT_BYTES * 4)),
+        )
+        .unwrap();
+
+        let result = git_diff(
+            GitDiffArgs {
+                staged: false,
+                path_filter: None,
+            },
+            &repo_path,
+        )
+        .unwrap();
+        assert!(result.truncated);
+        assert!(result.omitted_bytes > 0);
+        assert!(result.diff.contains("[TRUNCATED:"));
+        assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_MODEL_RESULT_BYTES);
+
+        drop(tree);
+        drop(repo);
+        fs::remove_dir_all(repo_path).unwrap();
     }
 }
