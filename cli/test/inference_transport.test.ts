@@ -9,7 +9,7 @@ import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import { InferenceError, LocalLlmClient } from "../src/client.js";
-import { activateInferenceSubmissionAdmissionScope, withInferenceSubmissionAdmissionScope } from "../src/core/inference_admission.js";
+import { activateInferenceSubmissionAdmissionScope, InferenceAdmissionPersistenceError, withInferenceSubmissionAdmissionScope } from "../src/core/inference_admission.js";
 import { newOperation } from "../src/core/operation.js";
 import { driveOperation, OperationRunner } from "../src/core/operation_runner.js";
 import { OperationStore } from "../src/core/operation_runner_persistence.js";
@@ -765,6 +765,51 @@ test("a process crash after provider response before durable settlement recovers
     assert.deepEqual(recovered.pendingInferenceCalls, []);
     assert.equal(recovered.status, "BLOCKED");
     assert.match(recovered.pauseReason ?? "", /provider request outcome.*unknown/i);
+  });
+});
+
+test("native non-streaming response settlement preserves the durable persistence error", async () => {
+  await withServer((_req, res) => {
+    res.end(JSON.stringify({
+      id: "msg-1",
+      type: "message",
+      role: "assistant",
+      model: "m",
+      content: [{ type: "text", text: "answer" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }));
+  }, async (base, seen) => {
+    setOperatorProviders([{
+      id: "test-anthropic-native",
+      label: "Anthropic test fixture",
+      protocol: "anthropic-messages",
+      auth: "none",
+      baseUrl: base,
+      usage: "native",
+      methods: [],
+    }]);
+    const outcomes: string[] = [];
+    try {
+      await withInferenceSubmissionAdmissionScope(async (scope) => {
+        activateInferenceSubmissionAdmissionScope(scope, () => undefined, {
+          reserve: () => 1,
+          markDispatched: () => undefined,
+          settle: (_reservation, outcome) => {
+            outcomes.push(outcome);
+            if (outcome === "response_received") throw new Error("injected native settlement persistence failure");
+          },
+        });
+        await assert.rejects(
+          () => client(base, { provider: "test-anthropic-native" }).chatCompletion(msgs, []),
+          (error: unknown) => error instanceof InferenceAdmissionPersistenceError,
+        );
+      });
+    } finally {
+      setOperatorProviders([]);
+    }
+    assert.equal(seen.length, 1, "the native provider answered once");
+    assert.deepEqual(outcomes, ["response_received"], "native error handling must not attempt to settle the lease twice");
   });
 });
 

@@ -2352,6 +2352,7 @@ export class LocalLlmClient {
           data = await res.json();
           settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         } catch (err: any) {
+          if (err instanceof InferenceAdmissionPersistenceError) throw err;
           settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
           if (err?.name === "SyntaxError") throw new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false });
           throw classifyTransportError(err, signal, requestId, "stream");
