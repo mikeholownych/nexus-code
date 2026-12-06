@@ -10,6 +10,8 @@ The accepted baseline has substantive durable execution controls and passing det
 
 One reachable partial-start condition remains: `/goal` persists the operation and requirement ledger in two sequential writes before driving. If the second write fails, the caller receives an error while a goal operation record may already exist without its ledger. The code path has no rollback or quarantine at this boundary. This is source-confirmed sequencing; failure injection for this exact write pair was not performed. Treat it as a recovery and acceptance gap to close in the v1.3.2 plan.
 
+**Candidate status, checked separately:** the active, dirty worktree `/home/mike/nexus-wt/v132-durable-execution` at HEAD `716a9385558d905a66eec46c542b31bdc437f91e` contains an uncommitted change to save the initial goal ledger in the same operation-state write (`cli/src/goal.ts:255`) and a regression named `the initial objective ledger and operation publish together before goal work is dispatched` (`cli/test/goal_lifecycle.test.ts:168`). This is not part of the accepted baseline reviewed below; its test result and integration are not established by this slice. Do not duplicate this fix if that candidate is validated and carried forward.
+
 ## Execution path observations
 
 ### Entry points and initial durable state
