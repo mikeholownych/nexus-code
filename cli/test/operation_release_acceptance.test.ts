@@ -812,6 +812,21 @@ test("process death after durable reviewer intent blocks recovery without replay
   const record = crashed.qualityChanges.find((item) => item.binding.sourceUnitId === "u1")!;
   assert.equal(record.reviewRuns.length, 1);
   assert.equal(record.reviewRuns[0]!.outcome, "PENDING");
+  const failedSettlement = structuredClone(crashed);
+  let failedSettlementDispatches = 0;
+  const failedSettlementRunner = new OperationRunner(failedSettlement, {
+    executor: { run: async () => { failedSettlementDispatches++; throw new Error("review must not be replayed"); } },
+    persist: (current) => {
+      if (current.qualityChanges.some((change) => change.reviewRuns.some((run) => run.outcome === "UNKNOWN"))) {
+        throw new Error("quality review settlement storage unavailable");
+      }
+    },
+  });
+  await failedSettlementRunner.run();
+  assert.equal(failedSettlementDispatches, 0);
+  assert.equal(failedSettlement.qualityChanges[0]!.reviewRuns[0]!.outcome, "PENDING",
+    "a failed UNKNOWN checkpoint must preserve the conservative durable PENDING state in memory");
+
   let reviewerDispatches = 0;
   const resumed = await driveOperation(crashed, {
     store,
@@ -821,9 +836,11 @@ test("process death after durable reviewer intent blocks recovery without replay
     } },
     entry: "existing",
   });
-  assert.equal(resumed.status, "BLOCKED");
+  assert.equal(resumed.status, "BLOCKED", resumed.pauseReason);
   assert.equal(reviewerDispatches, 0);
-  assert.equal(store.load("op-quality-review-crash").qualityChanges[0]!.reviewRuns.length, 1);
+  const recoveredReview = store.load("op-quality-review-crash").qualityChanges[0]!.reviewRuns[0]!;
+  assert.equal(recoveredReview.outcome, "UNKNOWN");
+  assert.match(recoveredReview.failureReason ?? "", /process ended before the reviewer result was durably observed/);
   assert.equal((resumed.integrations ?? []).some((receipt) => receipt.unitId === "u1"), false);
 });
 
