@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { LocalLlmClient } from "../src/client.js";
 import { setOperatorProviders, type WireProtocol } from "../src/providers.js";
 import { encodeFrame } from "../src/protocols/aws_eventstream.js";
@@ -84,31 +87,32 @@ for (const fixture of cancellationFixtures) test(`${fixture.name}: operator canc
     secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
     region: process.env.AWS_REGION,
   };
-  if (fixture.protocol === "bedrock-converse") {
-    process.env.AWS_ACCESS_KEY_ID = "AKIDCANCELTEST";
-    process.env.AWS_SECRET_ACCESS_KEY = "cancel-test-secret";
-    process.env.AWS_REGION = "us-east-1";
-  }
-  setOperatorProviders([{
-    id: "cancel-fixture",
-    label: "Cancellation fixture",
-    protocol: fixture.protocol,
-    auth: fixture.protocol === "bedrock-converse" ? "sigv4" : "none",
-    baseUrl: `http://127.0.0.1:${address.port}`,
-    usage: "native",
-    methods: [],
-  }]);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-cancel-"));
   let tokenResolve!: () => void;
   const tokenReceived = new Promise<void>((resolve) => { tokenResolve = resolve; });
-  const client = new LocalLlmClient({
-    endpoint: `http://127.0.0.1:${address.port}/v1`,
-    provider: "cancel-fixture",
-    model: "cancel-model",
-    workspace: "/tmp",
-    maxSteps: 1,
-  } as any, { diagnosticHandler: () => {} });
 
   try {
+    if (fixture.protocol === "bedrock-converse") {
+      process.env.AWS_ACCESS_KEY_ID = "AKIDCANCELTEST";
+      process.env.AWS_SECRET_ACCESS_KEY = "cancel-test-secret";
+      process.env.AWS_REGION = "us-east-1";
+    }
+    setOperatorProviders([{
+      id: "cancel-fixture",
+      label: "Cancellation fixture",
+      protocol: fixture.protocol,
+      auth: fixture.protocol === "bedrock-converse" ? "sigv4" : "none",
+      baseUrl: `http://127.0.0.1:${address.port}`,
+      usage: "native",
+      methods: [],
+    }]);
+    const client = new LocalLlmClient({
+      endpoint: `http://127.0.0.1:${address.port}/v1`,
+      provider: "cancel-fixture",
+      model: "cancel-model",
+      workspace,
+      maxSteps: 1,
+    } as any, { diagnosticHandler: () => {} });
     const completion = client.chatCompletionStream(
       [{ role: "user", content: "stream until cancelled" }],
       [],
@@ -141,5 +145,6 @@ for (const fixture of cancellationFixtures) test(`${fixture.name}: operator canc
     }
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
