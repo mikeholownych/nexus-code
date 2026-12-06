@@ -279,6 +279,8 @@ export interface OperationPolicy {
    * dispatch. Estimates are not provider-reported usage; the operation also checks actual persisted usage on completion.
    */
   maxTotalTokens?: number;
+  /** Explicit operation-level override for each unit's objective-wide tool-dispatch ceiling. */
+  maxToolInvocationsPerUnit?: number;
   /** Maximum active wall time across this operation's durable runs, including all concurrently executing units. */
   maxTotalActiveMs: number;
   /** Maximum provider submissions across all durable units, retries and resumes in this operation. */

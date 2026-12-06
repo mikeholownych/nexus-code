@@ -1,9 +1,29 @@
 import { htmlToReadableText, stripUnsafeControlCharacters } from "./core/html_text.js";
+import { InformationFlowBoundary } from "./core/egress.js";
+import { permitsEgressHost, type EffectivePolicy } from "./core/managed_policy.js";
+import { safeFetch, type SafeFetchOptions, type SafeFetchResponse } from "./tools.js";
 
 export interface SearchResult {
   title: string;
   url: string;
   snippet: string;
+}
+
+export interface WebSearchOptions {
+  /** Workspace/security-policy domain allowlist (`allowedDomains`). */
+  allowedDomains?: readonly string[];
+  /** Managed effective policy (`egress.allowed_domains`). */
+  managedPolicy?: EffectivePolicy;
+  /**
+   * Explicitly allow falling back from a failed configured `SEARXNG_URL` to public DuckDuckGo.
+   * Defaults to `false` (fail-closed per Decision #4 / F-06); may also be enabled by
+   * `NEXUS_SEARCH_ALLOW_PUBLIC_FALLBACK=1`, still subject to full domain & SSRF policy.
+   */
+  allowPublicFallback?: boolean;
+  /** Optional safeFetch override for isolated unit tests. */
+  fetchFn?: (url: string, options?: SafeFetchOptions) => Promise<SafeFetchResponse>;
+  /** Optional custom DNS lookup passed to safeFetch (for deterministic tests). */
+  dnsLookup?: SafeFetchOptions["dnsLookup"];
 }
 
 let announcedSearchDestination = false;
@@ -14,13 +34,69 @@ export function resetSearchWebAnnouncements(): void {
 }
 
 /**
- * Perform technical web search (Candidate #45, REQ-PRV-108).
- * Supports SearXNG (via SEARXNG_URL/SEARX_URL) and DuckDuckGo JSON & HTML endpoints.
- * Never fabricates search results when none are returned. Discloses destination on first use.
+ * Validates that a search destination (initial URL or redirect target) satisfies
+ * InformationFlowBoundary, project `allowedDomains`, and managed `egress.allowed_domains`.
+ */
+export function assertSearchUrlPermitted(
+  url: URL,
+  options?: Pick<WebSearchOptions, "allowedDomains" | "managedPolicy">,
+): void {
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error(`Blocked search URL protocol '${url.protocol}'. Only http and https are permitted.`);
+  }
+  const urlStr = url.toString();
+  const boundary = InformationFlowBoundary.getGlobalInstance();
+  const egressCheck = boundary.evaluateEgress(urlStr, urlStr, {
+    sourceBoundary: "HOST_LOCAL",
+  });
+  if (!egressCheck.allowed) {
+    throw new Error(egressCheck.reason || "Egress blocked by InformationFlowBoundary [FAIL-003]");
+  }
+
+  const domain = url.hostname.toLowerCase();
+  if (options?.allowedDomains && options.allowedDomains.length > 0) {
+    const isAllowed = options.allowedDomains.some(
+      (d) => domain === d.toLowerCase() || domain.endsWith("." + d.toLowerCase()),
+    );
+    if (!isAllowed) {
+      throw new Error(`Security Policy Violation: Domain '${domain}' is not in allowedDomains list.`);
+    }
+  }
+
+  if (options?.managedPolicy && options.managedPolicy.egress.allowed_domains.tiers.some((tier) => tier.source.tier !== "project")) {
+    const reachable = permitsEgressHost(options.managedPolicy, domain);
+    if (!reachable.allowed) {
+      throw new Error(reachable.message);
+    }
+  }
+}
+
+/** Returns the effective initial search backend host(s) for pre-dispatch policy checks. */
+export function effectiveSearchBackendHosts(env: NodeJS.ProcessEnv = process.env): string[] {
+  const searxUrl = (env.SEARXNG_URL || env.SEARX_URL || "").trim();
+  if (searxUrl) {
+    try {
+      return [new URL(searxUrl).hostname.toLowerCase()];
+    } catch {
+      return [""];
+    }
+  }
+  return ["api.duckduckgo.com", "html.duckduckgo.com"];
+}
+
+/**
+ * Perform technical web search (Candidate #45, REQ-PRV-108, F-06).
+ *
+ * - Routes every request through `safeFetch` with SSRF/redirect/body-limit checks and
+ *   validates both initial and post-redirect URLs against `allowedDomains` & managed policy.
+ * - When `SEARXNG_URL` / `SEARX_URL` is configured, **fails closed** on backend error rather
+ *   than silently leaking queries to public DuckDuckGo (unless explicitly opted in via
+ *   `allowPublicFallback` / `NEXUS_SEARCH_ALLOW_PUBLIC_FALLBACK=1`, still policy-checked).
  */
 export async function executeWebSearch(
   query: string,
-  maxResults: number = 5
+  maxResults: number = 5,
+  options: WebSearchOptions = {},
 ): Promise<{ success: boolean; results: SearchResult[]; error?: string }> {
   const cleanQuery = query.trim();
   if (!cleanQuery) {
@@ -32,8 +108,9 @@ export async function executeWebSearch(
     return { success: false, results: [], error: "Web search is disabled by policy (NEXUS_DISABLE_WEB_SEARCH=1)." };
   }
 
-  // 1. Try SearXNG if configured
-  const searxUrl = process.env.SEARXNG_URL || process.env.SEARX_URL;
+  const fetcher = options.fetchFn ?? safeFetch;
+  const searxUrl = (process.env.SEARXNG_URL || process.env.SEARX_URL || "").trim();
+  const allowFallback = options.allowPublicFallback ?? (process.env.NEXUS_SEARCH_ALLOW_PUBLIC_FALLBACK === "1");
 
   // Disclose default or configured search destination on first use in this process
   if (!announcedSearchDestination) {
@@ -42,16 +119,43 @@ export async function executeWebSearch(
     console.error(`[nexus] Web search: sending query to ${dest} (default search provider; configure SEARXNG_URL for self-hosted search).`);
   }
 
+  const validateHop = (hopUrl: URL) => assertSearchUrlPermitted(hopUrl, options);
+
+  // 1. Self-hosted SearXNG when configured
   if (searxUrl) {
+    let searxOrigin: string;
+    let target: string;
     try {
-      const target = `${searxUrl.replace(/\/+$/, "")}/search?q=${encodeURIComponent(cleanQuery)}&format=json`;
-      const res = await fetch(target, {
+      const parsedSearx = new URL(searxUrl);
+      searxOrigin = parsedSearx.origin;
+      target = `${searxUrl.replace(/\/+$/, "")}/search?q=${encodeURIComponent(cleanQuery)}&format=json`;
+    } catch (err: any) {
+      return {
+        success: false,
+        results: [],
+        error: `Configured SEARXNG_URL is invalid (${err?.message ?? String(err)}); refusing to fall back to public search.`,
+      };
+    }
+
+    let searxError = "";
+    try {
+      const res = await fetcher(target, {
+        maxBytes: 2 * 1024 * 1024,
+        maxRedirects: 3,
+        timeoutMs: 10000,
         headers: { "User-Agent": "NexusCode/1.0" },
-        signal: AbortSignal.timeout(10000),
+        // Permit the explicitly configured SearXNG origin on hop 0 only; redirects cannot jump to private/loopback IPs.
+        hop0LocalOrigins: [searxOrigin],
+        validateUrl: validateHop,
+        ...(options.dnsLookup ? { dnsLookup: options.dnsLookup } : {}),
       });
-      if (res.ok) {
-        const data = (await res.json()) as { results?: Array<{ title?: string; url?: string; content?: string }> };
-        if (data.results && Array.isArray(data.results)) {
+      if (!res.ok) {
+        searxError = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+      } else {
+        const data = JSON.parse(res.text) as { results?: Array<{ title?: string; url?: string; content?: string }> };
+        if (!data.results || !Array.isArray(data.results)) {
+          searxError = "malformed response (missing results array)";
+        } else {
           const results = data.results.slice(0, maxResults).map((r) => ({
             // SearXNG has no markup-free output contract: extract like the HTML path.
             title: (r.title && htmlToReadableText(r.title)) || "Untitled",
@@ -64,20 +168,33 @@ export async function executeWebSearch(
           return { success: false, results: [], error: "No web results found." };
         }
       }
-    } catch {
-      // Fall through to fallback
+    } catch (err: any) {
+      searxError = err?.message ?? String(err);
+    }
+
+    if (!allowFallback) {
+      return {
+        success: false,
+        results: [],
+        error: `Configured SearXNG backend failed (${searxError}); refusing to fall back to public DuckDuckGo (set NEXUS_SEARCH_ALLOW_PUBLIC_FALLBACK=1 to explicitly allow policy-checked public fallback).`,
+      };
     }
   }
 
-  // 2. DuckDuckGo Instant Answer API fallback
+  // 2. DuckDuckGo Instant Answer API
+  let policyFailure: string | undefined;
   try {
     const ddgApi = `https://api.duckduckgo.com/?q=${encodeURIComponent(cleanQuery)}&format=json&no_html=1&skip_disambig=1`;
-    const res = await fetch(ddgApi, {
+    const res = await fetcher(ddgApi, {
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 3,
+      timeoutMs: 10000,
       headers: { "User-Agent": "Mozilla/5.0 (compatible; NexusCode/1.0)" },
-      signal: AbortSignal.timeout(10000),
+      validateUrl: validateHop,
+      ...(options.dnsLookup ? { dnsLookup: options.dnsLookup } : {}),
     });
     if (res.ok) {
-      const data = (await res.json()) as {
+      const data = JSON.parse(res.text) as {
         Heading?: string;
         AbstractText?: string;
         AbstractURL?: string;
@@ -111,22 +228,37 @@ export async function executeWebSearch(
         return { success: true, results };
       }
     }
-  } catch {
-    // Fall through to HTML scraping fallback
+  } catch (err: any) {
+    const msg = err?.message ?? String(err);
+    if (/Security Policy Violation|SSRF Guard|Egress|allowed_domains|Blocked/i.test(msg)) {
+      policyFailure = msg;
+    }
   }
 
-  // 3. DuckDuckGo HTML Lite scraping fallback
+  if (policyFailure) {
+    return {
+      success: false,
+      results: [],
+      error: `Web search blocked by egress policy: ${policyFailure}`,
+    };
+  }
+
+  // 3. DuckDuckGo HTML Lite fallback (still via safeFetch + validateHop)
   try {
     const ddgHtml = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(cleanQuery)}`;
-    const res = await fetch(ddgHtml, {
+    const res = await fetcher(ddgHtml, {
+      maxBytes: 2 * 1024 * 1024,
+      maxRedirects: 3,
+      timeoutMs: 10000,
       headers: {
         "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
       },
-      signal: AbortSignal.timeout(10000),
+      validateUrl: validateHop,
+      ...(options.dnsLookup ? { dnsLookup: options.dnsLookup } : {}),
     });
 
     if (res.ok) {
-      const html = await res.text();
+      const html = res.text;
       const results: SearchResult[] = [];
       const resultBlocks = html.split('<div class="result results_links');
 
@@ -163,7 +295,7 @@ export async function executeWebSearch(
     return {
       success: false,
       results: [],
-      error: `Web search failed: ${err.message}`,
+      error: `Web search failed: ${err?.message ?? String(err)}`,
     };
   }
 

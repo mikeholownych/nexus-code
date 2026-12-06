@@ -15,10 +15,11 @@ import {
   extractTargetResources,
 } from "./spine.js";
 import { CapabilityRegistry, defaultRegistry } from "./capabilities.js";
+import { isCapabilityPermittedInReadOnly } from "./capability_availability.js";
 import { isPathWithin, pathEscapesRoot } from "../path_within.js";
 
 /** Read-only execution may update orchestration metadata without changing the candidate workspace. */
-const READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST = new Set(["orchestrate_plan"]);
+export const READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST = new Set(["orchestrate_plan"]);
 
 export type AuthorityScope = "exact" | "subtree" | "workspace" | "full_access";
 
@@ -550,8 +551,17 @@ export class AuthorityAdmissionEngine {
 
     const effectiveReadOnly = this.readOnly || Boolean(context.readOnly);
 
-    // Read-only gating (AUTH-009, AUTH-010)
+    // Read-only gating (AUTH-009, AUTH-010, AUTH-013 / F-02)
+    // Centralized capability check: denies ALL external egress, workspace writes,
+    // non-read-only exec tools, and mutating tools regardless of mutating flag.
     if (effectiveReadOnly) {
+      const roDecision = isCapabilityPermittedInReadOnly(capability, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST);
+      if (!roDecision.permitted) {
+        return {
+          admitted: false,
+          reason: roDecision.reason || `AUTH-009: Read-only mode violation: Capability '${capability.id}' is denied in read-only mode.`,
+        };
+      }
       if (capability.id === "proc_exec" || capability.id === "command_execution" || toolName === "run_command") {
         const cmd = request.args?.command;
         if (!isSafeReadOnlyCommand(cmd, this.safeCommandRegex, this.workspace)) {
@@ -560,11 +570,6 @@ export class AuthorityAdmissionEngine {
             reason: `AUTH-010: Read-only mode violation: Command '${cmd}' is not permitted in read-only mode. Only safe inspection commands are permitted.`,
           };
         }
-      } else if (capability.mutating && !READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST.has(capability.id)) {
-        return {
-          admitted: false,
-          reason: `AUTH-009: Read-only mode violation: Capability '${capability.id}' mutates candidate state and is denied in read-only mode.`,
-        };
       }
     }
 
@@ -650,6 +655,8 @@ export class AuthorityAdmissionEngine {
     for (const target of targets) {
       const cleanPath = target.trim();
       if (!cleanPath) continue;
+      // HTTP/HTTPS URLs on egress tools are governed by egress policy and safeFetch, not workspace path confinement.
+      if (capability?.effect === "egress" && /^https?:\/\//i.test(cleanPath)) continue;
 
       const absTarget = path.isAbsolute(cleanPath)
         ? path.normalize(cleanPath)

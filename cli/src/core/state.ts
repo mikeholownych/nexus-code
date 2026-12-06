@@ -22,11 +22,14 @@ import { AuthorityAdmissionEngine } from "./authority.js";
 import { WorktreeManager } from "../worktree.js";
 import { isManagedWorktreePath, isNamedWorktreePath, redactForPersistence, redactTaskStateForPersistence } from "./persistence_protection.js";
 import type { ObjectiveLedger } from "./objective.js";
+import { reconcileValidationStaleness } from "./task_contract.js";
+import { reconcileContextFreshness } from "./context_discovery.js";
 import { WorkspacePath } from "./workspace_path.js";
 import { writeFileDurably, writePrivateFile, appendLinesDurably, readArchiveLines, type ArchiveRead, ensurePrivateDir, fsyncDirectoryDurably } from "./durable_file.js";
 import { protectArchivedMessages } from "./persistence_protection.js";
 import { updateTaskMessages, readTaskMessages, TaskMessageLogError, type TaskMessageCursor } from "./task_message_log.js";
 import { withStateStoreGuard } from "./state_store_guard.js";
+import { argsFingerprint } from "./operation_identity.js";
 import type { VerificationConfigAttempt } from "../security.js";
 import type { CommandRuleDecision } from "./command_rules.js";
 import type { ContextInventorySnapshot, InferenceContextManifest } from "./context_inventory.js";
@@ -97,6 +100,40 @@ export interface InFlightOperationRecord {
   error?: string;
 }
 
+export interface NoEffectReconciliationRecord {
+  invocationId: string;
+  seq: number;
+  toolName: string;
+  argsHash?: string;
+  reason: string;
+  reconciledAt: string;
+}
+
+function recordNoEffectToolResult(messages: ChatMessage[], operation: InFlightOperationRecord, reason: string): boolean {
+  if (!operation.argsHash) return false;
+  let matchedCall: { id: string; name: string } | undefined;
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const call of message.tool_calls ?? []) {
+      const name = call?.function?.name;
+      if (typeof call?.id !== "string" || !call.id || typeof name !== "string" || name !== operation.toolName) continue;
+      const rawArgs = call.function.arguments;
+      let args: unknown = rawArgs;
+      if (typeof rawArgs === "string") {
+        try { args = JSON.parse(rawArgs); }
+        catch { args = { raw: rawArgs }; }
+      }
+      if (argsFingerprint(name, args) === operation.argsHash) matchedCall = { id: call.id, name };
+    }
+  }
+  if (!matchedCall) return false;
+  const content = `Operator reconciliation: the operator inspected this call and reports that it had no effect. Nexus did not independently verify that claim. Reason recorded by the operator: ${reason}`;
+  const existing = messages.find((message) => message.role === "tool" && message.tool_call_id === matchedCall!.id);
+  if (existing && existing.role === "tool") existing.content = content;
+  else messages.push({ role: "tool", tool_call_id: matchedCall.id, name: matchedCall.name, content });
+  return true;
+}
+
 export interface DurableWorktreeBinding {
   taskId: string;
   worktreePath: string;
@@ -165,6 +202,9 @@ export interface DurableTaskState {
   // In-flight operation tracking for interrupted-state detection (PERS-002, F-07). Cleared once the operation's
   // result is part of the durable conversation; a record still present at recovery means the result was not saved.
   currentOperation?: InFlightOperationRecord | null;
+
+  /** Most recent operator-confirmed no-effect reconciliation for an unresolved tool operation. */
+  lastNoEffectReconciliation?: NoEffectReconciliationRecord | null;
 
   // Workspace changes this task made that no verifier has established yet. Recorded when the change happens and
   // restored on every resume, so a later attempt that changes nothing cannot finish as NOT_REQUIRED.
@@ -673,6 +713,33 @@ export class DurableStateManager {
     return withStateStoreGuard(this.baseDir, () => this.loadTaskStateLocked(taskId, expectedWorkspace, workspacePaths));
   }
 
+  /**
+   * Read only the numeric usage summary from a durable task record. Operation
+   * rollups may reference tasks saved from an isolated unit worktree, so they
+   * must not load the workspace-bound conversation using the operation's root
+   * workspace identity. This deliberately exposes no workspace, message, or
+   * prompt content; schema and task identity checks still apply.
+   */
+  public loadTokenStats(taskId: string, expectedWorkspace: string): { total: number; requests?: number; reportedRequests?: number } | undefined {
+    return withStateStoreGuard(this.baseDir, () => {
+      const record = this.readStoredRecord(taskId)!;
+      const state = this.migrateIfLegacy(record.parsed, taskId);
+      if (state.taskId !== taskId && state.sessionId !== taskId) {
+        throw new TaskIdentityMismatchError(taskId, state.taskId);
+      }
+      const expected = path.resolve(expectedWorkspace);
+      const actual = path.resolve(state.workspacePath);
+      if (expected !== actual) throw new WorkspaceIdentityMismatchError(expected, actual);
+      const stats = state.tokenStats;
+      if (!stats || typeof stats !== "object" || Array.isArray(stats)) return undefined;
+      return {
+        total: stats.total,
+        ...(stats.requests !== undefined ? { requests: stats.requests } : {}),
+        ...(stats.reportedRequests !== undefined ? { reportedRequests: stats.reportedRequests } : {}),
+      };
+    });
+  }
+
   private loadTaskStateLocked(taskId: string, expectedWorkspace: string | undefined, workspacePaths: WorkspacePath[], protectOnLoad = true): DurableTaskState {
     const record = this.readStoredRecord(taskId)!;
     // Schema version check (fails closed on unsupported future versions) is performed before reading any messages.
@@ -814,6 +881,38 @@ export class DurableStateManager {
   }
 
   /**
+   * Clears one unresolved side-effect marker only after the operator confirms it had no effect.
+   * The sequence check and durable write happen under the state-store guard so a concurrent operation cannot be cleared.
+   */
+  public reconcileOperationNoEffect(taskId: string, seq: number, reason: string, expectedWorkspace?: string): DurableTaskState {
+    const note = reason.trim();
+    if (!Number.isSafeInteger(seq) || seq <= 0) throw new Error("operation sequence must be a positive integer");
+    if (!note || note.length > 500) throw new Error("reconciliation reason must contain 1 to 500 characters");
+    return withStateStoreGuard(this.baseDir, () => {
+      const state = this.loadTaskStateLocked(taskId, expectedWorkspace, this.workspacePaths, false);
+      const op = state.currentOperation;
+      if (!op || op.seq !== seq) throw new Error("the task does not have the requested unresolved operation sequence");
+      if (!["outcome_unknown", "interrupted"].includes(op.status)) {
+        throw new Error(`operation ${seq} is ${op.status}; only unknown or interrupted outcomes can be reconciled`);
+      }
+      if (!op.argsHash || !recordNoEffectToolResult(state.messages, op, note)) {
+        throw new Error("cannot safely bind reconciliation to the unresolved tool call; its saved call or argument fingerprint is unavailable");
+      }
+      state.lastNoEffectReconciliation = {
+        invocationId: op.invocationId,
+        seq: op.seq,
+        toolName: op.toolName,
+        ...(op.argsHash ? { argsHash: op.argsHash } : {}),
+        reason: note,
+        reconciledAt: new Date().toISOString(),
+      };
+      state.currentOperation = null;
+      if (state.status === "interrupted") state.status = "in_progress";
+      return this.saveTaskStateLocked(state, this.workspacePaths);
+    });
+  }
+
+  /**
    * Durably records a task's progress within a turn: the conversation so far (with the findings its memory names)
    * and/or its unverified-change obligation. Once the conversation holds a settled operation's result, the operation
    * record is cleared; an in-flight record is kept so recovery still detects it.
@@ -834,7 +933,11 @@ export class DurableStateManager {
       const state = this.loadTaskStateLocked(taskId, undefined, this.workspacePaths, false);
       if (progress.messages) {
         state.messages = progress.messages;
-        if (state.currentOperation && state.currentOperation.status !== "in_flight") state.currentOperation = null;
+        // Keep an unknown/interrupted side effect until an explicitly approved retry replaces it. Clearing it just
+        // because the error receipt reached the conversation would make a resumed agent forget the replay gate.
+        if (state.currentOperation && !["in_flight", "outcome_unknown", "interrupted"].includes(state.currentOperation.status)) {
+          state.currentOperation = null;
+        }
       }
       if (progress.findings) state.findings = progress.findings;
       if (progress.objective !== undefined) state.objective = progress.objective;
@@ -1055,6 +1158,35 @@ export class DurableStateManager {
           candidateStatus = "missing_workspace";
           diagnostics.push(`Failed to compute candidate identity on disk: ${err.message}`);
         }
+      }
+    }
+
+    // 4b. Reconcile durable objective validation checks & verified criteria against live disk state (V132-13).
+    // Offline or concurrent external edits must invalidate stale passing checks and demote verified criteria.
+    if (shouldRevalidate && state.objective && effectiveWs && fs.existsSync(effectiveWs)) {
+      try {
+        const tracker = options.candidateTracker || new CandidateTracker();
+        const reconciled = reconcileValidationStaleness(state.objective, effectiveWs, { tracker });
+        if (reconciled.invalidatedCheckIds.length > 0) {
+          invalidatedReceiptCount += reconciled.invalidatedCheckIds.length;
+          diagnostics.push(
+            `Invalidated ${reconciled.invalidatedCheckIds.length} stale validation check(s) after offline workspace change: ${reconciled.invalidatedCheckIds.join(", ")}.`,
+          );
+        }
+        if (reconciled.demotedCriteria.length > 0) {
+          diagnostics.push(
+            `Demoted ${reconciled.demotedCriteria.length} verified acceptance criterion/criteria after offline workspace change: ${reconciled.demotedCriteria.join(", ")}.`,
+          );
+        }
+        // V132-14: reconcile persisted task context evidence freshness against live files, branch, and workspace identity.
+        const ctxReconciled = reconcileContextFreshness(state.objective, effectiveWs);
+        if (ctxReconciled.invalidatedIds.length > 0) {
+          diagnostics.push(
+            `Marked ${ctxReconciled.invalidatedIds.length} repository context evidence item(s) stale after offline/branch change: ${ctxReconciled.invalidatedIds.slice(0, 8).join(", ")}.`,
+          );
+        }
+      } catch (err: any) {
+        diagnostics.push(`Could not reconcile objective validation staleness on disk: ${err?.message ?? String(err)}`);
       }
     }
 

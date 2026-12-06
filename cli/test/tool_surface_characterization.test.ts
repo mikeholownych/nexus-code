@@ -24,6 +24,7 @@ import { createLedger } from "../src/core/objective.js";
 import { ROLE_PROFILES } from "../src/core/roles.js";
 import { TOOL_GROUPS } from "../src/core/tool_groups.js";
 import { McpServer } from "../src/mcp.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { isKnownToolName, isWriteOrExecTool } from "../src/parser.js";
 import type { ToolDefinition } from "../src/types.js";
 import { MCP_TOOL, PLUGIN_TOOL, RECORDING, addExtensions, golden, goldenSections, makeAgent, makeWorld, startFakeMcp, type AgentSpec, type World } from "./helpers/tool_characterization.js";
@@ -40,6 +41,10 @@ interface Setup extends AgentSpec {
   skills?: boolean;
   /** One MCP tool and one plugin tool. */
   extensions?: boolean;
+  /** Workspace is explicitly trusted (enables LSP tools). */
+  trusted?: boolean;
+  /** Live CDP browser backend attached (enables interactive browser_* tools). */
+  cdp?: boolean;
 }
 
 const EVERYTHING: Setup = { groups: ALL_GROUPS, objective: "requirements", skills: true, mask: true, extensions: true };
@@ -59,6 +64,7 @@ const CONFIGURATIONS: Record<string, Setup> = {
   "main/mask": { mask: true },
   "main/extensions": { extensions: true },
   "main/everything": EVERYTHING,
+  "main/everything,trusted,cdp": { ...EVERYTHING, trusted: true, cdp: true },
   "main/everything,mode=read-only": { ...EVERYTHING, mode: "read-only" },
   "main/delegated=read_file,run_command,enable_tools,mcp,no_such_tool": { ...EVERYTHING, delegated: ["read_file", "run_command", "enable_tools", MCP_TOOL, "no_such_tool"] },
   "subagent/default": { depth: 1 },
@@ -88,8 +94,17 @@ describe("the model-facing tool list (MT-2 characterization)", () => {
       fs.mkdirSync(skillDir, { recursive: true });
       fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: mt2-demo\ndescription: A skill that exists so activate_skill is offered\n---\nDo nothing.\n");
     }
+    setWorkspaceTrusted(world.repo, Boolean(setup.trusted));
     const agent = makeAgent(world, setup);
     const a = agent as any;
+    if (setup.cdp) {
+      a.browser.attachCdpBackend({
+        click: async () => ({ found: true, message: "ok" }),
+        type: async () => ({ found: true, message: "ok" }),
+        captureScreenshot: async () => ({ png: Buffer.alloc(0) }),
+        getConsoleLogs: () => [],
+      });
+    }
     if (setup.extensions) await addExtensions(agent, mcp.url);
     if (setup.groups) a.enabledToolGroups = new Set(setup.groups);
     if (setup.objective) {
@@ -157,16 +172,33 @@ describe("the model-facing tool list (MT-2 characterization)", () => {
     const of = (config: string): string[] => offered.get(config)!.map((tool) => tool.function.name);
     const added = (config: string): string[] => of(config).filter((name) => !of("main/default").includes(name));
     const removed = (config: string): string[] => of("main/default").filter((name) => !of(config).includes(name));
-    for (const group of ALL_GROUPS) assert.deepEqual(added(`main/group=${group}`).sort(), [...TOOL_GROUPS[group].tools].sort(), `group ${group}`);
+    // Posture-honest group expansion (F-08): in an untrusted workspace without CDP, `lsp` adds no tools
+    // and `browser` adds only SSRF-safe `browser_navigate` (interactive browser_* require live CDP).
+    assert.deepEqual(added("main/group=browser"), ["browser_navigate"]);
+    assert.deepEqual(added("main/group=lsp"), []);
+    for (const group of ["web", "search", "knowledge"] as const) {
+      assert.deepEqual(added(`main/group=${group}`).sort(), [...TOOL_GROUPS[group].tools].sort(), `group ${group}`);
+    }
     assert.deepEqual(removed("main/groups=all"), ["enable_tools"], "enable_tools is withdrawn once every group is offered");
     assert.deepEqual(added("main/objective"), ["read_objective"]);
     assert.deepEqual(added("main/objective+requirements"), ["read_objective", "update_requirements"]);
     assert.deepEqual(added("main/skills"), ["activate_skill"]);
     assert.deepEqual(added("main/mask"), ["read_tool_output"]);
     assert.deepEqual(added("main/extensions"), [MCP_TOOL, PLUGIN_TOOL]);
-    // Approval mode and read-only posture do not change the list today: the gates refuse at dispatch instead.
-    for (const config of ["main/mode=auto", "main/mode=auto,full-access", "main/mode=read-only", "main/launched-read-only"]) {
+    // Auto/full-access keep the same default surface; read-only removes mutating, write, exec (except run_command), and egress tools (F-02 / F-08).
+    for (const config of ["main/mode=auto", "main/mode=auto,full-access"]) {
       assert.equal(names(offered.get(config)!), names(offered.get("main/default")!), config);
+    }
+    for (const config of ["main/mode=read-only", "main/launched-read-only"]) {
+      const list = of(config);
+      for (const forbidden of ["write_file", "edit_file", "patch_file", "delete_file", "run_tests", "fetch_web", "search_web", "browser_navigate"]) {
+        assert.equal(list.includes(forbidden), false, `${config} must not advertise ${forbidden}`);
+      }
+    }
+    // Trusted + CDP posture exposes the full capability set including lsp_* and interactive browser_*.
+    for (const tool of ["lsp_hover", "lsp_definition", "lsp_diagnostics", "browser_click", "browser_type", "browser_screenshot", "browser_console_logs"]) {
+      assert.equal(of("main/everything,trusted,cdp").includes(tool), true, `trusted+cdp advertises ${tool}`);
+      assert.equal(of("main/everything").includes(tool), false, `untrusted+no-cdp must not advertise ${tool}`);
     }
     // A delegated allow-list only removes; a name in it that is no tool adds nothing.
     assert.deepEqual(of("main/delegated=read_file,run_command,enable_tools,mcp,no_such_tool"), ["read_file", "run_command", MCP_TOOL]);

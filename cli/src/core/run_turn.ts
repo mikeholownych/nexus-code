@@ -26,6 +26,7 @@ import pc from "picocolors";
 import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldVoluminousOutput, stepPosition, triggerNotification } from "./agent_support.js";
 import type { AutonomousAgent } from "../agent.js";
 import { HookLifecycleDeniedError } from "./hooks.js";
+import { humanRequirementForEffect } from "./policy_runtime.js";
 
 class InferenceSubmissionBudgetExhausted extends Error {}
 class InferenceSubmissionPersistenceFailed extends Error {}
@@ -118,7 +119,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     this.changeBaseline = {
       command: authoritativeVerifier,
       failed: false,
-      tests: this.hasPendingModifications ? null : snapshotTests(this.config.workspace),
+      tests: this.hasPendingModifications ? null : snapshotTests(this.config.workspace, undefined, authoritativeVerifier),
       ...(this.hasPendingModifications ? { verifier: null } : this.verifierDefinitionAtCapture(authoritativeVerifier, this.config.trustedDeliverableFiles ?? [])),
       trustedDeliverables: [...(this.config.trustedDeliverableFiles ?? [])],
       at: new Date().toISOString(),
@@ -814,7 +815,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       };
       try {
         assistantMessage = await recovery.run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, () =>
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
               this.submitGuardingLength(lengthGuard, this.requestMessages(this.messages), (request: any) =>
                 activeClient.chatCompletionStream(
                   request,
@@ -1084,8 +1085,14 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       }
       previousReplyEmpty = false;
 
-      // Parallel execution optimization: if multiple tool calls in this turn are all read-only, execute concurrently through ExecutionSpine
-      if (parsed.toolCalls.length > 1 && parsed.toolCalls.every((call: any) => READ_ONLY_TOOLS.has(call.function.name))) {
+      // Parallel execution optimization (F-04): only batch when every call is a pure read-only workspace tool
+      // AND no injection/managed-policy human decision applies. Approval-gated tools (egress, lsp_*, writes, exec)
+      // always run sequentially with `onConfirm` intact so interactive review mode never stalls as headless.
+      const canBatchParallel = parsed.toolCalls.length > 1
+        && parsed.toolCalls.every((call: any) => READ_ONLY_TOOLS.has(call.function.name))
+        && !this.suspectedInjection
+        && !humanRequirementForEffect(this.bridge.getSecurityManager().getEffectivePolicy(), "read_workspace");
+      if (canBatchParallel) {
         this.ui.startSpinner(`Executing ${parsed.toolCalls.length} read operations in parallel...`);
         turn.phase = "tool";
         turn.currentTool = `${parsed.toolCalls.length} parallel reads`;
@@ -1108,7 +1115,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         }
         const executed = await Promise.all(
           admittedCalls.map(async (call: any) => {
-            const { receipt } = await this.dispatchToolCall(call, currentStep, "agent");
+            const { receipt } = await this.dispatchToolCall(call, currentStep, "agent", onConfirm);
             return { call, toolName: call.function.name, receipt };
           })
         );

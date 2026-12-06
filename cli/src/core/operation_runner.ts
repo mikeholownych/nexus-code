@@ -31,9 +31,10 @@ import { STALE_PAUSE_PREFIX, clearDriver, liveForeignDriver, stampDriver, staleD
 import type { BoundaryRules } from "./boundary_rules.js";
 import { MAX_CONCURRENT_UNITS, MAX_OPERATION_ACTIVE_MS } from "./operation_schema.js";
 import { SharedResourceAdmission, type ExecutionResourceVector, type ResourceSlotLease } from "./shared_resource_admission.js";
-import { collectOperationUsage } from "./operation_usage.js";
+import { collectOperationUsage, operationTaskWorkspace } from "./operation_usage.js";
 import {
   activateInferenceSubmissionAdmissionScope,
+  InferenceAdmissionPersistenceError,
   OperationInferenceAdmissionError,
   withInferenceSubmissionAdmissionScope,
 } from "./inference_admission.js";
@@ -48,6 +49,8 @@ export interface UnitRunContext {
   objective: string;
   /** The durable operation this unit belongs to. */
   operationId?: string;
+  /** Persisted operator cap; applies to this unit before any inference or tool dispatch. */
+  maxToolInvocations?: number;
   /** Each dependency's result; `failed` marks one that is BLOCKED on a failed verifier run (failure_debugger units of isolated operations only). */
   dependencies: Array<{ id: string; title: string; summary: string; outcome?: string; verification?: UnitVerificationReceipt; failed?: true }>;
   /** Isolated operations: the commit the operation started from, which a review unit diffs against. */
@@ -191,6 +194,7 @@ export class OperationRunner {
   private activeBudgetController?: AbortController;
   private activeBudgetExpired = false;
   private operationBudgetAdmissionPaused = false;
+  private preservePendingProviderRequestOnPause = false;
 
   constructor(
     readonly state: DurableOperationState,
@@ -655,6 +659,7 @@ export class OperationRunner {
         }
         return;
       }
+      if (this.preservePendingProviderRequestOnPause) return;
       this.scheduler.apply(assignment.unit.id, result);
       if (result.kind === "completed") this.publishCompletion(assignment.unit);
       this.save();
@@ -712,6 +717,9 @@ export class OperationRunner {
       signal,
       objective: this.state.objective,
       operationId: this.state.id,
+      ...(this.state.policy.maxToolInvocationsPerUnit !== undefined
+        ? { maxToolInvocations: this.state.policy.maxToolInvocationsPerUnit }
+        : {}),
       dependencies: unit.dependsOn.map((id) => {
         const dep = this.scheduler.unit(id);
         // The verifier a dependency ran: its integration receipt (isolated operations) or, where nothing was
@@ -774,15 +782,31 @@ export class OperationRunner {
             reserve: () => this.state.inferenceCalls,
             markDispatched: (reservation) => {
               if (typeof reservation !== "number") throw new Error("Provider request was dispatched without a durable operation reservation.");
+              const pendingBefore = [...(this.state.pendingInferenceCalls ?? [])];
               this.state.pendingInferenceCalls ??= [];
               if (!this.state.pendingInferenceCalls.includes(reservation)) this.state.pendingInferenceCalls.push(reservation);
-              this.save();
+              try {
+                this.save();
+              } catch (error) {
+                this.state.pendingInferenceCalls = pendingBefore;
+                throw error;
+              }
             },
             settle: (reservation, outcome) => {
               if (typeof reservation !== "number") throw new Error("Provider request outcome has no durable operation reservation.");
+              const pendingBefore = [...(this.state.pendingInferenceCalls ?? [])];
+              const unknownBefore = this.state.inferenceOutcomeUnknowns;
               this.state.pendingInferenceCalls = (this.state.pendingInferenceCalls ?? []).filter((call) => call !== reservation);
               if (outcome === "unknown") this.state.inferenceOutcomeUnknowns += 1;
-              this.save();
+              try {
+                this.save();
+              } catch (error) {
+                // Keep memory aligned with the last durable record so a later checkpoint cannot
+                // erase the pending marker recovery needs to prevent unsafe replay.
+                this.state.pendingInferenceCalls = pendingBefore;
+                this.state.inferenceOutcomeUnknowns = unknownBefore;
+                throw error;
+              }
             },
           },
         );
@@ -834,6 +858,34 @@ export class OperationRunner {
         });
         return { kind: "admission_denied", reason: err.message, failure: err.failure };
       }
+      if (err instanceof InferenceAdmissionPersistenceError) {
+        if (err.boundary === "dispatch") {
+          this.state.status = "PAUSED";
+          this.state.pauseReason = `Paused: ${err.message} No provider request was sent because its dispatch marker was not saved.`;
+          this.operationBudgetAdmissionPaused = true;
+          delete this.state.wait;
+          delete this.state.blocked;
+          this.scheduler.emit("OPERATION_PAUSED", this.state.pauseReason, {
+            unitId: unit.id,
+            detail: { reason: "inference_dispatch_persistence" },
+          });
+          this.save();
+          return { kind: "admission_denied", reason: this.state.pauseReason, failure: "persistence_failed" };
+        }
+        this.state.status = "PAUSED";
+        this.state.pauseReason = `Paused: ${err.message} Any dispatched request remains pending until an explicit resume records its outcome as unknown.`;
+        this.operationBudgetAdmissionPaused = true;
+        this.preservePendingProviderRequestOnPause = true;
+        delete this.state.wait;
+        delete this.state.blocked;
+        this.scheduler.emit("OPERATION_PAUSED", this.state.pauseReason, {
+          unitId: unit.id,
+          detail: { reason: "inference_outcome_persistence" },
+        });
+        // If this checkpoint also fails, the durable in-flight marker still makes the next driver fail closed.
+        this.save();
+        return { kind: "admission_denied", reason: this.state.pauseReason, failure: "persistence_failed" };
+      }
       return {
         kind: "failed",
         cause: "EXECUTION_FAILED",
@@ -852,7 +904,8 @@ export class OperationRunner {
     if (!store || !workspace) {
       return this.state.units.some((unit) => Boolean(unit.agentTaskId) || unit.runs > 0) ? undefined : 0;
     }
-    const usage = collectOperationUsage(this.state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats);
+    const usage = collectOperationUsage(this.state, (taskId, unitId) =>
+      store.manager.loadTokenStats(taskId, operationTaskWorkspace(this.state, unitId, workspace)));
     return usage.tokenAccountingComplete ? usage.totalTokens : undefined;
   }
 
@@ -1396,6 +1449,34 @@ function pauseForStaleDriver(state: DurableOperationState): string | undefined {
   return verdict.reason;
 }
 
+/** A paused/cancelled operation may still contain a provider request whose response was never durably observed. */
+function pauseForPendingProviderRequests(state: DurableOperationState, store: OperationStore): boolean {
+  if (state.status !== "CANCELLED" && state.status !== "PAUSED") return false;
+  const pending = state.pendingInferenceCalls ?? [];
+  if (pending.length === 0) return false;
+
+  state.inferenceOutcomeUnknowns += pending.length;
+  state.pendingInferenceCalls = [];
+  state.status = "PAUSED";
+  state.pauseReason = `Paused: ${pending.length} provider request outcome(s) are unknown because no response was durably observed. Review this state before explicitly resuming.`;
+  clearDriver(state);
+  delete state.activeSinceMs;
+  state.updatedAt = new Date().toISOString();
+  state.events.push({
+    type: "OPERATION_PAUSED",
+    at: state.updatedAt,
+    message: state.pauseReason,
+    detail: {
+      reason: "pending_provider_request_recovery",
+      unknownProviderOutcomes: pending.length,
+      requestReservations: [...pending],
+    },
+  });
+  if (state.events.length > 300) state.events.splice(0, state.events.length - 300);
+  store.save(state);
+  return true;
+}
+
 /** A record naming another live process as its driver is not ours to drive, even when its lock file has gone. */
 function refuseLiveForeignDriver(state: DurableOperationState): void {
   const pid = liveForeignDriver(state);
@@ -1441,23 +1522,32 @@ function blockStaleDriverRecovery(
   return state;
 }
 
+function reconcileExistingDriver(
+  state: DurableOperationState,
+  store: OperationStore,
+  resumeAfterDecision: boolean | undefined,
+  runnerOpts: Omit<DriveOptions, "store" | "signal" | "entry" | "prepare" | "resumeAfterDecision">,
+): DurableOperationState | undefined {
+  if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
+  refuseLiveForeignDriver(state);
+  pauseForStaleDriver(state);
+  // The first explicit resume after cancellation or a failed settlement only records an outstanding request as unknown.
+  // A subsequent resume is a separate operator action after this pause has been persisted and displayed.
+  if (pauseForPendingProviderRequests(state, store)) return state;
+  if (shouldBlockStalePause(state, resumeAfterDecision)) {
+    return blockStaleDriverRecovery(state, store, runnerOpts);
+  }
+  return undefined;
+}
+
 export async function driveOperation(state: DurableOperationState, opts: DriveOptions): Promise<DurableOperationState> {
   const { store, signal, entry, prepare, resumeAfterDecision, ...runnerOpts } = opts;
   const release = store.acquire(state.id);
   try {
-    if (entry === "new") {
-      if (store.has(state.id)) throw new OperationExistsError(state.id);
-    } else if (entry === "existing") {
-      state = store.load(state.id);
-    }
-    if (entry === "existing") {
-      if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
-      refuseLiveForeignDriver(state);
-      pauseForStaleDriver(state);
-      if (shouldBlockStalePause(state, resumeAfterDecision)) {
-        return blockStaleDriverRecovery(state, store, runnerOpts);
-      }
-    }
+    if (entry === "new" && store.has(state.id)) throw new OperationExistsError(state.id);
+    if (entry === "existing") state = store.load(state.id);
+    const reconciled = entry === "existing" ? reconcileExistingDriver(state, store, resumeAfterDecision, runnerOpts) : undefined;
+    if (reconciled) return reconciled;
     prepare?.(state);
     if (hasStaleDriverPause(state)) {
       store.save(state);

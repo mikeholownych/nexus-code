@@ -17,6 +17,8 @@ export type Reply =
 export interface Gateway {
   url: string;
   requests: unknown[];
+  /** X-Request-ID values received for chat-completion requests. */
+  requestIds: string[];
   /** Bodies of /tokenize requests (only with `options.tokenize`). */
   tokenizeRequests: any[];
   /** Authenticated GET /models requests from the test client; unrelated unauthenticated host health checks are excluded. */
@@ -66,6 +68,7 @@ function streamBody(r: Extract<Reply, { kind: "tools" | "text" }>): string {
 /** Deterministic OpenAI-compatible gateway. `script(n, body)` decides the reply to the n-th chat request (1-based). */
 export async function startGateway(script: (n: number, body?: any) => Reply, options: GatewayOptions = {}): Promise<Gateway> {
   const requests: unknown[] = [];
+  const requestIds: string[] = [];
   const tokenizeRequests: any[] = [];
   const authSeen: Array<{ path: string; authorization?: string }> = [];
   let modelRequests = 0;
@@ -115,6 +118,7 @@ export async function startGateway(script: (n: number, body?: any) => Reply, opt
         return;
       }
       requests.push(body);
+      if (typeof req.headers["x-request-id"] === "string") requestIds.push(req.headers["x-request-id"]);
       const chatN = requests.length;
       const extraHeaders = options.headers ? options.headers(chatN, body) : {};
       for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
@@ -163,6 +167,7 @@ export async function startGateway(script: (n: number, body?: any) => Reply, opt
   return {
     url: `http://127.0.0.1:${port}/v1`,
     requests,
+    requestIds,
     tokenizeRequests,
     get modelRequests() {
       return modelRequests;

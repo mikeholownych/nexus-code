@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { trustedGitArgs } from "./git.js";
+import { captureGitStateFingerprint, detectGitStateDrift, withGitMutationGuard, type GitStateFingerprint } from "./core/git_coordination.js";
 import { randomUUID } from "node:crypto";
 import pc from "picocolors";
 
@@ -170,80 +171,135 @@ export class HunkStager {
     return parseDiffHunks(raw);
   }
 
+  /** Captures current HEAD, branch, and Git index fingerprint for optimistic staging checks. */
+  public captureState(): GitStateFingerprint {
+    return captureGitStateFingerprint(this.workspace);
+  }
+
+  private checkExpectedState(expected?: GitStateFingerprint): { ok: true } | { ok: false; code: string; error: string } {
+    if (!expected) return { ok: true };
+    const current = captureGitStateFingerprint(this.workspace);
+    const drift = detectGitStateDrift(current, {
+      expectedHead: expected.headSha,
+      expectedBranch: expected.branch,
+      expectedIndexSha256: expected.indexSha256,
+    });
+    if (drift.drifted) return { ok: false, code: drift.code, error: drift.message };
+    return { ok: true };
+  }
+
   /**
-   * Applies an individual hunk to the git index (staging it).
+   * Applies an individual hunk to the git index (staging it) under a short Git mutation guard,
+   * optionally verifying that HEAD/branch/index have not drifted since preview.
    */
-  public stageHunk(file: DiffFile, hunk: DiffHunk): { success: boolean; error?: string } {
+  public stageHunk(
+    file: DiffFile,
+    hunk: DiffHunk,
+    options?: { expectedState?: GitStateFingerprint; locksDir?: string },
+  ): { success: boolean; code?: string; error?: string } {
     const patch = buildSingleHunkPatch(file, hunk);
     try {
-      execFileSync("git", [...trustedGitArgs(this.workspace), "apply", "--cached", "--unidiff-zero", "-"], {
-        cwd: this.workspace,
-        input: patch,
-        encoding: "utf-8",
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      hunk.accepted = true;
-      return { success: true };
+      return withGitMutationGuard(this.workspace, () => {
+        const check = this.checkExpectedState(options?.expectedState);
+        if (!check.ok) return { success: false, code: check.code, error: check.error };
+        try {
+          execFileSync("git", [...trustedGitArgs(this.workspace), "apply", "--cached", "--unidiff-zero", "-"], {
+            cwd: this.workspace,
+            input: patch,
+            encoding: "utf-8",
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          hunk.accepted = true;
+          return { success: true };
+        } catch {
+          try {
+            execFileSync("git", [...trustedGitArgs(this.workspace), "apply", "--cached", "-"], {
+              cwd: this.workspace,
+              input: patch,
+              encoding: "utf-8",
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            hunk.accepted = true;
+            return { success: true };
+          } catch (fallbackErr: any) {
+            return {
+              success: false,
+              code: "CONFLICT_HUNK_APPLY",
+              error: fallbackErr.stderr || fallbackErr.message,
+            };
+          }
+        }
+      }, { locksDir: options?.locksDir });
     } catch (err: any) {
-      // Fallback: try standard git apply --cached without unidiff-zero
-      try {
-        execFileSync("git", [...trustedGitArgs(this.workspace), "apply", "--cached", "-"], {
-          cwd: this.workspace,
-          input: patch,
-          encoding: "utf-8",
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        hunk.accepted = true;
-        return { success: true };
-      } catch (fallbackErr: any) {
-        return {
-          success: false,
-          error: fallbackErr.stderr || fallbackErr.message,
-        };
-      }
+      return { success: false, code: err?.code, error: err?.message || String(err) };
     }
   }
 
   /**
    * Reverts an individual hunk in the working tree (discarding changes in that block).
+   * Refuses if `ownedPaths` is given and `file.newPath` is not owned, or if Git state drifted.
    */
-  public discardHunk(file: DiffFile, hunk: DiffHunk): { success: boolean; error?: string } {
+  public discardHunk(
+    file: DiffFile,
+    hunk: DiffHunk,
+    options?: { expectedState?: GitStateFingerprint; ownedPaths?: ReadonlySet<string>; locksDir?: string },
+  ): { success: boolean; code?: string; error?: string } {
+    if (options?.ownedPaths && !options.ownedPaths.has(file.newPath)) {
+      return {
+        success: false,
+        code: "NOT_SESSION_OWNED",
+        error: `Refused to discard hunk in '${file.newPath}': file is outside verified session ownership.`,
+      };
+    }
     const patch = buildSingleHunkPatch(file, hunk);
     try {
-      execFileSync("git", [...trustedGitArgs(this.workspace), "apply", "--reverse", "--unidiff-zero", "-"], {
-        cwd: this.workspace,
-        input: patch,
-        encoding: "utf-8",
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      hunk.accepted = false;
-      return { success: true };
+      return withGitMutationGuard(this.workspace, () => {
+        const check = this.checkExpectedState(options?.expectedState);
+        if (!check.ok) return { success: false, code: check.code, error: check.error };
+        try {
+          execFileSync("git", [...trustedGitArgs(this.workspace), "apply", "--reverse", "--unidiff-zero", "-"], {
+            cwd: this.workspace,
+            input: patch,
+            encoding: "utf-8",
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+          hunk.accepted = false;
+          return { success: true };
+        } catch {
+          try {
+            execFileSync("git", [...trustedGitArgs(this.workspace), "apply", "--reverse", "-"], {
+              cwd: this.workspace,
+              input: patch,
+              encoding: "utf-8",
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            hunk.accepted = false;
+            return { success: true };
+          } catch (fallbackErr: any) {
+            return {
+              success: false,
+              code: "CONFLICT_HUNK_DISCARD",
+              error: fallbackErr.stderr || fallbackErr.message,
+            };
+          }
+        }
+      }, { locksDir: options?.locksDir });
     } catch (err: any) {
-      try {
-        execFileSync("git", [...trustedGitArgs(this.workspace), "apply", "--reverse", "-"], {
-          cwd: this.workspace,
-          input: patch,
-          encoding: "utf-8",
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        hunk.accepted = false;
-        return { success: true };
-      } catch (fallbackErr: any) {
-        return {
-          success: false,
-          error: fallbackErr.stderr || fallbackErr.message,
-        };
-      }
+      return { success: false, code: err?.code, error: err?.message || String(err) };
     }
   }
 
   /**
-   * Stages all pending modifications in a file.
+   * Stages all pending modifications in a file (serialized via Git mutation guard).
    */
-  public stageFile(filePath: string): boolean {
+  public stageFile(filePath: string, options?: { expectedState?: GitStateFingerprint; locksDir?: string }): boolean {
     try {
-      execFileSync("git", [...trustedGitArgs(this.workspace), "add", filePath], { cwd: this.workspace });
-      return true;
+      return withGitMutationGuard(this.workspace, () => {
+        const check = this.checkExpectedState(options?.expectedState);
+        if (!check.ok) return false;
+        execFileSync("git", [...trustedGitArgs(this.workspace), "add", "--", filePath], { cwd: this.workspace });
+        return true;
+      }, { locksDir: options?.locksDir });
     } catch {
       return false;
     }

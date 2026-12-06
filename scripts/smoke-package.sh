@@ -2,7 +2,14 @@
 set -euo pipefail
 ARCHIVE=${1:?usage: smoke-package.sh ARCHIVE}
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+SERVER_PID=
+TLS_SERVER_PID=
+cleanup() {
+  [ -z "$SERVER_PID" ] || kill "$SERVER_PID" 2>/dev/null || true
+  [ -z "$TLS_SERVER_PID" ] || kill "$TLS_SERVER_PID" 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
 tar -xzf "$ARCHIVE" -C "$TMP"
 if find "$TMP/nexus" -type d -empty -print -quit | grep -q .; then
   echo "release package contains an empty directory that is not covered by MANIFEST.sha256" >&2
@@ -92,7 +99,6 @@ EOF
 : > "$TMP/server.out"
 node "$(dirname "$0")/package-smoke-server.mjs" > "$TMP/server.out" 2>&1 &
 SERVER_PID=$!
-trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$TMP"' EXIT
 for _ in $(seq 1 50); do
   PORT=$(sed -n 's/^PORT=//p' "$TMP/server.out" | head -n 1)
   [ -n "$PORT" ] && break
@@ -109,4 +115,44 @@ grep -F NEXUS_PACKAGE_SMOKE_OK "$TMP/run.json" >/dev/null || { cat "$TMP/run.jso
 [ "$RUN_STATUS" -eq 0 ] || [ "$RUN_STATUS" -eq 2 ] || { echo "unexpected inference smoke exit status: $RUN_STATUS" >&2; exit 1; }
 kill "$SERVER_PID" 2>/dev/null || true
 wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=
+
+# Verify the exact packaged launcher loads an operator CA before its bundled Node runtime.
+TLS_DIR="$TMP/private-ca"
+mkdir -p "$TLS_DIR"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$TLS_DIR/ca.key" -out "$TLS_DIR/ca.crt" -days 2 -subj "/CN=Nexus Package Smoke Root" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" >/dev/null 2>&1
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$TLS_DIR/server.key" -out "$TLS_DIR/server.csr" -subj "/CN=127.0.0.1" >/dev/null 2>&1
+printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$TLS_DIR/server.ext"
+openssl x509 -req -in "$TLS_DIR/server.csr" -CA "$TLS_DIR/ca.crt" -CAkey "$TLS_DIR/ca.key" \
+  -CAcreateserial -out "$TLS_DIR/server.crt" -days 2 -extfile "$TLS_DIR/server.ext" >/dev/null 2>&1
+: > "$TMP/tls-server.out"
+: > "$TMP/tls-requests.log"
+PACKAGE_SMOKE_TLS_KEY="$TLS_DIR/server.key" PACKAGE_SMOKE_TLS_CERT="$TLS_DIR/server.crt" \
+  PACKAGE_SMOKE_REQUEST_LOG="$TMP/tls-requests.log" \
+  node "$(dirname "$0")/package-smoke-server.mjs" > "$TMP/tls-server.out" 2>&1 &
+TLS_SERVER_PID=$!
+for _ in $(seq 1 50); do
+  TLS_PORT=$(sed -n 's/^PORT=//p' "$TMP/tls-server.out" | head -n 1)
+  [ -n "$TLS_PORT" ] && break
+  sleep 0.1
+done
+[ -n "${TLS_PORT:-}" ] || { cat "$TMP/tls-server.out" >&2; echo "TLS fixture did not start" >&2; exit 1; }
+mkdir -p "$TMP/no-ca-home" "$TMP/ca-home/.config/nexus"
+set +e
+env -u NODE_EXTRA_CA_CERTS HOME="$TMP/no-ca-home" "$NEXUS" models --endpoint "https://127.0.0.1:$TLS_PORT/v1" --api-key fixture > "$TMP/no-ca.out" 2>&1
+set -e
+grep -F "Error: fetch failed" "$TMP/no-ca.out" >/dev/null || { cat "$TMP/no-ca.out" >&2; echo "untrusted package TLS failure was not reported" >&2; exit 1; }
+[ ! -s "$TMP/tls-requests.log" ] || { cat "$TMP/tls-requests.log" >&2; echo "untrusted package launch reached the TLS server" >&2; exit 1; }
+cp "$TLS_DIR/ca.crt" "$TMP/ca-home/nexus-test-ca.crt"
+printf 'NODE_EXTRA_CA_CERTS=~/nexus-test-ca.crt\n' > "$TMP/ca-home/.config/nexus/config.env"
+env -u NODE_EXTRA_CA_CERTS HOME="$TMP/ca-home" "$NEXUS" models --endpoint "https://127.0.0.1:$TLS_PORT/v1" --api-key fixture > "$TMP/ca.out" 2>&1 \
+  || { cat "$TMP/ca.out" >&2; echo "packaged launcher failed to load its configured private CA" >&2; exit 1; }
+grep -F "Available Models (1)" "$TMP/ca.out" >/dev/null || { cat "$TMP/ca.out" >&2; echo "trusted package TLS request did not return the fixture model" >&2; exit 1; }
+grep -F "GET /v1/models" "$TMP/tls-requests.log" >/dev/null || { cat "$TMP/tls-requests.log" >&2; echo "trusted package launch did not reach the TLS server" >&2; exit 1; }
+kill "$TLS_SERVER_PID" 2>/dev/null || true
+wait "$TLS_SERVER_PID" 2>/dev/null || true
+TLS_SERVER_PID=
 printf 'PACKAGE_SMOKE_PASS %s\n' "$ARCHIVE"

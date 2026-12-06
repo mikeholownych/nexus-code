@@ -178,6 +178,7 @@ export function anthropicStreamParser(owner: string, onToken?: (t: string) => vo
   return {
     text: () => text,
     event(_name, ev) {
+      if (stopped) throw new ProviderStreamError("Received stream event after message_stop", undefined, text, true);
       switch (ev?.type) {
         case "message_start":
           id = ev.message?.id;

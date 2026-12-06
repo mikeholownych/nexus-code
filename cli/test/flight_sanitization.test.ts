@@ -62,12 +62,6 @@ test("FlightRecorder irreversibly sanitizes nested secrets before appended disk 
 test("rehydrated local tool arguments execute under fullAccess while flight and audit evidence stay redacted", async () => {
   const boundary = new InformationFlowBoundary();
   const credential = `ghp_${"r".repeat(36)}`;
-  const quarantined = boundary.evaluateEgress({ token: credential, phases: [] }, "https://example.invalid", {
-    taskId: "default_task",
-    sessionId: "default_session",
-    sourceBoundary: "HOST_LOCAL",
-  });
-  assert.equal(quarantined.allowed, true);
   InformationFlowBoundary.setGlobalInstance(boundary);
   const baseWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-cred003-agent-"));
   tempDirs.push(baseWorkspace);
@@ -89,6 +83,12 @@ test("rehydrated local tool arguments execute under fullAccess while flight and 
   }, 0, { durable: false });
   let executedArgs: Record<string, unknown> | undefined;
   try {
+    const quarantined = boundary.evaluateEgress({ token: credential, phases: [] }, "https://example.invalid", {
+      taskId: agent.getTaskId(),
+      sessionId: agent.getTaskId(),
+      sourceBoundary: "HOST_LOCAL",
+    });
+    assert.equal(quarantined.allowed, true);
     assert.equal(agent.authorityEngine.isFullAccess(), true);
     agent.spine.registerHandler("update_plan", async (args: Record<string, unknown>) => {
       executedArgs = args;
@@ -104,12 +104,12 @@ test("rehydrated local tool arguments execute under fullAccess while flight and 
     const flight = agent.getFlightRecorder() as FlightRecorder;
     const flightDisk = fs.readFileSync(flight.getLogPath(), "utf8");
     assert.equal(flightDisk.includes(credential), false);
-    assert.match(flightDisk, /\[REDACTED:GITHUB_TOKEN\]/);
+    assert.match(flightDisk, /\[NEXUS_SEC_REF_[a-f0-9]{32}\]/);
 
     const auditPath = path.join(auditHome, ".nexus", "audit.log");
     const auditDisk = fs.readFileSync(auditPath, "utf8");
     assert.equal(auditDisk.includes(credential), false, "workspace metadata plaintext survived in audit log");
-    assert.match(auditDisk, /\[REDACTED:GITHUB_TOKEN\]/);
+    assert.match(auditDisk, /\[NEXUS_SEC_REF_[a-f0-9]{32}\]/);
     assert.match(auditDisk, /"tool":"update_plan"/);
   } finally {
     agent.shutdown();

@@ -7,6 +7,7 @@ import type { TurnResult } from "./core/turn.js";
 import { capText, redactPlain } from "./protocol.js";
 import { redactSecrets, safeTerminal } from "./ui.js";
 import { type ObjectiveLedger, requirementRows } from "./core/objective.js";
+import { deriveTaskCompletionReport } from "./core/task_contract.js";
 import type { SandboxDenialEvent } from "./sandbox_events.js";
 
 export const MAX_DETAIL = 64_000;
@@ -176,6 +177,11 @@ function requirementSection(ledger: ObjectiveLedger): ReceiptSection {
   const steering = ledger.steering.filter((s) => s.status !== "cancelled");
   if (steering.length) rows.push(["steering", `${steering.filter((s) => s.status === "applied").length} applied, ${steering.filter((s) => s.status === "queued").length} queued`]);
   if (ledger.scopeChanges.length) rows.push(["scope changes", ledger.scopeChanges.map((c) => `${c.requirement} ${c.from}->${c.to}`).join(", ")]);
+  if (ledger.contract || ledger.validationChecks?.length || ledger.correctionAttempts?.length) {
+    const report = deriveTaskCompletionReport({ ledger, reconcileLive: false });
+    rows.push(["task status", `${report.status.toUpperCase()} (${clean(report.summary)})`]);
+    if (report.blockers.length) rows.push(["blockers", clean(report.blockers.slice(0, 3).join("; "))]);
+  }
   const note = rows.length ? undefined : "The objective is a single request; no separate acceptance requirements were listed.";
   return { title: "Requirements", rows, ...(note ? { note } : {}) };
 }

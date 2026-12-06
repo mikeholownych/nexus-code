@@ -10,6 +10,7 @@ import { findSlash } from "../src/slash/catalog.js";
 import { replReadOnlyAllowed } from "../src/repl.js";
 import { applyRequirementUpdates, createLedger } from "../src/core/objective.js";
 import { newOperation } from "../src/core/operation.js";
+import { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "../src/core/inference_admission.js";
 import { OperationStore, currentBootId, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
@@ -104,6 +105,118 @@ test("a full goal uses the existing team DAG, waits for verification before inde
     assert.equal(task.objective?.objective, "Implement a verified Unicode task: naïve path handling");
     assert.equal(task.objective?.requirements[0]?.status, "open");
   } finally {
+    f.cleanup();
+  }
+});
+
+test("/goal persists the operator inference cap before executor dispatch and pauses at the cap", async () => {
+  const f = fixture();
+  f.config.operationPolicy = { maxInferenceCalls: 1, maxTotalTokens: 1_000, maxTotalActiveMs: 60_000 };
+  let dispatches = 0;
+  let denials = 0;
+  try {
+    const executor: WorkUnitExecutor = {
+      async run(unit, _resource, context) {
+        const currentGoalId = context.operationId;
+        assert.ok(currentGoalId);
+        const saved = f.store.load(currentGoalId);
+        assert.equal(saved.policy.maxInferenceCalls, 1, "effective submission cap is durable before work dispatch");
+        assert.equal(saved.policy.maxTotalTokens, 1_000, "effective token cap is durable before work dispatch");
+        assert.equal(saved.policy.maxTotalActiveMs, 60_000, "effective active-time cap is durable before work dispatch");
+        let admission;
+        try {
+          admission = beginCurrentInferenceSubmission(10, 10);
+        } catch (error) {
+          if (error instanceof OperationInferenceAdmissionError) denials += 1;
+          throw error;
+        }
+        markCurrentInferenceSubmissionDispatched(admission.lease);
+        dispatches += 1;
+        settleCurrentInferenceSubmission(admission.lease, "response_received");
+        try {
+          beginCurrentInferenceSubmission(10, 10);
+          assert.fail("a second provider request must be denied at the persisted submission cap");
+        } catch (error) {
+          if (error instanceof OperationInferenceAdmissionError) denials += 1;
+          throw error;
+        }
+      },
+    };
+    const orchestrator = new GoalOrchestrator(f.config, {
+      store: f.store,
+      executor,
+      resources: f.resources,
+      maxInProcessWaitMs: 10_000,
+    });
+    const result = await orchestrator.start("Exercise the durable goal inference submission cap");
+    const saved = f.store.load(result.id);
+    assert.equal(dispatches, 1);
+    assert.equal(denials, 1);
+    assert.equal(saved.inferenceCalls, 1);
+    assert.equal(saved.policy.maxInferenceCalls, 1);
+    assert.equal(saved.policy.maxTotalTokens, 1_000);
+    assert.equal(saved.policy.maxTotalActiveMs, 60_000);
+    assert.equal(saved.tokenReservations, 20, "the estimate is reserved before the fake provider dispatch");
+    assert.deepEqual(saved.pendingInferenceCalls, []);
+    assert.equal(result.status, "PAUSED");
+    assert.match(result.reason ?? "", /inference submission budget/i);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("the initial objective ledger and operation publish together before goal work is dispatched", async () => {
+  const f = fixture();
+  const objective = "Recover the saved goal before beginning work";
+  const manager = f.store.manager as any;
+  const saveTaskState = manager.saveTaskState.bind(manager);
+  let failInitialSave = true;
+  let initialStateIncludedLedger = false;
+  let executorCalls = 0;
+  manager.saveTaskState = (...args: unknown[]) => {
+    const task = args[0] as any;
+    if (task.title?.startsWith("Operation: ")) {
+      initialStateIncludedLedger = task.objective?.objective === objective && task.operation?.objective === objective;
+      if (failInitialSave) throw new Error("injected initial goal persistence failure");
+    }
+    return saveTaskState(...args);
+  };
+  try {
+    const executor: WorkUnitExecutor = {
+      async run(unit) {
+        executorCalls++;
+        assert.equal(initialStateIncludedLedger, true, "the first durable operation record includes its objective ledger");
+        const savedGoal = f.store.list().find((operation) => operation.id.startsWith("goal-"));
+        assert.ok(savedGoal);
+        assert.equal(f.store.manager.loadTaskState(savedGoal.id, f.workspace).objective?.objective, objective);
+        return {
+          kind: "completed",
+          summary: unit.id === "review" ? "ACCEPT: persisted objective evidence" : `${unit.id} complete`,
+          outcome: unit.id === "verify" ? "VERIFIED" : "COMPLETED",
+          ...(unit.id === "verify" ? { verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } } : {}),
+        };
+      },
+    };
+    const orchestrator = new GoalOrchestrator(f.config, {
+      store: f.store,
+      resources: f.resources,
+      executor,
+      maxInProcessWaitMs: 10_000,
+    });
+
+    await assert.rejects(orchestrator.start(objective));
+    assert.equal(executorCalls, 0, "failed initial persistence prevents dispatch");
+    assert.equal(f.store.list().some((operation) => operation.id.startsWith("goal-")), false, "no half-created goal is visible");
+
+    failInitialSave = false;
+    const result = await orchestrator.start(objective);
+    assert.equal(initialStateIncludedLedger, true);
+    assert.ok(executorCalls > 0);
+    assert.equal(result.operation.units.every((unit) => unit.status === "COMPLETE"), true);
+    assert.equal(result.status, "BLOCKED", "an atomically saved initial ledger does not close unaccepted requirements");
+    assert.match(result.reason ?? "", /Requirements remain open/);
+  } finally {
+    manager.saveTaskState = saveTaskState;
     f.cleanup();
   }
 });

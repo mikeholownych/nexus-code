@@ -12,6 +12,7 @@ import { providerApiKey } from "./credentials.js";
 import { validateBranchName } from "./worktrunk/paths.js";
 import { validateBaseUrl } from "./provider_safety.js";
 import { DEFAULT_OPERATION_POLICY } from "./core/operation.js";
+import { MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./core/operation_schema.js";
 import { setSandboxNetworkFlag, setSandboxNetworkProfile } from "./sandbox_network.js";
 import { clampApprovalRequest, clampSandbox, clampSandboxNetwork, type EffectivePolicy } from "./core/managed_policy.js";
 import { managedPolicy } from "./core/policy_runtime.js";
@@ -668,6 +669,9 @@ export function configuredOperationPolicy(setting: (key: string) => string | und
     ["NEXUS_OPERATION_MAX_RUNS_PER_UNIT", "maxRunsPerUnit", 1],
     ["NEXUS_OPERATION_MIN_WAIT_MS", "minWaitMs", 1],
     ["NEXUS_OPERATION_MAX_TOTAL_TOKENS", "maxTotalTokens", 1],
+    ["NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS", "maxTotalActiveMs", 1],
+    ["NEXUS_OPERATION_MAX_INFERENCE_CALLS", "maxInferenceCalls", 1],
+    ["NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT", "maxToolInvocationsPerUnit", 1],
   ] as const;
   const policy: NonNullable<HarnessConfig["operationPolicy"]> = {};
   for (const [key, property, minimum] of fields) {
@@ -696,6 +700,15 @@ export function configuredOperationPolicy(setting: (key: string) => string | und
     }
     if (property === "maxTotalTokens" && value > 10_000_000_000) {
       throw new Error(`Invalid ${key}='${raw}': expected a safe integer from 1 to 10000000000.`);
+    }
+    if (property === "maxInferenceCalls" && value > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+      throw new Error(`Invalid ${key}='${raw}': expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
+    }
+    if (property === "maxToolInvocationsPerUnit" && value > MAX_TOOL_INVOCATIONS) {
+      throw new Error(`Invalid ${key}='${raw}': expected a safe integer from 1 to ${MAX_TOOL_INVOCATIONS}.`);
+    }
+    if (property === "maxTotalActiveMs" && value > MAX_OPERATION_ACTIVE_MS) {
+      throw new Error(`Invalid ${key}='${raw}': expected a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS}.`);
     }
     policy[property] = value;
   }
@@ -786,6 +799,9 @@ function parseOperationPolicy(raw: unknown): HarnessConfig["operationPolicy"] {
     ["maxRunsPerUnit", 1],
     ["minWaitMs", 1],
     ["maxTotalTokens", 1],
+    ["maxTotalActiveMs", 1],
+    ["maxInferenceCalls", 1],
+    ["maxToolInvocationsPerUnit", 1],
   ] as const;
   for (const key of Object.keys(rawPolicy)) {
     if (!fields.some(([field]) => field === key)) throw new Error(`Unsupported Nexus config.json operationPolicy field '${key}'.`);
@@ -802,6 +818,15 @@ function parseOperationPolicy(raw: unknown): HarnessConfig["operationPolicy"] {
     if (field === "maxTotalTokens" && value > 10_000_000_000) {
       throw new Error(`Invalid Nexus config.json operationPolicy.${field}: expected a safe integer from 1 to 10000000000.`);
     }
+    if (field === "maxInferenceCalls" && value > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+      throw new Error(`Invalid Nexus config.json operationPolicy.${field}: expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
+    }
+    if (field === "maxToolInvocationsPerUnit" && value > MAX_TOOL_INVOCATIONS) {
+      throw new Error(`Invalid Nexus config.json operationPolicy.${field}: expected a safe integer from 1 to ${MAX_TOOL_INVOCATIONS}.`);
+    }
+    if (field === "maxTotalActiveMs" && value > MAX_OPERATION_ACTIVE_MS) {
+      throw new Error(`Invalid Nexus config.json operationPolicy.${field}: expected a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS}.`);
+    }
     policy[field] = value;
   }
   return Object.keys(policy).length ? policy : undefined;
@@ -812,6 +837,9 @@ export function mergeOperationPolicy(
   configured: HarnessConfig["operationPolicy"],
   override: HarnessConfig["operationPolicy"],
 ): HarnessConfig["operationPolicy"] {
+  if (override?.maxToolInvocationsPerUnit !== undefined) {
+    throw new Error("Invalid operation policy maxToolInvocationsPerUnit: this limit can only be set in operator configuration.");
+  }
   const policy = { ...configured, ...override };
   const effective = { ...DEFAULT_OPERATION_POLICY, ...policy };
   const maxTimerDelayMs = 2_147_483_647;
@@ -820,6 +848,7 @@ export function mergeOperationPolicy(
     ["unknownResumeBudget", effective.unknownResumeBudget, 0],
     ["maxRunsPerUnit", effective.maxRunsPerUnit, 1],
     ["minWaitMs", effective.minWaitMs, 1],
+    ["maxTotalActiveMs", effective.maxTotalActiveMs, 1],
   ] as const;
   for (const [field, value, minimum] of fields) {
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
@@ -828,12 +857,21 @@ export function mergeOperationPolicy(
     if ((field === "maxWaitMs" || field === "minWaitMs") && value > maxTimerDelayMs) {
       throw new Error(`Invalid operation policy ${field}: must not exceed Node's timer limit (${maxTimerDelayMs} ms).`);
     }
+    if (field === "maxTotalActiveMs" && value > MAX_OPERATION_ACTIVE_MS) {
+      throw new Error(`Invalid operation policy maxTotalActiveMs: expected a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS}.`);
+    }
   }
   if (effective.maxTotalTokens !== undefined) {
     const value = effective.maxTotalTokens;
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 10_000_000_000) {
       throw new Error("Invalid operation policy maxTotalTokens: expected a safe integer from 1 to 10000000000.");
     }
+  }
+  if (!Number.isSafeInteger(effective.maxInferenceCalls) || effective.maxInferenceCalls < 1 || effective.maxInferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+    throw new Error(`Invalid operation policy maxInferenceCalls: expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
+  }
+  if (effective.maxToolInvocationsPerUnit !== undefined && (!Number.isSafeInteger(effective.maxToolInvocationsPerUnit) || effective.maxToolInvocationsPerUnit < 1 || effective.maxToolInvocationsPerUnit > MAX_TOOL_INVOCATIONS)) {
+    throw new Error(`Invalid operation policy maxToolInvocationsPerUnit: expected a safe integer from 1 to ${MAX_TOOL_INVOCATIONS}.`);
   }
   const { maxWaitMs, minWaitMs } = effective;
   if (minWaitMs > maxWaitMs) {

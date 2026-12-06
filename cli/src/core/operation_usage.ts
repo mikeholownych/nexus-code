@@ -23,7 +23,7 @@ export interface OperationUsage {
  */
 export function collectOperationUsage(
   operation: DurableOperationState,
-  loadTokenStats: (taskId: string) => PersistedTokenStats | undefined,
+  loadTokenStats: (taskId: string, unitId: string) => PersistedTokenStats | undefined,
 ): OperationUsage {
   const usage: OperationUsage = {
     agentRuns: 0,
@@ -44,7 +44,7 @@ export function collectOperationUsage(
 
     let stats: PersistedTokenStats | undefined;
     try {
-      stats = loadTokenStats(unit.agentTaskId);
+      stats = loadTokenStats(unit.agentTaskId, unit.id);
     } catch {
       usage.tokenAccountingComplete = false;
       continue;
@@ -78,4 +78,12 @@ export function collectOperationUsage(
   }
   if (operation.policy.maxTotalTokens !== undefined) usage.maxTotalTokens = operation.policy.maxTotalTokens;
   return usage;
+}
+
+/** Select the workspace identity recorded for a unit task, failing closed when isolated state has no mapping. */
+export function operationTaskWorkspace(operation: DurableOperationState, unitId: string, workspace: string): string {
+  if (!operation.git?.isolate) return workspace;
+  const unitWorkspace = operation.git.units[unitId]?.worktree;
+  if (!unitWorkspace) throw new Error(`isolated operation unit '${unitId}' has no recorded worktree`);
+  return unitWorkspace;
 }

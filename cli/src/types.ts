@@ -43,10 +43,28 @@ export interface ChatMessage {
 }
 
 export interface ToolParameterProperty {
-  type: string;
+  type?: string | string[];
   description?: string;
-  enum?: string[];
-  items?: Record<string, unknown>;
+  enum?: unknown[];
+  const?: unknown;
+  items?: ToolParameterProperty | Record<string, unknown>;
+  properties?: Record<string, ToolParameterProperty>;
+  required?: string[];
+  additionalProperties?: boolean | ToolParameterProperty | Record<string, unknown>;
+  anyOf?: Array<ToolParameterProperty | Record<string, unknown>>;
+  oneOf?: Array<ToolParameterProperty | Record<string, unknown>>;
+  allOf?: Array<ToolParameterProperty | Record<string, unknown>>;
+  nullable?: boolean;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  pattern?: string;
+  format?: string;
+  default?: unknown;
+  [key: string]: unknown;
 }
 
 export interface ToolDefinition {
@@ -58,6 +76,8 @@ export interface ToolDefinition {
       type: "object";
       properties: Record<string, ToolParameterProperty>;
       required?: string[];
+      additionalProperties?: boolean | ToolParameterProperty | Record<string, unknown>;
+      [key: string]: unknown;
     };
   };
 }
@@ -134,13 +154,16 @@ export interface HarnessConfig {
   surface?: "repl" | "tui" | "headless" | string;
   reasoningEffort?: string;  // OpenAI Responses reasoning effort; enables owner-scoped reasoning replay
   anthropicThinkingBudget?: number; // Anthropic extended-thinking budget tokens; enables signed thinking replay
-  /** Operator-owned defaults for durable operation scheduling; operation-spec policy values override these defaults. */
+  /** Operator-owned defaults for durable operation scheduling; the tool-dispatch ceiling is operator-only. */
   operationPolicy?: Partial<{
     maxWaitMs: number;
     unknownResumeBudget: number;
     maxRunsPerUnit: number;
     minWaitMs: number;
     maxTotalTokens: number;
+    maxTotalActiveMs: number;
+    maxInferenceCalls: number;
+    maxToolInvocationsPerUnit: number;
   }>;
   /** Execute one model/tool cycle and pause deterministically for operator confirmation (WP-1106). */
   step?: boolean;

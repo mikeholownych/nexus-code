@@ -161,7 +161,7 @@ describe("through the agent", () => {
     assert.ok(textOf(first).startsWith(MASK_MARKER_PREFIX), "the old large result is masked");
     assert.ok(!textOf(first).includes("line 399"));
     assert.ok(textOf(requests[1].messages.filter((m: any) => m.role === "tool")[0]).includes("line 399"), "a result the model has not acted on yet is sent whole");
-    assert.ok(third.some((m) => m.role === "system" && textOf(m).startsWith(PINNED_LEDGER_PREFIX)), "the pinned ledger is not masked");
+    assert.ok(third.some((m) => m.role === "system" && textOf(m).includes(PINNED_LEDGER_PREFIX)), "the pinned ledger is not masked");
     const retrieved = (requests[3].messages as any[]).filter((m) => m.role === "tool").map(textOf).find((t) => t.includes("line 399"));
     assert.ok(retrieved && retrieved.includes("line 0 of the big output"), "read_tool_output returned the full output by id");
     assert.equal(textOf((requests[3].messages as any[]).filter((m) => m.role === "tool")[0]).startsWith(MASK_MARKER_PREFIX), true);

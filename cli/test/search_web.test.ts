@@ -106,58 +106,62 @@ describe("ACC-TRUST-08 / REQ-PRV-108: Web Search Integrity and Destination Discl
   test("DuckDuckGo HTML result URLs are stripped of terminal controls", async () => {
     delete process.env.SEARXNG_URL;
     delete process.env.SEARX_URL;
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: any) => {
-      const url = String(input);
-      if (url.startsWith("https://api.duckduckgo.com/")) return new Response("", { status: 404 });
-      if (url.startsWith("https://html.duckduckgo.com/")) {
-        return new Response(
-          '<div class="result results_links"><a class="result__url" href="https://example.com/a\r\n\tb">example</a><a class="result__snippet">snippet</a></div>',
-          { status: 200 }
-        );
+    const mockFetch = async (url: string) => {
+      if (url.startsWith("https://api.duckduckgo.com/")) {
+        return { ok: false, status: 404, statusText: "Not Found", headers: {}, text: "", finalUrl: url, truncated: false };
       }
-      return new Response("", { status: 404 });
-    }) as any;
-    try {
-      const res = await executeWebSearch("control test", 5);
-      assert.strictEqual(res.success, true);
-      assert.strictEqual(res.results[0].url, "https://example.com/ab");
-      assert.strictEqual(/[\u0000-\u001f\u007f-\u009f]/.test(res.results[0].url), false);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
+      if (url.startsWith("https://html.duckduckgo.com/")) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          text: '<div class="result results_links"><a class="result__url" href="https://example.com/a\r\n\tb">example</a><a class="result__snippet">snippet</a></div>',
+          finalUrl: url,
+          truncated: false,
+        };
+      }
+      return { ok: false, status: 404, statusText: "Not Found", headers: {}, text: "", finalUrl: url, truncated: false };
+    };
+    const res = await executeWebSearch("control test", 5, { fetchFn: mockFetch });
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.results[0].url, "https://example.com/ab");
+    assert.strictEqual(/[\u0000-\u001f\u007f-\u009f]/.test(res.results[0].url), false);
   });
 
   test("DuckDuckGo JSON result fields are stripped of terminal controls", async () => {
     delete process.env.SEARXNG_URL;
     delete process.env.SEARX_URL;
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: any) => {
-      if (String(input).startsWith("https://api.duckduckgo.com/")) {
-        return new Response(JSON.stringify({
-          Heading: "Title\u001b]0;PWNED\u0007",
-          AbstractText: "snippet\u009b2J",
-          AbstractURL: "https://example.com/\u001b]52;c;x\u0007\r\n\t",
-          RelatedTopics: [{ Text: "topic\u001b[31mred", FirstURL: "https://example.com/t\u009b" }],
-        }), { status: 200, headers: { "Content-Type": "application/json" } });
+    const mockFetch = async (url: string) => {
+      if (url.startsWith("https://api.duckduckgo.com/")) {
+        return {
+          ok: true,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          text: JSON.stringify({
+            Heading: "Title\u001b]0;PWNED\u0007",
+            AbstractText: "snippet\u009b2J",
+            AbstractURL: "https://example.com/\u001b]52;c;x\u0007\r\n\t",
+            RelatedTopics: [{ Text: "topic\u001b[31mred", FirstURL: "https://example.com/t\u009b" }],
+          }),
+          finalUrl: url,
+          truncated: false,
+        };
       }
-      return new Response("", { status: 404 });
-    }) as any;
-    try {
-      const res = await executeWebSearch("control test", 5);
-      assert.strictEqual(res.success, true);
-      assert.ok(res.results.length >= 2);
-      const hasControl = (s: string) => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(s);
-      for (const r of res.results) {
-        assert.strictEqual(hasControl(r.title), false, `title: ${JSON.stringify(r.title)}`);
-        assert.strictEqual(hasControl(r.url), false, `url: ${JSON.stringify(r.url)}`);
-        assert.strictEqual(hasControl(r.snippet), false, `snippet: ${JSON.stringify(r.snippet)}`);
-      }
-      assert.strictEqual(res.results[0].snippet, "snippet2J");
-      assert.strictEqual(res.results[0].url, "https://example.com/]52;c;x");
-    } finally {
-      globalThis.fetch = originalFetch;
+      return { ok: false, status: 404, statusText: "Not Found", headers: {}, text: "", finalUrl: url, truncated: false };
+    };
+    const res = await executeWebSearch("control test", 5, { fetchFn: mockFetch });
+    assert.strictEqual(res.success, true);
+    assert.ok(res.results.length >= 2);
+    const hasControl = (s: string) => /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(s);
+    for (const r of res.results) {
+      assert.strictEqual(hasControl(r.title), false, `title: ${JSON.stringify(r.title)}`);
+      assert.strictEqual(hasControl(r.url), false, `url: ${JSON.stringify(r.url)}`);
+      assert.strictEqual(hasControl(r.snippet), false, `snippet: ${JSON.stringify(r.snippet)}`);
     }
+    assert.strictEqual(res.results[0].snippet, "snippet2J");
+    assert.strictEqual(res.results[0].url, "https://example.com/]52;c;x");
   });
 
   test("Destination disclosure: destination is disclosed on first use", async () => {

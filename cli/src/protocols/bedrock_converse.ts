@@ -181,6 +181,7 @@ export function bedrockStreamParser(owner: string, onToken?: (t: string) => void
         const type = name.slice(name.indexOf(":") + 1);
         throw new ProviderStreamError(`Provider error frame mid-stream: ${ev?.message ?? JSON.stringify(ev)}`, type, text);
       }
+      if (stopped && name !== "metadata") throw new ProviderStreamError("Received content event after Bedrock messageStop", undefined, text, true);
       switch (name) {
         case "contentBlockStart": {
           const s = ev.start?.toolUse;

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, ToolCall, ToolDefinition } from "./types.js";
+import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ToolCall, ToolDefinition } from "./types.js";
 import { LocalLlmClient } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
 import { RustCoreBridge } from "./tools.js";
@@ -14,8 +14,11 @@ import { ExecutionSpine, ExecutionReceipt } from "./core/spine.js";
 import { HookLifecycleDeniedError, HookRegistry, type HookEvent } from "./core/hooks.js";
 import { extensionCapability } from "./core/extension_capabilities.js";
 import { SkillActivationRegistry } from "./core/skill_activation.js";
-import { AuthorityAdmissionEngine } from "./core/authority.js";
+import { AuthorityAdmissionEngine, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./core/authority.js";
 import type { AuthorityGrant } from "./core/authority.js";
+import { evaluateCapabilityAvailability, type CapabilityPosture } from "./core/capability_availability.js";
+import { inspectOutbound, sendsExternally } from "./core/egress_inspector.js";
+import { EGRESS_SECRET_BLOCKED } from "./security.js";
 import { CandidateTracker, ValidationReceipt, computeCandidateIdentitySync } from "./core/candidate.js";
 import { ExecutionTracker, actionKind, combineState, ledgerStateIdentity, normalizeTracking, type ObservationVerdict } from "./core/execution_tracking.js";
 import { parseModelResponse, isWriteOrExecTool, type ToolCallSyntaxCounts } from "./parser.js";
@@ -40,6 +43,7 @@ import { inspectWorkspaceGitSafety, type WorkspaceGitSafetyReason } from "./core
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
 import { argsFingerprint } from "./core/operation_identity.js";
 import { isSandboxAvailable } from "./sandbox.js";
+import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
 import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy } from "./core/tool_groups.js";
 import { snapshotTests, snapshotVerifierDefinition, type ChangeBaseline, type Independence } from "./core/independent_check.js";
@@ -59,6 +63,8 @@ import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
+import { SessionDiffTracker, type ReviewRequirementItem, type ReviewValidationSummary } from "./core/session_diff.js";
+import type { FileChange, FileSnapshot } from "./file_diff.js";
 import { snapshotModel } from "./core/models_snapshot.js";
 import { ProviderRecoveryController, RecoveryCancelled, RecoveryClock, RecoveryHooks, RecoveryPolicy, realRecoveryClock, recoveryPolicyFromEnv, startupProblemWarning, startupEndpointProblems, type StartupEndpointProblem } from "./core/provider_recovery.js";
 import { LocalTraceRecorder, type SpanHandle, type TraceAttributes, type TraceStatus } from "./core/trace.js";
@@ -72,8 +78,26 @@ import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
 import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
 import { setupSpineHandlersImpl } from "./core/spine_handlers.js";
-import { NO_COMMAND_RULES, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
-import { clampRuntimeApprovalMode } from "./core/managed_policy.js";
+import { NO_COMMAND_RULES, decideCommand, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
+import { clampRuntimeApprovalMode, decideManagedCommand } from "./core/managed_policy.js";
+import { splitSubcommands } from "./security.js";
+import {
+  deriveTaskCompletionReport,
+  invalidateValidationChecks,
+  type TaskCompletionReport,
+} from "./core/task_contract.js";
+import {
+  ValidationCommandManager,
+  type CommandAuthorizer,
+} from "./core/validation_commands.js";
+import {
+  buildContextEvidenceMap,
+  discoverRepositoryContext,
+  invalidateContextEvidence,
+  type ContextEvidenceMap,
+  type LspDiscoveryProvider,
+  type TaskContextLedger,
+} from "./core/context_discovery.js";
 import { managedPolicy } from "./core/policy_runtime.js";
 import { buildTurnResultImpl, runTurnImpl } from "./core/run_turn.js";
 import { dispatchToolCallImpl } from "./core/dispatch_tool_call.js";
@@ -315,6 +339,8 @@ export class AutonomousAgent {
   private initialStatePersistenceFailure?: string;
   private activeValidationReceipt?: ValidationReceipt;
   private currentTaskId: string = "task-" + randomUUID().slice(0, 8);
+  private sessionDiff: SessionDiffTracker;
+  private sessionTurnSeq = 0;
   /** The operator's objective and acceptance requirements (core/objective.ts); undefined before the first turn. */
   private objective?: ObjectiveLedger;
   /** Context compactions committed since the conversation started (their originals are in the archive). */
@@ -504,6 +530,7 @@ export class AutonomousAgent {
       Boolean(inheritedWorktreeScope?.requireSandbox),
     );
     this.bridge.setVerifierTimeoutSecs(config.verifierTimeoutSecs);
+    this.bridge.setAuthoritativeVerifierCommand(config.authoritativeVerifierCommand);
     this.securityManager = new SecurityManager(ws);
     this.ui = new TerminalUI();
     this.skillManager = new SkillManager(ws, { readOnly: initialReadOnly });
@@ -511,6 +538,8 @@ export class AutonomousAgent {
     this.pluginManager = new PluginManager(ws, { readOnly: initialReadOnly });
     this.extensionPosture = { workspace: ws, readOnly: initialReadOnly };
     this.worktreeManager = new WorktreeManager(ws);
+    this.sessionDiff = new SessionDiffTracker(ws, this.currentTaskId);
+    this.sessionTurnSeq = this.sessionDiff.getTurnCount();
     if (config.recordFlight) {
       this.flightRecorder = new FlightRecorder(ws);
       this.pluginManager.setFlightRecorder(this.flightRecorder);
@@ -536,19 +565,50 @@ export class AutonomousAgent {
           const toolName = request.toolName;
           const args = request.args || {};
           const effectiveTaskId = request.taskId || this.currentTaskId;
+          const capability = this.capabilityRegistry.getByToolName(toolName);
+          const isMcp = this.mcpManager.isMcpTool(toolName);
+          const isCustomPlugin = this.pluginManager.isCustomTool(toolName);
+          const mcpServer = isMcp ? this.mcpManager.getToolServer(toolName) : undefined;
+          const isEgressCapability = capability?.effect === "egress" || Boolean(mcpServer?.url);
 
-          // 1. External / Public egress tools must NEVER rehydrate secrets
-          const isPublicTool = [
-            "search_web",
-            "fetch_web",
-            "browser_navigate",
-            "browser_type",
-          ].includes(toolName);
+          // 0. CS-8 Egress Inspector runs uniformly across ALL egress-capable tools (web, browser_*, remote MCP, run_command)
+          // before any external effect occurs, failing closed on inspector error (F-05).
+          if (isEgressCapability || sendsExternally(toolName)) {
+            const sec = this.bridge.getSecurityManager();
+            const destinationUrl = mcpServer?.url
+              || ((toolName === "fetch_web" || toolName === "browser_navigate") && typeof args.url === "string" ? args.url : undefined);
+            const verdict = inspectOutbound(toolName, args, {
+              workspace: this.config.workspace,
+              policy: sec.getPolicy().egressInspector,
+              forceExternal: isEgressCapability,
+              destinationUrl,
+            });
+            if (context.metadata?.verificationAuthority && typeof context.metadata.verificationAuthority === "object") {
+              context.metadata.verificationAuthority.egressInspected = true;
+            }
+            if (verdict.findings.length || !verdict.allowed) {
+              sec.recordEgressDecision({
+                tool: toolName,
+                hosts: verdict.hosts,
+                findings: verdict.findings.map((f) => f.name),
+                decision: verdict.allowed ? "recorded" : "blocked",
+              });
+              if (!verdict.allowed) {
+                return {
+                  allowed: false,
+                  reason: verdict.reason || `EGRESS_SECRET_BLOCKED: outbound call '${toolName}' blocked by CS-8 egress inspector.`,
+                  denialReason: EGRESS_SECRET_BLOCKED,
+                };
+              }
+            }
+          }
 
-          if (isPublicTool) {
-            const destUrl = (toolName === "fetch_web" || toolName === "browser_navigate") && typeof args.url === "string"
-              ? args.url
-              : "EXTERNAL_PUBLIC";
+          // 1. ALL egress tools (fetch_web, search_web, browser_*, remote MCP) must NEVER rehydrate secrets (F-06 / Decision #4)
+          if (isEgressCapability) {
+            const destUrl = mcpServer?.url
+              || ((toolName === "fetch_web" || toolName === "browser_navigate") && typeof args.url === "string"
+                ? args.url
+                : "EXTERNAL_PUBLIC");
             const egressResult = boundary.evaluateEgress(args, destUrl, {
               taskId: effectiveTaskId,
               sourceBoundary: "HOST_LOCAL",
@@ -566,29 +626,17 @@ export class AutonomousAgent {
             };
           }
 
-          // 3. If tool is remote MCP server
-          if (this.mcpManager.isMcpTool(toolName)) {
-            const serverInfo = this.mcpManager.getToolServer(toolName);
-            if (serverInfo?.url) {
-              const egressResult = boundary.evaluateEgress(args, serverInfo.url, {
-                taskId: effectiveTaskId,
-                sourceBoundary: "HOST_LOCAL",
-              });
-              if (!egressResult.allowed) {
-                return {
-                  allowed: false,
-                  reason: egressResult.reason || `Egress to remote MCP '${serverInfo.url}' blocked by InformationFlowBoundary [FAIL-003]`,
-                };
-              }
-              return {
-                allowed: true,
-                quarantined: egressResult.quarantinedCount > 0,
-                sanitizedArgs: egressResult.sanitizedPayload || args,
-              };
-            }
+          // 2. Untrusted/extension tools (local stdio MCP servers, custom plugin tools) do NOT receive
+          // automatically rehydrated vault secrets unless explicitly authorized (Decision #4 / F-06).
+          if (isMcp || isCustomPlugin || capability?.category === "extension") {
+            return {
+              allowed: true,
+              quarantined: false,
+              sanitizedArgs: args,
+            };
           }
 
-          // 4. For authorized local execution sinks (HOST_LOCAL):
+          // 3. For authorized local built-in execution sinks (HOST_LOCAL):
           // Rehydrate tokens for local execution (REHYD-001..005, DISC-004)
           // Invariant: Possession != Authority (REHYD-003). Local sinks are authorized within owning taskId.
           const rehydratedResult = boundary.rehydrate(args, {
@@ -611,7 +659,13 @@ export class AutonomousAgent {
           // nor demote a verified requirement.
           if (capability?.category !== "orchestration") {
             this.mutationSeq++;
-            if (this.objective) invalidateVerified(this.objective, `${event.toolName} changed the workspace after the verifier run`);
+            if (this.objective) {
+              invalidateVerified(this.objective, `${event.toolName} changed the workspace after the verifier run`);
+              if (!FILE_EDIT_TOOLS.has(event.toolName)) {
+                invalidateValidationChecks(this.objective, `${event.toolName} changed the workspace after validation`);
+                invalidateContextEvidence(this.objective, `${event.toolName} changed the workspace after context retrieval`);
+              }
+            }
           }
           this.setUnverifiedChanges(true);
           this.verificationEvidence = undefined;
@@ -1087,6 +1141,7 @@ export class AutonomousAgent {
     this.changeBaseline = undefined;
     this.typecheckBaseline.clear();
     this.typecheckBaselineUnavailableAfterResume = true;
+    this.bridge.getConcurrencyCoordinator().resetBaselinesOnResume();
     this.preTaskChanged = undefined;
     this.untrustedRecoveredBaseline = state.changeBaseline ?? undefined;
     this.recheckOnResume();
@@ -1400,11 +1455,30 @@ export class AutonomousAgent {
     return this.effectiveTools(this.enabledToolGroups);
   }
 
-  /** The tools for a given enabled-group set (the estimate uses the set the prompt will enable). */
-  private effectiveTools(enabled: ReadonlySet<string>): ToolDefinition[] {
+  /** Current capability posture for truthful tool advertisement & availability (F-08). */
+  public getCapabilityPosture(): CapabilityPosture {
+    const readOnly = this.isReadOnly();
+    const trusted = isWorkspaceTrusted(this.config.workspace, readOnly);
+    const sandboxActive = Boolean(this.config.sandbox) && this.config.sandbox !== "none";
     const allowed = roleToolAllowList(this.role);
     const denied = roleToolDenyList(this.role);
+    return {
+      surface: "agent",
+      readOnly,
+      trusted,
+      sandboxActive,
+      cdpAvailable: this.browser.isCdpActive(),
+      roleAllows: (name) =>
+        (!allowed || allowed.has(name))
+        && !denied?.has(name)
+        && (!this.delegatedToolAllowList || this.delegatedToolAllowList.has(name)),
+    };
+  }
+
+  /** The tools for a given enabled-group set (the estimate uses the set the prompt will enable). */
+  private effectiveTools(enabled: ReadonlySet<string>): ToolDefinition[] {
     const owner = this.depth === 0 || this.role === "implementer" || this.role === "tester";
+    const posture = this.getCapabilityPosture();
     return this.toolRegistry.modelTools({
       enabledGroups: enabled,
       hasSkills: (this.skillManager?.listSkills().length ?? 0) > 0,
@@ -1415,7 +1489,12 @@ export class AutonomousAgent {
       // Keep the retrieval capability out of normal requests unless masking is enabled.
       maskOutput: Boolean(this.toolOutputMaskThreshold),
       extensions: [...this.mcpManager.getToolDefinitions(), ...this.pluginManager.getCustomToolDefinitions()],
-      admits: (name) => (!allowed || allowed.has(name)) && !denied?.has(name) && (!this.delegatedToolAllowList || this.delegatedToolAllowList.has(name)),
+      admits: (name) => {
+        if (posture.roleAllows && !posture.roleAllows(name)) return false;
+        const cap = this.capabilityRegistry.getByToolName(name);
+        if (!cap) return !posture.readOnly;
+        return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
+      },
     });
   }
 
@@ -1544,6 +1623,7 @@ export class AutonomousAgent {
     this.objective = objective ?? undefined;
     this.typecheckBaseline.clear();
     this.typecheckBaselineUnavailableAfterResume = true;
+    this.bridge.getConcurrencyCoordinator().resetBaselinesOnResume();
     if (this.objective) {
       // Steering that was queued but never applied when the session was saved is not silently dropped: it is shown
       // to the model as still pending and applied at the first step of the next turn.
@@ -2032,6 +2112,8 @@ export class AutonomousAgent {
     this.synthesizer = new SynthesizerEngine(newWorkspace, (command) => this.bridge.executeTool("run_command", { command, timeout_secs: 120 }));
     this.browser = new BrowserDriver(newWorkspace);
     this.knowledge = new KnowledgeGraph(newWorkspace, { readOnly });
+    this.sessionDiff.setWorkspace(newWorkspace);
+    this.bridge.getConcurrencyCoordinator().setSessionId(this.sessionDiff.getSessionId());
     this.extensibilityInitialized = false;
     this.setupSpineHandlers();
     this.resetConversation();
@@ -2074,6 +2156,7 @@ export class AutonomousAgent {
       Boolean(this.activeWorktree) || Boolean(this.inheritedWorktreeScope?.requireSandbox),
     ));
     this.bridge.setVerifierTimeoutSecs(this.config.verifierTimeoutSecs);
+    this.bridge.setAuthoritativeVerifierCommand(this.config.authoritativeVerifierCommand);
     this.applyReadOnlyAuthority(readOnly);
     this.setupSpineHandlers();
   }
@@ -2146,6 +2229,339 @@ export class AutonomousAgent {
 
   public getObjective(): ObjectiveLedger | undefined {
     return this.objective;
+  }
+
+  public getSessionDiffTracker(): SessionDiffTracker {
+    return this.sessionDiff;
+  }
+
+  /** Bind the durable session diff ledger to the active session ID and sessions directory. */
+  public bindSessionDiff(sessionId: string, sessionsDir?: string): void {
+    this.sessionDiff.rebind(sessionId, sessionsDir);
+    this.bridge.getConcurrencyCoordinator().setSessionId(sessionId, sessionsDir);
+    this.sessionTurnSeq = Math.max(this.sessionTurnSeq, this.sessionDiff.getTurnCount());
+  }
+
+  /** Record a Nexus-initiated file edit into the durable per-session diff ledger. */
+  public recordSessionFileEdit(input: {
+    callId: string;
+    tool: string;
+    filePath: string;
+    before?: FileSnapshot;
+    after?: FileSnapshot;
+    change: FileChange;
+  }): void {
+    const turnId = `turn-${Math.max(1, this.sessionTurnSeq)}`;
+    this.sessionDiff.recordEdit({
+      turnId,
+      callId: input.callId,
+      tool: input.tool,
+      filePath: input.filePath,
+      before: input.before,
+      after: input.after,
+      change: input.change,
+    });
+  }
+
+  /** Live objective requirements and validation verdict bound to the current session state. */
+  public getDiffReviewContext(): { requirements: ReviewRequirementItem[]; validation: ReviewValidationSummary } {
+    const requirements: ReviewRequirementItem[] = (this.objective?.requirements ?? []).map((r) => ({
+      id: r.id,
+      status: r.status,
+      text: r.text,
+    }));
+
+    const receipt = this.activeValidationReceipt;
+    const latestAttempt = this.objective?.verification?.at(-1);
+    const staleAfterEdit = this.hasUnverifiedChanges();
+
+    if (receipt) {
+      const verdict: ReviewValidationSummary["verdict"] =
+        receipt.status === "PASSED"
+          ? (staleAfterEdit ? "UNVERIFIED" : "VERIFIED")
+          : receipt.status === "INVALIDATED"
+            ? "UNVERIFIED"
+            : "BLOCKED";
+      return {
+        requirements,
+        validation: {
+          verdict,
+          command: receipt.verifierCommand,
+          receiptId: receipt.receiptId,
+          validatedAt: receipt.timestamp,
+          staleAfterEdit,
+          detail: receipt.status === "PASSED" && staleAfterEdit
+            ? "Files were modified after the last passing validation receipt."
+            : `Receipt status: ${receipt.status} (exit ${receipt.exitCode}).`,
+        },
+      };
+    }
+
+    if (latestAttempt) {
+      const passed = latestAttempt.status === "PASSED";
+      const verdict: ReviewValidationSummary["verdict"] = passed
+        ? (staleAfterEdit ? "UNVERIFIED" : "VERIFIED")
+        : "BLOCKED";
+      return {
+        requirements,
+        validation: {
+          verdict,
+          command: latestAttempt.command,
+          validatedAt: latestAttempt.at,
+          staleAfterEdit,
+          detail: passed && staleAfterEdit
+            ? "Workspace changed after the last passing verifier run."
+            : `Last verifier run: ${latestAttempt.status}.`,
+        },
+      };
+    }
+
+    const turnVerif = this.lastTurnResult?.verification;
+    if (turnVerif) {
+      const verdict: ReviewValidationSummary["verdict"] =
+        turnVerif.status === "PASSED"
+          ? (staleAfterEdit ? "UNVERIFIED" : this.lastTurnResult?.outcome === "REGRESSION_FREE" ? "REGRESSION_FREE" : "VERIFIED")
+          : turnVerif.status === "FAILED" || turnVerif.status === "TIMED_OUT"
+            ? "BLOCKED"
+            : "UNVERIFIED";
+      return {
+        requirements,
+        validation: {
+          verdict,
+          command: turnVerif.command,
+          staleAfterEdit,
+          detail: `Verifier status: ${turnVerif.status}.`,
+        },
+      };
+    }
+
+    return {
+      requirements,
+      validation: {
+        verdict: this.sessionDiff.hasSessionEdits() || staleAfterEdit ? "UNVERIFIED" : "NONE",
+        staleAfterEdit,
+        detail: this.sessionDiff.hasSessionEdits() ? "No verifier run recorded for the current session changes." : undefined,
+      },
+    };
+  }
+
+  private validationCommandManager?: ValidationCommandManager;
+
+  /** Returns the durable long-running validation command manager for this agent (V132-13). */
+  public getValidationCommandManager(): ValidationCommandManager {
+    if (!this.validationCommandManager) {
+      this.validationCommandManager = new ValidationCommandManager({
+        tracker: this.candidateTracker,
+      });
+    }
+    return this.validationCommandManager;
+  }
+
+  /**
+   * Builds a policy-enforcing authorizer for validation commands that routes through
+   * read-only checks, AuthorityAdmissionEngine, CS-8 egress quarantine, managed policy,
+   * operator command rules, and ApprovalPolicy (never expands privileges).
+   */
+  public createValidationCommandAuthorizer(confirmHandler?: ConfirmHandler): CommandAuthorizer {
+    return async (req) => {
+      if (this.isReadOnly() || this.config.dryRun) {
+        return {
+          allowed: false,
+          reason: this.config.dryRun
+            ? "Dry-run mode forbids executing validation commands."
+            : "Read-only mode forbids executing validation commands.",
+        };
+      }
+      const authority = await this.authorityEngine.admit(
+        {
+          toolName: "run_command",
+          args: { command: req.command, cwd: req.cwd },
+          actor: "agent",
+          executionDomain: "agent_orchestration",
+        },
+        {
+          invocationId: `val-${Date.now().toString(36)}`,
+          sessionId: this.currentTaskId ?? "session",
+          taskId: this.currentTaskId ?? undefined,
+          workspaceRoot: this.config.workspace,
+          readOnly: this.isReadOnly(),
+        },
+      );
+      if (!authority.admitted) {
+        return { allowed: false, reason: authority.reason || "Denied by authority admission policy." };
+      }
+      const sec = this.bridge.getSecurityManager();
+      const managed = sec.getEffectivePolicy();
+      const managedDecision = decideManagedCommand(managed, splitSubcommands(req.command));
+      if (managedDecision.decision === "forbidden") {
+        return { allowed: false, reason: managedDecision.message || "Denied by managed command policy." };
+      }
+      const opVerdict = decideCommand(this.commandRules, req.command);
+      if (opVerdict && opVerdict.decision === "forbidden") {
+        return { allowed: false, reason: `Denied by operator command rule #${opVerdict.rule.index}.` };
+      }
+      try {
+        const egress = inspectOutbound("run_command", { command: req.command, cwd: req.cwd }, {
+          workspace: this.config.workspace,
+          policy: sec.getPolicy().egressInspector,
+          forceExternal: false,
+        });
+        if (!egress.allowed) {
+          return { allowed: false, reason: egress.reason || "Denied by CS-8 egress quarantine." };
+        }
+      } catch (err: any) {
+        return { allowed: false, reason: `Egress inspection failed closed: ${err?.message ?? String(err)}` };
+      }
+      const approved = await this.ensureVerifierApproved(req.command, confirmHandler, "validation check");
+      if (!approved) {
+        return { allowed: false, reason: `Validation command '${req.command}' was not approved.` };
+      }
+      return { allowed: true };
+    };
+  }
+
+  /**
+   * Derives the honest 6-state TaskCompletionReport combining the durable task contract,
+   * live workspace staleness reconciliation, in-flight operations, and 4-class diff provenance (V132-13).
+   */
+  public getTaskCompletionReport(reconcileLive = true): TaskCompletionReport | undefined {
+    if (!this.objective) return undefined;
+    let diffSnapshot = undefined;
+    try {
+      const working = this.sessionDiff.buildReviewSnapshot("working");
+      diffSnapshot = working.errors.length > 0 ? this.sessionDiff.buildReviewSnapshot("session") : working;
+    } catch {
+      try {
+        diffSnapshot = this.sessionDiff.buildReviewSnapshot("session");
+      } catch {}
+    }
+    return deriveTaskCompletionReport({
+      ledger: this.objective,
+      workspace: this.config.workspace,
+      taskId: this.currentTaskId ?? undefined,
+      sessionId: this.currentTaskId ?? undefined,
+      currentOperation: this.unresolvedOperation,
+      lastTurn: this.lastTurnResult ?? null,
+      diffSnapshot,
+      reconcileLive,
+      tracker: this.candidateTracker,
+    });
+  }
+
+  /**
+   * Runs staged, repository-grounded context discovery under the agent's canonical
+   * CapabilityPosture, workspace confinement, and untrusted-content rules (V132-14).
+   */
+  public async discoverContext(
+    query: string,
+    opts: {
+      maxTokens?: number;
+      maxFilesScanned?: number;
+      criteriaIds?: string[];
+      lspProvider?: LspDiscoveryProvider;
+    } = {},
+  ): Promise<{ context: TaskContextLedger; map: ContextEvidenceMap }> {
+    const posture = this.getCapabilityPosture();
+    const sec = this.bridge.getSecurityManager();
+    let diffSnapshot = undefined;
+    try {
+      const working = this.sessionDiff.buildReviewSnapshot("working");
+      diffSnapshot = working.errors.length > 0 ? this.sessionDiff.buildReviewSnapshot("session") : working;
+    } catch {
+      try {
+        diffSnapshot = this.sessionDiff.buildReviewSnapshot("session");
+      } catch {}
+    }
+
+    // Bridge-backed LSP provider is only passed when an explicit override isn't supplied;
+    // discoverRepositoryContext still gates invocation through evaluateCapabilityAvailability(posture).
+    const defaultLspProvider: LspDiscoveryProvider = {
+      definition: async (file, line, character) => {
+        const res = await this.bridge.executeTool("lsp_definition", { path: file, line, character });
+        if (!res.success || !res.output) {
+          throw new Error(res.error || "LSP definition unavailable");
+        }
+        const parsed = JSON.parse(res.output);
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+          .filter((item: any) => item && typeof item.file === "string" && typeof item.line === "number" && !item.external)
+          .map((item: any) => ({ file: item.file, line: item.line, endLine: item.endLine }));
+      },
+    };
+
+    const result = await discoverRepositoryContext({
+      workspace: this.config.workspace,
+      query,
+      criteriaIds: opts.criteriaIds,
+      posture,
+      lspProvider: opts.lspProvider ?? defaultLspProvider,
+      isPathProtected: (p) => sec.isPathProtected(p).protected,
+      maxTokens: opts.maxTokens,
+      maxFilesScanned: opts.maxFilesScanned,
+      ledger: this.objective,
+      diffSnapshot,
+    });
+    if (this.objective && this.durable && this.stateManager && this.currentTaskId) {
+      try {
+        this.persistProgress({});
+      } catch {}
+    }
+    return result;
+  }
+
+  /**
+   * Builds the current task-scoped ContextEvidenceMap with live freshness reconciliation,
+   * V132-12 file provenance, and V132-13 validation check traceability (V132-14).
+   */
+  public getContextEvidenceMap(reconcileLive = true): ContextEvidenceMap | undefined {
+    const ctx = this.objective?.context;
+    if (!ctx) return undefined;
+    let diffSnapshot = undefined;
+    try {
+      const working = this.sessionDiff.buildReviewSnapshot("working");
+      diffSnapshot = working.errors.length > 0 ? this.sessionDiff.buildReviewSnapshot("session") : working;
+    } catch {
+      try {
+        diffSnapshot = this.sessionDiff.buildReviewSnapshot("session");
+      } catch {}
+    }
+    return buildContextEvidenceMap({
+      context: ctx,
+      workspace: this.config.workspace,
+      diffSnapshot,
+      validationChecks: this.objective?.validationChecks,
+      reconcileLive,
+    });
+  }
+
+  /**
+   * Applies an explicitly persisted operation-level increase to this objective's tool cap. The execution tracker is
+   * retained; if prior dispatch history is missing, widening is refused before the next model or tool dispatch.
+   */
+  public applyOperationToolInvocationCap(limit: number): boolean {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_TOOL_INVOCATIONS) {
+      throw new Error(`Invalid operation tool-dispatch cap: expected an integer from 1 to ${MAX_TOOL_INVOCATIONS}.`);
+    }
+    const ledger = this.objective;
+    if (!ledger || (ledger.continuation.maxToolInvocations ?? 0) >= limit) return false;
+    const fresh = !ledger.execution && this.messages.length === 1;
+    if (!fresh && ledger.execution?.toolInvocationHistoryComplete !== true) {
+      throw new Error("Cannot raise this unit's saved tool-dispatch cap because prior tool history is incomplete.");
+    }
+    const previousLimit = ledger.continuation.maxToolInvocations;
+    ledger.continuation.maxToolInvocations = limit;
+    try {
+      this.checkpointDurableState("operator raised the operation tool-dispatch cap");
+      const saved = this.stateManager.loadTaskState(this.currentTaskId).objective;
+      if (saved?.continuation.maxToolInvocations !== limit) {
+        throw new Error("The raised tool-dispatch cap was not durably persisted; refusing to continue.");
+      }
+    } catch (error) {
+      // A failed checkpoint must not leave this live agent able to dispatch with an unconfirmed increase.
+      ledger.continuation.maxToolInvocations = previousLimit;
+      throw error;
+    }
+    return true;
   }
 
   /**
@@ -3415,7 +3831,8 @@ export class AutonomousAgent {
       ];
       let text = "";
       try {
-        const res = await this.submitGenAiRequest(client, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, prompt, (request) => client.chatCompletion(request, [], randomUUID(), signal)));
+        const requestId = randomUUID();
+        const res = await this.submitGenAiRequest(client, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, prompt, (request) => client.chatCompletion(request, [], requestId, signal)));
         text = typeof res.content === "string" ? res.content.trim() : "";
         const reported = client.getProviderId?.() ? client.getLastUsage?.() : undefined;
         this.totalTokens.prompt += reported?.inputTokens ?? calculateContextBudget(prompt, [], contextLimit).totalActiveTokens;
@@ -3923,7 +4340,7 @@ export class AutonomousAgent {
     try {
       const requestId = randomUUID();
       const prompt = buildProbePrompt(requirements, summary);
-      const answer = await this.submitGenAiRequest(this.client, () => this.submitGuardingLength({ step: 0, cutAfterMs: 0 }, prompt, (request) => this.client.chatCompletion(request, [], requestId, probeSignal, "compaction")));
+      const answer = await this.submitGenAiRequest(this.client, requestId, () => this.submitGuardingLength({ step: 0, cutAfterMs: 0 }, prompt, (request) => this.client.chatCompletion(request, [], requestId, probeSignal, "compaction")));
       return parseProbeAnswer(answer.content, requirements);
     } catch (err: any) {
       if (signal?.aborted) throw err;
@@ -3962,7 +4379,7 @@ export class AutonomousAgent {
           this.messages = original;
           this.pendingCompaction = undefined;
         }
-        const res = await this.submitGenAiRequest(this.client, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => this.client.chatCompletion(request, [], requestId, signal, "compaction")));
+        const res = await this.submitGenAiRequest(this.client, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => this.client.chatCompletion(request, [], requestId, signal, "compaction")));
         if (typeof res.content === "string" && res.content.trim()) {
           // CX-3: a second bounded call checks the model's summary against the gating requirements before it is used.
           const verdict = await this.probeCompactionSummary(res.content.trim(), signal);
@@ -4607,7 +5024,10 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     }
     if (ownsWorktreeDelegation) this.worktreeDelegatedTurnInProgress = true;
     // A suspicion is about the step counter of the turn that raised it; a new operator message starts a new turn.
-    if (!delegatedWorktreeCall) this.suspectedInjection = undefined;
+    if (!delegatedWorktreeCall) {
+      this.suspectedInjection = undefined;
+      this.sessionTurnSeq++;
+    }
     let result: TurnResult | undefined;
     try {
       result = await this.runTurnImpl(taskPrompt, onConfirm, options);
@@ -4957,7 +5377,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
         }).run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, () =>
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
             this.submitGuardingLength(lengthGuard, this.messages, (request) =>
               activeClient.chatCompletion(request, this.getEffectiveTools(), s.requestId, signal))),
           probe: (probeSignal, opts) =>
@@ -5120,7 +5540,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     }
   }
 
-  private safeStartGenAiInference(options: { operationName: string; providerName: string; requestModel?: string }): SpanHandle | undefined {
+  private safeStartGenAiInference(options: { operationName: string; providerName: string; requestModel?: string; attributes?: TraceAttributes }): SpanHandle | undefined {
     try {
       const recorder = this.getTraceRecorder();
       return recorder?.startGenAiInference({ ...options, ...(this.activeTraceSpanId ? { parentSpanId: this.activeTraceSpanId } : {}) });
@@ -5129,7 +5549,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     }
   }
 
-  private async submitGenAiRequest<T>(client: LocalLlmClient, submit: () => Promise<T>): Promise<T> {
+  private async submitGenAiRequest<T>(client: LocalLlmClient, requestId: string, submit: () => Promise<T>): Promise<T> {
     let providerName = "unknown";
     let requestModel = this.config.model;
     try {
@@ -5138,7 +5558,12 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     } catch {
       // Provider metadata is optional telemetry and must not interrupt inference.
     }
-    const span = this.safeStartGenAiInference({ operationName: "chat", providerName, requestModel });
+    const span = this.safeStartGenAiInference({
+      operationName: "chat",
+      providerName,
+      requestModel,
+      attributes: { "nexus.inference.request_id": requestId },
+    });
     try {
       const response = await submit();
       this.safeEndTraceSpan(span, "ok");

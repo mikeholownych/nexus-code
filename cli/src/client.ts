@@ -43,7 +43,7 @@ import { refreshStoredSignIn } from "./oauth_shared_refresh.js";
 import { providerDefinition } from "./providers.js";
 import { ServerKindCache } from "./core/server_kind_cache.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
-import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
+import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, InferenceAdmissionPersistenceError, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
 
 
 /** Longest a request waits for an expired server identity to be re-read before proceeding without it. */
@@ -624,6 +624,11 @@ function classifyTransportError(err: any, operatorSignal: AbortSignal | undefine
     : new InferenceError("network_error", "transport", `Inference request failed: ${msg}`, { requestId, transportCause, ...classification });
 }
 
+/** Preserve the charged admission, but use typed transport evidence to avoid a false unknown outcome. */
+function failureAdmissionOutcome(error: InferenceError, dispatchMarked: boolean): "unknown" | "not_dispatched" {
+  return !dispatchMarked || error.execution === "NOT_EXECUTED" ? "not_dispatched" : "unknown";
+}
+
 /** A connection reset or closed this soon after the attempt began, on an endpoint that answered before, is a keep-alive race. */
 const STALE_CONNECTION_WINDOW_MS = 2_000;
 /** A server that idle-closes one pooled connection has usually closed its siblings too: each resend uses one up. */
@@ -904,22 +909,19 @@ export class LocalLlmClient {
   }
 
   /**
-   * `fetch` that resends when a reused keep-alive connection was closed under the request (TUI audit D-20). On a healthy
-   * server an idle timeout can fire as the next request is written; the request then fails with `UND_ERR_SOCKET: other
-   * side closed` or ECONNRESET, which classified as a temporary outage and made the turn wait and print a notice.
-   * RFC 9112 section 9.3.1 allows resending in that case. It is done only for a URL under a configured endpoint (the
-   * tokenize fallback is not) that has answered before (a first-use reset is a real failure), within moments of the
-   * attempt (a server that dies mid-generation fails later), and not after an abort or timeout; only a thrown fetch is
-   * resent, never a response. A server that reads a request and then dies would see it again and again, so resends are
-   * budgeted: a resend that fails again is charged to its endpoint and kind of request (probe or POST), at most
-   * `STALE_RESEND_BUDGET` such failures in `STALE_RESEND_WINDOW_MS`, counted across requests and cleared when that
-   * kind of request succeeds without a resend. A first failure is free, so a burst of concurrent requests that all meet
-   * stale connections each still get their resend. Once the budget is spent the failure is reported as any other.
+   * `fetch` that resends safe read requests when a reused keep-alive connection closes under them (TUI audit D-20).
+   * A healthy server's idle timeout can race a request and produce `UND_ERR_SOCKET` or ECONNRESET. Retry only GET,
+   * HEAD, or OPTIONS: a POST may already have reached the provider, and replaying it can duplicate inference work while
+   * consuming only one durable operation reservation. Retrying is also limited to a configured endpoint that has
+   * answered before, within moments of the attempt, and not after abort or timeout. Resend failures are budgeted per
+   * endpoint and method; a successful request without a resend clears that method's budget.
    */
   private async fetchResendingStale(url: string, init: RequestInit): Promise<Response> {
     const started = Date.now();
+    const method = (init.method ?? "GET").toUpperCase();
+    const replaySafe = method === "GET" || method === "HEAD" || method === "OPTIONS";
     const endpoint = this.endpoints.find((ep) => url === ep || url.startsWith(`${ep}/`));
-    const key = endpoint && `${endpoint} ${init.method ?? "GET"}`;
+    const key = replaySafe && endpoint && `${endpoint} ${method}`;
     for (let resends = 0; ; resends++) {
       try {
         const response = await fetch(url, init);
@@ -927,6 +929,7 @@ export class LocalLlmClient {
         if (key && resends === 0 && response.status < 500) this.staleResends.delete(key);
         return response;
       } catch (err: any) {
+        if (!replaySafe) throw err;
         const closed = err?.name !== "TimeoutError" && err?.name !== "AbortError" && transportCauseChain(err).some((c) => c.code !== undefined && CONNECTION_CLOSED_CODES.has(c.code));
         if (!closed || init.signal?.aborted || Date.now() - started > STALE_CONNECTION_WINDOW_MS || !endpoint || !key || !this.hasEverSucceeded(endpoint)) throw err;
         if (!this.mayResend(key, resends > 0) || resends >= STALE_RESEND_BUDGET) throw err;
@@ -1295,6 +1298,7 @@ export class LocalLlmClient {
       } catch (err: any) {
         lastError = err;
         if (err instanceof SubmissionAdmissionDenied) throw err;
+        if (err instanceof InferenceAdmissionPersistenceError) throw err;
         if (err instanceof InferenceError && !err.failoverEligible) throw err;
         if (total > 1 && attempt < total - 1) {
           const nextIdx = (idx + 1) % total;
@@ -1890,14 +1894,19 @@ export class LocalLlmClient {
       this.requireSerializedOutputTokenLimit(payload, requestId, outputLimit.required, outputLimit.maxOutputTokens);
       this.applyToolGrammar(currentEp, requestId, payload, outboundTools);
 
-      const watchdog = this.createWatchdog(signal, currentEp);
+      let watchdog: StreamWatchdog | undefined;
       let res: Response;
       let data: any;
-      let responseReceived = false;
+      let responseHeadersReceived = false;
+      let parsingSuccessfulJsonBody = false;
       let dispatchMarked = false;
+      let requestFailure: InferenceError | undefined;
       try {
         markCurrentInferenceSubmissionDispatched(outputLimit.lease);
         dispatchMarked = true;
+        // The dispatch marker is a durability barrier and may be slow on a loaded filesystem. Start the
+        // provider request deadline only after it is saved, so checkpoint latency cannot expire an unsent request.
+        watchdog = this.createWatchdog(signal, currentEp);
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers: {
@@ -1911,7 +1920,7 @@ export class LocalLlmClient {
           signal: watchdog.signal,
           ...this.fetchPolicy(),
         });
-        responseReceived = true;
+        responseHeadersReceived = true;
 
         if (res.status === 401 && this.reloadAuthToken(url)) {
           watchdog.done();
@@ -1923,13 +1932,22 @@ export class LocalLlmClient {
           const errText = await res.text();
           throw this.httpError(res.status, errText, requestId, res.headers);
         }
+        parsingSuccessfulJsonBody = true;
         data = await res.json();
+        parsingSuccessfulJsonBody = false;
       } catch (err: any) {
-        watchdog.done();
-        throw classifyTransportError(err, signal, requestId, "connect");
+        watchdog?.done();
+        if (err instanceof InferenceAdmissionPersistenceError) throw err;
+        requestFailure = parsingSuccessfulJsonBody && err?.name === "SyntaxError"
+          ? new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false })
+          : classifyTransportError(err, signal, requestId, "connect");
+        throw requestFailure;
       } finally {
-        watchdog.done();
-        settleCurrentInferenceSubmission(outputLimit.lease, responseReceived ? "response_received" : dispatchMarked ? "unknown" : "not_dispatched");
+        watchdog?.done();
+        settleCurrentInferenceSubmission(
+          outputLimit.lease,
+          requestFailure ? failureAdmissionOutcome(requestFailure, dispatchMarked) : responseHeadersReceived ? "response_received" : dispatchMarked ? "unknown" : "not_dispatched",
+        );
       }
       const executions = this.pending?.executions;
       this.pending = {
@@ -1951,7 +1969,7 @@ export class LocalLlmClient {
 
   /** A chat answer that is not complete: provider refusal/filter, provider error, stream gap or output-limit cutoff. */
   private refuseChatFinish(result: NativeResult, requestId: string, streamed = false): void {
-    if (this.conn.providerId && result.finishReason === "error") {
+    if (result.finishReason === "error") {
       throw new InferenceError("provider_error_frame", "provider", `Provider ended the ${streamed ? "stream" : "response"} with finish_reason=error.`, { requestId, partialText: result.text });
     }
     // The provider withheld or cut the answer; remaining text is not a complete response. Do not retry or fail over:
@@ -2084,12 +2102,14 @@ export class LocalLlmClient {
 
       const payload = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
 
-      const watchdog = this.createWatchdog(signal, currentEp, true);
+      let watchdog: StreamWatchdog | undefined;
       let res: Response;
       let dispatchMarked = false;
       try {
         markCurrentInferenceSubmissionDispatched(outputLimit.lease);
         dispatchMarked = true;
+        // Do not charge the durable dispatch-marker write against the provider's response deadline.
+        watchdog = this.createWatchdog(signal, currentEp, true);
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers: {
@@ -2104,30 +2124,39 @@ export class LocalLlmClient {
           ...this.fetchPolicy(),
         });
       } catch (err: any) {
-        watchdog.done();
-        settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
+        watchdog?.done();
+        if (err instanceof InferenceAdmissionPersistenceError) {
+          settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
+          throw err;
+        }
+        const classified = classifyTransportError(err, signal, requestId, "connect");
+        settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
         // A resend happens only inside fetchResendingStale (stale keep-alive, before any response byte); any other
         // rejection goes to the agent loop.
-        throw classifyTransportError(err, signal, requestId, "connect");
+        throw classified;
       }
 
+      const requestWatchdog = watchdog!;
       if (res.status === 401 && this.reloadAuthToken(url)) {
         settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-        watchdog.done();
+        requestWatchdog.done();
         await this.reverifyExpiredKind(signal);
         return this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal);
       }
 
       if (!res.ok || !res.body) {
-        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         try {
           const errText = await res.text();
-          throw this.httpError(res.status, errText, requestId, res.headers);
+          const failure = this.httpError(res.status, errText, requestId, res.headers);
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         } catch (err: any) {
-          if (err instanceof InferenceError) throw err;
-          throw classifyTransportError(err, signal, requestId, "stream");
+          if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
+          const classified = classifyTransportError(err, signal, requestId, "stream");
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
+          throw classified;
         } finally {
-          watchdog.done();
+          requestWatchdog.done();
         }
       }
 
@@ -2144,16 +2173,18 @@ export class LocalLlmClient {
       };
 
       try {
-        await readChatStream(res.body, parser, () => watchdog.onChunk());
+        await readChatStream(res.body, parser, () => requestWatchdog.onChunk());
       } catch (streamErr: any) {
         syncReported();
         if (streamErr instanceof ChatErrorFrame) {
-          settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-          throw this.fromChatErrorFrame(streamErr, requestId);
+          const failure = this.fromChatErrorFrame(streamErr, requestId);
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         }
         if (streamErr instanceof ProviderStreamError) {
-          settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-          throw this.fromStreamError(streamErr, requestId);
+          const failure = this.fromStreamError(streamErr, requestId);
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         }
         const classified = classifyTransportError(streamErr, signal, requestId, "stream", parser.text());
         // A transport error after the terminal event cannot change the (already complete) response.
@@ -2163,7 +2194,7 @@ export class LocalLlmClient {
           throw classified;
         }
       } finally {
-        watchdog.done();
+        requestWatchdog.done();
       }
       settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
       syncReported();
@@ -2284,7 +2315,7 @@ export class LocalLlmClient {
       }
       const url = this.endpointUrl(currentEp, req.path);
       this.pending = { endpoint: currentEp };
-      const watchdog = this.createWatchdog(signal, currentEp, stream);
+      let watchdog: StreamWatchdog | undefined;
       let res: Response;
       let dispatchMarked = false;
       const payload = JSON.stringify(req.body);
@@ -2293,13 +2324,14 @@ export class LocalLlmClient {
         try {
           Object.assign(headers, wire.sign({ url, method: "POST", headers, body: payload }, process.env));
         } catch (err: any) {
-          watchdog.done();
           throw new InferenceError("configuration_error", "client", `Cannot sign the request for provider '${this.conn.providerId}': ${err?.message ?? "signing failed"}`, { requestId, failoverEligible: false, condition: "AUTH_FAILURE" });
         }
       }
       try {
         markCurrentInferenceSubmissionDispatched(outputLimit.lease);
         dispatchMarked = true;
+        // The durable dispatch marker must be saved before starting the per-request deadline.
+        watchdog = this.createWatchdog(signal, currentEp, stream);
         res = await this.fetchResendingStale(url, {
           method: "POST",
           headers,
@@ -2308,20 +2340,29 @@ export class LocalLlmClient {
           ...this.fetchPolicy(),
         });
       } catch (err: any) {
-        watchdog.done();
-        settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
-        throw classifyTransportError(err, signal, requestId, "connect");
+        watchdog?.done();
+        if (err instanceof InferenceAdmissionPersistenceError) {
+          settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
+          throw err;
+        }
+        const classified = classifyTransportError(err, signal, requestId, "connect");
+        settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
+        throw classified;
       }
+      const requestWatchdog = watchdog!;
       if (!res.ok || (stream && !res.body)) {
-        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         try {
           const errText = await res.text();
-          throw this.httpError(res.status, errText, requestId, res.headers);
+          const failure = this.httpError(res.status, errText, requestId, res.headers);
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         } catch (err: any) {
-          if (err instanceof InferenceError) throw err;
-          throw classifyTransportError(err, signal, requestId, "stream");
+          if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
+          const classified = classifyTransportError(err, signal, requestId, "stream");
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
+          throw classified;
         } finally {
-          watchdog.done();
+          requestWatchdog.done();
         }
       }
       const keepReasoning = Boolean(this.reasoningEffort);
@@ -2332,6 +2373,7 @@ export class LocalLlmClient {
           data = await res.json();
           settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         } catch (err: any) {
+          if (err instanceof InferenceAdmissionPersistenceError) throw err;
           settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
           if (err?.name === "SyntaxError") throw new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false });
           throw classifyTransportError(err, signal, requestId, "stream");
@@ -2357,14 +2399,17 @@ export class LocalLlmClient {
               }
               parser.event(name, data);
             },
-            () => watchdog.onChunk(),
+            () => requestWatchdog.onChunk(),
           );
         } catch (err: any) {
-          settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
-          if (err instanceof ProviderStreamError) throw this.fromStreamError(err, requestId);
-          throw classifyTransportError(err, signal, requestId, "stream", parser.text());
+          if (err instanceof InferenceAdmissionPersistenceError) throw err;
+          const failure = err instanceof ProviderStreamError
+            ? this.fromStreamError(err, requestId)
+            : classifyTransportError(err, signal, requestId, "stream", parser.text());
+          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
+          throw failure;
         } finally {
-          watchdog.done();
+          requestWatchdog.done();
         }
         settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         result = parser.result();

@@ -62,12 +62,129 @@ async function doctor({ host, args, signal }: SlashContext): Promise<SlashOutcom
  * names the behavioural reference an operator requirement is checked against, and `differential <R> --inputs <file>` runs
  * the latest verifier command and that reference on each input in a JSON array of strings (VC-3; operator only).
  */
-async function requirements({ host, args }: SlashContext): Promise<SlashOutcome> {
+async function requirements({ host, args, signal }: SlashContext): Promise<SlashOutcome> {
   const { acceptDescoping, requirementRows } = await import("../core/objective.js");
-  const ledger = host.app.getAgent().getObjective();
+  const {
+    formatTaskCompletionReport,
+    recordHumanReviewDecision,
+    recordTaskDecision,
+    registerPlannedCheck,
+    resolveTaskDecision,
+    setHumanReviewRequirement,
+  } = await import("../core/task_contract.js");
+  const agent = host.app.getAgent();
+  const ledger = agent.getObjective();
   if (!ledger) return reply("requirements", "No objective is being tracked yet.");
   const [verb, ...ids] = args.split(/\s+/).filter(Boolean);
   let note = "";
+  if (verb === "status") {
+    const wantsJson = ids.includes("--json");
+    const taskId = host.sessionId();
+    try {
+      await agent.getValidationCommandManager().recoverChecks(taskId, host.app.getConfig().workspace, ledger);
+      host.saveSession();
+    } catch {}
+    const report = agent.getTaskCompletionReport(true);
+    if (!report) return reply("requirements", "No objective is being tracked yet.", false);
+    return reply("requirements", wantsJson ? JSON.stringify(report, null, 2) : formatTaskCompletionReport(report));
+  }
+  if (verb === "decision") {
+    const sub = ids[0];
+    if (sub === "add" && ids.length >= 2) {
+      const d = recordTaskDecision(ledger, ids.slice(1).join(" "));
+      host.saveSession();
+      return reply("requirements", `Recorded open decision ${d.id}: ${d.question}`);
+    }
+    if (sub === "resolve" && ids.length >= 3) {
+      const resolved = resolveTaskDecision(ledger, ids[1], ids.slice(2).join(" "));
+      if (!resolved) return reply("requirements", `Unknown decision id: ${ids[1]}`, false);
+      host.saveSession();
+      return reply("requirements", `Resolved decision ${resolved.id}: ${resolved.decision}`);
+    }
+    return reply("requirements", "Usage: /requirements decision add <question> | resolve <id> <decision>", false);
+  }
+  if (verb === "review") {
+    const sub = ids[0];
+    const reviewNote = ids.slice(1).join(" ").trim() || undefined;
+    if (sub === "require") {
+      setHumanReviewRequirement(ledger, true, reviewNote);
+      host.saveSession();
+      return reply("requirements", "Human review marked required (pending) for this task.");
+    }
+    if (sub === "approve") {
+      recordHumanReviewDecision(ledger, "approved", reviewNote);
+      host.saveSession();
+      return reply("requirements", "Human review recorded as APPROVED.");
+    }
+    if (sub === "changes") {
+      recordHumanReviewDecision(ledger, "changes_requested", reviewNote);
+      host.saveSession();
+      return reply("requirements", `Human review recorded as CHANGES REQUESTED${reviewNote ? `: ${reviewNote}` : ""}.`);
+    }
+    return reply("requirements", "Usage: /requirements review require|approve|changes [note]", false);
+  }
+  if (verb === "check") {
+    const sub = ids[0];
+    const manager = agent.getValidationCommandManager();
+    const taskId = host.sessionId();
+    const workspace = host.app.getConfig().workspace;
+    if (sub === "list" || !sub) {
+      const rec = await manager.recoverChecks(taskId, workspace, ledger);
+      host.saveSession();
+      const lines = rec.checks.map(
+        (c) => `- ${c.checkId} [${c.outcome === "passed" && c.stale ? "STALE" : c.outcome.toUpperCase()}] \`${c.command}\` diff=${c.diffFingerprint.slice(0, 12)}${c.exitCode !== undefined && c.exitCode !== null ? ` exit=${c.exitCode}` : ""}`,
+      );
+      return reply("requirements", lines.length ? lines.join("\n") : "No validation checks recorded for this task.");
+    }
+    if (sub === "add" && ids.length >= 2) {
+      const planned = registerPlannedCheck(ledger, { command: ids.slice(1).join(" "), required: true, source: "operator" });
+      host.saveSession();
+      return reply("requirements", `Registered required validation check ${planned.id}: ${planned.command}`);
+    }
+    if (sub === "run" && ids.length >= 2) {
+      const command = ids.slice(1).join(" ");
+      const res = await manager.startCheck({
+        taskId,
+        sessionId: taskId,
+        workspace,
+        command,
+        required: true,
+        waitMs: 500,
+        ledger,
+        authorize: agent.createValidationCommandAuthorizer(host.confirm(signal)),
+      });
+      host.saveSession();
+      const statusLabel = res.record.outcome === "passed" && res.record.stale ? "STALE" : res.record.outcome.toUpperCase();
+      return reply(
+        "requirements",
+        `${res.deduplicated ? "Reused existing" : "Started"} check ${res.record.checkId} [${statusLabel}] \`${res.record.command}\`${res.blockedReason ? `\nNote: ${res.blockedReason}` : ""}`,
+        !res.blockedReason && res.record.outcome !== "failed",
+      );
+    }
+    if (sub === "poll" && ids[1]) {
+      const polled = manager.pollCheck(taskId, ids[1], { workspace, ledger });
+      host.saveSession();
+      const statusLabel = polled.record.outcome === "passed" && polled.record.stale ? "STALE" : polled.record.outcome.toUpperCase();
+      return reply(
+        "requirements",
+        `${polled.record.checkId} [${statusLabel}] alive=${polled.alive} eof=${polled.eof}${polled.chunk ? `\n${polled.chunk}` : ""}`,
+      );
+    }
+    if (sub === "cancel" && ids[1]) {
+      const cancelled = await manager.cancelCheck(taskId, ids[1], { workspace, ledger });
+      host.saveSession();
+      return reply("requirements", `${cancelled.record.checkId} [${cancelled.record.outcome.toUpperCase()}]${cancelled.alreadyTerminal ? " (already terminal)" : ""}`);
+    }
+    if (sub === "recover") {
+      const rec = await manager.recoverChecks(taskId, workspace, ledger);
+      host.saveSession();
+      return reply(
+        "requirements",
+        `Recovered ${rec.checks.length} check(s): running=${rec.stillRunning.length}, settled=${rec.settled.length}, unknown=${rec.unknown.length}, stale=${rec.invalidatedStale.length}.`,
+      );
+    }
+    return reply("requirements", "Usage: /requirements check list|add <cmd>|run <cmd>|poll <id>|cancel <id>|recover", false);
+  }
   if (verb === "clear") {
     const dropped = host.app.getAgent().clearObjective();
     host.saveSession();
@@ -110,7 +227,7 @@ async function requirements({ host, args }: SlashContext): Promise<SlashOutcome>
     host.saveSession();
     return reply("requirements", `${verb} recorded for ${result.id}.`);
   } else if (verb) {
-    return reply("requirements", "Usage: /requirements [accept <id>...|clear|obligate|minimise|retire|reference|differential]", false);
+    return reply("requirements", "Usage: /requirements [status [--json]|accept <id>...|check <list|add|run|poll|cancel|recover>|decision <add|resolve>|review <require|approve|changes>|clear|obligate|minimise|retire|reference|differential]", false);
   }
   const rows = requirementRows(ledger);
   if (!rows.length) return reply("requirements", `${note}The objective is a single request; no separate acceptance requirements were listed.`);
@@ -144,6 +261,7 @@ async function status({ host }: SlashContext): Promise<SlashOutcome> {
     servicesStr = "none";
   }
 
+  const taskReport = host.app.getAgent().getTaskCompletionReport(true);
   const rows: Array<[string, string]> = [
     ["workspace", config.workspace],
     ["git", git.isRepo ? git.formattedBadge : "not a repository"],
@@ -153,6 +271,7 @@ async function status({ host }: SlashContext): Promise<SlashOutcome> {
     ["shell", config.shell],
     ["messages", String(host.app.getAgent().getHistoryCount())],
     ["session", host.sessionId()],
+    ...(taskReport ? [["task", `${taskReport.status.toUpperCase()} (${taskReport.summary})`] as [string, string]] : []),
     ["services", servicesStr],
     ...sizingRows(host.app.getAgent()),
   ];

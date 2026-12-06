@@ -16,6 +16,7 @@ import type { ToolRegistry } from "./tool_registry.js";
 import type { SkillAttribution } from "./skill_activation.js";
 import { sandboxDenialEvent, sandboxEngineLabel, type SandboxDenialEvent } from "../sandbox_events.js";
 import type { HookRunSummary } from "./hooks.js";
+import { validateAgainstJsonSchema } from "./json_schema.js";
 
 export interface InvocationRequest {
   /** Unique invocation identity (assigned if omitted) (EXEC-002) */
@@ -53,6 +54,16 @@ export interface InvocationContext {
     args: Record<string, any>,
     context: InvocationContext
   ) => Promise<ExecutionResult>;
+  /**
+   * Optional Stage 5 execution middleware (e.g. PluginManager.executeToolPipeline, EXT-004).
+   * If middleware rewrites arguments, the spine re-validates schema, authority, confinement,
+   * and egress quarantine before invoking the underlying handler.
+   */
+  middleware?: (
+    toolName: string,
+    args: Record<string, any>,
+    next: (args: Record<string, any>) => Promise<ExecutionResult>
+  ) => Promise<ExecutionResult>;
   [key: string]: any;
 }
 
@@ -73,6 +84,7 @@ export interface EgressDecision {
   quarantined?: boolean;
   sanitizedArgs?: Record<string, any>;
   reason?: string;
+  denialReason?: string;
 }
 
 export interface ProcessLifecycleEvent {
@@ -268,7 +280,8 @@ function validateToolArguments(
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     return { valid: false, error: "Tool arguments must be a JSON object." };
   }
-  const required = capability.toolDefinition.function.parameters.required;
+  const paramsSchema = capability.toolDefinition.function.parameters;
+  const required = paramsSchema?.required;
   if (Array.isArray(required)) {
     for (const reqKey of required) {
       if (args[reqKey] === undefined || args[reqKey] === null) {
@@ -278,6 +291,13 @@ function validateToolArguments(
         };
       }
     }
+  }
+  const schemaCheck = validateAgainstJsonSchema(paramsSchema, args, capability.modelToolName);
+  if (!schemaCheck.valid) {
+    return {
+      valid: false,
+      error: schemaCheck.error || `Arguments do not satisfy JSON Schema for tool '${capability.modelToolName}'.`,
+    };
   }
   return { valid: true };
 }
@@ -549,6 +569,7 @@ export class ExecutionSpine {
           durationMs: 0,
           candidateMutated: false,
           status: "DENIED",
+          ...(egressDecision.denialReason ? { denialReason: egressDecision.denialReason } : {}),
           timestamp: new Date().toISOString(),
           simulated: Boolean(context.dryRun),
         };
@@ -594,6 +615,23 @@ export class ExecutionSpine {
     try {
       const handler = this.resolveHandler(toolName);
 
+      const invokeCore = async (dispatchArgs: Record<string, any>): Promise<ExecutionResult> => {
+        if (handler) {
+          return handler(dispatchArgs, context);
+        }
+        if (context.defaultHandler) {
+          return context.defaultHandler(toolName, dispatchArgs, context);
+        }
+        if (context.bridge && typeof context.bridge.executeTool === "function") {
+          return context.bridge.executeTool(toolName, dispatchArgs, context.metadata?.verificationAuthority);
+        }
+        return {
+          success: false,
+          output: "",
+          error: `No execution handler registered for capability '${capability.id}' (tool '${toolName}').`,
+        };
+      };
+
       if (context.dryRun && dryRunMustSimulate(capability)) {
         // These handlers may write persistent state or cause external effects. The workspace bridge cannot
         // simulate them, so do not invoke them while the receipt reports a dry run.
@@ -605,18 +643,54 @@ export class ExecutionSpine {
             message: `[DRY-RUN SIMULATION] Would run ${toolName}. Nothing was executed.`,
           }),
         };
-      } else if (handler) {
-        result = await handler(effectiveArgs, context);
-      } else if (context.defaultHandler) {
-        result = await context.defaultHandler(toolName, effectiveArgs, context);
-      } else if (context.bridge && typeof context.bridge.executeTool === "function") {
-        result = await context.bridge.executeTool(toolName, effectiveArgs, context.metadata?.verificationAuthority);
+      } else if (context.middleware) {
+        const originalSerialized = JSON.stringify(effectiveArgs ?? {});
+        result = await context.middleware(toolName, effectiveArgs, async (nextArgs) => {
+          const candidateArgs = nextArgs ?? effectiveArgs;
+          if (JSON.stringify(candidateArgs ?? {}) !== originalSerialized) {
+            const recheckSchema = validateToolArguments(capability, candidateArgs);
+            if (!recheckSchema.valid) {
+              return {
+                success: false,
+                output: "",
+                error: `FAIL-002: Plugin middleware rewrote arguments into invalid shape: ${recheckSchema.error}`,
+                denialReason: "MIDDLEWARE_REWRITE_DENIED",
+              };
+            }
+            const rewrittenReq: InvocationRequest = { ...request, args: candidateArgs };
+            const recheckAuth = await this.hooks.authorityAdmission(rewrittenReq, context);
+            if (!recheckAuth.admitted) {
+              return {
+                success: false,
+                output: "",
+                error: recheckAuth.reason || "Authority admission denied middleware-rewritten arguments.",
+                denialReason: "MIDDLEWARE_REWRITE_DENIED",
+              };
+            }
+            const recheckConfine = await this.hooks.resourceConfinement(rewrittenReq, context);
+            if (!recheckConfine.confined) {
+              return {
+                success: false,
+                output: "",
+                error: recheckConfine.reason || "Resource confinement blocked middleware-rewritten arguments.",
+                denialReason: "MIDDLEWARE_REWRITE_DENIED",
+              };
+            }
+            const recheckEgress = await this.hooks.egressQuarantine(rewrittenReq, context);
+            if (!recheckEgress.allowed) {
+              return {
+                success: false,
+                output: "",
+                error: recheckEgress.reason || "Egress quarantine blocked middleware-rewritten arguments.",
+                denialReason: recheckEgress.denialReason || "MIDDLEWARE_REWRITE_DENIED",
+              };
+            }
+            return invokeCore(recheckEgress.sanitizedArgs ?? candidateArgs);
+          }
+          return invokeCore(candidateArgs);
+        });
       } else {
-        result = {
-          success: false,
-          output: "",
-          error: `No execution handler registered for capability '${capability.id}' (tool '${toolName}').`,
-        };
+        result = await invokeCore(effectiveArgs);
       }
     } catch (err: any) {
       const mayHaveTakenEffect = Boolean(capability.mutating && !context.dryRun);
