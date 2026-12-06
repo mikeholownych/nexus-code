@@ -61,6 +61,49 @@ class AdministrationChecks(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "administrator"):
             self.run_helper(admin=False)
 
+    def test_full_first_label_page_requests_second_page_before_mutation(self):
+        """A first page of exactly 100 labels must fetch page 2 before any write is attempted."""
+        first_page = [{"name": f"synthetic-{index}", "color": "d73a4a", "description": "off-page label"}
+                      for index in range(100)]
+        second_page = [{"name": "overflow", "color": "d73a4a", "description": "second page label"}]
+        result, calls, output, _ = self.run_helper(overrides={
+            "/labels?per_page=100&page=1": first_page,
+            "/labels?per_page=100&page=2": second_page,
+        })
+        self.assertEqual(result, 0)
+        self.assertIn("settings verified", output)
+        prefix = "repos/" + community.REPO
+        pages = [endpoint for method, endpoint, _ in calls if method == "GET" and "/labels?" in endpoint]
+        self.assertEqual(pages, [prefix + "/labels?per_page=100&page=1", prefix + "/labels?per_page=100&page=2"])
+        second_page_call = next(index for index, (method, endpoint, _) in enumerate(calls)
+                                if method == "GET" and endpoint.endswith("page=2"))
+        first_mutation = next((index for index, (method, _, _) in enumerate(calls) if method != "GET"),
+                              len(calls))
+        self.assertLess(second_page_call, first_mutation)
+
+    def test_malformed_second_label_page_fails_closed_without_mutation(self):
+        """Any malformed page aborts with exit 1 and issues only GETs."""
+        first_page = [{"name": f"synthetic-{index}", "color": "d73a4a", "description": "off-page label"}
+                      for index in range(100)]
+        malformed_pages = {
+            "not-a-list": {"name": "overflow", "color": "d73a4a", "description": "object, not list"},
+            "non-dict-item": ["not-a-label-object"],
+            "missing-name": [{"color": "d73a4a", "description": "no name key"}],
+            "non-string-name": [{"name": 7, "color": "d73a4a", "description": "numeric name"}],
+            "empty-name": [{"name": "", "color": "d73a4a", "description": "blank name"}],
+        }
+        for case, second_page in malformed_pages.items():
+            with self.subTest(case=case):
+                result, calls, output, _ = self.run_helper(overrides={
+                    "/labels?per_page=100&page=1": first_page,
+                    "/labels?per_page=100&page=2": second_page,
+                })
+                self.assertEqual(result, 1)
+                self.assertIn("UNRESOLVED: GitHub labels could not be read", output)
+                self.assertNotIn("settings verified", output)
+                self.assertEqual([method for method, _, _ in calls], ["GET", "GET", "GET"])
+                self.assertTrue(any(endpoint.endswith("page=2") for _, endpoint, _ in calls))
+
     def test_success_requires_all_readbacks(self):
         result, calls, output, _ = self.run_helper()
         self.assertEqual(result, 0)
