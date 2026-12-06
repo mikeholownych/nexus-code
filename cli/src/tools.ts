@@ -1063,8 +1063,9 @@ export class RustCoreBridge {
       });
       channel.process = child;
 
-      child.stdout?.on("data", (chunk: Buffer) => {
-        this.handleRpcStdout(channel, chunk.toString("utf-8"));
+      child.stdout?.setEncoding("utf8");
+      child.stdout?.on("data", (chunk: string) => {
+        this.handleRpcStdout(channel, chunk);
       });
 
       // An exit or error of an earlier process must not tear down the one that replaced it.

@@ -34,10 +34,13 @@ import {
   MAX_INTEGRATION_CHECKS, isWaivableCheckFailure, matchingVerificationWaiver, operationVerificationApplies, operationVerificationDefinitionDigest, type OperationVerificationCheck,
 } from "./operation_verification.js";
 import { MAX_VERIFICATION_OUTPUT_PREVIEW } from "./operation.js";
+import { redactForPersistence } from "./persistence_protection.js";
 import type {
+  FrozenOperationCandidate,
   IntegrationReceipt,
   IntegrationVerificationBinding,
   IntegrationVerificationIntent,
+  QualityCheckRun,
   MergedCheck,
   MergedCheckRun,
   TypedCheckOutcome,
@@ -129,10 +132,23 @@ export type IntegrateResult =
 export interface IntegrationEvidence {
   sequence?: number;
   candidate?: { digest: string; scope: "tree" | "commit" };
+  /** Optional exact candidate binding established before checks/reviews; any drift refuses integration. */
+  frozenCandidate?: FrozenOperationCandidate;
   tests?: UnitVerificationReceipt;
   /** The operation's receipts so far: their verifiers are re-run on the merged tree. Never copied onto the receipt. */
   integrated?: readonly IntegrationReceipt[];
   signal?: AbortSignal;
+}
+
+function sameFrozenCandidate(expected: FrozenOperationCandidate, actual: FrozenOperationCandidate): boolean {
+  return expected.unitId === actual.unitId
+    && expected.baseRevision === actual.baseRevision
+    && expected.candidateRevision === actual.candidateRevision
+    && expected.baseTree === actual.baseTree
+    && expected.candidateTree === actual.candidateTree
+    && expected.patchSha256 === actual.patchSha256
+    && expected.changedPaths.length === actual.changedPaths.length
+    && expected.changedPaths.every((file, index) => file === actual.changedPaths[index]);
 }
 
 function evidenceFields(evidence: IntegrationEvidence): Pick<IntegrationReceipt, "sequence" | "candidate" | "tests"> {
@@ -217,6 +233,227 @@ export class OperationGit {
 
   private inIntegration(args: string[]): { ok: boolean; stdout: string; stderr: string } {
     return gitResult(this.plan.integrationWorktree, [...this.pin, "--no-replace-objects", ...args]);
+  }
+
+  /**
+   * Commit and identify the exact unit candidate for downstream review/check evidence. This does not make the
+   * worktree immutable: consumers must use the returned commit or re-check its digest before accepting later work.
+   */
+  freezeCandidate(unitId: string): FrozenOperationCandidate {
+    const entry = this.state.units[unitId];
+    if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available to freeze`);
+    const { pin, commit: candidateRevision } = this.commitUnitCandidate(unitId, `${unitId} candidate`);
+
+    const run = (args: string[], raw = false): string => {
+      const output = execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
+        cwd: entry.worktree,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: GIT_TIMEOUT_MS,
+        env: safeGitEnv(undefined),
+        maxBuffer: 256 * 1024 * 1024,
+      });
+      return raw ? output : output.trim();
+    };
+    const parents = run(["rev-list", "--parents", "-n", "1", candidateRevision]).split(/\s+/);
+    const baseRevision = candidateRevision === entry.baseCommit ? candidateRevision : parents[1];
+    if (!baseRevision || (candidateRevision !== entry.baseCommit && parents.length !== 2)) {
+      throw new Error(`unit ${unitId}'s candidate must have exactly one parent`);
+    }
+    if (candidateRevision !== entry.baseCommit) run(["merge-base", "--is-ancestor", entry.baseCommit, candidateRevision]);
+    const baseTree = run(["rev-parse", "--verify", `${baseRevision}^{tree}`]);
+    const candidateTree = run(["rev-parse", "--verify", `${candidateRevision}^{tree}`]);
+    const pathsRaw = run(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", baseRevision, candidateRevision], true);
+    const changedPaths = pathsRaw.split("\0").filter(Boolean).sort();
+    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseRevision, candidateRevision], {
+      cwd: entry.worktree,
+      encoding: "buffer",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_TIMEOUT_MS,
+      env: safeGitEnv(undefined),
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    // This commit pins the reviewed content identity, but the agent can continue editing its worktree afterwards.
+    return {
+      unitId,
+      baseRevision,
+      candidateRevision,
+      baseTree,
+      candidateTree,
+      changedPaths,
+      patchSha256: createHash("sha256").update(patch).digest("hex"),
+    };
+  }
+
+  /** Execute one trusted typed check in a disposable worktree pinned to the frozen unit candidate. */
+  async runFrozenCandidateCheck(
+    pending: QualityCheckRun,
+    candidate: FrozenOperationCandidate,
+    definition: OperationVerificationCheck,
+    signal?: AbortSignal,
+  ): Promise<QualityCheckRun> {
+    const root = this.qualityCheckWorktreePath(pending.runId);
+    let outcome: QualityCheckRun | undefined;
+    let setupFailure: string | undefined;
+    try {
+      fs.mkdirSync(path.dirname(root), { recursive: true, mode: 0o700 });
+      if (fs.existsSync(root)) throw new Error("candidate-check worktree path already exists");
+      const added = this.inIntegration(["worktree", "add", "--detach", root, candidate.candidateRevision]);
+      if (!added.ok) throw new Error(`could not create frozen candidate worktree: ${added.stderr.trim()}`);
+      const tree = this.candidateWorktreeTree(root);
+      if (tree !== candidate.candidateTree) throw new Error("candidate worktree tree does not match the frozen candidate digest");
+      const materialBefore = verificationMaterialDigest(root, [definition]);
+      const verified = await this.verifyMerged(definition.command, definition, signal, root, "frozen candidate");
+      const materialAfter = verificationMaterialDigest(root, [definition]);
+      if (materialAfter !== materialBefore) throw new Error("verification changed a bound material input");
+      if (this.candidateWorktreeTree(root) !== candidate.candidateTree) throw new Error("verification changed the frozen candidate commit tree");
+      const outcomeName: QualityCheckRun["outcome"] = verified.ok ? "PASSED"
+        : verified.status === "TIMED_OUT" ? "TIMED_OUT"
+          : verified.status === "CANCELLED" ? "CANCELLED"
+            : verified.status === "ENVIRONMENT" ? "UNAVAILABLE" : "FAILED";
+      outcome = {
+        ...pending,
+        completedAt: new Date().toISOString(),
+        outcome: outcomeName,
+        ...(verified.run?.exitCode !== undefined ? { exitCode: verified.run.exitCode } : {}),
+        ...(verified.run?.outputSha256 ? { outputSha256: verified.run.outputSha256 } : {}),
+        ...(!verified.ok ? { failureReason: (verified.reason ?? `verification ${verified.status}`).slice(0, 2048) } : {}),
+      };
+    } catch (error: any) {
+      setupFailure = String(error?.message ?? error).slice(0, 2048);
+      outcome = {
+        ...pending,
+        completedAt: new Date().toISOString(),
+        outcome: signal?.aborted ? "CANCELLED" : "ERROR",
+        failureReason: setupFailure,
+      };
+    } finally {
+      try {
+        this.removeQualityCheckWorktree(pending.runId);
+      } catch (error: any) {
+        outcome = {
+          ...(outcome ?? pending),
+          ...(outcome?.outcome === "PENDING" ? { completedAt: new Date().toISOString() } : {}),
+          outcome: signal?.aborted ? "CANCELLED" : "ERROR",
+          failureReason: `candidate-check worktree cleanup failed: ${String(error?.message ?? error)}`.slice(0, 2048),
+        };
+      }
+    }
+    return outcome ?? {
+      ...pending,
+      completedAt: new Date().toISOString(),
+      outcome: "ERROR",
+      failureReason: setupFailure ?? "candidate check returned no terminal result",
+    };
+  }
+
+  /** Remove an interrupted candidate-check worktree derived from its persisted attempt ID. */
+  removeQualityCheckWorktree(runId: string): void {
+    if (!/^[a-f0-9-]{36}$/i.test(runId)) throw new Error("invalid candidate-check attempt ID");
+    const root = this.qualityCheckWorktreePath(runId);
+    if (fs.existsSync(root)) {
+      const stat = fs.lstatSync(root);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("candidate-check path is not a real directory");
+      const removed = this.inIntegration(["worktree", "remove", "--force", root]);
+      if (!removed.ok) throw new Error(`could not unregister candidate-check worktree: ${removed.stderr.trim()}`);
+    }
+    this.inIntegration(["worktree", "prune", "--expire", "now"]);
+  }
+
+  private qualityCheckWorktreePath(runId: string): string {
+    return path.join(this.plan.baseDir, "quality-checks", runId);
+  }
+
+  private candidateWorktreeTree(worktree: string): string {
+    const pin = trustedGitArgs(worktree);
+    return execFileSync("git", [...pin, ...GIT_SAFE, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{tree}"], {
+      cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS,
+      env: safeGitEnv(undefined), maxBuffer: 1024 * 1024,
+    }).trim();
+  }
+
+  /** Return the complete, secret-filtered patch for the exact frozen candidate; oversized input fails closed. */
+  qualityReviewDiff(unitId: string, expected: FrozenOperationCandidate): {
+    baseRevision: string; candidateRevision: string; patchSha256: string; changedPaths: string[];
+    text: string; omitted: number; omittedNew: number; omittedNested: number;
+  } {
+    const actual = this.freezeCandidate(unitId);
+    if (!sameFrozenCandidate(expected, actual)) {
+      throw new Error(`unit ${unitId}'s candidate changed after its quality evidence was frozen`);
+    }
+    const entry = this.state.units[unitId];
+    if (!entry) throw new Error(`unit ${unitId} has no worktree recorded for quality review`);
+    const pin = trustedGitArgs(entry.worktree);
+    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", actual.baseRevision, actual.candidateRevision], {
+      cwd: entry.worktree,
+      encoding: "buffer",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_TIMEOUT_MS,
+      env: safeGitEnv(undefined),
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    if (createHash("sha256").update(patch).digest("hex") !== actual.patchSha256) {
+      throw new Error(`unit ${unitId}'s candidate patch no longer matches its frozen digest`);
+    }
+    if (patch.length > 256 * 1024) throw new Error(`unit ${unitId}'s complete candidate diff exceeds the 256 KiB reviewer context bound`);
+    const rawText = patch.toString("utf8");
+    if (!Buffer.from(rawText, "utf8").equals(patch)) throw new Error(`unit ${unitId}'s candidate diff is not valid UTF-8 text`);
+    const text = redactForPersistence(rawText);
+    if (typeof text !== "string" || !text.trim()) throw new Error(`unit ${unitId}'s candidate diff is empty or could not be safely filtered`);
+    return {
+      baseRevision: actual.baseRevision,
+      candidateRevision: actual.candidateRevision,
+      patchSha256: actual.patchSha256,
+      changedPaths: [...actual.changedPaths],
+      text,
+      omitted: 0,
+      omittedNew: 0,
+      omittedNested: 0,
+    };
+  }
+
+  /** Commit a unit worktree using the same mechanical, no-hook policy for freeze and integration. */
+  private commitUnitCandidate(unitId: string, title: string): { pin: string[]; commit: string } {
+    const entry = this.state.units[unitId];
+    if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available`);
+    const pin = trustedGitArgs(entry.worktree);
+    const safeRun = (args: string[], raw = false): string => {
+      const output = execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
+        cwd: entry.worktree,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: GIT_TIMEOUT_MS,
+        env: safeGitEnv(undefined),
+        maxBuffer: 256 * 1024 * 1024,
+      });
+      return raw ? output : output.trim();
+    };
+    const branch = safeRun(["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (branch !== entry.branch) throw new Error(`unit ${unitId}'s worktree is not on its recorded branch ${entry.branch}`);
+    const dirty = safeRun(["status", "--porcelain"]);
+    if (!dirty) return { pin, commit: safeRun(["rev-parse", "--verify", "HEAD"]) };
+
+    const listed = safeRun(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], true);
+    if (listed.split("\0").some((file) => file.endsWith("/"))) {
+      throw new Error(`cannot freeze ${unitId}: an untracked nested Git repository is outside the candidate snapshot boundary`);
+    }
+    const base = safeRun(["rev-parse", "--verify", "HEAD"]);
+    // This path uses the same attribute-stripped private-index snapshot as diagnostic review. It never runs a clean
+    // filter, fsmonitor, diff driver or hook supplied by the unit's worktree; unsupported Git states fail closed.
+    const candidate = this.snapshotCandidate(unitId, `review candidate for ${title}`);
+    const parents = safeRun(["rev-list", "--parents", "-n", "1", candidate]).split(/\s+/);
+    if (parents.length !== 2 || parents[0] !== candidate || parents[1] !== base) {
+      throw new Error(`cannot freeze ${unitId}: candidate snapshot does not descend from its current HEAD`);
+    }
+    const branchRef = safeRun(["symbolic-ref", "--quiet", "HEAD"]);
+    if (branchRef !== `refs/heads/${entry.branch}`) throw new Error(`unit ${unitId}'s worktree branch reference changed while freezing`);
+    // Compare-and-swap prevents a concurrent writer from moving the branch between snapshot and ref update.
+    safeRun(["update-ref", branchRef, candidate, base]);
+    safeRun(["reset", "--mixed", candidate]);
+    if (safeRun(["status", "--porcelain"])) {
+      throw new Error(`cannot freeze ${unitId}: candidate worktree did not become clean after snapshotting`);
+    }
+    return { pin, commit: candidate };
   }
 
   currentTip(): string {
@@ -448,31 +685,26 @@ export class OperationGit {
 
     // The unit's model owned this worktree: host-side Git runs against its verified Git directory or not at all.
     let unitPin: string[] = [];
+    let frozenCommit: string | undefined;
     if (!worktreeMissing) {
       try {
-        unitPin = trustedGitArgs(entry.worktree);
+        if (evidence.frozenCandidate) {
+          const candidate = this.freezeCandidate(unit.id);
+          if (!sameFrozenCandidate(evidence.frozenCandidate, candidate)) {
+            return { kind: "failed", reason: `unit ${unit.id}'s candidate changed after its quality evidence was frozen; the review is stale and integration was refused` };
+          }
+          unitPin = trustedGitArgs(entry.worktree);
+          frozenCommit = candidate.candidateRevision;
+        } else {
+          const candidate = this.commitUnitCandidate(unit.id, unit.title);
+          unitPin = candidate.pin;
+          frozenCommit = candidate.commit;
+        }
       } catch (error: any) {
         return { kind: "failed", reason: `unit ${unit.id}'s worktree cannot be integrated: ${error?.message ?? error}` };
       }
-      const branch = gitResult(entry.worktree, [...unitPin, "rev-parse", "--abbrev-ref", "HEAD"]);
-      if (!branch.ok || branch.stdout.trim() !== entry.branch) {
-        return { kind: "failed", reason: `unit ${unit.id}'s worktree is not on its recorded branch ${entry.branch}` };
-      }
-
-      // Uncommitted agent work is the normal case; commit it without touching ignored build output.
-      const dirty = gitResult(entry.worktree, [...unitPin, "status", "--porcelain"]).stdout.trim();
-      if (dirty) {
-        const added = gitResult(entry.worktree, [...unitPin, "add", "-A"]);
-        if (!added.ok) return { kind: "failed", reason: `cannot stage ${unit.id}: ${added.stderr.trim()}` };
-        const committed = gitResult(entry.worktree, [...unitPin,
-          ...this.mechanicalGitConfig(), "commit", "--no-verify", "-q", "-m", `nexus: ${unit.title}`,
-        ]);
-        if (!committed.ok) {
-          return { kind: "failed", reason: `cannot commit ${unit.id}: ${committed.stderr.trim() || "git commit failed"}` };
-        }
-      }
     }
-    const commit = recoveredCommit ?? git(entry.worktree, [...unitPin, "rev-parse", "HEAD"]);
+    const commit = recoveredCommit ?? frozenCommit!;
     const noChanges = commit === entry.baseCommit;
 
     try {
@@ -561,7 +793,9 @@ export class OperationGit {
     const waived = this.waivedMergeCandidate(unit.id, tip, commit);
     const args = waived
       ? ["--ff-only", "--no-verify", waived]
-      : ["--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, entry.branch];
+      // Merge the exact commit captured above, not a movable branch name. A concurrent writer must not replace
+      // the candidate between the commit and merge steps.
+      : ["--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, commit];
     const merged = this.inIntegration([...this.mechanicalGitConfig(), "merge", ...args]);
     if (!merged.ok) {
       if (waived) return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
@@ -631,7 +865,7 @@ export class OperationGit {
    * private copy of the unit's index so that unit's index, branch and files are untouched. Throws when it cannot be built:
    * a debugger must not silently fall back to a tree without the failure it is meant to reproduce.
    */
-  private snapshotCandidate(unitId: string): string {
+  private snapshotCandidate(unitId: string, purpose = "failure debugging"): string {
     const entry = this.state.units[unitId];
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available to snapshot`);
     // Host-side git runs only where the checkout is trusted: the unit's model owns this worktree and may have replaced
@@ -677,7 +911,7 @@ export class OperationGit {
       if (refusal) throw new Error(refusal);
       run(["add", "-A", "--", ".", ...nested.map((p) => `:(exclude,literal)${p.slice(0, -1)}`)]);
       const tree = run(["write-tree"]);
-      const commit = run([...this.mechanicalGitConfig(), "commit-tree", tree, "-p", "HEAD", "-m", `nexus: snapshot of ${unitId}'s candidate for failure debugging`]);
+      const commit = run([...this.mechanicalGitConfig(), "commit-tree", tree, "-p", "HEAD", "-m", `nexus: snapshot of ${unitId}'s candidate for ${purpose}`]);
       // Git reuses an object it finds in the private attribute store (an alternate) instead of writing its own copy, so
       // the snapshot would depend on a store removed below: pack everything the commit adds (alternate objects included)
       // into the repository first.
@@ -959,19 +1193,16 @@ export class OperationGit {
     return changedMaterial ? { ran, binding, integrityFailure: changedMaterial } : { ran, binding };
   }
 
-  /**
-   * One verifier command in the integration worktree, confined as the session confines its commands: in the session's
-   * sandbox through the wrapper `nexus verify` uses (the operation's other worktrees hidden, the host read-only), or on
-   * the host when the session has no sandbox. A sandbox that cannot be built is a result, never a reason to run outside it.
-   */
-  private async verifyMerged(command: string, definition?: OperationVerificationCheck, signal?: AbortSignal): Promise<{
+  /** One verifier command in the merged tree or an isolated candidate worktree, using the session's sandbox policy. */
+  private async verifyMerged(command: string, definition?: OperationVerificationCheck, signal?: AbortSignal,
+    root = this.plan.integrationWorktree, verificationTarget = "merged tree"): Promise<{
     ok: boolean; reason?: string; status: MergedCheck["status"]; sandbox?: "bwrap" | "docker"; outputTruncated?: true; run?: MergedCheckRun;
   }> {
-    if (signal?.aborted) return { ok: false, status: "CANCELLED", reason: "integration verification was cancelled" };
+    if (signal?.aborted) return { ok: false, status: "CANCELLED", reason: `verification was cancelled on the ${verificationTarget}` };
+    const verificationKind = verificationTarget === "merged tree" ? "integration verification" : "candidate verification";
     const deadlineMs = Math.min((this.options.verifyTimeoutSecs ?? verifierTimeoutSecs()) * 1000, definition?.timeoutMs ?? Infinity);
-    const root = this.plan.integrationWorktree;
     const directory = verificationWorkingDirectory(root, definition?.cwd ?? ".");
-    if (!directory) return { ok: false, status: "ENVIRONMENT", reason: "verification cwd is unavailable or resolves through a symlink" };
+    if (!directory) return { ok: false, status: "ENVIRONMENT", reason: `verification cwd is unavailable or resolves through a symlink in the ${verificationTarget}` };
     // A named commit must refer to its physical object during both integration and the check.
     const verifierEnvironment = { ...buildVerifierEnvironment(), GIT_NO_REPLACE_OBJECTS: "1" };
     const asked = this.options.sandbox === true ? "auto" : this.options.sandbox;
@@ -983,10 +1214,10 @@ export class OperationGit {
       const unavailable = (why: string) => ({
         ok: false,
         status: "ENVIRONMENT" as const,
-        reason: `integration verification could not run on the merged tree: ${command}\n${why}, so the check was not run`,
+        reason: `${verificationKind} could not run on the ${verificationTarget}: ${command}\n${why}, so the check was not run`,
       });
       if (!engine) return unavailable(`the session's sandbox (${asked}) cannot confine a command on this host`);
-      containerName = engine === "docker" ? `nexus-integration-${randomUUID()}` : undefined;
+      containerName = engine === "docker" ? `nexus-verification-${randomUUID()}` : undefined;
       const sandboxCommand = directory === root ? command : "cd '" + directory.replaceAll("'", "'\\''") + "' && " + command;
       const confined = sandboxedVerifierCommand(
         sandboxCommand, root,
@@ -1023,7 +1254,7 @@ export class OperationGit {
         ok: false,
         status: "ENVIRONMENT",
         ...capture,
-        reason: `integration verification could not retain its evidence on the merged tree (output truncated): ${command}`,
+        reason: `${verificationKind} could not retain its evidence on the ${verificationTarget} (output truncated): ${command}`,
       };
     }
     if (!process.timedOut && !process.error && process.status === 0) return { ok: true, status: "PASSED", ...capture };
@@ -1033,7 +1264,7 @@ export class OperationGit {
         ok: false,
         status: "ENVIRONMENT",
         ...capture,
-        reason: `integration verification could not run on the merged tree (exit ${process.status}): ${command}\n${environmentHint()}` + (tail ? `\n${tail}` : ""),
+        reason: `${verificationKind} could not run on the ${verificationTarget} (exit ${process.status}): ${command}\n${environmentHint()}` + (tail ? `\n${tail}` : ""),
       };
     }
     return {
@@ -1041,7 +1272,7 @@ export class OperationGit {
       status: process.timedOut ? "TIMED_OUT" : "FAILED",
       ...capture,
       reason:
-        `integration verification failed on the merged tree: ${command}${process.timedOut ? " (timed out)" : ""}` +
+        `${verificationKind} failed on the ${verificationTarget}: ${command}${process.timedOut ? " (timed out)" : ""}` +
         (tail ? `\n${tail}` : ""),
     };
   }

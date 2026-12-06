@@ -1333,6 +1333,42 @@
       "bytes": 2918,
       "sha256": "a76a304c66c72cf88d0aaead4cd57e16e89cad0eda35e9501f50dff486bb9e05"
     },
+    "main/role=quality_ai_slop,everything": {
+      "count": 8,
+      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
+      "bytes": 4123,
+      "sha256": "320b57286c32836ff995e24342148350889b4b4dfb710f9540499541aa5a78ec"
+    },
+    "subagent/role=quality_ai_slop,everything": {
+      "count": 8,
+      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
+      "bytes": 4123,
+      "sha256": "320b57286c32836ff995e24342148350889b4b4dfb710f9540499541aa5a78ec"
+    },
+    "main/role=quality_security,everything": {
+      "count": 8,
+      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
+      "bytes": 4123,
+      "sha256": "320b57286c32836ff995e24342148350889b4b4dfb710f9540499541aa5a78ec"
+    },
+    "subagent/role=quality_security,everything": {
+      "count": 8,
+      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
+      "bytes": 4123,
+      "sha256": "320b57286c32836ff995e24342148350889b4b4dfb710f9540499541aa5a78ec"
+    },
+    "main/role=quality_code,everything": {
+      "count": 8,
+      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
+      "bytes": 4123,
+      "sha256": "320b57286c32836ff995e24342148350889b4b4dfb710f9540499541aa5a78ec"
+    },
+    "subagent/role=quality_code,everything": {
+      "count": 8,
+      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
+      "bytes": 4123,
+      "sha256": "320b57286c32836ff995e24342148350889b4b4dfb710f9540499541aa5a78ec"
+    },
     "main/role=semantic_explorer,everything": {
       "count": 9,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,file_tree,read_tool_output",
