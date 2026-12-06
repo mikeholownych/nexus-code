@@ -323,7 +323,10 @@ export class BatchOrchestrator {
       resumeAfterDecision: true,
       prepare: (fresh) => {
         if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
-        else if (fresh.status === "PAUSED") fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+        else if (fresh.status === "PAUSED") {
+          fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+          delete fresh.pauseReason;
+        }
       },
     });
     return { id: result.id, status: batchStatus(result), operation: result };
