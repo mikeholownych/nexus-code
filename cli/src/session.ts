@@ -111,6 +111,7 @@ export class SessionManager {
       && !file.startsWith(".corrupt-")
       && !file.endsWith(".diff-ledger.json")
       && !file.endsWith(".review-snapshot.json")
+      && !file.endsWith(".review-ledger.json")
     );
   }
 

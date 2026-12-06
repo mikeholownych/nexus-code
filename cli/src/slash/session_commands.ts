@@ -86,7 +86,13 @@ async function requirements({ host, args, signal }: SlashContext): Promise<Slash
     } catch {}
     const report = agent.getTaskCompletionReport(true);
     if (!report) return reply("requirements", "No objective is being tracked yet.", false);
-    return reply("requirements", wantsJson ? JSON.stringify(report, null, 2) : formatTaskCompletionReport(report));
+    if (wantsJson) return reply("requirements", JSON.stringify(report, null, 2));
+    const baseText = formatTaskCompletionReport(report);
+    const liveSnapshot = agent.buildAnnotatedDiffSnapshot("working");
+    const reviewSummary = liveSnapshot.engineeringReview;
+    if (!reviewSummary) return reply("requirements", baseText);
+    const reviewLine = `\nEngineering Review (${reviewSummary.reviewId}): ${reviewSummary.verdict.toUpperCase()}${reviewSummary.stale ? " [STALE]" : ""} · ${reviewSummary.required ? "required" : "advisory"} · unresolved=${reviewSummary.unresolvedCount} · ${reviewSummary.independenceLabel}`;
+    return reply("requirements", `${baseText}${reviewLine}`);
   }
   if (verb === "decision") {
     const sub = ids[0];
@@ -261,7 +267,9 @@ async function status({ host }: SlashContext): Promise<SlashOutcome> {
     servicesStr = "none";
   }
 
-  const taskReport = host.app.getAgent().getTaskCompletionReport(true);
+  const agent = host.app.getAgent();
+  const taskReport = agent.getTaskCompletionReport(true);
+  const reviewSummary = agent.buildAnnotatedDiffSnapshot("session").engineeringReview;
   const rows: Array<[string, string]> = [
     ["workspace", config.workspace],
     ["git", git.isRepo ? git.formattedBadge : "not a repository"],
@@ -269,11 +277,12 @@ async function status({ host }: SlashContext): Promise<SlashOutcome> {
     ["mode", host.mode()],
     ["endpoint", config.endpoint],
     ["shell", config.shell],
-    ["messages", String(host.app.getAgent().getHistoryCount())],
+    ["messages", String(agent.getHistoryCount())],
     ["session", host.sessionId()],
     ...(taskReport ? [["task", `${taskReport.status.toUpperCase()} (${taskReport.summary})`] as [string, string]] : []),
+    ...(reviewSummary ? [["review", `${reviewSummary.verdict.toUpperCase()}${reviewSummary.stale ? " (STALE)" : ""} · unresolved=${reviewSummary.unresolvedCount} · ${reviewSummary.required ? "required" : "advisory"}`] as [string, string]] : []),
     ["services", servicesStr],
-    ...sizingRows(host.app.getAgent()),
+    ...sizingRows(agent),
   ];
   return reply("status", rows.map(([label, value]) => `${label.padEnd(10)}${value}`).join("\n"));
 }

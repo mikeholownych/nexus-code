@@ -22,6 +22,7 @@ import { MAX_SNAPSHOT_BYTES, unifiedDiff, visibleControls, type FileChange, type
 import { getGitInfo, trustedGitArgs } from "../git.js";
 import { pathEscapesRoot } from "../path_within.js";
 import { defaultSessionsDir } from "../session.js";
+import type { DiffEngineeringReviewSummary } from "./engineering_review.js";
 
 export const DIFF_LEDGER_VERSION = 1;
 const MAX_STORED_TEXT_BYTES = 512 * 1024; // 512 KiB per inline snapshot to bound ledger disk size
@@ -135,6 +136,8 @@ export interface SessionDiffReviewSnapshot {
   files: ReviewFileEntry[];
   requirements: ReviewRequirementItem[];
   validation: ReviewValidationSummary;
+  /** Latest independent engineering review summary reconciled to this snapshot (V132-09 follow-up). */
+  engineeringReview?: DiffEngineeringReviewSummary;
   errors: string[];
   /** Present if the full snapshot was also written to a private file for large TUI loading. */
   snapshotPath?: string;
@@ -780,6 +783,7 @@ export class SessionDiffTracker {
       turnId?: string;
       requirements?: ReviewRequirementItem[];
       validation?: ReviewValidationSummary;
+      engineeringReview?: DiffEngineeringReviewSummary;
       refreshed?: boolean;
       writeArtifact?: boolean;
     } = {},
@@ -1001,6 +1005,7 @@ export class SessionDiffTracker {
       files,
       requirements: context.requirements ?? [],
       validation: context.validation ?? { verdict: "NONE", staleAfterEdit: false },
+      ...(context.engineeringReview ? { engineeringReview: context.engineeringReview } : {}),
       errors,
     };
 
@@ -1060,6 +1065,13 @@ export function formatSessionDiffText(snapshot: SessionDiffReviewSnapshot): stri
     const verified = snapshot.requirements.filter((r) => r.status === "verified").length;
     lines.push(`# Requirements: ${verified}/${snapshot.requirements.length} verified`);
   }
+  if (snapshot.engineeringReview) {
+    const er = snapshot.engineeringReview;
+    lines.push(
+      `# Independent Review [${er.reviewId}]: ${er.verdict.toUpperCase()}${er.stale ? " (STALE)" : ""} · ` +
+      `unresolved=${er.unresolvedCount} addressed=${er.addressedCount} accepted=${er.acceptedAsRiskCount} · ${er.independenceLabel}`,
+    );
+  }
 
   for (const file of snapshot.files) {
     const badge = file.status === "added" ? "A" : file.status === "deleted" ? "D" : file.status === "renamed" ? "R" : "M";
@@ -1072,6 +1084,15 @@ export function formatSessionDiffText(snapshot: SessionDiffReviewSnapshot): stri
           ? "unknown"
           : "external";
     lines.push(`# ${rev} [${badge}] ${file.path} (+${file.added} -${file.removed}) [${own}]${file.note ? ` — ${file.note}` : ""}`);
+    const fileFindings = snapshot.engineeringReview?.findings.filter((f) => f.file === file.path) ?? [];
+    for (const f of fileFindings) {
+      const loc = f.lineStart !== undefined ? `:${f.lineStart}` : "";
+      const hunk = f.hunkIndex !== undefined ? ` hunk#${f.hunkIndex}` : "";
+      const sym = f.symbol ? ` (${f.symbol})` : "";
+      lines.push(
+        `#   [REVIEWER FINDING ${f.id}] [${f.severity.toUpperCase()}/${f.confidence}] (${f.disposition}${f.stale ? ", STALE" : ""}) ${f.file}${loc}${hunk}${sym}: ${f.title}`,
+      );
+    }
     if (file.diff) {
       lines.push(file.diff);
     }

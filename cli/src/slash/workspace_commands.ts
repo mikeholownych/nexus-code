@@ -17,6 +17,11 @@ import { formatContextEvidenceMap } from "../core/context_discovery.js";
 import { NOT_A_REPO, SlashContext, SlashHandler, SlashOutcome, errorText, reply } from "./catalog.js";
 import { MAX_PASTE, MAX_SLASH_OUTPUT } from "../protocol.js";
 import { formatSessionDiffText, type DiffReviewScope } from "../core/session_diff.js";
+import {
+  formatFindingInDiffView,
+  formatReviewReportText,
+  type ReviewFindingDispositionStatus,
+} from "../core/engineering_review.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", [...trustedGitArgs(cwd), ...args], { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
@@ -119,12 +124,9 @@ function diff(ctx: SlashContext): SlashOutcome {
     );
   }
 
-  const reviewCtx = agent.getDiffReviewContext();
-  const snapshot = tracker.buildReviewSnapshot(requestedScope, {
+  const snapshot = agent.buildAnnotatedDiffSnapshot(requestedScope, {
     busy: ctx.host.isBusy?.() ?? false,
     refreshed,
-    requirements: reviewCtx.requirements,
-    validation: reviewCtx.validation,
     writeArtifact: wantsReviewJson,
   });
 
@@ -787,8 +789,124 @@ async function context({ host, args, signal }: SlashContext): Promise<SlashOutco
     : reply("context", renderContextMaturityText(assessment));
 }
 
+async function review(ctx: SlashContext): Promise<SlashOutcome> {
+  const agent = ctx.host.app.getAgent();
+  const store = agent.getEngineeringReviewStore();
+  const tokens = ctx.args.trim().split(/\s+/).filter(Boolean);
+  const wantsJson = tokens.includes("--json");
+  const required = tokens.includes("--required");
+  const force = tokens.includes("--force");
+
+  let modelOverride: string | undefined;
+  let endpointOverride: string | undefined;
+  const positional: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === "--json" || t === "--required" || t === "--force") continue;
+    if (t === "--model" && i + 1 < tokens.length) { modelOverride = tokens[++i]; continue; }
+    if (t.startsWith("--model=")) { modelOverride = t.slice("--model=".length); continue; }
+    if (t === "--endpoint" && i + 1 < tokens.length) { endpointOverride = tokens[++i]; continue; }
+    if (t.startsWith("--endpoint=")) { endpointOverride = t.slice("--endpoint=".length); continue; }
+    positional.push(t);
+  }
+
+  const head = positional[0]?.toLowerCase();
+
+  if (head === "status") {
+    const liveScope = parseDiffScope(positional[1]) ?? "session";
+    const snapshot = agent.buildAnnotatedDiffSnapshot(liveScope);
+    const latest = store.getLatestReport(snapshot);
+    if (!latest) {
+      return reply("review", wantsJson ? JSON.stringify({ present: false }) : "No engineering review has been recorded for this session yet.");
+    }
+    return reply("review", wantsJson ? JSON.stringify(latest, null, 2) : formatReviewReportText(latest));
+  }
+
+  if (head === "show") {
+    const findingId = positional[1];
+    if (!findingId) return reply("review", "Usage: /review show <finding-id> [session|turn|working|base]", false);
+    const liveScope = parseDiffScope(positional[2]) ?? "session";
+    const snapshot = agent.buildAnnotatedDiffSnapshot(liveScope);
+    const latest = store.getLatestReport(snapshot);
+    if (!latest) return reply("review", "No engineering review has been recorded for this session yet.", false);
+    const formatted = formatFindingInDiffView(latest, findingId, snapshot);
+    if (wantsJson) {
+      const finding = latest.findings.find((f) => f.id === findingId);
+      return reply("review", JSON.stringify(finding ?? { error: formatted.output }, null, 2), formatted.ok);
+    }
+    return reply("review", formatted.output, formatted.ok);
+  }
+
+  if (head === "mark") {
+    const findingId = positional[1];
+    const statusRaw = positional[2]?.toLowerCase() as ReviewFindingDispositionStatus | undefined;
+    const reason = positional.slice(3).join(" ").trim() || undefined;
+    if (!findingId || !statusRaw || !["addressed", "accepted_as_risk", "unresolved"].includes(statusRaw)) {
+      return reply(
+        "review",
+        "Usage: /review mark <finding-id> <addressed|accepted_as_risk|unresolved> [reason]",
+        false,
+      );
+    }
+    const res = store.markFindingDisposition(findingId, statusRaw, reason, "operator", agent.getObjective());
+    if (!res.ok) return reply("review", res.error || "Could not update finding disposition.", false);
+    if (agent.getObjective() && agent.durable) {
+      try {
+        agent.checkpointDurableState();
+        ctx.host.saveSession?.();
+      } catch {}
+    }
+    if (wantsJson) return reply("review", JSON.stringify(res.finding, null, 2));
+    return reply(
+      "review",
+      `Marked finding ${findingId} as '${statusRaw}'${res.finding?.disposition.reason ? ` (${res.finding.disposition.reason})` : ""}.`,
+    );
+  }
+
+  let scope: DiffReviewScope = "session";
+  let selectedFiles: string[] | undefined;
+  if (head === "files") {
+    selectedFiles = positional.slice(1);
+    if (!selectedFiles.length) {
+      return reply("review", "Usage: /review files <path...> [session|working|base]", false);
+    }
+    const maybeScope = parseDiffScope(selectedFiles[selectedFiles.length - 1]);
+    if (maybeScope && selectedFiles.length > 1) {
+      scope = maybeScope;
+      selectedFiles = selectedFiles.slice(0, -1);
+    } else {
+      scope = "working";
+    }
+  } else if (head) {
+    const parsedScope = parseDiffScope(head);
+    if (!parsedScope) {
+      return reply(
+        "review",
+        `Unknown /review subcommand '${positional[0]}'. Usage: /review [session|turn|working|base|files <path...>|status|show <finding-id>|mark <finding-id> <addressed|accepted_as_risk|unresolved> [reason]] [--model <m>] [--required] [--force] [--json]`,
+        false,
+      );
+    }
+    scope = parsedScope;
+  }
+
+  const report = await agent.runEngineeringReview({
+    scope,
+    selectedFiles,
+    required,
+    force,
+    signal: ctx.signal,
+    ...(modelOverride || endpointOverride ? { reviewerTarget: { ...(modelOverride ? { model: modelOverride } : {}), ...(endpointOverride ? { endpoint: endpointOverride } : {}) } } : {}),
+  });
+  return reply(
+    "review",
+    wantsJson ? JSON.stringify(report, null, 2) : formatReviewReportText(report),
+    report.verdict !== "unable_to_review",
+  );
+}
+
 export const WORKSPACE_HANDLERS: Record<string, SlashHandler> = {
   diff,
+  review,
   git: gitStatus,
   stage,
   commit,
