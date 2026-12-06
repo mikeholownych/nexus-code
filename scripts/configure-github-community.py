@@ -28,6 +28,11 @@ def api(method, endpoint, body=None):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
+def object_payload(value):
+    """Return an object-shaped API payload, so null or malformed JSON fails verification cleanly."""
+    return value if isinstance(value, dict) else {}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Apply settings with the authenticated admin account")
@@ -40,12 +45,32 @@ def main():
     if not args.apply:
         return 0
     prefix = f"repos/{REPO}"
-    before = api("GET", prefix)
-    if not before.get("permissions", {}).get("admin"):
+    before = object_payload(api("GET", prefix))
+    if not object_payload(before.get("permissions")).get("admin"):
         raise RuntimeError("An authenticated repository administrator is required")
-    api("PATCH", prefix, {"description": DESCRIPTION, "has_issues": True, "has_discussions": True})
-    api("PUT", prefix + "/topics", {"names": sorted(set(before.get("topics", [])) | set(TOPICS))})
+    existing_topics = before.get("topics")
+    if not isinstance(existing_topics, list) or not all(isinstance(topic, str) for topic in existing_topics):
+        print("UNRESOLVED: Repository topics could not be read; no settings were changed.", file=sys.stderr)
+        return 1
+
     failures = []
+    existing = {}
+    page = 1
+    while True:
+        batch = api("GET", prefix + f"/labels?per_page=100&page={page}")
+        if not isinstance(batch, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]
+            for item in batch
+        ):
+            print("UNRESOLVED: GitHub labels could not be read; no settings were changed.", file=sys.stderr)
+            return 1
+        existing.update({item["name"].lower(): item for item in batch})
+        if len(batch) < 100:
+            break
+        page += 1
+
+    api("PATCH", prefix, {"description": DESCRIPTION, "has_issues": True, "has_discussions": True})
+    api("PUT", prefix + "/topics", {"names": sorted(set(existing_topics) | set(TOPICS))})
     operations = [("PUT", "/private-vulnerability-reporting", None),
                   ("PUT", "/vulnerability-alerts", None),
                   ("PUT", "/automated-security-fixes", None),
@@ -57,14 +82,6 @@ def main():
             print(f"Applied {method} {suffix or '/repository'}")
         except RuntimeError as error:
             failures.append(str(error))
-    existing = {}
-    page = 1
-    while True:
-        batch = api("GET", prefix + f"/labels?per_page=100&page={page}")
-        existing.update({item["name"].lower(): item for item in batch})
-        if len(batch) < 100:
-            break
-        page += 1
     from urllib.parse import quote
     for label in labels:
         old = existing.get(label["name"].lower())
@@ -73,19 +90,20 @@ def main():
                 {"new_name": label["name"], "color": label["color"], "description": label["description"]})
         else:
             api("POST", prefix + "/labels", label)
-    after = api("GET", prefix)
+    after = object_payload(api("GET", prefix))
     expected = {"description": DESCRIPTION, "has_issues": True, "has_discussions": True}
     for name, value in expected.items():
         if after.get(name) != value:
             failures.append(f"Repository {name} did not verify")
-    if not set(TOPICS).issubset(after.get("topics", [])):
+    actual_topics = after.get("topics")
+    if not isinstance(actual_topics, list) or not all(isinstance(topic, str) for topic in actual_topics) or not set(TOPICS).issubset(actual_topics):
         failures.append("Repository topics did not verify")
-    security = after.get("security_and_analysis", {})
+    security = object_payload(after.get("security_and_analysis"))
     for name in ("secret_scanning", "secret_scanning_push_protection"):
-        if security.get(name, {}).get("status") != "enabled":
+        if object_payload(security.get(name)).get("status") != "enabled":
             failures.append(f"{name} did not verify enabled")
     try:
-        private = api("GET", prefix + "/private-vulnerability-reporting")
+        private = object_payload(api("GET", prefix + "/private-vulnerability-reporting"))
         if not private.get("enabled"):
             failures.append("Private vulnerability reporting did not verify enabled")
     except RuntimeError as error:
@@ -96,7 +114,7 @@ def main():
     except RuntimeError as error:
         failures.append(str(error))
     try:
-        fixes = api("GET", prefix + "/automated-security-fixes")
+        fixes = object_payload(api("GET", prefix + "/automated-security-fixes"))
         if not fixes.get("enabled") or fixes.get("paused") is not False:
             failures.append("Dependabot security updates did not verify enabled and unpaused")
     except RuntimeError as error:
@@ -104,7 +122,7 @@ def main():
     # Read back individual labels; successful mutations alone do not establish effective state.
     for label in labels:
         try:
-            actual = api("GET", prefix + "/labels/" + quote(label["name"], safe=""))
+            actual = object_payload(api("GET", prefix + "/labels/" + quote(label["name"], safe="")))
             if any(actual.get(key) != value for key, value in label.items()):
                 failures.append(f"Label {label['name']} did not verify")
         except RuntimeError as error:

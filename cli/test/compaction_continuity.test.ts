@@ -419,7 +419,7 @@ describe("C. automatic compaction stabilizes instead of thrashing", () => {
     const gw = await startGateway((n) => (n <= 12 ? write(`t${n}.txt`) : text("done")));
     // A window where the fixed prompt (~4k) plus reserves is above the 80% pressure mark but admissible: compaction can
     // only remove the few small step messages, so each pressure compaction frees little or nothing.
-    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { contextLimit: 8_000, completionReserveTokens: 1_000, toolResponseReserveTokens: 1_000 })));
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { contextLimit: 7_600, completionReserveTokens: 500, toolResponseReserveTokens: 500 })));
     try {
       await agent.runTurn("Write t1..t12.");
       const t = agent.getObjective()!.execution!;

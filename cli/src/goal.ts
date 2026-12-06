@@ -5,7 +5,7 @@ import { OperationRunner, AgentWorkUnitExecutor, OperationLockedError, Operation
 import { STALE_PAUSE_PREFIX, stampDriver, staleDriver, withDerivedPause } from "./core/driver_identity.js";
 import { TeamOrchestrator } from "./team.js";
 import type { DurableOperationState, OperationEvent, WorkUnit } from "./core/operation.js";
-import { collectOperationUsage, type OperationUsage } from "./core/operation_usage.js";
+import { collectOperationUsage, operationTaskWorkspace, type OperationUsage } from "./core/operation_usage.js";
 import type { ResourceDescriptor } from "./core/resources.js";
 import type { HarnessConfig } from "./types.js";
 
@@ -199,7 +199,8 @@ export class GoalOrchestrator {
   }
 
   private usage(operation: DurableOperationState): GoalUsage {
-    return collectOperationUsage(operation, (taskId) => this.store.manager.loadTaskState(taskId, this.config.workspace).tokenStats);
+    return collectOperationUsage(operation, (taskId, unitId) =>
+      this.store.manager.loadTokenStats(taskId, operationTaskWorkspace(operation, unitId, this.config.workspace)));
   }
 
   /**

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { wrapSandboxedWorker } from "./sandbox.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
@@ -17,10 +18,12 @@ import { htmlToReadableText } from "./core/html_text.js";
 import { CapabilityRegistry, HARNESS_TOOLS, defaultRegistry } from "./core/capabilities.js";
 import { isBridgeBound } from "./core/tool_registry.js";
 import { isSafeReadOnlyCommand } from "./core/authority.js";
+import { permitsEgressHost } from "./core/managed_policy.js";
 import { buildCommandEnvironment } from "./command_env.js";
 import { getBuildIdentity } from "./build_identity.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { fenceDiagnostics, lspDiagnosticRecords } from "./diagnostics.js";
+import { WorkspaceConcurrencyCoordinator, type WritePreconditionResult, type PeerClaimWarning } from "./core/concurrency.js";
 export { HARNESS_TOOLS, defaultRegistry };
 
 /** JSON-RPC protocol version spoken between the CLI and harness-core (REQ-REL-103). */
@@ -369,6 +372,11 @@ export interface SafeFetchOptions {
   timeoutMs?: number;
   headers?: Record<string, string>;
   localOrigins?: readonly string[];
+  /** Origins allowed only on the initial request (hop 0), never after a redirect. */
+  hop0LocalOrigins?: readonly string[];
+  /** Invoked on the initial URL and every redirect target before DNS resolution/connection. */
+  validateUrl?: (url: URL, hopIndex: number) => void;
+  signal?: AbortSignal;
   dnsLookup?: (hostname: string, options: any) => Promise<Array<{ address: string; family: number }>>;
 }
 
@@ -397,6 +405,8 @@ export async function safeFetch(
   const timeoutMs = options.timeoutMs ?? 15000;
   const allowedOrigins =
     options.localOrigins ?? parseLocalOrigins(process.env.NEXUS_LOCAL_ORIGINS);
+  const hop0AllowedOrigins = options.hop0LocalOrigins ?? [];
+  const deadline = Date.now() + timeoutMs;
 
   let currentUrl = targetUrl;
   let redirectCount = 0;
@@ -406,6 +416,14 @@ export async function safeFetch(
   };
 
   while (true) {
+    if (options.signal?.aborted) {
+      throw new Error("Request cancelled");
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      throw new Error(`Request timed out after ${timeoutMs}ms`);
+    }
+
     let parsed: URL;
     try {
       parsed = new URL(currentUrl);
@@ -419,12 +437,19 @@ export async function safeFetch(
       );
     }
 
+    if (options.validateUrl) {
+      options.validateUrl(parsed, redirectCount);
+    }
+
     let host = parsed.hostname.toLowerCase();
     if (host.startsWith("[") && host.endsWith("]")) {
       host = host.slice(1, -1);
     }
 
-    const isExplicitlyAllowed = matchesLocalOrigins(host, parsed.origin, allowedOrigins);
+    const activeLocalOrigins = redirectCount === 0
+      ? [...allowedOrigins, ...hop0AllowedOrigins]
+      : allowedOrigins;
+    const isExplicitlyAllowed = matchesLocalOrigins(host, parsed.origin, activeLocalOrigins);
 
     if (!isExplicitlyAllowed) {
       if (
@@ -459,7 +484,7 @@ export async function safeFetch(
       if (!isPublicIp(addr.address)) {
         const addrAllowed =
           isExplicitlyAllowed ||
-          matchesLocalOrigins(addr.address, parsed.origin, allowedOrigins);
+          matchesLocalOrigins(addr.address, parsed.origin, activeLocalOrigins);
         if (!addrAllowed) {
           throw new Error(`SSRF Guard: Non-public address ${addr.address} is blocked.`);
         }
@@ -500,11 +525,22 @@ export async function safeFetch(
     const res: http.IncomingMessage = await new Promise((resolve, reject) => {
       const transport = parsed.protocol === "https:" ? https : http;
       const req = transport.request(reqOptions, resolve);
+      const onAbort = () => req.destroy(new Error("Request cancelled"));
+      if (options.signal) {
+        if (options.signal.aborted) {
+          req.destroy(new Error("Request cancelled"));
+          return;
+        }
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
       req.on("error", reject);
       const timer = setTimeout(() => {
         req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-      req.on("close", () => clearTimeout(timer));
+      }, Math.max(1, deadline - Date.now()));
+      req.on("close", () => {
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+      });
       req.end();
     });
 
@@ -820,7 +856,9 @@ export class RustCoreBridge {
   private sandbox: boolean | string = false;
   private requireSandbox: boolean = false;
   private verifierTimeoutSecs?: number;
+  private authoritativeVerifierCommand?: string;
   private securityManager: SecurityManager;
+  private concurrency: WorkspaceConcurrencyCoordinator;
 
   /** The command (or only) worker's process; the files worker is `channels.files.process`. */
   private get rpcProcess(): ChildProcess | null {
@@ -857,6 +895,11 @@ export class RustCoreBridge {
     this.sandbox = sandbox;
     this.requireSandbox = requireSandbox;
     this.securityManager = new SecurityManager(this.workspace);
+    this.concurrency = new WorkspaceConcurrencyCoordinator({
+      workspace: this.workspace,
+      sessionId: `bridge-${randomUUID().slice(0, 8)}`,
+      readOnly,
+    });
     RustCoreBridge.activeBridges.add(this);
 
     if (customBinaryPath && fs.existsSync(customBinaryPath)) {
@@ -870,12 +913,17 @@ export class RustCoreBridge {
     return this.securityManager;
   }
 
+  public getConcurrencyCoordinator(): WorkspaceConcurrencyCoordinator {
+    return this.concurrency;
+  }
+
   public setDryRun(enabled: boolean): void {
     this.dryRun = enabled;
   }
 
   public setReadOnly(enabled: boolean): void {
     this.readOnly = enabled;
+    this.concurrency.setReadOnly(enabled);
   }
 
   public setSandbox(sandbox: boolean | string): void {
@@ -978,6 +1026,11 @@ export class RustCoreBridge {
 
   public setVerifierTimeoutSecs(secs?: number): void {
     this.verifierTimeoutSecs = secs;
+  }
+
+  public setAuthoritativeVerifierCommand(command?: string): void {
+    const trimmed = command?.trim();
+    this.authoritativeVerifierCommand = trimmed ? trimmed : undefined;
   }
 
   private resolveBinary(): void {
@@ -1177,6 +1230,7 @@ export class RustCoreBridge {
 
   /** Fallback workers are cancelled and stopped before this resolves; the process-exit backstop covers any remaining LSP shutdown. */
   public shutdown(): Promise<void> {
+    this.concurrency.releaseAllClaims();
     const lspStopped = this.lsp?.shutdownAll() ?? Promise.resolve();
     this.lsp = undefined;
     const fallbackWorkers = [...this.fallbackWorkers];
@@ -1540,28 +1594,36 @@ export class RustCoreBridge {
       "file_tree",
       "outline_file",
       "cst_symbols",
+      "search_code",
+      "find_files",
+      "search_symbols",
+      "trigram_search",
+      "git_diff",
+      "browser_screenshot",
       "lsp_hover",
       "lsp_definition",
       "lsp_diagnostics",
     ];
     if (PATH_CHECKED_TOOLS.includes(toolName)) {
-      const targetPath = args.path || args.target_file || args.file_path || "";
-      const check = this.securityManager.isPathProtected(targetPath);
-      if (check.protected) {
-        return {
-          success: false,
-          output: "",
-          error: check.reason,
-        };
+      const targetPath = args.path || args.target_file || args.file_path || args.path_filter || args.output_path || "";
+      if (targetPath) {
+        const check = this.securityManager.isPathProtected(targetPath);
+        if (check.protected) {
+          return {
+            success: false,
+            output: "",
+            error: check.reason,
+          };
+        }
       }
     }
 
     if (toolName === "run_command") this.securityManager.recordVerificationCommand(String(args.command || ""), authority?.role);
 
     // CS-8: a call that sends data outside the operator's network is checked for the workspace's own secrets first.
-    if (sendsExternally(toolName)) {
+    if (sendsExternally(toolName) && !(authority as any)?.egressInspected) {
       const verdict = inspectOutbound(toolName, args, { workspace: this.workspace, policy: this.securityManager.getPolicy().egressInspector });
-      if (verdict.findings.length) {
+      if (verdict.findings.length || !verdict.allowed) {
         this.securityManager.recordEgressDecision({ tool: toolName, hosts: verdict.hosts, findings: verdict.findings.map((f) => f.name), decision: verdict.allowed ? "recorded" : "blocked" });
         if (!verdict.allowed) return { success: false, output: "", error: verdict.reason, denialReason: EGRESS_SECRET_BLOCKED };
       }
@@ -1585,13 +1647,31 @@ export class RustCoreBridge {
       if (refused) return { success: false, output: "", error: refused };
     }
 
-    // 2. Read-only mode enforcement
+    // 2. Read-only mode enforcement (defense in depth alongside AuthorityAdmissionEngine — F-02)
     if (this.readOnly) {
       if (["write_file", "edit_file", "patch_file", "delete_file"].includes(toolName)) {
         return {
           success: false,
           output: "",
           error: `Read-only mode violation: Mutating tool '${toolName}' is blocked.`,
+          denialReason: "READ_ONLY_DENIED",
+        };
+      }
+      if (["fetch_web", "search_web"].includes(toolName)) {
+        return {
+          success: false,
+          output: "",
+          error: `Read-only mode violation: Egress tool '${toolName}' is denied in read-only mode.`,
+          denialReason: "READ_ONLY_EGRESS_DENIED",
+        };
+      }
+      if (["run_tests", "lsp_hover", "lsp_definition", "lsp_diagnostics"].includes(toolName)) {
+        const suffix = toolName.startsWith("lsp_") ? "; language server not started." : ".";
+        return {
+          success: false,
+          output: "",
+          error: `Read-only mode violation: Execution tool '${toolName}' is blocked in read-only mode${suffix}`,
+          denialReason: "READ_ONLY_DENIED",
         };
       }
       if (toolName === "run_command") {
@@ -1602,6 +1682,7 @@ export class RustCoreBridge {
             success: false,
             output: "",
             error: `Read-only mode violation: Non-read command '${cmd}' is blocked.`,
+            denialReason: "READ_ONLY_DENIED",
           };
         }
       }
@@ -1676,30 +1757,21 @@ export class RustCoreBridge {
       }
     }
 
-    if (toolName === "task_completed") {
+    if (toolName === "task_completed" || toolName === "update_plan") {
       return {
-        success: true,
-        output: JSON.stringify({
-          status: "completed",
-          summary: args.summary || "Task marked as completed.",
-          notes: args.notes || "",
-        }),
-      };
-    }
-
-    if (toolName === "update_plan") {
-      return {
-        success: true,
-        output: JSON.stringify({
-          status: "plan_updated",
-          phases: args.phases || [],
-        }),
+        success: false,
+        output: "",
+        error: `Tool '${toolName}' is only available inside an active Nexus agent session (not via direct bridge or serve-mcp).`,
+        denialReason: "TOOL_UNAVAILABLE",
       };
     }
 
     if (toolName === "run_tests") {
       const { discoverVerifier, runTestSuiteWithExecutor, verifierTimeoutSecs } = await import("./tester.js");
-      const discovered = discoverVerifier(this.workspace, args.filter);
+      const configuredCommand = !args.filter ? this.authoritativeVerifierCommand : undefined;
+      const discovered = configuredCommand
+        ? { command: configuredCommand, runner: "configured" }
+        : discoverVerifier(this.workspace, args.filter);
       if (!discovered) {
         return {
           success: false,
@@ -1753,38 +1825,40 @@ export class RustCoreBridge {
           return { success: false, output: "", error: safetyCheck.reason || "Blocked by security policy" };
         }
 
-        const boundary = InformationFlowBoundary.getGlobalInstance();
-        const egressCheck = boundary.evaluateEgress(url, url, {
-          sourceBoundary: "HOST_LOCAL",
-        });
-        if (!egressCheck.allowed) {
-          return { success: false, output: "", error: egressCheck.reason || "Egress blocked by InformationFlowBoundary [FAIL-003]" };
-        }
-
         const policy = this.securityManager.getPolicy();
-        if (policy.allowedDomains && policy.allowedDomains.length > 0) {
-          try {
-            const parsedUrl = new URL(url);
-            const domain = parsedUrl.hostname.toLowerCase();
+        const managed = this.securityManager.getEffectivePolicy();
+        const validateHop = (parsedUrl: URL) => {
+          const hopStr = parsedUrl.toString();
+          const boundary = InformationFlowBoundary.getGlobalInstance();
+          const egressCheck = boundary.evaluateEgress(hopStr, hopStr, {
+            sourceBoundary: "HOST_LOCAL",
+          });
+          if (!egressCheck.allowed) {
+            throw new Error(egressCheck.reason || "Egress blocked by InformationFlowBoundary [FAIL-003]");
+          }
+          const domain = parsedUrl.hostname.toLowerCase();
+          if (policy.allowedDomains && policy.allowedDomains.length > 0) {
             const isAllowed = policy.allowedDomains.some(
               (d) => domain === d.toLowerCase() || domain.endsWith("." + d.toLowerCase())
             );
             if (!isAllowed) {
-              return {
-                success: false,
-                output: "",
-                error: `Security Policy Violation: Domain '${domain}' is not in allowedDomains list.`,
-              };
+              throw new Error(`Security Policy Violation: Domain '${domain}' is not in allowedDomains list.`);
             }
-          } catch (e: any) {
-            return { success: false, output: "", error: `Invalid URL: ${e.message}` };
           }
-        }
+          if (managed.egress.allowed_domains.tiers.some((tier) => tier.source.tier !== "project")) {
+            const reachable = permitsEgressHost(managed, domain);
+            if (!reachable.allowed) {
+              throw new Error(reachable.message);
+            }
+          }
+        };
 
         const res = await safeFetch(url, {
           maxBytes: 5 * 1024 * 1024,
           maxRedirects: 5,
           timeoutMs: 15000,
+          validateUrl: validateHop,
+          signal: this.turnSignal,
           headers: {
             "User-Agent": "Mozilla/5.0 (compatible; NexusCode/1.0)",
           },
@@ -1810,7 +1884,12 @@ export class RustCoreBridge {
         }
         const maxResults = typeof args.max_results === "number" ? args.max_results : 5;
         const { executeWebSearch } = await import("./search_web.js");
-        const searchRes = await executeWebSearch(query, maxResults);
+        const policy = this.securityManager.getPolicy();
+        const managed = this.securityManager.getEffectivePolicy();
+        const searchRes = await executeWebSearch(query, maxResults, {
+          allowedDomains: policy.allowedDomains,
+          managedPolicy: managed,
+        });
         if (!searchRes.success) {
           return { success: false, output: "", error: searchRes.error || "Web search failed" };
         }
@@ -2011,18 +2090,109 @@ export class RustCoreBridge {
       return res;
     };
 
-    // Attempt persistent JSON-RPC execution
-    try {
-      const rpcResult = await this.executeViaRpc(toolName, args);
-      if (rpcResult !== null) {
-        return applyNotice(rpcResult);
+    // V132-12: Common optimistic concurrency & advisory claim guard across all file-mutation tools.
+    const isFileMutation = FILE_EDIT_TOOLS.has(toolName) && !this.dryRun && !this.readOnly;
+    const mutationTarget = isFileMutation
+      ? String(args.path || args.file_path || args.target_file || "").trim()
+      : "";
+    let writePrecondition: WritePreconditionResult | undefined;
+    let peerClaims: PeerClaimWarning[] = [];
+    let dispatchArgs = args;
+
+    if (isFileMutation && mutationTarget) {
+      writePrecondition = this.concurrency.prepareWrite(toolName, mutationTarget, args, {
+        isRetry: Boolean(args.__retry),
+      });
+      if (!writePrecondition.allow) {
+        if (writePrecondition.outcome === "ALREADY_APPLIED") {
+          return {
+            success: true,
+            output: JSON.stringify({
+              path: mutationTarget,
+              status: "already_applied",
+              outcome: "ALREADY_APPLIED",
+              ...(writePrecondition.currentSha256 ? { content_sha256: writePrecondition.currentSha256 } : {}),
+              message: writePrecondition.message,
+            }),
+          };
+        }
+        return {
+          success: false,
+          output: "",
+          error: writePrecondition.message || `Conflict detected on '${mutationTarget}'.`,
+          denialReason: writePrecondition.code,
+        };
       }
-    } catch {
-      // Fall through to fallback
+      peerClaims = this.concurrency.claimPath(mutationTarget);
+      dispatchArgs = {
+        ...args,
+        ...(writePrecondition.expectedSha256 ? { expected_sha256: writePrecondition.expectedSha256 } : {}),
+        ...(writePrecondition.expectedAbsent ? { expected_absent: true } : {}),
+      };
     }
 
-    // Fallback must remain asynchronous so deadlines and turn cancellation can stop the worker.
-    return applyNotice(await this.executeViaSpawn(toolName, args));
+    let rawResult: ExecutionResult | null = null;
+    try {
+      // Attempt persistent JSON-RPC execution
+      try {
+        rawResult = await this.executeViaRpc(toolName, dispatchArgs);
+      } catch {
+        rawResult = null;
+      }
+      if (rawResult === null) {
+        // Fallback must remain asynchronous so deadlines and turn cancellation can stop the worker.
+        rawResult = await this.executeViaSpawn(toolName, dispatchArgs);
+      }
+    } finally {
+      if (isFileMutation && mutationTarget) {
+        this.concurrency.releasePath(mutationTarget);
+      }
+    }
+
+    const finalResult = applyNotice(rawResult);
+
+    // Update read/write optimistic baselines and classify concurrent failures
+    if (finalResult.success) {
+      if (toolName === "read_file" || toolName === "file_info") {
+        const p = String(args.path || "").trim();
+        if (p) this.concurrency.recordRead(p);
+      } else if (toolName === "read_files" && Array.isArray(args.paths)) {
+        for (const p of args.paths) {
+          if (typeof p === "string" && p.trim()) this.concurrency.recordRead(p.trim());
+        }
+      } else if (isFileMutation && mutationTarget) {
+        this.concurrency.recordWriteSuccess(mutationTarget);
+        if (writePrecondition?.interveningExternalEdit || peerClaims.length > 0) {
+          try {
+            const parsed = JSON.parse(finalResult.output || "{}");
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              if (writePrecondition?.interveningExternalEdit) {
+                parsed.intervening_external_edit = true;
+                parsed.concurrency_note = "File changed outside this hunk since last read; external changes were preserved and this file is marked mixed-ownership.";
+              }
+              if (peerClaims.length > 0) {
+                parsed.peer_session_claims = peerClaims;
+              }
+              return { ...finalResult, output: JSON.stringify(parsed) };
+            }
+          } catch {}
+        }
+      }
+    } else if (isFileMutation && mutationTarget && writePrecondition) {
+      const errText = finalResult.error || "";
+      if (finalResult.timedOut || finalResult.cancelled || /timed out|aborted|EPIPE|worker exited/i.test(errText)) {
+        this.concurrency.recordUncertainOutcome(mutationTarget);
+      } else {
+        const classified = this.concurrency.classifyWriteFailure(toolName, mutationTarget, writePrecondition, errText);
+        return {
+          ...finalResult,
+          error: classified.enrichedError,
+          ...(classified.code ? { denialReason: classified.code } : {}),
+        };
+      }
+    }
+
+    return finalResult;
   }
 
   public async listServices(): Promise<Array<{ name: string; pgid: number; command: string }>> {

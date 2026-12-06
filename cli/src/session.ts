@@ -104,6 +104,16 @@ function completeExchangePrefix(messages: ChatMessage[], n: number): number {
 }
 
 export class SessionManager {
+  private static isSessionRecordFile(file: string): boolean {
+    return (
+      file.endsWith(".json")
+      && file !== "index.json"
+      && !file.startsWith(".corrupt-")
+      && !file.endsWith(".diff-ledger.json")
+      && !file.endsWith(".review-snapshot.json")
+    );
+  }
+
   private sessionsDir: string;
   private stateManager: DurableStateManager;
   private readonly selectedWorkspace: (() => WorkspacePath) | undefined;
@@ -240,7 +250,7 @@ export class SessionManager {
     const candidates = new Set<string>();
     const files = fs.readdirSync(this.sessionsDir);
     for (const file of files) {
-      if (!file.endsWith(".json") || file === "index.json" || file.startsWith(".corrupt-")) continue;
+      if (!SessionManager.isSessionRecordFile(file)) continue;
       const id = file.replace(/\.json$/, "");
       if (id === cleanId) {
         return id;
@@ -600,7 +610,7 @@ export class SessionManager {
 
     const files = fs.readdirSync(this.sessionsDir);
     for (const file of files) {
-      if (!file.endsWith(".json") || file === "index.json" || file.startsWith(".corrupt-")) continue;
+      if (!SessionManager.isSessionRecordFile(file)) continue;
       const cleanId = file.replace(/\.json$/, "");
       const fullPath = path.join(this.sessionsDir, file);
       try {
@@ -667,7 +677,7 @@ export class SessionManager {
     const files = fs.readdirSync(this.sessionsDir);
     const sessionFiles = new Set<string>();
     for (const f of files) {
-      if (f.endsWith(".json") && f !== "index.json" && !f.startsWith(".corrupt-")) {
+      if (SessionManager.isSessionRecordFile(f)) {
         sessionFiles.add(f);
       }
     }

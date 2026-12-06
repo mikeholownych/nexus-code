@@ -91,7 +91,7 @@ test("approved, it runs; one byte changed, it does not run again and the notice 
   // One byte: a trailing newline. The same agent, no restart.
   fs.appendFileSync(file(), "\n");
   const changed = await dispatch(agent, "write_file", WRITE);
-  assert.equal(changed.status, "COMPLETED", "the changed file is not in force");
+  assert.equal(changed.status, "COMPLETED", "the changed hook is not run again; the requested tool itself can complete");
   assert.equal(changed.hooks, undefined);
   assert.equal(runsOf(log).length, 1, "the program was not started again");
   assert.deepEqual(hookNotices(), [`nexus: WARNING: project hooks in ${file()} are NO LONGER IN FORCE: .nexus/hooks.json changed since approval. They do not run. Review the change, then run \`nexus hooks approve\` in a terminal.`]);
@@ -110,7 +110,7 @@ test("approved, it runs; one byte changed, it does not run again and the notice 
   fs.utimesSync(file(), 1_700_000_000, 1_700_000_000);
   const after = fs.statSync(file(), { bigint: true });
   assert.deepEqual([after.size, after.mtimeNs, after.ino], [before.size, before.mtimeNs, before.ino], "the fixture: same size, modification time and inode");
-  assert.equal((await dispatch(agent, "write_file", WRITE)).status, "COMPLETED");
+  assert.equal((await dispatch(agent, "write_file", WRITE)).status, "DENIED", "same-size and restored-timestamp tampering invalidates approval");
   assert.equal(runsOf(log).length, 2);
 });
 
@@ -173,7 +173,8 @@ test("an approved file that is removed and put back asks again", async () => {
   fs.writeFileSync(file(), bytes);
   fs.rmSync(path.join(repo, "out.txt"));
   const back = await dispatch(agent, "write_file", WRITE);
-  assert.equal(back.status, "COMPLETED", "the same bytes, put back, are not approved");
+  assert.equal(back.status, "DENIED", "the same bytes, put back, are not approved");
+  assert.ok(back.denialReason, "the restored file requires fresh approval before it can run");
   assert.equal(runsOf(log).length, 1);
   assert.match(hookNotices().at(-1) ?? "", /are not approved; review them/);
 });

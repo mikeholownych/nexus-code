@@ -60,6 +60,11 @@ export class ApprovalPolicy {
     }
 
     if (mode === "read-only") {
+      // Decision #1 (F-02): read-only mode denies egress directly via authority policy; never
+      // convert egress into an auto-approved action if ApprovalPolicy is queried directly.
+      if (effect === "egress") {
+        return true;
+      }
       // In read-only mode, mutating tools are denied directly by read-only policy rather than prompting the operator
       return false;
     }

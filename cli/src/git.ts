@@ -4,7 +4,9 @@ import { PATHSPEC_MODE_ENV, verifyCheckout } from "./core/checkout_trust.js";
 import { nestedRepositoryReason, UntrustedCheckoutError } from "./worktrunk/git.js";
 import * as fs from "node:fs";
 import { expandImports } from "./project_rules.js";
+import { fenceSuspected, scanForInjection } from "./core/injection_scanner.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
+import { captureGitStateFingerprint, detectGitStateDrift, withGitMutationGuard } from "./core/git_coordination.js";
 
 export interface GitInfo {
   isRepo: boolean;
@@ -135,7 +137,12 @@ export function getProjectRules(workspace: string, options: { trusted?: boolean 
         if (raw) {
           const { text, imports } = expandImports(fullPath, raw, workspace, trusted);
           const loaded = imports.length ? `${filename}; imports: ${imports.join(", ")}` : filename;
-          sections.push(`### Project Instructions (loaded from ${loaded}):\n${text.trim()}`);
+          const trimmed = text.trim();
+          // V132-14 (CD-04): repository instruction files are untrusted project data; scan and fence
+          // suspected prompt injections so they cannot override Nexus policy, approvals, or task boundaries.
+          const scan = scanForInjection(trimmed);
+          const body = scan.suspected ? fenceSuspected(`project_rules:${filename}`, trimmed, scan) : trimmed;
+          sections.push(`### Project Instructions (loaded from ${loaded}) [untrusted repository data]:\n${body}`);
         }
       } catch {
         // ignore read error
@@ -230,77 +237,159 @@ export function conventionalCommitMessage(files: string[]): string {
   return `${type}(${scope}): ${topic}`;
 }
 
-export function commitChanges(workspace: string, message: string): { success: boolean; hash?: string; error?: string } {
+export interface CommitOptions {
+  /** When set, stage and commit ONLY these verified workspace-relative paths (never `git add -A` over unowned work). */
+  paths?: string[];
+  /** Refuse if HEAD moved since this snapshot (`CONFLICT_HEAD_MOVED`). */
+  expectedHead?: string | null;
+  /** Refuse if active branch changed since this snapshot (`CONFLICT_BRANCH_CHANGED`). */
+  expectedBranch?: string | null;
+  /** Refuse if the Git index changed since this snapshot (`CONFLICT_INDEX_CHANGED`). */
+  expectedIndexSha256?: string | null;
+  /** When `paths` is set, refuse if unrelated files are already staged in the index (default true). */
+  rejectUnownedStaged?: boolean;
+  /** Optional lock directory override (for isolated tests). */
+  locksDir?: string;
+}
+
+export function commitChanges(
+  workspace: string,
+  message: string,
+  options: CommitOptions = {},
+): { success: boolean; hash?: string; code?: string; committedPaths?: string[]; error?: string } {
   try {
-    const pin = trustedGitArgs(workspace);
-    const gitEnv = pathspecEnv();
-    // Exclusions in `git add` do not remove paths that were already staged.
-    // Restore only the internal state entries in the index, leaving their working
-    // tree contents untouched, before staging the user's workspace changes.
-    const head = spawnSync("git", [...pin, "rev-parse", "--verify", "--quiet", "HEAD"], {
-      cwd: workspace,
-      env: gitEnv,
-      stdio: "ignore",
-    });
-    if (head.error) throw head.error;
-    if (head.status === 0) {
-      execFileSync("git", [...pin, "reset", "--quiet", "HEAD", "--", ...NEXUS_STATE], {
-        cwd: workspace,
-        env: gitEnv,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-    } else {
-      // A newly initialized repository has no HEAD tree to reset to. Confirm that
-      // HEAD is a symbolic ref whose branch does not yet exist before treating it
-      // as unborn; a broken or detached HEAD must still fail closed.
-      const headRef = spawnSync("git", [...pin, "symbolic-ref", "-q", "HEAD"], {
-        cwd: workspace,
-        env: gitEnv,
-        encoding: "utf-8",
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      if (headRef.error) throw headRef.error;
-      if (headRef.status !== 0 || !headRef.stdout.trim()) {
-        throw new Error("Cannot resolve repository HEAD before excluding Nexus state");
+    return withGitMutationGuard(workspace, () => {
+      const pin = trustedGitArgs(workspace);
+      const gitEnv = pathspecEnv();
+
+      // Drift check against expected HEAD / branch / index fingerprint (V132-12)
+      if (
+        options.expectedHead !== undefined ||
+        options.expectedBranch !== undefined ||
+        options.expectedIndexSha256 !== undefined
+      ) {
+        const current = captureGitStateFingerprint(workspace);
+        const drift = detectGitStateDrift(current, {
+          expectedHead: options.expectedHead,
+          expectedBranch: options.expectedBranch,
+          expectedIndexSha256: options.expectedIndexSha256,
+        });
+        if (drift.drifted) {
+          return { success: false, code: drift.code, error: drift.message };
+        }
       }
-      const branchRef = headRef.stdout.trim();
-      const branch = spawnSync("git", [...pin, "show-ref", "--verify", "--quiet", branchRef], {
+
+      // Exclusions in `git add` do not remove paths that were already staged.
+      // Restore only the internal state entries in the index, leaving their working
+      // tree contents untouched, before staging changes.
+      const head = spawnSync("git", [...pin, "rev-parse", "--verify", "--quiet", "HEAD"], {
         cwd: workspace,
         env: gitEnv,
         stdio: "ignore",
       });
-      if (branch.error) throw branch.error;
-      if (branch.status !== 1) {
-        throw new Error("Repository HEAD is not an unborn branch; refusing to alter the index");
+      if (head.error) throw head.error;
+      if (head.status === 0) {
+        execFileSync("git", [...pin, "reset", "--quiet", "HEAD", "--", ...NEXUS_STATE], {
+          cwd: workspace,
+          env: gitEnv,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+      } else {
+        const headRef = spawnSync("git", [...pin, "symbolic-ref", "-q", "HEAD"], {
+          cwd: workspace,
+          env: gitEnv,
+          encoding: "utf-8",
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        if (headRef.error) throw headRef.error;
+        if (headRef.status !== 0 || !headRef.stdout.trim()) {
+          throw new Error("Cannot resolve repository HEAD before excluding Nexus state");
+        }
+        const branchRef = headRef.stdout.trim();
+        const branch = spawnSync("git", [...pin, "show-ref", "--verify", "--quiet", branchRef], {
+          cwd: workspace,
+          env: gitEnv,
+          stdio: "ignore",
+        });
+        if (branch.error) throw branch.error;
+        if (branch.status !== 1) {
+          throw new Error("Repository HEAD is not an unborn branch; refusing to alter the index");
+        }
+        execFileSync("git", [...pin, "rm", "--cached", "-r", "-f", "--ignore-unmatch", "--", ...NEXUS_STATE], {
+          cwd: workspace,
+          env: gitEnv,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
       }
-      // There is no HEAD tree to restore from, so remove only staged .nexus paths
-      // from the index. --cached preserves their workspace contents.
-      execFileSync("git", [...pin, "rm", "--cached", "-r", "-f", "--ignore-unmatch", "--", ...NEXUS_STATE], {
+
+      if (Array.isArray(options.paths)) {
+        const owned = [...new Set(options.paths.map((p) => p.replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean))];
+        if (owned.length === 0) {
+          return { success: false, code: "NO_OWNED_PATHS", error: "No owned paths provided to commit." };
+        }
+        if (options.rejectUnownedStaged !== false) {
+          let stagedPaths: string[] = [];
+          try {
+            const stagedRaw = execFileSync("git", [...pin, "diff", "--cached", "--name-only"], {
+              cwd: workspace,
+              env: gitEnv,
+              encoding: "utf-8",
+              stdio: ["ignore", "pipe", "pipe"],
+            }).trim();
+            stagedPaths = stagedRaw ? stagedRaw.split("\n").map((s) => s.trim()).filter(Boolean) : [];
+          } catch {}
+          const ownedSet = new Set(owned);
+          const unownedStaged = stagedPaths.filter((p) => !ownedSet.has(p));
+          if (unownedStaged.length > 0) {
+            return {
+              success: false,
+              code: "CONFLICT_UNOWNED_STAGED",
+              error: `CONFLICT_UNOWNED_STAGED: Unrelated files are already staged in the Git index (${unownedStaged.join(", ")}). Unstage them or pass --all explicitly so Nexus does not sweep unowned changes into this commit.`,
+            };
+          }
+        }
+        execFileSync("git", [...pin, "add", "-A", "--", ...owned], {
+          cwd: workspace,
+          env: gitEnv,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        execFileSync("git", [...pin, "commit", "-m", message, "--", ...owned], {
+          cwd: workspace,
+          encoding: "utf-8",
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        const hash = execFileSync("git", [...pin, "rev-parse", "--short", "HEAD"], {
+          cwd: workspace,
+          encoding: "utf-8",
+          stdio: ["pipe", "pipe", "ignore"],
+        }).trim();
+        return { success: true, hash, committedPaths: owned };
+      }
+
+      // Full-workspace commit (explicitly requested or legacy direct caller).
+      // Internal Nexus state must never enter an automated workspace commit.
+      execFileSync("git", [...pin, "add", "-A", "--", ...NEXUS_STATE_EXCLUDED], {
         cwd: workspace,
         env: gitEnv,
         stdio: ["pipe", "pipe", "pipe"],
       });
-    }
-    // Internal Nexus state must never enter an automated workspace commit, even if a user's
-    // .git/info/exclude contains a malformed rule or a later negation that exposes .nexus/.
-    // Same exclusion set as workspaceStatus(): what the dirty count leaves out is never staged.
-    execFileSync("git", [...pin, "add", "-A", "--", ...NEXUS_STATE_EXCLUDED], {
-      cwd: workspace,
-      env: gitEnv,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    execFileSync("git", [...pin, "commit", "-m", message], {
-      cwd: workspace,
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const hash = execFileSync("git", [...pin, "rev-parse", "--short", "HEAD"], {
-      cwd: workspace,
-      encoding: "utf-8",
-      stdio: ["pipe", "pipe", "ignore"],
-    }).trim();
-    return { success: true, hash };
+      execFileSync("git", [...pin, "commit", "-m", message], {
+        cwd: workspace,
+        encoding: "utf-8",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      const hash = execFileSync("git", [...pin, "rev-parse", "--short", "HEAD"], {
+        cwd: workspace,
+        encoding: "utf-8",
+        stdio: ["pipe", "pipe", "ignore"],
+      }).trim();
+      return { success: true, hash };
+    }, { locksDir: options.locksDir });
   } catch (err: any) {
-    return { success: false, error: err.message };
+    return {
+      success: false,
+      ...(err?.code ? { code: String(err.code) } : {}),
+      error: err.stderr || err.message,
+    };
   }
 }

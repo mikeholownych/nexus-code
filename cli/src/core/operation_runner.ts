@@ -32,7 +32,7 @@ import { STALE_PAUSE_PREFIX, clearDriver, liveForeignDriver, stampDriver, staleD
 import type { BoundaryRules } from "./boundary_rules.js";
 import { MAX_CONCURRENT_UNITS, MAX_OPERATION_ACTIVE_MS } from "./operation_schema.js";
 import { SharedResourceAdmission, type ExecutionResourceVector, type ResourceSlotLease } from "./shared_resource_admission.js";
-import { collectOperationUsage } from "./operation_usage.js";
+import { collectOperationUsage, operationTaskWorkspace } from "./operation_usage.js";
 import { createQualityChangeRecord, evaluateQualityGate, requiredQualityChecks } from "./quality_gate.js";
 import { operationVerificationApplies, operationVerificationDefinitionDigest } from "./operation_verification.js";
 import { ROLE_PROFILES, qualityReviewerRoleName, roleRequirements, type QualityReviewerRoleName } from "./roles.js";
@@ -972,7 +972,8 @@ export class OperationRunner {
     if (!store || !workspace) {
       return this.state.units.some((unit) => Boolean(unit.agentTaskId) || unit.runs > 0) ? undefined : 0;
     }
-    const usage = collectOperationUsage(this.state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats);
+    const usage = collectOperationUsage(this.state, (taskId, unitId) =>
+      store.manager.loadTokenStats(taskId, operationTaskWorkspace(this.state, unitId, workspace)));
     return usage.tokenAccountingComplete ? usage.totalTokens : undefined;
   }
 
@@ -2089,26 +2090,32 @@ function blockStaleDriverRecovery(
   return state;
 }
 
+function reconcileExistingDriver(
+  state: DurableOperationState,
+  store: OperationStore,
+  resumeAfterDecision: boolean | undefined,
+  runnerOpts: Omit<DriveOptions, "store" | "signal" | "entry" | "prepare" | "resumeAfterDecision">,
+): DurableOperationState | undefined {
+  if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
+  refuseLiveForeignDriver(state);
+  pauseForStaleDriver(state);
+  // The first explicit resume after cancellation or a failed settlement only records an outstanding request as unknown.
+  // A subsequent resume is a separate operator action after this pause has been persisted and displayed.
+  if (pauseForPendingProviderRequests(state, store)) return state;
+  if (shouldBlockStalePause(state, resumeAfterDecision)) {
+    return blockStaleDriverRecovery(state, store, runnerOpts);
+  }
+  return undefined;
+}
+
 export async function driveOperation(state: DurableOperationState, opts: DriveOptions): Promise<DurableOperationState> {
   const { store, signal, entry, prepare, resumeAfterDecision, ...runnerOpts } = opts;
   const release = store.acquire(state.id);
   try {
-    if (entry === "new") {
-      if (store.has(state.id)) throw new OperationExistsError(state.id);
-    } else if (entry === "existing") {
-      state = store.load(state.id);
-    }
-    if (entry === "existing") {
-      if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
-      refuseLiveForeignDriver(state);
-      pauseForStaleDriver(state);
-      // The first explicit resume after cancellation or a failed settlement only records an outstanding request as unknown.
-      // A subsequent resume is a separate operator action after this pause has been persisted and displayed.
-      if (pauseForPendingProviderRequests(state, store)) return state;
-      if (shouldBlockStalePause(state, resumeAfterDecision)) {
-        return blockStaleDriverRecovery(state, store, runnerOpts);
-      }
-    }
+    if (entry === "new" && store.has(state.id)) throw new OperationExistsError(state.id);
+    if (entry === "existing") state = store.load(state.id);
+    const reconciled = entry === "existing" ? reconcileExistingDriver(state, store, resumeAfterDecision, runnerOpts) : undefined;
+    if (reconciled) return reconciled;
     prepare?.(state);
     if (hasStaleDriverPause(state)) {
       store.save(state);

@@ -1898,6 +1898,7 @@ export class LocalLlmClient {
       let res: Response;
       let data: any;
       let responseHeadersReceived = false;
+      let parsingSuccessfulJsonBody = false;
       let dispatchMarked = false;
       let requestFailure: InferenceError | undefined;
       try {
@@ -1931,11 +1932,15 @@ export class LocalLlmClient {
           const errText = await res.text();
           throw this.httpError(res.status, errText, requestId, res.headers);
         }
+        parsingSuccessfulJsonBody = true;
         data = await res.json();
+        parsingSuccessfulJsonBody = false;
       } catch (err: any) {
         watchdog?.done();
         if (err instanceof InferenceAdmissionPersistenceError) throw err;
-        requestFailure = classifyTransportError(err, signal, requestId, "connect");
+        requestFailure = parsingSuccessfulJsonBody && err?.name === "SyntaxError"
+          ? new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false })
+          : classifyTransportError(err, signal, requestId, "connect");
         throw requestFailure;
       } finally {
         watchdog?.done();

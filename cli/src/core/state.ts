@@ -22,6 +22,8 @@ import { AuthorityAdmissionEngine } from "./authority.js";
 import { WorktreeManager } from "../worktree.js";
 import { isManagedWorktreePath, isNamedWorktreePath, redactForPersistence, redactTaskStateForPersistence } from "./persistence_protection.js";
 import type { ObjectiveLedger } from "./objective.js";
+import { reconcileValidationStaleness } from "./task_contract.js";
+import { reconcileContextFreshness } from "./context_discovery.js";
 import { WorkspacePath } from "./workspace_path.js";
 import { writeFileDurably, writePrivateFile, appendLinesDurably, readArchiveLines, type ArchiveRead, ensurePrivateDir, fsyncDirectoryDurably } from "./durable_file.js";
 import { protectArchivedMessages } from "./persistence_protection.js";
@@ -711,6 +713,33 @@ export class DurableStateManager {
     return withStateStoreGuard(this.baseDir, () => this.loadTaskStateLocked(taskId, expectedWorkspace, workspacePaths));
   }
 
+  /**
+   * Read only the numeric usage summary from a durable task record. Operation
+   * rollups may reference tasks saved from an isolated unit worktree, so they
+   * must not load the workspace-bound conversation using the operation's root
+   * workspace identity. This deliberately exposes no workspace, message, or
+   * prompt content; schema and task identity checks still apply.
+   */
+  public loadTokenStats(taskId: string, expectedWorkspace: string): { total: number; requests?: number; reportedRequests?: number } | undefined {
+    return withStateStoreGuard(this.baseDir, () => {
+      const record = this.readStoredRecord(taskId)!;
+      const state = this.migrateIfLegacy(record.parsed, taskId);
+      if (state.taskId !== taskId && state.sessionId !== taskId) {
+        throw new TaskIdentityMismatchError(taskId, state.taskId);
+      }
+      const expected = path.resolve(expectedWorkspace);
+      const actual = path.resolve(state.workspacePath);
+      if (expected !== actual) throw new WorkspaceIdentityMismatchError(expected, actual);
+      const stats = state.tokenStats;
+      if (!stats || typeof stats !== "object" || Array.isArray(stats)) return undefined;
+      return {
+        total: stats.total,
+        ...(stats.requests !== undefined ? { requests: stats.requests } : {}),
+        ...(stats.reportedRequests !== undefined ? { reportedRequests: stats.reportedRequests } : {}),
+      };
+    });
+  }
+
   private loadTaskStateLocked(taskId: string, expectedWorkspace: string | undefined, workspacePaths: WorkspacePath[], protectOnLoad = true): DurableTaskState {
     const record = this.readStoredRecord(taskId)!;
     // Schema version check (fails closed on unsupported future versions) is performed before reading any messages.
@@ -1129,6 +1158,35 @@ export class DurableStateManager {
           candidateStatus = "missing_workspace";
           diagnostics.push(`Failed to compute candidate identity on disk: ${err.message}`);
         }
+      }
+    }
+
+    // 4b. Reconcile durable objective validation checks & verified criteria against live disk state (V132-13).
+    // Offline or concurrent external edits must invalidate stale passing checks and demote verified criteria.
+    if (shouldRevalidate && state.objective && effectiveWs && fs.existsSync(effectiveWs)) {
+      try {
+        const tracker = options.candidateTracker || new CandidateTracker();
+        const reconciled = reconcileValidationStaleness(state.objective, effectiveWs, { tracker });
+        if (reconciled.invalidatedCheckIds.length > 0) {
+          invalidatedReceiptCount += reconciled.invalidatedCheckIds.length;
+          diagnostics.push(
+            `Invalidated ${reconciled.invalidatedCheckIds.length} stale validation check(s) after offline workspace change: ${reconciled.invalidatedCheckIds.join(", ")}.`,
+          );
+        }
+        if (reconciled.demotedCriteria.length > 0) {
+          diagnostics.push(
+            `Demoted ${reconciled.demotedCriteria.length} verified acceptance criterion/criteria after offline workspace change: ${reconciled.demotedCriteria.join(", ")}.`,
+          );
+        }
+        // V132-14: reconcile persisted task context evidence freshness against live files, branch, and workspace identity.
+        const ctxReconciled = reconcileContextFreshness(state.objective, effectiveWs);
+        if (ctxReconciled.invalidatedIds.length > 0) {
+          diagnostics.push(
+            `Marked ${ctxReconciled.invalidatedIds.length} repository context evidence item(s) stale after offline/branch change: ${ctxReconciled.invalidatedIds.slice(0, 8).join(", ")}.`,
+          );
+        }
+      } catch (err: any) {
+        diagnostics.push(`Could not reconcile objective validation staleness on disk: ${err?.message ?? String(err)}`);
       }
     }
 

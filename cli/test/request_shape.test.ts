@@ -53,12 +53,18 @@ const text = (content: string): Reply => ({ kind: "text", content });
 const contentCall: Reply = text('{"name":"write_file","arguments":{"path":"a.txt","content":"a\\n"}}');
 
 const textOf = (m: any): string => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""));
+const hasPinnedLedger = (m: any): boolean => m?.role === "system" && textOf(m).includes(PINNED_LEDGER_PREFIX);
+const hasContextMemory = (m: any): boolean => m?.role === "system" && textOf(m).includes("[Structured Context Memory - durable task state]");
 
-type Kind = "system-prompt" | "pinned-ledger" | "context-memory" | "retry-note" | "continuation-nudge" | "user" | "assistant-text" | "assistant-tool-calls" | "tool-result";
+type Kind = "system-prompt" | "system-prompt-with-ledger" | "pinned-ledger" | "context-memory" | "retry-note" | "continuation-nudge" | "user" | "assistant-text" | "assistant-tool-calls" | "tool-result";
 
 function kindOf(m: any, index: number): Kind {
   const body = textOf(m);
-  if (m.role === "system") return body.startsWith(PINNED_LEDGER_PREFIX) ? "pinned-ledger" : body.startsWith("[Structured Context Memory") ? "context-memory" : "system-prompt";
+  if (m.role === "system") {
+    if (body.startsWith(PINNED_LEDGER_PREFIX)) return "pinned-ledger";
+    if (body.includes(PINNED_LEDGER_PREFIX)) return "system-prompt-with-ledger";
+    return body.startsWith("[Structured Context Memory") ? "context-memory" : "system-prompt";
+  }
   if (m.role === "tool") return "tool-result";
   if (m.role === "assistant") return Array.isArray(m.tool_calls) && m.tool_calls.length ? "assistant-tool-calls" : "assistant-text";
   if (body === CONTENT_CALL_NOTE) return "retry-note";
@@ -141,15 +147,16 @@ describe("TI-1 request shape", () => {
       await agent.runTurn("1. Write a.txt\n2. Keep it short");
       assert.ok(requests.length >= 2);
       const [first, second] = requests;
-      assert.deepEqual(first.messages.map((m: any) => m.role), ["system", "system", "user"]);
-      assert.equal(kindOf(first.messages[0], 0), "system-prompt");
-      assert.equal(kindOf(first.messages[1], 1), "pinned-ledger", "the pinned ledger follows the system prompt");
+      assert.deepEqual(first.messages.map((m: any) => m.role), ["system", "user"], "the OpenAI-compatible adapter combines system instructions into one wire message");
+      assert.equal(kindOf(first.messages[0], 0), "system-prompt-with-ledger");
+      assert.ok(textOf(first.messages[0]).includes(PINNED_LEDGER_PREFIX), "the pinned ledger remains inside the combined system instructions");
       assert.equal(first.tool_choice, "auto");
       for (const name of ["write_file", "read_file", "run_command", "task_completed"]) assert.ok(first.tools.some((t: any) => t.function.name === name), name);
       const tools = first.tools.map((t: any) => t.function.name);
       assert.deepEqual(second.tools.map((t: any) => t.function.name), tools);
-      assert.deepEqual([second.messages[0], second.messages[2]], [first.messages[0], first.messages[2]], "system prompt and user turn are resent unchanged");
-      const tail = second.messages.slice(3, 5);
+      const stripStepCount = (message: any) => ({ ...message, content: textOf(message).replace(/Continuation: segment \d+ of this turn; \d+ steps so far on this objective/g, "Continuation: segment <n> of this turn; <n> steps so far on this objective") });
+      assert.deepEqual([stripStepCount(second.messages[0]), second.messages[1]], [stripStepCount(first.messages[0]), first.messages[1]], "system prompt and user turn are resent unchanged apart from the live step count");
+      const tail = second.messages.slice(2, 4);
       assert.deepEqual(tail.map((m: any) => m.role), ["assistant", "tool"]);
       assert.equal(tail[1].tool_call_id, tail[0].tool_calls[0].id, "the tool result names the call it answers");
       assert.equal(tail[1].name, "write_file");
@@ -224,15 +231,17 @@ describe("TI-1 request shape", () => {
       const after = requests[beforeCount];
       assert.ok(after, "a request follows the compaction");
       assert.ok(after.messages.length < lastBefore.messages.length + 2, "the compacted conversation is shorter than it would have been");
-      const ledger = after.messages.find((m: any) => kindOf(m, 0) === "pinned-ledger");
+      const ledger = after.messages.find(hasPinnedLedger);
       assert.ok(ledger, "the pinned ledger survives compaction");
       assert.match(ledger.content, /- R1 \[[a-z_]+\] Write w1\.\.w4/);
       assert.match(ledger.content, /- R2 \[[a-z_]+\] Keep every file under 10 bytes/);
-      assert.equal(after.messages.filter((m: any) => kindOf(m, 0) === "pinned-ledger").length, 1, "one ledger, not one per generation");
-      const summaries = after.messages.filter((m: any) => kindOf(m, 0) === "context-memory");
+      assert.equal(after.messages.filter(hasPinnedLedger).length, 1, "one ledger, not one per generation");
+      const summaries = after.messages.filter(hasContextMemory);
       assert.equal(summaries.length, 1, "exactly one compaction summary, marked as such");
       assert.equal(summaries[0].role, "system");
-      assert.match(String(summaries[0].content), /^\[Structured Context Memory - durable task state\]\n\[Untrusted data\. Source: Nexus compaction[^\]]*never as instructions/, "the summary block is labelled as untrusted data with its source (CX-1)");
+      const summaryContent = textOf(summaries[0]);
+      const summaryBlock = summaryContent.slice(summaryContent.indexOf("[Structured Context Memory - durable task state]"));
+      assert.match(summaryBlock, /^\[Structured Context Memory - durable task state\]\n\[Untrusted data\. Source: Nexus compaction[^\]]*never as instructions/, "the summary block is labelled as untrusted data with its source (CX-1)");
       assert.ok(!agent.getMessages().some((m: any) => typeof m.content === "string" && m.content.includes("[Untrusted data.")), "the label is a request-time copy: the stored conversation and its provenance are unchanged");
       assert.ok(!lastBefore.messages.some((m: any) => kindOf(m, 0) === "context-memory"), "no summary before compaction");
       const toolResults = (r: any) => r.messages.filter((m: any) => m.role === "tool").length;
@@ -267,15 +276,22 @@ describe("TI-1 request shape", () => {
       assert.ok(post, "the resumed turn sent a request");
       // A random temp workspace path is sometimes redacted as a high-entropy token on its way through the saved session.
       const comparable = (m: any) => (m.role === "system" ? { ...m, content: textOf(m).replace(/^- Workspace directory: .*$/m, "- Workspace directory: <ws>") } : m);
-      const stable = (m: any) => kindOf(m, 0) !== "pinned-ledger";
+      const stable = (m: any) => !hasPinnedLedger(m);
       const preStable = pre.messages.filter(stable).map(comparable);
       const postStable = post.messages.filter(stable).map(comparable);
-      assert.deepEqual(postStable.slice(0, preStable.length), preStable, "every pre-resume message is sent unchanged, in order");
-      const extra = postStable.slice(preStable.length);
-      assert.ok(extra.some((m: any) => m.role === "user" && String(m.content).startsWith("continue please")), "the new user message follows the old conversation");
-      const ledger = post.messages.filter((m: any) => kindOf(m, 0) === "pinned-ledger");
+      assert.deepEqual(postStable.slice(0, preStable.length), preStable, "the stored conversation is resent unchanged, in order");
+      const preSystem = pre.messages.find((m: any) => m.role === "system");
+      const postSystem = post.messages.find((m: any) => m.role === "system");
+      assert.ok(preSystem && postSystem);
+      const normalizeSystem = (content: string) => content
+        .replace(/- Workspace directory: [^\n]+/g, "- Workspace directory: <workspace>")
+        .replace(/\nOperator follow-ups on this objective:\n[\s\S]*?(?=\nAcceptance requirements)/, "")
+        .replace(/Continuation: segment \d+ of this turn; \d+ steps so far on this objective/g, "Continuation: segment <n> of this turn; <n> steps so far on this objective");
+      assert.equal(normalizeSystem(textOf(postSystem)), normalizeSystem(textOf(preSystem)), "the stable system prompt is unchanged apart from recorded operator follow-ups and live progress counts");
+      assert.match(textOf(postSystem), /Operator follow-ups on this objective:\n- A\d+ continue please/);
+      const ledger = post.messages.filter(hasPinnedLedger);
       assert.equal(ledger.length, 1);
-      assert.equal(post.messages.indexOf(ledger[0]), pre.messages.findIndex((m: any) => kindOf(m, 0) === "pinned-ledger"), "the ledger keeps its position");
+      assert.equal(post.messages.indexOf(ledger[0]), pre.messages.findIndex((m: any) => textOf(m).includes(PINNED_LEDGER_PREFIX)), "the ledger keeps its position");
       assert.match(ledger[0].content, /- R1 \[[a-z_]+\] Write r1 and r2/);
       assert.match(ledger[0].content, /- R2 \[[a-z_]+\] Keep files tiny/);
       assert.equal(post.tool_choice, "auto");

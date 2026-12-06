@@ -140,7 +140,7 @@ describe("WP-01: ExecutionSpine & Invocation Pipeline (INC-02)", () => {
     });
 
     const receipt = await spine.execute(
-      { toolName: "manage_knowledge", args: { action: "set", key: "k", value: "v" } },
+      { toolName: "manage_knowledge", args: { action: "delete", key: "k" } },
       { ...dummyContext, dryRun: true },
     );
 

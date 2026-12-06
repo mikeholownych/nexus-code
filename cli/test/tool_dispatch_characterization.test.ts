@@ -26,6 +26,7 @@ import type { AutonomousAgent } from "../src/agent.js";
 import { changesWorkspace } from "../src/core/capabilities.js";
 import { createLedger } from "../src/core/objective.js";
 import { TOOL_GROUPS } from "../src/core/tool_groups.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import {
   MCP_TOOL, PLUGIN_TOOL, RECORDING, addExtensions, dispatch, golden, goldenSections, instrument, makeAgent, makeWorld, routeProbe, sampleArgs, startFakeMcp,
   type AgentSpec, type Operator, type Outcome, type World,
@@ -182,6 +183,7 @@ describe("tool routing and dispatch decisions (MT-2 characterization)", () => {
       "confirm",
       "plugin.notifyToolCall", "journal.start", "baseline.capture",
       "spine.contextAdmission", "spine.authorityAdmission", "spine.resourceConfinement", "spine.egressQuarantine", "spine.processLifecycle:start",
+      "plugin.pipeline",
       run,
       "spine.processLifecycle:exit", "spine.candidateMutation", "spine.evidenceEmission",
       "journal.end", "plugin.notifyToolResult", "audit.log", "flight.toolResult:ok", ...(tail ? [tail] : []), "ui.printToolResult", "observer.toolEnd:ok",
@@ -193,14 +195,22 @@ describe("tool routing and dispatch decisions (MT-2 characterization)", () => {
   });
 
   test("every offered tool has a route and every route belongs to an offered tool", async () => {
-    // Offered: the union over the postures that change the list (a main agent with everything on, with and without
-    // every group, since enable_tools is withdrawn once all groups are on).
+    // Offered: the union over the postures that change the list (including trusted workspace + active CDP
+    // so lsp_* and interactive browser_* are exercised in their valid posture).
+    setWorkspaceTrusted(world.repo, true);
     const agent = await fullAgent({ mode: "auto", fullAccess: true });
+    (agent as any).browser.attachCdpBackend({
+      click: async () => ({ found: true, message: "ok" }),
+      type: async () => ({ found: true, message: "ok" }),
+      captureScreenshot: async () => ({ png: Buffer.alloc(0) }),
+      getConsoleLogs: () => [],
+    });
     const offered = new Set(agent.getEffectiveTools().map((tool) => tool.function.name));
     (agent as any).enabledToolGroups = new Set();
     for (const tool of agent.getEffectiveTools()) offered.add(tool.function.name);
     const registered = new Set(registeredNames(agent));
     agent.shutdown();
+    setWorkspaceTrusted(world.repo, false);
 
     assert.deepEqual([...offered].filter((name) => !registered.has(name)), [], "offered to the model but not registered (the spine would answer FAIL-001)");
     assert.deepEqual([...registered].filter((name) => !offered.has(name)), [], "registered but never offered in any configuration");

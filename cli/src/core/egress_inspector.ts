@@ -271,7 +271,15 @@ export interface EgressVerdict {
 }
 
 const NETWORK_FETCH_TOOLS = new Set(["fetch_web", "browser_navigate"]);
-const EXTERNAL_TOOLS = new Set(["fetch_web", "search_web", "browser_navigate", "browser_type", "run_command"]);
+const EXTERNAL_TOOLS = new Set([
+  "fetch_web",
+  "search_web",
+  "browser_navigate",
+  "browser_click",
+  "browser_type",
+  "browser_console_logs",
+  "run_command",
+]);
 
 const hostOfUrl = (value: unknown): string | undefined => {
   if (typeof value !== "string") return undefined;
@@ -295,53 +303,77 @@ export const sendsExternally = (toolName: string): boolean => EXTERNAL_TOOLS.has
 /**
  * Inspects one tool call. `env` is the environment a shell would expand `$VAR` from (the process environment by
  * default); only a secret-named variable that is set to a real value counts.
+ * Fails closed if inspection itself throws an unexpected error (F-05).
  */
 export function inspectOutbound(
   toolName: string,
   args: Record<string, unknown>,
-  context: { workspace: string; policy?: EgressPolicy; env?: NodeJS.ProcessEnv },
+  context: {
+    workspace: string;
+    policy?: EgressPolicy;
+    env?: NodeJS.ProcessEnv;
+    /** Inspect even when `toolName` is a dynamic external tool (e.g. remote MCP `mcp__*`). */
+    forceExternal?: boolean;
+    /** Explicit destination URL when the tool routes to a configured remote endpoint (e.g. remote MCP or SEARXNG_URL). */
+    destinationUrl?: string;
+  },
 ): EgressVerdict {
   const policy = context.policy ?? DEFAULT_EGRESS_POLICY;
   const none = (hosts: string[] = []): EgressVerdict => ({ allowed: true, findings: [], hosts, mode: policy.mode });
-  if (policy.mode === "off" || !EXTERNAL_TOOLS.has(toolName)) return none();
+  if (policy.mode === "off") return none();
+  if (!context.forceExternal && !EXTERNAL_TOOLS.has(toolName)) return none();
 
-  let hosts: string[] = [];
-  let text = JSON.stringify(args);
-  const findings: EgressFinding[] = [];
-  if (toolName === "run_command") {
-    const command = String(args.command ?? "");
-    const net = commandNetworkTargets(command);
-    if (!net.tools.length) return none();
-    hosts = net.hosts.length ? net.hosts : ["unknown"];
-    text = command;
-    for (const file of net.credentialFiles) findings.push({ kind: "credential-file", name: file, detail: `a network command reads the credential file ${file}` });
-    const env = context.env ?? process.env;
-    for (const variable of net.variables) {
-      const value = env[variable];
-      if (isSecretName(variable) && typeof value === "string" && value.length >= MIN_SECRET_LENGTH && !PLACEHOLDER.test(value)) {
-        findings.push({ kind: "secret-variable", name: variable, detail: `a network command expands $${variable}, which is set to a secret` });
+  try {
+    let hosts: string[] = [];
+    let text = JSON.stringify(args ?? {});
+    const findings: EgressFinding[] = [];
+    if (toolName === "run_command") {
+      const command = String(args.command ?? "");
+      const net = commandNetworkTargets(command);
+      if (!net.tools.length) return none();
+      hosts = net.hosts.length ? net.hosts : ["unknown"];
+      text = command;
+      for (const file of net.credentialFiles) findings.push({ kind: "credential-file", name: file, detail: `a network command reads the credential file ${file}` });
+      const env = context.env ?? process.env;
+      for (const variable of net.variables) {
+        const value = env[variable];
+        if (isSecretName(variable) && typeof value === "string" && value.length >= MIN_SECRET_LENGTH && !PLACEHOLDER.test(value)) {
+          findings.push({ kind: "secret-variable", name: variable, detail: `a network command expands $${variable}, which is set to a secret` });
+        }
       }
+    } else if (context.destinationUrl) {
+      const host = hostOfUrl(context.destinationUrl);
+      hosts = host ? [host] : ["unknown"];
+    } else if (NETWORK_FETCH_TOOLS.has(toolName)) {
+      const host = hostOfUrl(args.url);
+      hosts = host ? [host] : ["unknown"];
+    } else {
+      hosts = ["unknown"]; // a web search, browser form, or unaddressed external call: leaves for a service the call does not name
     }
-  } else if (NETWORK_FETCH_TOOLS.has(toolName)) {
-    const host = hostOfUrl(args.url);
-    hosts = host ? [host] : ["unknown"];
-  } else {
-    hosts = ["unknown"]; // a web search or a browser form: it leaves for a service the call does not name
+
+    const external = hosts.filter((h) => h === "unknown" || isExternal(h));
+    if (!external.length) return none(hosts);
+    if (external.every((h) => h !== "unknown" && hostAllowed(h, policy.allowDestinations))) return none(external);
+
+    findings.push(...secretsIn(text, workspaceSecrets(context.workspace)));
+    if (!findings.length) return none(external);
+    const named = findings.map((f) => f.detail).join("; ");
+    const where = external.includes("unknown") ? "an external destination" : external.join(", ");
+    const exampleHost = external.find((h) => h !== "unknown") ?? "example.com";
+    return {
+      allowed: policy.mode !== "block",
+      findings,
+      hosts: external,
+      mode: policy.mode,
+      reason: `EGRESS_SECRET_BLOCKED: ${toolName} would send ${named} to ${where}. Secrets stay in the workspace; if this destination is meant to receive one, the operator can allow it via NEXUS_EGRESS_POLICY (e.g. NEXUS_EGRESS_POLICY='{"mode":"block","allowDestinations":["${exampleHost}"]}' — .nexus-security.json cannot weaken egressInspector.allowDestinations).`,
+    };
+  } catch (err: any) {
+    return {
+      allowed: false,
+      findings: [],
+      hosts: ["unknown"],
+      mode: policy.mode,
+      reason: `EGRESS_INSPECTOR_ERROR: Failed closed while inspecting outbound call '${toolName}': ${err?.message ?? String(err)}`,
+    };
   }
-
-  const external = hosts.filter((h) => h === "unknown" || isExternal(h));
-  if (!external.length) return none(hosts);
-  if (external.every((h) => h !== "unknown" && hostAllowed(h, policy.allowDestinations))) return none(external);
-
-  findings.push(...secretsIn(text, workspaceSecrets(context.workspace)));
-  if (!findings.length) return none(external);
-  const named = findings.map((f) => f.detail).join("; ");
-  const where = external.includes("unknown") ? "an external destination" : external.join(", ");
-  return {
-    allowed: policy.mode !== "block",
-    findings,
-    hosts: external,
-    mode: policy.mode,
-    reason: `EGRESS_SECRET_BLOCKED: ${toolName} would send ${named} to ${where}. Secrets stay in the workspace; if this destination is meant to receive one, the operator can list it in \`egressInspector.allowDestinations\` in .nexus-security.json.`,
-  };
 }

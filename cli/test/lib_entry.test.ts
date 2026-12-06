@@ -136,12 +136,12 @@ test("runtime and type exports match the ledger's newest entry, and the version 
   assert.equal(CLIENT_PROTOCOL_VERSION, PROTOCOL_VERSION, "the client writes the sidecar's protocol version");
 });
 
-test("package.json: the lib is the only export, with types, and the CLI binary is unchanged", () => {
+test("package.json: the lib is the only export, with types, and the CLI uses the CA-aware launcher", () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(CLI_DIR, "package.json"), "utf8"));
   assert.deepEqual(pkg.exports, { ".": { types: "./dist/types/lib.d.ts", import: "./dist/lib.js" }, "./package.json": "./package.json" });
   assert.equal(pkg.main, "dist/lib.js");
   assert.equal(pkg.types, "dist/types/lib.d.ts");
-  assert.deepEqual(pkg.bin, { nexus: "./dist/index.js", harness: "./dist/index.js" });
+  assert.deepEqual(pkg.bin, { nexus: "./bin/nexus.js", harness: "./bin/nexus.js" });
   assert.equal(pkg.name, "@nexus-code-ai/nexus-code");
   assert.equal(pkg.private, false, "the scoped package is intentionally publishable");
   // The package's prepublish hook builds the public library artifacts.

@@ -7,6 +7,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use serde::Deserialize;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -80,11 +81,21 @@ pub struct FilePatch {
 
 impl FilePatch {
     fn new(status: Status) -> Self {
-        FilePatch { old_path: None, new_path: None, status, notes: Vec::new(), hunks: Vec::new(), saw_old_header: false }
+        FilePatch {
+            old_path: None,
+            new_path: None,
+            status,
+            notes: Vec::new(),
+            hunks: Vec::new(),
+            saw_old_header: false,
+        }
     }
 
     pub fn path(&self) -> &str {
-        self.new_path.as_deref().or(self.old_path.as_deref()).unwrap_or("(unnamed)")
+        self.new_path
+            .as_deref()
+            .or(self.old_path.as_deref())
+            .unwrap_or("(unnamed)")
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -138,7 +149,14 @@ fn hunk_header(line: &str) -> Option<Hunk> {
     };
     let (old_start, old_count) = range(old)?;
     let (new_start, new_count) = range(new)?;
-    Some(Hunk { old_start, old_count, new_start, new_count, section: section.trim().to_string(), lines: Vec::new() })
+    Some(Hunk {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+        section: section.trim().to_string(),
+        lines: Vec::new(),
+    })
 }
 
 /// Parses a unified diff (git's or the sidecar's). Hunk bodies are read by their counts, so a removed line whose
@@ -188,14 +206,24 @@ pub fn parse(text: &str) -> Patch {
                     next.1 += 1;
                     owed.1 = owed.1.saturating_sub(1);
                 }
-                hunk.lines.push(DLine { kind, old, new, text: body.to_string(), no_eol: false });
+                hunk.lines.push(DLine {
+                    kind,
+                    old,
+                    new,
+                    text: body.to_string(),
+                    no_eol: false,
+                });
                 continue;
             }
             owed = (0, 0);
         }
         if line.starts_with('\\') {
             // The marker after a hunk's last line, once its counts are satisfied.
-            if let Some(last) = current.as_mut().and_then(|f| f.hunks.last_mut()).and_then(|h| h.lines.last_mut()) {
+            if let Some(last) = current
+                .as_mut()
+                .and_then(|f| f.hunks.last_mut())
+                .and_then(|h| h.lines.last_mut())
+            {
                 last.no_eol = true;
             }
             continue;
@@ -209,7 +237,10 @@ pub fn parse(text: &str) -> Patch {
             }
             current = Some(file);
         } else if let Some(rest) = line.strip_prefix("--- ") {
-            if current.as_ref().is_none_or(|f| f.saw_old_header || !f.hunks.is_empty()) {
+            if current
+                .as_ref()
+                .is_none_or(|f| f.saw_old_header || !f.hunks.is_empty())
+            {
                 patch.files.extend(current.take());
                 current = Some(FilePatch::new(Status::Modified));
             }
@@ -235,7 +266,10 @@ pub fn parse(text: &str) -> Patch {
                 if hunk.new_count == 0 {
                     next.1 = hunk.new_start + 1;
                 }
-                current.get_or_insert_with(|| FilePatch::new(Status::Modified)).hunks.push(hunk);
+                current
+                    .get_or_insert_with(|| FilePatch::new(Status::Modified))
+                    .hunks
+                    .push(hunk);
             }
         } else if let Some(file) = current.as_mut() {
             if line.starts_with("new file mode") {
@@ -413,7 +447,9 @@ pub fn visible_control(c: char) -> Option<String> {
     match code {
         0x00..=0x1f => char::from_u32(0x2400 + code).map(String::from),
         0x7f => Some("␡".to_string()),
-        0x80..=0x9f | 0x61c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069 => Some(format!("<U+{code:04X}>")),
+        0x80..=0x9f | 0x61c | 0x200e | 0x200f | 0x202a..=0x202e | 0x2066..=0x2069 => {
+            Some(format!("<U+{code:04X}>"))
+        }
         _ => None,
     }
 }
@@ -425,8 +461,27 @@ pub fn approval_visible_control(c: char) -> Option<String> {
     visible_control(c).or_else(|| {
         let code = c as u32;
         match code {
-            0xa0 | 0xad | 0x34f | 0x115f | 0x1160 | 0x1680 | 0x17b4..=0x17b5 | 0x180b..=0x180f | 0x2000..=0x200d | 0x2028..=0x202f | 0x205f..=0x206f | 0x2800 | 0x3000
-            | 0x3164 | 0xfe00..=0xfe0f | 0xfeff | 0xffa0 | 0xfff0..=0xfffb | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0000..=0xe0fff => Some(format!("<U+{code:04X}>")),
+            0xa0
+            | 0xad
+            | 0x34f
+            | 0x115f
+            | 0x1160
+            | 0x1680
+            | 0x17b4..=0x17b5
+            | 0x180b..=0x180f
+            | 0x2000..=0x200d
+            | 0x2028..=0x202f
+            | 0x205f..=0x206f
+            | 0x2800
+            | 0x3000
+            | 0x3164
+            | 0xfe00..=0xfe0f
+            | 0xfeff
+            | 0xffa0
+            | 0xfff0..=0xfffb
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+            | 0xe0000..=0xe0fff => Some(format!("<U+{code:04X}>")),
             _ => None,
         }
     })
@@ -434,7 +489,9 @@ pub fn approval_visible_control(c: char) -> Option<String> {
 
 /// `safe_text` for approval rows, with the wider `approval_visible_control` set.
 pub fn approval_safe_text(text: &str) -> String {
-    text.chars().map(|c| approval_visible_control(c).unwrap_or_else(|| c.to_string())).collect()
+    text.chars()
+        .map(|c| approval_visible_control(c).unwrap_or_else(|| c.to_string()))
+        .collect()
 }
 
 /// Text safe to draw: every control character replaced by its visible stand-in (tabs and newlines included).
@@ -450,7 +507,9 @@ pub fn safe_text(text: &str) -> String {
 }
 
 fn cells(text: &str, lang: Option<&Lang>) -> Vec<Cell> {
-    let tokens = lang.map(|lang| highlight::highlight(lang, text)).unwrap_or_default();
+    let tokens = lang
+        .map(|lang| highlight::highlight(lang, text))
+        .unwrap_or_default();
     let mut token_at = tokens.iter().peekable();
     let mut out: Vec<Cell> = Vec::new();
     let mut col = 0;
@@ -462,7 +521,11 @@ fn cells(text: &str, lang: Option<&Lang>) -> Vec<Cell> {
         if grapheme == "\t" {
             let spaces = TAB - col % TAB;
             for _ in 0..spaces {
-                out.push(Cell { text: " ".into(), width: 1, token: Some(token) });
+                out.push(Cell {
+                    text: " ".into(),
+                    width: 1,
+                    token: Some(token),
+                });
             }
             col += spaces;
             continue;
@@ -472,7 +535,11 @@ fn cells(text: &str, lang: Option<&Lang>) -> Vec<Cell> {
                 let shown = visible_control(c).unwrap_or_else(|| c.to_string());
                 for piece in shown.chars() {
                     let width = UnicodeWidthStr::width(piece.to_string().as_str()).max(1);
-                    out.push(Cell { text: piece.to_string(), width, token: Some(token) });
+                    out.push(Cell {
+                        text: piece.to_string(),
+                        width,
+                        token: Some(token),
+                    });
                     col += width;
                 }
             }
@@ -482,11 +549,19 @@ fn cells(text: &str, lang: Option<&Lang>) -> Vec<Cell> {
         if width == 0 {
             match out.last_mut() {
                 Some(previous) => previous.text.push_str(grapheme),
-                None => out.push(Cell { text: grapheme.to_string(), width: 0, token: Some(token) }),
+                None => out.push(Cell {
+                    text: grapheme.to_string(),
+                    width: 0,
+                    token: Some(token),
+                }),
             }
             continue;
         }
-        out.push(Cell { text: grapheme.to_string(), width, token: Some(token) });
+        out.push(Cell {
+            text: grapheme.to_string(),
+            width,
+            token: Some(token),
+        });
         col += width;
     }
     out
@@ -498,7 +573,11 @@ pub fn content_width(text: &str) -> usize {
 }
 
 fn spaces(n: usize) -> Cell {
-    Cell { text: " ".repeat(n), width: n, token: Some(Token::Plain) }
+    Cell {
+        text: " ".repeat(n),
+        width: n,
+        token: Some(Token::Plain),
+    }
 }
 
 /// Splits content cells into rows of at most `width` columns. Wrapping breaks after a space when one falls in the
@@ -566,7 +645,11 @@ fn fit_rows(cells: Vec<Cell>, width: usize, fit: Fit) -> Vec<Vec<Cell>> {
                 if used < width - 1 {
                     row.push(spaces(width - 1 - used));
                 }
-                row.push(Cell { text: "›".into(), width: 1, token: None });
+                row.push(Cell {
+                    text: "›".into(),
+                    width: 1,
+                    token: None,
+                });
             }
             if left > 0 && total > 0 && width > 1 {
                 let mut removed = 0;
@@ -576,7 +659,14 @@ fn fit_rows(cells: Vec<Cell>, width: usize, fit: Fit) -> Vec<Vec<Cell>> {
                 if removed > 1 {
                     row.insert(0, spaces(removed - 1));
                 }
-                row.insert(0, Cell { text: "‹".into(), width: 1, token: None });
+                row.insert(
+                    0,
+                    Cell {
+                        text: "‹".into(),
+                        width: 1,
+                        token: None,
+                    },
+                );
             }
             vec![row]
         }
@@ -586,30 +676,48 @@ fn fit_rows(cells: Vec<Cell>, width: usize, fit: Fit) -> Vec<Vec<Cell>> {
 /// Content laid out for display outside a diff row (code blocks, command output): each row's spans (syntax colours
 /// when `lang` is given and the palette has them, else `fg`) on `bg`, and the columns it uses. Tabs expand to stops,
 /// control characters become visible stand-ins, wide characters are never split.
-pub fn content_rows(text: &str, lang: Option<&Lang>, width: usize, fit: Fit, pal: &Palette, fg: Color, bg: Option<Color>) -> Vec<(Vec<Span<'static>>, usize)> {
+pub fn content_rows(
+    text: &str,
+    lang: Option<&Lang>,
+    width: usize,
+    fit: Fit,
+    pal: &Palette,
+    fg: Color,
+    bg: Option<Color>,
+) -> Vec<(Vec<Span<'static>>, usize)> {
     let base = bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
-    fit_rows(cells(text, lang.filter(|_| pal.syntax.is_some())), width.max(1), fit)
-        .into_iter()
-        .map(|row| {
-            let used = row.iter().map(|c| c.width).sum();
-            let spans = row
-                .into_iter()
-                .map(|cell| {
-                    let color = match (cell.token, pal.syntax) {
-                        (None, _) => pal.meta,
-                        (Some(token), Some(syntax)) if lang.is_some() => syntax.color(token, fg),
-                        _ => fg,
-                    };
-                    Span::styled(cell.text, base.fg(color))
-                })
-                .collect();
-            (spans, used)
-        })
-        .collect()
+    fit_rows(
+        cells(text, lang.filter(|_| pal.syntax.is_some())),
+        width.max(1),
+        fit,
+    )
+    .into_iter()
+    .map(|row| {
+        let used = row.iter().map(|c| c.width).sum();
+        let spans = row
+            .into_iter()
+            .map(|cell| {
+                let color = match (cell.token, pal.syntax) {
+                    (None, _) => pal.meta,
+                    (Some(token), Some(syntax)) if lang.is_some() => syntax.color(token, fg),
+                    _ => fg,
+                };
+                Span::styled(cell.text, base.fg(color))
+            })
+            .collect();
+        (spans, used)
+    })
+    .collect()
 }
 
 /// The rows (one, or more when wrapping) that show one diff line, each exactly `geo.width` columns wide.
-pub fn line_rows(line: &DLine, geo: Geometry, fit: Fit, pal: &Palette, lang: Option<&Lang>) -> Vec<Line<'static>> {
+pub fn line_rows(
+    line: &DLine,
+    geo: Geometry,
+    fit: Fit,
+    pal: &Palette,
+    lang: Option<&Lang>,
+) -> Vec<Line<'static>> {
     let bg = match line.kind {
         Kind::Added => pal.add_bg,
         Kind::Removed => pal.del_bg,
@@ -628,8 +736,17 @@ pub fn line_rows(line: &DLine, geo: Geometry, fit: Fit, pal: &Palette, lang: Opt
         _ => pal.text,
     };
     let content = geo.content();
-    let rows = fit_rows(cells(&line.text, lang.filter(|_| pal.syntax.is_some())), content, fit);
-    let number = |n: Option<u32>| n.map_or_else(|| " ".repeat(geo.num_width), |n| format!("{n:>width$}", width = geo.num_width));
+    let rows = fit_rows(
+        cells(&line.text, lang.filter(|_| pal.syntax.is_some())),
+        content,
+        fit,
+    );
+    let number = |n: Option<u32>| {
+        n.map_or_else(
+            || " ".repeat(geo.num_width),
+            |n| format!("{n:>width$}", width = geo.num_width),
+        )
+    };
     let mut out = Vec::with_capacity(rows.len());
     for (index, row) in rows.into_iter().enumerate() {
         let first = index == 0;
@@ -639,15 +756,35 @@ pub fn line_rows(line: &DLine, geo: Geometry, fit: Fit, pal: &Palette, lang: Opt
             Span::styled(" ", base),
         ];
         if first {
-            spans.push(Span::styled(number(line.old), base.fg(if line.kind == Kind::Removed { number_color } else { pal.number })));
+            spans.push(Span::styled(
+                number(line.old),
+                base.fg(if line.kind == Kind::Removed {
+                    number_color
+                } else {
+                    pal.number
+                }),
+            ));
             spans.push(Span::styled(" ", base));
-            spans.push(Span::styled(number(line.new), base.fg(if line.kind == Kind::Added { number_color } else { pal.number })));
+            spans.push(Span::styled(
+                number(line.new),
+                base.fg(if line.kind == Kind::Added {
+                    number_color
+                } else {
+                    pal.number
+                }),
+            ));
             spans.push(Span::styled(" ", base));
-            spans.push(Span::styled(marker, base.fg(marker_color).add_modifier(Modifier::BOLD)));
+            spans.push(Span::styled(
+                marker,
+                base.fg(marker_color).add_modifier(Modifier::BOLD),
+            ));
         } else {
             // A continuation row: no numbers, the marker repeated faintly so the row still reads as +/−.
             spans.push(Span::styled(" ".repeat(2 * geo.num_width + 2), base));
-            spans.push(Span::styled(marker, base.fg(marker_color).add_modifier(Modifier::DIM)));
+            spans.push(Span::styled(
+                marker,
+                base.fg(marker_color).add_modifier(Modifier::DIM),
+            ));
         }
         spans.push(Span::styled(" ", base));
         let mut used = 0;
@@ -783,12 +920,22 @@ fn gap_text(previous: Option<&Hunk>, hunk: &Hunk, coordinates: bool) -> Option<S
     let mut text = match (previous, unchanged) {
         (None, 0) if !coordinates => return None,
         (None, 0) => String::new(),
-        (None, n) => format!("⋯ {n} unchanged line{} above", if n == 1 { "" } else { "s" }),
+        (None, n) => format!(
+            "⋯ {n} unchanged line{} above",
+            if n == 1 { "" } else { "s" }
+        ),
         (Some(_), n) => format!("⋯ {n} unchanged line{}", if n == 1 { "" } else { "s" }),
     };
     if coordinates {
-        let header = format!("@@ {MINUS}{},{} +{},{} @@", hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count);
-        text = if text.is_empty() { header } else { format!("{text} · {header}") };
+        let header = format!(
+            "@@ {MINUS}{},{} +{},{} @@",
+            hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+        );
+        text = if text.is_empty() {
+            header
+        } else {
+            format!("{text} · {header}")
+        };
         if !hunk.section.is_empty() {
             text.push(' ');
             text.push_str(&hunk.section);
@@ -820,7 +967,11 @@ pub fn fit_path(path: &str, width: usize) -> (String, String) {
         used += w;
         kept.insert(0, part);
     }
-    let dir = if kept.is_empty() { "…/".to_string() } else { format!("…/{}/", kept.join("/")) };
+    let dir = if kept.is_empty() {
+        "…/".to_string()
+    } else {
+        format!("…/{}/", kept.join("/"))
+    };
     (dir, base)
 }
 
@@ -834,13 +985,23 @@ pub fn verb(status: Status) -> &'static str {
 }
 
 /// `Edited dir/file.rs  +4 −2`: the spans of a file heading after `lead`, with the path fitted to `width`.
-pub fn heading_spans(lead: Vec<Span<'static>>, status: Status, path: &str, old_path: Option<&str>, counts: Option<(usize, usize)>, width: usize, pal: &Palette) -> Vec<Span<'static>> {
+pub fn heading_spans(
+    lead: Vec<Span<'static>>,
+    status: Status,
+    path: &str,
+    old_path: Option<&str>,
+    counts: Option<(usize, usize)>,
+    width: usize,
+    pal: &Palette,
+) -> Vec<Span<'static>> {
     let white = Style::default().fg(pal.text).add_modifier(Modifier::BOLD);
     let muted = Style::default().fg(pal.meta);
     let verb = verb(status);
     let lead_width: usize = lead.iter().map(Span::width).sum();
     let counts_text = counts.map(|(a, r)| format!("  +{a} {MINUS}{r}"));
-    let renamed = old_path.filter(|_| status == Status::Renamed).map(|old| format!("{} → ", safe_text(old)));
+    let renamed = old_path
+        .filter(|_| status == Status::Renamed)
+        .map(|old| format!("{} → ", safe_text(old)));
     let room = width
         .saturating_sub(lead_width + verb.len() + 1)
         .saturating_sub(counts_text.as_deref().map_or(0, UnicodeWidthStr::width))
@@ -855,9 +1016,15 @@ pub fn heading_spans(lead: Vec<Span<'static>>, status: Status, path: &str, old_p
     spans.push(Span::styled(base, white));
     if let Some((added, removed)) = counts {
         spans.push(Span::raw("  "));
-        spans.push(Span::styled(format!("+{added}"), Style::default().fg(pal.add_fg)));
+        spans.push(Span::styled(
+            format!("+{added}"),
+            Style::default().fg(pal.add_fg),
+        ));
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(format!("{MINUS}{removed}"), Style::default().fg(pal.del_fg)));
+        spans.push(Span::styled(
+            format!("{MINUS}{removed}"),
+            Style::default().fg(pal.del_fg),
+        ));
     }
     spans
 }
@@ -870,7 +1037,10 @@ pub fn note_text(note: &str) -> String {
     } else if let Some(size) = reason.strip_prefix("larger than ") {
         let bytes: Option<u64> = size.trim_end_matches(" bytes").parse().ok();
         match bytes {
-            Some(bytes) => format!("file larger than {} MB — no line diff", bytes / (1024 * 1024)),
+            Some(bytes) => format!(
+                "file larger than {} MB — no line diff",
+                bytes / (1024 * 1024)
+            ),
             None => format!("file larger than {size} — no line diff"),
         }
     } else if reason.contains("not a regular file") {
@@ -913,8 +1083,16 @@ impl DiffCard {
             Some(n) => usize::try_from(n).unwrap_or(usize::MAX),
             // Older sidecars: the preview's lines plus every raw line it did not carry.
             None => {
-                let raw_shown = self.preview.files.iter().map(|f| 2 + f.hunks.len() + f.line_count()).sum::<usize>();
-                self.preview.line_count() + usize::try_from(self.total_lines).unwrap_or(0).saturating_sub(raw_shown)
+                let raw_shown = self
+                    .preview
+                    .files
+                    .iter()
+                    .map(|f| 2 + f.hunks.len() + f.line_count())
+                    .sum::<usize>();
+                self.preview.line_count()
+                    + usize::try_from(self.total_lines)
+                        .unwrap_or(0)
+                        .saturating_sub(raw_shown)
             }
         }
     }
@@ -932,24 +1110,55 @@ pub struct CardContext<'a> {
 /// with hunk gaps, then an omission line with the exact count of lines not shown.
 pub fn card_lines(card: &DiffCard, pal: &Palette, ctx: &CardContext<'_>) -> Vec<Line<'static>> {
     let mut lines = vec![Line::default()];
-    let lead = vec![Span::styled(format!("  {} ", ctx.glyph.0), Style::default().fg(ctx.glyph.1))];
-    let counts = card.note.is_none().then_some((card.added as usize, card.removed as usize));
-    let mut heading = Line::from(heading_spans(lead, card.status(), &card.path, None, counts, ctx.width, pal));
+    let lead = vec![Span::styled(
+        format!("  {} ", ctx.glyph.0),
+        Style::default().fg(ctx.glyph.1),
+    )];
+    let counts = card
+        .note
+        .is_none()
+        .then_some((card.added as usize, card.removed as usize));
+    let mut heading = Line::from(heading_spans(
+        lead,
+        card.status(),
+        &card.path,
+        None,
+        counts,
+        ctx.width,
+        pal,
+    ));
     if let Some(selected) = ctx.selected {
         heading = heading.patch_style(selected);
     }
     lines.push(heading);
     let file = card.preview.files.first();
     let shown: Vec<(usize, usize)> = file
-        .map(|f| f.hunks.iter().enumerate().flat_map(|(h, hunk)| (0..hunk.lines.len()).map(move |l| (h, l))).take(PREVIEW_LINES).collect())
+        .map(|f| {
+            f.hunks
+                .iter()
+                .enumerate()
+                .flat_map(|(h, hunk)| (0..hunk.lines.len()).map(move |l| (h, l)))
+                .take(PREVIEW_LINES)
+                .collect()
+        })
         .unwrap_or_default();
     let max_number = file
-        .map(|f| shown.iter().map(|&(h, l)| {
-            let line = &f.hunks[h].lines[l];
-            line.old.unwrap_or(0).max(line.new.unwrap_or(0))
-        }).max().unwrap_or(1))
+        .map(|f| {
+            shown
+                .iter()
+                .map(|&(h, l)| {
+                    let line = &f.hunks[h].lines[l];
+                    line.old.unwrap_or(0).max(line.new.unwrap_or(0))
+                })
+                .max()
+                .unwrap_or(1)
+        })
         .unwrap_or(1);
-    let geo = Geometry { width: ctx.width, indent: 4, num_width: digits(max_number) };
+    let geo = Geometry {
+        width: ctx.width,
+        indent: 4,
+        num_width: digits(max_number),
+    };
     if let Some(note) = &card.note {
         lines.extend(meta_rows(geo, pal, &note_text(note)));
     }
@@ -965,26 +1174,49 @@ pub fn card_lines(card: &DiffCard, pal: &Palette, ctx: &CardContext<'_>) -> Vec<
                 }
                 last_hunk = Some(h);
             }
-            lines.extend(line_rows(&file.hunks[h].lines[l], geo, Fit::Wrap, pal, lang));
+            lines.extend(line_rows(
+                &file.hunks[h].lines[l],
+                geo,
+                Fit::Wrap,
+                pal,
+                lang,
+            ));
         }
     }
     let more = card.total_diff_lines().saturating_sub(shown.len());
     if more > 0 {
         let hunks_shown = last_hunk.map_or(0, |h| h + 1);
-        let more_hunks = card.hunks.map_or(0, |n| usize::try_from(n).unwrap_or(0)).saturating_sub(hunks_shown);
+        let more_hunks = card
+            .hunks
+            .map_or(0, |n| usize::try_from(n).unwrap_or(0))
+            .saturating_sub(hunks_shown);
         let hunks = match more_hunks {
             0 => String::new(),
             1 => " in 1 more hunk".to_string(),
             n => format!(" in {n} more hunks"),
         };
-        lines.extend(meta_rows(geo, pal, &format!("… {more} more line{}{hunks} · {}", if more == 1 { "" } else { "s" }, ctx.review_hint)));
+        lines.extend(meta_rows(
+            geo,
+            pal,
+            &format!(
+                "… {more} more line{}{hunks} · {}",
+                if more == 1 { "" } else { "s" },
+                ctx.review_hint
+            ),
+        ));
     }
     lines
 }
 
 /// The workspace `/diff` output in the transcript: a scope label, then each file's heading and rows, at most
 /// `WORKSPACE_PREVIEW_LINES` diff lines in all, then the omission line. `None` when the text is not a diff.
-pub fn workspace_lines(text: &str, pal: &Palette, width: usize, selected: Option<Style>, review_hint: &str) -> Option<Vec<Line<'static>>> {
+pub fn workspace_lines(
+    text: &str,
+    pal: &Palette,
+    width: usize,
+    selected: Option<Style>,
+    review_hint: &str,
+) -> Option<Vec<Line<'static>>> {
     let patch = parse(text);
     if patch.files.is_empty() {
         return None;
@@ -1005,10 +1237,31 @@ pub fn workspace_lines(text: &str, pal: &Palette, width: usize, selected: Option
         }
         files_shown += 1;
         let (added, removed) = file.counts();
-        lines.push(Line::from(heading_spans(vec![Span::raw("  ")], file.status, file.path(), file.old_path.as_deref(), file.notes.is_empty().then_some((added, removed)), width, pal)));
-        let take: Vec<&DLine> = file.hunks.iter().flat_map(|h| &h.lines).take(budget).collect();
-        let max_number = take.iter().map(|l| l.old.unwrap_or(0).max(l.new.unwrap_or(0))).max().unwrap_or(1);
-        let geo = Geometry { width, indent: 4, num_width: digits(max_number) };
+        lines.push(Line::from(heading_spans(
+            vec![Span::raw("  ")],
+            file.status,
+            file.path(),
+            file.old_path.as_deref(),
+            file.notes.is_empty().then_some((added, removed)),
+            width,
+            pal,
+        )));
+        let take: Vec<&DLine> = file
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .take(budget)
+            .collect();
+        let max_number = take
+            .iter()
+            .map(|l| l.old.unwrap_or(0).max(l.new.unwrap_or(0)))
+            .max()
+            .unwrap_or(1);
+        let geo = Geometry {
+            width,
+            indent: 4,
+            num_width: digits(max_number),
+        };
         for note in &file.notes {
             lines.push(meta_row(geo, pal, note));
         }
@@ -1030,8 +1283,14 @@ pub fn workspace_lines(text: &str, pal: &Palette, width: usize, selected: Option
         }
         budget -= taken;
     }
-    let more = patch.line_count().saturating_sub(WORKSPACE_PREVIEW_LINES.min(patch.line_count()));
-    let geo = Geometry { width, indent: 4, num_width: 1 };
+    let more = patch
+        .line_count()
+        .saturating_sub(WORKSPACE_PREVIEW_LINES.min(patch.line_count()));
+    let geo = Geometry {
+        width,
+        indent: 4,
+        num_width: 1,
+    };
     if more > 0 {
         let files = patch.files.len() - files_shown;
         let in_files = match files {
@@ -1039,40 +1298,446 @@ pub fn workspace_lines(text: &str, pal: &Palette, width: usize, selected: Option
             1 => " and 1 more file".to_string(),
             n => format!(" and {n} more files"),
         };
-        lines.extend(meta_rows(geo, pal, &format!("… {more} more line{}{in_files} · {review_hint}", if more == 1 { "" } else { "s" })));
+        lines.extend(meta_rows(
+            geo,
+            pal,
+            &format!(
+                "… {more} more line{}{in_files} · {review_hint}",
+                if more == 1 { "" } else { "s" }
+            ),
+        ));
     }
     if patch.truncated.is_some() {
-        lines.extend(meta_rows(geo, pal, "output limit reached — run `git diff` in the workspace for the rest"));
+        lines.extend(meta_rows(
+            geo,
+            pal,
+            "output limit reached — run `git diff` in the workspace for the rest",
+        ));
     }
     Some(lines)
 }
 
-/// One logical row of the review panel.
+/// Minimum diff-pane width (columns) for side-by-side (split) rendering; narrower panes auto-fallback to unified.
+pub const MIN_SPLIT_WIDTH: usize = 76;
+
+/// One logical row of the review panel (unified view).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Row {
     File(usize),
     Note(usize, usize),
     Gap(usize, usize),
+    Folded(usize),
     Line(usize, usize, usize),
     Blank,
+}
+
+/// Which lines inside a hunk remain visible in compact-context mode: every changed line plus 1 adjacent context line.
+fn compact_hunk_visible(lines: &[DLine]) -> Vec<bool> {
+    let mut keep = vec![false; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        if line.kind != Kind::Context {
+            keep[i] = true;
+            if i > 0 {
+                keep[i - 1] = true;
+            }
+            if i + 1 < lines.len() {
+                keep[i + 1] = true;
+            }
+        }
+    }
+    if !keep.iter().any(|&v| v) {
+        keep.fill(true);
+    }
+    keep
 }
 
 /// The review panel's logical rows: each file's heading and notes, then each hunk (a gap row with its coordinates,
 /// then its lines), with a blank row between files.
 pub fn panel_rows(patch: &Patch) -> Vec<Row> {
+    panel_rows_with_context(patch, false, false)
+}
+
+/// Logical unified rows with optional context compaction and optional single-file heading omission.
+pub fn panel_rows_with_context(patch: &Patch, compact: bool, omit_file_heading: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     for (f, file) in patch.files.iter().enumerate() {
-        if f > 0 {
-            rows.push(Row::Blank);
+        if !omit_file_heading {
+            if f > 0 {
+                rows.push(Row::Blank);
+            }
+            rows.push(Row::File(f));
         }
-        rows.push(Row::File(f));
         rows.extend((0..file.notes.len()).map(|n| Row::Note(f, n)));
         for (h, hunk) in file.hunks.iter().enumerate() {
             rows.push(Row::Gap(f, h));
-            rows.extend((0..hunk.lines.len()).map(|l| Row::Line(f, h, l)));
+            if !compact {
+                rows.extend((0..hunk.lines.len()).map(|l| Row::Line(f, h, l)));
+            } else {
+                let keep = compact_hunk_visible(&hunk.lines);
+                let mut folded = 0usize;
+                for (l, visible) in keep.into_iter().enumerate() {
+                    if visible {
+                        if folded > 0 {
+                            rows.push(Row::Folded(folded));
+                            folded = 0;
+                        }
+                        rows.push(Row::Line(f, h, l));
+                    } else {
+                        folded += 1;
+                    }
+                }
+                if folded > 0 {
+                    rows.push(Row::Folded(folded));
+                }
+            }
         }
     }
     rows
+}
+
+/// One logical row of the side-by-side (split) review panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SplitRow {
+    File(usize),
+    Note(usize, usize),
+    Gap(usize, usize),
+    Folded(usize),
+    Pair {
+        file: usize,
+        hunk: usize,
+        left: Option<usize>,
+        right: Option<usize>,
+    },
+    Blank,
+}
+
+/// Pairs removed/added runs within each hunk for side-by-side diff rendering.
+pub fn split_panel_rows(patch: &Patch, compact: bool, omit_file_heading: bool) -> Vec<SplitRow> {
+    let mut rows = Vec::new();
+    for (f, file) in patch.files.iter().enumerate() {
+        if !omit_file_heading {
+            if f > 0 {
+                rows.push(SplitRow::Blank);
+            }
+            rows.push(SplitRow::File(f));
+        }
+        rows.extend((0..file.notes.len()).map(|n| SplitRow::Note(f, n)));
+        for (h, hunk) in file.hunks.iter().enumerate() {
+            rows.push(SplitRow::Gap(f, h));
+            let keep = if compact {
+                compact_hunk_visible(&hunk.lines)
+            } else {
+                vec![true; hunk.lines.len()]
+            };
+            let mut i = 0;
+            let mut folded = 0usize;
+            while i < hunk.lines.len() {
+                if !keep[i] {
+                    folded += 1;
+                    i += 1;
+                    continue;
+                }
+                if folded > 0 {
+                    rows.push(SplitRow::Folded(folded));
+                    folded = 0;
+                }
+                match hunk.lines[i].kind {
+                    Kind::Context => {
+                        rows.push(SplitRow::Pair {
+                            file: f,
+                            hunk: h,
+                            left: Some(i),
+                            right: Some(i),
+                        });
+                        i += 1;
+                    }
+                    Kind::Removed | Kind::Added => {
+                        let mut removed = Vec::new();
+                        let mut added = Vec::new();
+                        while i < hunk.lines.len() && hunk.lines[i].kind == Kind::Removed {
+                            removed.push(i);
+                            i += 1;
+                        }
+                        while i < hunk.lines.len() && hunk.lines[i].kind == Kind::Added {
+                            added.push(i);
+                            i += 1;
+                        }
+                        let pairs = removed.len().max(added.len());
+                        for p in 0..pairs {
+                            rows.push(SplitRow::Pair {
+                                file: f,
+                                hunk: h,
+                                left: removed.get(p).copied(),
+                                right: added.get(p).copied(),
+                            });
+                        }
+                    }
+                }
+            }
+            if folded > 0 {
+                rows.push(SplitRow::Folded(folded));
+            }
+        }
+    }
+    rows
+}
+
+fn render_split_side(
+    line: Option<&DLine>,
+    is_left: bool,
+    half_width: usize,
+    num_width: usize,
+    fit: Fit,
+    pal: &Palette,
+    lang: Option<&Lang>,
+) -> Vec<Vec<Span<'static>>> {
+    let prefix_w = num_width + 3; // "<num> <marker> "
+    let content_w = half_width.saturating_sub(prefix_w).max(1);
+    let Some(line) = line else {
+        return vec![vec![Span::styled(
+            " ".repeat(half_width),
+            Style::default().fg(pal.meta),
+        )]];
+    };
+    let bg = match line.kind {
+        Kind::Added if !is_left => pal.add_bg,
+        Kind::Removed if is_left => pal.del_bg,
+        _ => None,
+    };
+    let base = bg.map_or_else(Style::default, |bg| Style::default().bg(bg));
+    let (marker, marker_color, number_color) = match line.kind {
+        Kind::Added if !is_left => ("+", pal.add_fg, pal.add_number),
+        Kind::Removed if is_left => (MINUS, pal.del_fg, pal.del_number),
+        _ => (" ", pal.number, pal.number),
+    };
+    let plain_fg = match (line.kind, pal.add_bg.is_some()) {
+        (Kind::Added, false) if !is_left => pal.add_fg,
+        (Kind::Removed, false) if is_left => pal.del_fg,
+        _ => pal.text,
+    };
+    let num = if is_left { line.old } else { line.new };
+    let num_str = num.map_or_else(
+        || " ".repeat(num_width),
+        |n| format!("{n:>width$}", width = num_width),
+    );
+    let rows = fit_rows(
+        cells(&line.text, lang.filter(|_| pal.syntax.is_some())),
+        content_w,
+        fit,
+    );
+    rows.into_iter()
+        .enumerate()
+        .map(|(idx, row)| {
+            let mut spans = Vec::new();
+            if idx == 0 {
+                spans.push(Span::styled(num_str.clone(), base.fg(number_color)));
+                spans.push(Span::styled(" ", base));
+                spans.push(Span::styled(
+                    marker,
+                    base.fg(marker_color).add_modifier(Modifier::BOLD),
+                ));
+                spans.push(Span::styled(" ", base));
+            } else {
+                spans.push(Span::styled(" ".repeat(num_width + 1), base));
+                spans.push(Span::styled(
+                    marker,
+                    base.fg(marker_color).add_modifier(Modifier::DIM),
+                ));
+                spans.push(Span::styled(" ", base));
+            }
+            let mut used = 0;
+            for cell in row {
+                used += cell.width;
+                let fg = match (cell.token, pal.syntax) {
+                    (None, _) => pal.meta,
+                    (Some(token), Some(syntax)) => syntax.color(token, plain_fg),
+                    (Some(_), None) => plain_fg,
+                };
+                spans.push(Span::styled(cell.text, base.fg(fg)));
+            }
+            let total_used = prefix_w + used;
+            if total_used < half_width {
+                spans.push(Span::styled(" ".repeat(half_width - total_used), base));
+            }
+            spans
+        })
+        .collect()
+}
+
+/// Display lines of one logical side-by-side split row.
+pub fn split_row_lines(
+    patch: &Patch,
+    row: SplitRow,
+    width: usize,
+    num_width: usize,
+    fit: Fit,
+    pal: &Palette,
+) -> Vec<Line<'static>> {
+    let geo = Geometry {
+        width,
+        indent: 1,
+        num_width,
+    };
+    match row {
+        SplitRow::Blank => vec![Line::default()],
+        SplitRow::File(f) => panel_row_lines(patch, Row::File(f), geo, fit, pal),
+        SplitRow::Note(f, n) => panel_row_lines(patch, Row::Note(f, n), geo, fit, pal),
+        SplitRow::Gap(f, h) => panel_row_lines(patch, Row::Gap(f, h), geo, fit, pal),
+        SplitRow::Folded(n) => panel_row_lines(patch, Row::Folded(n), geo, fit, pal),
+        SplitRow::Pair {
+            file,
+            hunk,
+            left,
+            right,
+        } => {
+            let fp = &patch.files[file];
+            let lang = highlight::lang_for(fp.path());
+            let divider_w = 3; // " │ "
+            let usable = width.saturating_sub(1 + divider_w);
+            let left_w = usable / 2;
+            let right_w = usable.saturating_sub(left_w);
+            let l_line = left.and_then(|i| fp.hunks[hunk].lines.get(i));
+            let r_line = right.and_then(|i| fp.hunks[hunk].lines.get(i));
+            let l_rows = render_split_side(l_line, true, left_w, num_width, fit, pal, lang);
+            let r_rows = render_split_side(r_line, false, right_w, num_width, fit, pal, lang);
+            let height = l_rows.len().max(r_rows.len());
+            let mut out = Vec::with_capacity(height);
+            for i in 0..height {
+                let mut spans = vec![Span::raw(" ")];
+                if let Some(l) = l_rows.get(i) {
+                    spans.extend(l.iter().cloned());
+                } else {
+                    spans.push(Span::raw(" ".repeat(left_w)));
+                }
+                spans.push(Span::styled(" │ ", Style::default().fg(pal.bar)));
+                if let Some(r) = r_rows.get(i) {
+                    spans.extend(r.iter().cloned());
+                } else {
+                    spans.push(Span::raw(" ".repeat(right_w)));
+                }
+                out.push(Line::from(spans));
+            }
+            out
+        }
+    }
+}
+
+/// Structured session-aware diff review snapshot returned by `/diff --review-json <scope>`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionDiffSnapshot {
+    pub version: u32,
+    pub scope: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    pub workspace: String,
+    pub freshness: String,
+    #[serde(default)]
+    pub generated_at: String,
+    pub summary: ReviewSummary,
+    #[serde(default)]
+    pub files: Vec<ReviewFileEntry>,
+    #[serde(default)]
+    pub requirements: Vec<ReviewRequirementItem>,
+    pub validation: ReviewValidationSummary,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub snapshot_path: Option<String>,
+    #[serde(default, rename = "snapshot_truncated")]
+    pub snapshot_truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSummary {
+    pub file_count: usize,
+    pub session_owned_count: usize,
+    pub external_count: usize,
+    pub reviewed_count: usize,
+    pub conflict_count: usize,
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewFileEntry {
+    pub path: String,
+    #[serde(default)]
+    pub old_path: Option<String>,
+    pub status: String,
+    pub ownership: String,
+    pub added: usize,
+    pub removed: usize,
+    pub hunks: usize,
+    pub reviewed: bool,
+    #[serde(default)]
+    pub stale_review: bool,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub stale: bool,
+    #[serde(default)]
+    pub binary: bool,
+    #[serde(default)]
+    pub oversized: bool,
+    #[serde(default)]
+    pub missing_baseline: bool,
+    #[serde(default)]
+    pub revertible: bool,
+    #[serde(default)]
+    pub revert_reason: Option<String>,
+    #[serde(default)]
+    pub turns: Vec<String>,
+    #[serde(default)]
+    pub operation_count: usize,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub diff: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewRequirementItem {
+    pub id: String,
+    pub status: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewValidationSummary {
+    pub verdict: String,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub receipt_id: Option<String>,
+    #[serde(default)]
+    pub validated_at: Option<String>,
+    #[serde(default)]
+    pub stale_after_edit: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Parses a `/diff --review-json` payload, transparently hydrating `snapshot_path` when truncated.
+/// Never fakes an empty clean snapshot on malformed JSON or unreadable artifact.
+pub fn parse_session_diff_snapshot(raw: &str) -> Result<SessionDiffSnapshot, String> {
+    let mut snapshot: SessionDiffSnapshot = serde_json::from_str(raw)
+        .map_err(|e| format!("Malformed diff review payload from sidecar: {e}"))?;
+    if snapshot.snapshot_truncated {
+        let Some(path) = snapshot.snapshot_path.as_deref() else {
+            return Err("Diff review payload was truncated without a snapshot file path.".into());
+        };
+        let full = std::fs::read_to_string(path)
+            .map_err(|e| format!("Could not read full diff snapshot '{path}': {e}"))?;
+        snapshot = serde_json::from_str(&full)
+            .map_err(|e| format!("Malformed full diff snapshot '{path}': {e}"))?;
+    }
+    Ok(snapshot)
 }
 
 /// Number width that aligns every line number of `patch`.
@@ -1089,18 +1754,39 @@ pub fn patch_num_width(patch: &Patch) -> usize {
 
 /// Widest content of any line in `patch`, for the horizontal scroll limit.
 pub fn patch_max_width(patch: &Patch) -> usize {
-    patch.files.iter().flat_map(|f| &f.hunks).flat_map(|h| &h.lines).map(|l| content_width(&l.text)).max().unwrap_or(0)
+    patch
+        .files
+        .iter()
+        .flat_map(|f| &f.hunks)
+        .flat_map(|h| &h.lines)
+        .map(|l| content_width(&l.text))
+        .max()
+        .unwrap_or(0)
 }
 
 /// The display lines of one logical panel row.
-pub fn panel_row_lines(patch: &Patch, row: Row, geo: Geometry, fit: Fit, pal: &Palette) -> Vec<Line<'static>> {
+pub fn panel_row_lines(
+    patch: &Patch,
+    row: Row,
+    geo: Geometry,
+    fit: Fit,
+    pal: &Palette,
+) -> Vec<Line<'static>> {
     match row {
         Row::Blank => vec![Line::default()],
         Row::File(f) => {
             let file = &patch.files[f];
             let counts = file.notes.is_empty().then(|| file.counts());
             // The full path, wrapped by characters when it is wider than the panel: never elided here.
-            let text = Line::from(heading_spans(vec![Span::raw(" ".repeat(geo.indent))], file.status, file.path(), file.old_path.as_deref(), counts, usize::MAX / 2, pal));
+            let text = Line::from(heading_spans(
+                vec![Span::raw(" ".repeat(geo.indent))],
+                file.status,
+                file.path(),
+                file.old_path.as_deref(),
+                counts,
+                usize::MAX / 2,
+                pal,
+            ));
             wrap_spans(text, geo.width)
         }
         Row::Note(f, n) => meta_lines(geo, pal, &patch.files[f].notes[n], fit),
@@ -1110,9 +1796,22 @@ pub fn panel_row_lines(patch: &Patch, row: Row, geo: Geometry, fit: Fit, pal: &P
             let text = gap_text(previous, &file.hunks[h], true).unwrap_or_default();
             meta_lines(geo, pal, &text, fit)
         }
+        Row::Folded(n) => {
+            let text = format!(
+                "⋯ {n} unchanged context line{} (press c to expand)",
+                if n == 1 { "" } else { "s" }
+            );
+            meta_lines(geo, pal, &text, fit)
+        }
         Row::Line(f, h, l) => {
             let file = &patch.files[f];
-            line_rows(&file.hunks[h].lines[l], geo, fit, pal, highlight::lang_for(file.path()))
+            line_rows(
+                &file.hunks[h].lines[l],
+                geo,
+                fit,
+                pal,
+                highlight::lang_for(file.path()),
+            )
         }
     }
 }
@@ -1128,7 +1827,10 @@ fn wrap_spans(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
             let w = UnicodeWidthStr::width(grapheme);
             if used + w > width && used > 0 {
                 if !piece.is_empty() {
-                    out.last_mut().expect("a line is open").spans.push(Span::styled(std::mem::take(&mut piece), span.style));
+                    out.last_mut()
+                        .expect("a line is open")
+                        .spans
+                        .push(Span::styled(std::mem::take(&mut piece), span.style));
                 }
                 out.push(Line::default());
                 used = 0;
@@ -1137,7 +1839,10 @@ fn wrap_spans(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
             used += w;
         }
         if !piece.is_empty() {
-            out.last_mut().expect("a line is open").spans.push(Span::styled(piece, span.style));
+            out.last_mut()
+                .expect("a line is open")
+                .spans
+                .push(Span::styled(piece, span.style));
         }
     }
     out
@@ -1155,19 +1860,39 @@ mod tests {
     #[test]
     fn a_unified_diff_parses_with_exact_line_numbers_and_header_like_lines_inside_hunks() {
         let patch = parse(SAMPLE);
-        assert_eq!(patch.files.len(), 1, "a removed line starting with --- is not a new file: {patch:?}");
+        assert_eq!(
+            patch.files.len(),
+            1,
+            "a removed line starting with --- is not a new file: {patch:?}"
+        );
         let file = &patch.files[0];
         assert_eq!((file.path(), file.status), ("src/lib.rs", Status::Modified));
         assert_eq!(file.counts(), (3, 2));
         let first = &file.hunks[0].lines;
-        assert_eq!((first[1].kind, first[1].old, first[1].new), (Kind::Removed, Some(2), None));
-        assert_eq!((first[2].kind, first[2].old, first[2].new), (Kind::Added, None, Some(2)));
-        assert_eq!((first[4].text.as_str(), first[4].old, first[4].new), ("", Some(3), Some(4)), "a blank context line keeps its place");
+        assert_eq!(
+            (first[1].kind, first[1].old, first[1].new),
+            (Kind::Removed, Some(2), None)
+        );
+        assert_eq!(
+            (first[2].kind, first[2].old, first[2].new),
+            (Kind::Added, None, Some(2))
+        );
+        assert_eq!(
+            (first[4].text.as_str(), first[4].old, first[4].new),
+            ("", Some(3), Some(4)),
+            "a blank context line keeps its place"
+        );
         assert_eq!(first[5].text, "\tindented");
         let second = &file.hunks[1];
         assert_eq!(second.section, "fn tail()");
-        assert_eq!((second.lines[1].kind, second.lines[1].text.as_str()), (Kind::Removed, "-- old dashes"));
-        assert_eq!((second.lines[2].kind, second.lines[2].new), (Kind::Added, Some(42)));
+        assert_eq!(
+            (second.lines[1].kind, second.lines[1].text.as_str()),
+            (Kind::Removed, "-- old dashes")
+        );
+        assert_eq!(
+            (second.lines[2].kind, second.lines[2].new),
+            (Kind::Added, Some(42))
+        );
     }
 
     #[test]
@@ -1177,7 +1902,11 @@ diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n\
 diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n\\ No newline at end of file\n\
 diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+fn main() {}…[truncated 900 chars]";
         let patch = parse(text);
-        let summary: Vec<(Status, &str, Option<&str>)> = patch.files.iter().map(|f| (f.status, f.path(), f.old_path.as_deref())).collect();
+        let summary: Vec<(Status, &str, Option<&str>)> = patch
+            .files
+            .iter()
+            .map(|f| (f.status, f.path(), f.old_path.as_deref()))
+            .collect();
         assert_eq!(
             summary,
             vec![
@@ -1187,8 +1916,14 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
                 (Status::Added, "new.rs", None),
             ]
         );
-        assert_eq!(patch.files[1].notes, vec!["binary file — no line diff".to_string()]);
-        assert!(patch.files[2].hunks[0].lines[0].no_eol, "the marker after the counts are met applies to the last line");
+        assert_eq!(
+            patch.files[1].notes,
+            vec!["binary file — no line diff".to_string()]
+        );
+        assert!(
+            patch.files[2].hunks[0].lines[0].no_eol,
+            "the marker after the counts are met applies to the last line"
+        );
         assert_eq!(patch.files[3].hunks[0].lines[0].text, "fn main() {}");
         assert_eq!(patch.truncated.as_deref(), Some("…[truncated 900 chars]"));
     }
@@ -1197,16 +1932,40 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
     fn rows_are_exactly_the_width_with_aligned_gutters_and_explicit_markers() {
         let patch = parse(SAMPLE);
         let pal = palette(Depth::TrueColor);
-        let geo = Geometry { width: 60, indent: 4, num_width: 2 };
-        let lines: Vec<Line> = patch.files[0].hunks[0].lines.iter().flat_map(|l| line_rows(l, geo, Fit::Wrap, &pal, None)).collect();
+        let geo = Geometry {
+            width: 60,
+            indent: 4,
+            num_width: 2,
+        };
+        let lines: Vec<Line> = patch.files[0].hunks[0]
+            .lines
+            .iter()
+            .flat_map(|l| line_rows(l, geo, Fit::Wrap, &pal, None))
+            .collect();
         let texts: Vec<String> = lines.iter().map(text_of).collect();
         for (line, text) in lines.iter().zip(&texts) {
             assert_eq!(line.width(), 60, "{text:?}");
         }
-        assert!(texts[0].starts_with("    ▎  1  1   fn a() {}"), "{:?}", texts[0]);
-        assert!(texts[1].starts_with("    ▎  2    − let x = 1;"), "{:?}", texts[1]);
-        assert!(texts[2].starts_with("    ▎     2 + let x = 2;"), "{:?}", texts[2]);
-        assert!(texts[5].starts_with("    ▎  4  5       indented"), "a tab expands to the next stop: {:?}", texts[5]);
+        assert!(
+            texts[0].starts_with("    ▎  1  1   fn a() {}"),
+            "{:?}",
+            texts[0]
+        );
+        assert!(
+            texts[1].starts_with("    ▎  2    − let x = 1;"),
+            "{:?}",
+            texts[1]
+        );
+        assert!(
+            texts[2].starts_with("    ▎     2 + let x = 2;"),
+            "{:?}",
+            texts[2]
+        );
+        assert!(
+            texts[5].starts_with("    ▎  4  5       indented"),
+            "a tab expands to the next stop: {:?}",
+            texts[5]
+        );
         // The tint spans the visible width of a changed row, and only of changed rows.
         assert_eq!(lines[1].spans.last().unwrap().style.bg, pal.del_bg);
         assert_eq!(lines[2].spans.last().unwrap().style.bg, pal.add_bg);
@@ -1215,16 +1974,30 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
 
     #[test]
     fn wide_characters_and_long_lines_wrap_without_splitting_and_clip_with_markers() {
-        let line = DLine { kind: Kind::Added, old: None, new: Some(7), text: "字".repeat(30), no_eol: false };
+        let line = DLine {
+            kind: Kind::Added,
+            old: None,
+            new: Some(7),
+            text: "字".repeat(30),
+            no_eol: false,
+        };
         let pal = palette(Depth::TrueColor);
-        let geo = Geometry { width: 40, indent: 4, num_width: 1 };
+        let geo = Geometry {
+            width: 40,
+            indent: 4,
+            num_width: 1,
+        };
         let wrapped = line_rows(&line, geo, Fit::Wrap, &pal, None);
         assert!(wrapped.len() > 1);
         for row in &wrapped {
             assert_eq!(row.width(), 40, "{:?}", text_of(row));
         }
         let joined: String = wrapped.iter().map(text_of).collect::<String>();
-        assert_eq!(joined.matches('字').count(), 30, "nothing is lost when wrapping");
+        assert_eq!(
+            joined.matches('字').count(),
+            30,
+            "nothing is lost when wrapping"
+        );
         let clipped = line_rows(&line, geo, Fit::Clip(3), &pal, None);
         assert_eq!(clipped.len(), 1);
         let text = text_of(&clipped[0]);
@@ -1234,29 +2007,108 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
 
     #[test]
     fn wrapped_text_breaks_between_words_and_keeps_every_character() {
-        let text = "    \"long banner text long banner text long banner text long banner text END\"";
-        let line = DLine { kind: Kind::Added, old: None, new: Some(6), text: text.into(), no_eol: false };
+        let text =
+            "    \"long banner text long banner text long banner text long banner text END\"";
+        let line = DLine {
+            kind: Kind::Added,
+            old: None,
+            new: Some(6),
+            text: text.into(),
+            no_eol: false,
+        };
         let pal = palette(Depth::TrueColor);
-        let geo = Geometry { width: 40, indent: 4, num_width: 1 };
+        let geo = Geometry {
+            width: 40,
+            indent: 4,
+            num_width: 1,
+        };
         let rows = line_rows(&line, geo, Fit::Wrap, &pal, None);
         assert!(rows.len() > 2);
-        let content: Vec<String> = rows.iter().map(|row| text_of(row).chars().skip(geo.width - geo.content()).collect()).collect();
+        let content: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                text_of(row)
+                    .chars()
+                    .skip(geo.width - geo.content())
+                    .collect()
+            })
+            .collect();
         for (row, next) in content.iter().zip(content.iter().skip(1)) {
-            assert!(row.trim_end().ends_with(|c: char| !c.is_alphanumeric()) || row.ends_with(' ') || next.starts_with(' '), "no word is split: {content:#?}");
+            assert!(
+                row.trim_end().ends_with(|c: char| !c.is_alphanumeric())
+                    || row.ends_with(' ')
+                    || next.starts_with(' '),
+                "no word is split: {content:#?}"
+            );
         }
-        assert_eq!(content.iter().map(|r| r.trim_end()).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>(), text.split_whitespace().collect::<Vec<_>>(), "{content:#?}");
+        assert_eq!(
+            content
+                .iter()
+                .map(|r| r.trim_end())
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>(),
+            text.split_whitespace().collect::<Vec<_>>(),
+            "{content:#?}"
+        );
         for row in &rows {
             assert_eq!(row.width(), 40, "{:?}", text_of(row));
         }
         // A run with no space in reach still breaks at the edge.
-        let solid = DLine { kind: Kind::Added, old: None, new: Some(6), text: "x".repeat(80), no_eol: false };
+        let solid = DLine {
+            kind: Kind::Added,
+            old: None,
+            new: Some(6),
+            text: "x".repeat(80),
+            no_eol: false,
+        };
         assert!(line_rows(&solid, geo, Fit::Wrap, &pal, None).len() > 2);
     }
 
     #[test]
     fn invisible_and_line_separator_characters_get_visible_stand_ins() {
-        for c in ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{2028}', '\u{2029}', '\u{feff}', '\u{ad}', '\u{a0}', '\u{2000}', '\u{200a}', '\u{202f}', '\u{205f}', '\u{3000}', '\u{1680}', '\u{fe00}', '\u{fe0f}', '\u{e0100}', '\u{e01ef}', '\u{fff9}', '\u{fffb}', '\u{180b}', '\u{180d}', '\u{e0041}', '\u{2800}', '\u{17b4}', '\u{17b5}', '\u{180f}', '\u{206a}', '\u{206f}', '\u{fff0}', '\u{e0080}', '\u{e0fff}', '\u{1bca0}', '\u{1bca3}', '\u{1d173}', '\u{1d17a}'] {
-            let shown = approval_visible_control(c).unwrap_or_else(|| panic!("{:04X} is invisible and has no stand-in", c as u32));
+        for c in [
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{feff}',
+            '\u{ad}',
+            '\u{a0}',
+            '\u{2000}',
+            '\u{200a}',
+            '\u{202f}',
+            '\u{205f}',
+            '\u{3000}',
+            '\u{1680}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{fff9}',
+            '\u{fffb}',
+            '\u{180b}',
+            '\u{180d}',
+            '\u{e0041}',
+            '\u{2800}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180f}',
+            '\u{206a}',
+            '\u{206f}',
+            '\u{fff0}',
+            '\u{e0080}',
+            '\u{e0fff}',
+            '\u{1bca0}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{1d17a}',
+        ] {
+            let shown = approval_visible_control(c)
+                .unwrap_or_else(|| panic!("{:04X} is invisible and has no stand-in", c as u32));
             assert_eq!(shown, format!("<U+{:04X}>", c as u32));
             assert!(!approval_safe_text(&format!("a{c}b")).contains(c));
         }
@@ -1271,7 +2123,15 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
 
     #[test]
     fn ordinary_prose_is_not_changed_by_the_shared_predicate() {
-        for c in ['\u{fe0f}', '\u{3000}', '\u{a0}', '\u{200b}', '\u{2800}', '\u{e0100}', '\u{ad}'] {
+        for c in [
+            '\u{fe0f}',
+            '\u{3000}',
+            '\u{a0}',
+            '\u{200b}',
+            '\u{2800}',
+            '\u{e0100}',
+            '\u{ad}',
+        ] {
             assert_eq!(visible_control(c), None, "{:04X}", c as u32);
         }
         let prose = "\u{26a0}\u{fe0f} done\u{3000}ok";
@@ -1281,13 +2141,26 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
 
     #[test]
     fn control_characters_are_shown_not_sent_and_alignment_survives() {
-        let line = DLine { kind: Kind::Context, old: Some(1), new: Some(1), text: "a\u{1b}[31mred\rb\u{202e}x\u{7f}".into(), no_eol: true };
+        let line = DLine {
+            kind: Kind::Context,
+            old: Some(1),
+            new: Some(1),
+            text: "a\u{1b}[31mred\rb\u{202e}x\u{7f}".into(),
+            no_eol: true,
+        };
         let pal = palette(Depth::TrueColor);
-        let geo = Geometry { width: 60, indent: 4, num_width: 1 };
+        let geo = Geometry {
+            width: 60,
+            indent: 4,
+            num_width: 1,
+        };
         let rows = line_rows(&line, geo, Fit::Wrap, &pal, None);
         let text = text_of(&rows[0]);
         assert!(text.contains("a␛[31mred␍b<U+202E>x␡"), "{text:?}");
-        assert!(!text.chars().any(|c| c.is_control()), "no control character reaches the terminal");
+        assert!(
+            !text.chars().any(|c| c.is_control()),
+            "no control character reaches the terminal"
+        );
         assert_eq!(rows[0].width(), 60);
         assert!(text_of(&rows[1]).contains("no newline at end of file"));
     }
@@ -1314,24 +2187,71 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
             full_path: None,
         };
         let pal = palette(Depth::TrueColor);
-        let lines = card_lines(&card, &pal, &CardContext { width: 80, glyph: ("✓", Color::Green), selected: None, review_hint: "ctrl+d to review" });
+        let lines = card_lines(
+            &card,
+            &pal,
+            &CardContext {
+                width: 80,
+                glyph: ("✓", Color::Green),
+                selected: None,
+                review_hint: "ctrl+d to review",
+            },
+        );
         let texts: Vec<String> = lines.iter().map(text_of).collect();
         assert_eq!(texts[0], "");
         assert_eq!(texts[1], format!("  ✓ Edited dir/f.txt  +21 {MINUS}21"));
-        assert_eq!(texts.iter().filter(|t| t.contains("old ") || t.contains("new ")).count(), PREVIEW_LINES);
-        assert!(texts.last().unwrap().contains(&format!("… {} more lines in 1 more hunk · ctrl+d to review", 42 - PREVIEW_LINES)), "{:?}", texts.last());
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|t| t.contains("old ") || t.contains("new "))
+                .count(),
+            PREVIEW_LINES
+        );
+        assert!(
+            texts.last().unwrap().contains(&format!(
+                "… {} more lines in 1 more hunk · ctrl+d to review",
+                42 - PREVIEW_LINES
+            )),
+            "{:?}",
+            texts.last()
+        );
     }
 
     #[test]
     fn omission_lines_wrap_under_the_gutter_instead_of_losing_the_review_control() {
         let pal = palette(Depth::TrueColor);
-        let geo = Geometry { width: 40, indent: 4, num_width: 2 };
-        let rows: Vec<String> = meta_rows(geo, &pal, "… 7 more lines in 1 more hunk · tab, [ ] to select, enter to review").iter().map(text_of).collect();
+        let geo = Geometry {
+            width: 40,
+            indent: 4,
+            num_width: 2,
+        };
+        let rows: Vec<String> = meta_rows(
+            geo,
+            &pal,
+            "… 7 more lines in 1 more hunk · tab, [ ] to select, enter to review",
+        )
+        .iter()
+        .map(text_of)
+        .collect();
         assert!(rows.len() > 1);
-        assert!(rows.iter().all(|r| r.starts_with("    ▎ ") && UnicodeWidthStr::width(r.as_str()) <= 40), "{rows:?}");
-        let joined: String = rows.iter().map(|r| r.trim_start_matches("    ▎ ")).collect::<Vec<_>>().join(" ");
-        assert_eq!(joined, "… 7 more lines in 1 more hunk · tab, [ ] to select, enter to review");
-        assert_eq!(wrap_at_breaks("a/very/long/path/configuration_loader.rs", 22), vec!["a/very/long/path/", "configuration_loader.r", "s"]);
+        assert!(
+            rows.iter()
+                .all(|r| r.starts_with("    ▎ ") && UnicodeWidthStr::width(r.as_str()) <= 40),
+            "{rows:?}"
+        );
+        let joined: String = rows
+            .iter()
+            .map(|r| r.trim_start_matches("    ▎ "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            joined,
+            "… 7 more lines in 1 more hunk · tab, [ ] to select, enter to review"
+        );
+        assert_eq!(
+            wrap_at_breaks("a/very/long/path/configuration_loader.rs", 22),
+            vec!["a/very/long/path/", "configuration_loader.r", "s"]
+        );
     }
 
     #[test]
@@ -1347,26 +2267,61 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
     fn terminal_palette_uses_the_users_default_surfaces_and_semantic_ansi_colors() {
         for depth in [Depth::TrueColor, Depth::Ansi16] {
             let pal = palette(depth);
-            assert_eq!(pal.add_bg, None, "{depth:?}: diff meaning must not assume a dark canvas");
-            assert_eq!(pal.del_bg, None, "{depth:?}: diff meaning must not assume a dark canvas");
-            assert_eq!(pal.code_bg, None, "{depth:?}: code blocks must follow the terminal canvas");
-            assert_eq!(pal.text, Color::Reset, "{depth:?}: body text follows terminal foreground");
+            assert_eq!(
+                pal.add_bg, None,
+                "{depth:?}: diff meaning must not assume a dark canvas"
+            );
+            assert_eq!(
+                pal.del_bg, None,
+                "{depth:?}: diff meaning must not assume a dark canvas"
+            );
+            assert_eq!(
+                pal.code_bg, None,
+                "{depth:?}: code blocks must follow the terminal canvas"
+            );
+            assert_eq!(
+                pal.text,
+                Color::Reset,
+                "{depth:?}: body text follows terminal foreground"
+            );
             assert_eq!(pal.number, Color::Reset);
             assert_eq!(pal.meta, Color::Reset);
             assert_eq!(pal.add_fg, Color::Green);
             assert_eq!(pal.del_fg, Color::Red);
-            assert!(!pal.mono, "{depth:?}: color-capable terminals keep semantic color");
+            assert!(
+                !pal.mono,
+                "{depth:?}: color-capable terminals keep semantic color"
+            );
         }
         let indexed = palette(Depth::Ansi256);
         assert_eq!(indexed.add_bg, Some(Color::Indexed(22)));
         assert_eq!(indexed.del_bg, Some(Color::Indexed(52)));
         assert_eq!(indexed.add_fg, Color::Indexed(120));
         assert_eq!(indexed.del_fg, Color::Indexed(217));
-        assert_eq!(indexed.number, Color::Reset, "neutral line numbers follow the terminal foreground");
-        assert_eq!(indexed.bar, Color::Reset, "gutter separators follow the terminal foreground");
-        assert_eq!(indexed.text, Color::Reset, "context and code text follow the terminal foreground");
-        assert_eq!(indexed.meta, Color::Reset, "metadata follows the terminal foreground");
-        assert_eq!(indexed.code_bg, None, "code blocks follow the terminal canvas");
+        assert_eq!(
+            indexed.number,
+            Color::Reset,
+            "neutral line numbers follow the terminal foreground"
+        );
+        assert_eq!(
+            indexed.bar,
+            Color::Reset,
+            "gutter separators follow the terminal foreground"
+        );
+        assert_eq!(
+            indexed.text,
+            Color::Reset,
+            "context and code text follow the terminal foreground"
+        );
+        assert_eq!(
+            indexed.meta,
+            Color::Reset,
+            "metadata follows the terminal foreground"
+        );
+        assert_eq!(
+            indexed.code_bg, None,
+            "code blocks follow the terminal canvas"
+        );
         assert!(!indexed.mono);
         let mono = palette(Depth::Mono);
         assert!(mono.mono);
@@ -1383,10 +2338,117 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
         let patch = parse(SAMPLE);
         let rows = panel_rows(&patch);
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Gap(..))).count(), 2);
-        assert_eq!(rows.iter().filter(|r| matches!(r, Row::Line(..))).count(), patch.line_count());
+        assert_eq!(
+            rows.iter().filter(|r| matches!(r, Row::Line(..))).count(),
+            patch.line_count()
+        );
         let pal = palette(Depth::TrueColor);
-        let geo = Geometry { width: 80, indent: 0, num_width: patch_num_width(&patch) };
+        let geo = Geometry {
+            width: 80,
+            indent: 0,
+            num_width: patch_num_width(&patch),
+        };
         let gap = text_of(&panel_row_lines(&patch, Row::Gap(0, 1), geo, Fit::Clip(0), &pal)[0]);
-        assert!(gap.contains("⋯ 35 unchanged lines") && gap.contains("@@ −40,3 +41,3 @@ fn tail()"), "{gap}");
+        assert!(
+            gap.contains("⋯ 35 unchanged lines") && gap.contains("@@ −40,3 +41,3 @@ fn tail()"),
+            "{gap}"
+        );
+    }
+
+    #[test]
+    fn split_panel_rows_pairs_removed_and_added_blocks_with_non_color_markers() {
+        let patch = parse(SAMPLE);
+        let rows = split_panel_rows(&patch, false, true);
+        let pairs: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r, SplitRow::Pair { .. }))
+            .collect();
+        // SAMPLE hunk 0 has 1 context + (1 removed paired with 2 added => 2 pairs) + 2 context = 5 pairs;
+        // hunk 1 has 1 context + (1 removed paired with 1 added => 1 pair) + trailing context = 3 pairs => 8 total pairs.
+        assert_eq!(pairs.len(), 8, "{pairs:?}");
+
+        for depth in [Depth::TrueColor, Depth::Ansi16, Depth::Mono] {
+            let pal = palette(depth);
+            let rendered: Vec<String> = rows
+                .iter()
+                .flat_map(|r| split_row_lines(&patch, *r, 92, 2, Fit::Clip(0), &pal))
+                .map(|l| text_of(&l))
+                .collect();
+            let joined = rendered.join("\n");
+            assert!(
+                joined.contains(" │ "),
+                "{depth:?}: split rows must draw center divider"
+            );
+            assert!(
+                joined.contains("− let x = 1;") && joined.contains("+ let x = 2;"),
+                "{depth:?}: paired replacement missing:\n{joined}"
+            );
+            assert!(
+                joined.contains("+ let y = 3;"),
+                "{depth:?}: unpaired added line missing:\n{joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_context_folds_unchanged_interior_lines_and_restores_on_expand() {
+        let diff = "--- a/f.rs\n+++ b/f.rs\n@@ -1,9 +1,9 @@\n ctx1\n ctx2\n ctx3\n ctx4\n-old\n+new\n ctx5\n ctx6\n ctx7\n ctx8\n";
+        let patch = parse(diff);
+        let full = panel_rows_with_context(&patch, false, true);
+        let compact = panel_rows_with_context(&patch, true, true);
+        assert!(
+            compact.len() < full.len(),
+            "compact mode must fold distant context lines"
+        );
+        assert!(
+            compact
+                .iter()
+                .any(|r| matches!(r, Row::Folded(n) if *n >= 2)),
+            "{compact:?}"
+        );
+        let compact_split = split_panel_rows(&patch, true, true);
+        assert!(
+            compact_split
+                .iter()
+                .any(|r| matches!(r, SplitRow::Folded(n) if *n >= 2)),
+            "{compact_split:?}"
+        );
+    }
+
+    #[test]
+    fn parse_session_diff_snapshot_hydrates_truncated_artifact_and_fails_honestly_on_corrupt_json()
+    {
+        assert!(parse_session_diff_snapshot("{not json").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("nexus-diff-snap-{}.json", std::process::id()));
+        let full_json = r#"{
+            "version": 1,
+            "scope": "session",
+            "sessionId": "s-1",
+            "workspace": "/tmp/ws",
+            "freshness": "final",
+            "summary": { "fileCount": 1, "sessionOwnedCount": 1, "externalCount": 0, "reviewedCount": 0, "conflictCount": 0, "added": 1, "removed": 0 },
+            "files": [{ "path": "a.rs", "status": "added", "ownership": "session", "added": 1, "removed": 0, "hunks": 1, "reviewed": false, "diff": "--- /dev/null\n+++ b/a.rs\n@@ -0,0 +1 @@\n+fn a() {}\n" }],
+            "requirements": [],
+            "validation": { "verdict": "UNVERIFIED", "staleAfterEdit": true },
+            "errors": []
+        }"#;
+        std::fs::write(&tmp, full_json).unwrap();
+        let envelope = format!(
+            r#"{{
+                "version": 1, "scope": "session", "sessionId": "s-1", "workspace": "/tmp/ws", "freshness": "final",
+                "summary": {{ "fileCount": 1, "sessionOwnedCount": 1, "externalCount": 0, "reviewedCount": 0, "conflictCount": 0, "added": 1, "removed": 0 }},
+                "files": [], "requirements": [],
+                "validation": {{ "verdict": "UNVERIFIED", "staleAfterEdit": true }},
+                "errors": [],
+                "snapshotPath": {:?},
+                "snapshot_truncated": true
+            }}"#,
+            tmp.to_string_lossy()
+        );
+        let hydrated = parse_session_diff_snapshot(&envelope).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(hydrated.files.len(), 1);
+        assert_eq!(hydrated.files[0].path, "a.rs");
     }
 }
