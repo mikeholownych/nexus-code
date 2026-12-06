@@ -909,6 +909,18 @@ export class OperationGit {
       attrs = attributesTree(entry.worktree, scratch, files, pin);
       const refusal = driverRefusal((args, input) => run(args, { input, raw: true }), files);
       if (refusal) throw new Error(refusal);
+      // Re-hash existing tracked files instead of trusting cached stat data: copying the index after an edit makes it
+      // newer than the worktree file, so Git can treat a same-size rewrite as clean. Missing paths are left for the
+      // ordinary add below, which records deletions without --renormalize trying to stat them.
+      const tracked = run(["ls-files", "-z", "--cached"], { raw: true }).split("\0").filter(Boolean);
+      const presentTracked = tracked.filter((file) => {
+        try { return !fs.lstatSync(path.join(entry.worktree, file)).isDirectory(); }
+        catch (error: any) { if (error?.code === "ENOENT") return false; throw error; }
+      });
+      if (presentTracked.length) {
+        const pathspecs = presentTracked.map((file) => `:(literal)${file}`).join("\0") + "\0";
+        run(["add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul"], { input: pathspecs });
+      }
       run(["add", "-A", "--", ".", ...nested.map((p) => `:(exclude,literal)${p.slice(0, -1)}`)]);
       const tree = run(["write-tree"]);
       const commit = run([...this.mechanicalGitConfig(), "commit-tree", tree, "-p", "HEAD", "-m", `nexus: snapshot of ${unitId}'s candidate for ${purpose}`]);

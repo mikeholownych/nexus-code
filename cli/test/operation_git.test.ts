@@ -198,6 +198,30 @@ test("freezes a unit candidate to an exact commit, trees, paths and binary patch
   if (integrated.kind === "integrated") assert.equal(integrated.receipt.commit, frozen.candidateRevision);
 });
 
+test("candidate freezing re-reads same-size changes despite a fresh private-index timestamp", () => {
+  const root = repo();
+  fs.writeFileSync(path.join(root, "stale.txt"), "old\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-qm", "add tracked snapshot fixture"]);
+  const state = isolatedState([{ id: "u-racy" }], root);
+  const ops = new OperationGit(plan(root, state.id), state.git!);
+  const prepared = ops.prepareUnit(unit("u-racy"));
+  git(root, ["config", "core.trustctime", "false"]);
+
+  const stalePath = path.join(prepared.workspace, "stale.txt");
+  const cachedTime = new Date(Date.now() - 10_000);
+  fs.utimesSync(stalePath, cachedTime, cachedTime);
+  git(prepared.workspace, ["update-index", "--refresh", "--", "stale.txt"]);
+  fs.writeFileSync(stalePath, "new\n");
+  fs.utimesSync(stalePath, cachedTime, cachedTime);
+  fs.writeFileSync(path.join(prepared.workspace, "file.txt"), "changed\n");
+  assert.equal(git(prepared.workspace, ["status", "--porcelain"]), "M file.txt", "the ordinary dirty path enters candidate snapshotting while stale.txt keeps its cached stat");
+
+  const candidate = ops.freezeCandidate("u-racy");
+  assert.equal(git(prepared.workspace, ["show", `${candidate.candidateRevision}:stale.txt`]), "new", "candidate snapshot must include content hidden by stale stat data");
+  assert.equal(git(prepared.workspace, ["status", "--porcelain"]), "", "the frozen candidate leaves no uncommitted work behind");
+});
+
 test("candidate verification runs in a disposable checkout of the frozen candidate before integration", async () => {
   const root = repo();
   const p = plan(root, "candidate-check");
