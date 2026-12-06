@@ -165,6 +165,7 @@ function agentConfig(endpoint: string, workspace: string, maxSteps = 6): Harness
     shell: "bash",
     approvalMode: "auto",
     fullAccess: true,
+    batchVerifierCommands: ["git show --check --oneline HEAD"],
   };
 }
 
@@ -230,19 +231,50 @@ function git(cwd: string, args: string[]): string {
 }
 
 function unitSpecs(ids: string[]): WorkUnitSpec[] {
-  return ids.map((id) => ({ id, title: id, prompt: `Complete ${id}`, executionResources: { cpuMilli: 1000, memoryBytes: 1024 } }));
+  return ids.map((id) => ({ id, title: id, prompt: `Complete ${id}`, acceptanceCriteria: [`${id} produces the requested observable behavior.`], executionResources: { cpuMilli: 1000, memoryBytes: 1024 } }));
 }
+
+const REQUIRED_CANDIDATE_CHECK = "git show --check --oneline HEAD";
 
 function isolatedGitState(workspace: string, id: string, units: WorkUnitSpec[]): DurableOperationState {
   const state = newOperation(id, "release acceptance", units, [resource("primary", "http://127.0.0.1:9/v1")], Date.now(), { maxConcurrentUnits: 2, executionBudget: { cpuMilli: 2000, memoryBytes: 2048 } });
   const plan = planOperationGit(workspace, id);
   state.git = newOperationGitState(plan);
+  state.git.verificationChecks = [{
+    id: "candidate-whitespace",
+    purpose: "Reject whitespace errors in the frozen candidate",
+    command: REQUIRED_CANDIDATE_CHECK,
+    requirement: "required",
+    cwd: ".",
+    timeoutMs: 30_000,
+  }];
   ensureIntegrationWorktree(plan, state.git);
   return state;
 }
 
 const writingExecutor: WorkUnitExecutor = {
+  integrationPolicy: () => ({ verificationCommands: [REQUIRED_CANDIDATE_CHECK] }),
   async run(unit, _resource, ctx): Promise<UnitRunResult> {
+    const reviewerRole = unit.role === "quality_ai_slop" ? "ai_slop"
+      : unit.role === "quality_security" ? "security"
+        : unit.role === "quality_code" ? "code" : undefined;
+    if (reviewerRole && ctx.qualityReviewBinding) {
+      const binding = ctx.qualityReviewBinding;
+      const evidence = [{ path: binding.changedPaths?.[0] ?? "u1.txt", lineStart: 1, lineEnd: 1, kind: "diff" }];
+      const common = {
+        role: reviewerRole, promptVersion: "1", changeId: binding.changeId,
+        baseRevision: binding.baseRevision, candidateRevision: binding.candidateRevision,
+        contextDigest: binding.bindingSha256, reviewStatus: "COMPLETE", findings: [], limitations: [],
+      };
+      const report = reviewerRole === "ai_slop" ? {
+        ...common, rating: "Low", slopConcern: false,
+        topReasons: [{ reason: "No supported concern found.", evidence }, { reason: "No second concern is supported.", evidence }],
+      } : reviewerRole === "security" ? { ...common, securityConcern: false } : {
+        ...common, defectFound: false,
+        navigation: { changedSymbols: [], callersInspected: [], calleesInspected: [], constraintsAndTestsInspected: [], untracedAreas: [] },
+      };
+      return { kind: "completed", summary: JSON.stringify(report), outcome: "REVIEW_SUBMITTED" };
+    }
     fs.writeFileSync(path.join(ctx.workspace!, `${unit.id}.txt`), `${unit.id}\n`);
     return { kind: "completed", summary: `${unit.id} done`, outcome: "NOT_REQUIRED" };
   },
@@ -368,17 +400,28 @@ test("ACC-V11-GIT-02: a crash after integration enqueue and before merge resumes
     const workspace = process.env.RELEASE_WORKSPACE;
     const store = new OperationStore(workspace, process.env.RELEASE_STATE_DIR);
     const state = newOperation("op-git02", "queued crash", [
-      { id: "u1", title: "u1", prompt: "u1", executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
-      { id: "u2", title: "u2", prompt: "u2", executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
+      { id: "u1", title: "u1", prompt: "u1", acceptanceCriteria: ["u1 writes its requested result."], executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
+      { id: "u2", title: "u2", prompt: "u2", acceptanceCriteria: ["u2 writes its requested result."], executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
     ], ["r1", "r2"].map((id) => ({ id, provider: "http://127.0.0.1:9", endpoint: "http://127.0.0.1:9/" + id + "/v1", model: "m", capabilities: ["tools"], rank: 0 })), Date.now(), { maxConcurrentUnits: 2, executionBudget: { cpuMilli: 2000, memoryBytes: 2048 } });
     const plan = planOperationGit(workspace, state.id);
     state.git = newOperationGitState(plan);
+    state.git.verificationChecks = [{ id: "candidate-whitespace", purpose: "Reject whitespace errors in the frozen candidate", command: "git show --check --oneline HEAD", requirement: "required", cwd: ".", timeoutMs: 30000 }];
     ensureIntegrationWorktree(plan, state.git);
     const executor = { run: async (unit, _resource, ctx) => {
       if (unit.id === "u1") await new Promise(() => {});
+      const role = unit.role === "quality_ai_slop" ? "ai_slop" : unit.role === "quality_security" ? "security" : unit.role === "quality_code" ? "code" : undefined;
+      if (role && ctx.qualityReviewBinding) {
+        const binding = ctx.qualityReviewBinding;
+        const evidence = [{ path: binding.changedPaths?.[0] ?? "u2.txt", lineStart: 1, lineEnd: 1, kind: "diff" }];
+        const common = { role, promptVersion: "1", changeId: binding.changeId, baseRevision: binding.baseRevision, candidateRevision: binding.candidateRevision, contextDigest: binding.bindingSha256, reviewStatus: "COMPLETE", findings: [], limitations: [] };
+        const report = role === "ai_slop" ? { ...common, rating: "Low", slopConcern: false, topReasons: [{ reason: "No supported concern.", evidence }, { reason: "No second concern.", evidence }] }
+          : role === "security" ? { ...common, securityConcern: false }
+            : { ...common, defectFound: false, navigation: { changedSymbols: [], callersInspected: [], calleesInspected: [], constraintsAndTestsInspected: [], untracedAreas: [] } };
+        return { kind: "completed", summary: JSON.stringify(report), outcome: "REVIEW_SUBMITTED" };
+      }
       fs.writeFileSync(path.join(ctx.workspace, unit.id + ".txt"), unit.id + "\\n");
       return { kind: "completed", summary: unit.id + " done", outcome: "NOT_REQUIRED" };
-    } };
+    }, integrationPolicy: () => ({ verificationCommands: ["git show --check --oneline HEAD"] }) };
     await driveOperation(state, { store, executor, onEvent: (event) => {
       if (event.type === "INTEGRATION_QUEUED" && event.unitId === "u2") process.kill(process.pid, "SIGKILL");
     } });
@@ -399,12 +442,64 @@ test("ACC-V11-GIT-02: a crash after integration enqueue and before merge resumes
   const store = new OperationStore(workspace, stateDir, env.HOME);
   const crashed = store.load("op-git02");
   assert.equal(crashed.units.find((unit) => unit.id === "u2")!.status, "RUNNING");
+  assert.equal(crashed.git!.units.u2.frozenCandidate?.unitId, "u2", "the exact unit candidate must be checkpointed before the queue event");
+  assert.deepEqual(crashed.git!.units.u2.pendingIntegration, { summary: "u2 done", outcome: "NOT_REQUIRED" }, "the completed executor result must be checkpointed with its candidate");
+  assert.equal(crashed.git!.units.u2.frozenCandidate?.candidateRevision, git(crashed.git!.units.u2.worktree, ["rev-parse", "HEAD"]));
+  assert.equal(crashed.qualityChanges.length, 1, "the candidate quality record must be saved with its frozen identity");
+  assert.equal(crashed.qualityChanges[0].binding.candidateRevision, crashed.git!.units.u2.frozenCandidate!.candidateRevision);
   assert.equal((crashed.integrations ?? []).filter((receipt) => receipt.unitId === "u2").length, 0);
   assert.equal(fs.existsSync(path.join(crashed.git!.integrationWorktree, "u2.txt")), false);
   assert.equal(git(workspace, ["rev-parse", "--verify", `refs/heads/${crashed.git!.integrationBranch}`]).length, 40);
   ensureIntegrationWorktree(planOperationGit(workspace, "op-git02"), crashed.git!);
 
-  const resumed = await driveOperation(store.load("op-git02"), { store, executor: writingExecutor });
+  // Crash at the second durability edge: Git has merged the candidate, but the runner has not yet saved its receipt.
+  const postMergeScript = `
+    import { OperationGit } from "./src/core/operation_git.ts";
+    import { driveOperation, OperationStore } from "./src/core/operation_runner.ts";
+    const workspace = process.env.RELEASE_WORKSPACE;
+    const store = new OperationStore(workspace, process.env.RELEASE_STATE_DIR);
+    const integrate = OperationGit.prototype.integrate;
+    OperationGit.prototype.integrate = async function(unit, result, evidence) {
+      const outcome = await integrate.call(this, unit, result, evidence);
+      if (unit.id === "u2" && outcome.kind !== "failed") process.kill(process.pid, "SIGKILL");
+      return outcome;
+    };
+    const executor = { run: async (unit, _resource, ctx) => {
+      if (unit.id === "u2") throw new Error("completed unit must not be rerun");
+      const role = unit.role === "quality_ai_slop" ? "ai_slop" : unit.role === "quality_security" ? "security" : unit.role === "quality_code" ? "code" : undefined;
+      if (role && ctx.qualityReviewBinding) {
+        const binding = ctx.qualityReviewBinding;
+        const evidence = [{ path: binding.changedPaths?.[0] ?? "u2.txt", lineStart: 1, lineEnd: 1, kind: "diff" }];
+        const common = { role, promptVersion: "1", changeId: binding.changeId, baseRevision: binding.baseRevision, candidateRevision: binding.candidateRevision, contextDigest: binding.bindingSha256, reviewStatus: "COMPLETE", findings: [], limitations: [] };
+        const report = role === "ai_slop" ? { ...common, rating: "Low", slopConcern: false, topReasons: [{ reason: "No supported concern.", evidence }, { reason: "No second concern.", evidence }] }
+          : role === "security" ? { ...common, securityConcern: false }
+            : { ...common, defectFound: false, navigation: { changedSymbols: [], callersInspected: [], calleesInspected: [], constraintsAndTestsInspected: [], untracedAreas: [] } };
+        return { kind: "completed", summary: JSON.stringify(report), outcome: "REVIEW_SUBMITTED" };
+      }
+      return { kind: "failed", cause: "EXECUTION_FAILED", reason: "u1 is intentionally not resumed", question: "Stop?", options: [{ label: "stop", action: { kind: "cancel_operation" } }] };
+    }, integrationPolicy: () => ({ verificationCommands: ["git show --check --oneline HEAD"] }) };
+    await driveOperation(store.load("op-git02"), { store, executor });
+    process.exit(4);
+  `;
+  const postMerge = childRunner(postMergeScript, env);
+  const postMergeExit = await Promise.race([
+    postMerge.exited,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`post-merge crash child did not exit\n${postMerge.output()}`)), 20_000)),
+  ]);
+  assert.equal(postMergeExit.signal, "SIGKILL", postMerge.output());
+
+  const afterMergeCrash = store.load("op-git02");
+  assert.equal((afterMergeCrash.integrations ?? []).filter((receipt) => receipt.unitId === "u2").length, 0, "the receipt is not durable at this crash point");
+  assert.equal(git(afterMergeCrash.git!.integrationWorktree, ["show", "HEAD:u2.txt"]), "u2", "the candidate commit is already on the integration branch");
+
+  const recoveryExecutor: WorkUnitExecutor = {
+    ...writingExecutor,
+    run: async (unit, resource, ctx) => {
+      assert.notEqual(unit.id, "u2", "a completed unit must be integrated from its durable result, not rerun");
+      return writingExecutor.run(unit, resource, ctx);
+    },
+  };
+  const resumed = await driveOperation(store.load("op-git02"), { store, executor: recoveryExecutor });
   assert.equal(resumed.status, "COMPLETE", JSON.stringify({
     blocked: resumed.blocked,
     branch: crashed.git!.integrationBranch,
@@ -413,11 +508,12 @@ test("ACC-V11-GIT-02: a crash after integration enqueue and before merge resumes
     worktrees: git(workspace, ["worktree", "list", "--porcelain"]),
   }));
   assert.equal(resumed.integrations!.filter((receipt) => receipt.unitId === "u2").length, 1);
+  assert.equal(resumed.git!.units.u2.pendingIntegration, undefined);
   assert.equal(resumed.events.filter((event) => event.type === "WORK_INTEGRATED" && event.unitId === "u2").length, 1);
   assert.equal(git(crashed.git!.integrationWorktree, ["show", "HEAD:u2.txt"]), "u2");
   const tip = git(crashed.git!.integrationWorktree, ["rev-parse", "HEAD"]);
 
-  await driveOperation(store.load("op-git02"), { store, executor: writingExecutor });
+  await driveOperation(store.load("op-git02"), { store, executor: recoveryExecutor });
   const final = store.load("op-git02");
   assert.equal(final.integrations!.filter((receipt) => receipt.unitId === "u2").length, 1);
   assert.equal(git(final.git!.integrationWorktree, ["rev-parse", "HEAD"]), tip);
@@ -459,6 +555,375 @@ test("ACC-V11-GIT-04: cancellation between enqueue and drain skips integration a
   assert.equal(state.events.some((event) => event.type === "WORK_INTEGRATED" && event.unitId === "u1"), false);
   assert.equal(git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]), integrationTip);
   assert.equal(fs.existsSync(path.join(state.git!.integrationWorktree, "u1.txt")), false);
+});
+
+test("runner freezes a completed candidate before queueing integration and refuses queue-time drift", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-freeze-queue-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-quality-freeze-queue", unitSpecs(["u1"]));
+  const initialTip = git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]);
+  let mutatedAtQueue = false;
+  const runner = new OperationRunner(state, {
+    executor: writingExecutor,
+    persist: () => undefined,
+    onEvent: (event) => {
+      if (event.type !== "INTEGRATION_QUEUED" || event.unitId !== "u1") return;
+      const worktree = state.git!.units.u1.worktree;
+      fs.appendFileSync(path.join(worktree, "u1.txt"), "late change after completion\n");
+      mutatedAtQueue = true;
+    },
+  });
+
+  await runner.run();
+
+  assert.equal(mutatedAtQueue, true);
+  assert.equal(git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]), initialTip, "queue-time edits must not enter the integration branch");
+  assert.equal((state.integrations ?? []).some((receipt) => receipt.unitId === "u1"), false);
+  const rejected = state.events.find((event) => event.type === "WORK_BLOCKED" && event.unitId === "u1");
+  assert.match(String(rejected?.detail?.reason ?? ""), /candidate changed after its quality evidence was frozen/);
+  assert.match(fs.readFileSync(path.join(state.git!.units.u1.worktree, "u1.txt"), "utf8"), /late change after completion/);
+});
+
+test("runner does not queue integration when the frozen-candidate checkpoint cannot be saved", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-freeze-save-"));
+  const workspace = makeRepo();
+  const stateDir = path.join(root, "tasks");
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const store = new OperationStore(workspace, stateDir, path.join(root, "home"));
+  const state = isolatedGitState(workspace, "op-quality-freeze-save", unitSpecs(["u1"]));
+  store.save(state);
+  const initialTip = git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]);
+  let failCheckpoint = true;
+  const events: OperationEvent[] = [];
+  const runner = new OperationRunner(state, {
+    executor: writingExecutor,
+    persist: (current) => {
+      if (failCheckpoint && current.git?.units.u1?.frozenCandidate) {
+        failCheckpoint = false;
+        throw new Error("candidate checkpoint storage unavailable");
+      }
+      store.save(current);
+    },
+    onEvent: (event) => events.push(event),
+  });
+
+  await runner.run();
+
+  assert.equal(events.some((event) => event.type === "INTEGRATION_QUEUED" && event.unitId === "u1"), false);
+  assert.equal(git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]), initialTip);
+  assert.equal(store.load(state.id).git!.units.u1.frozenCandidate, undefined, "failed checkpoint must not be silently persisted by a later state save");
+  assert.equal(store.load(state.id).qualityChanges.length, 0, "a failed checkpoint must not leave behind an unbound quality record");
+});
+
+test("quality reviewer attempts are durable before dispatch and all three bound reports gate integration", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-review-durable-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-quality-review-durable", unitSpecs(["u1"]));
+  const persisted: DurableOperationState[] = [];
+  const dispatchedRoles: string[] = [];
+  let runner: OperationRunner;
+  runner = new OperationRunner(state, {
+    executor: {
+      ...writingExecutor,
+      run: async (unit, selectedResource, ctx) => {
+        const role = unit.role === "quality_ai_slop" ? "ai_slop" : unit.role === "quality_security" ? "security" : unit.role === "quality_code" ? "code" : undefined;
+        if (!role) return writingExecutor.run(unit, selectedResource, ctx);
+        const record = state.qualityChanges.find((item) => item.binding.sourceUnitId === "u1")!;
+        assert.equal(record.checkRuns.at(-1)?.outcome, "PASSED", "candidate check must settle before reviewer dispatch");
+        assert.ok(persisted.some((snapshot) => snapshot.qualityChanges.some((item) => item.checkRuns.some((run) => run.runId === record.checkRuns.at(-1)?.runId && run.outcome === "PASSED"))), "terminal candidate-check evidence must be persisted before reviewer dispatch");
+        const pending = record.reviewRuns.find((run) => run.role === role && run.outcome === "PENDING");
+        assert.ok(pending, `${role} intent must be saved before reviewer dispatch`);
+        assert.ok(persisted.some((snapshot) => snapshot.qualityChanges.some((item) => item.reviewRuns.some((run) => run.runId === pending.runId && run.outcome === "PENDING"))), `${role} PENDING state must be visible in durable snapshots before dispatch`);
+        dispatchedRoles.push(role);
+        return writingExecutor.run(unit, selectedResource, ctx);
+      },
+    },
+    persist: (current) => { persisted.push(structuredClone(current)); },
+  });
+
+  await runner.run();
+
+  assert.deepEqual(dispatchedRoles, ["ai_slop", "security", "code"]);
+  assert.equal((state.integrations ?? []).filter((receipt) => receipt.unitId === "u1").length, 1);
+  const record = state.qualityChanges.find((item) => item.binding.sourceUnitId === "u1")!;
+  assert.deepEqual(record.reviewRuns.map((run) => run.outcome), ["SUBMITTED", "SUBMITTED", "SUBMITTED"]);
+  assert.equal(new Set(record.reviewRuns.map((run) => run.invocationId)).size, 3);
+});
+
+test("a failing frozen-candidate check blocks reviewers and integration", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-candidate-check-failure-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-candidate-check-failure", unitSpecs(["u1"]));
+  const before = git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]);
+  const failedCommand = "exit 19";
+  state.git!.verificationChecks = [{
+    id: "candidate-reject",
+    purpose: "Reject the candidate in this regression test",
+    command: failedCommand,
+    requirement: "required",
+    cwd: ".",
+    timeoutMs: 30_000,
+  }];
+  let reviewerDispatches = 0;
+  const executor: WorkUnitExecutor = {
+    ...writingExecutor,
+    integrationPolicy: () => ({ verificationCommands: [failedCommand] }),
+    run: async (unit, selectedResource, ctx) => {
+      if (unit.role?.startsWith("quality_")) reviewerDispatches++;
+      return writingExecutor.run(unit, selectedResource, ctx);
+    },
+  };
+  const persisted: DurableOperationState[] = [];
+  const runner = new OperationRunner(state, { executor, persist: (current) => persisted.push(structuredClone(current)) });
+
+  const result = await runner.run();
+
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(reviewerDispatches, 0, "review inference must not start after a failed required check");
+  assert.equal(git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]), before, "the failed candidate must not be integrated");
+  const record = state.qualityChanges.find((item) => item.binding.sourceUnitId === "u1")!;
+  assert.equal(record.checkRuns.length, 1);
+  assert.equal(record.checkRuns[0]!.outcome, "FAILED");
+  assert.equal(record.checkRuns[0]!.exitCode, 19);
+  assert.ok(persisted.some((snapshot) => snapshot.qualityChanges.some((item) => item.checkRuns.some((run) => run.runId === record.checkRuns[0]!.runId && run.outcome === "FAILED"))), "failed check result must be durable");
+});
+
+test("process death after candidate-check intent settles UNKNOWN without redispatch", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-candidate-check-crash-"));
+  const workspace = makeRepo();
+  const stateDir = path.join(root, "tasks");
+  const marker = path.join(root, "candidate-check-dispatches.txt");
+  const env = { ...isolatedEnv(root), CHECK_WORKSPACE: workspace, CHECK_STATE_DIR: stateDir, CHECK_MARKER: marker };
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const script = `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { newOperation } from "./src/core/operation.ts";
+    import { OperationGit, ensureIntegrationWorktree, newOperationGitState, planOperationGit } from "./src/core/operation_git.ts";
+    import { driveOperation, OperationStore } from "./src/core/operation_runner.ts";
+    const workspace = process.env.CHECK_WORKSPACE;
+    const marker = process.env.CHECK_MARKER;
+    const store = new OperationStore(workspace, process.env.CHECK_STATE_DIR);
+    const command = "git show --check --oneline HEAD";
+    const state = newOperation("op-candidate-check-crash", "candidate check crash", [
+      { id: "u1", title: "u1", prompt: "u1", acceptanceCriteria: ["u1 writes its requested result."], executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
+    ], [{ id: "r1", provider: "http://127.0.0.1:9", endpoint: "http://127.0.0.1:9/v1", model: "m", capabilities: ["tools"], rank: 0 }], Date.now(), { executionBudget: { cpuMilli: 1000, memoryBytes: 1024 } });
+    const plan = planOperationGit(workspace, state.id);
+    state.git = newOperationGitState(plan);
+    state.git.verificationChecks = [{ id: "candidate-whitespace", purpose: "Reject whitespace errors in the frozen candidate", command, requirement: "required", cwd: ".", timeoutMs: 30000 }];
+    ensureIntegrationWorktree(plan, state.git);
+    OperationGit.prototype.runFrozenCandidateCheck = async function() {
+      fs.appendFileSync(marker, "dispatch\\n");
+      process.kill(process.pid, "SIGKILL");
+      throw new Error("unreachable");
+    };
+    await driveOperation(state, { store, executor: {
+      integrationPolicy: () => ({ verificationCommands: [command] }),
+      run: async (unit, _resource, ctx) => {
+        fs.writeFileSync(path.join(ctx.workspace, unit.id + ".txt"), "u1\\n");
+        return { kind: "completed", summary: "u1 complete", outcome: "NOT_REQUIRED" };
+      },
+    } });
+    process.exit(4);
+  `;
+  const child = childRunner(script, env);
+  const exit = await Promise.race([
+    child.exited,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`candidate-check crash child did not exit\\n${child.output()}`)), 15_000)),
+  ]);
+  assert.equal(exit.signal, "SIGKILL", child.output());
+
+  const store = new OperationStore(workspace, stateDir, env.HOME);
+  const crashed = store.load("op-candidate-check-crash");
+  const record = crashed.qualityChanges.find((item) => item.binding.sourceUnitId === "u1")!;
+  assert.equal(record.checkRuns.length, 1);
+  assert.equal(record.checkRuns[0]!.outcome, "PENDING", "crash must leave the durable intent unresolved");
+  assert.equal(fs.readFileSync(marker, "utf8").trim().split(/\r?\n/).length, 1);
+
+  const resumed = await driveOperation(crashed, { store, entry: "existing", resumeAfterDecision: true, executor: {
+    integrationPolicy: () => ({ verificationCommands: ["git show --check --oneline HEAD"] }),
+    run: async () => { throw new Error("implementation and pending candidate check must not be replayed"); },
+  } });
+  assert.equal(resumed.status, "BLOCKED");
+  assert.equal(store.load("op-candidate-check-crash").qualityChanges[0]!.checkRuns[0]!.outcome, "UNKNOWN");
+  assert.equal(fs.readFileSync(marker, "utf8").trim().split(/\r?\n/).length, 1, "resume must not dispatch the command a second time");
+  assert.equal(fs.existsSync(path.join(crashed.git!.baseDir, "quality-checks", record.checkRuns[0]!.runId)), false,
+    "recovery cleans the abandoned check worktree before blocking");
+});
+
+test("process death after durable reviewer intent blocks recovery without replaying the review", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-review-crash-"));
+  const workspace = makeRepo();
+  const stateDir = path.join(root, "tasks");
+  const env = { ...isolatedEnv(root), REVIEW_WORKSPACE: workspace, REVIEW_STATE_DIR: stateDir };
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const script = `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { newOperation } from "./src/core/operation.ts";
+    import { ensureIntegrationWorktree, newOperationGitState, planOperationGit } from "./src/core/operation_git.ts";
+    import { driveOperation, OperationStore } from "./src/core/operation_runner.ts";
+    const workspace = process.env.REVIEW_WORKSPACE;
+    const store = new OperationStore(workspace, process.env.REVIEW_STATE_DIR);
+    const state = newOperation("op-quality-review-crash", "review crash", [
+      { id: "u1", title: "u1", prompt: "u1", acceptanceCriteria: ["u1 writes its requested result."], executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
+    ], [{ id: "r1", provider: "http://127.0.0.1:9", endpoint: "http://127.0.0.1:9/v1", model: "m", capabilities: ["tools"], rank: 0 }], Date.now(), { executionBudget: { cpuMilli: 1000, memoryBytes: 1024 } });
+    const plan = planOperationGit(workspace, state.id);
+    state.git = newOperationGitState(plan);
+    state.git.verificationChecks = [{ id: "candidate-whitespace", purpose: "Reject whitespace errors in the frozen candidate", command: "git show --check --oneline HEAD", requirement: "required", cwd: ".", timeoutMs: 30000 }];
+    ensureIntegrationWorktree(plan, state.git);
+    await driveOperation(state, { store, executor: { run: async (unit, _resource, ctx) => {
+      if (unit.role?.startsWith("quality_")) process.kill(process.pid, "SIGKILL");
+      fs.writeFileSync(path.join(ctx.workspace, unit.id + ".txt"), "u1\\n");
+      return { kind: "completed", summary: "u1 complete", outcome: "NOT_REQUIRED" };
+    }, integrationPolicy: () => ({ verificationCommands: ["git show --check --oneline HEAD"] }) } });
+    process.exit(4);
+  `;
+  const child = childRunner(script, env);
+  const exit = await Promise.race([
+    child.exited,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`review-crash child did not exit\\n${child.output()}`)), 15_000)),
+  ]);
+  assert.equal(exit.signal, "SIGKILL", child.output());
+
+  const store = new OperationStore(workspace, stateDir, env.HOME);
+  const crashed = store.load("op-quality-review-crash");
+  const record = crashed.qualityChanges.find((item) => item.binding.sourceUnitId === "u1")!;
+  assert.equal(record.reviewRuns.length, 1);
+  assert.equal(record.reviewRuns[0]!.outcome, "PENDING");
+  let reviewerDispatches = 0;
+  const resumed = await driveOperation(crashed, {
+    store,
+    executor: { run: async (unit) => {
+      if (unit.role?.startsWith("quality_")) reviewerDispatches++;
+      throw new Error("completed source work or pending reviewer must not be replayed");
+    } },
+    entry: "existing",
+  });
+  assert.equal(resumed.status, "BLOCKED");
+  assert.equal(reviewerDispatches, 0);
+  assert.equal(store.load("op-quality-review-crash").qualityChanges[0]!.reviewRuns.length, 1);
+  assert.equal((resumed.integrations ?? []).some((receipt) => receipt.unitId === "u1"), false);
+});
+
+test("malformed quality reviewer output settles evidence and blocks the merge", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-review-malformed-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-quality-review-malformed", unitSpecs(["u1"]));
+  const before = git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]);
+  const runner = new OperationRunner(state, {
+    executor: {
+      ...writingExecutor,
+      run: async (unit, selectedResource, ctx) => {
+        if (unit.role === "quality_ai_slop") return { kind: "completed", summary: "looks fine", outcome: "REVIEW_SUBMITTED" };
+        return writingExecutor.run(unit, selectedResource, ctx);
+      },
+    },
+    persist: () => undefined,
+  });
+
+  const result = await runner.run();
+
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]), before);
+  assert.equal((state.integrations ?? []).some((receipt) => receipt.unitId === "u1"), false);
+  const actions = state.units.find((unit) => unit.id === "u1")!.blocked!.decision.options.map((option) => option.action.kind);
+  assert.ok(actions.length > 0 && actions.every((action) => action === "cancel_operation"), "malformed reviewer output has no safe replay path");
+  assert.match(state.units.find((unit) => unit.id === "u1")!.blocked!.decision.question, /cannot be safely repaired by replaying the reviewer/);
+  const record = state.qualityChanges.find((item) => item.binding.sourceUnitId === "u1")!;
+  assert.equal(record.reviewRuns.length, 1);
+  assert.equal(record.reviewRuns[0]!.outcome, "MALFORMED");
+  assert.ok(state.events.some((event) => event.type === "QUALITY_REVIEW_BLOCKED" && event.unitId === "u1"));
+});
+
+test("dedicated quality reviewer results cannot be frozen or integrated as code candidates", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-reviewer-no-merge-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-quality-reviewer-no-merge", [{
+    id: "review-security", title: "Security review", role: "quality_security", prompt: "Review the frozen candidate",
+  }]);
+  const integrationTip = git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]);
+  let executorCalls = 0;
+  const runner = new OperationRunner(state, {
+    executor: {
+      ...writingExecutor,
+      run: async (unit, _resource, ctx) => {
+        executorCalls++;
+        fs.writeFileSync(path.join(ctx.workspace!, "review-output.txt"), "should never be treated as implementation");
+        return { kind: "completed", summary: "security review report", outcome: "REVIEW_SUBMITTED" };
+      },
+    },
+    persist: () => undefined,
+  });
+
+  await runner.run();
+
+  assert.equal(executorCalls, 1);
+  assert.equal(git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]), integrationTip);
+  assert.equal((state.integrations ?? []).some((receipt) => receipt.unitId === "review-security"), false);
+  assert.equal(state.git!.units["review-security"]!.frozenCandidate, undefined);
+  assert.equal(state.qualityChanges.length, 0);
+  assert.deepEqual(
+    state.events.filter((event) => event.type === "INTEGRATION_SKIPPED" && event.unitId === "review-security").map((event) => event.detail),
+    [{ reason: "quality_review_evidence_not_linked" }],
+  );
+  assert.equal(state.units.find((unit) => unit.id === "review-security")?.status, "BLOCKED");
+});
+
+test("operation runner refuses a quality review before agent creation when frozen change context is not wired", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-reviewer-missing-context-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-quality-reviewer-missing-context", [{
+    id: "review-security", title: "Security review", role: "quality_security", prompt: "Review the frozen candidate",
+  }]);
+  const integrationTip = git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]);
+  let agentCreations = 0;
+  const executor = new AgentWorkUnitExecutor({
+    baseConfig: agentConfig("http://127.0.0.1:9/v1", workspace),
+    createAgent: () => { agentCreations++; throw new Error("agent must not be created without frozen review context"); },
+  });
+  const runner = new OperationRunner(state, { executor, persist: () => undefined });
+
+  await runner.run();
+
+  assert.equal(agentCreations, 0, "missing frozen context must fail before inference or agent construction");
+  assert.equal(git(state.git!.integrationWorktree, ["rev-parse", "HEAD"]), integrationTip);
+  assert.equal((state.integrations ?? []).some((receipt) => receipt.unitId === "review-security"), false);
+  assert.equal(state.git!.units["review-security"]!.frozenCandidate, undefined);
+  assert.equal(state.units.find((unit) => unit.id === "review-security")?.status, "BLOCKED");
 });
 
 test("ACC-V11-CTX-04: checkpoint restore then resume fails closed as UNVERIFIED", async (t) => {

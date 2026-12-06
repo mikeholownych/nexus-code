@@ -98,6 +98,8 @@ export type DecisionAction =
   | { kind: "set_inputs" }
   /** Remove this unit's context budget and run it again (the resource limit still applies). */
   | { kind: "lift_context_budget" }
+  /** Re-evaluate the quality gate and resume only a durably frozen integration; never reruns implementation work. */
+  | { kind: "resume_integration" }
   /** Drop an advisory unit (required units cannot be dropped: the objective would be unmet). */
   | { kind: "drop" }
   | { kind: "cancel_operation" }
@@ -194,6 +196,8 @@ export interface WorkUnit {
   contextBudget?: number;
   /** Operator-declared paths a reviewed change may touch; a reviewer's evidence package carries it, and a diff outside it is rejected. */
   authorizedScope?: string[];
+  /** Declared, testable outcomes used as frozen acceptance context for independent review. */
+  acceptanceCriteria?: string[];
   /** Operator-declared assumptions that remain unverified and must be considered by a review unit. */
   unresolvedAssumptions?: string[];
   /** Named inputs the unit's role contract requires (specialists); enforced before the unit starts. */
@@ -244,6 +248,10 @@ export type OperationEventType =
   | "CHECKPOINT_RESTORED"
   | "WORK_INTEGRATED"
   | "INTEGRATION_REJECTED"
+  | "QUALITY_REVIEW_STARTED"
+  | "QUALITY_REVIEW_SUBMITTED"
+  | "QUALITY_REVIEW_FAILED"
+  | "QUALITY_REVIEW_BLOCKED"
   | "WORKTREE_RETAINED";
 
 export interface OperationEvent {
@@ -305,6 +313,17 @@ export const DEFAULT_OPERATION_POLICY: OperationPolicy = {
   maxInferenceCalls: DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
 };
 
+/** Exact content identity captured before review. The commit identifies content; callers still re-check it before merge. */
+export interface FrozenOperationCandidate {
+  unitId: string;
+  baseRevision: string;
+  candidateRevision: string;
+  baseTree: string;
+  candidateTree: string;
+  changedPaths: string[];
+  patchSha256: string;
+}
+
 /** One unit's worktree/branch in an isolated operation. */
 export interface OperationGitUnit {
   branch: string;
@@ -322,6 +341,14 @@ export interface OperationGitUnit {
   snapshotRun?: string;
   /** Durable owner identity for the worktree/unit while it is active or retained. */
   ownerId?: string;
+  /** Exact candidate identity saved before the runner queues integration. */
+  frozenCandidate?: FrozenOperationCandidate;
+  /** Completed executor result saved with the candidate so a restart can integrate without rerunning the unit. */
+  pendingIntegration?: {
+    summary: string;
+    outcome: string;
+    verification?: UnitVerificationReceipt;
+  };
 }
 
 /** Opt-in Git isolation for an operation (`spec.git.isolate`). */
@@ -473,6 +500,192 @@ export interface IntegrationReceipt {
   verificationBinding?: IntegrationVerificationBinding;
 }
 
+export type QualityCheckOutcome = "PENDING" | "PASSED" | "FAILED" | "SKIPPED" | "UNAVAILABLE" | "NOT_APPLICABLE" | "TIMED_OUT" | "CANCELLED" | "ERROR" | "UNKNOWN";
+export type QualityReviewOutcome = "PENDING" | "SUBMITTED" | "INCOMPLETE" | "LEGACY_UNBOUND" | "UNAVAILABLE" | "FAILED" | "TIMED_OUT" | "CANCELLED" | "MALFORMED" | "ERROR" | "UNKNOWN";
+export type QualityDisposition = "UNRESOLVED" | "FIXED" | "ACCEPTED_WITH_RATIONALE" | "REJECTED_WITH_REASON";
+export type QualityDeliveryOutcome = "PENDING" | "DELIVERED" | "FAILED";
+
+export interface QualityBaseInstruction {
+  path: string;
+  sha256: string;
+  /** Digest of the secret-redacted text actually shown to reviewers. */
+  visibleSha256: string;
+}
+
+/** Immutable source identity to which all quality evidence for one candidate is bound. */
+export interface QualityChangeBinding {
+  changeId: string;
+  /** Operation work unit whose candidate commit and diff this quality record reviews. */
+  sourceUnitId?: string;
+  workspaceId: string;
+  /** Sanitized host/namespace/repository identity, without credentials or transport query data. */
+  repositoryIdentity?: string;
+  /** Frozen task goal and acceptance criteria supplied to each reviewer. */
+  taskIntent?: string;
+  acceptanceCriteria?: string[];
+  /** Exact repository-relative paths included in the frozen candidate diff. */
+  changedPaths?: string[];
+  /** Hashes of applicable AGENTS.md files read from baseRevision; undefined means legacy/unbound. */
+  baseInstructions?: QualityBaseInstruction[];
+  baseTree: string;
+  headTree: string;
+  /** Commit identities are required for a complete reviewer report; absent only on pre-v17 records. */
+  baseRevision?: string;
+  candidateRevision?: string;
+  patchSha256: string;
+  acceptanceDigest: string;
+  instructionsDigest: string;
+  checkConfigDigest: string;
+  bindingSha256: string;
+}
+
+export interface QualityCheckRun {
+  runId: string;
+  checkId: string;
+  required: boolean;
+  applicability: "APPLICABLE" | "NOT_APPLICABLE";
+  applicabilityReason?: string;
+  command: string;
+  workingDirectory: string;
+  configurationSha256: string;
+  tool: string;
+  toolVersion: string;
+  startedAt: string;
+  completedAt?: string;
+  outcome: QualityCheckOutcome;
+  exitCode?: number | null;
+  outputSha256?: string;
+  failureReason?: string;
+}
+
+export type QualityReviewerRole = "ai_slop" | "security" | "code";
+export type QualityConfidence = "low" | "medium" | "high";
+export type QualityReviewEvidenceKind = "diff" | "source" | "test" | "supplied_check";
+export interface QualityReviewEvidence {
+  path: string;
+  lineStart: number;
+  lineEnd: number;
+  kind: QualityReviewEvidenceKind;
+}
+export interface QualityReviewFinding {
+  id: string;
+  title: string;
+  severity?: "critical" | "high" | "medium" | "low";
+  confidence?: QualityConfidence;
+  trigger?: string;
+  impact?: string;
+  /** Security and Code reports identify their primary changed-code location here. */
+  path?: string;
+  lineStart?: number;
+  lineEnd?: number;
+  evidence: QualityReviewEvidence[];
+}
+export interface QualityReviewTopReason {
+  reason: string;
+  evidence: QualityReviewEvidence[];
+}
+export interface QualityReviewNavigation {
+  changedSymbols: string[];
+  callersInspected: string[];
+  calleesInspected: string[];
+  constraintsAndTestsInspected: string[];
+  untracedAreas: string[];
+}
+interface QualityReviewReportBase {
+  role: QualityReviewerRole;
+  promptVersion: string;
+  changeId: string;
+  baseRevision: string | null;
+  candidateRevision: string | null;
+  contextDigest: string | null;
+  reviewStatus: "COMPLETE" | "INCOMPLETE";
+  findings: QualityReviewFinding[];
+  limitations: string[];
+}
+export interface QualityAiSlopReport extends QualityReviewReportBase {
+  role: "ai_slop";
+  rating: "Low" | "Medium" | "Large" | null;
+  slopConcern: boolean | null;
+  topReasons: [QualityReviewTopReason, QualityReviewTopReason];
+}
+export interface QualitySecurityReport extends QualityReviewReportBase {
+  role: "security";
+  securityConcern: boolean | null;
+}
+export interface QualityCodeReport extends QualityReviewReportBase {
+  role: "code";
+  defectFound: boolean | null;
+  navigation: QualityReviewNavigation;
+}
+export type QualityReviewerReport = QualityAiSlopReport | QualitySecurityReport | QualityCodeReport;
+export interface LegacyQualityFinding {
+  findingId: string;
+  summary: string;
+  sourceLocation?: string;
+  trigger?: string;
+  impact?: string;
+  severity?: "critical" | "high" | "medium" | "low";
+  confidence?: number;
+}
+export interface LegacyQualityReviewEvidence {
+  legacyReportSha256?: string;
+  signal?: boolean;
+  slopRating?: "Low" | "Medium" | "Large";
+  findings: LegacyQualityFinding[];
+  /** Structured v17 reports preserved for history after their incomplete context binding is retired. */
+  structuredReport?: QualityReviewerReport;
+}
+
+export interface QualityReviewRun {
+  runId: string;
+  role: QualityReviewerRole;
+  invocationId: string;
+  provider: string;
+  model: string;
+  promptSha256: string;
+  instructionsSha256: string;
+  bindingSha256: string;
+  startedAt: string;
+  completedAt?: string;
+  outcome: QualityReviewOutcome;
+  report?: QualityReviewerReport;
+  reportSha256?: string;
+  /** Pre-v17 summaries lack the canonical reviewer output and can never satisfy eligibility. */
+  legacy?: LegacyQualityReviewEvidence;
+  failureReason?: string;
+}
+
+export interface QualityFindingDisposition {
+  dispositionId: string;
+  reviewRunId: string;
+  findingId: string;
+  decision: QualityDisposition;
+  actor: string;
+  reason: string;
+  at: string;
+  replacementReviewRunId?: string;
+}
+
+export interface QualityDeliveryAttempt {
+  attemptId: string;
+  evidenceKind: "check" | "finding";
+  evidenceId: string;
+  targetUnitId: string;
+  attemptedAt: string;
+  outcome: QualityDeliveryOutcome;
+  failureReason?: string;
+}
+
+/** Per-change quality evidence. Eligibility is derived from this record and is never persisted as a pass flag. */
+export interface QualityChangeRecord {
+  formatVersion: 1;
+  binding: QualityChangeBinding;
+  checkRuns: QualityCheckRun[];
+  reviewRuns: QualityReviewRun[];
+  findingDispositions: QualityFindingDisposition[];
+  deliveryAttempts: QualityDeliveryAttempt[];
+}
+
 export interface DurableOperationState {
   /** Operation document version; see `operation_schema.ts`. Independent of the task-store envelope version. */
   schemaVersion: typeof CURRENT_OPERATION_SCHEMA_VERSION;
@@ -500,6 +713,8 @@ export interface DurableOperationState {
   startCommit?: string;
   /** Accepted unit integrations, oldest first. */
   integrations?: IntegrationReceipt[];
+  /** Per-candidate quality records, oldest first; merge eligibility is derived, never stored as a mutable flag. */
+  qualityChanges: QualityChangeRecord[];
   /** Operator-created conversation snapshots, oldest first. */
   contextCheckpoints?: ContextCheckpoint[];
   /** Typed inter-unit messages, oldest first; bounded (see `operation_messages.ts`). */
@@ -639,6 +854,8 @@ export interface WorkUnitSpec {
   contextBudget?: number;
   /** Paths (files or directories) a reviewed change may touch; absent declares no scope. */
   authorizedScope?: string[];
+  /** Declared, testable outcomes used as frozen acceptance context for independent review. */
+  acceptanceCriteria?: string[];
   /** Assumptions the reviewer must treat as unverified when assessing the candidate. */
   unresolvedAssumptions?: string[];
   /** Named inputs for a specialist role's contract (see SPECIALIST_CONTRACTS[role].inputRequirements). */
@@ -649,6 +866,15 @@ export interface WorkUnitSpec {
 export function unresolvedAssumptionsProblem(value: unknown): string | undefined {
   if (!Array.isArray(value) || value.length > 32 || value.some((a) => typeof a !== "string" || a.length > 1000)) {
     return "unresolvedAssumptions must contain at most 32 strings of at most 1000 characters";
+  }
+  return undefined;
+}
+
+/** Bound acceptance context so reviews use explicit outcomes instead of criteria inferred from model-written summaries. */
+export function acceptanceCriteriaProblem(value: unknown): string | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 32
+      || value.some((criterion) => typeof criterion !== "string" || !criterion.trim() || criterion.length > 2000)) {
+    return "acceptanceCriteria must contain 1 to 32 non-empty strings of at most 2000 characters";
   }
   return undefined;
 }
@@ -692,6 +918,10 @@ export function newOperation(
       throw new Error(`Work unit '${u.id}': contextBudget must be a positive integer number of tokens`);
     }
     if (u.authorizedScope !== undefined) normalizeScope(u.id, u.authorizedScope);
+    if (u.acceptanceCriteria !== undefined) {
+      const problem = acceptanceCriteriaProblem(u.acceptanceCriteria);
+      if (problem) throw new Error(`Work unit '${u.id}': ${problem}`);
+    }
     if (u.unresolvedAssumptions !== undefined) {
       const problem = unresolvedAssumptionsProblem(u.unresolvedAssumptions);
       if (problem) throw new Error(`Work unit '${u.id}': ${problem}`);
@@ -740,6 +970,7 @@ export function newOperation(
       ...(u.executionResources ? { executionResources: { ...u.executionResources } } : {}),
       ...(u.contextBudget !== undefined ? { contextBudget: u.contextBudget } : {}),
       ...(u.authorizedScope ? { authorizedScope: normalizeScope(u.id, u.authorizedScope) } : {}),
+      ...(u.acceptanceCriteria ? { acceptanceCriteria: redactForPersistence([...u.acceptanceCriteria]) } : {}),
       ...(u.unresolvedAssumptions ? { unresolvedAssumptions: redactForPersistence([...u.unresolvedAssumptions]) } : {}),
       // A specialist unit always records its inputs (possibly none): a unit with no `inputs` field predates input
       // enforcement and is grandfathered by the executor.
@@ -753,6 +984,7 @@ export function newOperation(
     resources: resources.map((r) => ({ ...r })),
     conditions: [],
     events: [],
+    qualityChanges: [],
     policy: { ...DEFAULT_OPERATION_POLICY, ...policy },
   };
 }

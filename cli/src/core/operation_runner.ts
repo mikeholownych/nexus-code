@@ -5,12 +5,13 @@
  */
 import { credentialStorageHome, operatorSetting, storedCredentialFor } from "../client.js";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { HarnessConfig } from "../types.js";
 import { realRecoveryClock, type RecoveryClock } from "./provider_recovery.js";
-import { ConvergenceScheduler, type Assignment, type Decision, type DurableOperationState, type IntegrationVerificationBinding, type IntegrationVerificationIntent, type MergedCheck, type OperationEvent, type OperationMessage, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
+import { ConvergenceScheduler, type Assignment, type Decision, type DurableOperationState, type FrozenOperationCandidate, type IntegrationVerificationBinding, type IntegrationVerificationIntent, type MergedCheck, type OperationEvent, type OperationMessage, type QualityChangeBinding, type QualityChangeRecord, type QualityCheckRun, type QualityReviewRun, type QualityReviewerReport, type QualityReviewerRole, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
 import { markDelivered, publishMessage, undeliveredFor } from "./operation_messages.js";
 import { OperationGit, ensureIntegrationWorktree, type OperationGitPlan } from "./operation_git.js";
 import { REQUIREMENTS_CAPABILITY, READ_OBJECTIVE_CAPABILITY } from "./objective.js";
@@ -32,6 +33,11 @@ import type { BoundaryRules } from "./boundary_rules.js";
 import { MAX_CONCURRENT_UNITS, MAX_OPERATION_ACTIVE_MS } from "./operation_schema.js";
 import { SharedResourceAdmission, type ExecutionResourceVector, type ResourceSlotLease } from "./shared_resource_admission.js";
 import { collectOperationUsage, operationTaskWorkspace } from "./operation_usage.js";
+import { createQualityChangeRecord, evaluateQualityGate, requiredQualityChecks } from "./quality_gate.js";
+import { operationVerificationApplies, operationVerificationDefinitionDigest } from "./operation_verification.js";
+import { ROLE_PROFILES, qualityReviewerRoleName, roleRequirements, type QualityReviewerRoleName } from "./roles.js";
+import { buildQualityReviewPrompt, materializeQualityBaseInstructions, qualityReviewPromptSha256 } from "./quality_review_prompts.js";
+import { hasFrozenQualityReviewContext, qualityReviewReportSha256, validateQualityReviewerReportForBinding } from "./operation_schema.js";
 import {
   activateInferenceSubmissionAdmissionScope,
   InferenceAdmissionPersistenceError,
@@ -55,6 +61,23 @@ export interface UnitRunContext {
   dependencies: Array<{ id: string; title: string; summary: string; outcome?: string; verification?: UnitVerificationReceipt; failed?: true }>;
   /** Isolated operations: the commit the operation started from, which a review unit diffs against. */
   baseCommit?: string;
+  /** Trusted frozen change binding required by dedicated quality-review roles. */
+  qualityReviewBinding?: QualityChangeBinding;
+  /** Secret-filtered diff and exact candidate identity; omitted/incomplete evidence cannot produce a quality report. */
+  qualityReviewDiff?: {
+    baseRevision: string;
+    candidateRevision: string;
+    patchSha256: string;
+    changedPaths: string[];
+    text: string;
+    omitted: number;
+    omittedNew: number;
+    omittedNested: number;
+  };
+  /** Attributable verifier evidence for this exact candidate. */
+  qualityReviewCheckEvidence?: string[];
+  /** Secret-redacted repository instructions loaded from the frozen base revision and hash-checked. */
+  qualityReviewBaseInstructions?: Array<{ path: string; sha256: string; visibleSha256: string; text: string }>;
   /** SI-5: the operation's declared boundary rules, for a review unit's evidence package. */
   boundaries?: BoundaryRules;
   /** Non-isolated operations: HEAD when the operation first ran (absent outside Git, or for older operations). */
@@ -177,6 +200,18 @@ function sharedExecutionResourceCapacity(): ExecutionResourceVector {
 /** PA-2: how many verifiers held on the merged tree, for the operator's event line. */
 function mergedChecksNote(checks: readonly MergedCheck[] | undefined): string {
   return checks?.length ? ` (${checks.length} merged-tree ${checks.length === 1 ? "check" : "checks"} passed)` : "";
+}
+
+const QUALITY_REVIEWER_AGENT_ROLES: Record<QualityReviewerRole, NonNullable<WorkUnit["role"]>> = {
+  ai_slop: "quality_ai_slop",
+  security: "quality_security",
+  code: "quality_code",
+};
+const QUALITY_REVIEWER_ROLES: readonly QualityReviewerRole[] = ["ai_slop", "security", "code"];
+
+function latestQualityReview(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun | undefined {
+  return record.reviewRuns.filter((run) => run.role === role)
+    .reduce<QualityReviewRun | undefined>((latest, run) => !latest || Date.parse(run.startedAt) >= Date.parse(latest.startedAt) ? run : latest, undefined);
 }
 
 export class OperationRunner {
@@ -386,7 +421,14 @@ export class OperationRunner {
         return this.state;
       }
     }
+    const interruptedCheckFailure = this.settleInterruptedCandidateChecks();
+    if (interruptedCheckFailure) {
+      this.blockOnGit(interruptedCheckFailure);
+      return this.state;
+    }
     this.recordStartCommit();
+    this.reconcileIntegrated();
+    await this.recoverPendingIntegrations(signal);
     this.reconcileIntegrated();
     this.scheduler.reconcileInterruptedRuns();
     // Persist every interrupted-run accounting transition before the first revalidation await.
@@ -771,52 +813,27 @@ export class OperationRunner {
           options: [{ label: "restart from the merged source and verify", action: { kind: "retry", restart: true } }],
         };
       }
-      const result: UnitRunResult = await withInferenceSubmissionAdmissionScope(async (scope) => {
-        activateInferenceSubmissionAdmissionScope(
-          scope,
-          (estimatedInputTokens, requestedOutputTokens) => {
-            return this.reserveInferenceSubmission(estimatedInputTokens, requestedOutputTokens);
-          },
-          {
-            requireOutputTokenLimit: this.state.policy.maxTotalTokens !== undefined,
-            reserve: () => this.state.inferenceCalls,
-            markDispatched: (reservation) => {
-              if (typeof reservation !== "number") throw new Error("Provider request was dispatched without a durable operation reservation.");
-              const pendingBefore = [...(this.state.pendingInferenceCalls ?? [])];
-              this.state.pendingInferenceCalls ??= [];
-              if (!this.state.pendingInferenceCalls.includes(reservation)) this.state.pendingInferenceCalls.push(reservation);
-              try {
-                this.save();
-              } catch (error) {
-                this.state.pendingInferenceCalls = pendingBefore;
-                throw error;
-              }
-            },
-            settle: (reservation, outcome) => {
-              if (typeof reservation !== "number") throw new Error("Provider request outcome has no durable operation reservation.");
-              const pendingBefore = [...(this.state.pendingInferenceCalls ?? [])];
-              const unknownBefore = this.state.inferenceOutcomeUnknowns;
-              this.state.pendingInferenceCalls = (this.state.pendingInferenceCalls ?? []).filter((call) => call !== reservation);
-              if (outcome === "unknown") this.state.inferenceOutcomeUnknowns += 1;
-              try {
-                this.save();
-              } catch (error) {
-                // Keep memory aligned with the last durable record so a later checkpoint cannot
-                // erase the pending marker recovery needs to prevent unsafe replay.
-                this.state.pendingInferenceCalls = pendingBefore;
-                this.state.inferenceOutcomeUnknowns = unknownBefore;
-                throw error;
-              }
-            },
-          },
-        );
-        return this.opts.executor.run(unit, resource, ctx);
-      });
+      const result: UnitRunResult = await this.withInferenceAdmission(() => this.opts.executor.run(unit, resource, ctx));
       if (result.kind === "completed") {
         this.recordDelivery(unit.id, messages);
         this.save();
       }
       if (result.kind !== "completed" || !this.git) return result;
+      if (qualityReviewerRoleName(unit.role)) {
+        const reason = `dedicated quality reviewer unit ${unit.id} cannot be integrated as a source-code candidate; its report must first be appended to its frozen quality change`;
+        this.scheduler.emit("INTEGRATION_SKIPPED", reason, {
+          unitId: unit.id,
+          detail: { reason: "quality_review_evidence_not_linked" },
+        });
+        this.reportPreservedWorktrees([unit.id]);
+        return {
+          kind: "failed",
+          cause: "INTEGRATION_FAILED",
+          reason,
+          question: `${unit.title}: its result is not linked to a frozen quality change, so Nexus will not treat it as an implementation candidate. Stop and run it through the quality-review lifecycle?`,
+          options: [],
+        };
+      }
       if (this.git.isSnapshotUnit(unit.id)) {
         // Its branch carries another unit's unverified candidate: the diagnosis is the result, nothing is merged.
         this.scheduler.emit("INTEGRATION_SKIPPED", `${unit.id} was not integrated: it ran on a snapshot of an unverified candidate.`, {
@@ -826,7 +843,58 @@ export class OperationRunner {
         this.reportPreservedWorktrees([unit.id]);
         return result;
       }
-      return this.enqueueIntegration(unit, result, signal);
+      let frozenCandidate: FrozenOperationCandidate;
+      try {
+        frozenCandidate = this.git.freezeCandidate(unit.id);
+        const gitUnit = this.state.git?.units[unit.id];
+        if (!gitUnit) throw new Error(`unit ${unit.id} has no durable Git state for its frozen candidate`);
+        const previousCandidate = gitUnit.frozenCandidate;
+        const previousPending = gitUnit.pendingIntegration;
+        const previousQualityChanges = this.state.qualityChanges;
+        gitUnit.frozenCandidate = frozenCandidate;
+        gitUnit.pendingIntegration = {
+          summary: result.summary,
+          outcome: result.outcome,
+          ...(result.verification ? { verification: { ...result.verification } } : {}),
+        };
+        try {
+          const qualityRecord = createQualityChangeRecord({
+            operationId: this.state.id,
+            objective: this.state.objective,
+            unit,
+            repositoryRoot: this.state.git!.repoRoot,
+            candidate: frozenCandidate,
+            checkConfiguration: {
+              verificationChecks: this.state.git!.verificationChecks ?? [],
+              integrationVerifiers: this.state.git!.integrationVerifiers ?? [],
+              executorPolicy: this.opts.executor.integrationPolicy?.() ?? null,
+            },
+          });
+          const existingQualityRecord = this.state.qualityChanges.find((record) => record.binding.changeId === qualityRecord.binding.changeId);
+          if (existingQualityRecord && existingQualityRecord.binding.bindingSha256 !== qualityRecord.binding.bindingSha256) {
+            throw new Error(`quality change identity collision for unit ${unit.id}`);
+          }
+          if (!existingQualityRecord) this.state.qualityChanges = [...this.state.qualityChanges, qualityRecord];
+          this.save();
+        } catch (error) {
+          if (previousCandidate) gitUnit.frozenCandidate = previousCandidate;
+          else delete gitUnit.frozenCandidate;
+          if (previousPending) gitUnit.pendingIntegration = previousPending;
+          else delete gitUnit.pendingIntegration;
+          this.state.qualityChanges = previousQualityChanges;
+          throw error;
+        }
+      } catch (error: any) {
+        const reason = `unit ${unit.id}'s candidate could not be frozen before integration: ${error?.message ?? error}`;
+        return {
+          kind: "failed",
+          cause: "INTEGRATION_FAILED",
+          reason,
+          question: `${unit.title} completed, but its candidate could not be safely frozen (${reason}). Retry, or stop?`,
+          options: [{ label: "retry", action: { kind: "retry" } }],
+        };
+      }
+      return this.enqueueIntegration(unit, result, frozenCandidate, resource.id, signal);
     } catch (err: any) {
       if (signal?.aborted) return { kind: "cancelled" };
       if (err instanceof OperationInferenceAdmissionError) {
@@ -969,6 +1037,47 @@ export class OperationRunner {
     delete this.state.blocked;
     this.scheduler.emit("OPERATION_PAUSED", reason, { detail: { reason: "inference_submission_history_unknown", knownInferenceSubmissions: this.state.inferenceCalls, maxInferenceCalls: cap } });
     this.save();
+  }
+
+  /** Apply the durable operation-wide admission boundary to every provider request, including reviewer turns. */
+  private withInferenceAdmission<T>(dispatch: () => Promise<T>): Promise<T> {
+    return withInferenceSubmissionAdmissionScope(async (scope) => {
+      activateInferenceSubmissionAdmissionScope(
+        scope,
+        (estimatedInputTokens, requestedOutputTokens) => this.reserveInferenceSubmission(estimatedInputTokens, requestedOutputTokens),
+        {
+          requireOutputTokenLimit: this.state.policy.maxTotalTokens !== undefined,
+          reserve: () => this.state.inferenceCalls,
+          markDispatched: (reservation) => {
+            if (typeof reservation !== "number") throw new Error("Provider request was dispatched without a durable operation reservation.");
+            const pendingBefore = [...(this.state.pendingInferenceCalls ?? [])];
+            this.state.pendingInferenceCalls ??= [];
+            if (!this.state.pendingInferenceCalls.includes(reservation)) this.state.pendingInferenceCalls.push(reservation);
+            try {
+              this.save();
+            } catch (error) {
+              this.state.pendingInferenceCalls = pendingBefore;
+              throw error;
+            }
+          },
+          settle: (reservation, outcome) => {
+            if (typeof reservation !== "number") throw new Error("Provider request outcome has no durable operation reservation.");
+            const pendingBefore = [...(this.state.pendingInferenceCalls ?? [])];
+            const unknownBefore = this.state.inferenceOutcomeUnknowns;
+            this.state.pendingInferenceCalls = (this.state.pendingInferenceCalls ?? []).filter((call) => call !== reservation);
+            if (outcome === "unknown") this.state.inferenceOutcomeUnknowns += 1;
+            try {
+              this.save();
+            } catch (error) {
+              this.state.pendingInferenceCalls = pendingBefore;
+              this.state.inferenceOutcomeUnknowns = unknownBefore;
+              throw error;
+            }
+          },
+        },
+      );
+      return dispatch();
+    });
   }
 
   private reserveInferenceSubmission(estimatedInputTokens?: number, requestedOutputTokens?: number): number | undefined {
@@ -1123,7 +1232,7 @@ export class OperationRunner {
    * worktree, so merges happen one at a time. The returned promise resolves with what the unit's completion becomes
    * (the original result on success, or a decision-bearing failure).
    */
-  private enqueueIntegration(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, signal?: AbortSignal): Promise<UnitRunResult> {
+  private enqueueIntegration(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, leasedResourceId: string, signal?: AbortSignal): Promise<UnitRunResult> {
     this.scheduler.emit("INTEGRATION_QUEUED", `${unit.id} queued for integration.`, { unitId: unit.id });
     const job = async (): Promise<UnitRunResult> => {
       const current = this.scheduler.unit(unit.id);
@@ -1134,7 +1243,7 @@ export class OperationRunner {
         });
         return { kind: "cancelled" };
       }
-      return this.integrateUnit(unit, result, signal);
+      return this.integrateUnit(unit, result, frozenCandidate, leasedResourceId, signal);
     };
     const next = this.integrationChain.then(job, job);
     this.integrationChain = next.then(
@@ -1174,8 +1283,446 @@ export class OperationRunner {
     return others.length ? ` (${unit.id} against integrated ${others.join(", ")})` : "";
   }
 
+  private qualityReviewFailure(unit: WorkUnit, reason: string, allowDispositionReevaluation = false): UnitRunResult {
+    const detail = reason.slice(0, 500);
+    this.scheduler.emit("QUALITY_REVIEW_BLOCKED", `${unit.id} was not integrated because quality review is incomplete.`, {
+      unitId: unit.id,
+      detail: { reason: detail },
+    });
+    return {
+      kind: "failed",
+      cause: "INTEGRATION_FAILED",
+      reason: `quality review blocked integration: ${detail}`,
+      question: `${unit.title} remains frozen and unmerged because required quality evidence is incomplete (${detail}).${allowDispositionReevaluation ? " Record a valid disposition, then re-evaluate this exact candidate; the implementation unit will not be rerun." : " This outcome cannot be safely repaired by replaying the reviewer; stop and resolve it through a new operation."}`,
+      options: allowDispositionReevaluation
+        ? [
+          { label: "re-evaluate the frozen candidate and retry integration", action: { kind: "resume_integration" } },
+          { label: "stop", action: { kind: "cancel_operation" } },
+        ]
+        : [{ label: "stop", action: { kind: "cancel_operation" } }],
+    };
+  }
+
+  private appendQualityReviewRun(record: QualityChangeRecord, run: QualityReviewRun): void {
+    const before = record.reviewRuns;
+    record.reviewRuns = [...before, run];
+    try {
+      this.save();
+    } catch (error) {
+      record.reviewRuns = before;
+      throw error;
+    }
+  }
+
+  private settleQualityReviewRun(record: QualityChangeRecord, runId: string, settled: QualityReviewRun): void {
+    const before = record.reviewRuns;
+    const index = before.findIndex((candidate) => candidate.runId === runId && candidate.outcome === "PENDING");
+    if (index < 0) throw new Error(`pending quality review '${runId}' is missing; refusing to invent a settlement`);
+    record.reviewRuns = before.map((candidate, candidateIndex) => candidateIndex === index ? settled : candidate);
+    try {
+      this.save();
+    } catch (error) {
+      // A failed settlement write must leave the last durable PENDING marker intact in memory too.
+      record.reviewRuns = before;
+      throw error;
+    }
+  }
+
+  private appendQualityCheckRun(record: QualityChangeRecord, run: QualityCheckRun): void {
+    const before = record.checkRuns;
+    record.checkRuns = [...before, run];
+    try { this.save(); }
+    catch (error) { record.checkRuns = before; throw error; }
+  }
+
+  private settleQualityCheckRun(record: QualityChangeRecord, runId: string, settled: QualityCheckRun): void {
+    const before = record.checkRuns;
+    const index = before.findIndex((candidate) => candidate.runId === runId && candidate.outcome === "PENDING");
+    if (index < 0) throw new Error(`pending quality check '${runId}' is missing; refusing to invent a settlement`);
+    record.checkRuns = before.map((candidate, candidateIndex) => candidateIndex === index ? settled : candidate);
+    try { this.save(); }
+    catch (error) { record.checkRuns = before; throw error; }
+  }
+
+  /** On process restart, an earlier PENDING candidate check has an unknown outcome and must never be replayed. */
+  private settleInterruptedCandidateChecks(): string | undefined {
+    for (const record of this.state.qualityChanges) {
+      for (const pending of record.checkRuns.filter((run) => run.outcome === "PENDING")) {
+        try {
+          if (!this.git) throw new Error("isolated Git worktree is unavailable");
+          this.git.removeQualityCheckWorktree(pending.runId);
+          this.settleQualityCheckRun(record, pending.runId, {
+            ...pending,
+            completedAt: new Date(this.clock.now()).toISOString(),
+            outcome: "UNKNOWN",
+            failureReason: "the process ended before the candidate-check result was durably observed; automatic replay is disabled",
+          });
+        } catch (error: any) {
+          return `an interrupted candidate check '${pending.checkId}' could not be reconciled (${String(error?.message ?? error)})`;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /** Run every mandatory typed check against the exact frozen candidate before invoking reviewers or integrating it. */
+  private async runQualityChecks(
+    unit: WorkUnit,
+    frozenCandidate: FrozenOperationCandidate,
+    signal?: AbortSignal,
+  ): Promise<UnitRunResult | undefined> {
+    const record = this.state.qualityChanges.find((candidate) =>
+      candidate.binding.sourceUnitId === unit.id && candidate.binding.candidateRevision === frozenCandidate.candidateRevision);
+    if (!record) return this.qualityReviewFailure(unit, "the frozen candidate has no durable quality record");
+    const definitions = this.state.git?.verificationChecks ?? [];
+    const checks = requiredQualityChecks(definitions, record.binding.changedPaths ?? []);
+    if (!checks.length) return this.qualityReviewFailure(unit, "no mandatory trusted typed verification checks are configured");
+
+    for (const required of checks) {
+      const definition = definitions.find((candidate) => candidate.id === required.checkId);
+      if (!definition) return this.qualityReviewFailure(unit, `trusted verification definition '${required.checkId}' is missing`);
+      const latest = record.checkRuns.filter((run) => run.checkId === required.checkId)
+        .reduce<QualityCheckRun | undefined>((current, run) => !current || Date.parse(run.startedAt) >= Date.parse(current.startedAt) ? run : current, undefined);
+      if (latest) {
+        if (latest.outcome === "PENDING") {
+          try {
+            this.git?.removeQualityCheckWorktree(latest.runId);
+            this.settleQualityCheckRun(record, latest.runId, {
+              ...latest, completedAt: new Date(this.clock.now()).toISOString(), outcome: "UNKNOWN",
+              failureReason: "the process ended before the candidate-check result was durably observed; automatic replay is disabled",
+            });
+          } catch (error: any) {
+            return this.qualityReviewFailure(unit, `${required.checkId}: interrupted check could not be reconciled (${String(error?.message ?? error)})`);
+          }
+          return this.qualityReviewFailure(unit, `${required.checkId}: previous check outcome is unknown and will not be replayed`);
+        }
+        if (latest.configurationSha256 !== required.expectedConfigurationSha256) {
+          return this.qualityReviewFailure(unit, `${required.checkId}: latest result uses a different configuration digest`);
+        }
+        if (latest.applicability === "NOT_APPLICABLE" && latest.outcome === "NOT_APPLICABLE" && required.allowNotApplicable) continue;
+        if (latest.outcome !== "PASSED") {
+          return this.qualityReviewFailure(unit, `${required.checkId}: latest candidate check is ${latest.outcome}${latest.failureReason ? ` (${latest.failureReason})` : ""}`);
+        }
+        continue;
+      }
+
+      const applies = operationVerificationApplies(definition, record.binding.changedPaths ?? []);
+      const startedAt = new Date(this.clock.now()).toISOString();
+      const pending: QualityCheckRun = {
+        runId: randomUUID(), checkId: definition.id, required: true,
+        applicability: applies ? "APPLICABLE" : "NOT_APPLICABLE",
+        ...(!applies ? { applicabilityReason: "the frozen candidate changed paths do not match the conditional check scope" } : {}),
+        command: definition.command, workingDirectory: definition.cwd,
+        configurationSha256: operationVerificationDefinitionDigest(definition), tool: "nexus-verifier-shell", toolVersion: process.version,
+        startedAt, outcome: "PENDING",
+      };
+      if (!applies) {
+        this.appendQualityCheckRun(record, {
+          ...pending, completedAt: startedAt, outcome: "NOT_APPLICABLE",
+          applicabilityReason: "the frozen candidate changed paths do not match the conditional check scope",
+        });
+        continue;
+      }
+      try {
+        this.appendQualityCheckRun(record, pending);
+      } catch (error: any) {
+        return this.qualityReviewFailure(unit, `${required.checkId}: durable check intent could not be saved; command was not dispatched (${String(error?.message ?? error)})`);
+      }
+      const settled = await this.git!.runFrozenCandidateCheck(pending, frozenCandidate, definition, signal);
+      try {
+        this.settleQualityCheckRun(record, pending.runId, settled);
+      } catch (error: any) {
+        return this.qualityReviewFailure(unit, `${required.checkId}: terminal result could not be saved; the durable check attempt remains pending (${String(error?.message ?? error)})`);
+      }
+      if (settled.outcome !== "PASSED") {
+        return this.qualityReviewFailure(unit, `${required.checkId}: candidate check is ${settled.outcome}${settled.failureReason ? ` (${settled.failureReason})` : ""}`);
+      }
+    }
+    return undefined;
+  }
+
+  /** Run the three independent read-only roles against one exact candidate before the existing merge/verifier path. */
+  private async runQualityReviews(
+    unit: WorkUnit,
+    result: Extract<UnitRunResult, { kind: "completed" }>,
+    frozenCandidate: FrozenOperationCandidate,
+    leasedResourceId: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<UnitRunResult | undefined> {
+    const record = this.state.qualityChanges.find((candidate) =>
+      candidate.binding.sourceUnitId === unit.id && candidate.binding.candidateRevision === frozenCandidate.candidateRevision);
+    if (!record) return this.qualityReviewFailure(unit, "the frozen candidate has no durable quality record");
+    const binding = record.binding;
+    if (!hasFrozenQualityReviewContext(binding)) {
+      return this.qualityReviewFailure(unit, "repository identity, task intent, declared acceptance criteria, changed paths, or base instructions are missing");
+    }
+
+    let diff: ReturnType<OperationGit["qualityReviewDiff"]>;
+    let baseInstructions: ReturnType<typeof materializeQualityBaseInstructions>;
+    try {
+      diff = this.git!.qualityReviewDiff(unit.id, frozenCandidate);
+      baseInstructions = materializeQualityBaseInstructions(this.state.git!.repoRoot, binding);
+    } catch (error: any) {
+      return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${String(error?.message ?? error)})`);
+    }
+    const checkEvidence = [
+      ...record.checkRuns.map((run) => `candidate check id=${run.checkId}; outcome=${run.outcome}; configuration=${run.configurationSha256}; candidate=${binding.candidateRevision}`),
+      ...(result.verification
+        ? [`unit verifier outcome=${result.verification.status}; executedTests=${result.verification.hasExecutedTests}; candidateId=${result.verification.candidateId ?? "unbound"}; relationshipToFrozenCandidate=not_established`]
+        : []),
+    ];
+
+    const reviewerModels = new Set<string>(unit.modelsUsed);
+    for (const reviewRole of QUALITY_REVIEWER_ROLES) {
+      const existing = latestQualityReview(record, reviewRole);
+      if (existing) {
+        if (existing.outcome === "SUBMITTED" && existing.bindingSha256 === binding.bindingSha256
+            && existing.instructionsSha256 === binding.instructionsDigest
+            && existing.report?.contextDigest === binding.bindingSha256) {
+          continue;
+        }
+        const state = existing.outcome === "PENDING" || existing.outcome === "UNKNOWN"
+          ? `review attempt is ${existing.outcome}; it will not be silently replayed`
+          : `latest review attempt is ${existing.outcome}; a new candidate or explicit review retry is required`;
+        return this.qualityReviewFailure(unit, `${reviewRole}: ${state}${existing.failureReason ? ` (${existing.failureReason})` : ""}`);
+      }
+
+      const agentRole = QUALITY_REVIEWER_AGENT_ROLES[reviewRole];
+      const requirements = roleRequirements(agentRole);
+      const selection = this.registry.select(requirements, reviewerModels);
+      const resource = selection.chosen ?? this.registry.select(requirements).chosen;
+      const promptBody = buildQualityReviewPrompt({
+        role: reviewRole,
+        binding,
+        objective: this.state.objective,
+        task: unit.prompt,
+        diff,
+        checkEvidence,
+        baseInstructions,
+      });
+      const prompt = `${ROLE_PROFILES[agentRole]?.systemPromptAddendum ?? ""}\n${promptBody}\n\nSubmit only the complete JSON report through task_completed. If any required context is absent or incomplete, report INCOMPLETE.`;
+      const promptSha256 = qualityReviewPromptSha256(prompt);
+      const now = new Date(this.clock.now()).toISOString();
+      const runId = randomUUID();
+      const invocationId = randomUUID();
+
+      if (!resource) {
+        const unavailable: QualityReviewRun = {
+          runId, role: reviewRole, invocationId, provider: "unavailable", model: "unavailable",
+          promptSha256, instructionsSha256: binding.instructionsDigest, bindingSha256: binding.bindingSha256,
+          startedAt: now, completedAt: now, outcome: "UNAVAILABLE",
+          failureReason: "no eligible inference resource supports the required reviewer role",
+        };
+        try { this.appendQualityReviewRun(record, unavailable); }
+        catch (error: any) { return this.qualityReviewFailure(unit, `unavailable review could not be durably recorded (${String(error?.message ?? error)})`); }
+        return this.qualityReviewFailure(unit, `${reviewRole}: no eligible inference resource supports the required reviewer role`);
+      }
+
+      let lease: ResourceSlotLease | undefined;
+      if (resource.id !== leasedResourceId) {
+        try {
+          lease = this.resourceAdmission.acquire(resource) ?? undefined;
+        } catch (error: any) {
+          const unavailable: QualityReviewRun = {
+            runId, role: reviewRole, invocationId, provider: resource.provider, model: resource.model,
+            promptSha256, instructionsSha256: binding.instructionsDigest, bindingSha256: binding.bindingSha256,
+            startedAt: now, completedAt: now, outcome: "UNAVAILABLE",
+            failureReason: `reviewer resource admission failed: ${String(error?.message ?? error)}`.slice(0, 1000),
+          };
+          try { this.appendQualityReviewRun(record, unavailable); }
+          catch (saveError: any) { return this.qualityReviewFailure(unit, `resource admission and its evidence could not be saved (${String(saveError?.message ?? saveError)})`); }
+          return this.qualityReviewFailure(unit, `${reviewRole}: reviewer resource admission failed`);
+        }
+        if (!lease) {
+          const unavailable: QualityReviewRun = {
+            runId, role: reviewRole, invocationId, provider: resource.provider, model: resource.model,
+            promptSha256, instructionsSha256: binding.instructionsDigest, bindingSha256: binding.bindingSha256,
+            startedAt: now, completedAt: now, outcome: "UNAVAILABLE",
+            failureReason: "reviewer resource slot is already reserved",
+          };
+          try { this.appendQualityReviewRun(record, unavailable); }
+          catch (error: any) { return this.qualityReviewFailure(unit, `busy reviewer resource and its evidence could not be saved (${String(error?.message ?? error)})`); }
+          return this.qualityReviewFailure(unit, `${reviewRole}: reviewer resource slot is already reserved`);
+        }
+      }
+
+      const pending: QualityReviewRun = {
+        runId, role: reviewRole, invocationId, provider: resource.provider, model: resource.model,
+        promptSha256, instructionsSha256: binding.instructionsDigest, bindingSha256: binding.bindingSha256,
+        startedAt: now, outcome: "PENDING",
+      };
+      try {
+        this.appendQualityReviewRun(record, pending);
+      } catch (error: any) {
+        lease?.release();
+        return this.qualityReviewFailure(unit, `${reviewRole}: PENDING attempt could not be saved before inference (${String(error?.message ?? error)})`);
+      }
+      this.scheduler.emit("QUALITY_REVIEW_STARTED", `${reviewRole} review started for ${unit.id}.`, {
+        unitId: unit.id,
+        resourceId: resource.id,
+        detail: { changeId: binding.changeId, runId, invocationId, bindingSha256: binding.bindingSha256 },
+      });
+
+      const reviewerUnit = {
+        id: `quality-${reviewRole}-${binding.changeId.slice(-12)}`,
+        title: ROLE_PROFILES[agentRole]?.title ?? `${reviewRole} reviewer`,
+        role: agentRole,
+        prompt: "Review only the supplied frozen Nexus Change and return the role-specific structured report.",
+        dependsOn: [],
+        requires: requirements,
+        status: "RUNNABLE",
+        reroutes: [],
+        runs: 0,
+        unknownResumes: 0,
+        modelsUsed: [],
+      } as WorkUnit;
+      const workspace = this.git!.unitState(unit.id)?.worktree;
+      const reviewContext = {
+        signal,
+        objective: this.state.objective,
+        operationId: this.state.id,
+        dependencies: [],
+        qualityReviewBinding: binding,
+        qualityReviewDiff: diff,
+        qualityReviewCheckEvidence: checkEvidence,
+        qualityReviewBaseInstructions: baseInstructions,
+        bindAgentTask: () => { throw new Error("quality reviewer conversations must remain fresh and non-durable"); },
+        observeFailure: (failure: InferenceFailure) => this.registry.observeFailure(resource, failure),
+        observeSuccess: () => this.registry.observeSuccess(resource),
+        shouldYield: () => false,
+        ...(workspace ? { workspace } : {}),
+      };
+
+      let reviewerResult: UnitRunResult;
+      try {
+        if (signal?.aborted) reviewerResult = { kind: "cancelled" };
+        else reviewerResult = await this.withInferenceAdmission(() => this.opts.executor.run(reviewerUnit, resource, reviewContext));
+      } catch (error: any) {
+        const admissionDenied = error instanceof OperationInferenceAdmissionError || error instanceof InferenceAdmissionPersistenceError;
+        const outcome = signal?.aborted ? "CANCELLED" : admissionDenied ? "UNAVAILABLE" : "UNKNOWN";
+        const reason = signal?.aborted
+          ? "review was cancelled before a result was observed"
+          : admissionDenied
+            ? `operation inference admission refused reviewer dispatch: ${String(error?.message ?? error)}`
+            : `review execution ended without a trustworthy result: ${String(error?.message ?? error)}`;
+        const settled: QualityReviewRun = { ...pending, completedAt: new Date(this.clock.now()).toISOString(), outcome, failureReason: reason.slice(0, 1800) };
+        try { this.settleQualityReviewRun(record, runId, settled); }
+        catch (saveError: any) { lease?.release(); return this.qualityReviewFailure(unit, `${reviewRole}: result settlement failed; the durable attempt remains PENDING (${String(saveError?.message ?? saveError)})`); }
+        lease?.release();
+        return this.qualityReviewFailure(unit, `${reviewRole}: ${reason}`);
+      } finally {
+        lease?.release();
+      }
+
+      let settled: QualityReviewRun;
+      if (reviewerResult.kind === "completed") {
+        try {
+          const parsed = JSON.parse(reviewerResult.summary) as unknown;
+          const report = validateQualityReviewerReportForBinding(parsed, reviewRole, binding);
+          const outcome = report.reviewStatus === "COMPLETE" ? "SUBMITTED" : "INCOMPLETE";
+          settled = {
+            ...pending,
+            completedAt: new Date(this.clock.now()).toISOString(),
+            outcome,
+            report,
+            reportSha256: qualityReviewReportSha256(report),
+            ...(outcome === "INCOMPLETE" ? { failureReason: report.limitations.join("; ").slice(0, 1800) || "reviewer reported incomplete context" } : {}),
+          };
+        } catch (error: any) {
+          settled = {
+            ...pending,
+            completedAt: new Date(this.clock.now()).toISOString(),
+            outcome: "MALFORMED",
+            failureReason: `reviewer output did not satisfy the bound report schema: ${String(error?.message ?? error)}`.slice(0, 1800),
+          };
+        }
+      } else if (reviewerResult.kind === "execution_unknown") {
+        settled = {
+          ...pending,
+          completedAt: new Date(this.clock.now()).toISOString(),
+          outcome: reviewerResult.failure.kind === "timeout" ? "TIMED_OUT" : "UNKNOWN",
+          failureReason: `provider outcome was not observed (${reviewerResult.failure.kind}: ${reviewerResult.failure.message})`.slice(0, 1800),
+        };
+      } else if (reviewerResult.kind === "resource_unavailable") {
+        settled = {
+          ...pending,
+          completedAt: new Date(this.clock.now()).toISOString(),
+          outcome: "UNAVAILABLE",
+          failureReason: `${reviewerResult.failure.kind}: ${reviewerResult.failure.message}`.slice(0, 1800),
+        };
+      } else if (reviewerResult.kind === "admission_denied") {
+        settled = {
+          ...pending,
+          completedAt: new Date(this.clock.now()).toISOString(),
+          outcome: "UNAVAILABLE",
+          failureReason: reviewerResult.reason.slice(0, 1800),
+        };
+      } else if (reviewerResult.kind === "cancelled") {
+        settled = {
+          ...pending,
+          completedAt: new Date(this.clock.now()).toISOString(),
+          outcome: "CANCELLED",
+          failureReason: "review was cancelled before a result was observed",
+        };
+      } else {
+        const malformed = Boolean(reviewerResult.rejectedOutput) || reviewerResult.reason.includes("quality review result rejected");
+        settled = {
+          ...pending,
+          completedAt: new Date(this.clock.now()).toISOString(),
+          outcome: malformed ? "MALFORMED" : "FAILED",
+          failureReason: reviewerResult.reason.slice(0, 1800),
+        };
+      }
+      try {
+        this.settleQualityReviewRun(record, runId, settled);
+      } catch (error: any) {
+        return this.qualityReviewFailure(unit, `${reviewRole}: result settlement failed; the durable attempt remains PENDING (${String(error?.message ?? error)})`);
+      }
+      this.scheduler.emit(settled.outcome === "SUBMITTED" ? "QUALITY_REVIEW_SUBMITTED" : "QUALITY_REVIEW_FAILED",
+        `${reviewRole} review for ${unit.id} settled as ${settled.outcome}.`, {
+          unitId: unit.id,
+          resourceId: resource.id,
+          detail: { changeId: binding.changeId, runId, invocationId, outcome: settled.outcome, bindingSha256: binding.bindingSha256 },
+        });
+      if (settled.outcome !== "SUBMITTED") {
+        return this.qualityReviewFailure(unit, `${reviewRole} reviewer settled as ${settled.outcome}${settled.failureReason ? `: ${settled.failureReason}` : ""}`);
+      }
+      reviewerModels.add(resource.model);
+    }
+
+    const previouslyUsedInvocationIds = new Set(this.state.qualityChanges
+      .filter((candidate) => candidate.binding.changeId !== binding.changeId)
+      .flatMap((candidate) => candidate.reviewRuns.map((run) => run.invocationId)));
+    const requiredChecks = requiredQualityChecks(this.state.git?.verificationChecks ?? [], binding.changedPaths ?? []);
+    const gate = evaluateQualityGate(
+      { qualityChanges: this.state.qualityChanges, units: this.state.units },
+      binding.changeId,
+      binding.bindingSha256,
+      { expectedCheckConfigDigest: binding.checkConfigDigest, requiredChecks, previouslyUsedInvocationIds },
+    );
+    if (!gate.eligible) {
+      const dispositionCanResolve = gate.reasons.length > 0 && gate.reasons.every((reason) =>
+        ["FINDING_UNDISPOSITIONED", "HIGH_FINDING_NOT_CLOSED", "FIX_NOT_REVIEWED"].includes(reason.code));
+      return this.qualityReviewFailure(unit, gate.reasons.map((reason) => `${reason.code}: ${reason.detail}`).join("; "), dispositionCanResolve);
+    }
+    return undefined;
+  }
+
+  private qualityGateConfiguredFor(unit: WorkUnit): boolean {
+    if ((unit.acceptanceCriteria?.length ?? 0) > 0) return true;
+    return this.state.qualityChanges.some((record) =>
+      record.binding.sourceUnitId === unit.id
+      && (record.checkRuns.length > 0 || record.reviewRuns.length > 0 || record.findingDispositions.length > 0));
+  }
+
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
-  private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, signal?: AbortSignal): Promise<UnitRunResult> {
+  private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, leasedResourceId?: string, signal?: AbortSignal): Promise<UnitRunResult> {
+    if (frozenCandidate.changedPaths.length > 0 && this.qualityGateConfiguredFor(unit)) {
+      const checkFailure = await this.runQualityChecks(unit, frozenCandidate, signal);
+      if (checkFailure) return checkFailure;
+      const qualityFailure = await this.runQualityReviews(unit, result, frozenCandidate, leasedResourceId, signal);
+      if (qualityFailure) return qualityFailure;
+    }
     const candidate = this.candidateFor(unit);
     const tests = result.verification
       ? { ...result.verification }
@@ -1187,6 +1734,7 @@ export class OperationRunner {
       signal,
       integrated: this.state.integrations ?? [],
       ...(candidate ? { candidate } : {}),
+      frozenCandidate,
       ...(tests ? { tests } : {}),
     });
     if (integration.kind === "conflict") {
@@ -1238,6 +1786,8 @@ export class OperationRunner {
         throw error;
       }
     }
+    delete gitState.units[unit.id].pendingIntegration;
+    this.save();
     this.scheduler.emit(
       "WORK_INTEGRATED",
       integration.receipt.verification === "NOT_RUN"
@@ -1329,6 +1879,7 @@ export class OperationRunner {
       const unit = this.state.units.find((candidate) => candidate.id === receipt.unitId);
       if (!unit || unit.status !== "RUNNING") continue;
       unit.status = "COMPLETE";
+      if (this.git?.unitState(unit.id)) delete this.git.unitState(unit.id)!.pendingIntegration;
       unit.result = {
         summary: receipt.summary,
         completedAt: receipt.mergedAt,
@@ -1341,6 +1892,30 @@ export class OperationRunner {
         detail: { integration: receipt },
       });
       this.publishCompletion(unit);
+    }
+  }
+
+  /** Replay only the integration boundary for durable completed results; never resubmit the model/tool work. */
+  private async recoverPendingIntegrations(signal?: AbortSignal): Promise<void> {
+    if (!this.git || !this.state.git) return;
+    for (const unit of this.state.units) {
+      const gitUnit = this.state.git.units[unit.id];
+      const pending = gitUnit?.pendingIntegration;
+      if (!pending || !gitUnit.frozenCandidate || unit.status !== "RUNNING" || unit.pendingDecision || unit.dropped) continue;
+      const result: Extract<UnitRunResult, { kind: "completed" }> = {
+        kind: "completed",
+        summary: pending.summary,
+        outcome: pending.outcome,
+        ...(pending.verification ? { verification: pending.verification } : {}),
+      };
+      const recovered = await this.integrateUnit(unit, result, gitUnit.frozenCandidate, undefined, signal);
+      if (recovered.kind !== "completed") {
+        this.scheduler.apply(unit.id, recovered);
+        this.save();
+        break;
+      }
+      this.reconcileIntegrated();
+      this.save();
     }
   }
 

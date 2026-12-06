@@ -489,6 +489,16 @@ export class ConvergenceScheduler {
       }
     }
     if (action.kind === "drop" && isRequired(u)) throw new DecisionRejected(`${u.title} is required; dropping it would leave the objective unmet.`);
+    if (action.kind === "resume_integration") {
+      const gitUnit = this.state.git?.units[u.id];
+      const frozen = gitUnit?.frozenCandidate;
+      const pending = gitUnit?.pendingIntegration;
+      const quality = this.state.qualityChanges.find((change) => change.binding.sourceUnitId === u.id
+        && change.binding.candidateRevision === frozen?.candidateRevision);
+      if (!frozen || !pending || !quality) {
+        throw new DecisionRejected("This unit has no durably frozen candidate and completed result to re-evaluate; implementation work cannot be skipped.");
+      }
+    }
     if (action.kind === "assign") {
       const r = this.registry.get(action.resourceId);
       if (!r) throw new DecisionRejected(`Resource ${action.resourceId} is not configured for this operation.`);
@@ -547,6 +557,10 @@ export class ConvergenceScheduler {
         u.runsBase = u.runs;
         u.status = "RUNNABLE";
         break;
+      case "resume_integration":
+        // A frozen completed result exists. Re-run only the exact quality/integration boundary, never the unit.
+        u.status = "RUNNING";
+        break;
       case "drop":
         u.dropped = true;
         break;
@@ -562,7 +576,7 @@ export class ConvergenceScheduler {
       case "cancel_operation":
         break;
     }
-    if (action.kind !== "drop" && action.kind !== "cancel_operation" && action.kind !== "accept_no_change") {
+    if (action.kind !== "drop" && action.kind !== "cancel_operation" && action.kind !== "accept_no_change" && action.kind !== "resume_integration") {
       u.pendingDecision = { label: option.label, ...(text ? { note: text } : {}), ...(action.kind === "retry" && action.restart ? { restart: true } : {}) };
     }
     this.emit("DECISION_APPLIED", `${u.title}: operator chose "${option.label}"${text ? ` (${text})` : ""}.`, {
@@ -571,6 +585,11 @@ export class ConvergenceScheduler {
     });
     if (action.kind === "cancel_operation") {
       this.cancel();
+    } else if (action.kind === "resume_integration" && this.state.blocked) {
+      const remaining = this.state.blocked.decisions.filter((candidate) => candidate.id !== decisionId);
+      if (remaining.length) this.state.blocked = { ...this.state.blocked, decisions: remaining };
+      else delete this.state.blocked;
+      if (!this.state.units.some((candidate) => candidate.status === "BLOCKED")) this.state.status = "RUNNING";
     } else if (this.state.status === "BLOCKED") {
       const hasOtherBlocked = this.state.units.some((x) => x.status === "BLOCKED");
       if (!hasOtherBlocked) {
