@@ -79,6 +79,10 @@ jobs:
             scripts/release-tools/package-lock.json; do
             node scripts/check_deprecated_lock.mjs "$lockfile"
           done
+      - name: Run offline GitHub settings payload tests
+        run: |
+          python3 scripts/test-configure-github-community.py
+          python3 -m unittest scripts/test_configure_github_community_null_payloads.py
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build
       - name: Resolve the base of the changed-file gates
