@@ -12,13 +12,14 @@ import os from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { InferenceError, LocalLlmClient, setCredentialAuthority } from "../src/client.js";
+import { InferenceAdmissionPersistenceError } from "../src/core/inference_admission.js";
 import { parseProvidersDocument } from "../src/provider_file.js";
 import { allProviders, connectionFor, setOperatorProviders, type ProviderDefinition } from "../src/providers.js";
 import { UsageLedger } from "../src/usage.js";
 import { encodeFrame } from "../src/protocols/aws_eventstream.js";
 import type { ChatMessage, HarnessConfig, ToolDefinition } from "../src/types.js";
 import { newOperation } from "../src/core/operation.js";
-import { OperationRunner, OperationStore } from "../src/core/operation_runner.js";
+import { driveOperation, OperationRunner, OperationStore } from "../src/core/operation_runner.js";
 
 const sse = (o: unknown, name?: string) => `${name ? `event: ${name}\n` : ""}data: ${JSON.stringify(o)}\n\n`;
 const TOOLS: ToolDefinition[] = [{ type: "function", function: { name: "read_file", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }];
@@ -474,6 +475,96 @@ describe("provider stream cancellation conformance", () => {
         assert.equal(durable.inferenceCalls, 1, "the admitted request remains charged");
         assert.equal(durable.inferenceOutcomeUnknowns, 1, "the dispatched malformed response is durably unknown");
         assert.deepEqual(durable.pendingInferenceCalls, [], "the unknown outcome is settled, not left pending");
+      } finally {
+        await m.close();
+        if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+        if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+        if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+      }
+    });
+
+    test(`${protocol}: malformed stream settlement-save failure stays pending until recovery`, { timeout: 10_000 }, async (t) => {
+      const m = await mock(protocol, "malformed");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-malformed-settlement-save-fail-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock cancellation fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const endpoint = `${m.origin}${basePathOf(d)}`;
+        const config = { provider: d.id, endpoint, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: root, shell: "bash" } as HarnessConfig;
+        const workspace = path.join(root, "workspace");
+        const stateDir = path.join(root, "state");
+        const home = path.join(root, "home");
+        fs.mkdirSync(workspace);
+        fs.mkdirSync(home);
+        const store = new OperationStore(workspace, stateDir, home);
+        const state = newOperation(
+          `op-provider-malformed-persist-fail-${protocol}`,
+          "Keep malformed streamed response settlement recoverable",
+          [{ id: "unit", prompt: "one bounded provider request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint, model: "model-x", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 1 },
+        );
+        store.save(state);
+        let settlementFailureInjected = false;
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              try {
+                await new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-malformed-settlement-fail");
+                return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
+              } catch (error) {
+                if (error instanceof InferenceAdmissionPersistenceError) throw error;
+                if (error instanceof InferenceError) {
+                  return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider stream was malformed after dispatch", question: "The provider response was malformed.", options: [] };
+                }
+                throw error;
+              }
+            },
+          },
+          persist: (saved) => {
+            if (!settlementFailureInjected && saved.inferenceCalls === 1 && saved.inferenceOutcomeUnknowns === 1 && saved.pendingInferenceCalls?.length === 0) {
+              settlementFailureInjected = true;
+              throw new Error(`injected ${protocol} malformed-stream settlement persistence failure`);
+            }
+            store.save(saved);
+          },
+        });
+
+        const result = await runner.run();
+        assert.equal(settlementFailureInjected, true, `${protocol}: the unknown-settlement save failure was injected`);
+        assert.equal(m.seen.length, 1, `${protocol}: the malformed request was dispatched once`);
+        assert.equal(result.status, "PAUSED", `${protocol}: failed persistence stops the operation`);
+        const durable = store.load(state.id);
+        assert.equal(durable.inferenceCalls, 1, `${protocol}: the dispatched request remains charged`);
+        assert.deepEqual(durable.pendingInferenceCalls, [1], `${protocol}: failed persistence retains the durable dispatch marker`);
+        assert.equal(durable.inferenceOutcomeUnknowns, 0, `${protocol}: unknown is not claimed before its persistence succeeds`);
+
+        let executorCalled = false;
+        let prepared = false;
+        const recovered = await driveOperation(durable, {
+          store,
+          entry: "existing",
+          resumeAfterDecision: true,
+          executor: { run: async () => { executorCalled = true; throw new Error("recovery must not replay the malformed provider request"); } },
+          prepare: () => { prepared = true; throw new Error("recovery must reconcile before preparing the unit"); },
+        });
+        assert.equal(executorCalled, false, `${protocol}: recovery does not call the executor before reconciliation`);
+        assert.equal(prepared, false, `${protocol}: recovery does not prepare the unit before reconciliation`);
+        assert.equal(recovered.inferenceCalls, 1, `${protocol}: recovery does not refund the dispatched request`);
+        assert.equal(recovered.inferenceOutcomeUnknowns, 1, `${protocol}: recovery durably records the unknown outcome`);
+        assert.deepEqual(recovered.pendingInferenceCalls, [], `${protocol}: recovery clears pending only after recording unknown`);
+        assert.notEqual(recovered.status, "COMPLETE", `${protocol}: malformed partial output cannot become successful work`);
+        assert.equal(m.seen.length, 1, `${protocol}: recovery sends no duplicate provider request`);
       } finally {
         await m.close();
         if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
