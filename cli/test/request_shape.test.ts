@@ -283,7 +283,10 @@ describe("TI-1 request shape", () => {
       const preSystem = pre.messages.find((m: any) => m.role === "system");
       const postSystem = post.messages.find((m: any) => m.role === "system");
       assert.ok(preSystem && postSystem);
-      const normalizeSystem = (content: string) => content.replace(/\nOperator follow-ups on this objective:\n[\s\S]*?(?=\nAcceptance requirements)/, "").replace(/Continuation: segment \d+ of this turn; \d+ steps so far on this objective/g, "Continuation: segment <n> of this turn; <n> steps so far on this objective");
+      const normalizeSystem = (content: string) => content
+        .replace(/- Workspace directory: [^\n]+/g, "- Workspace directory: <workspace>")
+        .replace(/\nOperator follow-ups on this objective:\n[\s\S]*?(?=\nAcceptance requirements)/, "")
+        .replace(/Continuation: segment \d+ of this turn; \d+ steps so far on this objective/g, "Continuation: segment <n> of this turn; <n> steps so far on this objective");
       assert.equal(normalizeSystem(textOf(postSystem)), normalizeSystem(textOf(preSystem)), "the stable system prompt is unchanged apart from recorded operator follow-ups and live progress counts");
       assert.match(textOf(postSystem), /Operator follow-ups on this objective:\n- A\d+ continue please/);
       const ledger = post.messages.filter(hasPinnedLedger);

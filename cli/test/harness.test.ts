@@ -3542,7 +3542,7 @@ export class CacheService {
     }
   });
 
-  test("BrowserDriver navigates web resources, captures screenshots, and handles DOM interactions", async () => {
+  test("BrowserDriver refuses local file navigation and never fabricates browser interactions", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-browser-test-"));
     try {
       const htmlFile = path.join(tempDir, "index.html");
@@ -3556,34 +3556,37 @@ export class CacheService {
       const initRes = await driver.init();
       assert.strictEqual(typeof initRes.cdpActive, "boolean");
 
-      // 1. Navigate to local HTML file
+      // Local files are not browser URLs; the browser boundary allows only safe HTTP(S) destinations.
       const navRes = await driver.navigate(htmlFile);
-      assert.strictEqual(navRes.status, 200);
-      assert.strictEqual(navRes.title, "Nexus Test App");
-      assert.ok(navRes.contentSnippet.includes("Welcome to Nexus"));
+      assert.strictEqual(navRes.status, 403);
+      assert.strictEqual(navRes.denialReason, "BLOCKED_PROTOCOL");
+      assert.match(navRes.error ?? "", /local paths and file:\/\/ are prohibited/);
 
-      // 2. Click DOM element
+      // Interactions require a live CDP browser; a local HTML file never creates a simulated DOM.
       const clickRes = await driver.click("#login-btn");
-      assert.strictEqual(clickRes.success, true);
-      assert.ok(clickRes.message.includes("#login-btn"));
+      assert.strictEqual(clickRes.success, false);
+      assert.strictEqual(clickRes.outcomeState, "unsupported");
+      assert.match(clickRes.error ?? "", /BROWSER_UNAVAILABLE/);
 
-      // 3. Type into input element
+      // Typing and screenshots also fail clearly instead of pretending to run.
       const typeRes = await driver.type("#email-input", "engineer@nexus.local");
-      assert.strictEqual(typeRes.success, true);
+      assert.strictEqual(typeRes.success, false);
+      assert.strictEqual(typeRes.outcomeState, "unsupported");
+      assert.match(typeRes.error ?? "", /BROWSER_UNAVAILABLE/);
 
-      // 4. Capture screenshot
       const shotPath = path.join(tempDir, "test-screenshot.png");
       const shot = await driver.screenshot(shotPath);
-      assert.strictEqual(shot.path, shotPath);
-      assert.ok(fs.existsSync(shotPath));
-      assert.ok(shot.width > 0);
-      assert.ok(shot.height > 0);
+      assert.strictEqual(shot.success, false);
+      assert.strictEqual(shot.outcomeState, "unsupported");
+      assert.match(shot.error ?? "", /BROWSER_UNAVAILABLE/);
+      assert.strictEqual(fs.existsSync(shotPath), false);
 
-      // 5. Inspect console logs & DOM snapshot
+      // Logs and DOM state are not invented without a live browser.
       const logs = driver.getConsoleLogs();
-      assert.ok(logs.length >= 2);
-      const dom = driver.getDomSnapshot();
-      assert.ok(dom.includes("Nexus Test App"));
+      assert.strictEqual(logs.success, false);
+      assert.strictEqual(logs.outcomeState, "unsupported");
+      assert.deepEqual(logs.logs, []);
+      assert.strictEqual(driver.getDomSnapshot(), "(empty page)");
 
       await driver.close();
     } finally {
