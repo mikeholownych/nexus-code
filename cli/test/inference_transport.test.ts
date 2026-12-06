@@ -1051,12 +1051,18 @@ test("a response lost after provider dispatch remains a durable unknown outcome"
   );
 });
 
-test("a failed durable response settlement does not fail over and replay a completed provider request", async (t) => {
+test("a failed durable response settlement does not fail over or replay a provider request", async (t) => {
   let primaryResponded = false;
   let settlementFailureInjected = false;
+  let primaryReplyType: "complete" | "malformed" = "complete";
   await withServer((_req, res, body) => {
     primaryResponded = true;
-    respondToChatRequest(res, body, "primary completed");
+    if (primaryReplyType === "malformed") {
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      res.end("{not valid JSON");
+    } else {
+      respondToChatRequest(res, body, "primary completed");
+    }
   }, async (primary, primarySeen) => {
     await withServer((_req, res, body) => {
       respondToChatRequest(res, body, "fallback completed");
@@ -1069,9 +1075,10 @@ test("a failed durable response settlement does not fail over and replay a compl
       fs.mkdirSync(workspace);
       fs.mkdirSync(home);
       const store = new OperationStore(workspace, stateDir, home);
-      for (const mode of ["chat", "stream"] as const) {
+      for (const mode of ["chat", "stream", "malformed"] as const) {
         primaryResponded = false;
         settlementFailureInjected = false;
+        primaryReplyType = mode === "malformed" ? "malformed" : "complete";
         const state = newOperation(
           `op-settlement-failover-${mode}`,
           "Do not replay a settled provider request",
@@ -1086,7 +1093,9 @@ test("a failed durable response settlement does not fail over and replay a compl
               const llm = client(primary, { fallbackEndpoints: [fallback] });
               const answer = mode === "chat"
                 ? await llm.chatCompletion(msgs, [])
-                : await llm.chatCompletionStream(msgs, [], () => {});
+                : mode === "stream"
+                  ? await llm.chatCompletionStream(msgs, [], () => {})
+                  : await llm.chatCompletion(msgs, []);
               return { kind: "completed", summary: answer.content ?? "", outcome: "NOT_REQUIRED" };
             },
           },
@@ -1102,6 +1111,7 @@ test("a failed durable response settlement does not fail over and replay a compl
         const primaryStart = primarySeen.length;
         const fallbackStart = fallbackSeen.length;
         const result = await runner.run();
+        assert.equal(settlementFailureInjected, true, `${mode}: the response-settlement persistence failure was exercised`);
         assert.equal(primarySeen.length - primaryStart, 1, `${mode}: the primary provider completed one request`);
         assert.equal(fallbackSeen.length - fallbackStart, 0, `${mode}: persistence failure after response must not trigger a second provider request`);
         assert.notEqual(result.status, "COMPLETE", `${mode}: failed request settlement must not be accepted as completed work`);
