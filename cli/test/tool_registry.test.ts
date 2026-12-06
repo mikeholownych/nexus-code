@@ -151,7 +151,20 @@ describe("adding a tool is one registered spec and handler pair", () => {
     const registry = new ToolRegistry();
     const before = createToolRegistry();
     registry.register(native("zeta_probe", {
-      spec: spec("zeta_probe"),
+      spec: spec("zeta_probe", {
+        toolDefinition: {
+          type: "function",
+          function: {
+            name: "zeta_probe",
+            description: "test tool zeta_probe",
+            parameters: {
+              type: "object",
+              properties: { value: { type: "number" } },
+              additionalProperties: false,
+            },
+          },
+        } as ToolDefinition,
+      }),
       binding: { kind: "native", handler: async (args) => ({ success: true, output: `zeta:${args.value}` }) },
       offer: "group",
       baseline: true,

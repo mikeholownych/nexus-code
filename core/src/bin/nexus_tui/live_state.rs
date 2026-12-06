@@ -364,13 +364,89 @@ pub struct ReceiptPanel {
     pub scroll: usize,
 }
 
-/// What the diff review shows: one operation's own change, or the cumulative workspace diff.
+/// Scopes available in the session-aware diff review panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionScope {
+    Session,
+    Turn,
+    Working,
+    Base,
+}
+
+impl SessionScope {
+    pub fn as_arg(self) -> &'static str {
+        match self {
+            SessionScope::Session => "session",
+            SessionScope::Turn => "turn",
+            SessionScope::Working => "working",
+            SessionScope::Base => "base",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SessionScope::Session => SessionScope::Turn,
+            SessionScope::Turn => SessionScope::Working,
+            SessionScope::Working => SessionScope::Base,
+            SessionScope::Base => SessionScope::Session,
+        }
+    }
+
+    pub fn from_arg(arg: &str) -> Option<Self> {
+        match arg.trim().to_ascii_lowercase().as_str() {
+            "session" => Some(SessionScope::Session),
+            "turn" => Some(SessionScope::Turn),
+            "working" | "workspace" => Some(SessionScope::Working),
+            "base" => Some(SessionScope::Base),
+            _ => None,
+        }
+    }
+}
+
+/// Diff presentation mode inside the review overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffViewMode {
+    Unified,
+    Split,
+}
+
+/// Active focus pane inside the multi-file session diff review overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewFocus {
+    FileList,
+    DiffPane,
+}
+
+/// In-flight mutation sent from the session diff review panel (`m` reviewed toggle or `u` safe file revert).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReviewMutation {
+    ToggleReviewed(String),
+    RevertFile(String),
+}
+
+/// Multi-file session diff review state (file tree, ownership, validation linkage, safe revert).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionReviewData {
+    pub snapshot: diff_view::SessionDiffSnapshot,
+    pub selected_file: usize,
+    pub file_scroll: usize,
+    pub focus: ReviewFocus,
+    pub show_sidebar: bool,
+    pub stale: bool,
+    pub pending_revert: Option<String>,
+    pub action_request: Option<(String, ReviewMutation)>,
+    pub banner: Option<(Tone, String)>,
+}
+
+/// What the diff review shows: one operation's own change, a raw `/diff` workspace snapshot, or structured session review.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReviewScope {
     /// The edit card at transcript `entry`, whose call's full diff comes from its evidence record.
     Operation { entry: usize, path: String },
     /// The `/diff` output at transcript `entry`.
     Workspace { entry: usize },
+    /// Structured, session-aware diff review (`Session`, `Turn`, `Working`, `Base`).
+    Session { scope: SessionScope },
 }
 
 /// A diff ready to review: parsed once, with its logical rows and measurements.
@@ -378,6 +454,7 @@ pub enum ReviewScope {
 pub struct ReviewContent {
     pub patch: Patch,
     pub rows: Vec<diff_view::Row>,
+    pub split_rows: Vec<diff_view::SplitRow>,
     pub num_width: usize,
     pub max_width: usize,
     /// Why what is shown is not the whole diff, and how to get the rest.
@@ -386,25 +463,43 @@ pub struct ReviewContent {
 
 impl ReviewContent {
     pub fn new(patch: Patch, limit: Option<String>) -> Self {
-        let rows = diff_view::panel_rows(&patch);
-        Self::with_rows(patch, rows, limit)
+        let rows = diff_view::panel_rows_with_context(&patch, false, false);
+        let split_rows = diff_view::split_panel_rows(&patch, false, false);
+        Self::with_rows(patch, rows, split_rows, limit)
     }
 
     /// One operation's diff: the panel heading already names its file, so the per-file heading row is left out.
     pub fn operation(patch: Patch, limit: Option<String>) -> Self {
-        let rows = diff_view::panel_rows(&patch)
-            .into_iter()
-            .filter(|row| !matches!(row, diff_view::Row::File(_) | diff_view::Row::Blank))
-            .collect();
-        Self::with_rows(patch, rows, limit)
+        let rows = diff_view::panel_rows_with_context(&patch, false, true);
+        let split_rows = diff_view::split_panel_rows(&patch, false, true);
+        Self::with_rows(patch, rows, split_rows, limit)
     }
 
-    fn with_rows(patch: Patch, rows: Vec<diff_view::Row>, limit: Option<String>) -> Self {
+    /// Builds content for a single file inside the session diff review overlay.
+    pub fn for_session_file(entry: &diff_view::ReviewFileEntry, compact: bool) -> Self {
+        let patch = diff_view::parse(&entry.diff);
+        let rows = diff_view::panel_rows_with_context(&patch, compact, true);
+        let split_rows = diff_view::split_panel_rows(&patch, compact, true);
+        Self::with_rows(patch, rows, split_rows, entry.note.clone())
+    }
+
+    pub fn rebuild_rows(&mut self, compact: bool, omit_file_heading: bool) {
+        self.rows = diff_view::panel_rows_with_context(&self.patch, compact, omit_file_heading);
+        self.split_rows = diff_view::split_panel_rows(&self.patch, compact, omit_file_heading);
+    }
+
+    fn with_rows(
+        patch: Patch,
+        rows: Vec<diff_view::Row>,
+        split_rows: Vec<diff_view::SplitRow>,
+        limit: Option<String>,
+    ) -> Self {
         let num_width = diff_view::patch_num_width(&patch);
         let max_width = diff_view::patch_max_width(&patch);
         ReviewContent {
             patch,
             rows,
+            split_rows,
             num_width,
             max_width,
             limit,
@@ -415,7 +510,7 @@ impl ReviewContent {
 /// The full diff review panel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DiffReview {
-    /// Request id of the detail record it waits for (operation scope).
+    /// Request id of the detail or review snapshot record it waits for.
     pub request: String,
     pub scope: ReviewScope,
     pub content: Loaded<ReviewContent>,
@@ -424,6 +519,9 @@ pub struct DiffReview {
     /// Columns panned right (when not wrapping).
     pub left: usize,
     pub wrap: bool,
+    pub view_mode: DiffViewMode,
+    pub compact_context: bool,
+    pub session: Option<Box<SessionReviewData>>,
 }
 
 /// A decision key within this long of the panel first being drawn is ignored when typing was in flight as it
@@ -1144,6 +1242,11 @@ impl LiveState {
                     full_path,
                 });
                 self.attach_diff(call_id, card);
+                if let Some(Overlay::Review(review)) = &mut self.overlay
+                    && let Some(session) = &mut review.session
+                {
+                    session.stale = true;
+                }
             }
             Event::SteerAck {
                 id,
@@ -1425,6 +1528,9 @@ impl LiveState {
                 clipboard,
                 prompt,
             } => {
+                if command == "diff" && self.handle_review_slash_result(&id, success, &output) {
+                    return;
+                }
                 if let Some(text) = clipboard {
                     self.request_clipboard(text);
                 }
@@ -2622,6 +2728,15 @@ impl LiveState {
             }
             Some(Invocation::Quit) => return Some(Action::Quit),
             Some(Invocation::Remote { command, args })
+                if command == "diff" && SessionScope::from_arg(&args).is_some() =>
+            {
+                self.composer.take();
+                if let Some(scope) = SessionScope::from_arg(&args) {
+                    return self.open_session_review(scope, false);
+                }
+                return None;
+            }
+            Some(Invocation::Remote { command, args })
                 if command == "btw"
                     || (command == "doctor" && !args.split_whitespace().any(|a| a == "--fix")) =>
             {
@@ -2696,6 +2811,11 @@ impl LiveState {
             Invocation::Models => self.open_models(false, None),
             Invocation::Connect => self.open_models(true, None),
             Invocation::Remote { command, args } => {
+                if command == "diff"
+                    && let Some(scope) = SessionScope::from_arg(&args)
+                {
+                    return self.open_session_review(scope, false);
+                }
                 self.slash_seq += 1;
                 let id = format!("s{}", self.slash_seq);
                 self.transcript.push(Entry::Command(typed));
@@ -2844,20 +2964,276 @@ impl LiveState {
         self.review_entry(index, false)
     }
 
+    /// Opens the structured session-aware diff review panel (`Session`, `Turn`, `Working`, or `Base`).
+    pub fn open_session_review(&mut self, scope: SessionScope, refresh: bool) -> Option<Action> {
+        let (wrap, view_mode, compact_context, show_sidebar) = match &self.overlay {
+            Some(Overlay::Review(existing)) => (
+                existing.wrap,
+                existing.view_mode,
+                existing.compact_context,
+                existing.session.as_ref().is_none_or(|s| s.show_sidebar),
+            ),
+            _ => (false, DiffViewMode::Unified, false, true),
+        };
+        self.panel_seq += 1;
+        let request = format!("d{}", self.panel_seq);
+        let unavailable = self.link != Link::Ready;
+        self.overlay = Some(Overlay::Review(DiffReview {
+            request: request.clone(),
+            scope: ReviewScope::Session { scope },
+            content: if unavailable {
+                Loaded::Failed(
+                    "The sidecar is not ready; diff review is unavailable until connected.".into(),
+                )
+            } else {
+                Loaded::Waiting
+            },
+            top: 0,
+            left: 0,
+            wrap,
+            view_mode,
+            compact_context,
+            session: Some(Box::new(SessionReviewData {
+                snapshot: diff_view::SessionDiffSnapshot {
+                    version: 1,
+                    scope: scope.as_arg().into(),
+                    session_id: self.session.session_id.clone().unwrap_or_default(),
+                    turn_id: None,
+                    workspace: self.session.workspace_name.clone(),
+                    freshness: if self.session.busy {
+                        "live".into()
+                    } else {
+                        "final".into()
+                    },
+                    generated_at: String::new(),
+                    summary: diff_view::ReviewSummary {
+                        file_count: 0,
+                        session_owned_count: 0,
+                        external_count: 0,
+                        reviewed_count: 0,
+                        conflict_count: 0,
+                        added: 0,
+                        removed: 0,
+                    },
+                    files: Vec::new(),
+                    requirements: Vec::new(),
+                    validation: diff_view::ReviewValidationSummary {
+                        verdict: "NONE".into(),
+                        command: None,
+                        receipt_id: None,
+                        validated_at: None,
+                        stale_after_edit: false,
+                        detail: None,
+                    },
+                    errors: Vec::new(),
+                    snapshot_path: None,
+                    snapshot_truncated: false,
+                },
+                selected_file: 0,
+                file_scroll: 0,
+                focus: ReviewFocus::FileList,
+                show_sidebar,
+                stale: false,
+                pending_revert: None,
+                action_request: None,
+                banner: None,
+            })),
+        }));
+        (!unavailable).then_some(Action::Send(Command::Slash {
+            id: request,
+            command: "diff".into(),
+            args: format!(
+                "--review-json {}{}",
+                scope.as_arg(),
+                if refresh { " --refresh" } else { "" }
+            ),
+        }))
+    }
+
+    fn handle_review_slash_result(&mut self, id: &str, success: bool, output: &str) -> bool {
+        let Some(Overlay::Review(review)) = &mut self.overlay else {
+            return false;
+        };
+        if review.request == id && matches!(review.scope, ReviewScope::Session { .. }) {
+            let prev_path = review
+                .session
+                .as_ref()
+                .and_then(|s| s.snapshot.files.get(s.selected_file))
+                .map(|f| f.path.clone());
+            let prev_banner = review.session.as_ref().and_then(|s| s.banner.clone());
+            let show_sidebar = review.session.as_ref().is_none_or(|s| s.show_sidebar);
+            if !success && !output.trim_start().starts_with('{') {
+                review.content = Loaded::Failed(output.to_string());
+                return true;
+            }
+            match diff_view::parse_session_diff_snapshot(output) {
+                Ok(snapshot) => {
+                    let selected_file = prev_path
+                        .as_deref()
+                        .and_then(|p| snapshot.files.iter().position(|f| f.path == p))
+                        .unwrap_or(0);
+                    let content = if let Some(entry) = snapshot.files.get(selected_file) {
+                        Loaded::Ready(ReviewContent::for_session_file(
+                            entry,
+                            review.compact_context,
+                        ))
+                    } else {
+                        Loaded::Ready(ReviewContent::new(Patch::default(), None))
+                    };
+                    let focus = if snapshot.files.len() <= 1 || !show_sidebar {
+                        ReviewFocus::DiffPane
+                    } else {
+                        ReviewFocus::FileList
+                    };
+                    review.content = content;
+                    review.top = 0;
+                    review.left = 0;
+                    review.session = Some(Box::new(SessionReviewData {
+                        snapshot,
+                        selected_file,
+                        file_scroll: 0,
+                        focus,
+                        show_sidebar,
+                        stale: false,
+                        pending_revert: None,
+                        action_request: None,
+                        banner: prev_banner,
+                    }));
+                }
+                Err(err) => {
+                    review.content = Loaded::Failed(err);
+                }
+            }
+            return true;
+        }
+        if let Some(session) = &mut review.session
+            && let Some((req_id, mutation)) = session.action_request.clone()
+            && req_id == id
+        {
+            session.action_request = None;
+            match mutation {
+                ReviewMutation::ToggleReviewed(target_path) => {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(output) {
+                        let ok = parsed
+                            .get("ok")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(success);
+                        if ok {
+                            let next = parsed
+                                .get("reviewed")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(true);
+                            if let Some(file) = session
+                                .snapshot
+                                .files
+                                .iter_mut()
+                                .find(|f| f.path == target_path)
+                            {
+                                file.reviewed = next;
+                                file.stale_review = false;
+                            }
+                            session.snapshot.summary.reviewed_count =
+                                session.snapshot.files.iter().filter(|f| f.reviewed).count();
+                            session.banner = Some((
+                                Tone::Good,
+                                format!(
+                                    "{}: {}",
+                                    if next {
+                                        "Marked reviewed"
+                                    } else {
+                                        "Marked unreviewed"
+                                    },
+                                    target_path
+                                ),
+                            ));
+                        } else {
+                            let err = parsed
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(output);
+                            session.banner = Some((Tone::Caution, err.to_string()));
+                        }
+                    } else {
+                        session.banner = Some((
+                            if success { Tone::Good } else { Tone::Caution },
+                            output.to_string(),
+                        ));
+                    }
+                }
+                ReviewMutation::RevertFile(_target_path) => {
+                    let (ok, message) =
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(output) {
+                            (
+                                parsed
+                                    .get("success")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(success),
+                                parsed
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(output)
+                                    .to_string(),
+                            )
+                        } else {
+                            (success, output.to_string())
+                        };
+                    session.banner = Some((if ok { Tone::Good } else { Tone::Bad }, message));
+                    if ok && let ReviewScope::Session { scope } = review.scope {
+                        if let Some(action) = self.open_session_review(scope, true) {
+                            self.outbox.push(action);
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn select_session_file(review: &mut DiffReview, next: usize) {
+        let Some(session) = &mut review.session else {
+            return;
+        };
+        if session.snapshot.files.is_empty() {
+            return;
+        }
+        let clamped = next.min(session.snapshot.files.len() - 1);
+        session.selected_file = clamped;
+        session.pending_revert = None;
+        let entry = &session.snapshot.files[clamped];
+        review.content = Loaded::Ready(ReviewContent::for_session_file(
+            entry,
+            review.compact_context,
+        ));
+        review.top = 0;
+        review.left = 0;
+    }
+
     fn review_entry(&mut self, index: usize, wrap: bool) -> Option<Action> {
+        let (view_mode, compact_context) = match &self.overlay {
+            Some(Overlay::Review(existing)) => (existing.view_mode, existing.compact_context),
+            _ => (DiffViewMode::Unified, false),
+        };
         match &self.transcript[index] {
             Entry::Output { text, .. } => {
                 let patch = diff_view::parse(text);
                 let limit = patch.truncated.as_ref().map(|_| {
                     "Output limit reached: this is the beginning of the diff. Run `git diff` in the workspace for all of it.".to_string()
                 });
+                let mut content = ReviewContent::new(patch, limit);
+                if compact_context {
+                    content.rebuild_rows(true, false);
+                }
                 self.overlay = Some(Overlay::Review(DiffReview {
                     request: String::new(),
                     scope: ReviewScope::Workspace { entry: index },
-                    content: Loaded::Ready(ReviewContent::new(patch, limit)),
+                    content: Loaded::Ready(content),
                     top: 0,
                     left: 0,
                     wrap,
+                    view_mode,
+                    compact_context,
+                    session: None,
                 }));
                 None
             }
@@ -2878,6 +3254,9 @@ impl LiveState {
                     top: 0,
                     left: 0,
                     wrap,
+                    view_mode,
+                    compact_context,
+                    session: None,
                 }));
                 (!unavailable).then_some(Action::Send(Command::ToolDetail {
                     id: request,
@@ -2890,20 +3269,236 @@ impl LiveState {
     fn on_review_key(&mut self, key: KeyEvent) -> Option<Action> {
         let page = Self::page(self.layout.overlay_rows);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        // Handle inline safe-revert confirmation first (`y` confirms, `n`/`Esc` cancels without closing overlay).
+        if let Some(Overlay::Review(review)) = &mut self.overlay
+            && let Some(session) = &mut review.session
+            && let Some(target_path) = session.pending_revert.clone()
+        {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    session.pending_revert = None;
+                    self.panel_seq += 1;
+                    let req = format!("d{}", self.panel_seq);
+                    session.action_request =
+                        Some((req.clone(), ReviewMutation::RevertFile(target_path.clone())));
+                    session.banner = Some((Tone::Caution, format!("Reverting {target_path}…")));
+                    return Some(Action::Send(Command::Slash {
+                        id: req,
+                        command: "diff".into(),
+                        args: format!("revert {target_path} --json"),
+                    }));
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    session.pending_revert = None;
+                    session.banner = Some((Tone::Good, "Revert cancelled.".into()));
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+
+        // Handle keys that need &mut self (scope switching, receipt open, mutations) before borrowing self.overlay mutably.
+        let is_session = matches!(
+            &self.overlay,
+            Some(Overlay::Review(DiffReview {
+                scope: ReviewScope::Session { .. },
+                ..
+            }))
+        );
+        match key.code {
+            KeyCode::Char('s') if !ctrl => {
+                let next = match &self.overlay {
+                    Some(Overlay::Review(DiffReview {
+                        scope: ReviewScope::Session { scope },
+                        ..
+                    })) => scope.next(),
+                    _ => SessionScope::Session,
+                };
+                return self.open_session_review(next, false);
+            }
+            KeyCode::Char('1') if !ctrl => {
+                return self.open_session_review(SessionScope::Session, false);
+            }
+            KeyCode::Char('2') if !ctrl => {
+                return self.open_session_review(SessionScope::Turn, false);
+            }
+            KeyCode::Char('3') if !ctrl => {
+                return self.open_session_review(SessionScope::Working, false);
+            }
+            KeyCode::Char('4') if !ctrl => {
+                return self.open_session_review(SessionScope::Base, false);
+            }
+            KeyCode::Char('r') if !ctrl && is_session => {
+                if let Some(Overlay::Review(DiffReview {
+                    scope: ReviewScope::Session { scope },
+                    ..
+                })) = &self.overlay
+                {
+                    let scope = *scope;
+                    return self.open_session_review(scope, true);
+                }
+            }
+            KeyCode::Char('e') if !ctrl => {
+                return self.open_receipt();
+            }
+            KeyCode::Char('m') if !ctrl && is_session => {
+                let target = if let Some(Overlay::Review(review)) = &self.overlay
+                    && let Some(session) = &review.session
+                    && let Some(file) = session.snapshot.files.get(session.selected_file)
+                {
+                    Some((file.path.clone(), file.ownership.clone(), file.reviewed))
+                } else {
+                    None
+                };
+                if let Some((path, ownership, reviewed)) = target {
+                    if ownership == "external" {
+                        if let Some(Overlay::Review(review)) = &mut self.overlay
+                            && let Some(session) = &mut review.session
+                        {
+                            session.banner = Some((
+                                Tone::Caution,
+                                format!(
+                                    "'{path}' is external/user-owned; only session-owned changes track reviewed state."
+                                ),
+                            ));
+                        }
+                        return None;
+                    }
+                    self.panel_seq += 1;
+                    let req = format!("d{}", self.panel_seq);
+                    if let Some(Overlay::Review(review)) = &mut self.overlay
+                        && let Some(session) = &mut review.session
+                    {
+                        session.action_request =
+                            Some((req.clone(), ReviewMutation::ToggleReviewed(path.clone())));
+                    }
+                    return Some(Action::Send(Command::Slash {
+                        id: req,
+                        command: "diff".into(),
+                        args: format!(
+                            "review {} {} --json",
+                            path,
+                            if reviewed { "todo" } else { "done" }
+                        ),
+                    }));
+                }
+                return None;
+            }
+            KeyCode::Char('u') if !ctrl && is_session => {
+                let read_only = self.session.mode == "read-only";
+                if let Some(Overlay::Review(review)) = &mut self.overlay
+                    && let Some(session) = &mut review.session
+                    && let Some(file) = session.snapshot.files.get(session.selected_file)
+                {
+                    if read_only {
+                        session.banner = Some((
+                            Tone::Caution,
+                            "Revert refused: session is in read-only mode.".into(),
+                        ));
+                    } else if !file.revertible {
+                        session.banner = Some((
+                            Tone::Caution,
+                            file.revert_reason.clone().unwrap_or_else(|| {
+                                format!("Cannot safely revert '{}'.", file.path)
+                            }),
+                        ));
+                    } else {
+                        session.pending_revert = Some(file.path.clone());
+                    }
+                }
+                return None;
+            }
+            _ => {}
+        }
+
         let Some(Overlay::Review(review)) = &mut self.overlay else {
             return None;
         };
-        let rows = match &review.content {
-            Loaded::Ready(content) => content.rows.as_slice(),
-            _ => &[],
+
+        // Session review focus & sidebar controls
+        if let Some(session) = &mut review.session {
+            match key.code {
+                KeyCode::Tab => {
+                    if session.show_sidebar && !session.snapshot.files.is_empty() {
+                        session.focus = match session.focus {
+                            ReviewFocus::FileList => ReviewFocus::DiffPane,
+                            ReviewFocus::DiffPane => ReviewFocus::FileList,
+                        };
+                    }
+                    return None;
+                }
+                KeyCode::Char('f') if !ctrl => {
+                    session.show_sidebar = !session.show_sidebar;
+                    if !session.show_sidebar {
+                        session.focus = ReviewFocus::DiffPane;
+                    }
+                    return None;
+                }
+                KeyCode::Enter if session.focus == ReviewFocus::FileList => {
+                    session.focus = ReviewFocus::DiffPane;
+                    return None;
+                }
+                KeyCode::Up | KeyCode::Char('k') if session.focus == ReviewFocus::FileList => {
+                    let prev = session.selected_file.saturating_sub(1);
+                    Self::select_session_file(review, prev);
+                    return None;
+                }
+                KeyCode::Down | KeyCode::Char('j') if session.focus == ReviewFocus::FileList => {
+                    let next = session.selected_file.saturating_add(1);
+                    Self::select_session_file(review, next);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        let use_split = review.view_mode == DiffViewMode::Split;
+        let hunk_starts = match &review.content {
+            Loaded::Ready(content) => {
+                if use_split {
+                    content
+                        .split_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| matches!(row, diff_view::SplitRow::Gap(..)))
+                        .map(|(i, _)| i)
+                        .collect::<Vec<_>>()
+                } else {
+                    content
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| matches!(row, diff_view::Row::Gap(..)))
+                        .map(|(i, _)| i)
+                        .collect::<Vec<_>>()
+                }
+            }
+            _ => Vec::new(),
         };
-        let starts = |pick: fn(&diff_view::Row) -> bool| -> Vec<usize> {
-            rows.iter()
-                .enumerate()
-                .filter(|(_, row)| pick(row))
-                .map(|(i, _)| i)
-                .collect()
+        let file_starts = match &review.content {
+            Loaded::Ready(content) => {
+                if use_split {
+                    content
+                        .split_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| matches!(row, diff_view::SplitRow::File(_)))
+                        .map(|(i, _)| i)
+                        .collect::<Vec<_>>()
+                } else {
+                    content
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| matches!(row, diff_view::Row::File(_)))
+                        .map(|(i, _)| i)
+                        .collect::<Vec<_>>()
+                }
+            }
+            _ => Vec::new(),
         };
+
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
             KeyCode::Char('d') if ctrl => self.overlay = None,
@@ -2924,24 +3519,47 @@ impl LiveState {
                 review.wrap = !review.wrap;
                 review.left = 0;
             }
+            KeyCode::Char('v') if !ctrl => {
+                review.view_mode = match review.view_mode {
+                    DiffViewMode::Unified => DiffViewMode::Split,
+                    DiffViewMode::Split => DiffViewMode::Unified,
+                };
+                review.top = 0;
+                review.left = 0;
+            }
+            KeyCode::Char('c') if !ctrl => {
+                review.compact_context = !review.compact_context;
+                let omit_heading = !matches!(review.scope, ReviewScope::Workspace { .. });
+                if let Loaded::Ready(content) = &mut review.content {
+                    content.rebuild_rows(review.compact_context, omit_heading);
+                }
+                review.top = 0;
+            }
             KeyCode::Char('n' | 'p') => {
-                let hunks = starts(|row| matches!(row, diff_view::Row::Gap(..)));
                 let next = if key.code == KeyCode::Char('n') {
-                    hunks.iter().copied().find(|&i| i > review.top)
+                    hunk_starts.iter().copied().find(|&i| i > review.top)
                 } else {
-                    hunks.iter().rev().copied().find(|&i| i < review.top)
+                    hunk_starts.iter().rev().copied().find(|&i| i < review.top)
                 };
                 if let Some(next) = next {
                     review.top = next;
                 }
             }
             KeyCode::Char(c @ ('[' | ']')) => match review.scope {
-                ReviewScope::Workspace { .. } => {
-                    let files = starts(|row| matches!(row, diff_view::Row::File(_)));
+                ReviewScope::Session { .. } => {
+                    let current = review.session.as_ref().map_or(0, |s| s.selected_file);
                     let next = if c == ']' {
-                        files.iter().copied().find(|&i| i > review.top)
+                        current.saturating_add(1)
                     } else {
-                        files.iter().rev().copied().find(|&i| i < review.top)
+                        current.saturating_sub(1)
+                    };
+                    Self::select_session_file(review, next);
+                }
+                ReviewScope::Workspace { .. } => {
+                    let next = if c == ']' {
+                        file_starts.iter().copied().find(|&i| i > review.top)
+                    } else {
+                        file_starts.iter().rev().copied().find(|&i| i < review.top)
                     };
                     if let Some(next) = next {
                         review.top = next;

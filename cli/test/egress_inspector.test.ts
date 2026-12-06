@@ -90,7 +90,8 @@ describe("the verdict", () => {
     assert.equal(v.allowed, false);
     assert.deepEqual(v.findings.map((f) => f.name), ["DB_PASSWORD"]);
     assert.match(v.reason!, /^EGRESS_SECRET_BLOCKED: fetch_web would send the value of DB_PASSWORD from \.env to evil\.example\./);
-    assert.match(v.reason!, /egressInspector\.allowDestinations/);
+    assert.match(v.reason!, /NEXUS_EGRESS_POLICY/);
+    assert.match(v.reason!, /allowDestinations/);
     assert.equal(v.reason!.includes(PASSWORD) || v.reason!.includes(encodeURIComponent(PASSWORD)), false);
   });
 

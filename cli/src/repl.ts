@@ -101,10 +101,11 @@ export function formatIgnoredInputExcerpt(line: string): string {
 export function replReadOnlyAllowed(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
   const value = args.trim().toLowerCase();
-  if (["help", "?", "status", "tokens", "cost", "diff", "git", "checkpoints", "audit", "receipt", "sessions",
+  if (["help", "?", "status", "tokens", "cost", "git", "checkpoints", "audit", "receipt", "sessions",
        "exit", "quit", "q", "mode", "clear", "reset", "history", "skills", "copy", "paste", "image", "cd"].includes(name)) {
     return true;
   }
+  if (name === "diff") return !/^revert(?:\s|$)/.test(value);
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
@@ -121,7 +122,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   }
   if (name === "loop") return /^(?:status(?:\s|$)|list$)/.test(value);
   if (name === "doctor") return !/(^|\s)--fix(?:=|\s|$)/.test(value);
-  if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?)$/.test(value);
+  if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?|map(?:\s+--json)?|discover(?:\s+.+)?)$/.test(value);
   return false;
 }
 
@@ -425,7 +426,7 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/context inspect|maturity"))} Inspect source provenance or per-dimension maturity (content-free)`);
     console.log(`  ${pc.bold(pc.yellow("/step"))}               Advance unresolved objective by one model/tool cycle`);
     console.log(`  ${pc.bold(pc.yellow("/mode [auto|review]"))} Toggle autonomous execution vs human review approval`);
-    console.log(`  ${pc.bold(pc.yellow("/diff"))}               Show colored git diff of uncommitted changes`);
+    console.log(`  ${pc.bold(pc.yellow("/diff [scope|review|revert]"))} Show session/working diff, mark reviewed, or revert session edits`);
     console.log(`  ${pc.bold(pc.yellow("/stage [reset]"))}       Inspect and stage individual diff hunks`);
     console.log(`  ${pc.bold(pc.yellow("/worktree [status|discard|list|path|switch|remove|copy-ignored|prune|merge [<target>]]"))} Manage isolated ephemeral and named git worktrees (a bare merge is the speculative one)`);
     console.log(`  ${pc.bold(pc.yellow("/tdd <issue>"))}         [experimental] Execute strict RED-GREEN-REFACTOR TDD cycle`);
@@ -1094,6 +1095,68 @@ export class InteractiveRepl {
             }
             continue;
           } else if (cmd === "diff") {
+            const diffArgs = arg.trim();
+            if (diffArgs) {
+              const { formatSessionDiffText } = await import("./core/session_diff.js");
+              const tracker = this.agent.getSessionDiffTracker();
+              const tokens = diffArgs.split(/\s+/).filter(Boolean);
+              const sub = tokens[0]?.toLowerCase();
+              if (sub === "review") {
+                const target = tokens[1];
+                if (!target) {
+                  console.log(pc.yellow("Usage: /diff review <path> [done|todo]\n"));
+                  continue;
+                }
+                const modeTok = tokens[2]?.toLowerCase();
+                const explicit = modeTok === "done" ? true : modeTok === "todo" || modeTok === "clear" ? false : undefined;
+                const res = tracker.setReviewed(target, explicit);
+                console.log((res.ok ? pc.green(`${res.reviewed ? "[✓] Marked reviewed" : "[ ] Marked unreviewed"}: ${res.path}`) : pc.red(res.error || "Failed.")) + "\n");
+                continue;
+              }
+              if (sub === "revert") {
+                const target = tokens.slice(1).join(" ").trim();
+                if (!target) {
+                  console.log(pc.yellow("Usage: /diff revert <path>\n"));
+                  continue;
+                }
+                const readOnly = this.agent.getApprovalMode() === "read-only" || Boolean(this.config.readOnly);
+                const res = tracker.revertFile(target, {
+                  readOnly,
+                  isPathProtected: (p) => this.agent.getSecurityManager().isPathProtected(p),
+                });
+                console.log((res.success ? pc.green(res.message) : pc.red(res.message)) + "\n");
+                continue;
+              }
+              const wantsJson = tokens.includes("--json");
+              const refreshed = tokens.includes("--refresh");
+              const pos = tokens.filter((t) => !t.startsWith("--"));
+              const scopeToken = pos[0]?.toLowerCase() || "session";
+              const scope = scopeToken === "workspace" ? "working" : scopeToken;
+              if (!["session", "turn", "working", "base"].includes(scope)) {
+                console.log(pc.yellow(`Unknown /diff subcommand '${pos[0]}'. Usage: /diff [session|turn|working|base|review <path>|revert <path>|--json]\n`));
+                continue;
+              }
+              const reviewCtx = this.agent.getDiffReviewContext();
+              const snapshot = tracker.buildReviewSnapshot(scope as any, {
+                refreshed,
+                requirements: reviewCtx.requirements,
+                validation: reviewCtx.validation,
+              });
+              if (wantsJson) {
+                console.log(JSON.stringify(snapshot, null, 2) + "\n");
+              } else {
+                const text = formatSessionDiffText(snapshot);
+                for (const line of text.split("\n")) {
+                  if (line.startsWith("+") && !line.startsWith("+++")) console.log(pc.green(line));
+                  else if (line.startsWith("-") && !line.startsWith("---")) console.log(pc.red(line));
+                  else if (line.startsWith("@@")) console.log(pc.cyan(line));
+                  else if (line.startsWith("#")) console.log(pc.bold(line));
+                  else console.log(line);
+                }
+                console.log();
+              }
+              continue;
+            }
             const git = getGitInfo(this.config.workspace);
             if (!git.isRepo) {
               console.log(pc.yellow(`${git.refusal ?? "Current workspace is not inside a git repository."}\n`));
@@ -1375,7 +1438,9 @@ export class InteractiveRepl {
               continue;
             }
 
-            let commitMsg = arg ? arg.trim() : "";
+            const rawCommitArg = arg ? arg.trim() : "";
+            const explicitAll = rawCommitArg === "--all" || rawCommitArg.startsWith("--all ");
+            let commitMsg = explicitAll ? rawCommitArg.slice("--all".length).trim() : rawCommitArg;
             if (!commitMsg) {
               const suggestion = generateConventionalCommit(this.config.workspace);
               console.log(pc.bold(pc.white("\nConventional Commit Generator:")));
@@ -1401,7 +1466,22 @@ export class InteractiveRepl {
               }
             }
 
-            const commitRes = commitChanges(this.config.workspace, commitMsg);
+            const tracker = this.agent.getSessionDiffTracker();
+            let commitRes;
+            if (tracker.hasSessionEdits() && !explicitAll) {
+              const snap = tracker.buildReviewSnapshot("session");
+              const conflicts = snap.files.filter((f) => f.conflict || f.ownership !== "session");
+              if (conflicts.length > 0) {
+                console.log(pc.red(`Commit refused: session file(s) have concurrent external/user edits (${conflicts.map((f) => f.path).join(", ")}). Use /commit --all <message> to commit everything intentionally.\n`));
+                continue;
+              }
+              const ownedPaths = snap.files.map((f) => f.path);
+              commitRes = ownedPaths.length > 0
+                ? commitChanges(this.config.workspace, commitMsg, { paths: ownedPaths, rejectUnownedStaged: true })
+                : commitChanges(this.config.workspace, commitMsg);
+            } else {
+              commitRes = commitChanges(this.config.workspace, commitMsg);
+            }
             if (commitRes.success) {
               console.log(pc.green(`✔ Committed changes: ${pc.bold(commitRes.hash || "")} - ${commitMsg}\n`));
             } else {

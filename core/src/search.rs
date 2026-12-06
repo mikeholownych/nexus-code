@@ -320,7 +320,10 @@ pub struct SearchSymbolsResult {
     pub symbols: Vec<SymbolEntry>,
 }
 
-pub fn search_symbols(args: SearchSymbolsArgs, base_dir: &Path) -> Result<SearchSymbolsResult, String> {
+pub fn search_symbols(
+    args: SearchSymbolsArgs,
+    base_dir: &Path,
+) -> Result<SearchSymbolsResult, String> {
     // Regex matching function, struct, class, interface, enum, def across major languages
     let symbol_regex = Regex::new(
         r"(?m)^\s*(?:pub\s+)?(?:async\s+)?(?:export\s+)?(?:default\s+)?(fn|function|def|class|struct|interface|trait|type|enum|func)\s+([A-Za-z0-9_]+)"
@@ -348,7 +351,10 @@ pub fn search_symbols(args: SearchSymbolsArgs, base_dir: &Path) -> Result<Search
         if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
             let path = entry.path();
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if !matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "h" | "hpp") {
+            if !matches!(
+                ext,
+                "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "h" | "hpp"
+            ) {
                 continue;
             }
 
@@ -440,24 +446,26 @@ pub fn file_tree(args: FileTreeArgs, base_dir: &Path) -> Result<FileTreeResult, 
             total_files += 1;
         }
     }
-    let mut output = format!("{}\n", args.path);
-    let mut output_bytes = json_string_bytes(&output) + json_string_bytes(&args.path) + 256;
-    let mut truncated = false;
-    let mut output_full = false;
-    let mut included_entries = 0;
+    struct TreeState {
+        out: String,
+        output_bytes: usize,
+        truncated: bool,
+        output_full: bool,
+        included_entries: usize,
+    }
 
-    fn build_tree(
-        dir: &Path,
-        prefix: &str,
-        depth: usize,
-        max_depth: usize,
-        out: &mut String,
-        output_bytes: &mut usize,
-        truncated: &mut bool,
-        output_full: &mut bool,
-        included_entries: &mut usize,
-    ) {
-        if depth >= max_depth || *output_full {
+    let initial_output = format!("{}\n", args.path);
+    let initial_bytes = json_string_bytes(&initial_output) + json_string_bytes(&args.path) + 256;
+    let mut state = TreeState {
+        out: initial_output,
+        output_bytes: initial_bytes,
+        truncated: false,
+        output_full: false,
+        included_entries: 0,
+    };
+
+    fn build_tree(dir: &Path, prefix: &str, depth: usize, max_depth: usize, state: &mut TreeState) {
+        if depth >= max_depth || state.output_full {
             return;
         }
 
@@ -483,7 +491,7 @@ pub fn file_tree(args: FileTreeArgs, base_dir: &Path) -> Result<FileTreeResult, 
         }
 
         if directory_truncated {
-            *truncated = true;
+            state.truncated = true;
         }
         let count = entries.len();
 
@@ -497,53 +505,38 @@ pub fn file_tree(args: FileTreeArgs, base_dir: &Path) -> Result<FileTreeResult, 
 
             if is_dir {
                 let line = format!("{}{}{}/\n", prefix, branch, file_name);
-                if *output_full || *output_bytes + json_string_bytes(&line) > MAX_MODEL_RESULT_BYTES
+                if state.output_full
+                    || state.output_bytes + json_string_bytes(&line) > MAX_MODEL_RESULT_BYTES
                 {
-                    *truncated = true;
-                    *output_full = true;
+                    state.truncated = true;
+                    state.output_full = true;
                 } else {
-                    *output_bytes += json_string_bytes(&line);
-                    out.push_str(&line);
-                    *included_entries += 1;
+                    state.output_bytes += json_string_bytes(&line);
+                    state.out.push_str(&line);
+                    state.included_entries += 1;
                 }
                 let next_prefix = format!("{}{}", prefix, child_prefix);
-                build_tree(
-                    entry.path(),
-                    &next_prefix,
-                    depth + 1,
-                    max_depth,
-                    out,
-                    output_bytes,
-                    truncated,
-                    output_full,
-                    included_entries,
-                );
+                build_tree(entry.path(), &next_prefix, depth + 1, max_depth, state);
             } else {
                 let line = format!("{}{}{}\n", prefix, branch, file_name);
-                if *output_full || *output_bytes + json_string_bytes(&line) > MAX_MODEL_RESULT_BYTES
+                if state.output_full
+                    || state.output_bytes + json_string_bytes(&line) > MAX_MODEL_RESULT_BYTES
                 {
-                    *truncated = true;
-                    *output_full = true;
+                    state.truncated = true;
+                    state.output_full = true;
                 } else {
-                    *output_bytes += json_string_bytes(&line);
-                    out.push_str(&line);
-                    *included_entries += 1;
+                    state.output_bytes += json_string_bytes(&line);
+                    state.out.push_str(&line);
+                    state.included_entries += 1;
                 }
             }
         }
     }
 
-    build_tree(
-        &target,
-        "",
-        0,
-        args.max_depth,
-        &mut output,
-        &mut output_bytes,
-        &mut truncated,
-        &mut output_full,
-        &mut included_entries,
-    );
+    build_tree(&target, "", 0, args.max_depth, &mut state);
+    let mut output = state.out;
+    let mut truncated = state.truncated;
+    let included_entries = state.included_entries;
     let omitted_entries = total_dirs + total_files - included_entries;
     truncated |= omitted_entries > 0;
     if truncated {
@@ -578,19 +571,27 @@ mod tests {
         let mut f2 = File::create(dir.join("README.md")).unwrap();
         writeln!(f2, "# Test Readme").unwrap();
 
-        let tree_res = file_tree(FileTreeArgs {
-            path: ".".into(),
-            max_depth: 3,
-        }, &dir).unwrap();
+        let tree_res = file_tree(
+            FileTreeArgs {
+                path: ".".into(),
+                max_depth: 3,
+            },
+            &dir,
+        )
+        .unwrap();
 
         assert!(tree_res.total_files >= 2);
         assert!(tree_res.tree.contains("main.rs"));
         assert!(tree_res.tree.contains("README.md"));
 
-        let found = find_files(FindFilesArgs {
-            pattern: "*.rs".into(),
-            max_results: 10,
-        }, &dir).unwrap();
+        let found = find_files(
+            FindFilesArgs {
+                pattern: "*.rs".into(),
+                max_results: 10,
+            },
+            &dir,
+        )
+        .unwrap();
 
         assert_eq!(found.files.len(), 1);
         assert!(found.files[0].ends_with("main.rs"));

@@ -1,4 +1,4 @@
-use git2::{DiffOptions, Repository, StatusOptions};
+use git2::{DiffOptions, Repository, RepositoryOpenFlags, StatusOptions};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -89,13 +89,44 @@ pub struct GitLogResult {
 }
 
 /**
+ * Opens the Git repository strictly at `base_dir` without walking parent directories (Decision #6 / F-09).
+ * Supports both normal repositories (`.git/` directory) and linked Git worktrees (`.git` file) whose
+ * workdir resolves to `base_dir`, while refusing to discover ancestor repositories outside the workspace.
+ */
+fn open_workspace_repo(base_dir: &Path) -> Result<Repository, String> {
+    let canonical_base = std::fs::canonicalize(base_dir)
+        .map_err(|e| format!("Failed to resolve workspace directory: {e}"))?;
+    let empty_ceilings: [&std::ffi::OsStr; 0] = [];
+    let repo = Repository::open_ext(
+        &canonical_base,
+        RepositoryOpenFlags::NO_SEARCH,
+        empty_ceilings,
+    )
+    .map_err(|e| {
+        format!("No git repository at workspace root (parent-directory discovery disabled): {e}")
+    })?;
+    if let Some(workdir) = repo.workdir() {
+        let canonical_workdir = std::fs::canonicalize(workdir)
+            .map_err(|e| format!("Failed to resolve repository workdir: {e}"))?;
+        if canonical_workdir != canonical_base {
+            return Err(format!(
+                "Security Violation: Git repository workdir '{}' escapes workspace boundary '{}'.",
+                canonical_workdir.display(),
+                canonical_base.display()
+            ));
+        }
+    }
+    Ok(repo)
+}
+
+/**
  * Query repository status natively via git2 (Candidate #06)
  */
 pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
-    let repo = Repository::discover(base_dir)
-        .map_err(|e| format!("Failed to discover git repository: {e}"))?;
+    let repo = open_workspace_repo(base_dir)?;
 
-    let head_branch = repo.head()
+    let head_branch = repo
+        .head()
         .ok()
         .and_then(|h| h.shorthand().ok().map(|s| s.to_string()))
         .unwrap_or_else(|| "HEAD (detached)".to_string());
@@ -103,7 +134,8 @@ pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
 
-    let statuses = repo.statuses(Some(&mut opts))
+    let statuses = repo
+        .statuses(Some(&mut opts))
         .map_err(|e| format!("Failed to query git statuses: {e}"))?;
 
     let mut staged = Vec::new();
@@ -140,8 +172,7 @@ pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
  * Generate repository diff natively via git2 (Candidate #06)
  */
 pub fn git_diff(args: GitDiffArgs, base_dir: &Path) -> Result<GitDiffResult, String> {
-    let repo = Repository::discover(base_dir)
-        .map_err(|e| format!("Failed to discover git repository: {e}"))?;
+    let repo = open_workspace_repo(base_dir)?;
 
     let mut diff_opts = DiffOptions::new();
     if let Some(ref filter) = args.path_filter {
@@ -153,7 +184,8 @@ pub fn git_diff(args: GitDiffArgs, base_dir: &Path) -> Result<GitDiffResult, Str
         repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut diff_opts))
     } else {
         repo.diff_index_to_workdir(None, Some(&mut diff_opts))
-    }.map_err(|e| format!("Failed to compute git diff: {e}"))?;
+    }
+    .map_err(|e| format!("Failed to compute git diff: {e}"))?;
 
     let mut diff_text = String::new();
     let mut files_changed = 0;
@@ -203,12 +235,14 @@ pub fn git_diff(args: GitDiffArgs, base_dir: &Path) -> Result<GitDiffResult, Str
  * Retrieve commit history log natively via git2 (Candidate #06)
  */
 pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String> {
-    let repo = Repository::discover(base_dir)
-        .map_err(|e| format!("Failed to discover git repository: {e}"))?;
+    let repo = open_workspace_repo(base_dir)?;
 
-    let mut revwalk = repo.revwalk()
+    let mut revwalk = repo
+        .revwalk()
         .map_err(|e| format!("Failed to initialize git revwalk: {e}"))?;
-    revwalk.push_head().map_err(|e| format!("Failed to push HEAD: {e}"))?;
+    revwalk
+        .push_head()
+        .map_err(|e| format!("Failed to push HEAD: {e}"))?;
 
     let mut commits = Vec::new();
     for id in revwalk.take(args.max_commits).flatten() {
@@ -292,5 +326,51 @@ mod tests {
         drop(tree);
         drop(repo);
         fs::remove_dir_all(repo_path).unwrap();
+    }
+
+    #[test]
+    fn git_discovery_does_not_escape_workspace_to_parent_repo() {
+        let parent_repo = std::env::temp_dir().join(format!(
+            "test_git_parent_boundary_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested_workspace = parent_repo.join("isolated-subdir");
+        fs::create_dir_all(&nested_workspace).unwrap();
+        let repo = Repository::init(&parent_repo).unwrap();
+        fs::write(parent_repo.join("secret.txt"), "parent-secret\n").unwrap();
+
+        // At parent repo root, git_status succeeds.
+        assert!(git_status(&parent_repo).is_ok());
+
+        // Inside a non-git subdirectory, git_status / git_diff / git_log must NOT discover the parent repo.
+        let status_err = git_status(&nested_workspace).unwrap_err();
+        assert!(
+            status_err.contains("parent-directory discovery disabled"),
+            "unexpected status error: {status_err}"
+        );
+        let diff_err = git_diff(
+            GitDiffArgs {
+                staged: false,
+                path_filter: None,
+            },
+            &nested_workspace,
+        )
+        .unwrap_err();
+        assert!(
+            diff_err.contains("parent-directory discovery disabled"),
+            "unexpected diff error: {diff_err}"
+        );
+        let log_err = git_log(GitLogArgs { max_commits: 5 }, &nested_workspace).unwrap_err();
+        assert!(
+            log_err.contains("parent-directory discovery disabled"),
+            "unexpected log error: {log_err}"
+        );
+
+        drop(repo);
+        fs::remove_dir_all(parent_repo).unwrap();
     }
 }

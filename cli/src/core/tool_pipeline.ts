@@ -39,12 +39,24 @@ import {
   convergenceSignal,
   convergenceHistory,
 } from "./objective.js";
+import {
+  buildEnvironmentProfile,
+  computeValidationFingerprint,
+  invalidateValidationChecks,
+  recordValidationCheck,
+  recordValidationFailureAndPlanCorrection,
+} from "./task_contract.js";
+import { invalidateContextEvidence } from "./context_discovery.js";
 import { judgeWithoutCopy, trustedDeliverablesFromBaseline } from "./independent_check.js";
 import { recordTestEdit } from "./regression_obligations.js";
 import { toolGroupOf } from "./tool_groups.js";
 import { MAY_OUTLIVE_COMMAND, logAudit, observationKey, egressOriginOf, READ_ONLY_TOOLS } from "./agent_support.js";
 import { argsFingerprint } from "./operation_identity.js";
 import type { InvocationContext } from "./spine.js";
+import { isCapabilityPermittedInReadOnly } from "./capability_availability.js";
+import { isSafeReadOnlyCommand, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./authority.js";
+import { effectiveSearchBackendHosts } from "../search_web.js";
+import { InformationFlowBoundary } from "./egress.js";
 
 type FileSnapshot = ReturnType<typeof snapshot>;
 
@@ -245,16 +257,9 @@ export function admitToolCall(
     }
   }
 
-  try {
-    const isPublicEgress = ["search_web", "fetch_web", "browser_navigate", "browser_type"].includes(toolName);
-    if (!isPublicEgress) {
-      const serialized = JSON.stringify(args);
-      const restored = this.securityManager.getVault().restore(serialized, { isAuthorizedSink: true });
-      if (restored !== serialized) {
-        args = JSON.parse(restored);
-      }
-    }
-  } catch {}
+  // Decision #4 / F-06: never restore vaulted secrets before UI display, flight recording,
+  // approval prompts, or egress quarantine. Rehydration happens strictly inside ExecutionSpine
+  // Stage 4 (egressQuarantine) and only for authorized local built-in HOST_LOCAL sinks.
 
   if (this.flightRecorder) {
     this.flightRecorder.recordToolCall(currentStep, call.id, toolName, args);
@@ -295,6 +300,75 @@ export type ToolApprovalDecision =
   | { ask: ToolApprovalState }
   | { run: ToolApprovalState };
 
+function isBlockedByCheckpointFallback(
+  agent: any,
+  toolName: string,
+  args: any,
+  effect: string,
+): boolean {
+  if (!agent.checkpointReadOnlyFallback) return false;
+  if (["egress", "delegate", "context_inject", "write_workspace"].includes(effect)) return true;
+  return effect === "exec" && (toolName !== "run_command" || !isSafeReadOnlyCommand(args?.command, undefined, agent.config.workspace));
+}
+
+function checkReadOnlyAndManagedEgress(
+  agent: any,
+  toolName: string,
+  args: any,
+  cap: any,
+  effect: string,
+  managed: any,
+): { message: string; reason: string } | undefined {
+  // Decision #1 / F-02: --read-only denies ALL external egress by default (regardless of mutating flag),
+  // before approval evaluation so read-only mode can never auto-approve egress or emit spurious prompts.
+  if (agent.isReadOnly()) {
+    const effectiveCap = cap ?? { id: toolName, modelToolName: toolName, effect, mutating: effect !== "read_workspace" && effect !== "internal" };
+    const roDecision = isCapabilityPermittedInReadOnly(effectiveCap, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST);
+    if (!roDecision.permitted && effect === "egress") {
+      return {
+        message: roDecision.reason || `Read-only mode violation: Egress tool '${toolName}' is denied in read-only mode.`,
+        reason: "READ_ONLY_EGRESS_DENIED",
+      };
+    }
+  }
+  // A managed `egress.allowed_domains` decides the destination a call names (both explicit `args.url` and
+  // `search_web` effective backend hosts). The project's own list keeps its check inside fetch/search;
+  // here the merged list applies before approval or dispatch.
+  if (effect !== "egress" || !managed.egress.allowed_domains.tiers.some((tier: any) => tier.source.tier !== "project")) {
+    return undefined;
+  }
+  if (typeof args.url === "string") {
+    let hostName = "";
+    try {
+      hostName = new URL(args.url).hostname;
+    } catch {
+      // A destination that cannot be read cannot be shown to be on the list.
+    }
+    if (!hostName) {
+      return {
+        message: `Error: '${String(args.url).slice(0, 120)}' is not a URL whose host can be checked against the managed allowlist (egress.allowed_domains). ${describeSource(managed.egress.allowed_domains.source)}`,
+        reason: "MANAGED_POLICY_EGRESS",
+      };
+    }
+    const reachable = permitsEgressHost(managed, hostName);
+    if (!reachable.allowed) return { message: `Error: ${reachable.message}`, reason: "MANAGED_POLICY_EGRESS" };
+    return undefined;
+  }
+  if (toolName === "search_web") {
+    for (const hostName of effectiveSearchBackendHosts()) {
+      if (!hostName) {
+        return {
+          message: `Error: Configured search backend URL is invalid and cannot be verified against managed allowlist (egress.allowed_domains). ${describeSource(managed.egress.allowed_domains.source)}`,
+          reason: "MANAGED_POLICY_EGRESS",
+        };
+      }
+      const reachable = permitsEgressHost(managed, hostName);
+      if (!reachable.allowed) return { message: `Error: ${reachable.message}`, reason: "MANAGED_POLICY_EGRESS" };
+    }
+  }
+  return undefined;
+}
+
 export function decideToolCall(this: any, input: ToolApprovalState): ToolApprovalDecision {
   const { call, currentStep, actor, onConfirm, toolName, args, dispatch, subject, skillAttr, recordReceipt } = input;
   const cap = this.capabilityRegistry.getByToolName(toolName);
@@ -303,7 +377,7 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
   const egressOrigin = effect === "egress" ? egressOriginOf(toolName, args) : undefined;
   const isTrusted = isWorkspaceTrusted(this.config.workspace, this.isReadOnly());
   const mode = this.getApprovalMode();
-  if (this.checkpointReadOnlyFallback && ["egress", "delegate", "context_inject", "write_workspace"].includes(effect)) {
+  if (isBlockedByCheckpointFallback(this, toolName, args, effect)) {
     const cancelMsg = `Read-only fallback: ${toolName} is disabled because the workspace could not be safely checkpointed.`;
     if (this.flightRecorder) {
       this.flightRecorder.recordToolResult(
@@ -389,21 +463,8 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
   if (managedCommand?.decision === "forbidden") {
     return policyDenial(`Error: ${managedCommand.message} It is not run in any mode. Do the work another way, or report what you could not do.`, "MANAGED_POLICY_FORBIDDEN");
   }
-  // A managed `egress.allowed_domains` decides the destination a call names. The project's own list keeps its existing
-  // check in the fetch tool; here the merged list applies as the policy library matches it.
-  if (effect === "egress" && typeof args.url === "string" && managed.egress.allowed_domains.tiers.some((tier) => tier.source.tier !== "project")) {
-    let hostName = "";
-    try {
-      hostName = new URL(args.url).hostname;
-    } catch {
-      // A destination that cannot be read cannot be shown to be on the list.
-    }
-    if (!hostName) {
-      return policyDenial(`Error: '${String(args.url).slice(0, 120)}' is not a URL whose host can be checked against the managed allowlist (egress.allowed_domains). ${describeSource(managed.egress.allowed_domains.source)}`, "MANAGED_POLICY_EGRESS");
-    }
-    const reachable = permitsEgressHost(managed, hostName);
-    if (!reachable.allowed) return policyDenial(`Error: ${reachable.message}`, "MANAGED_POLICY_EGRESS");
-  }
+  const egressDenial = checkReadOnlyAndManagedEgress(this, toolName, args, cap, effect, managed);
+  if (egressDenial) return policyDenial(egressDenial.message, egressDenial.reason);
   // DV-3: a test edited through the shell is recorded against the obligation that names it (the CS-2 snapshot and diff).
   verificationSecurity.setShellChangeObserver(this.objective?.obligations?.length ? (changes: VerificationShellChange[], scan: { complete: boolean }) => {
     if (!this.objective) return;
@@ -934,6 +995,10 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
     readOnly: agent.isReadOnly(),
     bridge: agent.bridge,
     metadata: { actor, stepIndex: currentStep, verificationAuthority, sandbox: agent.config.sandbox, sandboxProfile: agent.config.sandboxProfile },
+    // Decision #5 / F-08: unify PluginManager.executeToolPipeline() into ExecutionSpine Stage 5
+    // so preToolExecution/postToolExecution middleware and EXT-004 digest auditing run live for all tools,
+    // with spine re-validation on any rewritten arguments.
+    middleware: (tName, tArgs, next) => agent.pluginManager.executeToolPipeline(tName, tArgs, next, pluginSignal),
     defaultHandler: async (tName, tArgs) => {
       if (agent.mcpManager.isMcpTool(tName)) {
         return await agent.mcpManager.executeMcpTool(tName, tArgs, pluginSignal);
@@ -941,12 +1006,7 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
       if (agent.pluginManager.isCustomTool(tName)) {
         return await agent.pluginManager.executeCustomTool(tName, tArgs, pluginSignal);
       }
-      return await agent.pluginManager.executeToolPipeline(
-        tName,
-        tArgs,
-        async (pipeArgs: any) => agent.bridge.executeTool(tName, pipeArgs, verificationAuthority),
-        pluginSignal,
-      );
+      return await agent.bridge.executeTool(tName, tArgs, verificationAuthority);
     },
   };
 
@@ -965,10 +1025,9 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
   // backgrounds itself. Counted here, after approval (a denied call returned earlier and counts nothing): the turn is
   // then never lifted to "no change", because the process can still write after the turn ends.
   if (toolName === "run_command" && (args.background || args.service_name || MAY_OUTLIVE_COMMAND.test(String(args.command ?? "")))) agent.turnBackgroundCommands++;
-  // The file as it is right before this operation (after any approval wait), so the reported diff is this
-  // operation's change only and never includes edits already in the working tree.
-  const watchesObligations = Boolean(agent.objective?.obligations?.length);
-  const diffTarget = (agent.observer?.onFileChange || watchesObligations) && !agent.config.dryRun ? editTarget(toolName, args, agent.config.workspace) : undefined;
+  // The file as it is right before this operation (after any approval wait), so the reported diff and durable
+  // session diff ledger capture this operation's change only and never include edits already in the working tree.
+  const diffTarget = !agent.config.dryRun ? editTarget(toolName, args, agent.config.workspace) : undefined;
   const before = diffTarget ? snapshot(diffTarget) : undefined;
   // Capture before every workspace-mutating operation, not just direct file
   // tools. A successful run_command can change the candidate and set the
@@ -1033,6 +1092,102 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
 }
 
 /** Verification accounting and operator-visible post-execution evidence, in their original order. */
+function recordRunTestsValidationEvidence(
+  agent: any,
+  parsed: any,
+  receipt: ExecutionReceipt,
+  rawOutput: string,
+  hasExecuted: boolean,
+  filtered: boolean,
+): void {
+  try {
+    const fp = computeValidationFingerprint(agent.config.workspace, undefined, agent.candidateTracker);
+    const passed = parsed.passed === true && receipt.success && hasExecuted;
+    const ev = passed
+      ? undefined
+      : attemptEvidence(`${rawOutput}\n${receipt.error ?? ""}`, typeof parsed.exitCode === "number" ? parsed.exitCode : undefined, {
+          timedOut: parsed.timedOut === true,
+          executorFailed: parsed.executorFailed === true,
+        });
+    const checkRecord = recordValidationCheck(agent.objective, {
+      checkId: `chk-tests-${Date.now().toString(36)}-${(agent.objective.validationChecks?.length ?? 0) + 1}`,
+      ...(agent.currentTaskId ? { taskId: agent.currentTaskId } : {}),
+      command: parsed.command,
+      cwd: agent.config.workspace,
+      environmentProfile: buildEnvironmentProfile({
+        shell: agent.config.shell,
+        sandbox: agent.config.sandbox,
+        externalFingerprint: fp.externalFingerprint,
+      }),
+      startedAt: new Date(Date.now() - Math.max(0, receipt.durationMs ?? 0)).toISOString(),
+      endedAt: new Date().toISOString(),
+      durationMs: Math.max(0, receipt.durationMs ?? 0),
+      ...(typeof parsed.exitCode === "number" ? { exitCode: parsed.exitCode } : {}),
+      outcome: passed ? (filtered ? "partial" : "passed") : parsed.timedOut === true ? "timed_out" : "failed",
+      required: !filtered,
+      repositoryId: fp.repositoryId,
+      worktreePath: fp.workspacePath,
+      ...(fp.branch ? { branch: fp.branch } : {}),
+      ...(fp.headSha ? { headSha: fp.headSha } : {}),
+      diffFingerprint: fp.diffFingerprint,
+      stale: false,
+      outputExcerpt: rawOutput,
+      outputSha256: createHash("sha256").update(rawOutput, "utf8").digest("hex"),
+      ...(passed
+        ? {}
+        : {
+            failureClassification: parsed.timedOut === true
+              ? "timeout"
+              : ev?.classification === "ENVIRONMENT"
+                ? "environment"
+                : "candidate_failed",
+            failedCheck: failedCheckFrom(`${rawOutput}\n${receipt.error ?? ""}`),
+            ...(ev?.failingTests?.length ? { failingTests: ev.failingTests } : {}),
+          }),
+      attemptNumber: (agent.objective.validationChecks?.filter((c: any) => c.command === parsed.command).length ?? 0) + 1,
+    });
+    if (!passed) {
+      recordValidationFailureAndPlanCorrection(agent.objective, checkRecord, {
+        workspace: agent.config.workspace,
+        nexusModifiedFiles: Array.from(agent.modifiedFiles),
+      });
+    }
+  } catch {}
+}
+
+function recordPostEditDiffAndInvalidation(
+  agent: any,
+  diffTarget: string,
+  before: FileSnapshot,
+  toolName: string,
+  call: ToolCall,
+  dispatch: number,
+): void {
+  try {
+    const display = path.relative(agent.config.workspace, diffTarget) || path.basename(diffTarget);
+    const after = snapshot(diffTarget);
+    const change = describeChange(display, before, after);
+    if (!change) return;
+    agent.modifiedFiles.add(diffTarget);
+    agent.recordSessionFileEdit?.({
+      callId: call.id,
+      tool: toolName,
+      filePath: diffTarget,
+      before,
+      after,
+      change,
+    });
+    if (agent.objective) {
+      invalidateValidationChecks(agent.objective, `${toolName} modified ${display}`, { changedFiles: [display] });
+      invalidateContextEvidence(agent.objective, `${toolName} modified ${display}`, { changedFiles: [display] });
+    }
+    if (agent.objective?.obligations?.length) {
+      recordTestEdit(agent.objective, { path: display, before: before.state === "text" ? before.content : "", after: after.state === "text" ? after.content : "" });
+    }
+    agent.observer?.onFileChange?.({ dispatch, callId: call.id, tool: toolName, path: display, change, before, after });
+  } catch {}
+}
+
 export async function afterToolCall(agent: any, state: ExecutedToolCall): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
   const { call, currentStep, toolName, args, dispatch, receipt, diffTarget, before } = state;
   await agent.pluginManager.notifyToolResult(toolName, {
@@ -1073,6 +1228,7 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
           status: parsed.passed === true && receipt.success && hasExecuted ? "PASSED" : "FAILED",
           ...(parsed.passed === true ? {} : { failedCheck: failedCheckFrom(`${rawOutput}\n${receipt.error ?? ""}`), ...attemptEvidence(`${rawOutput}\n${receipt.error ?? ""}`, typeof parsed.exitCode === "number" ? parsed.exitCode : undefined, { timedOut: parsed.timedOut === true, executorFailed: parsed.executorFailed === true }) }),
         }, undefined, rawOutput);
+        recordRunTestsValidationEvidence(agent, parsed, receipt, rawOutput, hasExecuted, filtered);
         // VC-7: the DV-2 stop signal is judged on this path too, so a loop that only edits and calls run_tests (never
         // task_completed) ends BLOCKED with its attempt history instead of waiting for the step limit.
         if (agent.objective && !agent.turnConvergence) {
@@ -1094,18 +1250,7 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
   }
   // Only a successful operation that actually changed its file is reported as a change.
   if (diffTarget && before && receipt.success) {
-    try {
-      const display = path.relative(agent.config.workspace, diffTarget) || path.basename(diffTarget);
-      const change = describeChange(display, before, snapshot(diffTarget));
-      if (change) {
-        agent.modifiedFiles.add(diffTarget);
-        if (agent.objective?.obligations?.length) {
-          const after = snapshot(diffTarget);
-          recordTestEdit(agent.objective, { path: display, before: before.state === "text" ? before.content : "", after: after.state === "text" ? after.content : "" });
-        }
-        agent.observer?.onFileChange?.({ dispatch, callId: call.id, tool: toolName, path: display, change });
-      }
-    } catch {}
+    recordPostEditDiffAndInvalidation(agent, diffTarget, before, toolName, call, dispatch);
   }
   // VR-3: a sandbox refusal is a typed receipt and flight record. Only structured denials from confinement code paths
   // become events; text matching on arbitrary errors would mislabel ordinary failures as sandbox denials.

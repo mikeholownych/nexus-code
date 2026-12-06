@@ -457,6 +457,89 @@ test("native non-streaming response body timeouts are durably unknown across sup
   }
 });
 
+test("malformed native non-streaming HTTP 200 bodies stay incomplete and durably unknown", async (t) => {
+  const savedAws = {
+    id: process.env.AWS_ACCESS_KEY_ID,
+    key: process.env.AWS_SECRET_ACCESS_KEY,
+    region: process.env.AWS_REGION,
+  };
+  process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+  process.env.AWS_REGION = "us-east-1";
+  const adapters = [
+    { id: "malformed-openai-responses", protocol: "openai-responses", auth: "bearer" },
+    { id: "malformed-anthropic-messages", protocol: "anthropic-messages", auth: "bearer" },
+    { id: "malformed-gemini", protocol: "gemini-generate-content", auth: "bearer" },
+    { id: "malformed-bedrock", protocol: "bedrock-converse", auth: "sigv4" },
+  ] as const;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-native-malformed-body-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  try {
+    await withServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      res.end("{not valid JSON");
+    }, async (base, seen) => {
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      for (const [index, adapter] of adapters.entries()) {
+        setOperatorProviders([{
+          id: adapter.id,
+          label: `${adapter.protocol} malformed-response fixture`,
+          protocol: adapter.protocol,
+          auth: adapter.auth,
+          baseUrl: base,
+          usage: "native",
+          methods: [],
+        }]);
+        const state = newOperation(
+          `op-native-malformed-body-${index}`,
+          `Reject malformed ${adapter.protocol} response JSON`,
+          [{ id: "unit", prompt: "one bounded request" }],
+          [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+          Date.now(),
+          { maxInferenceCalls: 1 },
+        );
+        let failure: unknown;
+        const runner = new OperationRunner(state, {
+          executor: {
+            run: async () => {
+              try {
+                const response = await client(base, { provider: adapter.id, apiKey: "fixture-key" }).chatCompletion(msgs, []);
+                return { kind: "completed", summary: response.content ?? "", outcome: "NOT_REQUIRED" };
+              } catch (error) {
+                failure = error;
+                return { kind: "failed", cause: "EXECUTION_FAILED", reason: "native provider returned malformed JSON", question: "The provider response could not be parsed.", options: [] };
+              }
+            },
+          },
+          persist: (saved) => store.save(saved),
+        });
+        const before = seen.length;
+        const result = await runner.run();
+        const durable = store.load(state.id);
+        assert.ok(failure instanceof InferenceError, `${adapter.protocol}: malformed body remains typed`);
+        assert.equal((failure as InferenceError).kind, "malformed_event", `${adapter.protocol}: invalid JSON is provider output failure`);
+        assert.equal((failure as InferenceError).execution, "UNKNOWN", `${adapter.protocol}: provider execution outcome is unknown`);
+        assert.equal((failure as InferenceError).failoverEligible, false, `${adapter.protocol}: malformed output is not replayed`);
+        assert.notEqual(result.status, "COMPLETE", `${adapter.protocol}: malformed output cannot complete the operation`);
+        assert.equal(seen.length - before, 1, `${adapter.protocol}: exactly one provider request is sent`);
+        assert.equal(durable.inferenceCalls, 1, `${adapter.protocol}: admitted submission remains charged`);
+        assert.equal(durable.inferenceOutcomeUnknowns, 1, `${adapter.protocol}: malformed response is durably unknown`);
+        assert.deepEqual(durable.pendingInferenceCalls, [], `${adapter.protocol}: no reservation remains pending`);
+      }
+    });
+  } finally {
+    setOperatorProviders([]);
+    if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+    if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+    if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+  }
+});
+
 test("HTTP failure settlement follows provider execution classification across chat and native paths", async (t) => {
   const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
   process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
@@ -1055,6 +1138,64 @@ test("a failed durable response settlement does not fail over and replay a compl
   });
 });
 
+test("malformed non-streaming HTTP 200 response is reported as provider output and never replayed", async (t) => {
+  await withServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+    res.end("{not valid JSON");
+  }, async (primary, primarySeen) => {
+    await withServer((_req, res, body) => {
+      respondToChatRequest(res, body, "fallback must not be used");
+    }, async (fallback, fallbackSeen) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-malformed-chat-body-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      const state = newOperation(
+        "op-malformed-chat-body",
+        "Keep a malformed provider response incomplete",
+        [{ id: "unit", prompt: "one bounded request" }],
+        [{ id: "provider", provider: "https://provider.invalid", endpoint: primary, model: "m", capabilities: ["tools"], rank: 0 }],
+        Date.now(),
+        { maxInferenceCalls: 2 },
+      );
+      let failure: unknown;
+      const runner = new OperationRunner(state, {
+        executor: {
+          run: async () => {
+            try {
+              const response = await client(primary, { fallbackEndpoints: [fallback] }).chatCompletion(msgs, []);
+              return { kind: "completed", summary: response.content ?? "", outcome: "NOT_REQUIRED" };
+            } catch (err) {
+              failure = err;
+              throw err;
+            }
+          },
+        },
+        persist: (saved) => store.save(saved),
+      });
+
+      const result = await runner.run();
+      assert.ok(failure instanceof InferenceError);
+      assert.equal(failure.kind, "malformed_event");
+      assert.equal(failure.condition, "PERMANENT_FAILURE");
+      assert.equal(failure.execution, "UNKNOWN", "a complete HTTP response with an invalid body is not a successful answer");
+      assert.equal(failure.failoverEligible, false, "malformed provider output must not be retried on another endpoint");
+      assert.equal(primarySeen.length, 1, "the malformed HTTP 200 came from one provider request");
+      assert.equal(fallbackSeen.length, 0, "the malformed response must not trigger provider failover");
+      assert.notEqual(result.status, "COMPLETE", "the operation cannot accept malformed provider output as a completed task");
+
+      const durable = store.load(state.id);
+      assert.equal(durable.inferenceCalls, 1, "the admitted request remains charged");
+      assert.equal(durable.inferenceOutcomeUnknowns, 1, "the provider executed a request whose output cannot be interpreted");
+      assert.deepEqual(durable.pendingInferenceCalls, []);
+    });
+  });
+});
+
 test("a failed durable dispatch marker sends no provider request and does not fail over", async (t) => {
   await withServer((_req, res, body) => {
     respondToChatRequest(res, body, "should not reach primary");
@@ -1111,6 +1252,79 @@ test("a failed durable dispatch marker sends no provider request and does not fa
         assert.equal(durable.inferenceOutcomeUnknowns, 0, `${mode}: a pre-dispatch failure is not an unknown provider outcome`);
         assert.deepEqual(durable.pendingInferenceCalls, [], `${mode}: the unsent request has no pending reservation`);
         assert.equal(durable.units[0]?.status, "RUNNABLE", `${mode}: a request that was not dispatched remains safe to retry after operator resume`);
+      }
+    });
+  });
+});
+
+test("a failed native dispatch-marker save sends no provider request", async (t) => {
+  const nativeResponse = (_req: http.IncomingMessage, res: http.ServerResponse) => res.end(JSON.stringify({
+    id: "msg-dispatch-marker",
+    type: "message",
+    role: "assistant",
+    model: "m",
+    content: [{ type: "text", text: "must not be dispatched" }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: 1, output_tokens: 1 },
+  }));
+  await withServer(nativeResponse, async (primary, primarySeen) => {
+    await withServer(nativeResponse, async (fallback, fallbackSeen) => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-native-dispatch-marker-failure-"));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const workspace = path.join(root, "workspace");
+      const stateDir = path.join(root, "state");
+      const home = path.join(root, "home");
+      fs.mkdirSync(workspace);
+      fs.mkdirSync(home);
+      const store = new OperationStore(workspace, stateDir, home);
+      const state = newOperation(
+        "op-native-dispatch-marker-failure",
+        "Do not dispatch native request without a durable marker",
+        [{ id: "unit", prompt: "one bounded native request" }],
+        [{ id: "provider", provider: "https://provider.invalid", endpoint: primary, model: "m", capabilities: ["tools"], rank: 0 }],
+        Date.now(),
+        { maxInferenceCalls: 1 },
+      );
+      store.save(state);
+      setOperatorProviders([{
+        id: "test-anthropic-native-dispatch-marker",
+        label: "Anthropic test fixture",
+        protocol: "anthropic-messages",
+        auth: "none",
+        baseUrl: primary,
+        usage: "native",
+        methods: [],
+      }]);
+      let injected = false;
+      try {
+        const runner = new OperationRunner(state, {
+          executor: { run: async () => {
+            const answer = await client(primary, {
+              provider: "test-anthropic-native-dispatch-marker",
+              fallbackEndpoints: [fallback],
+            }).chatCompletion(msgs, []);
+            return { kind: "completed", summary: answer.content, outcome: "NOT_REQUIRED" };
+          } },
+          persist: (saved) => {
+            if (!injected && saved.pendingInferenceCalls?.includes(1)) {
+              injected = true;
+              throw new Error("injected native dispatch-marker persistence failure");
+            }
+            store.save(saved);
+          },
+        });
+        const result = await runner.run();
+        assert.equal(injected, true, "the native dispatch-marker save failure was exercised");
+        assert.equal(primarySeen.length, 0, "the primary native provider is not contacted without a durable dispatch marker");
+        assert.equal(fallbackSeen.length, 0, "pre-dispatch persistence failure cannot trigger native provider failover");
+        assert.notEqual(result.status, "COMPLETE", "native work cannot complete after dispatch admission failed");
+        const durable = store.load(state.id);
+        assert.equal(durable.inferenceCalls, 1, "the reserved submission stays charged");
+        assert.equal(durable.inferenceOutcomeUnknowns, 0, "failure before dispatch is not an unknown provider outcome");
+        assert.deepEqual(durable.pendingInferenceCalls, [], "the request remains safely undispatched");
+        assert.equal(durable.units[0]?.status, "RUNNABLE", "the request can be retried after operator resume");
+      } finally {
+        setOperatorProviders([]);
       }
     });
   });
@@ -1542,6 +1756,127 @@ test("a process crash after a complete SSE response before durable settlement re
   });
 });
 
+test("a process crash after a complete native response before durable settlement recovers as unknown without replay", { timeout: 30_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-native-settlement-crash-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const providerResponseMarker = path.join(root, "provider-response-received");
+  const settlementMarker = path.join(root, "settlement-reached");
+  await withServer((_req, res) => {
+    fs.writeFileSync(providerResponseMarker, "server accepted native request before responding");
+    res.end(JSON.stringify({
+      id: "msg-crash",
+      type: "message",
+      role: "assistant",
+      model: "m",
+      content: [{ type: "text", text: "complete native response before the crash" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }));
+  }, async (base, seen) => {
+    const workspace = path.join(root, "workspace");
+    const stateDir = path.join(root, "state");
+    const home = path.join(root, "home");
+    fs.mkdirSync(workspace);
+    fs.mkdirSync(home);
+    const store = new OperationStore(workspace, stateDir, home);
+    const state = newOperation(
+      "op-provider-native-settlement-crash",
+      "Recover a native response not durably settled",
+      [{ id: "unit", prompt: "one bounded native request" }],
+      [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+      Date.now(),
+      { maxInferenceCalls: 2 },
+    );
+    store.save(state);
+
+    const script = `
+      import fs from "node:fs";
+      import { LocalLlmClient } from "./src/client.js";
+      import { setOperatorProviders } from "./src/providers.js";
+      import { driveOperation, OperationStore } from "./src/core/operation_runner.js";
+      setOperatorProviders([{
+        id: "test-anthropic-native", label: "Anthropic test fixture", protocol: "anthropic-messages",
+        auth: "none", baseUrl: process.env.TEST_GATEWAY, usage: "native", methods: [],
+      }]);
+      const store = new OperationStore(process.env.TEST_WORKSPACE, process.env.TEST_STATE_DIR, process.env.TEST_HOME);
+      const state = store.load("op-provider-native-settlement-crash");
+      const originalSave = store.save.bind(store);
+      store.save = (saved) => {
+        if (fs.existsSync(process.env.TEST_PROVIDER_RESPONSE_MARKER) && saved.inferenceCalls === 1 && saved.pendingInferenceCalls?.length === 0) {
+          fs.writeFileSync(process.env.TEST_SETTLEMENT_MARKER, "complete native response received; settlement save not yet attempted");
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+        }
+        originalSave(saved);
+      };
+      await driveOperation(state, {
+        store,
+        entry: "existing",
+        executor: { run: async () => {
+          await new LocalLlmClient({ model: "m", endpoint: process.env.TEST_GATEWAY, apiKey: "test-key", provider: "test-anthropic-native" })
+            .chatCompletion([{ role: "user", content: "request" }], []);
+          return { kind: "completed", summary: "unexpectedly reached unit completion", outcome: "NOT_REQUIRED" };
+        } },
+      });
+    `;
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      env: {
+        PATH: process.env.PATH,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        TEST_GATEWAY: base,
+        TEST_WORKSPACE: workspace,
+        TEST_STATE_DIR: stateDir,
+        TEST_HOME: home,
+        TEST_PROVIDER_RESPONSE_MARKER: providerResponseMarker,
+        TEST_SETTLEMENT_MARKER: settlementMarker,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let childOutput = "";
+    child.stdout.on("data", (chunk) => { childOutput += String(chunk); });
+    child.stderr.on("data", (chunk) => { childOutput += String(chunk); });
+    const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    });
+
+    const deadline = Date.now() + 15_000;
+    while (!fs.existsSync(settlementMarker) && child.exitCode === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.existsSync(settlementMarker), `child did not reach the complete native response-settlement barrier: ${childOutput}`);
+    assert.equal(fs.existsSync(providerResponseMarker), true, "the test provider observed the native request");
+    assert.equal(seen.length, 1, "the provider returned one complete native response before the crash");
+    assert.equal(seen[0]?.stream, false, "the request exercised native non-streaming transport");
+    child.kill("SIGKILL");
+    const exited = await childExit;
+    assert.equal(exited.signal, "SIGKILL");
+
+    const crashedState = store.load(state.id);
+    assert.equal(crashedState.activePid, child.pid, "the durable record names the killed child as its driver");
+    assert.equal(crashedState.status, "RUNNING");
+    assert.deepEqual(crashedState.pendingInferenceCalls, [1], "the pre-crash durable record still identifies the dispatched request");
+    let resumedExecutions = 0;
+    const recovered = await driveOperation(crashedState, {
+      store,
+      entry: "existing",
+      executor: { run: async () => {
+        resumedExecutions++;
+        return { kind: "completed", summary: "must not replay", outcome: "NOT_REQUIRED" };
+      } },
+    });
+    assert.equal(resumedExecutions, 0, "recovery pauses for reconciliation before rerunning the unit");
+    assert.equal(seen.length, 1, "recovery does not send a duplicate native provider request");
+    assert.equal(recovered.inferenceOutcomeUnknowns, 1);
+    assert.deepEqual(recovered.pendingInferenceCalls, []);
+    assert.equal(recovered.status, "BLOCKED");
+    assert.match(recovered.pauseReason ?? "", /provider request outcome.*unknown/i);
+  });
+});
+
 test("native non-streaming response settlement preserves the durable persistence error", async () => {
   await withServer((_req, res) => {
     res.end(JSON.stringify({
@@ -1584,6 +1919,94 @@ test("native non-streaming response settlement preserves the durable persistence
     }
     assert.equal(seen.length, 1, "the native provider answered once");
     assert.deepEqual(outcomes, ["response_received"], "native error handling must not attempt to settle the lease twice");
+  });
+});
+
+test("native response-settlement persistence failure remains pending until recovery records unknown", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-native-settlement-recovery-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let providerResponded = false;
+  await withServer((_req, res) => {
+    providerResponded = true;
+    res.end(JSON.stringify({
+      id: "msg-settlement-failure",
+      type: "message",
+      role: "assistant",
+      model: "m",
+      content: [{ type: "text", text: "native response completed" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 1, output_tokens: 1 },
+    }));
+  }, async (base, seen) => {
+    const workspace = path.join(root, "workspace");
+    const stateDir = path.join(root, "state");
+    const home = path.join(root, "home");
+    fs.mkdirSync(workspace);
+    fs.mkdirSync(home);
+    const store = new OperationStore(workspace, stateDir, home);
+    const state = newOperation(
+      "op-native-settlement-recovery",
+      "Recover native provider response settlement failure safely",
+      [{ id: "unit", prompt: "one bounded native request" }],
+      [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+      Date.now(),
+      { maxInferenceCalls: 1 },
+    );
+    store.save(state);
+    setOperatorProviders([{
+      id: "test-anthropic-native-recovery",
+      label: "Anthropic test fixture",
+      protocol: "anthropic-messages",
+      auth: "none",
+      baseUrl: base,
+      usage: "native",
+      methods: [],
+    }]);
+    let settlementFailureInjected = false;
+    try {
+      const runner = new OperationRunner(state, {
+        executor: { run: async () => {
+          const answer = await client(base, { provider: "test-anthropic-native-recovery" }).chatCompletion(msgs, []);
+          return { kind: "completed", summary: answer.content, outcome: "NOT_REQUIRED" };
+        } },
+        persist: (saved) => {
+          if (!settlementFailureInjected && providerResponded && saved.inferenceCalls === 1 && saved.pendingInferenceCalls?.length === 0) {
+            settlementFailureInjected = true;
+            throw new Error("injected native response-settlement persistence failure");
+          }
+          store.save(saved);
+        },
+      });
+      const result = await runner.run();
+      assert.equal(settlementFailureInjected, true, "the injected failure occurs at the native response settlement save");
+      assert.equal(seen.length, 1, "the provider completed exactly one request");
+      assert.notEqual(result.status, "COMPLETE", "a response whose settlement was not saved cannot complete the unit");
+      const durable = store.load(state.id);
+      assert.equal(durable.inferenceCalls, 1, "the dispatched request remains charged");
+      assert.deepEqual(durable.pendingInferenceCalls, [1], "failed settlement retains the durable dispatched marker");
+      assert.equal(durable.inferenceOutcomeUnknowns, 0, "recovery has not yet classified the pending result");
+      assert.equal(durable.status, "PAUSED", "the failed settlement stops further work");
+
+      let executorCalled = false;
+      const recovered = await driveOperation(durable, {
+        store,
+        entry: "existing",
+        resumeAfterDecision: true,
+        executor: { run: async () => {
+          executorCalled = true;
+          throw new Error("must not replay the native provider request");
+        } },
+        prepare: () => { throw new Error("must not prepare work before unknown-outcome reconciliation"); },
+      });
+      assert.equal(executorCalled, false, "recovery records uncertainty before executor dispatch");
+      assert.equal(recovered.inferenceCalls, 1, "recovery does not refund the dispatched submission");
+      assert.equal(recovered.inferenceOutcomeUnknowns, 1, "recovery durably classifies the unresolved provider outcome");
+      assert.deepEqual(recovered.pendingInferenceCalls, [], "recovery clears pending only after recording unknown");
+      assert.notEqual(recovered.status, "COMPLETE");
+      assert.equal(seen.length, 1, "recovery does not submit a duplicate provider request");
+    } finally {
+      setOperatorProviders([]);
+    }
   });
 });
 

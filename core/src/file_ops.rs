@@ -29,12 +29,16 @@ pub struct ReadFileResult {
     pub content: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct WriteFileArgs {
     pub path: String,
     pub content: String,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_absent: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -42,15 +46,19 @@ pub struct WriteFileResult {
     pub path: String,
     pub bytes_written: usize,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct EditFileArgs {
     pub path: String,
     pub old_content: String,
     pub new_content: String,
     #[serde(default)]
     pub replace_all: Option<bool>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,6 +66,147 @@ pub struct EditFileResult {
     pub path: String,
     pub replacements: usize,
     pub diff: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
+}
+
+/// Pure-Rust RFC 6234 SHA-256 hex digest (zero external crate dependencies; matches Node crypto SHA-256 bit-for-bit).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
+fn hash_file_if_exists(target: &Path) -> Result<Option<String>, String> {
+    match File::open(target) {
+        Ok(mut file) => {
+            let size = file
+                .metadata()
+                .map_err(|e| format!("Failed to stat file for precondition check: {e}"))?
+                .len();
+            if size > MAX_READ_BYTES as u64 {
+                return Err(format!(
+                    "CONFLICT_UNVERIFIABLE: Target file exceeds {MAX_READ_BYTES} bytes for hash verification"
+                ));
+            }
+            let mut buf = Vec::with_capacity(size as usize);
+            file.read_to_end(&mut buf)
+                .map_err(|e| format!("Failed to read file for precondition check: {e}"))?;
+            Ok(Some(sha256_hex(&buf)))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("Failed to open file for precondition check: {e}")),
+    }
+}
+
+fn verify_write_precondition(
+    target: &Path,
+    expected_sha256: Option<&str>,
+    expected_absent: Option<bool>,
+    rel_path: &str,
+) -> Result<(), String> {
+    if expected_absent == Some(true) {
+        if let Some(current_hash) = hash_file_if_exists(target)? {
+            return Err(format!(
+                "CONFLICT_CONCURRENT_CREATE: '{}' was created by another actor before write (current_sha256={}). Re-read the file before overwriting.",
+                rel_path, current_hash
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(expected) = expected_sha256 {
+        match hash_file_if_exists(target)? {
+            None => {
+                return Err(format!(
+                    "CONFLICT_CONCURRENT_DELETE: '{}' was deleted or moved by another actor before write (expected_sha256={}). Re-read workspace state before retrying.",
+                    rel_path, expected
+                ));
+            }
+            Some(current) if current != expected => {
+                return Err(format!(
+                    "CONFLICT_TOCTOU: '{}' changed on disk before commit (expected_sha256={}, current_sha256={}). No changes were written; re-read the file and re-apply against the refreshed baseline.",
+                    rel_path, expected, current
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Verifies that an open file descriptor's target actually resides within the authorized workspace jail.
@@ -107,11 +256,31 @@ static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// - On any failure the temporary file is removed.
 ///
 /// Ownership, ACLs and extended attributes of an existing file are not carried over to the new inode.
+#[allow(dead_code)]
 pub fn write_file_atomically(
     target: &Path,
     content: &[u8],
     base_canon: &Path,
 ) -> Result<(), String> {
+    write_file_atomically_checked(target, content, base_canon, None, None, None)
+}
+
+/// Optimistic concurrency-checked atomic write:
+/// 1. Writes and fsyncs the temporary file while leaving the target untouched.
+/// 2. Re-verifies `expected_sha256` / `expected_absent` immediately before `fs::rename` to minimize TOCTOU.
+/// 3. Commits via atomic rename + parent-dir fsync.
+/// 4. Post-verifies the written file's byte length & SHA-256 to detect partial/torn writes.
+pub fn write_file_atomically_checked(
+    target: &Path,
+    content: &[u8],
+    base_canon: &Path,
+    expected_sha256: Option<&str>,
+    expected_absent: Option<bool>,
+    rel_label: Option<&str>,
+) -> Result<(), String> {
+    let label = rel_label
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| target.display().to_string());
     let effective_target = if target.is_symlink() {
         let canon = target.canonicalize().map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
@@ -169,6 +338,12 @@ pub fn write_file_atomically(
         {
             use std::os::unix::fs::MetadataExt;
             if meta.nlink() > 1 {
+                verify_write_precondition(
+                    &effective_target,
+                    expected_sha256,
+                    expected_absent,
+                    &label,
+                )?;
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
                     .truncate(true)
@@ -177,9 +352,9 @@ pub fn write_file_atomically(
                 verify_descriptor_confinement(&file, base_canon)?;
                 file.write_all(content)
                     .map_err(|e| format!("Failed to write file: {e}"))?;
-                return file
-                    .sync_all()
-                    .map_err(|e| format!("Failed to sync file: {e}"));
+                file.sync_all()
+                    .map_err(|e| format!("Failed to sync file: {e}"))?;
+                return Ok(());
             }
         }
     }
@@ -223,12 +398,33 @@ pub fn write_file_atomically(
             fs::set_permissions(&temp_path, meta.permissions())
                 .map_err(|e| format!("Failed to set permissions: {e}"))?;
         }
+        // Final pre-rename optimistic check right before publishing the temp inode.
+        verify_write_precondition(&effective_target, expected_sha256, expected_absent, &label)?;
         fs::rename(&temp_path, &effective_target)
             .map_err(|e| format!("Security Violation: Failed to commit write: {e}"))?;
         // Fsync parent directory after rename (REQ-PER-107, Task 10)
         if let Some(parent) = effective_target.parent() {
             if let Ok(dir) = std::fs::File::open(parent) {
                 let _ = dir.sync_all();
+            }
+        }
+        // Post-write content verification (detects torn/partial writes or unexpected immediate divergence)
+        if content.len() <= MAX_READ_BYTES {
+            let expected_after = sha256_hex(content);
+            match hash_file_if_exists(&effective_target)? {
+                Some(actual_after) if actual_after == expected_after => {}
+                Some(actual_after) => {
+                    return Err(format!(
+                        "PARTIAL_WRITE_DETECTED: '{}' post-write verification mismatch (expected_sha256={}, actual_sha256={}). Another actor may have modified the file concurrently.",
+                        label, expected_after, actual_after
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "PARTIAL_WRITE_DETECTED: '{}' disappeared immediately after atomic rename.",
+                        label
+                    ));
+                }
             }
         }
         Ok(())
@@ -386,6 +582,14 @@ pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResul
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
 
+    // Pre-write optimistic concurrency precondition check
+    verify_write_precondition(
+        &target,
+        args.expected_sha256.as_deref(),
+        args.expected_absent,
+        &args.path,
+    )?;
+
     let was_existing = target.exists();
     if was_existing && !args.overwrite {
         return Err(format!(
@@ -412,7 +616,15 @@ pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResul
         }
     }
 
-    write_file_atomically(&target, args.content.as_bytes(), &base_canon)?;
+    let content_sha256 = sha256_hex(args.content.as_bytes());
+    write_file_atomically_checked(
+        &target,
+        args.content.as_bytes(),
+        &base_canon,
+        args.expected_sha256.as_deref(),
+        args.expected_absent,
+        Some(&args.path),
+    )?;
 
     Ok(WriteFileResult {
         path: args.path,
@@ -422,6 +634,7 @@ pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResul
         } else {
             "created".into()
         },
+        content_sha256: Some(content_sha256),
     })
 }
 
@@ -954,6 +1167,16 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
         content
     };
 
+    let pre_read_hash = sha256_hex(raw_original.as_bytes());
+    if let Some(expected) = args.expected_sha256.as_deref() {
+        if pre_read_hash != expected {
+            return Err(format!(
+                "CONFLICT_TOCTOU: '{}' changed on disk before edit (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
+                args.path, expected, pre_read_hash
+            ));
+        }
+    }
+
     let replace_all = args.replace_all.unwrap_or(false);
     // A file that uses CRLF throughout gets CRLF in the text the model sends; a file with mixed endings is matched
     // exactly as it is, and none of its other lines is rewritten.
@@ -1090,20 +1313,31 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
         diff_str.push_str(&format!("{sign}{change}"));
     }
 
-    write_file_atomically(&target, new_file_content.as_bytes(), &base_canon)?;
+    let content_sha256 = sha256_hex(new_file_content.as_bytes());
+    write_file_atomically_checked(
+        &target,
+        new_file_content.as_bytes(),
+        &base_canon,
+        Some(&pre_read_hash),
+        None,
+        Some(&args.path),
+    )?;
 
     Ok(EditFileResult {
         path: args.path,
         replacements: count,
         diff: diff_str,
+        content_sha256: Some(content_sha256),
     })
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DeleteFileArgs {
     pub path: String,
     #[serde(default)]
     pub recursive: Option<bool>,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1153,6 +1387,7 @@ pub fn delete_file(args: DeleteFileArgs, base_dir: &Path) -> Result<DeleteFileRe
         }
         fs::remove_dir_all(&target).map_err(|e| format!("Failed to remove directory: {e}"))?;
     } else {
+        verify_write_precondition(&target, args.expected_sha256.as_deref(), None, &args.path)?;
         fs::remove_file(&target).map_err(|e| format!("Failed to remove file: {e}"))?;
     }
     Ok(DeleteFileResult {
@@ -1585,10 +1820,12 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
     })
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PatchFileArgs {
     pub path: String,
     pub patch: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1597,6 +1834,8 @@ pub struct PatchFileResult {
     pub applied_hunks: usize,
     pub total_hunks: usize,
     pub diff: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
 pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResult, String> {
@@ -1635,6 +1874,16 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
         content
     };
+
+    let pre_read_hash = sha256_hex(original_content.as_bytes());
+    if let Some(expected) = args.expected_sha256.as_deref() {
+        if pre_read_hash != expected {
+            return Err(format!(
+                "CONFLICT_TOCTOU: '{}' changed on disk before patch (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
+                args.path, expected, pre_read_hash
+            ));
+        }
+    }
 
     struct Hunk {
         old_lines: Vec<String>,
@@ -1737,7 +1986,15 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         new_content = new_content.replace("\r\n", "\n").replace('\n', "\r\n");
     }
 
-    write_file_atomically(&target, new_content.as_bytes(), &base_canon)?;
+    let content_sha256 = sha256_hex(new_content.as_bytes());
+    write_file_atomically_checked(
+        &target,
+        new_content.as_bytes(),
+        &base_canon,
+        Some(&pre_read_hash),
+        None,
+        Some(&args.path),
+    )?;
 
     let diff = TextDiff::from_lines(&original_content, &new_content);
     let mut diff_str = String::new();
@@ -1755,6 +2012,7 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         applied_hunks,
         total_hunks,
         diff: diff_str,
+        content_sha256: Some(content_sha256),
     })
 }
 
@@ -1851,6 +2109,7 @@ mod tests {
                 old_content: "needle unique".into(),
                 new_content: "changed".into(),
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         );
@@ -1871,6 +2130,7 @@ mod tests {
                 old_content: "needle unique".into(),
                 new_content: "changed".into(),
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         );
@@ -1901,6 +2161,7 @@ mod tests {
             PatchFileArgs {
                 path: "big-patch.txt".into(),
                 patch: "@@\n-needle unique\n+changed\n".into(),
+                ..Default::default()
             },
             &dir,
         );
@@ -1931,6 +2192,7 @@ mod tests {
             PatchFileArgs {
                 path: "small.txt".into(),
                 patch: "@@ -1,3 +1,3 @@\n a\n b\n c\n".into(),
+                ..Default::default()
             },
             &dir,
         );
@@ -2076,6 +2338,7 @@ mod tests {
             PatchFileArgs {
                 path: "file1.txt".into(),
                 patch: patch_content.into(),
+                ..Default::default()
             },
             &dir,
         )
@@ -2100,6 +2363,7 @@ mod tests {
                 old_content: "let val = 42;\nprintln!(\"{}\", val);".into(),
                 new_content: "    let val = 100;\n    println!(\"Updated: {}\", val);".into(),
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         )
@@ -2117,6 +2381,7 @@ mod tests {
                 old_content: "    let val = 42;\n    println!(\"{}\", val);".into(),
                 new_content: "    let val = 100;\n    println!(\"Updated: {}\", val);".into(),
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         )
@@ -2142,6 +2407,7 @@ mod tests {
                 path: "math.ts".into(),
                 content: valid_ts.into(),
                 overwrite: false,
+                ..Default::default()
             },
             &dir,
         );
@@ -2154,6 +2420,7 @@ mod tests {
                 path: "broken.ts".into(),
                 content: invalid_ts.into(),
                 overwrite: false,
+                ..Default::default()
             },
             &dir,
         );
@@ -2167,6 +2434,7 @@ mod tests {
                 path: "config.json".into(),
                 content: invalid_json.into(),
                 overwrite: false,
+                ..Default::default()
             },
             &dir,
         );
@@ -2180,6 +2448,7 @@ mod tests {
                 old_content: "return a + b;".into(),
                 new_content: "return { a + b;".into(), // introduces unclosed brace
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         );
@@ -2250,6 +2519,7 @@ mod tests {
                 path: "sym_link.txt".into(),
                 content: "malicious overwrite".into(),
                 overwrite: true,
+                ..Default::default()
             },
             &workspace,
         );
@@ -2350,6 +2620,7 @@ mod tests {
                     path: "racy_link.txt".into(),
                     content: "VALID_WORKSPACE_DATA".into(),
                     overwrite: true,
+                    ..Default::default()
                 },
                 &workspace,
             ) {
@@ -2416,6 +2687,7 @@ mod tests {
                 old_content: old_content.into(),
                 new_content: new_content.into(),
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         );
@@ -2446,6 +2718,7 @@ mod tests {
                 old_content: old.into(),
                 new_content: new.into(),
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         );
@@ -2581,6 +2854,7 @@ mod tests {
                 DeleteFileArgs {
                     path: path.into(),
                     recursive: Some(true),
+                    ..Default::default()
                 },
                 &dir,
             );
@@ -2591,7 +2865,8 @@ mod tests {
             delete_file(
                 DeleteFileArgs {
                     path: ".gitignore".into(),
-                    recursive: None
+                    recursive: None,
+                    ..Default::default()
                 },
                 &dir
             )
@@ -2615,6 +2890,7 @@ mod tests {
                 old_content: "a = 1".into(),
                 new_content: "a = 9".into(),
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         );
@@ -2629,6 +2905,7 @@ mod tests {
                 old_content: "a = 1".into(),
                 new_content: "a = 9".into(),
                 replace_all: Some(true),
+                ..Default::default()
             },
             &dir,
         )
@@ -2653,6 +2930,7 @@ mod tests {
                 path: "new.txt".into(),
                 content: "hello\n".into(),
                 overwrite: false,
+                ..Default::default()
             },
             &dir,
         )
@@ -2664,6 +2942,7 @@ mod tests {
                 path: "new.txt".into(),
                 content: "hello updated\n".into(),
                 overwrite: true,
+                ..Default::default()
             },
             &dir,
         )
@@ -2680,6 +2959,7 @@ mod tests {
                 old_content: "line1\nline2".into(),
                 new_content: "LINE1\nline2".into(),
                 replace_all: None,
+                ..Default::default()
             },
             &dir,
         )
@@ -2694,6 +2974,7 @@ mod tests {
             PatchFileArgs {
                 path: "crlf.txt".into(),
                 patch: "@@ -1,3 +1,3 @@\n LINE1\n-line2\n+LINE2\n line3\n".into(),
+                ..Default::default()
             },
             &dir,
         )
@@ -2938,5 +3219,131 @@ mod tests {
             "{err}"
         );
         assert_eq!(after, orig);
+    }
+
+    #[test]
+    fn test_sha256_hex_matches_rfc6234_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn test_optimistic_concurrency_preconditions_block_stale_write_edit_patch_and_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus_v132_12_occ_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shared.txt");
+        fs::write(&file, "v0\n").unwrap();
+        let v0_hash = sha256_hex(b"v0\n");
+
+        // External actor mutates file to v1
+        fs::write(&file, "v1-user\n").unwrap();
+        let v1_hash = sha256_hex(b"v1-user\n");
+
+        // 1. Stale write_file refused, disk untouched
+        let w_err = write_file(
+            WriteFileArgs {
+                path: "shared.txt".into(),
+                content: "v2-nexus\n".into(),
+                overwrite: true,
+                expected_sha256: Some(v0_hash.clone()),
+                expected_absent: None,
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(w_err.contains("CONFLICT_TOCTOU"), "{w_err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1-user\n");
+
+        // 2. Concurrent create refused when expected_absent = true
+        let c_err = write_file(
+            WriteFileArgs {
+                path: "shared.txt".into(),
+                content: "new\n".into(),
+                overwrite: true,
+                expected_sha256: None,
+                expected_absent: Some(true),
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(c_err.contains("CONFLICT_CONCURRENT_CREATE"), "{c_err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1-user\n");
+
+        // 3. Stale edit_file refused
+        let e_err = edit_file(
+            EditFileArgs {
+                path: "shared.txt".into(),
+                old_content: "v1-user".into(),
+                new_content: "v2-nexus".into(),
+                replace_all: None,
+                expected_sha256: Some(v0_hash.clone()),
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(e_err.contains("CONFLICT_TOCTOU"), "{e_err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1-user\n");
+
+        // 4. Stale patch_file refused
+        let p_err = patch_file(
+            PatchFileArgs {
+                path: "shared.txt".into(),
+                patch: "@@ -1 +1 @@\n-v1-user\n+v2-nexus\n".into(),
+                expected_sha256: Some(v0_hash.clone()),
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(p_err.contains("CONFLICT_TOCTOU"), "{p_err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v1-user\n");
+
+        // 5. Stale delete_file refused
+        let d_err = delete_file(
+            DeleteFileArgs {
+                path: "shared.txt".into(),
+                recursive: None,
+                expected_sha256: Some(v0_hash),
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(d_err.contains("CONFLICT_TOCTOU"), "{d_err}");
+        assert!(file.exists());
+
+        // 6. Fresh expected_sha256 succeeds and returns verified content_sha256
+        let ok = write_file(
+            WriteFileArgs {
+                path: "shared.txt".into(),
+                content: "v2-fresh\n".into(),
+                overwrite: true,
+                expected_sha256: Some(v1_hash),
+                expected_absent: None,
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            ok.content_sha256.as_deref(),
+            Some(sha256_hex(b"v2-fresh\n").as_str())
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "v2-fresh\n");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
