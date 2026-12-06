@@ -7,6 +7,8 @@ import * as path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { OperationStore } from "../src/core/operation_runner.js";
+import { newOperation } from "../src/core/operation.js";
+import { STALE_PAUSE_PREFIX } from "../src/core/driver_identity.js";
 import { OperationSpecError, validateOperationSpec } from "../src/operation_cli.js";
 import { RustCoreBridge } from "../src/tools.js";
 import {
@@ -17,6 +19,68 @@ import {
 import { discoverWorkspaceTestFiles, isVerifierDeliverableBound } from "../src/tester.js";
 
 const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+test("explicit operation resume clears stale pause metadata", { timeout: 30_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-operation-resume-pause-cleanup-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const stateDir = path.join(root, "state");
+  const operationId = "cli-explicit-resume-pause-cleanup";
+  const store = new OperationStore(workspace, path.join(stateDir, "tasks"));
+  const operation = newOperation(operationId, "Resume a previously completed operation", [{ id: "one", prompt: "Already completed." }], [], Date.now());
+  operation.units[0].status = "COMPLETE";
+  operation.units[0].result = {
+    summary: "completed before the pause",
+    completedAt: new Date().toISOString(),
+    resourceId: "fixture-resource",
+    outcome: "NOT_REQUIRED",
+  };
+  operation.status = "PAUSED";
+  operation.pauseReason = `${STALE_PAUSE_PREFIX} prior driver stopped; operator reviewed and chose to resume.`;
+  store.save(operation);
+
+  let stdout = "";
+  let stderr = "";
+  const child = spawn(process.execPath, [
+    "--import", "tsx", path.join(cliDir, "src/index.ts"),
+    "operation", "resume", operationId,
+    "--workspace", workspace,
+    "--json",
+  ], {
+    cwd: cliDir,
+    env: {
+      ...process.env,
+      HOME: root,
+      XDG_CONFIG_HOME: path.join(root, ".config"),
+      NEXUS_STATE_DIR: stateDir,
+      NO_COLOR: "1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+  const result = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`operation resume exceeded 30 seconds\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+    }, 30_000);
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("close", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    });
+  });
+
+  assert.equal(result.signal, null, stderr);
+  assert.equal(result.code, 0, `stdout:\n${stdout}\nstderr:\n${stderr}`);
+  const resumed = store.load(operationId);
+  assert.equal(resumed.status, "COMPLETE");
+  assert.equal(resumed.pauseReason, undefined);
+});
 
 test("operation run saves operator budgets before its first provider request", { timeout: 30_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-operation-policy-"));
