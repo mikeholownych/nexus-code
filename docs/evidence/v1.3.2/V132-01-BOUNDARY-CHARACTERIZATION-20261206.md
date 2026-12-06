@@ -64,6 +64,12 @@ All commands ran from this worktree with a temporary `HOME` and `XDG_CONFIG_HOME
 
    PASS, 13/13 tests, 0 failed (Node `v24.11.1`). Covered real process death after tool effects; delegated effects; a multi-tool response; `run_tests`; MCP and plugin effects; `write_file`, `edit_file`, `patch_file`, `delete_file`, `manage_knowledge` deletion; and `browser_screenshot`.
 
+7. Cross-version focused lifecycle and process-crash set, run from `cli/` with Node `v22.22.2` and the same isolated HOME/XDG and core binary:
+
+   `node --import tsx --test test/goal_lifecycle.test.ts test/batch_lifecycle.test.ts test/loop_lifecycle.test.ts test/p10_operation_journal_fail_closed.test.ts test/p10_process_crash_recovery.test.ts`
+
+   PASS, 42/42 tests, 0 failed. The first attempt launched from the repository root and failed before test code ran because `tsx` resolves from `cli/node_modules`; it was rerun from `cli/` and passed. This was a test invocation setup error, not a product failure.
+
 The test harness selected local fake inference endpoints. These test results are deterministic harness evidence, not a live local-provider qualification.
 
 ## Known limitations and follow-up
@@ -72,15 +78,15 @@ The test harness selected local fake inference endpoints. These test results are
 - Add focused tests proving provider request intent, pending/dispatched marker, response settlement, and result checkpoint behavior at process death around each boundary. Existing crash tests cover tool-side effects; this review did not exhaustively fault-inject provider stream partial consumption or every checkpoint error.
 - Test directory fsync error behavior and document supported durability semantics for the actual deployment filesystems. Process-crash tests do not demonstrate host-loss or storage-device guarantees.
 - No host restart, power-loss, remote filesystem, storage corruption, live local-provider task, or live cloud-provider task was run in this slice.
-- Node 22 was not tested in this characterization. The worktree remains based on the exact reviewed commit; no PR merge, push, or release action occurred.
+- The checks above cover Node 22 and Node 24 on this Linux host. Other supported operating systems, host restart, power-loss, remote filesystem, storage corruption, live local-provider task, or live cloud-provider task were not exercised. No PR merge, push, or release action occurred.
 
 ## Evidence status
 
 | Area | Result | What this establishes |
 |---|---|---|
-| Goal, batch, loop lifecycle tests | PASS (27 cases within 29 total focused cases) | Deterministic workflow and pause/resume behavior on Node 24 |
-| Tool journal fail-closed tests | PASS (2/2 after building the required core worker) | Start-journal failure blocks mutation; result-journal failure blocks accepted success and retains unknown state |
-| Real-process crash recovery | PASS (13/13) | Tested process interruptions do not silently replay tested effects |
+| Goal, batch, loop lifecycle tests | PASS on Node 22 and Node 24 (27 cases) | Deterministic workflow and pause/resume behavior on both tested runtimes |
+| Tool journal fail-closed tests | PASS on Node 22 and Node 24 (2/2 each, after building the required core worker) | Start-journal failure blocks mutation; result-journal failure blocks accepted success and retains unknown state |
+| Real-process crash recovery | PASS on Node 22 and Node 24 (13/13 each) | Tested process interruptions do not silently replay tested effects |
 | `/goal` initial operation plus ledger failure boundary | SOURCE-CONFIRMED GAP; injection NOT TESTED | Separate writes leave a partial record possible before the first model request |
 | Host/power loss and storage-failure durability | NOT TESTED | No claim beyond atomic write, file fsync, and best-effort directory fsync |
 | Live-provider qualification | NOT RUN | Owned by the active V132-05 gateway work; not duplicated here |
