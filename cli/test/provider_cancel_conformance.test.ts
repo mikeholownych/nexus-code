@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { LocalLlmClient } from "../src/client.js";
+import { setOperatorProviders, type WireProtocol } from "../src/providers.js";
+import { encodeFrame } from "../src/protocols/aws_eventstream.js";
 
 async function within<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -15,7 +17,51 @@ async function within<T>(promise: Promise<T>, timeoutMs: number, message: string
   }
 }
 
-test("operator cancellation after partial stream output aborts the response without replay", async () => {
+const sse = (data: unknown, event?: string) => `${event ? `event: ${event}\n` : ""}data: ${JSON.stringify(data)}\n\n`;
+const bedrockFrame = (name: string, payload: unknown) => encodeFrame(
+  { ":event-type": name, ":message-type": "event" },
+  JSON.stringify(payload),
+);
+
+const cancellationFixtures: Array<{ name: string; protocol: WireProtocol; contentType: string; firstChunk: string | Buffer }> = [
+  {
+    name: "OpenAI Chat Completions",
+    protocol: "openai-chat",
+    contentType: "text/event-stream",
+    firstChunk: sse({ choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }] }),
+  },
+  {
+    name: "OpenAI Responses",
+    protocol: "openai-responses",
+    contentType: "text/event-stream",
+    firstChunk: sse({ type: "response.output_text.delta", output_index: 0, delta: "partial" }, "response.output_text.delta"),
+  },
+  {
+    name: "Anthropic Messages",
+    protocol: "anthropic-messages",
+    contentType: "text/event-stream",
+    firstChunk: sse({ type: "message_start", message: { id: "m1", model: "cancel-model", usage: { input_tokens: 1, output_tokens: 0 } } }, "message_start")
+      + sse({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, "content_block_start")
+      + sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } }, "content_block_delta"),
+  },
+  {
+    name: "Gemini GenerateContent",
+    protocol: "gemini-generate-content",
+    contentType: "text/event-stream",
+    firstChunk: sse({ candidates: [{ content: { parts: [{ text: "partial" }] } }] }),
+  },
+  {
+    name: "Bedrock Converse",
+    protocol: "bedrock-converse",
+    contentType: "application/vnd.amazon.eventstream",
+    firstChunk: Buffer.concat([
+      bedrockFrame("contentBlockStart", { contentBlockIndex: 0, start: {} }),
+      bedrockFrame("contentBlockDelta", { contentBlockIndex: 0, delta: { text: "partial" } }),
+    ]),
+  },
+];
+
+for (const fixture of cancellationFixtures) test(`${fixture.name}: operator cancellation after partial output aborts without replay`, async () => {
   let requests = 0;
   let responseClosedResolve!: () => void;
   const responseClosed = new Promise<void>((resolve) => { responseClosedResolve = resolve; });
@@ -23,24 +69,44 @@ test("operator cancellation after partial stream output aborts the response with
     req.resume();
     req.on("end", () => {
       requests += 1;
-      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.writeHead(200, { "content-type": fixture.contentType });
       res.flushHeaders();
-      res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "partial" }, finish_reason: null }] })}\n\n`);
       res.on("close", responseClosedResolve);
+      res.write(fixture.firstChunk);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const controller = new AbortController();
+  const savedAws = {
+    accessKeyId: process.env.AWS_ACCESS_KEY_ID,
+    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
+    region: process.env.AWS_REGION,
+  };
+  if (fixture.protocol === "bedrock-converse") {
+    process.env.AWS_ACCESS_KEY_ID = "AKIDCANCELTEST";
+    process.env.AWS_SECRET_ACCESS_KEY = "cancel-test-secret";
+    process.env.AWS_REGION = "us-east-1";
+  }
+  setOperatorProviders([{
+    id: "cancel-fixture",
+    label: "Cancellation fixture",
+    protocol: fixture.protocol,
+    auth: fixture.protocol === "bedrock-converse" ? "sigv4" : "none",
+    baseUrl: `http://127.0.0.1:${address.port}`,
+    usage: "native",
+    methods: [],
+  }]);
   let tokenResolve!: () => void;
   const tokenReceived = new Promise<void>((resolve) => { tokenResolve = resolve; });
   const client = new LocalLlmClient({
     endpoint: `http://127.0.0.1:${address.port}/v1`,
-    model: "cancel-test",
+    provider: "cancel-fixture",
+    model: "cancel-model",
     workspace: "/tmp",
     maxSteps: 1,
-  } as any);
+  } as any, { diagnosticHandler: () => {} });
 
   try {
     const completion = client.chatCompletionStream(
@@ -64,6 +130,15 @@ test("operator cancellation after partial stream output aborts the response with
     assert.equal(requests, 1, "a partially delivered provider request must not be replayed");
   } finally {
     controller.abort();
+    setOperatorProviders([]);
+    for (const [name, value] of [
+      ["AWS_ACCESS_KEY_ID", savedAws.accessKeyId],
+      ["AWS_SECRET_ACCESS_KEY", savedAws.secretAccessKey],
+      ["AWS_REGION", savedAws.region],
+    ] as const) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
