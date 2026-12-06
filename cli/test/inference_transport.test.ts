@@ -1889,124 +1889,163 @@ test("a process crash after a complete SSE response before durable settlement re
   });
 });
 
-test("a process crash after a complete native response before durable settlement recovers as unknown without replay", { timeout: 30_000 }, async (t) => {
+test("a process crash after a complete native response before durable settlement recovers as unknown without replay across adapters", { timeout: 120_000 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-provider-native-settlement-crash-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const adapters = [
+    {
+      id: "test-openai-responses-native-crash",
+      protocol: "openai-responses",
+      auth: "bearer",
+      response: { id: "resp-crash", model: "m", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "complete native response before the crash" }] }], usage: { input_tokens: 1, output_tokens: 1 } },
+    },
+    {
+      id: "test-anthropic-native-crash",
+      protocol: "anthropic-messages",
+      auth: "bearer",
+      response: { id: "msg-crash", type: "message", role: "assistant", model: "m", content: [{ type: "text", text: "complete native response before the crash" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } },
+    },
+    {
+      id: "test-gemini-native-crash",
+      protocol: "gemini-generate-content",
+      auth: "bearer",
+      response: { responseId: "gemini-crash", modelVersion: "m", candidates: [{ content: { role: "model", parts: [{ text: "complete native response before the crash" }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1 } },
+    },
+    {
+      id: "test-bedrock-native-crash",
+      protocol: "bedrock-converse",
+      auth: "sigv4",
+      response: { output: { message: { role: "assistant", content: [{ text: "complete native response before the crash" }] } }, stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } },
+    },
+  ] as const;
   const providerResponseMarker = path.join(root, "provider-response-received");
   const settlementMarker = path.join(root, "settlement-reached");
+  let response: (typeof adapters)[number]["response"] = adapters[0].response;
   await withServer((_req, res) => {
     fs.writeFileSync(providerResponseMarker, "server accepted native request before responding");
-    res.end(JSON.stringify({
-      id: "msg-crash",
-      type: "message",
-      role: "assistant",
-      model: "m",
-      content: [{ type: "text", text: "complete native response before the crash" }],
-      stop_reason: "end_turn",
-      usage: { input_tokens: 1, output_tokens: 1 },
-    }));
+    res.end(JSON.stringify(response));
   }, async (base, seen) => {
-    const workspace = path.join(root, "workspace");
-    const stateDir = path.join(root, "state");
-    const home = path.join(root, "home");
-    fs.mkdirSync(workspace);
-    fs.mkdirSync(home);
-    const store = new OperationStore(workspace, stateDir, home);
-    const state = newOperation(
-      "op-provider-native-settlement-crash",
-      "Recover a native response not durably settled",
-      [{ id: "unit", prompt: "one bounded native request" }],
-      [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
-      Date.now(),
-      { maxInferenceCalls: 2 },
-    );
-    store.save(state);
+    for (const [index, adapter] of adapters.entries()) {
+      fs.rmSync(providerResponseMarker, { force: true });
+      fs.rmSync(settlementMarker, { force: true });
+      response = adapter.response;
+      const caseRoot = path.join(root, adapter.id);
+      const workspace = path.join(caseRoot, "workspace");
+      const stateDir = path.join(caseRoot, "state");
+      const home = path.join(caseRoot, "home");
+      fs.mkdirSync(workspace, { recursive: true });
+      fs.mkdirSync(home, { recursive: true });
+      const store = new OperationStore(workspace, stateDir, home);
+      const operationId = `op-provider-native-settlement-crash-${index}`;
+      const state = newOperation(
+        operationId,
+        `Recover a ${adapter.protocol} response not durably settled`,
+        [{ id: "unit", prompt: "one bounded native request" }],
+        [{ id: "provider", provider: "https://provider.invalid", endpoint: base, model: "m", capabilities: ["tools"], rank: 0 }],
+        Date.now(),
+        { maxInferenceCalls: 2 },
+      );
+      store.save(state);
 
-    const script = `
-      import fs from "node:fs";
-      import { LocalLlmClient } from "./src/client.js";
-      import { setOperatorProviders } from "./src/providers.js";
-      import { driveOperation, OperationStore } from "./src/core/operation_runner.js";
-      setOperatorProviders([{
-        id: "test-anthropic-native", label: "Anthropic test fixture", protocol: "anthropic-messages",
-        auth: "none", baseUrl: process.env.TEST_GATEWAY, usage: "native", methods: [],
-      }]);
-      const store = new OperationStore(process.env.TEST_WORKSPACE, process.env.TEST_STATE_DIR, process.env.TEST_HOME);
-      const state = store.load("op-provider-native-settlement-crash");
-      const originalSave = store.save.bind(store);
-      store.save = (saved) => {
-        if (fs.existsSync(process.env.TEST_PROVIDER_RESPONSE_MARKER) && saved.inferenceCalls === 1 && saved.pendingInferenceCalls?.length === 0) {
-          fs.writeFileSync(process.env.TEST_SETTLEMENT_MARKER, "complete native response received; settlement save not yet attempted");
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
-        }
-        originalSave(saved);
-      };
-      await driveOperation(state, {
+      const script = `
+        import fs from "node:fs";
+        import { LocalLlmClient } from "./src/client.js";
+        import { setOperatorProviders } from "./src/providers.js";
+        import { driveOperation, OperationStore } from "./src/core/operation_runner.js";
+        setOperatorProviders([{
+          id: process.env.TEST_PROVIDER_ID,
+          label: process.env.TEST_PROVIDER_ID,
+          protocol: process.env.TEST_PROTOCOL,
+          auth: process.env.TEST_AUTH,
+          baseUrl: process.env.TEST_GATEWAY,
+          usage: "native",
+          methods: [],
+        }]);
+        const store = new OperationStore(process.env.TEST_WORKSPACE, process.env.TEST_STATE_DIR, process.env.TEST_HOME);
+        const state = store.load(process.env.TEST_OPERATION_ID);
+        const originalSave = store.save.bind(store);
+        store.save = (saved) => {
+          if (fs.existsSync(process.env.TEST_PROVIDER_RESPONSE_MARKER) && saved.inferenceCalls === 1 && saved.pendingInferenceCalls?.length === 0) {
+            fs.writeFileSync(process.env.TEST_SETTLEMENT_MARKER, "complete native response received; settlement save not yet attempted");
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+          }
+          originalSave(saved);
+        };
+        await driveOperation(state, {
+          store,
+          entry: "existing",
+          executor: { run: async () => {
+            await new LocalLlmClient({ model: "m", endpoint: process.env.TEST_GATEWAY, apiKey: "test-key", provider: process.env.TEST_PROVIDER_ID })
+              .chatCompletion([{ role: "user", content: "request" }], []);
+            return { kind: "completed", summary: "unexpectedly reached unit completion", outcome: "NOT_REQUIRED" };
+          } },
+        });
+      `;
+      const requestCount = seen.length;
+      const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+        cwd: process.cwd(),
+        env: {
+          PATH: process.env.PATH,
+          HOME: home,
+          XDG_CONFIG_HOME: path.join(home, ".config"),
+          TEST_GATEWAY: base,
+          TEST_WORKSPACE: workspace,
+          TEST_STATE_DIR: stateDir,
+          TEST_HOME: home,
+          TEST_OPERATION_ID: operationId,
+          TEST_PROVIDER_ID: adapter.id,
+          TEST_PROTOCOL: adapter.protocol,
+          TEST_AUTH: adapter.auth,
+          TEST_PROVIDER_RESPONSE_MARKER: providerResponseMarker,
+          TEST_SETTLEMENT_MARKER: settlementMarker,
+          AWS_ACCESS_KEY_ID: "AKIDTEST",
+          AWS_SECRET_ACCESS_KEY: "secret-test-value",
+          AWS_REGION: "us-east-1",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let childOutput = "";
+      child.stdout.on("data", (chunk) => { childOutput += String(chunk); });
+      child.stderr.on("data", (chunk) => { childOutput += String(chunk); });
+      const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+        child.once("exit", (code, signal) => resolve({ code, signal }));
+      });
+      t.after(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      });
+
+      const deadline = Date.now() + 15_000;
+      while (!fs.existsSync(settlementMarker) && child.exitCode === null && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      assert.ok(fs.existsSync(settlementMarker), `${adapter.protocol}: child did not reach the complete native response-settlement barrier: ${childOutput}`);
+      assert.equal(fs.existsSync(providerResponseMarker), true, `${adapter.protocol}: test provider observed the request`);
+      assert.equal(seen.length - requestCount, 1, `${adapter.protocol}: provider returned one complete response before the crash`);
+      assert.equal(seen[requestCount]?.stream, false, `${adapter.protocol}: the request used non-streaming transport`);
+      child.kill("SIGKILL");
+      const exited = await childExit;
+      assert.equal(exited.signal, "SIGKILL", `${adapter.protocol}: child was killed at the settlement barrier`);
+
+      const crashedState = store.load(state.id);
+      assert.equal(crashedState.activePid, child.pid, `${adapter.protocol}: durable record names killed child as driver`);
+      assert.equal(crashedState.status, "RUNNING", `${adapter.protocol}: pre-settlement state remains running`);
+      assert.deepEqual(crashedState.pendingInferenceCalls, [1], `${adapter.protocol}: pre-crash state identifies the dispatched request`);
+      let resumedExecutions = 0;
+      const recovered = await driveOperation(crashedState, {
         store,
         entry: "existing",
         executor: { run: async () => {
-          await new LocalLlmClient({ model: "m", endpoint: process.env.TEST_GATEWAY, apiKey: "test-key", provider: "test-anthropic-native" })
-            .chatCompletion([{ role: "user", content: "request" }], []);
-          return { kind: "completed", summary: "unexpectedly reached unit completion", outcome: "NOT_REQUIRED" };
+          resumedExecutions++;
+          return { kind: "completed", summary: "must not replay", outcome: "NOT_REQUIRED" };
         } },
       });
-    `;
-    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-      cwd: process.cwd(),
-      env: {
-        PATH: process.env.PATH,
-        HOME: home,
-        XDG_CONFIG_HOME: path.join(home, ".config"),
-        TEST_GATEWAY: base,
-        TEST_WORKSPACE: workspace,
-        TEST_STATE_DIR: stateDir,
-        TEST_HOME: home,
-        TEST_PROVIDER_RESPONSE_MARKER: providerResponseMarker,
-        TEST_SETTLEMENT_MARKER: settlementMarker,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let childOutput = "";
-    child.stdout.on("data", (chunk) => { childOutput += String(chunk); });
-    child.stderr.on("data", (chunk) => { childOutput += String(chunk); });
-    const childExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-      child.once("exit", (code, signal) => resolve({ code, signal }));
-    });
-    t.after(() => {
-      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
-    });
-
-    const deadline = Date.now() + 15_000;
-    while (!fs.existsSync(settlementMarker) && child.exitCode === null && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(resumedExecutions, 0, `${adapter.protocol}: recovery pauses before rerunning the unit`);
+      assert.equal(seen.length - requestCount, 1, `${adapter.protocol}: recovery does not duplicate the provider request`);
+      assert.equal(recovered.inferenceOutcomeUnknowns, 1, `${adapter.protocol}: request is recorded as one unknown outcome`);
+      assert.deepEqual(recovered.pendingInferenceCalls, [], `${adapter.protocol}: pending reservation is settled as unknown`);
+      assert.equal(recovered.status, "BLOCKED", `${adapter.protocol}: operation requires reconciliation`);
+      assert.match(recovered.pauseReason ?? "", /provider request outcome.*unknown/i, `${adapter.protocol}: operator status explains the unknown result`);
     }
-    assert.ok(fs.existsSync(settlementMarker), `child did not reach the complete native response-settlement barrier: ${childOutput}`);
-    assert.equal(fs.existsSync(providerResponseMarker), true, "the test provider observed the native request");
-    assert.equal(seen.length, 1, "the provider returned one complete native response before the crash");
-    assert.equal(seen[0]?.stream, false, "the request exercised native non-streaming transport");
-    child.kill("SIGKILL");
-    const exited = await childExit;
-    assert.equal(exited.signal, "SIGKILL");
-
-    const crashedState = store.load(state.id);
-    assert.equal(crashedState.activePid, child.pid, "the durable record names the killed child as its driver");
-    assert.equal(crashedState.status, "RUNNING");
-    assert.deepEqual(crashedState.pendingInferenceCalls, [1], "the pre-crash durable record still identifies the dispatched request");
-    let resumedExecutions = 0;
-    const recovered = await driveOperation(crashedState, {
-      store,
-      entry: "existing",
-      executor: { run: async () => {
-        resumedExecutions++;
-        return { kind: "completed", summary: "must not replay", outcome: "NOT_REQUIRED" };
-      } },
-    });
-    assert.equal(resumedExecutions, 0, "recovery pauses for reconciliation before rerunning the unit");
-    assert.equal(seen.length, 1, "recovery does not send a duplicate native provider request");
-    assert.equal(recovered.inferenceOutcomeUnknowns, 1);
-    assert.deepEqual(recovered.pendingInferenceCalls, []);
-    assert.equal(recovered.status, "BLOCKED");
-    assert.match(recovered.pauseReason ?? "", /provider request outcome.*unknown/i);
   });
 });
 
