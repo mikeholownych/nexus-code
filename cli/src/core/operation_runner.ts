@@ -426,6 +426,11 @@ export class OperationRunner {
       this.blockOnGit(interruptedCheckFailure);
       return this.state;
     }
+    const interruptedReviewFailure = this.settleInterruptedQualityReviews();
+    if (interruptedReviewFailure) {
+      this.blockOnGit(interruptedReviewFailure);
+      return this.state;
+    }
     this.recordStartCommit();
     this.reconcileIntegrated();
     await this.recoverPendingIntegrations(signal);
@@ -1359,6 +1364,25 @@ export class OperationRunner {
           });
         } catch (error: any) {
           return `an interrupted candidate check '${pending.checkId}' could not be reconciled (${String(error?.message ?? error)})`;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /** On restart, an earlier PENDING reviewer call has an unknown outcome and must never be replayed. */
+  private settleInterruptedQualityReviews(): string | undefined {
+    for (const record of this.state.qualityChanges) {
+      for (const pending of record.reviewRuns.filter((run) => run.outcome === "PENDING")) {
+        try {
+          this.settleQualityReviewRun(record, pending.runId, {
+            ...pending,
+            completedAt: new Date(this.clock.now()).toISOString(),
+            outcome: "UNKNOWN",
+            failureReason: "the process ended before the reviewer result was durably observed; automatic replay is disabled",
+          });
+        } catch (error: any) {
+          return `an interrupted quality review '${pending.role}' could not be reconciled (${String(error?.message ?? error)})`;
         }
       }
     }
