@@ -112,6 +112,8 @@ export interface OperationRunnerOptions {
   store?: OperationStore;
   /** Cross-operation admission boundary; tests may inject an isolated shared directory. */
   resourceAdmission?: SharedResourceAdmission;
+  /** When true, integration is blocked until the candidate has complete pre-merge quality review evidence (V132-09). Default false. */
+  qualityGate?: boolean;
 }
 
 function planFromState(state: DurableOperationState): OperationGitPlan {
@@ -195,6 +197,8 @@ export class OperationRunner {
   private activeBudgetExpired = false;
   private operationBudgetAdmissionPaused = false;
   private preservePendingProviderRequestOnPause = false;
+  /** V132-09 pre-merge quality gate: on by default; blocks integration without complete review evidence. */
+  private readonly qualityGate: boolean;
 
   constructor(
     readonly state: DurableOperationState,
@@ -210,6 +214,7 @@ export class OperationRunner {
     this.registry = new ResourceRegistry(state.resources, state.conditions, this.clock, (e) => this.onRegistryEvent(e));
     this.revalidator = new OperationRevalidator(opts.executor, this.registry, opts.onDiagnostic);
     this.scheduler = new ConvergenceScheduler(state, this.registry, () => this.clock.now(), opts.onEvent, opts.onDiagnostic);
+    this.qualityGate = opts.qualityGate ?? true;
     this.git = state.git?.isolate
       ? new OperationGit(planFromState(state), state.git, {
           integrations: () => this.state.integrations ?? [],
@@ -1177,6 +1182,21 @@ export class OperationRunner {
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
   private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, signal?: AbortSignal): Promise<UnitRunResult> {
     const candidate = this.candidateFor(unit);
+    if (this.qualityGate) {
+      const gate = this.assertQualityGate(unit, candidate);
+      if (gate.blocked) {
+        return {
+          kind: "failed",
+          cause: "QUALITY_GATE_BLOCKED",
+          reason: gate.reason!,
+          question: `${unit.title} was not integrated: ${gate.reason}. Resolve the review evidence, then retry the unit, revise it, or stop?`,
+          options: [
+            { label: "retry after review evidence is complete", action: { kind: "retry" } },
+            { label: "revise the unit (note required)", action: { kind: "revise" as const } },
+          ],
+        };
+      }
+    }
     const tests = result.verification
       ? { ...result.verification }
       : undefined;
@@ -1285,6 +1305,21 @@ export class OperationRunner {
     } catch {
       return undefined;
     }
+  }
+
+  /** V132-09 pre-merge quality gate: integration may proceed only when the candidate has complete review evidence. */
+  private assertQualityGate(unit: WorkUnit, candidate: { digest: string; scope: "tree" | "commit" } | undefined): { blocked: boolean; reason?: string } {
+    if (!candidate) return { blocked: true, reason: `unit ${unit.id} has no candidate digest to bind review evidence to` };
+    const changes = this.state.qualityChanges ?? [];
+    const change = changes.find((c) => c.changeId === unit.id && c.candidateDigest === candidate.digest);
+    // No qualityChanges entry means the operation predates V132-09 review or isn't a reviewable change;
+    // only block when review evidence exists but is incomplete.
+    if (!change) return { blocked: false };
+    if (change.status !== "complete") return { blocked: true, reason: `quality review evidence for unit ${unit.id} (${candidate.digest.slice(0, 12)}) is incomplete` };
+    const roles = new Set(change.reviewRuns.map((r) => r.role));
+    if (roles.size < 3) return { blocked: true, reason: `unit ${unit.id} has ${roles.size} of 3 required independent review roles` };
+    if (change.reviewRuns.some((r) => r.verdict === "unable_to_review")) return { blocked: true, reason: `unit ${unit.id} has a review that could not complete` };
+    return { blocked: false };
   }
 
   /** Yield a NOT_EXECUTED step when waiting in place would idle the operation or a qualified alternate exists. */

@@ -120,7 +120,8 @@ export type BlockCause =
   | "RESOURCE_NEEDS_OPERATOR"
   | "WAIT_BOUND"
   | "RUN_BUDGET"
-  | "NOT_CONVERGING";
+  | "NOT_CONVERGING"
+  | "QUALITY_GATE_BLOCKED";
 
 /** The smallest decision that unblocks progress, with the concrete options Nexus can act on. */
 export interface EscalationDecision {
@@ -537,6 +538,39 @@ export interface DurableOperationState {
    * by a person. Set when the operation is created and never removed. Absent on every attended operation.
    */
   origin?: OperationOrigin;
+  /** Pre-merge quality evidence keyed by change, bound to exact candidate digests. Absent means no evidence yet. */
+  qualityChanges?: QualityChangeRecord[];
+}
+
+/** One change's pre-merge quality evidence, bound to an exact candidate digest. Each role reports once. */
+export interface QualityReviewRun {
+  /** ai-slop | security | code */
+  role: string;
+  /** Unique reviewer invocation identity, never reused across changes. */
+  invocationId: string;
+  /** Provider/model actually used for this review, recorded for independence reporting. */
+  providerModel?: string;
+  /** SHA-256 of the runtime review prompt used for this run. */
+  promptHash?: string;
+  /** SHA-256 of the base instructions bound to this review. */
+  instructionHash?: string;
+  verdict: "findings" | "no_findings_in_reviewed_scope" | "unable_to_review";
+  /** SHA-256 of the canonical structured review report, for readback and tamper evidence. */
+  reportDigest?: string;
+  submittedAt?: string;
+  failureReason?: string;
+}
+
+/** One change's pre-merge quality evidence, bound to an exact candidate digest. */
+export interface QualityChangeRecord {
+  /** Stable change ID (matches the operation/change being reviewed). */
+  changeId: string;
+  /** Candidate tree/commit digest this evidence was collected against. */
+  candidateDigest: string;
+  createdAt: string;
+  reviewRuns: QualityReviewRun[];
+  /** complete when all required roles have submitted non-unable_to_review verdicts. */
+  status: "incomplete" | "complete";
 }
 
 export interface OperationOrigin {
@@ -753,6 +787,7 @@ export function newOperation(
     resources: resources.map((r) => ({ ...r })),
     conditions: [],
     events: [],
+    qualityChanges: [],
     policy: { ...DEFAULT_OPERATION_POLICY, ...policy },
   };
 }

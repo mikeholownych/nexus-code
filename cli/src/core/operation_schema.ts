@@ -46,7 +46,7 @@ import {
 export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 15;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 16;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -326,6 +326,27 @@ export function validateOperationState(state: DurableOperationState): void {
   }
   if (state.pauseReason !== undefined && typeof state.pauseReason !== "string") {
     throw new InvalidOperationStateError(`operation ${state.id}: pauseReason must be a string`);
+  }
+  if (state.qualityChanges !== undefined) {
+    if (!Array.isArray(state.qualityChanges)) throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges is not an array`);
+    const roles = new Set<string>();
+    for (const change of state.qualityChanges) {
+      if (!change || typeof change !== "object" || Array.isArray(change)) {
+        throw new InvalidOperationStateError(`operation ${state.id}: a quality change record is not an object`);
+      }
+      if (typeof change.changeId !== "string" || !change.changeId) throw new InvalidOperationStateError(`operation ${state.id}: quality change has no changeId`);
+      if (typeof change.candidateDigest !== "string" || !change.candidateDigest) throw new InvalidOperationStateError(`operation ${state.id}: quality change has no candidateDigest`);
+      if (typeof change.createdAt !== "string" || !Number.isFinite(Date.parse(change.createdAt))) throw new InvalidOperationStateError(`operation ${state.id}: quality change has an invalid createdAt`);
+      if (!Array.isArray(change.reviewRuns)) throw new InvalidOperationStateError(`operation ${state.id}: quality change reviewRuns is not an array`);
+      if (change.status !== "incomplete" && change.status !== "complete") throw new InvalidOperationStateError(`operation ${state.id}: quality change status must be incomplete or complete`);
+      for (const run of change.reviewRuns) {
+        if (!run || typeof run !== "object" || Array.isArray(run)) throw new InvalidOperationStateError(`operation ${state.id}: a quality review run is not an object`);
+        if (typeof run.role !== "string" || !run.role) throw new InvalidOperationStateError(`operation ${state.id}: a quality review run has no role`);
+        if (!["findings", "no_findings_in_reviewed_scope", "unable_to_review"].includes(run.verdict)) throw new InvalidOperationStateError(`operation ${state.id}: a quality review run has an invalid verdict`);
+        if (roles.has(run.role)) throw new InvalidOperationStateError(`operation ${state.id}: duplicate review role '${run.role}' for change '${change.changeId}'`);
+        roles.add(run.role);
+      }
+    }
   }
   if (!Number.isSafeInteger(state.activeElapsedMs) || state.activeElapsedMs < 0 || state.activeElapsedMs > MAX_OPERATION_ACTIVE_MS) {
     throw new InvalidOperationStateError(`operation ${state.id}: activeElapsedMs must be a safe integer from 0 to ${MAX_OPERATION_ACTIVE_MS}`);

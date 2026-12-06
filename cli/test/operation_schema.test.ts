@@ -105,6 +105,19 @@ test("a v10 operation gains empty provider-outcome accounting without inventing 
   assert.equal(migrated.inferenceCalls, v10.inferenceCalls, "migration preserves request accounting without claiming earlier unknown outcomes");
 });
 
+test("a v15 operation migrates to v16 without inventing quality evidence", () => {
+  const v15 = JSON.parse(JSON.stringify(state())) as any;
+  v15.schemaVersion = 15;
+  delete v15.qualityChanges;
+  const before = JSON.parse(JSON.stringify(v15));
+
+  const migrated = migrateOperationState(v15);
+
+  assert.equal(migrated.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
+  assert.deepEqual({ ...migrated, schemaVersion: 15 }, before, "v15 migration must preserve fields and add only the schema version");
+  assert.equal(migrated.qualityChanges, undefined, "migration must not materialise quality evidence; missing evidence stays absent and incomplete");
+});
+
 test("the migrated state schedules exactly as the v1 state did", () => {
   const v1 = asV1Document(state());
   const migrated = migrateOperationState(v1);
