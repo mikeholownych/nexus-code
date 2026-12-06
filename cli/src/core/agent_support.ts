@@ -16,7 +16,7 @@ import { type ArchiveRead } from "./durable_file.js";
 import { auditCompaction, fullTranscript, insertedBlockPresent, isCompactionRecord } from "./compaction_record.js";
 import { type CountSource } from "./provider_capabilities.js";
 import { ELIDED_FINDINGS_PREFIX, findingId, isCondensedFinding } from "./findings.js";
-import { FileChange } from "../file_diff.js";
+import { FileChange, type FileSnapshot } from "../file_diff.js";
 
 /**
  * A shell command that may leave a process running after it returns: a lone `&` (not `&&`, `&>` or `2>&1`), nohup,
@@ -61,7 +61,7 @@ export interface AgentObserver {
   /** What the turn is doing now; fires on each phase change so a display can animate without model tokens. */
   onActivity?(event: AgentActivity): void;
   /** A file-edit tool succeeded and changed its file: that operation's own before/after (never the git working tree). */
-  onFileChange?(event: { dispatch: number; callId: string; tool: string; path: string; change: FileChange }): void;
+  onFileChange?(event: { dispatch: number; callId: string; tool: string; path: string; change: FileChange; before?: FileSnapshot; after?: FileSnapshot }): void;
   /** Operator steering was applied at a step boundary, or cancelled because the turn ended before one. */
   onSteering?(event: { id: string; status: "applied" | "cancelled"; step?: number; text: string; reason?: string }): void;
   /**
@@ -610,6 +610,11 @@ export function egressOriginOf(toolName: string, args: Record<string, any>): str
   return toolName.startsWith("browser_") ? "browser:current-page" : `tool:${toolName}`;
 }
 
+/**
+ * Strictly workspace-read-only tools (`effect: "read_workspace"`, `mutating: false`) that never
+ * require operator approval or egress checks and are safe to execute concurrently in parallel batches.
+ * Approval-gated tools (`fetch_web`, `search_web`, `browser_console_logs`, `lsp_*`) MUST NOT appear here (F-04).
+ */
 export const READ_ONLY_TOOLS = new Set([
   "read_file",
   "batch_read",
@@ -619,11 +624,6 @@ export const READ_ONLY_TOOLS = new Set([
   "search_code",
   "find_files",
   "search_symbols",
-  "fetch_web",
-  "search_web",
-  "lsp_hover",
-  "lsp_definition",
-  "lsp_diagnostics",
   "git_status",
   "git_diff",
   "git_log",
@@ -631,7 +631,6 @@ export const READ_ONLY_TOOLS = new Set([
   "outline_file",
   "trigram_search",
   "hybrid_search",
-  "browser_console_logs",
 ]);
 
 /**

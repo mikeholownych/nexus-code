@@ -1312,19 +1312,37 @@ program
       exitAfterFlush(2);
       return;
     }
-    // Read-only however it was selected (flag, NEXUS_APPROVAL_MODE, config.env): the resolution every command uses.
-    // A configuration that cannot be resolved leaves the mode unknown, so nexus_verify is refused rather than guessed at;
-    // the server still starts, as it did before, for its other tools.
+    // Read-only, sandbox, dry-run, and approval mode however selected (flag, env, config.env): the resolution every command uses.
+    // A configuration that cannot be resolved fails closed to read-only mode for both nexus_verify and all MCP tools (F-03).
     let readOnly = true;
+    let sandbox: string | boolean | undefined;
+    let sandboxProfile: string | undefined;
+    let dryRun = false;
+    let approvalMode: "auto" | "review" | "read-only" = "read-only";
+    let fullAccess = false;
     try {
       const config = configModule.buildConfig(options);
       readOnly = config.readOnly || config.approvalMode === "read-only";
+      sandbox = config.sandbox;
+      sandboxProfile = config.sandboxProfile;
+      dryRun = Boolean(config.dryRun);
+      approvalMode = readOnly ? "read-only" : (config.approvalMode ?? "review");
+      fullAccess = Boolean(config.fullAccess) && !readOnly;
     } catch (err: any) {
-      console.error(`nexus serve-mcp: the configuration could not be resolved, so nexus_verify is refused as in read-only mode: ${formatDiagnosticForOutput(err)}`);
+      console.error(`nexus serve-mcp: the configuration could not be resolved, so serve-mcp fails closed to read-only mode: ${formatDiagnosticForOutput(err)}`);
     }
     if (!verifierCommand) console.error("nexus serve-mcp: no --authoritative-verifier was given, so the nexus_verify tool runs no verifier (start with: nexus --authoritative-verifier <command> serve-mcp).");
     const { McpServer } = await import("./mcp.js");
-    const server = new McpServer(ws, options.shell, { verifierCommand, deliverables, readOnly });
+    const server = new McpServer(ws, options.shell, {
+      verifierCommand,
+      deliverables,
+      readOnly,
+      sandbox,
+      sandboxProfile,
+      dryRun,
+      approvalMode,
+      fullAccess,
+    });
     await server.startStdio();
   });
 

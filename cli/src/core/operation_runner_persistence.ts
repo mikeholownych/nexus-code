@@ -52,7 +52,7 @@ export class OperationStore {
     return this.manager.hasTaskState(id);
   }
 
-  save(op: DurableOperationState): void {
+  save(op: DurableOperationState, objective?: NonNullable<DurableTaskState["objective"]>): void {
     this.preflightFutureVersion(op.id);
     validateOperationState(op);
     op = migrateLegacyAccountIdentities(op, createOperationAccountIdentity(this.accountIdentityHome));
@@ -82,7 +82,7 @@ export class OperationStore {
       milestones: existing?.milestones ?? [],
       // Goals keep their immutable objective and requirement ledger in this same durable task record.
       // Operation transitions must not erase it when the operation snapshot is rewritten.
-      objective: existing?.objective ?? null,
+      objective: objective ?? existing?.objective ?? null,
       validationReceipts: [],
       messages: [],
       currentOperation: null,

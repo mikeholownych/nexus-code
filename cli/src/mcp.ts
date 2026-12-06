@@ -4,13 +4,28 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import { ToolDefinition, ExecutionResult } from "./types.js";
 import { RustCoreBridge } from "./tools.js";
-import { baselineTools } from "./core/tool_registry.js";
+import { baselineTools, createToolRegistry, type ToolRegistry } from "./core/tool_registry.js";
 import { isWorkspaceFile, isWorkspaceTrusted, WORKSPACE_MCP_FILES } from "./workspace_trust.js";
-import { permitsMcpServer, type EffectivePolicy, type McpServerDescriptor } from "./core/managed_policy.js";
+import { decideManagedCommand, describeSource, permitsEgressHost, permitsMcpServer, type EffectivePolicy, type McpServerDescriptor } from "./core/managed_policy.js";
 import { ManagedPolicyError } from "./core/managed_policy_load.js";
-import { emitPolicyNotice, managedPolicy, printableRefusal } from "./core/policy_runtime.js";
+import { approvalDecisionSource, clampApprovalSettings, emitPolicyNotice, humanRequirementForEffect, managedPolicy, printableRefusal } from "./core/policy_runtime.js";
 import { VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, type VerifyJsonError } from "./verify_contract.js";
 import { pinBase, VerifyService, VERIFY_KILL_GRACE_MS, VERIFY_RECEIPT_URI_PREFIX, type PinnedBase, type VerifyServiceDeps } from "./core/verify_service.js";
+import { sanitizeToolParametersSchema } from "./core/json_schema.js";
+import { evaluateCapabilityAvailability, isCapabilityPermittedInReadOnly, type CapabilityPosture } from "./core/capability_availability.js";
+import { AuthorityAdmissionEngine, isSafeReadOnlyCommand, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./core/authority.js";
+import { ApprovalPolicy, type ApprovalMode, type PolicyContext } from "./core/approval_policy.js";
+import { ExecutionSpine, extractTargetResources, type ExecutionReceipt } from "./core/spine.js";
+import { HookRegistry } from "./core/hooks.js";
+import { InformationFlowBoundary } from "./core/egress.js";
+import { inspectOutbound, sendsExternally } from "./core/egress_inspector.js";
+import { EGRESS_SECRET_BLOCKED, splitSubcommands } from "./security.js";
+import { decideCommand, describePrefix, NO_COMMAND_RULES, readCommandRulesFile, type CommandRuleSet } from "./core/command_rules.js";
+import { KnowledgeGraph } from "./knowledge.js";
+import { createManageKnowledgeHandler } from "./core/spine_handlers.js";
+import { egressOriginOf, logAudit } from "./core/agent_support.js";
+import { effectiveSearchBackendHosts } from "./search_web.js";
+import { getBuildIdentity } from "./build_identity.js";
 import pc from "picocolors";
 
 export interface McpServerConfig {
@@ -649,6 +664,8 @@ export class McpClientManager {
   private trusted: boolean;
   private connections: Map<string, McpConnection> = new Map();
   private toolToServerMap: Map<string, { server: McpConnection; originalName: string; serverName: string }> = new Map();
+  private sanitizedToolSchemas: Map<string, Record<string, any>> = new Map();
+  private rejectedToolSchemas: Map<string, string> = new Map();
   private readonly policy: () => EffectivePolicy;
   private readonly notify: (notice: string) => void;
   private policyRefusals: string[] = [];
@@ -827,19 +844,34 @@ export class McpClientManager {
 
   private rebuildToolMap(): void {
     this.toolToServerMap.clear();
+    this.sanitizedToolSchemas.clear();
+    this.rejectedToolSchemas.clear();
 
     for (const [serverName, conn] of this.connections.entries()) {
       if (!conn.connected) continue;
 
       for (const t of conn.getTools()) {
         const qualifiedName = `mcp__${serverName}__${t.name}`;
+        // F-07: Preserve supported JSON Schema semantics losslessly; reject unsupported/invalid schemas
+        // with an explicit diagnostic rather than silently stripping items/enum/nested constraints.
+        const sanitized = sanitizeToolParametersSchema(t.inputSchema, qualifiedName);
+        if (!sanitized.ok) {
+          this.rejectedToolSchemas.set(qualifiedName, sanitized.error);
+          this.notify(`MCP tool '${qualifiedName}' excluded: ${sanitized.error}`);
+          continue;
+        }
         this.toolToServerMap.set(qualifiedName, {
           server: conn,
           originalName: t.name,
           serverName,
         });
+        this.sanitizedToolSchemas.set(qualifiedName, sanitized.schema);
       }
     }
+  }
+
+  public getRejectedToolSchemas(): Array<{ toolName: string; error: string }> {
+    return [...this.rejectedToolSchemas.entries()].map(([toolName, error]) => ({ toolName, error }));
   }
 
   public getToolDefinitions(): ToolDefinition[] {
@@ -848,27 +880,15 @@ export class McpClientManager {
     for (const [qualifiedName, { server, originalName }] of this.toolToServerMap.entries()) {
       const tool = server.getTools().find((t) => t.name === originalName);
       if (!tool) continue;
-
-      const properties: Record<string, any> = {};
-      if (tool.inputSchema?.properties) {
-        for (const [propName, propDef] of Object.entries(tool.inputSchema.properties)) {
-          properties[propName] = {
-            type: propDef.type || "string",
-            description: propDef.description || "",
-          };
-        }
-      }
+      const schema = this.sanitizedToolSchemas.get(qualifiedName);
+      if (!schema) continue;
 
       definitions.push({
         type: "function",
         function: {
           name: qualifiedName,
           description: `[MCP: ${server.serverName}] ${tool.description || originalName}`,
-          parameters: {
-            type: "object",
-            properties,
-            required: tool.inputSchema?.required || [],
-          },
+          parameters: structuredClone(schema) as ToolDefinition["function"]["parameters"],
         },
       });
     }
@@ -891,6 +911,10 @@ export class McpClientManager {
   }
 
   public async executeMcpTool(toolName: string, args: Record<string, any>, signal?: AbortSignal): Promise<ExecutionResult> {
+    const rejected = this.rejectedToolSchemas.get(toolName);
+    if (rejected) {
+      return { success: false, output: "", error: `MCP tool '${toolName}' unavailable due to unsupported/invalid schema: ${rejected}` };
+    }
     const entry = this.toolToServerMap.get(toolName);
     if (!entry) {
       return { success: false, output: "", error: `Unknown MCP tool: ${toolName}` };
@@ -1022,13 +1046,18 @@ export class McpClientManager {
 
 export const MCP_VERIFY_TOOL = "nexus_verify";
 
-/** What the operator who starts `serve-mcp` decides about `nexus_verify`; a caller of the tool decides nothing. */
+/** What the operator who starts `serve-mcp` decides about `nexus_verify` and server posture; a caller decides nothing. */
 export interface McpVerifyOptions {
   /** The operator's verifier (`--authoritative-verifier`). Absent: the tool runs nothing. */
   verifierCommand?: string;
   /** Validated `--deliverable-file` paths. */
   deliverables?: readonly string[];
   readOnly?: boolean;
+  sandbox?: string | boolean;
+  sandboxProfile?: string;
+  dryRun?: boolean;
+  approvalMode?: ApprovalMode;
+  fullAccess?: boolean;
   deps?: VerifyServiceDeps;
 }
 
@@ -1037,6 +1066,19 @@ export class McpServer {
   private workspace: string;
   private running: boolean = false;
   private verifyService: VerifyService;
+  private readonly readOnly: boolean;
+  private readonly dryRun: boolean;
+  private readonly sandbox?: string | boolean;
+  private readonly sandboxProfile?: string;
+  private readonly approvalMode: ApprovalMode;
+  private readonly fullAccess: boolean;
+  private readonly toolRegistry: ToolRegistry;
+  private readonly authorityEngine: AuthorityAdmissionEngine;
+  private readonly approvalPolicy: ApprovalPolicy;
+  private readonly commandHooks: HookRegistry;
+  private readonly commandRules: CommandRuleSet;
+  private readonly knowledge: KnowledgeGraph;
+  private readonly spine: ExecutionSpine;
   /** Pinned here, before any request: a commit the caller makes later is part of the change, not the base it is judged by. */
   private verifyBase: PinnedBase | { error: string };
   /** The `nexus_verify` call in flight, so `notifications/cancelled` can find it. */
@@ -1044,12 +1086,153 @@ export class McpServer {
 
   constructor(workspace: string, defaultShell: string = "bash", verify: McpVerifyOptions = {}) {
     this.workspace = path.resolve(workspace);
-    this.bridge = new RustCoreBridge(this.workspace, defaultShell);
+    this.readOnly = Boolean(verify.readOnly || verify.approvalMode === "read-only");
+    this.dryRun = Boolean(verify.dryRun);
+    this.sandbox = verify.sandbox;
+    this.sandboxProfile = verify.sandboxProfile;
+    this.approvalMode = this.readOnly ? "read-only" : (verify.approvalMode ?? "review");
+    this.fullAccess = Boolean(verify.fullAccess) && !this.readOnly;
+    const requireSandbox = Boolean(this.sandbox && this.sandbox !== "none");
+    this.bridge = new RustCoreBridge(
+      this.workspace,
+      defaultShell,
+      undefined,
+      this.dryRun,
+      this.readOnly,
+      this.sandbox as any,
+      requireSandbox,
+    );
+    this.toolRegistry = createToolRegistry();
+    this.knowledge = new KnowledgeGraph(this.workspace, { readOnly: this.readOnly });
+    this.authorityEngine = new AuthorityAdmissionEngine({
+      readOnly: this.readOnly,
+      fullAccess: this.fullAccess,
+      workspace: this.workspace,
+      registry: this.toolRegistry.capabilities(),
+    });
+    this.approvalPolicy = new ApprovalPolicy();
+    this.commandHooks = new HookRegistry({
+      workspace: () => this.workspace,
+      readOnly: () => this.readOnly,
+      permissionMode: () => this.approvalMode,
+      sessionId: () => "serve-mcp",
+      notify: (text) => console.error(text),
+      redact: (value) => InformationFlowBoundary.getGlobalInstance().redactForTelemetry(value),
+      policy: () => this.bridge.getSecurityManager().getEffectivePolicy(),
+    });
+    try {
+      this.commandRules = readCommandRulesFile(path.join(os.homedir(), ".config", "nexus", "command_rules.json"));
+    } catch {
+      this.commandRules = NO_COMMAND_RULES;
+    }
+    // F-03 / Decision #3: route ALL serve-mcp tool invocations through ExecutionSpine with
+    // full authority, resource confinement, CS-8 egress quarantine, hooks, and audit parity.
+    this.spine = new ExecutionSpine({
+      tools: this.toolRegistry,
+      registry: this.toolRegistry.capabilities(),
+      hooks: {
+        authorityAdmission: this.authorityEngine.createAdmissionHook(),
+        resourceConfinement: this.authorityEngine.createConfinementHook(),
+        contextAdmission: this.commandHooks.preToolAdmission,
+        egressQuarantine: async (request, context) => {
+          const boundary = InformationFlowBoundary.getGlobalInstance();
+          const toolName = request.toolName;
+          const args = request.args || {};
+          const capability = this.toolRegistry.capabilities().getByToolName(toolName);
+          const isEgressCapability = capability?.effect === "egress";
+
+          if (isEgressCapability || sendsExternally(toolName)) {
+            const sec = this.bridge.getSecurityManager();
+            const destinationUrl = toolName === "fetch_web" && typeof args.url === "string" ? args.url : undefined;
+            const verdict = inspectOutbound(toolName, args, {
+              workspace: this.workspace,
+              policy: sec.getPolicy().egressInspector,
+              forceExternal: isEgressCapability,
+              destinationUrl,
+            });
+            if (context.metadata?.verificationAuthority && typeof context.metadata.verificationAuthority === "object") {
+              context.metadata.verificationAuthority.egressInspected = true;
+            }
+            if (verdict.findings.length || !verdict.allowed) {
+              sec.recordEgressDecision({
+                tool: toolName,
+                hosts: verdict.hosts,
+                findings: verdict.findings.map((f) => f.name),
+                decision: verdict.allowed ? "recorded" : "blocked",
+              });
+              if (!verdict.allowed) {
+                return {
+                  allowed: false,
+                  reason: verdict.reason || `EGRESS_SECRET_BLOCKED: outbound call '${toolName}' blocked by CS-8 egress inspector.`,
+                  denialReason: EGRESS_SECRET_BLOCKED,
+                };
+              }
+            }
+          }
+
+          if (isEgressCapability) {
+            const destUrl = typeof args.url === "string" ? args.url : "EXTERNAL_PUBLIC";
+            const egressResult = boundary.evaluateEgress(args, destUrl, {
+              taskId: "serve-mcp",
+              sourceBoundary: "HOST_LOCAL",
+            });
+            if (!egressResult.allowed) {
+              return {
+                allowed: false,
+                reason: egressResult.reason || `Egress via '${toolName}' blocked by InformationFlowBoundary [FAIL-003]`,
+              };
+            }
+            return {
+              allowed: true,
+              quarantined: egressResult.quarantinedCount > 0,
+              sanitizedArgs: egressResult.sanitizedPayload || args,
+            };
+          }
+
+          return { allowed: true, quarantined: false, sanitizedArgs: args };
+        },
+        evidenceEmission: async (receipt) => {
+          await this.commandHooks.postToolEmission(receipt);
+          logAudit({
+            workspace: this.workspace,
+            tool: receipt.toolName,
+            args: { surface: "serve-mcp", capabilityId: receipt.capabilityId, status: receipt.status, denialReason: receipt.denialReason, readOnly: this.readOnly, sandbox: this.sandbox ?? "off" },
+            success: receipt.success,
+            durationMs: receipt.durationMs,
+            error: receipt.error,
+          });
+        },
+      },
+    });
+    this.spine.registerHandler("manage_knowledge", createManageKnowledgeHandler(this.knowledge));
+
     this.verifyBase = pinBase(this.workspace);
     this.verifyService = new VerifyService(
-      { worktree: this.workspace, verifierCommand: verify.verifierCommand, deliverables: verify.deliverables ?? [], readOnly: Boolean(verify.readOnly), surface: "mcp" },
+      { worktree: this.workspace, verifierCommand: verify.verifierCommand, deliverables: verify.deliverables ?? [], readOnly: this.readOnly, surface: "mcp" },
       verify.deps,
     );
+  }
+
+  private getCapabilityPosture(): CapabilityPosture {
+    const trusted = isWorkspaceTrusted(this.workspace, this.readOnly);
+    const sandboxActive = Boolean(this.sandbox) && this.sandbox !== "none";
+    return {
+      surface: "serve_mcp",
+      readOnly: this.readOnly,
+      trusted,
+      sandboxActive,
+      cdpAvailable: false,
+    };
+  }
+
+  private exposedBaselineTools(): ToolDefinition[] {
+    const posture = this.getCapabilityPosture();
+    const caps = this.toolRegistry.capabilities();
+    return this.toolRegistry.serveMcpDefinitions().filter((def) => {
+      const cap = caps.getByToolName(def.function.name);
+      if (!cap) return false;
+      return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
+    });
   }
 
   public async startStdio(): Promise<void> {
@@ -1153,7 +1336,7 @@ export class McpServer {
           },
           serverInfo: {
             name: "nexus-code",
-          version: "1.2.1",
+            version: getBuildIdentity().version,
           },
         },
       };
@@ -1168,7 +1351,7 @@ export class McpServer {
     }
 
     if (method === "tools/list") {
-      const tools = baselineTools.serveMcpDefinitions()
+      const tools = this.exposedBaselineTools()
         .map((t) => ({
           name: t.function.name,
           description: t.function.description,
@@ -1348,10 +1531,146 @@ export class McpServer {
 
       if (toolName === MCP_VERIFY_TOOL) return this.callVerify(id, req.params);
 
-      // MCP clients have no operator to decide: an edit to verification configuration (tests, CI, build files) is refused.
-      const execResult = await this.bridge.executeTool(toolName, args, { operator: false });
+      const deniedResponse = (message: string, denialReason: string) => {
+        logAudit({
+          workspace: this.workspace,
+          tool: toolName,
+          args: { surface: "serve-mcp", status: "DENIED", denialReason, readOnly: this.readOnly, sandbox: this.sandbox ?? "off", ...args },
+          success: false,
+          durationMs: 0,
+          error: message,
+        });
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            content: [{ type: "text", text: message }],
+            isError: true,
+          },
+        };
+      };
 
-      if (execResult.success) {
+      const registered = this.toolRegistry.resolve(toolName);
+      if (!registered || !registered.baseline || registered.agentBound) {
+        return deniedResponse(
+          `TOOL_UNAVAILABLE: Tool '${toolName}' is not exposed by nexus serve-mcp.`,
+          "TOOL_UNAVAILABLE",
+        );
+      }
+
+      const cap = registered.spec;
+      const availability = evaluateCapabilityAvailability(cap, this.getCapabilityPosture(), READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST);
+      if (!availability.available) {
+        return deniedResponse(
+          availability.reason || `Tool '${toolName}' is not available under the current serve-mcp posture.`,
+          cap.effect === "egress" && this.readOnly ? "READ_ONLY_EGRESS_DENIED" : "TOOL_UNAVAILABLE",
+        );
+      }
+
+      const sec = this.bridge.getSecurityManager();
+      const managed = sec.getEffectivePolicy();
+      const managedCommand = toolName === "run_command" && typeof args.command === "string"
+        ? decideManagedCommand(managed, splitSubcommands(args.command))
+        : undefined;
+      if (managedCommand?.decision === "forbidden") {
+        return deniedResponse(
+          `Error: ${managedCommand.message} It is not run in any mode.`,
+          "MANAGED_POLICY_FORBIDDEN",
+        );
+      }
+
+      if (cap.effect === "egress" && managed.egress.allowed_domains.tiers.some((tier) => tier.source.tier !== "project")) {
+        if (typeof args.url === "string") {
+          let hostName = "";
+          try {
+            hostName = new URL(args.url).hostname;
+          } catch {}
+          if (!hostName) {
+            return deniedResponse(
+              `Error: '${String(args.url).slice(0, 120)}' is not a URL whose host can be checked against managed allowlist (egress.allowed_domains). ${describeSource(managed.egress.allowed_domains.source)}`,
+              "MANAGED_POLICY_EGRESS",
+            );
+          }
+          const reachable = permitsEgressHost(managed, hostName);
+          if (!reachable.allowed) return deniedResponse(`Error: ${reachable.message}`, "MANAGED_POLICY_EGRESS");
+        } else if (toolName === "search_web") {
+          for (const hostName of effectiveSearchBackendHosts()) {
+            if (!hostName) {
+              return deniedResponse(
+                `Error: Configured search backend URL is invalid and cannot be verified against managed allowlist (egress.allowed_domains). ${describeSource(managed.egress.allowed_domains.source)}`,
+                "MANAGED_POLICY_EGRESS",
+              );
+            }
+            const reachable = permitsEgressHost(managed, hostName);
+            if (!reachable.allowed) return deniedResponse(`Error: ${reachable.message}`, "MANAGED_POLICY_EGRESS");
+          }
+        }
+      }
+
+      const ruleVerdict = toolName === "run_command" && typeof args.command === "string"
+        ? decideCommand(this.commandRules, args.command)
+        : null;
+      if (ruleVerdict?.decision === "forbidden") {
+        return deniedResponse(
+          `Error: Command blocked by operator rule (${describePrefix(ruleVerdict.rule)}).`,
+          "COMMAND_RULE_FORBIDDEN",
+        );
+      }
+
+      const human = managedCommand?.decision === "prompt"
+        ? { message: managedCommand.message, source: managedCommand.source }
+        : humanRequirementForEffect(managed, cap.effect);
+      const safeRoCmd = toolName === "run_command" && isSafeReadOnlyCommand(args?.command, undefined, this.workspace);
+      const askedContext: PolicyContext = {
+        mode: this.approvalMode,
+        trusted: isWorkspaceTrusted(this.workspace, this.readOnly),
+        sandbox: this.sandbox,
+        egressOrigin: cap.effect === "egress" ? egressOriginOf(toolName, args) : undefined,
+        fullAccess: this.fullAccess,
+      };
+      const policyContext = clampApprovalSettings(managed, askedContext, human);
+      const policyAsk = !(safeRoCmd && !human) && this.approvalPolicy.requiresDecision(cap.effect, policyContext);
+      const ruleAsks = ruleVerdict?.decision === "prompt";
+      const ruleAllows = ruleVerdict?.decision === "allow" && !human && !managed.approval.disable_auto.value;
+      const requiresOperator = (policyAsk || ruleAsks) && !ruleAllows;
+
+      if (requiresOperator) {
+        const decidedBy = approvalDecisionSource(managed, askedContext);
+        const guidance = human
+          ? human.message
+          : decidedBy.tier !== "default"
+            ? `Managed policy disables automatic approvals here. ${describeSource(decidedBy)}`
+            : `Start nexus serve-mcp with --yes or --mode auto (as permitted by policy) to run '${toolName}' headlessly.`;
+        return deniedResponse(
+          `Error: Tool '${toolName}' requires operator approval (${cap.effect}), but nexus serve-mcp has no interactive operator (DECISION_REQUIRED_NO_OPERATOR). ${guidance}`,
+          "DECISION_REQUIRED_NO_OPERATOR",
+        );
+      }
+
+      const receipt: ExecutionReceipt = await this.spine.execute(
+        {
+          taskId: "serve-mcp",
+          actor: "extension",
+          executionDomain: "mcp_server",
+          toolName,
+          args,
+        },
+        {
+          workspaceRoot: this.workspace,
+          dryRun: this.dryRun,
+          readOnly: this.readOnly,
+          bridge: this.bridge,
+          metadata: {
+            actor: "extension",
+            sandbox: this.sandbox,
+            sandboxProfile: this.sandboxProfile,
+            // MCP clients have no operator to decide: an edit to verification configuration (tests, CI, build files) is refused.
+            verificationAuthority: { operator: false, fullAccess: this.fullAccess },
+          },
+        },
+      );
+
+      if (receipt.success) {
         return {
           jsonrpc: "2.0",
           id,
@@ -1359,7 +1678,7 @@ export class McpServer {
             content: [
               {
                 type: "text",
-                text: execResult.output,
+                text: receipt.output,
               },
             ],
             isError: false,
@@ -1373,7 +1692,7 @@ export class McpServer {
             content: [
               {
                 type: "text",
-                text: execResult.error || "Tool execution failed",
+                text: receipt.error || "Tool execution failed",
               },
             ],
             isError: true,

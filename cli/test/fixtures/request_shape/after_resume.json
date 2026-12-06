@@ -42,15 +42,7 @@
   "messages": [
     {
       "role": "system",
-      "kind": "system-prompt",
-      "keys": [
-        "content",
-        "role"
-      ]
-    },
-    {
-      "role": "system",
-      "kind": "pinned-ledger",
+      "kind": "system-prompt-with-ledger",
       "keys": [
         "content",
         "role"

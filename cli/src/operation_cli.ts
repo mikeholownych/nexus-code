@@ -21,10 +21,10 @@ import { ConvergenceScheduler, DecisionRejected, newOperation, unresolvedAssumpt
 import { BoundaryRules, parseBoundaryRules } from "./core/boundary_rules.js";
 import { UnsupportedOperationSchemaError, clampUnisolatedConcurrency, concurrencyIsolationProblem, parallelResourceBudgetProblem, validateExecutionResources, validateOperationPolicy, validateResourceSlots } from "./core/operation_schema.js";
 import { MessageRejected, publishMessage } from "./core/operation_messages.js";
-import { collectOperationUsage } from "./core/operation_usage.js";
+import { collectOperationUsage, operationTaskWorkspace } from "./core/operation_usage.js";
 import { ROLE_PROFILES, specialistInputsProblem } from "./core/roles.js";
 import { AgentWorkUnitExecutor, applyOperatorDecision, driveOperation, OperationExistsError, type DriveOptions, OperationLockedError, OperationStore, resourcesFromConfig } from "./core/operation_runner.js";
-import { parseActiveMinutesCap, parseInferenceSubmissionCap, parseTokenCap, setOperationBudget } from "./core/operation_budget.js";
+import { parseActiveMinutesCap, parseInferenceSubmissionCap, parseTokenCap, parseToolInvocationCap, setOperationBudget } from "./core/operation_budget.js";
 import { withDerivedPause } from "./core/driver_identity.js";
 import { buildOperationView, renderOperationView, renderReplay, watchOperation } from "./operation_view.js";
 import { ensureIntegrationWorktree, newOperationGitState, planOperationGit } from "./core/operation_git.js";
@@ -258,7 +258,7 @@ function printEvent(e: OperationEvent): void {
 
 function printStatus(op: DurableOperationState, store: OperationStore, workspace: string): void {
   console.log(pc.bold(`Operation ${safeTerminal(op.id)}: ${safeTerminal(op.status)}`) + pc.dim(`  (${safeTerminal(op.objective)})`));
-  const usage = collectOperationUsage(op, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats);
+  const usage = collectOperationUsage(op, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(op, unitId, workspace)));
   const cap = usage.maxTotalTokens === undefined ? "no token cap" : `cap ${usage.maxTotalTokens}`;
   console.log(pc.dim(`  Tokens: ${usage.totalTokens} (${usage.reportedTokens} reported, ${usage.estimatedTokens} estimated), ${usage.inferenceRequests} requests; ${cap}; ${usage.tokenAccountingComplete ? "complete accounting" : "incomplete accounting (persisted subtotal)"}`));
   for (const u of op.units) {
@@ -332,6 +332,22 @@ function operationAction<T extends unknown[]>(action: (...args: T) => void | Pro
   };
 }
 
+function resolveOperationOptions(localOptions: Record<string, any>, cmd?: Command): Record<string, any> {
+  if (!cmd || typeof cmd.optsWithGlobals !== "function") return localOptions;
+  const merged = cmd.optsWithGlobals();
+  for (const option of cmd.options) {
+    const name = option.attributeName();
+    for (let current: Command | null = cmd; current; current = current.parent) {
+      const source = current.getOptionValueSource(name);
+      if (source !== undefined && source !== "default") {
+        merged[name] = current.opts()[name];
+        break;
+      }
+    }
+  }
+  return merged;
+}
+
 export function registerOperationCommands(program: Command): void {
   const op = program.command("operation").description("Convergence-scheduled multi-unit operations (reroute, park, wait, resume)");
   const common = (c: Command) =>
@@ -347,9 +363,49 @@ export function registerOperationCommands(program: Command): void {
       .option("--discover", "Read provider /v1/models metadata (capabilities, context, serving capacity)")
       .option("-j, --json", "Print the final operation state as JSON");
 
+  op.command("reconcile-effect")
+    .argument("<task-id>", "Durable task whose side-effect outcome is unresolved")
+    .option("--seq <number>", "Nexus operation sequence shown by the preview")
+    .option("--confirm-no-effect", "Confirm that inspection established the operation had no effect")
+    .option("--reason <text>", "Record what was inspected and why no effect was confirmed")
+    .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
+    .description("Record an operator-confirmed no-effect result before resuming a task")
+    .action(operationAction(async (taskId: string, options: any) => {
+      const workspace = path.resolve(options.workspace ?? process.cwd());
+      const store = new OperationStore(workspace);
+      const state = store.manager.loadTaskState(taskId, workspace);
+      const current = state.currentOperation;
+      if (!current) throw new OperationSpecError(`task ${taskId} has no unresolved operation`);
+      if (options.seq !== undefined) {
+        const seq = Number(options.seq);
+        if (!Number.isSafeInteger(seq) || seq <= 0) throw new OperationSpecError("--seq must be a positive integer");
+        if (current.seq !== seq) throw new OperationSpecError(`task ${taskId} has no current operation with sequence ${seq}`);
+      }
+      if (!["outcome_unknown", "interrupted"].includes(current.status)) {
+        throw new OperationSpecError(`operation ${current.seq ?? "?"} is ${current.status}; only unknown or interrupted outcomes can be reconciled`);
+      }
+      if (!options.confirmNoEffect) {
+        console.log(`Unresolved operation ${current.seq ?? "unavailable"}: ${safeTerminal(current.toolName)}; outcome may be unknown.`);
+        console.log(`Argument fingerprint: ${current.argsHash ?? "unavailable"}`);
+        console.log("Inspect the external effect first. To clear this exact marker after confirming no effect, rerun with --seq <shown-sequence> --confirm-no-effect --reason <what-you-checked>.");
+        process.exitCode = 2;
+        return;
+      }
+      if (options.seq === undefined) throw new OperationSpecError("pass the exact --seq shown by the preview when confirming reconciliation");
+      const seq = Number(options.seq);
+      if (typeof options.reason !== "string" || !options.reason.trim() || options.reason.trim().length > 500) {
+        throw new OperationSpecError("--reason must contain 1 to 500 characters describing the no-effect inspection");
+      }
+      const saved = store.manager.reconcileOperationNoEffect(taskId, seq, options.reason, workspace);
+      if (saved.currentOperation !== null) throw new Error("reconciliation did not clear the matching operation");
+      console.log(pc.green(`Recorded no-effect reconciliation for ${safeTerminal(taskId)} operation ${seq}.`));
+      console.log("The task may now be resumed; the recorded decision does not prove any later retry will succeed.");
+    }));
+
   common(op.command("validate").argument("<spec>", "Operation spec JSON file"))
     .description("Validate an operation spec without starting work")
-    .action(operationAction(async (specPath: string, options: any) => {
+    .action(operationAction(async (specPath: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       let spec: OperationSpec;
       try {
         spec = JSON.parse(fs.readFileSync(path.resolve(specPath), "utf-8")) as OperationSpec;
@@ -366,7 +422,8 @@ export function registerOperationCommands(program: Command): void {
 
   common(op.command("run").argument("<spec>", "Operation spec JSON file"))
     .description("Start an operation from a work-unit spec")
-    .action(operationAction(async (specPath: string, options: any) => {
+    .action(operationAction(async (specPath: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       let spec: OperationSpec;
       try {
         spec = JSON.parse(fs.readFileSync(path.resolve(specPath), "utf-8")) as OperationSpec;
@@ -412,7 +469,8 @@ export function registerOperationCommands(program: Command): void {
 
   common(op.command("resume").argument("[id]", "Operation id (default: latest resumable operation in this workspace)"))
     .description("Resume an operation from durable state (after a restart, the wait continues or re-evaluates if overdue)")
-    .action(operationAction(async (id: string | undefined, options: any) => {
+    .action(operationAction(async (id: string | undefined, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       const store = new OperationStore(config.workspace);
       const state = id ? store.load(id) : store.latestResumable();
@@ -432,7 +490,8 @@ export function registerOperationCommands(program: Command): void {
     .option("--note <text>", "Operator note (required to revise a unit)")
     .option("--no-resume", "Record the decision without resuming the operation")
     .description("Apply an operator decision to a blocked unit, then resume the operation")
-    .action(operationAction(async (id: string, decisionId: string, optionId: string, options: any) => {
+    .action(operationAction(async (id: string, decisionId: string, optionId: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       const store = new OperationStore(config.workspace);
       let state: DurableOperationState;
@@ -456,7 +515,8 @@ export function registerOperationCommands(program: Command): void {
     .requiredOption("--reason <text>", "Operator reason recorded in the waiver")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Record a deliberate waiver for one failed check on an exact candidate")
-    .action(operationAction(async (id: string, attemptId: string, checkId: string, commit: string, options: any) => {
+    .action(operationAction(async (id: string, attemptId: string, checkId: string, commit: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       if (config.readOnly || config.approvalMode === "read-only" || config.dryRun || !isWorkspaceTrusted(config.workspace)) {
         throw new OperationSpecError("Recording a verifier waiver requires a trusted writable workspace.");
@@ -522,7 +582,7 @@ export function registerOperationCommands(program: Command): void {
         }
         const views = ops.map((state) => buildOperationView(state, {
           events: Math.floor(eventLimit),
-          tokenUsage: collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats),
+          tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
           ...(options.replay ? { replay: true } : {}),
         }));
         if (options.json) return void console.log(JSON.stringify(views, null, 2));
@@ -537,7 +597,7 @@ export function registerOperationCommands(program: Command): void {
       const ops = (id ? [store.loadForInspection(id)] : store.listForInspection()).map((state) => withDerivedPause(state));
       if (options.json) return void console.log(JSON.stringify(ops.map((state) => ({
         ...state,
-        tokenUsage: collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats),
+        tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
       })), null, 2));
       if (!ops.length) return void console.log("No operations in this workspace.");
       ops.forEach((state) => printStatus(state, store, workspace));
@@ -548,23 +608,25 @@ export function registerOperationCommands(program: Command): void {
     .option("--max-total-tokens <n|none>", "New token cap for the operation's agent runs, or 'none' to remove it")
     .option("--max-total-active-minutes <n>", "New finite active-time cap for the operation (1–4320 minutes)")
     .option("--max-total-inference-submissions <n>", "New finite provider request cap across all operation units (1–10000)")
+    .option("--max-tool-invocations-per-unit <n>", "New objective-wide tool-dispatch cap for each unit (1–10000)")
     .option("--reset-inference-submission-history", "Explicitly start a new request-accounting epoch when older usage is unknown")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Operator command: change operation budgets (audited in its journal; applies to the next active interval)")
     .action(operationAction((id: string, options: any) => {
-      const changes: { maxTotalTokens?: number | undefined; maxTotalActiveMs?: number; maxInferenceCalls?: number; resetInferenceSubmissionHistory?: boolean } = {};
+      const changes: { maxTotalTokens?: number | undefined; maxTotalActiveMs?: number; maxInferenceCalls?: number; maxToolInvocationsPerUnit?: number; resetInferenceSubmissionHistory?: boolean } = {};
       if (options.maxTotalTokens !== undefined) changes.maxTotalTokens = parseTokenCap(String(options.maxTotalTokens));
       if (options.maxTotalActiveMinutes !== undefined) changes.maxTotalActiveMs = parseActiveMinutesCap(String(options.maxTotalActiveMinutes));
       if (options.maxTotalInferenceSubmissions !== undefined) changes.maxInferenceCalls = parseInferenceSubmissionCap(String(options.maxTotalInferenceSubmissions));
+      if (options.maxToolInvocationsPerUnit !== undefined) changes.maxToolInvocationsPerUnit = parseToolInvocationCap(String(options.maxToolInvocationsPerUnit));
       if (options.resetInferenceSubmissionHistory) changes.resetInferenceSubmissionHistory = true;
       if (!Object.keys(changes).length) throw new Error("Supply at least one budget cap.");
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const store = new OperationStore(workspace);
       const state = setOperationBudget(store, id, changes);
-      const usage = collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats);
+      const usage = collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace)));
       const tokenUsage = `${usage.totalTokens} tokens used (${usage.reportedTokens} reported, ${usage.estimatedTokens} estimated; ${usage.inferenceRequests} requests; ${usage.tokenAccountingComplete ? "complete" : "incomplete subtotal"})`;
       console.log(
-        `Operation ${safeTerminal(id)}: ${tokenUsage}; token cap ${state.policy.maxTotalTokens ?? "none"}; active-time cap ${Math.floor(state.policy.maxTotalActiveMs / 60_000)} minutes; inference submissions ${state.inferenceCalls}/${state.policy.maxInferenceCalls} (recorded in its journal); provider outcomes unknown ${state.inferenceOutcomeUnknowns}. ${state.status === "PAUSED" ? "It stays paused; run 'nexus operation resume' to continue." : ""}`.trim(),
+        `Operation ${safeTerminal(id)}: ${tokenUsage}; token cap ${state.policy.maxTotalTokens ?? "none"}; active-time cap ${Math.floor(state.policy.maxTotalActiveMs / 60_000)} minutes; inference submissions ${state.inferenceCalls}/${state.policy.maxInferenceCalls} (recorded in its journal); per-unit tool-dispatch cap ${state.policy.maxToolInvocationsPerUnit ?? "configured per agent"}; provider outcomes unknown ${state.inferenceOutcomeUnknowns}. ${state.status === "PAUSED" ? "It stays paused; run 'nexus operation resume' to continue." : ""}`.trim(),
       );
     }));
 
@@ -764,7 +826,7 @@ export function registerOperationCommands(program: Command): void {
         }
         const view = buildOperationView(state, {
           events: Math.floor(eventLimit),
-          tokenUsage: collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats),
+          tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
         });
         console.log(renderOperationView(view));
         process.exitCode = state.status === "COMPLETE" ? 0 : state.status === "CANCELLED" ? 130 : 2;
@@ -779,7 +841,7 @@ export function registerOperationCommands(program: Command): void {
           render: (state) =>
             renderOperationView(buildOperationView(state, {
               events: Math.floor(eventLimit),
-              tokenUsage: collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats),
+              tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
             }), {
               width: process.stdout.columns ?? 0,
             }),

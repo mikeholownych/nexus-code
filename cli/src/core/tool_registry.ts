@@ -175,7 +175,18 @@ export function isBridgeBound(cap: Pick<CanonicalCapability, "backend" | "modelT
   return cap.backend === "rust_rpc" || BRIDGED_TS_TOOLS.has(cap.modelToolName);
 }
 
-const AGENT_BOUND: ReadonlySet<string> = new Set(["spawn_subagent", "activate_skill"]);
+const AGENT_BOUND: ReadonlySet<string> = new Set([
+  "spawn_subagent",
+  "activate_skill",
+  "task_completed",
+  "update_plan",
+  "hybrid_search",
+  "browser_navigate",
+  "browser_screenshot",
+  "browser_click",
+  "browser_type",
+  "browser_console_logs",
+]);
 
 /** A registry holding the shipped catalogue. Each agent has its own, because its handlers and extensions are its own. */
 export function createToolRegistry(): ToolRegistry {

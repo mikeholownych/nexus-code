@@ -605,169 +605,17 @@
       "type": "function",
       "function": {
         "name": "browser_navigate",
-        "description": "Navigate the headless browser to a local development server URL (e.g. http://localhost:3000), web page, or HTML file for runtime verification.",
+        "description": "Fetch and inspect an HTTP/HTTPS web page with SSRF, redirect, domain-policy, and response-size enforcement. Local file:// paths and private networks are rejected.",
         "parameters": {
           "type": "object",
           "properties": {
             "url": {
               "type": "string",
-              "description": "The complete HTTP/HTTPS URL or local HTML file path to load."
+              "description": "The complete HTTP/HTTPS URL to load."
             }
           },
           "required": [
             "url"
-          ]
-        }
-      }
-    },
-    "browser_screenshot": {
-      "type": "function",
-      "function": {
-        "name": "browser_screenshot",
-        "description": "Capture a viewport screenshot of the active browser page to verify frontend layout or UI state.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "output_path": {
-              "type": "string",
-              "description": "Optional destination file path for screenshot PNG (defaults to .nexus/screenshots/)."
-            }
-          }
-        }
-      }
-    },
-    "browser_click": {
-      "type": "function",
-      "function": {
-        "name": "browser_click",
-        "description": "Click an interactive DOM element on the active browser page by CSS selector or element ID.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "selector": {
-              "type": "string",
-              "description": "CSS selector of the element to click (e.g. '#submit-btn' or 'button.login')."
-            }
-          },
-          "required": [
-            "selector"
-          ]
-        }
-      }
-    },
-    "browser_type": {
-      "type": "function",
-      "function": {
-        "name": "browser_type",
-        "description": "Type text into an input field or textarea on the active browser page.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "selector": {
-              "type": "string",
-              "description": "CSS selector of target input element."
-            },
-            "text": {
-              "type": "string",
-              "description": "Text to enter into the target field."
-            }
-          },
-          "required": [
-            "selector",
-            "text"
-          ]
-        }
-      }
-    },
-    "browser_console_logs": {
-      "type": "function",
-      "function": {
-        "name": "browser_console_logs",
-        "description": "Inspect browser console logs, warnings, and uncaught exceptions for frontend diagnostics.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "limit": {
-              "type": "number",
-              "description": "Maximum recent log entries to return (default: 50)."
-            }
-          }
-        }
-      }
-    },
-    "lsp_hover": {
-      "type": "function",
-      "function": {
-        "name": "lsp_hover",
-        "description": "LSP hover: type signature and docs of the symbol at a position. \"Still indexing\" is not an answer: ask again.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "path": {
-              "type": "string",
-              "description": "Source file path."
-            },
-            "line": {
-              "type": "number",
-              "description": "Positive 1-based line."
-            },
-            "character": {
-              "type": "number",
-              "description": "Positive code-point column, 1-based."
-            }
-          },
-          "required": [
-            "path",
-            "line",
-            "character"
-          ]
-        }
-      }
-    },
-    "lsp_definition": {
-      "type": "function",
-      "function": {
-        "name": "lsp_definition",
-        "description": "LSP definition: JSON [{file, line, column, endLine, endColumn}], 1-based code-point columns; workspace-relative files (external: true outside); approximate: true = columns may be off.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "path": {
-              "type": "string",
-              "description": "Source file path."
-            },
-            "line": {
-              "type": "number",
-              "description": "Positive 1-based line."
-            },
-            "character": {
-              "type": "number",
-              "description": "Positive code-point column, 1-based."
-            }
-          },
-          "required": [
-            "path",
-            "line",
-            "character"
-          ]
-        }
-      }
-    },
-    "lsp_diagnostics": {
-      "type": "function",
-      "function": {
-        "name": "lsp_diagnostics",
-        "description": "LSP diagnostics for a source file's current content. \"unavailable\" means no answer, not a clean file.",
-        "parameters": {
-          "type": "object",
-          "properties": {
-            "path": {
-              "type": "string",
-              "description": "Source file path."
-            }
-          },
-          "required": [
-            "path"
           ]
         }
       }
@@ -1132,6 +980,158 @@
           ]
         }
       }
+    },
+    "lsp_hover": {
+      "type": "function",
+      "function": {
+        "name": "lsp_hover",
+        "description": "LSP hover: type signature and docs of the symbol at a position. \"Still indexing\" is not an answer: ask again.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Source file path."
+            },
+            "line": {
+              "type": "number",
+              "description": "Positive 1-based line."
+            },
+            "character": {
+              "type": "number",
+              "description": "Positive code-point column, 1-based."
+            }
+          },
+          "required": [
+            "path",
+            "line",
+            "character"
+          ]
+        }
+      }
+    },
+    "lsp_definition": {
+      "type": "function",
+      "function": {
+        "name": "lsp_definition",
+        "description": "LSP definition: JSON [{file, line, column, endLine, endColumn}], 1-based code-point columns; workspace-relative files (external: true outside); approximate: true = columns may be off.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Source file path."
+            },
+            "line": {
+              "type": "number",
+              "description": "Positive 1-based line."
+            },
+            "character": {
+              "type": "number",
+              "description": "Positive code-point column, 1-based."
+            }
+          },
+          "required": [
+            "path",
+            "line",
+            "character"
+          ]
+        }
+      }
+    },
+    "lsp_diagnostics": {
+      "type": "function",
+      "function": {
+        "name": "lsp_diagnostics",
+        "description": "LSP diagnostics for a source file's current content. \"unavailable\" means no answer, not a clean file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Source file path."
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    },
+    "browser_screenshot": {
+      "type": "function",
+      "function": {
+        "name": "browser_screenshot",
+        "description": "Capture a viewport screenshot of the active browser page to verify frontend layout or UI state.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "output_path": {
+              "type": "string",
+              "description": "Optional destination file path for screenshot PNG (defaults to .nexus/screenshots/)."
+            }
+          }
+        }
+      }
+    },
+    "browser_click": {
+      "type": "function",
+      "function": {
+        "name": "browser_click",
+        "description": "Click an interactive DOM element on the active browser page by CSS selector or element ID.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "selector": {
+              "type": "string",
+              "description": "CSS selector of the element to click (e.g. '#submit-btn' or 'button.login')."
+            }
+          },
+          "required": [
+            "selector"
+          ]
+        }
+      }
+    },
+    "browser_type": {
+      "type": "function",
+      "function": {
+        "name": "browser_type",
+        "description": "Type text into an input field or textarea on the active browser page.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "selector": {
+              "type": "string",
+              "description": "CSS selector of target input element."
+            },
+            "text": {
+              "type": "string",
+              "description": "Text to enter into the target field."
+            }
+          },
+          "required": [
+            "selector",
+            "text"
+          ]
+        }
+      }
+    },
+    "browser_console_logs": {
+      "type": "function",
+      "function": {
+        "name": "browser_console_logs",
+        "description": "Inspect browser console logs, warnings, and uncaught exceptions for frontend diagnostics.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "type": "number",
+              "description": "Maximum recent log entries to return (default: 50)."
+            }
+          }
+        }
+      }
     }
   },
   "configurations": {
@@ -1154,28 +1154,28 @@
       "sha256": "eccc4aff63dc031b79fa6353f59f6a2cbdaf952021187802cde638767dfd0a7f"
     },
     "main/mode=read-only": {
-      "count": 24,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 12453,
-      "sha256": "eccc4aff63dc031b79fa6353f59f6a2cbdaf952021187802cde638767dfd0a7f"
+      "count": 19,
+      "names": "read_file,list_dir,search_code,run_command,find_files,search_symbols,task_completed,spawn_subagent,file_info,batch_read,file_tree,update_plan,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
+      "bytes": 9921,
+      "sha256": "647836c365c490493dae9f57e208847cfb9253210a31a410e37e2dc4bfacefe2"
     },
     "main/launched-read-only": {
+      "count": 19,
+      "names": "read_file,list_dir,search_code,run_command,find_files,search_symbols,task_completed,spawn_subagent,file_info,batch_read,file_tree,update_plan,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
+      "bytes": 9921,
+      "sha256": "647836c365c490493dae9f57e208847cfb9253210a31a410e37e2dc4bfacefe2"
+    },
+    "main/group=browser": {
+      "count": 25,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,browser_navigate,enable_tools,read_findings,read_archive",
+      "bytes": 12833,
+      "sha256": "2a662420a6caa9c1107c7edece769f72aaaa1565e93151ebc972eb2fd035ecaa"
+    },
+    "main/group=lsp": {
       "count": 24,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
       "bytes": 12453,
       "sha256": "eccc4aff63dc031b79fa6353f59f6a2cbdaf952021187802cde638767dfd0a7f"
-    },
-    "main/group=browser": {
-      "count": 29,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,enable_tools,read_findings,read_archive",
-      "bytes": 14232,
-      "sha256": "2ad55e235f0d6c4a99f28e1adb559e55da482082ce52af1fb34ebfff89e98c36"
-    },
-    "main/group=lsp": {
-      "count": 27,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 13775,
-      "sha256": "412c9671314c34de8269746b3b053b1886a887800f315505f99deaaa0de6fbd3"
     },
     "main/group=web": {
       "count": 26,
@@ -1196,10 +1196,10 @@
       "sha256": "091e4128ec2298a827228316ab4f35e9a84a0a5868869c5232ffb8b967e5aac1"
     },
     "main/groups=all": {
-      "count": 37,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive",
-      "bytes": 18026,
-      "sha256": "950102792c61003fbe5cf7125ab5bf321c7e6d417e5b8a0beb26f7e07512d0de"
+      "count": 30,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,manage_knowledge,read_findings,read_archive",
+      "bytes": 15305,
+      "sha256": "0bc065287e45ff0add1a5e00da1be49150c0165dec36f507818b919d91f7a694"
     },
     "main/objective": {
       "count": 25,
@@ -1232,16 +1232,22 @@
       "sha256": "f2cb3ce533811aba973db45f86214cc188352449480a7ecb1192e2ecce5a54e7"
     },
     "main/everything": {
+      "count": 36,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
+      "bytes": 19113,
+      "sha256": "abba9f25e494546374d2eefa8f3a713f1b24e4e12b01c5a88d22e7ba0dcb3598"
+    },
+    "main/everything,trusted,cdp": {
       "count": 43,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 21834,
-      "sha256": "bb3d2aa116bd410478bea586f32a72b289ef2afb655ccd230a892c227a4de58c"
+      "bytes": 21830,
+      "sha256": "6a0312bd35d95d3a5489ff2b8695409b20357c50789011b1b5e511b698f34337"
     },
     "main/everything,mode=read-only": {
-      "count": 43,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 21834,
-      "sha256": "bb3d2aa116bd410478bea586f32a72b289ef2afb655ccd230a892c227a4de58c"
+      "count": 25,
+      "names": "read_file,list_dir,search_code,run_command,find_files,search_symbols,task_completed,spawn_subagent,file_info,batch_read,file_tree,update_plan,activate_skill,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output",
+      "bytes": 14146,
+      "sha256": "0172fc4e84618125a6040cbce9ad719a629ba077e0a63bb2beb13fd2cc977021"
     },
     "main/delegated=read_file,run_command,enable_tools,mcp,no_such_tool": {
       "count": 3,
@@ -1256,10 +1262,10 @@
       "sha256": "eccc4aff63dc031b79fa6353f59f6a2cbdaf952021187802cde638767dfd0a7f"
     },
     "subagent/everything": {
-      "count": 41,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 19256,
-      "sha256": "a55e960c0ad68d0cac8bfc93c118c45199bb7c47c2ec29b7c3bbb7570edf2104"
+      "count": 34,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,manage_knowledge,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
+      "bytes": 16535,
+      "sha256": "063be4364c150592d539df451619dd90d69cb96836fc6d75d63c039dd7ab469c"
     },
     "subagent/delegated=read_file,search_code,task_completed": {
       "count": 3,
@@ -1268,16 +1274,16 @@
       "sha256": "22bf1c20045b6f14e8d9f6a68f8dc83d53f7f653a65d2f48f41d22ce5cb69732"
     },
     "main/role=researcher,everything": {
-      "count": 9,
-      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,search_web,read_tool_output",
-      "bytes": 4578,
-      "sha256": "a00fae048b817c52b326b8b660ca28916e5ab78457c8a8fefebfeaa766f3c71e"
+      "count": 8,
+      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
+      "bytes": 4123,
+      "sha256": "320b57286c32836ff995e24342148350889b4b4dfb710f9540499541aa5a78ec"
     },
     "subagent/role=researcher,everything": {
-      "count": 9,
-      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,search_web,read_tool_output",
-      "bytes": 4578,
-      "sha256": "a00fae048b817c52b326b8b660ca28916e5ab78457c8a8fefebfeaa766f3c71e"
+      "count": 8,
+      "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
+      "bytes": 4123,
+      "sha256": "320b57286c32836ff995e24342148350889b4b4dfb710f9540499541aa5a78ec"
     },
     "main/role=architect,everything": {
       "count": 7,
@@ -1292,28 +1298,28 @@
       "sha256": "36fbd1984855af537afadc4e5c6c076d9e1bb0b783f5d28fe68d2a029981385a"
     },
     "main/role=implementer,everything": {
-      "count": 37,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 19312,
-      "sha256": "68c06add43241121e47144af62825a53da8c318f0445f22dc6f065d42f8aee09"
+      "count": 34,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
+      "bytes": 17990,
+      "sha256": "11e5aa5b5a1226e575fd1cf3daa4c7ade19340e27b9875e9310886625095bb6a"
     },
     "subagent/role=implementer,everything": {
-      "count": 37,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 19312,
-      "sha256": "68c06add43241121e47144af62825a53da8c318f0445f22dc6f065d42f8aee09"
+      "count": 34,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
+      "bytes": 17990,
+      "sha256": "11e5aa5b5a1226e575fd1cf3daa4c7ade19340e27b9875e9310886625095bb6a"
     },
     "main/role=tester,everything": {
-      "count": 34,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 17605,
-      "sha256": "e154f8d034b70e7de06d67f09246e94eab0d87f964f25e644d767de04bf59e54"
+      "count": 31,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
+      "bytes": 16283,
+      "sha256": "a91b0fbf9e6adec8faaea83fb28549556450e48d3000912499b9d755f6b2049a"
     },
     "subagent/role=tester,everything": {
-      "count": 34,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 17605,
-      "sha256": "e154f8d034b70e7de06d67f09246e94eab0d87f964f25e644d767de04bf59e54"
+      "count": 31,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
+      "bytes": 16283,
+      "sha256": "a91b0fbf9e6adec8faaea83fb28549556450e48d3000912499b9d755f6b2049a"
     },
     "main/role=reviewer,everything": {
       "count": 5,
@@ -1392,17 +1398,17 @@
     "harnessTools": {
       "count": 36,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge",
-      "bytes": 17611,
-      "sha256": "1ff1f280f032f83961ba75f703df1d99ca1532e606f3a9ccbb990625a0d30907"
+      "bytes": 17607,
+      "sha256": "1205335488b1d75d14d1f364748a39fa79e7ccf64c188edabb7c02515de1e8d9"
     },
-    "parserKnownToolNames": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,lsp_hover,lsp_definition,lsp_diagnostics,fetch_web,search_web,cst_symbols,trigram_search,hybrid_search,manage_knowledge,update_requirements,activate_skill,mcp__demo__echo,custom__stamp,mcp__other__tool,custom__other",
+    "parserKnownToolNames": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,browser_navigate,fetch_web,search_web,cst_symbols,trigram_search,hybrid_search,manage_knowledge,update_requirements,activate_skill,mcp__demo__echo,custom__stamp,lsp_hover,lsp_definition,lsp_diagnostics,browser_screenshot,browser_click,browser_type,browser_console_logs,mcp__other__tool,custom__other",
     "parserUnknownToolNames": "enable_tools,read_findings,read_archive,read_objective,read_tool_output,no_such_tool,git_commit,git_stage,checkpoint_restore,nexus_verify,verifier",
-    "parserWriteOrExecToolNames": "write_file,edit_file,run_command,delete_file,patch_file,run_tests,browser_screenshot,lsp_hover,lsp_definition,lsp_diagnostics,manage_knowledge,mcp__demo__echo,custom__stamp,mcp__other__tool,custom__other,git_commit,git_stage,checkpoint_restore",
+    "parserWriteOrExecToolNames": "write_file,edit_file,run_command,delete_file,patch_file,run_tests,manage_knowledge,mcp__demo__echo,custom__stamp,lsp_hover,lsp_definition,lsp_diagnostics,browser_screenshot,mcp__other__tool,custom__other,git_commit,git_stage,checkpoint_restore",
     "serveMcpTools": {
-      "count": 35,
-      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,nexus_verify",
-      "bytes": 15766,
-      "sha256": "511053823799f2e2387aa0bcf42229a9a4a6fb84982cc685a4ec50ea878f30e9"
+      "count": 24,
+      "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,file_info,batch_read,file_tree,patch_file,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,manage_knowledge,nexus_verify",
+      "bytes": 11236,
+      "sha256": "3500cf6ef6b4201007919155395db714afad4e6191d9317109ecc419c696777e"
     },
     "acpToolKinds": {
       "read_file": "read",

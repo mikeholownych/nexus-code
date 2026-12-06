@@ -5,7 +5,7 @@ import { OperationRunner, AgentWorkUnitExecutor, OperationLockedError, Operation
 import { STALE_PAUSE_PREFIX, stampDriver, staleDriver, withDerivedPause } from "./core/driver_identity.js";
 import { TeamOrchestrator } from "./team.js";
 import type { DurableOperationState, OperationEvent, WorkUnit } from "./core/operation.js";
-import { collectOperationUsage, type OperationUsage } from "./core/operation_usage.js";
+import { collectOperationUsage, operationTaskWorkspace, type OperationUsage } from "./core/operation_usage.js";
 import type { ResourceDescriptor } from "./core/resources.js";
 import type { HarnessConfig } from "./types.js";
 
@@ -198,14 +198,9 @@ export class GoalOrchestrator {
     throw new Error(`no active goal can be selected; choose one id from: ${goals.map((goal) => goal.id).join(", ")}`);
   }
 
-  private persistInitialLedger(id: string, objective: string): void {
-    const task = this.store.manager.loadTaskState(id, this.config.workspace);
-    task.objective = createLedger(objective, new Date(this.options.now?.() ?? Date.now()).toISOString());
-    this.store.manager.saveTaskState(task);
-  }
-
   private usage(operation: DurableOperationState): GoalUsage {
-    return collectOperationUsage(operation, (taskId) => this.store.manager.loadTaskState(taskId, this.config.workspace).tokenStats);
+    return collectOperationUsage(operation, (taskId, unitId) =>
+      this.store.manager.loadTokenStats(taskId, operationTaskWorkspace(operation, unitId, this.config.workspace)));
   }
 
   /**
@@ -257,8 +252,7 @@ export class GoalOrchestrator {
     if (!reviewer || !operation.units.some((unit) => unit.id === "verify")) throw new Error("goal workflow is missing its verification or independent review unit");
     // Independent acceptance review must inspect the post-verification candidate, including any test changes.
     reviewer.dependsOn = ["verify"];
-    this.store.save(operation);
-    this.persistInitialLedger(id, text);
+    this.store.save(operation, createLedger(text, new Date(this.options.now?.() ?? Date.now()).toISOString()));
     const result = await driveOperation(operation, {
       store: this.store,
       executor: this.executor,

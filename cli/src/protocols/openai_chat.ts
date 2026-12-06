@@ -22,11 +22,37 @@ export function chatUsage(u: any): UsageReport | undefined {
   return r;
 }
 
+/** OpenAI-compatible chat endpoints expect system instructions at the start of the conversation. */
+function canonicalChatMessages(messages: ChatMessage[]): ChatMessage[] {
+  const systems = messages.filter((message) => message.role === "system");
+  if (systems.length === 0 || (systems.length === 1 && messages[0] === systems[0])) return messages;
+
+  const content: any[] = [];
+  systems.forEach((message, index) => {
+    if (index > 0) content.push({ type: "text", text: "\n\n" });
+    if (typeof message.content === "string") {
+      if (message.content) content.push({ type: "text", text: message.content });
+    } else if (Array.isArray(message.content)) {
+      content.push(...message.content);
+    } else if (message.content != null) {
+      content.push({ type: "text", text: String(message.content) });
+    }
+  });
+  const systemContent = content.every((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string")
+    ? content.map((part) => part.text).join("")
+    : content;
+  const firstSystem = systems[0];
+  return [
+    { ...firstSystem, role: "system", content: systemContent },
+    ...messages.filter((message) => message.role !== "system"),
+  ];
+}
+
 export function buildChatRequest(input: NativeRequestInput): NativeRequest {
   const opts = input.chat ?? { toolChoice: "auto", capOutput: false, usage: "native" };
   const body: Record<string, unknown> = {
     model: input.model,
-    messages: input.messages.map((m) => ({
+    messages: canonicalChatMessages(input.messages).map((m) => ({
       role: m.role,
       content: m.content ?? null,
       ...(m.tool_calls ? { tool_calls: m.tool_calls } : {}),
@@ -107,6 +133,7 @@ export function chatStreamParser(onToken?: (t: string) => void): ChatStreamParse
     line(raw) {
       const trimmed = raw.trim();
       if (!trimmed || trimmed.startsWith(":")) return;
+      if (sawDone) throw new ProviderStreamError("Received stream data after the [DONE] terminal marker", undefined, text, true);
       if (trimmed === "data: [DONE]" || trimmed === "data:[DONE]") {
         sawDone = true;
         return;
@@ -125,6 +152,9 @@ export function chatStreamParser(onToken?: (t: string) => void): ChatStreamParse
       if (chunk && typeof chunk === "object" && chunk.error) {
         const em = typeof chunk.error === "string" ? chunk.error : chunk.error.message || JSON.stringify(chunk.error);
         throw new ChatErrorFrame(em, text, chunk.error, output);
+      }
+      if (finishReason && chunk?.choices?.some((choice: any) => choice?.finish_reason || (choice?.delta && Object.keys(choice.delta).length > 0))) {
+        throw new ProviderStreamError("Received choice data after the finish_reason terminal marker", undefined, text, true);
       }
       if (chunk && typeof chunk === "object") {
         if (chunk.usage) usage = chatUsage(chunk.usage);

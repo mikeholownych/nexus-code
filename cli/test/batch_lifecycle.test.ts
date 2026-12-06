@@ -7,6 +7,7 @@ import { BatchOrchestrator, batchStatus, parseBatchWords, readBatchSpecFile } fr
 import { routeSlash } from "../src/slash/router.js";
 import { findSlash } from "../src/slash/catalog.js";
 import { replReadOnlyAllowed } from "../src/repl.js";
+import { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission } from "../src/core/inference_admission.js";
 import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import { newOperation } from "../src/core/operation.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
@@ -121,6 +122,46 @@ test("batch runs sequentially by default and persists the operation record for s
     assert.equal(fixture.store.load(result.id).status, "COMPLETE");
     assert.equal(runner.results(result.id).status, "COMPLETE");
     assert.equal(batchStatus(result.operation), "COMPLETE");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("batch persists configured operation budgets before executor dispatch", async () => {
+  const fixture = workspaceFixture();
+  fixture.config.operationPolicy = { maxInferenceCalls: 1, maxTotalTokens: 1_000, maxTotalActiveMs: 60_000 };
+  let dispatches = 0;
+  const executor: WorkUnitExecutor = {
+    async run(_unit, _resource, context) {
+      assert.ok(context.operationId);
+      const saved = fixture.store.load(context.operationId);
+      assert.equal(saved.policy.maxInferenceCalls, 1);
+      assert.equal(saved.policy.maxTotalTokens, 1_000);
+      assert.equal(saved.policy.maxTotalActiveMs, 60_000);
+      const admission = beginCurrentInferenceSubmission(10, 10);
+      markCurrentInferenceSubmissionDispatched(admission.lease);
+      dispatches++;
+      settleCurrentInferenceSubmission(admission.lease, "response_received");
+      return { kind: "completed", summary: "bounded fixture request settled", outcome: "NOT_REQUIRED" };
+    },
+  };
+  try {
+    const runner = new BatchOrchestrator(fixture.config, { store: fixture.store, executor, resources: [resource] });
+    const result = await runner.run({
+      id: "budgeted",
+      objective: "Persist limits before batch work begins",
+      units: [{ id: "one", prompt: "one" }],
+    });
+
+    const saved = fixture.store.load(result.id);
+    assert.equal(dispatches, 1);
+    assert.equal(saved.inferenceCalls, 1);
+    assert.equal(saved.tokenReservations, 20);
+    assert.equal(saved.policy.maxInferenceCalls, 1);
+    assert.equal(saved.policy.maxTotalTokens, 1_000);
+    assert.equal(saved.policy.maxTotalActiveMs, 60_000);
+    assert.equal(result.status, "PAUSED");
+    assert.match(saved.pauseReason ?? "", /token budget cannot be enforced because child token usage is unavailable/i);
   } finally {
     fixture.cleanup();
   }

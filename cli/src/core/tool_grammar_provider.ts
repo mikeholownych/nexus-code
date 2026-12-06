@@ -29,7 +29,7 @@ function strictCompatibleParameters(parameters: ToolDefinition["function"]["para
   const properties = Object.fromEntries(Object.entries(parameters.properties).map(([name, property]) => {
     const optional = !(parameters.required ?? []).includes(name);
     if (!optional) return [name, { ...property }];
-    if (!["string", "number", "boolean"].includes(property.type)) {
+    if (typeof property.type !== "string" || !["string", "number", "boolean"].includes(property.type)) {
       throw new TypeError(`vLLM strict mode does not support optional ${property.type} parameter ${name}`);
     }
     return [name, { ...property, type: [property.type, "null"] }];

@@ -55,6 +55,35 @@ export function regressionFreeTesterMatchesVerifiedDependency(
 }
 
 /**
+ * A saved work-unit tool cap requires an explicit durable operation-budget change before the unit is retried. The
+ * denied tool is never replayed; the retry resumes the same objective after its cap and dispatch history are checkpointed.
+ */
+export function toolInvocationBudgetExhaustedResult(
+  unit: Pick<WorkUnit, "title">,
+  turn: TurnResult,
+  operationId?: string,
+): UnitRunResult | undefined {
+  if (turn.execution !== "LIMIT_REACHED" || turn.reason !== "TOOL_INVOCATION_BUDGET_EXHAUSTED") return undefined;
+  const used = turn.continuation?.toolInvocations;
+  const cap = turn.continuation?.maxToolInvocations;
+  const measured = Number.isSafeInteger(used) && Number.isSafeInteger(cap) ? ` (${used}/${cap})` : "";
+  const detail = (turn.detail ?? "the persisted objective tool-dispatch limit was reached").slice(0, 200);
+  return {
+    kind: "failed",
+    cause: "EXECUTION_FAILED",
+    reason: `tool invocation budget exhausted${measured}: ${detail}`.slice(0, 300),
+    question:
+      `${unit.title} reached its saved tool-dispatch limit${measured}; the denied tool was not executed. ` +
+      `To continue safely, first raise the durable per-unit cap with 'nexus operation budget ${operationId ?? "<operation-id>"} --max-tool-invocations-per-unit <n>' where n is greater than ${cap ?? "the saved limit"}, then choose this unit's retry from the operation status. The consumed dispatch count is preserved. ` +
+      `Workspace changes already made remain unverified until the normal verifier passes.`,
+    options: [
+      ...(operationId ? [{ label: "retry this unit after raising the saved cap", action: { kind: "retry" as const } }] : []),
+      { label: "stop the operation", action: { kind: "cancel_operation" } },
+    ],
+  };
+}
+
+/**
  * Longest specialist report carried into a unit result (and so to dependent units): about 1,500 tokens, so several
  * dependencies still fit well inside the smallest specialist ceiling (16,000 tokens) alongside the task itself.
  */
@@ -445,6 +474,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
 
   async run(unit: WorkUnit, resource: ResourceDescriptor, ctx: UnitRunContext): Promise<UnitRunResult> {
     const config = this.configFor(resource, unit, ctx.workspace);
+    if (ctx.maxToolInvocations !== undefined) config.maxToolInvocations = ctx.maxToolInvocations;
     // A diagnostic unit works on a candidate whose verifier fails by definition: any completion verifier (the configured
     // one, or one the agent discovers once it writes a file) would reject its diagnosis, so the agent skips the oracle.
     // The configured command stays in `config` as the reproduction command.
@@ -554,6 +584,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       } else {
         prompt = this.initialPrompt(promptUnit, ctx, promptMessages, review);
       }
+      if (ctx.maxToolInvocations !== undefined) agent.applyOperationToolInvocationCap(ctx.maxToolInvocations);
       ctx.bindAgentTask(agent.getTaskId());
       if (agent.durable && !unit.agentTaskId) {
         try {
@@ -1000,6 +1031,8 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       };
     }
     if (turn.execution === "LIMIT_REACHED") {
+      const toolBudgetResult = toolInvocationBudgetExhaustedResult(unit, turn, ctx.operationId);
+      if (toolBudgetResult) return toolBudgetResult;
       if (turn.reason === "OPERATION_INFERENCE_SUBMISSION_BUDGET_EXHAUSTED") {
         const detail = turn.detail ?? "the operation-wide provider request allowance is exhausted";
         return {

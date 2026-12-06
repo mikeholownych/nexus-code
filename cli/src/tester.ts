@@ -1229,6 +1229,12 @@ function isPythonTestExecutionCandidate(root: string, testFile: string, command:
   const unittest = isPythonUnittestDiscoveryCandidate(root, testFile, command);
   if (unittest !== null) return unittest;
 
+  const explicitUnittestFile = command.match(/\bpython(?:\d+(?:\.\d+)?)?\s+-m\s+unittest\s+(?:"([^"]+\.py)"|'([^']+\.py)'|(\S+\.py))(?:\s|$)/);
+  if (explicitUnittestFile) {
+    const invoked = explicitUnittestFile[1] ?? explicitUnittestFile[2] ?? explicitUnittestFile[3];
+    return path.resolve(root, invoked) === path.resolve(root, testFile);
+  }
+
   const explicitPythonFile = command.match(/\bpython(?:\d+(?:\.\d+)?)?\s+(?!-m\s)(?:"([^"]+\.py)"|'([^']+\.py)'|(\S+\.py))(?:\s|$)/);
   if (explicitPythonFile) {
     const invoked = explicitPythonFile[1] ?? explicitPythonFile[2] ?? explicitPythonFile[3];
@@ -1436,7 +1442,7 @@ function isSafeWorkspaceDirectory(root: string, relative: string): boolean {
 function testReferencesFile(content: string, testFile: string, targetFile: string, root: string): boolean {
   const target = path.resolve(root, targetFile);
   if (target.endsWith(".py") || testFile.endsWith(".py")) {
-    return pythonTestReferencesFile(content, target, root);
+    return pythonTestReferencesFile(content, target, root, testFile);
   }
   const extensions = [".js", ".cjs", ".mjs", ".ts", ".tsx", ".jsx", ".json"];
   for (const specifier of topLevelStaticImports(content)) {
@@ -1882,13 +1888,16 @@ function literalRequireSpecifierAt(source: string, offset: number): string | nul
  * Unknown import layouts remain unbound rather than being inferred from output
  * or basenames.
  */
-function pythonTestReferencesFile(content: string, target: string, root: string): boolean {
+function pythonTestReferencesFile(content: string, target: string, root: string, testFile?: string): boolean {
   const source = stripPythonStringsAndComments(content);
   const moduleMatchesTarget = (name: string): boolean => {
     if (!/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/.test(name)) return false;
     return resolvePythonModulePath(name, root) === target;
   };
 
+  let importsImportlibUtil = false;
+  let importsPath = false;
+  let callsExecModuleAtTopLevel = false;
   for (const rawLine of pythonLogicalLines(source)) {
     // A static line scan cannot prove that an import in a conditional, function,
     // class, or other indented block executes. Count only module-level imports.
@@ -1896,9 +1905,19 @@ function pythonTestReferencesFile(content: string, target: string, root: string)
     const line = rawLine.trim();
     if (!line) continue;
 
+    if (/^import\s+importlib\.util\b/.test(line) || /^from\s+importlib\s+import\s+.*\butil\b/.test(line)) {
+      importsImportlibUtil = true;
+    }
+    if (/^from\s+pathlib\s+import\s+.*\bPath\b/.test(line)) {
+      importsPath = true;
+    }
+    if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.exec_module\s*\(/.test(line)) {
+      callsExecModuleAtTopLevel = true;
+    }
+
     const fromImport = line.match(/^from\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+import\s+(.+)$/);
     if (fromImport) {
-      const [, module, imported] = fromImport;
+      const [, module] = fromImport;
       if (moduleMatchesTarget(module)) return true;
       // `from package import name` can resolve either a submodule or an
       // attribute initialized by package/__init__.py. Without executing Python's
@@ -1911,6 +1930,34 @@ function pythonTestReferencesFile(content: string, target: string, root: string)
     for (const part of directImport[1].split(",")) {
       const name = part.trim().split(/\s+as\s+/i, 1)[0];
       if (moduleMatchesTarget(name)) return true;
+    }
+  }
+
+  // Support top-level `importlib.util.spec_from_file_location(..., Path(__file__).with_name("literal.py"))`
+  // used by Python tests loading hyphenated scripts in the same directory.
+  if (testFile && importsImportlibUtil && importsPath && callsExecModuleAtTopLevel) {
+    const testDir = path.dirname(path.resolve(root, testFile));
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s/.test(line) || line.trim().startsWith("#")) continue;
+      let stmt = line;
+      let balance = (line.match(/\(/g)?.length ?? 0) - (line.match(/\)/g)?.length ?? 0);
+      while (balance > 0 && i + 1 < lines.length) {
+        i++;
+        const next = lines[i];
+        if (!next.trim().startsWith("#")) {
+          stmt += " " + next.trim();
+          balance += (next.match(/\(/g)?.length ?? 0) - (next.match(/\)/g)?.length ?? 0);
+        }
+      }
+      const specMatch = stmt.match(
+        /\bimportlib\.util\.spec_from_file_location\s*\([^,]+,\s*Path\s*\(\s*__file__\s*\)\.with_name\s*\(\s*(?:"([^"\\/]+\.py)"|'([^'\\/]+\.py)')\s*\)\s*\)/,
+      );
+      if (specMatch) {
+        const sibling = specMatch[1] ?? specMatch[2];
+        if (sibling && path.resolve(testDir, sibling) === target) return true;
+      }
     }
   }
   return false;

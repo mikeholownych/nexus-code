@@ -389,9 +389,11 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
   const recordNotes = (messages: any[]): string[] => {
     const out: string[] = [];
     const collect = (text: string) => {
-      if (!text.startsWith(DURABLE)) return;
+      const recordAt = text.indexOf(DURABLE);
+      if (recordAt < 0) return;
       // A request copy carries a one-line untrusted-data label (CX-1) between the header and the record.
-      for (const note of JSON.parse(text.slice(DURABLE.length).replace(/^\[Untrusted data\.[^\n]*\]\n/, "")).notes ?? []) {
+      const record = text.slice(recordAt + DURABLE.length).replace(/^\[Untrusted data\.[^\n]*\]\n/, "");
+      for (const note of JSON.parse(record).notes ?? []) {
         out.push(note);
         if (typeof note === "string" && note.startsWith("Earlier system message: ")) collect(note.slice("Earlier system message: ".length));
       }

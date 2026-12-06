@@ -1,6 +1,10 @@
-use git2::{DiffOptions, Repository, StatusOptions};
+use git2::{DiffOptions, Repository, RepositoryOpenFlags, StatusOptions};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+
+/// Maximum serialized result size for the model-visible diff tool.
+const MAX_MODEL_RESULT_BYTES: usize = 32 * 1024;
+const DIFF_METADATA_RESERVE_BYTES: usize = 256;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct GitStatusResult {
@@ -24,6 +28,40 @@ pub struct GitDiffResult {
     pub staged: bool,
     pub diff: String,
     pub files_changed: usize,
+    pub truncated: bool,
+    pub omitted_bytes: usize,
+}
+
+fn append_bounded_diff_part(
+    part: &str,
+    output: &mut String,
+    encoded_bytes: &mut usize,
+    truncated: &mut bool,
+    omitted_bytes: &mut usize,
+) {
+    if *truncated {
+        *omitted_bytes += part.len();
+        return;
+    }
+    let available = MAX_MODEL_RESULT_BYTES - DIFF_METADATA_RESERVE_BYTES;
+    let mut prefix_end = 0;
+    for (index, ch) in part.char_indices() {
+        let encoded = match ch {
+            '"' | '\\' | '\u{0008}' | '\u{000c}' | '\n' | '\r' | '\t' => 2,
+            ch if ch <= '\u{001f}' => 6,
+            ch => ch.len_utf8(),
+        };
+        if *encoded_bytes + encoded > available {
+            break;
+        }
+        prefix_end = index + ch.len_utf8();
+        *encoded_bytes += encoded;
+    }
+    output.push_str(&part[..prefix_end]);
+    if prefix_end < part.len() {
+        *omitted_bytes += part.len() - prefix_end;
+        *truncated = true;
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -51,13 +89,44 @@ pub struct GitLogResult {
 }
 
 /**
+ * Opens the Git repository strictly at `base_dir` without walking parent directories (Decision #6 / F-09).
+ * Supports both normal repositories (`.git/` directory) and linked Git worktrees (`.git` file) whose
+ * workdir resolves to `base_dir`, while refusing to discover ancestor repositories outside the workspace.
+ */
+fn open_workspace_repo(base_dir: &Path) -> Result<Repository, String> {
+    let canonical_base = std::fs::canonicalize(base_dir)
+        .map_err(|e| format!("Failed to resolve workspace directory: {e}"))?;
+    let empty_ceilings: [&std::ffi::OsStr; 0] = [];
+    let repo = Repository::open_ext(
+        &canonical_base,
+        RepositoryOpenFlags::NO_SEARCH,
+        empty_ceilings,
+    )
+    .map_err(|e| {
+        format!("No git repository at workspace root (parent-directory discovery disabled): {e}")
+    })?;
+    if let Some(workdir) = repo.workdir() {
+        let canonical_workdir = std::fs::canonicalize(workdir)
+            .map_err(|e| format!("Failed to resolve repository workdir: {e}"))?;
+        if canonical_workdir != canonical_base {
+            return Err(format!(
+                "Security Violation: Git repository workdir '{}' escapes workspace boundary '{}'.",
+                canonical_workdir.display(),
+                canonical_base.display()
+            ));
+        }
+    }
+    Ok(repo)
+}
+
+/**
  * Query repository status natively via git2 (Candidate #06)
  */
 pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
-    let repo = Repository::discover(base_dir)
-        .map_err(|e| format!("Failed to discover git repository: {e}"))?;
+    let repo = open_workspace_repo(base_dir)?;
 
-    let head_branch = repo.head()
+    let head_branch = repo
+        .head()
         .ok()
         .and_then(|h| h.shorthand().ok().map(|s| s.to_string()))
         .unwrap_or_else(|| "HEAD (detached)".to_string());
@@ -65,7 +134,8 @@ pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
 
-    let statuses = repo.statuses(Some(&mut opts))
+    let statuses = repo
+        .statuses(Some(&mut opts))
         .map_err(|e| format!("Failed to query git statuses: {e}"))?;
 
     let mut staged = Vec::new();
@@ -102,8 +172,7 @@ pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
  * Generate repository diff natively via git2 (Candidate #06)
  */
 pub fn git_diff(args: GitDiffArgs, base_dir: &Path) -> Result<GitDiffResult, String> {
-    let repo = Repository::discover(base_dir)
-        .map_err(|e| format!("Failed to discover git repository: {e}"))?;
+    let repo = open_workspace_repo(base_dir)?;
 
     let mut diff_opts = DiffOptions::new();
     if let Some(ref filter) = args.path_filter {
@@ -115,33 +184,50 @@ pub fn git_diff(args: GitDiffArgs, base_dir: &Path) -> Result<GitDiffResult, Str
         repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut diff_opts))
     } else {
         repo.diff_index_to_workdir(None, Some(&mut diff_opts))
-    }.map_err(|e| format!("Failed to compute git diff: {e}"))?;
+    }
+    .map_err(|e| format!("Failed to compute git diff: {e}"))?;
 
     let mut diff_text = String::new();
     let mut files_changed = 0;
+    let mut diff_json_bytes = 2;
+    let mut truncated = false;
+    let mut omitted_bytes = 0;
 
     let _ = diff.print(git2::DiffFormat::Patch, |_delta, _hunk, line| {
         let origin = line.origin();
-        match origin {
-            '+' | '-' | ' ' => {
-                diff_text.push(origin);
-                diff_text.push_str(&String::from_utf8_lossy(line.content()));
-            }
-            'F' => {
-                files_changed += 1;
-                diff_text.push_str(&String::from_utf8_lossy(line.content()));
-            }
-            _ => {
-                diff_text.push_str(&String::from_utf8_lossy(line.content()));
-            }
+        if matches!(origin, '+' | '-' | ' ') {
+            append_bounded_diff_part(
+                &origin.to_string(),
+                &mut diff_text,
+                &mut diff_json_bytes,
+                &mut truncated,
+                &mut omitted_bytes,
+            );
         }
+        if origin == 'F' {
+            files_changed += 1;
+        }
+        let content = String::from_utf8_lossy(line.content());
+        append_bounded_diff_part(
+            content.as_ref(),
+            &mut diff_text,
+            &mut diff_json_bytes,
+            &mut truncated,
+            &mut omitted_bytes,
+        );
         true
     });
+
+    if truncated {
+        diff_text.push_str(&format!("\n[TRUNCATED: {omitted_bytes} bytes omitted; use a path filter or inspect smaller changes]\n"));
+    }
 
     Ok(GitDiffResult {
         staged: args.staged,
         diff: diff_text,
         files_changed,
+        truncated,
+        omitted_bytes,
     })
 }
 
@@ -149,12 +235,14 @@ pub fn git_diff(args: GitDiffArgs, base_dir: &Path) -> Result<GitDiffResult, Str
  * Retrieve commit history log natively via git2 (Candidate #06)
  */
 pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String> {
-    let repo = Repository::discover(base_dir)
-        .map_err(|e| format!("Failed to discover git repository: {e}"))?;
+    let repo = open_workspace_repo(base_dir)?;
 
-    let mut revwalk = repo.revwalk()
+    let mut revwalk = repo
+        .revwalk()
         .map_err(|e| format!("Failed to initialize git revwalk: {e}"))?;
-    revwalk.push_head().map_err(|e| format!("Failed to push HEAD: {e}"))?;
+    revwalk
+        .push_head()
+        .map_err(|e| format!("Failed to push HEAD: {e}"))?;
 
     let mut commits = Vec::new();
     for id in revwalk.take(args.max_commits).flatten() {
@@ -179,6 +267,7 @@ pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn test_git_status_and_log() {
@@ -189,5 +278,99 @@ mod tests {
         if let Ok(log) = git_log(GitLogArgs { max_commits: 5 }, repo_path) {
             assert!(log.total_returned <= 5);
         }
+    }
+
+    #[test]
+    fn large_diff_is_bounded_and_marks_omitted_bytes() {
+        let repo_path = std::env::temp_dir().join(format!(
+            "test_git_diff_bounded_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&repo_path).unwrap();
+        let repo = Repository::init(&repo_path).unwrap();
+        let file_path = repo_path.join("large.txt");
+        fs::write(&file_path, "initial\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("large.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature = repo
+            .signature()
+            .unwrap_or_else(|_| git2::Signature::now("Test", "test@example.invalid").unwrap());
+        repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
+            .unwrap();
+        fs::write(
+            &file_path,
+            format!("{}\n", "x".repeat(MAX_MODEL_RESULT_BYTES * 4)),
+        )
+        .unwrap();
+
+        let result = git_diff(
+            GitDiffArgs {
+                staged: false,
+                path_filter: None,
+            },
+            &repo_path,
+        )
+        .unwrap();
+        assert!(result.truncated);
+        assert!(result.omitted_bytes > 0);
+        assert!(result.diff.contains("[TRUNCATED:"));
+        assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_MODEL_RESULT_BYTES);
+
+        drop(tree);
+        drop(repo);
+        fs::remove_dir_all(repo_path).unwrap();
+    }
+
+    #[test]
+    fn git_discovery_does_not_escape_workspace_to_parent_repo() {
+        let parent_repo = std::env::temp_dir().join(format!(
+            "test_git_parent_boundary_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nested_workspace = parent_repo.join("isolated-subdir");
+        fs::create_dir_all(&nested_workspace).unwrap();
+        let repo = Repository::init(&parent_repo).unwrap();
+        fs::write(parent_repo.join("secret.txt"), "parent-secret\n").unwrap();
+
+        // At parent repo root, git_status succeeds.
+        assert!(git_status(&parent_repo).is_ok());
+
+        // Inside a non-git subdirectory, git_status / git_diff / git_log must NOT discover the parent repo.
+        let status_err = git_status(&nested_workspace).unwrap_err();
+        assert!(
+            status_err.contains("parent-directory discovery disabled"),
+            "unexpected status error: {status_err}"
+        );
+        let diff_err = git_diff(
+            GitDiffArgs {
+                staged: false,
+                path_filter: None,
+            },
+            &nested_workspace,
+        )
+        .unwrap_err();
+        assert!(
+            diff_err.contains("parent-directory discovery disabled"),
+            "unexpected diff error: {diff_err}"
+        );
+        let log_err = git_log(GitLogArgs { max_commits: 5 }, &nested_workspace).unwrap_err();
+        assert!(
+            log_err.contains("parent-directory discovery disabled"),
+            "unexpected log error: {log_err}"
+        );
+
+        drop(repo);
+        fs::remove_dir_all(parent_repo).unwrap();
     }
 }

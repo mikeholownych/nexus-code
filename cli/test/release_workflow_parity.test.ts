@@ -214,6 +214,6 @@ test("npm publication is manual and accepts stable tags only", () => {
 
 test("the npm package exposes the documented nexus command and preserves the harness alias", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, "cli/package.json"), "utf8"));
-  assert.equal(manifest.bin.nexus, "./dist/index.js");
-  assert.equal(manifest.bin.harness, "./dist/index.js");
+  assert.equal(manifest.bin.nexus, "./bin/nexus.js");
+  assert.equal(manifest.bin.harness, "./bin/nexus.js");
 });

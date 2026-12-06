@@ -6,19 +6,19 @@ export const browserNavigateCapability: CanonicalCapability = {
   "category": "browser",
   "mutating": false,
   "effect": "egress",
-  "sideEffectContract": "Navigate simulated browser to URL",
+  "sideEffectContract": "Navigate to an HTTP/HTTPS URL with SSRF, redirect, and size controls",
   "backend": "ts_native",
   "toolDefinition": {
     "type": "function",
     "function": {
       "name": "browser_navigate",
-      "description": "Navigate the headless browser to a local development server URL (e.g. http://localhost:3000), web page, or HTML file for runtime verification.",
+      "description": "Fetch and inspect an HTTP/HTTPS web page with SSRF, redirect, domain-policy, and response-size enforcement. Local file:// paths and private networks are rejected.",
       "parameters": {
         "type": "object",
         "properties": {
           "url": {
             "type": "string",
-            "description": "The complete HTTP/HTTPS URL or local HTML file path to load."
+            "description": "The complete HTTP/HTTPS URL to load."
           }
         },
         "required": [
@@ -36,7 +36,7 @@ export const browserScreenshotCapability: CanonicalCapability = {
   "mutating": true,
   "effect": "write_workspace",
   "changesWorkspace": true,
-  "sideEffectContract": "Capture and persist simulated browser viewport screenshot in the workspace",
+  "sideEffectContract": "Capture and persist live CDP browser viewport screenshot in the workspace",
   "backend": "ts_native",
   "toolDefinition": {
     "type": "function",
@@ -62,7 +62,7 @@ export const browserClickCapability: CanonicalCapability = {
   "category": "browser",
   "mutating": true,
   "effect": "egress",
-  "sideEffectContract": "Simulate mouse click on DOM selector element",
+  "sideEffectContract": "Click a DOM element in an active CDP browser session",
   "backend": "ts_native",
   "toolDefinition": {
     "type": "function",
@@ -92,7 +92,7 @@ export const browserTypeCapability: CanonicalCapability = {
   "mutating": true,
   "effect": "egress",
   "changesWorkspace": false,
-  "sideEffectContract": "Simulate keyboard text typing into DOM selector element",
+  "sideEffectContract": "Type text into a DOM element in an active CDP browser session",
   "backend": "ts_native",
   "toolDefinition": {
     "type": "function",
@@ -126,7 +126,7 @@ export const browserConsoleLogsCapability: CanonicalCapability = {
   "category": "browser",
   "mutating": false,
   "effect": "egress",
-  "sideEffectContract": "Retrieve captured simulated browser console log messages",
+  "sideEffectContract": "Retrieve captured CDP browser console log messages",
   "backend": "ts_native",
   "toolDefinition": {
     "type": "function",

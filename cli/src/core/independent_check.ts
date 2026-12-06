@@ -148,11 +148,65 @@ export interface WorkspaceTestSnapshot {
 }
 
 /**
+ * Extract the explicit target `.py` path from an unambiguous single-file Python test command
+ * (`python3 <file.py>` or `python3 -m unittest <file.py>` with only benign verbosity/buffering flags).
+ * Shell chaining, inline `-c`, discovery modes, and unrecognized flags return null and fail closed.
+ */
+export function extractExplicitPythonTestTarget(command?: string): string | null {
+  if (!command) return null;
+  const trimmed = command.trim();
+  if (!trimmed || /[;&|`$<>]/.test(trimmed) || isInlineProgramVerifier(trimmed)) return null;
+  const unittestMatch = trimmed.match(
+    /^python(?:\d+(?:\.\d+)?)?\s+-m\s+unittest\s+(?:"([^"]+\.py)"|'([^']+\.py)'|([^\s-][^\s]*\.py))(?:\s+(?:-[vfbq]|--verbose|--failfast|--buffer|--quiet))*\s*$/,
+  );
+  if (unittestMatch) {
+    const target = unittestMatch[1] ?? unittestMatch[2] ?? unittestMatch[3];
+    return target && target !== "discover" ? target : null;
+  }
+  const directMatch = trimmed.match(
+    /^python(?:\d+(?:\.\d+)?)?\s+(?:"([^"]+\.py)"|'([^']+\.py)'|([^\s-][^\s]*\.py))(?:\s+(?:-[vfbq]|--verbose|--failfast|--buffer|--quiet))*\s*$/,
+  );
+  if (directMatch) {
+    return directMatch[1] ?? directMatch[2] ?? directMatch[3] ?? null;
+  }
+  return null;
+}
+
+/**
  * Read the discoverable test files as raw bytes. Discovery that cannot cover the workspace, an oversized file and an
  * unreadable file all fail closed with a named reason: callers deciding VERIFIED must not treat a subset as the oracle.
+ * When `verifierCommand` targets an explicit single-file Python test script, snapshot that exact verified file so large
+ * monorepos with unrelated deep fixtures can still bind the explicit test oracle without weakening anti-tamper checks.
  */
-export function readWorkspaceTestSnapshot(workspace: string, limit?: number): WorkspaceTestSnapshot {
+export function readWorkspaceTestSnapshot(
+  workspace: string,
+  limit?: number,
+  verifierCommand?: string,
+): WorkspaceTestSnapshot {
   const root = path.resolve(workspace);
+  const explicitPythonTarget = extractExplicitPythonTestTarget(verifierCommand);
+  if (explicitPythonTarget) {
+    const absolute = path.resolve(root, explicitPythonTarget);
+    if (!absolute.startsWith(`${root}${path.sep}`)) {
+      return { files: null, problem: "the explicit verifier test file leaves the workspace" };
+    }
+    try {
+      const linkStat = fs.lstatSync(absolute);
+      const real = fs.realpathSync(absolute);
+      if (linkStat.isSymbolicLink() || !real.startsWith(`${root}${path.sep}`)) {
+        return { files: null, problem: "the explicit verifier test file is a symlink or leaves the workspace" };
+      }
+      const stat = fs.statSync(absolute);
+      if (!stat.isFile() || stat.size > MAX_TEST_BYTES) {
+        return { files: null, problem: "the explicit verifier test file is not a regular file or exceeds the snapshot limit" };
+      }
+      const files = new Map<string, Buffer>();
+      files.set(path.relative(root, absolute), fs.readFileSync(absolute));
+      return { files };
+    } catch {
+      return { files: null, problem: "the explicit verifier test file could not be read to compute a digest" };
+    }
+  }
   const discovery = discoverWorkspaceTestFiles(root, limit);
   if (!discovery.complete) return { files: null, problem: "workspace test files could not be completely discovered, so the test oracle boundary is unknown" };
   const files = new Map<string, Buffer>();
@@ -167,8 +221,12 @@ export function readWorkspaceTestSnapshot(workspace: string, limit?: number): Wo
   return { files };
 }
 
-export function snapshotTests(workspace: string, limit?: number): Map<string, string> | null {
-  const snapshot = readWorkspaceTestSnapshot(workspace, limit);
+export function snapshotTests(
+  workspace: string,
+  limit?: number,
+  verifierCommand?: string,
+): Map<string, string> | null {
+  const snapshot = readWorkspaceTestSnapshot(workspace, limit, verifierCommand);
   if (!snapshot.files) return null;
   const tests = new Map<string, string>();
   for (const [file, bytes] of snapshot.files) tests.set(file, bytes.toString("utf8"));
@@ -461,6 +519,61 @@ export function snapshotVerifierDefinition(
     return true;
   };
 
+  const explicitPythonTest = extractExplicitPythonTestTarget(command);
+  if (explicitPythonTest) {
+    const relative = (
+      path.isAbsolute(explicitPythonTest)
+        ? path.relative(root, explicitPythonTest)
+        : explicitPythonTest
+    ).replace(/\\/g, "/");
+    if (!add(relative)) return null;
+    const targetAbsolute = path.resolve(root, relative);
+    const targetDir = path.dirname(targetAbsolute);
+    // Bind or absence-track Python import-hijack points along the script's search path up to workspace root
+    // so a candidate cannot shadow stdlib `unittest` or inject `sitecustomize`/`usercustomize`/`__init__`.
+    for (let current = targetDir; current === root || current.startsWith(`${root}${path.sep}`); current = path.dirname(current)) {
+      const guards = current === root
+        ? ["sitecustomize.py", "usercustomize.py", "unittest.py"]
+        : ["sitecustomize.py", "usercustomize.py", "unittest.py", "__init__.py"];
+      for (const guardName of guards) {
+        const guardAbs = path.join(current, guardName);
+        const guardRel = path.relative(root, guardAbs).replace(/\\/g, "/");
+        if (trustedSet.has(guardRel)) continue;
+        if (fs.existsSync(guardAbs)) {
+          if (!add(guardRel)) return null;
+        } else {
+          absentPaths.add(guardRel);
+        }
+      }
+      if (current === root) break;
+    }
+    // Bind local non-deliverable files referenced by the explicit Python test script (e.g. fixtures/labels).
+    const pending: string[] = [];
+    const testText = fs.readFileSync(targetAbsolute, "utf8");
+    if (!scanReferences(testText, targetDir, pending)) return null;
+    if (targetDir !== root && !scanReferences(testText, root, pending)) return null;
+    const visited = new Set<string>([targetAbsolute]);
+    while (pending.length) {
+      const file = pending.pop()!;
+      if (visited.has(file)) continue;
+      visited.add(file);
+      const refRel = path.relative(root, file).replace(/\\/g, "/");
+      if (trustedSet.has(refRel)) continue;
+      if (visited.size > 128) { note("it references more than 128 files"); return null; }
+      if (!add(refRel)) return null;
+      const contents = fs.readFileSync(file, "utf8");
+      if (!scanReferences(contents, path.dirname(file), pending)) return null;
+    }
+    const snapshot = new Map<string, string>();
+    for (const rel of files) {
+      snapshot.set(rel, fs.readFileSync(path.join(root, rel), "utf8"));
+    }
+    for (const rel of absentPaths) {
+      snapshot.set("\0must-remain-absent:" + rel, "");
+    }
+    return snapshot;
+  }
+
   if (/^npm(?:\s|$)/.test(command)) {
     const prefix = command.match(/--(?:prefix|dir)(?:=|\s+)([^\s]+)/)?.[1];
     if (!addNpmDefinition(prefix)) return null;
@@ -742,8 +855,9 @@ export function npmDependencyBoundaryChangedSince(
 export function testsChangedSince(
   workspace: string,
   baseline: Map<string, string>,
+  verifierCommand?: string,
 ): boolean {
-  const now = snapshotTests(workspace);
+  const now = snapshotTests(workspace, undefined, verifierCommand);
   if (!now || now.size !== baseline.size) return true;
   for (const [file, content] of now)
     if (baseline.get(file) !== content) return true;
