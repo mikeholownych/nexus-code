@@ -106,6 +106,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
     return true;
   }
   if (name === "diff") return !/^revert(?:\s|$)/.test(value);
+  if (name === "review") return true;
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
@@ -427,6 +428,7 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/step"))}               Advance unresolved objective by one model/tool cycle`);
     console.log(`  ${pc.bold(pc.yellow("/mode [auto|review]"))} Toggle autonomous execution vs human review approval`);
     console.log(`  ${pc.bold(pc.yellow("/diff [scope|review|revert]"))} Show session/working diff, mark reviewed, or revert session edits`);
+    console.log(`  ${pc.bold(pc.yellow("/review [scope|status|show|mark]"))} Run or inspect a bounded, read-only independent engineering review`);
     console.log(`  ${pc.bold(pc.yellow("/stage [reset]"))}       Inspect and stage individual diff hunks`);
     console.log(`  ${pc.bold(pc.yellow("/worktree [status|discard|list|path|switch|remove|copy-ignored|prune|merge [<target>]]"))} Manage isolated ephemeral and named git worktrees (a bare merge is the speculative one)`);
     console.log(`  ${pc.bold(pc.yellow("/tdd <issue>"))}         [experimental] Execute strict RED-GREEN-REFACTOR TDD cycle`);
@@ -715,7 +717,7 @@ export class InteractiveRepl {
       completer: (line: string) => {
         const completions = [
           "/help", "/status", "/doctor", "/clear", "/reset", "/compact", "/mode",
-          "/diff", "/git", "/commit", "/sessions", "/save", "/resume", "/fork", "/skills",
+          "/diff", "/review", "/git", "/commit", "/sessions", "/save", "/resume", "/fork", "/skills",
           "/skill", "/mcp", "/plugins", "/plan", "/checkpoint",
           "/checkpoints", "/undo", "/audit", "/export", "/tokens", "/init",
           "/onboard", "/test",
@@ -966,7 +968,7 @@ export class InteractiveRepl {
               console.error(pc.red(formatReplStepError(err)));
             }
             continue;
-          } else if (cmd === "context") {
+          } else if (cmd === "context" || cmd === "review") {
             const host = { app: this.app, sessionId: () => this.currentSessionId } as unknown as SlashHost;
             const outcome = await routeSlash(host, cmd, arg, new AbortController().signal);
             if (outcome.kind === "reply") console.log(`${outcome.success ? "" : pc.yellow("✖ ")}${outcome.output}\n`);

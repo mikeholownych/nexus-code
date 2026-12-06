@@ -41,13 +41,25 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
     onConfirm?: ConfirmHandler): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
   const toolName = call.function.name;
   const { args: parsedArgs, structurallyRepaired } = parseToolArguments(call);
+  const captureDenied = (outcome: { receipt: ExecutionReceipt; shouldExit: boolean }) => {
+    if (this.isolatedReviewer && outcome.receipt?.status === "DENIED") {
+      const existing = this.deniedToolReceipts || [];
+      if (!existing.includes(outcome.receipt)) {
+        this.deniedToolReceipts = [...existing, outcome.receipt].slice(-64);
+      }
+    }
+    return outcome;
+  };
   const admitted = admitToolCall.call(this, call, currentStep, actor, toolName, parsedArgs, structurallyRepaired);
-  if ("receipt" in admitted) return admitted;
+  if ("receipt" in admitted) return captureDenied(admitted);
   let args = admitted.args;
 
   const skillAttr = () => this.skillActivations?.attribution?.() ?? {};
   const recordReceipt = (receipt: ExecutionReceipt) => {
     this.lastToolReceipts = [...(this.lastToolReceipts || []), receipt].slice(-32);
+    if (this.isolatedReviewer && receipt.status === "DENIED") {
+      this.deniedToolReceipts = [...(this.deniedToolReceipts || []), receipt].slice(-64);
+    }
     return receipt;
   };
 
@@ -61,7 +73,7 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
     call, currentStep, actor, onConfirm, toolName, args, dispatch, subject, skillAttr, recordReceipt,
   });
   const approval = await resolveApproval(this, decision, call, actor, toolName, args, recordReceipt);
-  if ("receipt" in approval) return approval;
+  if ("receipt" in approval) return captureDenied(approval);
   const state = approval.run;
   const { verificationAuthority, reissuesInterrupted } = state;
   const execution = await executeToolCall(this, {
@@ -77,6 +89,6 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
     skillAttr: state.skillAttr,
     recordReceipt: state.recordReceipt,
   });
-  return afterToolCall(this, execution);
+  return captureDenied(await afterToolCall(this, execution));
 }
 

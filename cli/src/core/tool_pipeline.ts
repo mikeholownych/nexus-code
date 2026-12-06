@@ -88,6 +88,33 @@ export function parseToolArguments(call: ToolCall): { args: any; structurallyRep
   return { args, structurallyRepaired };
 }
 
+function recordIsolatedAdmissionDenial(
+  agent: any,
+  currentStep: number,
+  callId: string,
+  toolName: string,
+  receipt: ExecutionReceipt,
+): void {
+  if (!agent.isolatedReviewer || receipt.status !== "DENIED") return;
+  agent.deniedToolReceipts = [...(agent.deniedToolReceipts || []), receipt].slice(-64);
+  const reason = receipt.denialReason || "POLICY_DENIED";
+  agent.flightRecorder?.recordToolResult(currentStep, callId, toolName, false, receipt.error || "Tool denied", 0, reason);
+  logAudit({
+    workspace: agent.config.workspace,
+    tool: toolName,
+    args: { surface: "isolated-reviewer", status: "DENIED", denialReason: reason, readOnly: agent.isReadOnly() },
+    success: false,
+    durationMs: 0,
+    error: receipt.error,
+  });
+}
+
+function shouldDeferRoleCheckToReadOnly(agent: any, toolName: string): boolean {
+  if (!agent.isReadOnly() || !isWriteOrExecTool(toolName) || toolName === "run_command") return false;
+  const capForRole = agent.capabilityRegistry.getByToolName(toolName);
+  return !capForRole || !isCapabilityPermittedInReadOnly(capForRole, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).permitted;
+}
+
 /** Argument normalization and the pre-approval admission checks, in their original order. */
 export function admitToolCall(
   this: any,
@@ -126,6 +153,7 @@ export function admitToolCall(
   const skillAttr = () => this.skillActivations?.attribution?.() ?? {};
   const recordReceipt = (receipt: ExecutionReceipt) => {
     this.lastToolReceipts = [...(this.lastToolReceipts || []), receipt].slice(-32);
+    recordIsolatedAdmissionDenial(this, currentStep, call.id, toolName, receipt);
     return receipt;
   };
 
@@ -157,11 +185,12 @@ export function admitToolCall(
   }
 
   // A restricted role is refused any tool outside its allow-list, whatever the model was told or claims. A write or
-  // exec call in read-only mode is left to the read-only check, which refuses it with its own reason.
+  // exec call in read-only mode is left to the read-only check ONLY when read-only unconditionally denies it;
+  // `run_command` is never exempted because read-only mode allows `isSafeReadOnlyCommand` under `AuthorityAdmissionEngine`.
   const roleAllowed = roleToolAllowList(this.role);
   const roleDenied = roleToolDenyList(this.role);
   const denyListed = Boolean(roleDenied?.has(toolName));
-  if (denyListed || (roleAllowed && !roleAllowed.has(toolName) && !(this.isReadOnly() && isWriteOrExecTool(toolName)))) {
+  if (denyListed || (roleAllowed && !roleAllowed.has(toolName) && !shouldDeferRoleCheckToReadOnly(this, toolName))) {
     return {
       receipt: recordReceipt({
         invocationId: call.id,
@@ -179,6 +208,7 @@ export function admitToolCall(
         durationMs: 0,
         candidateMutated: false,
         status: "DENIED",
+        ...(this.isolatedReviewer ? { denialReason: denyListed ? "ROLE_DENY_LIST" : "ROLE_TOOL_DENIED" } : {}),
         timestamp: new Date().toISOString(),
         simulated: Boolean(this.config.dryRun),
         ...skillAttr(),

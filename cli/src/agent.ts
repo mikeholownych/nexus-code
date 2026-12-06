@@ -57,13 +57,19 @@ import { KnowledgeGraph } from "./knowledge.js";
 import { DurableStateManager, DurableTaskState, TaskRecoveryOptions, TaskRecoveryResult } from "./core/state.js";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { WorkspacePath } from "./core/workspace_path.js";
-import { withDurableSync, type ArchiveRead } from "./core/durable_file.js";
+import { withDurableSync, writePrivateFile, type ArchiveRead } from "./core/durable_file.js";
 import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
-import { SessionDiffTracker, type ReviewRequirementItem, type ReviewValidationSummary } from "./core/session_diff.js";
+import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
+import {
+  EngineeringReviewStore,
+  runIndependentEngineeringReview,
+  type EngineeringReviewReport,
+  type ReviewEndpointIdentity,
+} from "./core/engineering_review.js";
 import type { FileChange, FileSnapshot } from "./file_diff.js";
 import { snapshotModel } from "./core/models_snapshot.js";
 import { ProviderRecoveryController, RecoveryCancelled, RecoveryClock, RecoveryHooks, RecoveryPolicy, realRecoveryClock, recoveryPolicyFromEnv, startupProblemWarning, startupEndpointProblems, type StartupEndpointProblem } from "./core/provider_recovery.js";
@@ -122,6 +128,12 @@ export class AutonomousAgent {
   private delegatedChildrenStarted = 0;
   private delegatedBudget?: { maxInferenceSteps: number; steps: number };
   private runningAsSubagent = false;
+  private readonly isolatedSystemPrompt?: string;
+  private readonly disableExtensions: boolean;
+  private readonly isolatedReviewer: boolean;
+  private deniedToolReceipts: ExecutionReceipt[] = [];
+  private sessionsDirOverride?: string;
+  private engineeringReviewStore?: EngineeringReviewStore;
   private skillManager: SkillManager;
   /** Governed skill activations for the current agent (WP-GS-01); public for tests and evidence. */
   public skillActivations = new SkillActivationRegistry();
@@ -419,8 +431,8 @@ export class AutonomousAgent {
   constructor(
     config: HarnessConfig,
     depth: number = 0,
-    inheritedWorktreeScopeOrOptions?: { workspace: string; requireSandbox: true } | { durable?: boolean; role?: AgentRole; unitId?: string; delegatedToolAllowList?: readonly string[]; delegatedAuthorityGrants?: AuthorityGrant[]; delegatedBudget?: { maxInferenceSteps: number; steps: number } },
-    options?: { durable?: boolean; role?: AgentRole; unitId?: string; delegatedToolAllowList?: readonly string[]; delegatedAuthorityGrants?: AuthorityGrant[]; delegatedBudget?: { maxInferenceSteps: number; steps: number } },
+    inheritedWorktreeScopeOrOptions?: { workspace: string; requireSandbox: true } | { durable?: boolean; role?: AgentRole; unitId?: string; delegatedToolAllowList?: readonly string[]; delegatedAuthorityGrants?: AuthorityGrant[]; delegatedBudget?: { maxInferenceSteps: number; steps: number }; isolatedSystemPrompt?: string; disableExtensions?: boolean; isolatedReviewer?: boolean },
+    options?: { durable?: boolean; role?: AgentRole; unitId?: string; delegatedToolAllowList?: readonly string[]; delegatedAuthorityGrants?: AuthorityGrant[]; delegatedBudget?: { maxInferenceSteps: number; steps: number }; isolatedSystemPrompt?: string; disableExtensions?: boolean; isolatedReviewer?: boolean },
   ) {
     canonicalDurableProvenance.set(this, new WeakMap());
     assertValidContinuationBudget(config.continuation);
@@ -442,6 +454,9 @@ export class AutonomousAgent {
     let delegatedToolsOption: readonly string[] | undefined;
     let delegatedGrantsOption: AuthorityGrant[] | undefined;
     let delegatedBudgetOption: { maxInferenceSteps: number; steps: number } | undefined;
+    let isolatedSystemPromptOption: string | undefined;
+    let disableExtensionsOption: boolean | undefined;
+    let isolatedReviewerOption: boolean | undefined;
 
     if (inheritedWorktreeScopeOrOptions) {
       if ("workspace" in inheritedWorktreeScopeOrOptions) {
@@ -452,13 +467,20 @@ export class AutonomousAgent {
         delegatedToolsOption = options?.delegatedToolAllowList;
         delegatedGrantsOption = options?.delegatedAuthorityGrants;
         delegatedBudgetOption = options?.delegatedBudget;
+        isolatedSystemPromptOption = options?.isolatedSystemPrompt;
+        disableExtensionsOption = options?.disableExtensions;
+        isolatedReviewerOption = options?.isolatedReviewer;
       } else {
-        durableOption = (inheritedWorktreeScopeOrOptions as { durable?: boolean }).durable;
-        roleOption = (inheritedWorktreeScopeOrOptions as { role?: AgentRole }).role;
-        unitIdOption = (inheritedWorktreeScopeOrOptions as { unitId?: string }).unitId;
-        delegatedToolsOption = (inheritedWorktreeScopeOrOptions as { delegatedToolAllowList?: readonly string[] }).delegatedToolAllowList;
-        delegatedGrantsOption = (inheritedWorktreeScopeOrOptions as { delegatedAuthorityGrants?: AuthorityGrant[] }).delegatedAuthorityGrants;
-        delegatedBudgetOption = (inheritedWorktreeScopeOrOptions as { delegatedBudget?: { maxInferenceSteps: number; steps: number } }).delegatedBudget;
+        const opt = inheritedWorktreeScopeOrOptions as { durable?: boolean; role?: AgentRole; unitId?: string; delegatedToolAllowList?: readonly string[]; delegatedAuthorityGrants?: AuthorityGrant[]; delegatedBudget?: { maxInferenceSteps: number; steps: number }; isolatedSystemPrompt?: string; disableExtensions?: boolean; isolatedReviewer?: boolean };
+        durableOption = opt.durable;
+        roleOption = opt.role;
+        unitIdOption = opt.unitId;
+        delegatedToolsOption = opt.delegatedToolAllowList;
+        delegatedGrantsOption = opt.delegatedAuthorityGrants;
+        delegatedBudgetOption = opt.delegatedBudget;
+        isolatedSystemPromptOption = opt.isolatedSystemPrompt;
+        disableExtensionsOption = opt.disableExtensions;
+        isolatedReviewerOption = opt.isolatedReviewer;
       }
     } else if (options) {
       durableOption = options.durable;
@@ -467,6 +489,9 @@ export class AutonomousAgent {
       delegatedToolsOption = options.delegatedToolAllowList;
       delegatedGrantsOption = options.delegatedAuthorityGrants;
       delegatedBudgetOption = options.delegatedBudget;
+      isolatedSystemPromptOption = options.isolatedSystemPrompt;
+      disableExtensionsOption = options.disableExtensions;
+      isolatedReviewerOption = options.isolatedReviewer;
     }
     this.durable = durableOption !== undefined ? durableOption : depth === 0;
     this.role = roleOption ?? config.role;
@@ -474,10 +499,13 @@ export class AutonomousAgent {
     this.delegatedToolAllowList = delegatedToolsOption ? new Set(delegatedToolsOption) : undefined;
     this.delegatedAuthorityGrants = delegatedGrantsOption ? [...delegatedGrantsOption] : undefined;
     this.delegatedBudget = delegatedBudgetOption;
+    this.isolatedSystemPrompt = isolatedSystemPromptOption;
+    this.isolatedReviewer = Boolean(isolatedReviewerOption);
+    this.disableExtensions = Boolean(disableExtensionsOption || this.isolatedReviewer);
 
-    if (this.role && isReadOnlyRole(this.role)) {
-      this.config.readOnly = true;
-      this.config.approvalMode = "read-only";
+    if ((this.role && isReadOnlyRole(this.role)) || this.isolatedReviewer) {
+      this.config = { ...this.config, readOnly: true, approvalMode: "read-only", fullAccess: false };
+      config = this.config;
     }
     this.configuredFullAccess = Boolean(this.config.fullAccess);
     const initialReadOnly = this.isReadOnly();
@@ -866,6 +894,9 @@ export class AutonomousAgent {
   }
 
   public setApprovalMode(mode: ApprovalMode): void {
+    if (this.isolatedReviewer && mode !== "read-only") {
+      return;
+    }
     // GV-1: a mode that managed policy disables is not entered at runtime (`/mode auto`, an "always" answer). The mode
     // stays as it is and the operator is told which policy decided; the call being approved is not affected.
     const clamp = clampRuntimeApprovalMode(this.bridge?.getSecurityManager().getEffectivePolicy() ?? managedPolicy(), this.config.approvalMode ?? "review", mode, "A request for approval mode 'auto'");
@@ -948,7 +979,7 @@ export class AutonomousAgent {
     }
   }
 
-  private isReadOnly(): boolean {
+  public isReadOnly(): boolean {
     // An explicit launch is authoritative; a mode-selected read-only posture is enforced until the operator
     // deliberately changes the mode, and the checkpoint fallback is authoritative for the current turn.
     return this.readOnlyForMode(this.config.approvalMode ?? "review");
@@ -1220,6 +1251,7 @@ export class AutonomousAgent {
    */
   private syncExtensionCapabilities(): void {
     this.toolRegistry.unregisterExtensions();
+    if (this.disableExtensions) return;
     const add = (definition: ToolDefinition, origin: Parameters<typeof extensionCapability>[1]): void => {
       if (this.capabilityRegistry.getByToolName(definition.function.name)) return;
       this.toolRegistry.register({ spec: extensionCapability(definition, origin), binding: { kind: "extension" }, offer: "always" });
@@ -1232,6 +1264,11 @@ export class AutonomousAgent {
   }
 
   public async initExtensibility(): Promise<void> {
+    if (this.disableExtensions) {
+      this.toolRegistry.unregisterExtensions();
+      this.extensibilityInitialized = true;
+      return;
+    }
     if (this.extensibilityInitialized) {
       // MCP servers and plugins can be added while the REPL is running. Refresh
       // the execution registry before each turn so newly advertised tools are
@@ -1477,18 +1514,18 @@ export class AutonomousAgent {
 
   /** The tools for a given enabled-group set (the estimate uses the set the prompt will enable). */
   private effectiveTools(enabled: ReadonlySet<string>): ToolDefinition[] {
-    const owner = this.depth === 0 || this.role === "implementer" || this.role === "tester";
+    const owner = !this.isolatedReviewer && (this.depth === 0 || this.role === "implementer" || this.role === "tester");
     const posture = this.getCapabilityPosture();
     return this.toolRegistry.modelTools({
       enabledGroups: enabled,
-      hasSkills: (this.skillManager?.listSkills().length ?? 0) > 0,
+      hasSkills: !this.disableExtensions && (this.skillManager?.listSkills().length ?? 0) > 0,
       // Only with an objective ledger: without one update_requirements returns nothing and read_objective has nothing to
       // read, but offered anyway the model spent a step on each (eval debug-logs trace).
       offerObjective: owner && Boolean(this.objective),
-      offerRequirements: this.offersRequirements(),
+      offerRequirements: !this.isolatedReviewer && this.offersRequirements(),
       // Keep the retrieval capability out of normal requests unless masking is enabled.
       maskOutput: Boolean(this.toolOutputMaskThreshold),
-      extensions: [...this.mcpManager.getToolDefinitions(), ...this.pluginManager.getCustomToolDefinitions()],
+      extensions: this.disableExtensions ? [] : [...this.mcpManager.getToolDefinitions(), ...this.pluginManager.getCustomToolDefinitions()],
       admits: (name) => {
         if (posture.roleAllows && !posture.roleAllows(name)) return false;
         const cap = this.capabilityRegistry.getByToolName(name);
@@ -1496,6 +1533,30 @@ export class AutonomousAgent {
         return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
       },
     });
+  }
+
+  public getDeniedToolReceipts(): ExecutionReceipt[] {
+    return [...this.deniedToolReceipts];
+  }
+
+  public async verifyToolIsolationProbe(
+    toolName: string,
+    args: Record<string, any> = {},
+  ): Promise<{ admitted: boolean; reason?: string }> {
+    return this.authorityEngine.admit(
+      {
+        taskId: this.currentTaskId,
+        actor: "subagent",
+        executionDomain: "subagent",
+        toolName,
+        args,
+      },
+      {
+        workspaceRoot: this.config.workspace,
+        readOnly: this.isReadOnly(),
+        dryRun: Boolean(this.config.dryRun),
+      },
+    );
   }
 
   public getMessages(): ChatMessage[] {
@@ -2113,6 +2174,7 @@ export class AutonomousAgent {
     this.browser = new BrowserDriver(newWorkspace);
     this.knowledge = new KnowledgeGraph(newWorkspace, { readOnly });
     this.sessionDiff.setWorkspace(newWorkspace);
+    this.engineeringReviewStore?.setWorkspace(newWorkspace);
     this.bridge.getConcurrencyCoordinator().setSessionId(this.sessionDiff.getSessionId());
     this.extensibilityInitialized = false;
     this.setupSpineHandlers();
@@ -2235,9 +2297,91 @@ export class AutonomousAgent {
     return this.sessionDiff;
   }
 
+  public getEngineeringReviewStore(): EngineeringReviewStore {
+    if (!this.engineeringReviewStore) {
+      this.engineeringReviewStore = new EngineeringReviewStore(
+        this.config.workspace,
+        this.sessionDiff.getSessionId(),
+        this.sessionsDirOverride,
+      );
+    }
+    return this.engineeringReviewStore;
+  }
+
+  /** Build a diff review snapshot with live-reconciled independent engineering review annotations. */
+  public buildAnnotatedDiffSnapshot(
+    scope: DiffReviewScope = "session",
+    options: { busy?: boolean; turnId?: string; refreshed?: boolean; writeArtifact?: boolean } = {},
+  ): SessionDiffReviewSnapshot {
+    const reviewCtx = this.getDiffReviewContext();
+    const snapshot = this.sessionDiff.buildReviewSnapshot(scope, {
+      ...options,
+      requirements: reviewCtx.requirements,
+      validation: reviewCtx.validation,
+    });
+    const engineeringReview = this.getEngineeringReviewStore().buildDiffAnnotationSummary(snapshot);
+    if (engineeringReview) {
+      snapshot.engineeringReview = engineeringReview;
+      if (options.writeArtifact && snapshot.snapshotPath) {
+        try {
+          writePrivateFile(snapshot.snapshotPath, JSON.stringify(snapshot));
+        } catch {}
+      }
+    }
+    return snapshot;
+  }
+
+  /** Run an independent, read-only, policy-isolated engineering review over the current change. */
+  public async runEngineeringReview(options: {
+    scope?: DiffReviewScope;
+    selectedFiles?: readonly string[];
+    reviewerTarget?: Partial<ReviewEndpointIdentity>;
+    required?: boolean;
+    force?: boolean;
+    signal?: AbortSignal;
+    unverifiedImplementationSummary?: string;
+  } = {}): Promise<EngineeringReviewReport> {
+    const scope = options.scope ?? "session";
+    const snapshot = this.buildAnnotatedDiffSnapshot(scope);
+    const limits = this.effectiveLimits();
+    const configWithLimits: HarnessConfig = {
+      ...this.config,
+      contextLimit: limits.contextLimit,
+      completionReserveTokens: limits.outputAllowance,
+    };
+    const report = await runIndependentEngineeringReview({
+      workspace: this.config.workspace,
+      config: configWithLimits,
+      snapshot,
+      selectedFiles: options.selectedFiles,
+      objective: this.objective,
+      contextLedger: this.objective?.context,
+      unverifiedImplementationSummary: options.unverifiedImplementationSummary,
+      reviewerTarget: options.reviewerTarget,
+      required: options.required,
+      force: options.force,
+      signal: options.signal,
+      store: this.getEngineeringReviewStore(),
+      createReviewerAgent: (opts) => new AutonomousAgent(opts.config, this.depth + 1, {
+        durable: false,
+        delegatedToolAllowList: opts.delegatedToolAllowList,
+        delegatedAuthorityGrants: opts.delegatedAuthorityGrants,
+        isolatedSystemPrompt: opts.isolatedSystemPrompt,
+        disableExtensions: opts.disableExtensions,
+        isolatedReviewer: opts.isolatedReviewer,
+      }),
+    });
+    if (this.objective && this.durable) {
+      try { this.checkpointDurableState(); } catch {}
+    }
+    return report;
+  }
+
   /** Bind the durable session diff ledger to the active session ID and sessions directory. */
   public bindSessionDiff(sessionId: string, sessionsDir?: string): void {
+    if (sessionsDir) this.sessionsDirOverride = sessionsDir;
     this.sessionDiff.rebind(sessionId, sessionsDir);
+    this.engineeringReviewStore?.rebind(sessionId, sessionsDir);
     this.bridge.getConcurrencyCoordinator().setSessionId(sessionId, sessionsDir);
     this.sessionTurnSeq = Math.max(this.sessionTurnSeq, this.sessionDiff.getTurnCount());
   }
@@ -4533,6 +4677,20 @@ export class AutonomousAgent {
   }
 
   private buildSystemPrompt(): string {
+    if (this.isolatedSystemPrompt !== undefined) {
+      this.systemPromptSectionReferences = [{
+        sourceType: "client_system_prompt",
+        sourceLocation: "client:isolated-reviewer-system-prompt",
+        scope: "profile",
+        trust: "system_instruction",
+        retention: "runtime_prompt",
+        inclusionReason: "isolated read-only reviewer system policy without workspace rules, skills, or knowledge injection",
+        retrievalMethod: "isolated_reviewer_system_prompt",
+        segments: [{ start: 0, end: this.isolatedSystemPrompt.length }],
+      }];
+      this.systemPromptSectionMessageDigest = createHash("sha256").update(this.isolatedSystemPrompt).digest("hex");
+      return this.isolatedSystemPrompt;
+    }
     const projectRules = trustedProjectRules(this.config.workspace);
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const limit = this.contextLimit();
@@ -5296,6 +5454,12 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     return turnResult;
   }
 
+  private formatSubagentInitialPrompt(prompt: string): string {
+    return this.isolatedReviewer
+      ? prompt
+      : `[Subagent Objective]: ${prompt}\n\nPlease inspect, execute tools as needed, and produce a concise, comprehensive report answering the objective. Call task_completed when done.`;
+  }
+
   /**
    * In-turn delegation for the spawn_subagent tool: a non-durable helper loop whose result is part of the parent's turn
    * (the parent is the durable unit). It has no step allowance: it runs while it progresses (core/execution_tracking.ts)
@@ -5318,7 +5482,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.resetConversation();
     this.messages.push({
       role: "user",
-      content: `[Subagent Objective]: ${prompt}\n\nPlease inspect, execute tools as needed, and produce a concise, comprehensive report answering the objective. Call task_completed when done.`,
+      content: this.formatSubagentInitialPrompt(prompt),
     });
 
     const stagnationSteps = this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps;

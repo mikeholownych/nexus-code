@@ -105,6 +105,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "tokens", usage: "/tokens", summary: "Context window use and session token totals", aliases: ["cost"] },
   { name: "context", usage: "/context inspect [--json] [--record] [--budget-ms <1..30000>] [--max-items <1..500>] | maturity [--json] [--budget-ms <1..30000>] [--max-items <1..500>] | discover <query> [--json] [--max-tokens <n>] | map [--json] | refresh [--json]", summary: "Inspect context provenance/maturity or run repository-grounded context discovery and evidence maps" },
   { name: "diff", usage: "/diff [session|turn|working|base|review <path>|revert <path>|--json]", summary: "Diff review (session, turn, working, base), mark reviewed, or revert session edits" },
+  { name: "review", usage: "/review [session|turn|working|base|files <path...>|status|show <finding-id>|mark <finding-id> <addressed|accepted_as_risk|unresolved> [reason]] [--model <m>] [--required] [--force] [--json]", summary: "Run or inspect a bounded, read-only independent engineering review", cancellable: true },
   { name: "git", usage: "/git", summary: "Short git status" },
   { name: "stage", usage: "/stage [reset]", summary: "Unstaged hunks, or unstage everything" },
   { name: "commit", usage: "/commit [message]", summary: "Commit; without a message, suggests one" },

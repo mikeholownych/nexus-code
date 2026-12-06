@@ -18,6 +18,7 @@ import { replayObligations, type RegressionObligation, type ReferenceDeclaration
 import { createTracking, ExecutionTracker, normalizeTracking, type ExecutionTracking } from "./execution_tracking.js";
 import type { CorrectionAttemptRecord, TaskContractMetadata, ValidationCheckRecord } from "./task_contract.js";
 import type { TaskContextLedger } from "./context_discovery.js";
+import type { EngineeringReviewReport } from "./engineering_review.js";
 
 export const LEDGER_VERSION = 1;
 export const PINNED_LEDGER_PREFIX = "[Objective Ledger - pinned by Nexus; never summarised]";
@@ -246,6 +247,8 @@ export interface ObjectiveLedger {
   correctionAttempts?: CorrectionAttemptRecord[];
   /** Task-scoped repository-grounded context evidence & freshness ledger — V132-14. */
   context?: TaskContextLedger;
+  /** Independent read-only engineering review reports tied to diff fingerprints (V132-09 follow-up). */
+  engineeringReviews?: EngineeringReviewReport[];
 }
 
 /** The ledger's execution tracking, created (or completed, for a ledger restored from an earlier version) on first use. */
