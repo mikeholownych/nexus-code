@@ -2058,10 +2058,13 @@ function settleStaleQualityReviews(state: DurableOperationState, store: Operatio
         outcome: "UNKNOWN",
         failureReason: "the process ended before the reviewer result was durably observed; automatic replay is disabled",
       };
+      const before = record.reviewRuns;
+      record.reviewRuns = before.map((run) => run.runId === pending.runId && run.outcome === "PENDING" ? settled : run);
       try {
-        const persisted = store.appendQualityChangeEvidence(state.id, record.binding.changeId, { reviewRuns: [settled] });
-        record.reviewRuns = persisted.reviewRuns;
+        // driveOperation already owns the per-operation lock; use its direct save path instead of reacquiring it.
+        store.save(state);
       } catch (error: any) {
+        record.reviewRuns = before;
         return `an interrupted quality review '${pending.role}' could not be reconciled (${String(error?.message ?? error)})`;
       }
     }

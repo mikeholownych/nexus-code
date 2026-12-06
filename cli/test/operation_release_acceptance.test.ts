@@ -836,7 +836,7 @@ test("process death after durable reviewer intent blocks recovery without replay
     } },
     entry: "existing",
   });
-  assert.equal(resumed.status, "BLOCKED");
+  assert.equal(resumed.status, "BLOCKED", resumed.pauseReason);
   assert.equal(reviewerDispatches, 0);
   const recoveredReview = store.load("op-quality-review-crash").qualityChanges[0]!.reviewRuns[0]!;
   assert.equal(recoveredReview.outcome, "UNKNOWN");
