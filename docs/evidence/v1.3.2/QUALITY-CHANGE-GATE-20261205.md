@@ -1,6 +1,6 @@
 # V132-09 derived quality gate evaluator
 
-**Status:** Implemented as operation-store creation/append APIs, a pure evaluator, and a v18 frozen-context/report contract, with focused deterministic tests. This remains an intermediate V132-09 slice, not a live review workflow or merge gate.
+**Status:** Historical schema/evaluator slice superseded by the 2026-12-06 worktree follow-up below. This document's original findings describe the earlier point in the branch; the follow-up records the current isolated worktree behavior and remaining gaps. This is not landed or live-provider evidence.
 
 **Base:** `a43f0aa71e935ddd5e6c6aa7fd1bcc525d5d0bb5` (`codex/v132-quality-evidence-schema`), which contains the operation schema v16 evidence foundation.
 
@@ -44,7 +44,7 @@ Final v18 frozen-context/report-contract verification, from `cli/` with a tempor
 - `npm run typecheck` — **exit 0**.
 - `git diff --check` — **exit 0**.
 
-## Still required for V132-09
+## Still required at the original schema/evaluator slice
 
 No live Nexus Change path creates/finalizes these records or supplies the frozen binding inputs; the required-check policy is not yet sourced from the base tree by an orchestrator; reviewers are not launched; read-only/no-delegation boundaries are not enforced; snapshot rewrites are not tamper-evident; eligibility is not connected to `nexus verify`, worktree integration, or merge; and stale evidence invalidation is not integrated into change mutation. No local-provider run or V132-05 task qualification is established by this slice. The evaluator is a reusable decision function and must not be treated as proof that its inputs are authentic or complete.
 
@@ -61,6 +61,52 @@ The checked-in prompt outputs exposed the following schema gaps, addressed acros
 
 The prompts have received source review; they are not yet runtime-approved. The schema contract alone does not establish report authenticity, reviewer independence, or runtime adherence to the prompts.
 
+## 2026-12-06 operation-runner integration follow-up
+
+**Inspected revision:** base `b568b73c85a2c2e531f1c88dc9f4018988a6e9cf` on `codex/v132-quality-change-gate`, plus the uncommitted worktree changes listed by `git status` at inspection. Nothing was committed, pushed, merged, tagged, or published.
+
+The operation runner now calls the existing dedicated quality-role executor on the exact frozen candidate before `OperationGit.integrate()`. It materializes the candidate diff and verifies base-revision `AGENTS.md` blobs before building each role prompt. For each role, it persists `PENDING` before inference, routes through the existing durable operation inference-admission boundary, settles the attempt, validates the structured report against the frozen binding, and blocks integration on absent, incomplete, malformed, failed, unavailable, cancelled, timed-out, or unknown evidence. Existing submitted reports are reused only when their binding and instruction digest still match. A pending or unknown attempt is not silently replayed. The existing verifier integration remains a separate later step. Execution-time unit-verifier candidate identity is explicitly described as not proven to match the frozen candidate; it is not represented to reviewers as candidate-bound evidence.
+
+The runner uses the current Nexus role allowlists and `readOnly` agent configuration, but this does not prove operating-system or provider-level write isolation, and the reviewers share Nexus-managed operation/workspace resources. Model diversity is preferred when qualified resources are available; if the catalog contains only one model, separate invocation IDs and fresh conversations do not establish model/provider independence. The current runner passes no trusted required-check list to `evaluateQualityGate` (`requiredChecks: []`); existing integration verification still executes separately after merge and can roll back on failure. Thus this is a review-backed pre-integration gate, not yet the complete trusted check + review acceptance process in the plan. There is no operator disposition/retry flow for findings or ambiguous attempts, no tamper-evident store against direct state-file edits, and no crash tests after provider dispatch or around reviewer-result settlement. A real child-process regression now kills the runner after the durable `PENDING` review intent and confirms that recovery blocks without resending that review.
+
+Verification from `cli/`, with temporary `HOME` and `XDG_CONFIG_HOME`, on 2026-12-06:
+
+- `node --import tsx --test test/quality_reviewer_runtime.test.ts test/quality_change_store.test.ts test/quality_gate.test.ts` — **28 passed, 0 failed**.
+- `node --import tsx --test test/operation_release_acceptance.test.ts` — **11 passed, 0 failed**; includes real child-process kills at enqueue, after a persisted `PENDING` review intent, and after Git merge, successful recovery without rerunning completed source work or replaying the pending review, pending-before-review-dispatch assertions, and malformed-report merge blocking.
+- `npm run typecheck` — **exit 0**.
+
+These are deterministic local tests with mocked reviewer outputs; they do not establish local-provider quality, semantically independent review, provider-enforced read-only behavior, check-policy completeness, or V132-05 task qualification. V132-09 remains open.
+
+## Follow-up: trusted check configuration binding
+
+**Inspected revision:** `b568b73c85a2c2e531f1c88dc9f4018988a6e9cf`, with the evaluator and regression changes below uncommitted.
+
+The pure evaluator previously compared check IDs and outcomes but did not require its trusted policy to identify the exact frozen check manifest or exact configuration used by each latest run. `QualityGatePolicy` now requires the expected full-manifest digest, and each `RequiredQualityCheck` requires its expected configuration digest. The exported `qualityCheckConfigurationSha256()` helper uses the same digest calculation as frozen candidate creation. The evaluator blocks when the current trusted manifest differs from the frozen binding or when the latest run for a required check used another configuration. Existing missing, failed, skipped, unavailable and not-applicable handling remains separate. This prevents a valid passing receipt under a different check configuration from satisfying the policy, provided the caller derives expected digests from trusted configuration as required by the API contract.
+
+Verification from `cli/`, using a temporary `HOME` and `XDG_CONFIG_HOME`:
+
+- `node --import tsx --test test/quality_gate.test.ts test/quality_change_schema.test.ts` — **31 passed, 0 failed**.
+- `npm run typecheck` — **exit 0**.
+
+This is still a pure evaluator change. No operation lifecycle currently supplies the trusted digests or runs the checks, so the policy comparison is not yet a runtime acceptance gate. No full suite, CI run, live-provider run, or release-artifact check was performed for this follow-up.
+
 ## Reference coding
 
 XERJ was queried against `nexus-cli` for operation persistence, verification, and quality-gate patterns. The index is `origin/main` only and may not include this unmerged schema branch. It located `OperationStore` and existing verification/quality paths; current branch source was inspected directly. No peer code was copied. Search output reinforced keeping the eligibility calculation pure and distinct from operation orchestration. A later lexical query for frozen review context returned no direct analogue, and `QualityChangeBinding` symbol lookup timed out; direct branch source and tests were used. The sanitized field report for that attempt was previewed and submitted.
+
+## 2026-12-06 finding disposition and frozen integration recovery follow-up
+
+**Inspected revision:** base `b568b73c85a2c2e531f1c88dc9f4018988a6e9cf` plus uncommitted worktree changes. No commit, push, merge, tag, or publication was performed.
+
+The worktree adds `nexus operation quality status <id>` for read-only inspection of saved changes, review runs, findings, current dispositions, and pending operation decisions. `nexus operation quality disposition <operation-id> <change-id> <review-run-id> <finding-id> <decision> --reason <text>` records an actor-attributed append through the existing `OperationStore.appendQualityChangeEvidence` API. The CLI requires a trusted writable workspace and a terminal confirmation; the actor comes from the local account name, not a command-line override. `FIXED` requires a submitted same-role review on a different current frozen candidate. Critical/high Security or Code findings cannot be accepted as risk. The original reviewer record is preserved.
+
+The first integration run exposed that offering `resume_integration` for malformed reviewer output only re-evaluates unchanged invalid evidence and cannot make progress. The option is now emitted only when every current gate failure is a finding-disposition failure. Malformed, unavailable, timed-out, cancelled, failed, incomplete, and unknown reviewer outcomes remain stop-only; no command silently retries reviewer inference. When selected for a disposition-resolvable finding, `resume_integration` re-evaluates the frozen candidate and resumes only the queued integration path.
+
+Verification from `cli/`, with temporary `HOME` and `XDG_CONFIG_HOME`, on 2026-12-06:
+
+- `node --import tsx --test test/quality_disposition.test.ts test/quality_gate.test.ts test/quality_change_schema.test.ts test/quality_change_store.test.ts` — **42 passed, 0 failed**.
+- `node --import tsx --test test/operation_release_acceptance.test.ts test/quality_disposition.test.ts` — **13 passed, 0 failed**; includes malformed-output stop-only behavior and existing process-recovery acceptance cases.
+- `npm --prefix cli run build` — **exit 0** (TypeScript build and packaging scripts).
+- `git diff --check` — **exit 0**.
+
+No PTY-level CLI invocation test, provider-backed review, local end-to-end engineering task, required-check execution wiring, or independent review was performed. The quality evidence snapshot remains rewriteable by direct filesystem edits; this change does not provide tamper-evident storage. V132-09 remains incomplete.

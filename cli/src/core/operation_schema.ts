@@ -28,7 +28,13 @@
  *      v16 adds per-change quality evidence; older records migrate to an empty collection and cannot inherit a pass.
  *      v17 binds canonical reviewer reports to their prompt contract; v16 reports are retained as legacy evidence but
  *      cannot satisfy the new gate without a fresh report. v18 binds repository identity, task intent, acceptance
- *      criteria and changed paths into quality context; older reviewer reports are preserved but marked unbound.
+ *      criteria and changed paths into quality context; older reviewer reports are preserved but marked unbound. v19
+ *      binds that context to its producing work unit; older quality records remain readable but cannot pass that gate.
+ *      v20 adds bounded declared work-unit acceptance criteria and durably records an isolated unit's frozen candidate
+ *      before integration is queued. v21 adds the completed executor result beside that candidate so restart recovery
+ *      can integrate completed work without rerunning the unit. v22 binds applicable base-revision AGENTS.md paths and
+ *      hashes; older records remain readable but cannot satisfy the complete frozen-review-context gate. v23 adds an
+ *      explicit UNKNOWN terminal outcome for candidate-check attempts interrupted after their durable PENDING intent.
  *   3. A record from a newer build is refused. It is not corrupt: a build that wrote it can still read it, and
  *      quarantining it would destroy evidence. It is also never interpreted as if it were current.
  *
@@ -36,8 +42,9 @@
  * whole record before the first write at a newer schema version (see `OperationStore.save`).
  */
 import { createHash } from "node:crypto";
-import { MAX_VERIFICATION_OUTPUT_PREVIEW, unresolvedAssumptionsProblem, type DurableOperationState, type LegacyQualityFinding, type LegacyQualityReviewEvidence, type MergedCheckRun, type OperationPolicy, type QualityChangeBinding, type QualityChangeRecord, type QualityReviewFinding, type QualityReviewRun, type QualityReviewerReport, type WorkUnit } from "./operation.js";
+import { acceptanceCriteriaProblem, MAX_VERIFICATION_OUTPUT_PREVIEW, unresolvedAssumptionsProblem, type DurableOperationState, type LegacyQualityFinding, type LegacyQualityReviewEvidence, type MergedCheckRun, type OperationPolicy, type QualityChangeBinding, type QualityChangeRecord, type QualityReviewFinding, type QualityReviewerRole, type QualityReviewRun, type QualityReviewerReport, type WorkUnit } from "./operation.js";
 import { specialistInputsProblem } from "./specialist_profiles.js";
+import { qualityReviewerRoleName } from "./roles.js";
 import { parseBoundaryRules } from "./boundary_rules.js";
 import { MAX_TOOL_INVOCATIONS } from "../types.js";
 import {
@@ -51,7 +58,7 @@ import {
 export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 18;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 23;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -59,8 +66,8 @@ export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
 const OPERATION_STATUSES = new Set(["RUNNING", "WAITING", "BLOCKED", "PAUSED", "COMPLETE", "CANCELLED"]);
 const WORK_UNIT_STATUSES = new Set(["RUNNABLE", "RUNNING", "PARKED", "WAITING_ON_DEPENDENCY", "COMPLETE", "BLOCKED"]);
 const MERGED_CHECK_STATUSES = new Set(["PASSED", "FAILED", "ENVIRONMENT", "TIMED_OUT", "CANCELLED"]);
-const QUALITY_CHECK_OUTCOMES = new Set(["PENDING", "PASSED", "FAILED", "SKIPPED", "UNAVAILABLE", "NOT_APPLICABLE", "TIMED_OUT", "CANCELLED", "ERROR"]);
-const QUALITY_REVIEW_OUTCOMES = new Set(["PENDING", "SUBMITTED", "INCOMPLETE", "LEGACY_UNBOUND", "UNAVAILABLE", "FAILED", "TIMED_OUT", "CANCELLED", "MALFORMED", "ERROR"]);
+const QUALITY_CHECK_OUTCOMES = new Set(["PENDING", "PASSED", "FAILED", "SKIPPED", "UNAVAILABLE", "NOT_APPLICABLE", "TIMED_OUT", "CANCELLED", "ERROR", "UNKNOWN"]);
+const QUALITY_REVIEW_OUTCOMES = new Set(["PENDING", "SUBMITTED", "INCOMPLETE", "LEGACY_UNBOUND", "UNAVAILABLE", "FAILED", "TIMED_OUT", "CANCELLED", "MALFORMED", "ERROR", "UNKNOWN"]);
 const QUALITY_DISPOSITIONS = new Set(["UNRESOLVED", "FIXED", "ACCEPTED_WITH_RATIONALE", "REJECTED_WITH_REASON"]);
 const QUALITY_DELIVERY_OUTCOMES = new Set(["PENDING", "DELIVERED", "FAILED"]);
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -86,6 +93,9 @@ export function qualityChangeBindingSha256(binding: Omit<QualityChangeBinding, "
     fields.push(binding.repositoryIdentity ?? null, binding.taskIntent ?? null,
       binding.acceptanceCriteria ?? null, binding.changedPaths ?? null);
   }
+  if (binding.baseInstructions !== undefined) fields.push(binding.baseInstructions);
+  // Optional for old records so their immutable digest remains verifiable after upgrade.
+  if (binding.sourceUnitId !== undefined) fields.push(binding.sourceUnitId);
   return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
@@ -121,19 +131,49 @@ function qualityRepositoryPath(value: unknown): value is string {
   return parts.every((part) => part.length > 0 && part !== "." && part !== "..");
 }
 
+function validFrozenOperationCandidate(value: unknown, unitId: string): boolean {
+  if (!qualityObject(value) || !exactKeys(value, ["unitId", "baseRevision", "candidateRevision", "baseTree", "candidateTree", "changedPaths", "patchSha256"])) return false;
+  const candidate = value as Record<string, unknown>;
+  return candidate.unitId === unitId
+    && GIT_OBJECT_ID.test(String(candidate.baseRevision))
+    && GIT_OBJECT_ID.test(String(candidate.candidateRevision))
+    && GIT_OBJECT_ID.test(String(candidate.baseTree))
+    && GIT_OBJECT_ID.test(String(candidate.candidateTree))
+    && qualityHash(candidate.patchSha256)
+    && Array.isArray(candidate.changedPaths)
+    && candidate.changedPaths.length <= 4096
+    && candidate.changedPaths.every(qualityRepositoryPath)
+    && new Set(candidate.changedPaths).size === candidate.changedPaths.length
+    && candidate.changedPaths.every((file, index, files) => index === 0 || files[index - 1] <= file);
+}
+
 function qualityUniqueTextList(value: unknown, maxItems: number, maxText: number): value is string[] {
   return Array.isArray(value) && value.length > 0 && value.length <= maxItems
     && value.every((item) => qualityText(item, maxText)) && new Set(value).size === value.length;
 }
 
-export function hasFrozenQualityReviewContext(binding: QualityChangeBinding): boolean {
-  return qualityRepositoryIdentity(binding.repositoryIdentity)
+function hasFrozenQualityReviewContextWithoutBaseInstructions(binding: QualityChangeBinding): boolean {
+  return qualityText(binding.sourceUnitId, 256)
+    && qualityRepositoryIdentity(binding.repositoryIdentity)
     && qualityText(binding.taskIntent, 16_384)
     && qualityUniqueTextList(binding.acceptanceCriteria, 256, 4096)
     && Array.isArray(binding.changedPaths) && binding.changedPaths.length > 0 && binding.changedPaths.length <= 4096
     && binding.changedPaths.every(qualityRepositoryPath)
     && new Set(binding.changedPaths).size === binding.changedPaths.length
     && binding.changedPaths.every((value, index, values) => index === 0 || values[index - 1] <= value);
+}
+
+export function hasFrozenQualityReviewContext(binding: QualityChangeBinding): boolean {
+  return hasFrozenQualityReviewContextWithoutBaseInstructions(binding)
+    && Array.isArray(binding.baseInstructions)
+    && binding.baseInstructions.length <= 64
+    && binding.baseInstructions.every((entry) => qualityObject(entry)
+      && exactKeys(entry, ["path", "sha256", "visibleSha256"])
+      && qualityRepositoryPath(entry.path)
+      && qualityHash(entry.sha256)
+      && qualityHash(entry.visibleSha256))
+    && new Set(binding.baseInstructions.map((entry) => entry.path)).size === binding.baseInstructions.length
+    && binding.baseInstructions.every((entry, index, entries) => index === 0 || entries[index - 1].path < entry.path);
 }
 
 function canonicalJson(value: unknown): string {
@@ -202,6 +242,7 @@ const DECISION_ACTION_KINDS = new Set([
   "replace_task",
   "set_inputs",
   "lift_context_budget",
+  "resume_integration",
   "drop",
   "cancel_operation",
   "accept_no_change",
@@ -384,6 +425,36 @@ function validateQualityReviewReport(
   }
 }
 
+/** Validate a model-returned report against the exact binding supplied by the trusted quality coordinator. */
+export function validateQualityReviewerReportForBinding(
+  value: unknown,
+  expectedRole: QualityReviewerRole,
+  binding: QualityChangeBinding,
+): QualityReviewerReport {
+  if (!qualityObject(value) || value.role !== expectedRole) {
+    throw new InvalidOperationStateError(`quality reviewer report role does not match '${expectedRole}'`);
+  }
+  const report = value as unknown as QualityReviewerReport;
+  const complete = report.reviewStatus === "COMPLETE";
+  const run = {
+    runId: "quality-report-validation",
+    role: expectedRole,
+    invocationId: "quality-report-validation",
+    provider: "validation",
+    model: "validation",
+    promptSha256: "0".repeat(64),
+    instructionsSha256: "0".repeat(64),
+    bindingSha256: binding.bindingSha256,
+    startedAt: "2000-01-01T00:00:00.000Z",
+    completedAt: "2000-01-01T00:00:01.000Z",
+    outcome: complete ? "SUBMITTED" as const : "INCOMPLETE" as const,
+  } as QualityReviewRun;
+  validateQualityReviewReport(report, run, binding, (message) => {
+    throw new InvalidOperationStateError(`quality reviewer report ${message}`);
+  });
+  return report;
+}
+
 function validateQualityChanges(state: DurableOperationState): void {
   if (!Array.isArray(state.qualityChanges)) throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges is not an array`);
   const changeIds = new Set<string>();
@@ -394,7 +465,7 @@ function validateQualityChanges(state: DurableOperationState): void {
   const allDispositionIds = new Set<string>();
   const allDeliveryIds = new Set<string>();
   const reviewById = new Map<string, { run: QualityReviewRun; binding: QualityChangeBinding }>();
-  const fixedReviewReferences: Array<{ runId: string | undefined; oldBinding: QualityChangeBinding; changeId: string }> = [];
+  const fixedReviewReferences: Array<{ runId: string | undefined; oldBinding: QualityChangeBinding; role: QualityReviewerRole; changeId: string }> = [];
   for (const value of state.qualityChanges as unknown[]) {
     const fail = (message: string): never => { throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges ${message}`); };
     if (!qualityObject(value) || value.formatVersion !== 1 || !qualityObject(value.binding)) fail("contains an invalid record or binding");
@@ -404,12 +475,19 @@ function validateQualityChanges(state: DurableOperationState): void {
     changeIds.add(binding.changeId);
     const contextFieldCount = [binding.repositoryIdentity, binding.taskIntent, binding.acceptanceCriteria, binding.changedPaths]
       .filter((field) => field !== undefined).length;
+    const sourceUnit = state.units.find((unit) => unit.id === binding.sourceUnitId);
+    const legacyContextWithoutSourceUnit = contextFieldCount === 4 && binding.sourceUnitId === undefined
+      && hasFrozenQualityReviewContextWithoutBaseInstructions({ ...binding, sourceUnitId: "legacy-unbound-source" });
+    const legacyContextWithoutBaseInstructions = contextFieldCount === 4 && binding.baseInstructions === undefined
+      && hasFrozenQualityReviewContextWithoutBaseInstructions(binding);
     if (!qualityText(binding.workspaceId, 4096)
+        || (binding.sourceUnitId !== undefined && (!qualityText(binding.sourceUnitId, 256) || !sourceUnit || qualityReviewerRoleName(sourceUnit.role) !== undefined))
         || !GIT_OBJECT_ID.test(binding.baseTree) || !GIT_OBJECT_ID.test(binding.headTree)
         || ((binding.baseRevision === undefined) !== (binding.candidateRevision === undefined))
         || (binding.baseRevision !== undefined && (!GIT_OBJECT_ID.test(binding.baseRevision) || !GIT_OBJECT_ID.test(binding.candidateRevision!)))
         || (contextFieldCount !== 0 && contextFieldCount !== 4)
-        || (contextFieldCount === 4 && !hasFrozenQualityReviewContext(binding))
+        || (contextFieldCount === 4 && !hasFrozenQualityReviewContext(binding) && !legacyContextWithoutSourceUnit && !legacyContextWithoutBaseInstructions)
+        || (binding.baseInstructions !== undefined && !hasFrozenQualityReviewContext(binding))
         || !qualityHash(binding.patchSha256) || !qualityHash(binding.acceptanceDigest)
         || !qualityHash(binding.instructionsDigest) || !qualityHash(binding.checkConfigDigest)
         || !qualityHash(binding.bindingSha256)
@@ -444,7 +522,7 @@ function validateQualityChanges(state: DurableOperationState): void {
           || (run.applicability === "NOT_APPLICABLE") !== (run.outcome === "NOT_APPLICABLE")
           || (run.outcome === "SKIPPED" && !run.applicabilityReason)
           || (run.applicability === "NOT_APPLICABLE" && !run.applicabilityReason)
-          || (["UNAVAILABLE", "TIMED_OUT", "CANCELLED", "ERROR"].includes(run.outcome) && !run.failureReason)
+          || (["UNAVAILABLE", "TIMED_OUT", "CANCELLED", "ERROR", "UNKNOWN"].includes(run.outcome) && !run.failureReason)
           || (run.outcome === "PENDING" && (run.exitCode !== undefined || run.outputSha256 !== undefined || run.failureReason !== undefined))) {
         fail(`'${binding.changeId}' has inconsistent check evidence for '${run.runId}'`);
       }
@@ -479,11 +557,12 @@ function validateQualityChanges(state: DurableOperationState): void {
           || ((run.outcome !== "SUBMITTED" && run.outcome !== "INCOMPLETE") && (run.report !== undefined || run.reportSha256 !== undefined))
           || (run.outcome === "LEGACY_UNBOUND" && (!legacy || !run.completedAt || !run.failureReason))
           || (run.outcome !== "LEGACY_UNBOUND" && run.legacy !== undefined)
+          || (run.outcome === "PENDING" && (run.report !== undefined || run.reportSha256 !== undefined || run.legacy !== undefined || run.failureReason !== undefined))
           || ((run.outcome === "SUBMITTED" || run.outcome === "INCOMPLETE") && (!report || report.role !== run.role
             || report.changeId !== binding.changeId || !Array.isArray(report.findings) || !Array.isArray(report.limitations)))
           || (run.outcome === "SUBMITTED" && report?.reviewStatus !== "COMPLETE")
           || (run.outcome === "INCOMPLETE" && report?.reviewStatus !== "INCOMPLETE")
-          || (["UNAVAILABLE", "FAILED", "TIMED_OUT", "CANCELLED", "MALFORMED", "ERROR"].includes(run.outcome)
+          || (["UNAVAILABLE", "FAILED", "TIMED_OUT", "CANCELLED", "MALFORMED", "ERROR", "UNKNOWN"].includes(run.outcome)
             && !qualityText(run.failureReason, 2048))) {
         fail(`'${binding.changeId}' has inconsistent review evidence for '${run.runId}'`);
       }
@@ -536,7 +615,7 @@ function validateQualityChanges(state: DurableOperationState): void {
       dispositionIds.add(disposition.dispositionId);
       allDispositionIds.add(disposition.dispositionId);
       if (disposition.decision === "FIXED") {
-        fixedReviewReferences.push({ runId: disposition.replacementReviewRunId, oldBinding: binding, changeId: binding.changeId });
+        fixedReviewReferences.push({ runId: disposition.replacementReviewRunId, oldBinding: binding, role: findingOwner.get(disposition.findingId)!.role, changeId: binding.changeId });
       } else if (disposition.replacementReviewRunId !== undefined) {
         fail(`'${binding.changeId}' has a replacement review on a non-FIXED disposition`);
       }
@@ -559,8 +638,12 @@ function validateQualityChanges(state: DurableOperationState): void {
   }
   for (const fixed of fixedReviewReferences) {
     const replacement = fixed.runId ? reviewById.get(fixed.runId) : undefined;
-    if (!replacement || !["SUBMITTED", "LEGACY_UNBOUND"].includes(replacement.run.outcome) || replacement.binding.headTree === fixed.oldBinding.headTree) {
-      throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges '${fixed.changeId}' marks a finding fixed without a submitted review of a new head`);
+    if (!replacement || replacement.run.outcome !== "SUBMITTED" || replacement.run.role !== fixed.role
+        || replacement.binding.headTree === fixed.oldBinding.headTree
+        || replacement.binding.sourceUnitId !== fixed.oldBinding.sourceUnitId
+        || replacement.binding.repositoryIdentity !== fixed.oldBinding.repositoryIdentity
+        || replacement.binding.workspaceId !== fixed.oldBinding.workspaceId) {
+      throw new InvalidOperationStateError(`operation ${state.id}: qualityChanges '${fixed.changeId}' marks a finding fixed without a same-role submitted review of a new candidate for the same source and workspace`);
     }
   }
 }
@@ -649,6 +732,10 @@ export function validateOperationState(state: DurableOperationState): void {
     }
     if (unit.unresolvedAssumptions !== undefined) {
       const problem = unresolvedAssumptionsProblem(unit.unresolvedAssumptions);
+      if (problem) throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}': ${problem}`);
+    }
+    if (unit.acceptanceCriteria !== undefined) {
+      const problem = acceptanceCriteriaProblem(unit.acceptanceCriteria);
       if (problem) throw new InvalidOperationStateError(`operation ${state.id}: unit '${unit.id}': ${problem}`);
     }
     if (unit.failureStalls !== undefined) {
@@ -841,6 +928,26 @@ export function validateOperationState(state: DurableOperationState): void {
     for (const [unitId, entry] of Object.entries(state.git.units)) {
       if ((entry as any).ownerId !== undefined && (typeof (entry as any).ownerId !== "string" || !(entry as any).ownerId)) {
         throw new InvalidOperationStateError(`operation ${state.id}: git unit '${unitId}' ownerId must be a non-empty string`);
+      }
+      if ((entry as any).frozenCandidate !== undefined && !validFrozenOperationCandidate((entry as any).frozenCandidate, unitId)) {
+        throw new InvalidOperationStateError(`operation ${state.id}: git unit '${unitId}' has an invalid frozenCandidate`);
+      }
+      const pending = (entry as any).pendingIntegration;
+      if (pending !== undefined && (!qualityObject(pending)
+          || typeof pending.summary !== "string" || pending.summary.length > 65_536
+          || typeof pending.outcome !== "string" || pending.outcome.length > 256
+          || (pending.verification !== undefined && (!qualityObject(pending.verification)
+            || typeof pending.verification.command !== "string" || pending.verification.command.length > 4096
+            || typeof pending.verification.status !== "string" || pending.verification.status.length > 128
+            || typeof pending.verification.hasExecutedTests !== "boolean"
+            || (pending.verification.definitionBound !== undefined && pending.verification.definitionBound !== false)
+            || (pending.verification.candidateId !== undefined && !qualityHash(pending.verification.candidateId))
+            || (pending.verification.isDeliverableBound !== undefined && typeof pending.verification.isDeliverableBound !== "boolean")
+            || (pending.verification.filtered !== undefined && typeof pending.verification.filtered !== "boolean"))))) {
+        throw new InvalidOperationStateError(`operation ${state.id}: git unit '${unitId}' has an invalid pendingIntegration result`);
+      }
+      if (pending !== undefined && !(entry as any).frozenCandidate) {
+        throw new InvalidOperationStateError(`operation ${state.id}: git unit '${unitId}' has a pendingIntegration without a frozenCandidate`);
       }
     }
   }

@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import type { Command } from "commander";
 import pc from "picocolors";
 import { buildConfig, mergeOperationPolicy } from "./config.js";
-import { ConvergenceScheduler, DecisionRejected, newOperation, unresolvedAssumptionsProblem, type DurableOperationState, type OperationEvent, type OperationPolicy, type WorkUnitSpec } from "./core/operation.js";
+import { acceptanceCriteriaProblem, ConvergenceScheduler, DecisionRejected, newOperation, unresolvedAssumptionsProblem, type DurableOperationState, type OperationEvent, type OperationPolicy, type QualityDisposition, type QualityReviewFinding, type WorkUnitSpec } from "./core/operation.js";
 import { BoundaryRules, parseBoundaryRules } from "./core/boundary_rules.js";
 import { UnsupportedOperationSchemaError, clampUnisolatedConcurrency, concurrencyIsolationProblem, parallelResourceBudgetProblem, validateExecutionResources, validateOperationPolicy, validateResourceSlots } from "./core/operation_schema.js";
 import { MessageRejected, publishMessage } from "./core/operation_messages.js";
@@ -29,6 +29,7 @@ import { withDerivedPause } from "./core/driver_identity.js";
 import { buildOperationView, renderOperationView, renderReplay, watchOperation } from "./operation_view.js";
 import { ensureIntegrationWorktree, newOperationGitState, planOperationGit } from "./core/operation_git.js";
 import { operationVerificationDefinitionDigest, parseOperationVerificationChecks, recordOperationVerificationWaiver, type OperationVerificationCheck } from "./core/operation_verification.js";
+import { recordQualityFindingDisposition } from "./core/quality_disposition.js";
 import { ContextCheckpointError, createContextCheckpoint, listContextCheckpoints, restoreContextCheckpoint } from "./core/operation_checkpoints.js";
 import { safeTerminal } from "./ui.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
@@ -86,7 +87,7 @@ export class OperationSpecError extends Error {
 // `git.publish` would leave the operator believing a PR will be opened, and a typo such as `depends` would drop a
 // dependency and run work out of order.
 const SPEC_KEYS = ["id", "objective", "units", "resources", "discoverCatalog", "policy", "git", "boundaries", "verificationChecks"] as const;
-const UNIT_KEYS = ["id", "title", "role", "prompt", "dependsOn", "requires", "required", "taskClass", "executionResources", "contextBudget", "inputs", "authorizedScope", "unresolvedAssumptions"] as const;
+const UNIT_KEYS = ["id", "title", "role", "prompt", "dependsOn", "requires", "required", "taskClass", "executionResources", "contextBudget", "inputs", "authorizedScope", "acceptanceCriteria", "unresolvedAssumptions"] as const;
 const POLICY_KEYS = ["maxWaitMs", "unknownResumeBudget", "maxRunsPerUnit", "minWaitMs", "maxConcurrentUnits", "executionBudget"] as const;
 const EXECUTION_RESOURCE_KEYS = ["cpuMilli", "memoryBytes"] as const;
 const GIT_KEYS = ["isolate", "baseRef"] as const;
@@ -209,6 +210,10 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
     }
     if (unit.unresolvedAssumptions !== undefined) {
       const problem = unresolvedAssumptionsProblem(unit.unresolvedAssumptions);
+      if (problem) throw new OperationSpecError(`work unit '${unit.id}' ${problem}`);
+    }
+    if (unit.acceptanceCriteria !== undefined) {
+      const problem = acceptanceCriteriaProblem(unit.acceptanceCriteria);
       if (problem) throw new OperationSpecError(`work unit '${unit.id}' ${problem}`);
     }
     if (unit.inputs !== undefined) {
@@ -580,6 +585,97 @@ export function registerOperationCommands(program: Command): void {
       })), null, 2));
       if (!ops.length) return void console.log("No operations in this workspace.");
       ops.forEach((state) => printStatus(state, store, workspace));
+    }));
+
+  const quality = op.command("quality").description("Inspect review evidence and record operator dispositions");
+  quality.command("status")
+    .argument("<id>", "Operation id")
+    .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
+    .option("-j, --json", "JSON output")
+    .description("Show frozen quality evidence, findings, dispositions, and available decisions")
+    .action(operationAction((id: string, options: any) => {
+      const workspace = path.resolve(options.workspace ?? process.cwd());
+      const state = new OperationStore(workspace).loadForInspection(id);
+      const result = {
+        operationId: state.id,
+        status: state.status,
+        decisions: (state.blocked?.decisions ?? []).map((decision) => ({ unitId: decision.unitId, decisionId: decision.id, options: decision.options })),
+        qualityChanges: state.qualityChanges.map((change) => ({
+        changeId: change.binding.changeId,
+        sourceUnitId: change.binding.sourceUnitId,
+        headTree: change.binding.headTree,
+        reviewRuns: change.reviewRuns.map((run) => ({
+          runId: run.runId, role: run.role, outcome: run.outcome,
+          findings: (run.report?.findings ?? run.legacy?.structuredReport?.findings ?? []).map((finding) => ({
+            ...finding,
+            disposition: [...change.findingDispositions].reverse().find((item) => item.reviewRunId === run.runId && item.findingId === finding.id),
+          })),
+        })),
+        legacyFindings: change.reviewRuns.flatMap((run) => (run.legacy?.findings ?? []).map((finding) => ({ runId: run.runId, role: run.role, ...finding }))),
+      })),
+      };
+      if (options.json) return void console.log(JSON.stringify(result, null, 2));
+      console.log("Operation " + safeTerminal(id) + " — " + safeTerminal(result.status));
+      if (!result.qualityChanges.length) console.log("  No quality review records.");
+      for (const change of result.qualityChanges) {
+        console.log("Change " + safeTerminal(change.changeId) + " · source " + safeTerminal(change.sourceUnitId ?? "unknown") + " · tree " + safeTerminal(change.headTree));
+        for (const run of change.reviewRuns) {
+          console.log("  " + safeTerminal(run.role) + " review " + safeTerminal(run.runId) + ": " + safeTerminal(run.outcome));
+          for (const finding of run.findings) {
+            const severity = finding.severity ?? "unspecified";
+            const disposition = finding.disposition
+              ? " — " + safeTerminal(finding.disposition.decision) + " (" + safeTerminal(finding.disposition.actor) + ": " + safeTerminal(finding.disposition.reason) + ")"
+              : " — UNRESOLVED";
+            const location = finding.path ? " at " + safeTerminal(finding.path) + (finding.lineStart ? ":" + finding.lineStart : "") : "";
+            console.log("    " + safeTerminal(finding.id) + " [" + safeTerminal(severity) + "] " + safeTerminal(finding.title) + location + disposition);
+          }
+        }
+        for (const item of change.legacyFindings) console.log("  Legacy " + safeTerminal(item.role) + " review " + safeTerminal(item.runId) + " finding " + safeTerminal(item.findingId) + ": " + safeTerminal(item.summary) + " (not dispositionable from legacy evidence)");
+      }
+      for (const decision of result.decisions) console.log("Available decision for " + safeTerminal(decision.unitId) + ": nexus operation decide " + safeTerminal(id) + " " + safeTerminal(decision.decisionId) + " <option-id> (" + safeTerminal(decision.options.map((option: any) => option.id).join(", ")) + ")");
+    }));
+
+  quality.command("disposition")
+    .argument("<operation-id>", "Operation id")
+    .argument("<change-id>", "Quality change id")
+    .argument("<review-run-id>", "Submitted review run id")
+    .argument("<finding-id>", "Finding id from that review")
+    .argument("<decision>", "UNRESOLVED | FIXED | ACCEPTED_WITH_RATIONALE | REJECTED_WITH_REASON")
+    .requiredOption("--reason <text>", "Evidence-backed operator reason")
+    .option("--replacement-review-run <id>", "Submitted same-role review of the fixed candidate (required for FIXED)")
+    .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
+    .description("Append an operator disposition to a finding without changing reviewer evidence")
+    .action(operationAction(async (id: string, changeId: string, reviewRunId: string, findingId: string, decision: string, options: any) => {
+      const allowed: QualityDisposition[] = ["UNRESOLVED", "FIXED", "ACCEPTED_WITH_RATIONALE", "REJECTED_WITH_REASON"];
+      const normalized = decision.toUpperCase() as QualityDisposition;
+      if (!allowed.includes(normalized)) throw new OperationSpecError("decision must be one of " + allowed.join(", "));
+      const config = buildConfig({ workspace: options.workspace });
+      if (config.readOnly || config.approvalMode === "read-only" || config.dryRun || !isWorkspaceTrusted(config.workspace)) {
+        throw new OperationSpecError("Recording a quality disposition requires a trusted writable workspace.");
+      }
+      if (!process.stdin.isTTY || !process.stderr.isTTY) throw new OperationSpecError("Confirm a quality disposition from an interactive terminal.");
+      const terminal = createInterface({ input: process.stdin, output: process.stderr });
+      try {
+        const expected = normalized === "ACCEPTED_WITH_RATIONALE" ? "accept" : "record";
+        const prompt = safeTerminal("Record " + normalized + " for finding " + findingId + " on change " + changeId + "? Type " + expected + " to confirm.");
+        if (await terminal.question(prompt + " ") !== expected) throw new OperationSpecError("Quality disposition was not confirmed.");
+      } finally {
+        terminal.close();
+      }
+      const store = new OperationStore(config.workspace);
+      const disposition = recordQualityFindingDisposition(
+        store, id, changeId, reviewRunId, findingId, normalized, userInfo().username,
+        options.reason, options.replacementReviewRun,
+      );
+      console.log(safeTerminal("Recorded " + disposition.decision + " for " + findingId + " as " + disposition.actor + "."));
+      const state = store.load(id);
+      const resume = (state.blocked?.decisions ?? []).find((decision) => decision.options.some((option) => option.action.kind === "resume_integration"));
+      if (resume) {
+        const option = resume.options.find((candidate) => candidate.action.kind === "resume_integration")!;
+        console.log("If updated evidence satisfies policy, resume only the frozen integration with: nexus operation decide " + safeTerminal(id) + " " + safeTerminal(resume.id) + " " + safeTerminal(option.id));
+      } else {
+        console.log("Inspect the updated evidence with: nexus operation quality status " + safeTerminal(id));
+      }
     }));
 
   op.command("budget")

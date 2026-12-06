@@ -7,12 +7,13 @@ import { newOperation, type QualityAiSlopReport, type QualityChangeRecord, type 
 import { OperationStore } from "../src/core/operation_runner.js";
 import { CURRENT_OPERATION_SCHEMA_VERSION, InvalidOperationStateError, migrateOperationState, qualityChangeBindingSha256, qualityReviewReportSha256, validateOperationState } from "../src/core/operation_schema.js";
 import { evaluateQualityGate } from "../src/core/quality_gate.js";
+import { qualityReviewInstructionsDigest } from "../src/core/quality_review_prompts.js";
 
 const NOW = Date.parse("2026-12-05T18:00:00.000Z");
 const digest = "a".repeat(64);
 
 function operation() {
-  return newOperation("quality-schema", "Exercise quality evidence persistence", [{ id: "impl", prompt: "Implement safely", role: "implementer" }], [
+  return newOperation("quality-schema", "Exercise quality evidence persistence", [{ id: "impl", prompt: "Implement safely", role: "implementer", acceptanceCriteria: ["The relevant behavior is verified."] }], [
     { id: "local", provider: "https://api.test", endpoint: "https://api.test/v1", model: "test", capabilities: ["tools"], rank: 0 },
   ], NOW);
 }
@@ -20,6 +21,7 @@ function operation() {
 function qualityChange(changeId = "change-1"): QualityChangeRecord {
   const binding = {
     changeId,
+    sourceUnitId: "impl",
     workspaceId: "/workspace/project",
     repositoryIdentity: "github.com/mikeholownych/nexus-code",
     taskIntent: "Implement the requested change safely.",
@@ -31,7 +33,8 @@ function qualityChange(changeId = "change-1"): QualityChangeRecord {
     candidateRevision: "2".repeat(40),
     patchSha256: digest,
     acceptanceDigest: "d".repeat(64),
-    instructionsDigest: "e".repeat(64),
+    baseInstructions: [],
+    instructionsDigest: qualityReviewInstructionsDigest([]),
     checkConfigDigest: "f".repeat(64),
   };
   return {
@@ -82,10 +85,78 @@ test("v15 operation migration adds an empty quality collection without inventing
   assert.equal(legacy.qualityChanges, undefined, "migration must not mutate its input");
 });
 
-test("a v18 record missing the quality collection is rejected", () => {
+test("v21 quality records remain readable without inventing base-revision instructions", () => {
+  const legacy = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
+  legacy.schemaVersion = 21;
+  const record = qualityChange("v21-no-instruction-manifest");
+  delete record.binding.baseInstructions;
+  record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
+  legacy.qualityChanges = [record];
+
+  const migrated = migrateOperationState(legacy);
+
+  assert.equal(migrated.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
+  assert.equal(migrated.qualityChanges[0].binding.baseInstructions, undefined);
+  assert.equal(evaluateQualityGate(migrated, record.binding.changeId, record.binding.bindingSha256, {
+    expectedCheckConfigDigest: record.binding.checkConfigDigest, requiredChecks: [],
+  }).eligible, false);
+});
+
+test("legacy frozen bindings remain readable but lack source-unit-bound eligibility", () => {
+  const op = operation();
+  const legacy = qualityChange("legacy-source-unit");
+  delete legacy.binding.sourceUnitId;
+  delete legacy.binding.baseInstructions;
+  legacy.binding.bindingSha256 = qualityChangeBindingSha256(legacy.binding);
+  op.qualityChanges.push(legacy);
+  const raw = JSON.parse(JSON.stringify(op)) as Record<string, any>;
+  raw.schemaVersion = 18;
+
+  const migrated = migrateOperationState(raw);
+
+  assert.equal(migrated.qualityChanges[0].binding.sourceUnitId, undefined);
+  assert.equal(evaluateQualityGate(migrated, legacy.binding.changeId, legacy.binding.bindingSha256, {
+    expectedCheckConfigDigest: legacy.binding.checkConfigDigest, requiredChecks: [],
+  }).eligible, false);
+});
+
+test("a current record missing the quality collection is rejected", () => {
   const current = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
   delete current.qualityChanges;
   assert.throws(() => migrateOperationState(current), InvalidOperationStateError, "current records must carry the schema field");
+});
+
+test("a frozen quality binding must identify an existing operation unit", () => {
+  const missingSource = operation();
+  const missing = qualityChange("missing-source-unit");
+  missing.binding.sourceUnitId = "missing-unit";
+  missing.binding.bindingSha256 = qualityChangeBindingSha256(missing.binding);
+  missingSource.qualityChanges.push(missing);
+  assert.throws(() => validateOperationState(missingSource), /invalid immutable binding/);
+
+  const reviewerSource = operation();
+  reviewerSource.units.push({ ...reviewerSource.units[0], id: "quality-review", role: "quality_code", title: "Quality review" });
+  const self = qualityChange("reviewer-source-unit");
+  self.binding.sourceUnitId = "quality-review";
+  self.binding.bindingSha256 = qualityChangeBindingSha256(self.binding);
+  reviewerSource.qualityChanges.push(self);
+  assert.throws(() => validateOperationState(reviewerSource), /invalid immutable binding/);
+});
+
+test("a legacy frozen binding with mismatched source criteria stays readable but cannot pass the gate", () => {
+  const op = operation();
+  const record = qualityChange();
+  record.binding.acceptanceCriteria = ["A different criterion not declared for this unit."];
+  record.binding.acceptanceDigest = "9".repeat(64);
+  record.binding.bindingSha256 = qualityChangeBindingSha256(record.binding);
+  op.qualityChanges.push(record);
+
+  assert.doesNotThrow(() => validateOperationState(op));
+  const gate = evaluateQualityGate(op, record.binding.changeId, record.binding.bindingSha256, {
+    expectedCheckConfigDigest: record.binding.checkConfigDigest, requiredChecks: [],
+  });
+  assert.equal(gate.eligible, false);
+  assert.ok(gate.reasons.some((reason) => reason.code === "CHANGE_CONTEXT_INCOMPLETE" && /differ from the source unit/.test(reason.detail)));
 });
 
 test("quality evidence is validated and survives an operation store rewrite", (t) => {
@@ -208,7 +279,29 @@ test("incomplete reviewer reports are retained but cannot satisfy the gate", () 
   op.qualityChanges.push(record);
 
   assert.doesNotThrow(() => validateOperationState(op));
-  const gate = evaluateQualityGate(op, record.binding.changeId, record.binding.bindingSha256, { requiredChecks: [] });
+  const gate = evaluateQualityGate(op, record.binding.changeId, record.binding.bindingSha256, {
+    expectedCheckConfigDigest: record.binding.checkConfigDigest, requiredChecks: [],
+  });
+  assert.equal(gate.eligible, false);
+  assert.ok(gate.reasons.some((reason) => reason.code === "REVIEW_INCOMPLETE" && reason.evidenceId === run.runId));
+});
+
+test("unknown reviewer outcomes remain explicit and cannot satisfy the gate", () => {
+  const op = operation();
+  const record = qualityChange();
+  const run = submittedCodeReview("review-unknown", "invoke-unknown", record);
+  run.outcome = "UNKNOWN";
+  run.completedAt = new Date(NOW + 1000).toISOString();
+  run.failureReason = "Provider outcome was not observed after dispatch.";
+  delete run.report;
+  delete run.reportSha256;
+  record.reviewRuns.push(run);
+  op.qualityChanges.push(record);
+
+  assert.doesNotThrow(() => validateOperationState(op));
+  const gate = evaluateQualityGate(op, record.binding.changeId, record.binding.bindingSha256, {
+    expectedCheckConfigDigest: record.binding.checkConfigDigest, requiredChecks: [],
+  });
   assert.equal(gate.eligible, false);
   assert.ok(gate.reasons.some((reason) => reason.code === "REVIEW_INCOMPLETE" && reason.evidenceId === run.runId));
 });
@@ -260,6 +353,8 @@ test("v16 submitted summaries migrate to legacy-unbound evidence and cannot reta
   const legacy = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
   legacy.schemaVersion = 16;
   const record = qualityChange();
+  delete record.binding.baseInstructions;
+  delete record.binding.sourceUnitId;
   delete record.binding.baseRevision;
   delete record.binding.candidateRevision;
   delete record.binding.repositoryIdentity;
@@ -282,15 +377,19 @@ test("v16 submitted summaries migrate to legacy-unbound evidence and cannot reta
   assert.equal(run.legacy?.legacyReportSha256, digest);
   assert.equal(run.report, undefined);
   assert.equal(run.reportSha256, undefined);
-  const gate = evaluateQualityGate(migrated, record.binding.changeId, record.binding.bindingSha256, { requiredChecks: [] });
+  const gate = evaluateQualityGate(migrated, record.binding.changeId, record.binding.bindingSha256, {
+    expectedCheckConfigDigest: record.binding.checkConfigDigest, requiredChecks: [],
+  });
   assert.equal(gate.eligible, false);
   assert.ok(gate.reasons.some((reason) => reason.code === "REVIEW_INCOMPLETE" && reason.evidenceId === "old-review"));
 });
 
-test("v17 structured reports migrate intact but cannot satisfy the v18 context-bound gate", () => {
+test("v17 structured reports migrate intact but cannot satisfy the v19 source-bound gate", () => {
   const legacy = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
   legacy.schemaVersion = 17;
   const record = qualityChange();
+  delete record.binding.baseInstructions;
+  delete record.binding.sourceUnitId;
   delete record.binding.repositoryIdentity;
   delete record.binding.taskIntent;
   delete record.binding.acceptanceCriteria;
@@ -308,7 +407,9 @@ test("v17 structured reports migrate intact but cannot satisfy the v18 context-b
   assert.equal(migratedRun.legacy?.legacyReportSha256, reportRun.reportSha256);
   assert.equal(migrated.qualityChanges[0].binding.repositoryIdentity, undefined);
   assert.deepEqual(reportRun.report, originalReport, "migration must leave the caller's original report untouched");
-  const gate = evaluateQualityGate(migrated, record.binding.changeId, record.binding.bindingSha256, { requiredChecks: [] });
+  const gate = evaluateQualityGate(migrated, record.binding.changeId, record.binding.bindingSha256, {
+    expectedCheckConfigDigest: record.binding.checkConfigDigest, requiredChecks: [],
+  });
   assert.equal(gate.eligible, false);
   assert.ok(gate.reasons.some((reason) => reason.code === "CHANGE_CONTEXT_INCOMPLETE"));
 });
@@ -337,5 +438,5 @@ test("FIXED disposition must reference a submitted review of a new candidate hea
   newChange.reviewRuns[0].report!.candidateRevision = newChange.binding.candidateRevision!;
   newChange.reviewRuns[0].report!.contextDigest = newChange.binding.bindingSha256;
   newChange.reviewRuns[0].reportSha256 = qualityReviewReportSha256(newChange.reviewRuns[0].report!);
-  assert.throws(() => validateOperationState(op), /submitted review of a new head/);
+  assert.throws(() => validateOperationState(op), /same-role submitted review of a new candidate/);
 });
