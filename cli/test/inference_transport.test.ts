@@ -540,6 +540,129 @@ test("malformed native non-streaming HTTP 200 bodies stay incomplete and durably
   }
 });
 
+test("native malformed-response settlement stays pending until recovery after persistence failure", async (t) => {
+  const savedAws = {
+    id: process.env.AWS_ACCESS_KEY_ID,
+    key: process.env.AWS_SECRET_ACCESS_KEY,
+    region: process.env.AWS_REGION,
+  };
+  process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+  process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+  process.env.AWS_REGION = "us-east-1";
+  const adapters = [
+    { id: "settlement-openai-responses", protocol: "openai-responses", auth: "bearer" },
+    { id: "settlement-anthropic-messages", protocol: "anthropic-messages", auth: "bearer" },
+    { id: "settlement-gemini", protocol: "gemini-generate-content", auth: "bearer" },
+    { id: "settlement-bedrock", protocol: "bedrock-converse", auth: "sigv4" },
+  ] as const;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-native-malformed-settlement-fail-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let providerResponded = false;
+  try {
+    await withServer((_req, res) => {
+      providerResponded = true;
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      res.end("{not valid JSON");
+    }, async (primary, primarySeen) => {
+      await withServer((_req, res, body) => {
+        respondToChatRequest(res, body, "fallback must not receive an unsettled request");
+      }, async (fallback, fallbackSeen) => {
+        const workspace = path.join(root, "workspace");
+        const stateDir = path.join(root, "state");
+        const home = path.join(root, "home");
+        fs.mkdirSync(workspace);
+        fs.mkdirSync(home);
+        const store = new OperationStore(workspace, stateDir, home);
+
+        for (const [index, adapter] of adapters.entries()) {
+          providerResponded = false;
+          setOperatorProviders([{
+            id: adapter.id,
+            label: `${adapter.protocol} malformed-settlement fixture`,
+            protocol: adapter.protocol,
+            auth: adapter.auth,
+            baseUrl: primary,
+            usage: "native",
+            methods: [],
+          }]);
+          const state = newOperation(
+            `op-native-malformed-settlement-${index}`,
+            `Keep malformed ${adapter.protocol} response settlement recoverable`,
+            [{ id: "unit", prompt: "one bounded request" }],
+            [{ id: "provider", provider: "https://provider.invalid", endpoint: primary, model: "m", capabilities: ["tools"], rank: 0 }],
+            Date.now(),
+            { maxInferenceCalls: 1 },
+          );
+          store.save(state);
+          let settlementFailureInjected = false;
+          const primaryStart = primarySeen.length;
+          const fallbackStart = fallbackSeen.length;
+          const runner = new OperationRunner(state, {
+            executor: {
+              run: async () => {
+                try {
+                  const response = await client(primary, {
+                    provider: adapter.id,
+                    apiKey: "fixture-key",
+                    fallbackEndpoints: [fallback],
+                  }).chatCompletion(msgs, []);
+                  return { kind: "completed", summary: response.content ?? "", outcome: "NOT_REQUIRED" };
+                } catch (error) {
+                  if (error instanceof InferenceAdmissionPersistenceError) throw error;
+                  if (error instanceof InferenceError) {
+                    return { kind: "failed", cause: "EXECUTION_FAILED", reason: "native provider returned malformed JSON", question: "The provider response could not be parsed.", options: [] };
+                  }
+                  throw error;
+                }
+              },
+            },
+            persist: (saved) => {
+              if (!settlementFailureInjected && providerResponded && saved.inferenceCalls === 1 && saved.pendingInferenceCalls?.length === 0) {
+                settlementFailureInjected = true;
+                throw new Error(`injected ${adapter.protocol} malformed-response settlement persistence failure`);
+              }
+              store.save(saved);
+            },
+          });
+
+          const result = await runner.run();
+          assert.equal(settlementFailureInjected, true, `${adapter.protocol}: settlement save failure was injected`);
+          assert.equal(primarySeen.length - primaryStart, 1, `${adapter.protocol}: the malformed provider response was received once`);
+          assert.equal(fallbackSeen.length - fallbackStart, 0, `${adapter.protocol}: uncertain response settlement cannot fail over`);
+          assert.notEqual(result.status, "COMPLETE", `${adapter.protocol}: failed settlement cannot complete the operation`);
+          const durable = store.load(state.id);
+          assert.equal(durable.inferenceCalls, 1, `${adapter.protocol}: the dispatched request remains charged`);
+          assert.deepEqual(durable.pendingInferenceCalls, [1], `${adapter.protocol}: the failed settlement keeps the durable dispatch marker`);
+          assert.equal(durable.inferenceOutcomeUnknowns, 0, `${adapter.protocol}: uncertainty is not claimed before its persistence succeeds`);
+          assert.equal(durable.status, "PAUSED", `${adapter.protocol}: the failed settlement pauses the operation`);
+
+          let executorCalled = false;
+          let prepared = false;
+          const recovered = await driveOperation(durable, {
+            store,
+            entry: "existing",
+            resumeAfterDecision: true,
+            executor: { run: async () => { executorCalled = true; throw new Error("recovery must not replay the native provider request"); } },
+            prepare: () => { prepared = true; throw new Error("recovery must reconcile before preparing the unit"); },
+          });
+          assert.equal(executorCalled, false, `${adapter.protocol}: recovery reconciles before execution`);
+          assert.equal(prepared, false, `${adapter.protocol}: recovery does not prepare before reconciliation`);
+          assert.equal(recovered.inferenceCalls, 1, `${adapter.protocol}: recovery keeps the request charged`);
+          assert.equal(recovered.inferenceOutcomeUnknowns, 1, `${adapter.protocol}: recovery records the unknown outcome`);
+          assert.deepEqual(recovered.pendingInferenceCalls, [], `${adapter.protocol}: recovery clears pending only after recording unknown`);
+          assert.notEqual(recovered.status, "COMPLETE", `${adapter.protocol}: recovery cannot convert the malformed result into success`);
+          assert.equal(primarySeen.length - primaryStart, 1, `${adapter.protocol}: recovery sends no duplicate provider request`);
+        }
+      });
+    });
+  } finally {
+    setOperatorProviders([]);
+    if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
+    if (savedAws.key === undefined) delete process.env.AWS_SECRET_ACCESS_KEY; else process.env.AWS_SECRET_ACCESS_KEY = savedAws.key;
+    if (savedAws.region === undefined) delete process.env.AWS_REGION; else process.env.AWS_REGION = savedAws.region;
+  }
+});
+
 test("HTTP failure settlement follows provider execution classification across chat and native paths", async (t) => {
   const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
   process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
