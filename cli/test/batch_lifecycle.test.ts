@@ -9,6 +9,7 @@ import { findSlash } from "../src/slash/catalog.js";
 import { replReadOnlyAllowed } from "../src/repl.js";
 import { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission } from "../src/core/inference_admission.js";
 import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
+import { STALE_PAUSE_PREFIX } from "../src/core/driver_identity.js";
 import { newOperation } from "../src/core/operation.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
@@ -214,6 +215,32 @@ test("pause is durable and resume continues the same batch", async () => {
     const resumed = await runner.resume(operation.id);
     assert.equal(resumed.status, "COMPLETE");
     assert.equal(fixture.store.load(operation.id).status, "COMPLETE");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("explicit batch resume clears a persisted stale-driver pause before dispatch", async () => {
+  const fixture = workspaceFixture();
+  let runs = 0;
+  const executor: WorkUnitExecutor = {
+    async run() {
+      runs += 1;
+      return { kind: "completed", summary: "recovered", outcome: "NOT_REQUIRED" };
+    },
+  };
+  try {
+    const operation = newOperation("batch-stale-resume", "Resume after stale driver review", [{ id: "one", prompt: "work" }], [resource], Date.now());
+    operation.status = "PAUSED";
+    operation.pauseReason = `${STALE_PAUSE_PREFIX} prior driver stopped; operator reviewed and chose to resume.`;
+    fixture.store.save(operation);
+
+    const runner = new BatchOrchestrator(fixture.config, { store: fixture.store, executor, resources: [resource] });
+    const resumed = await runner.resume(operation.id);
+
+    assert.equal(resumed.status, "COMPLETE");
+    assert.equal(fixture.store.load(operation.id).pauseReason, undefined);
+    assert.equal(runs, 1, "the explicit resume should dispatch the pending unit exactly once");
   } finally {
     fixture.cleanup();
   }
