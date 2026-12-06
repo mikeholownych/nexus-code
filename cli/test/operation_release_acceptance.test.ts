@@ -661,6 +661,28 @@ test("quality reviewer attempts are durable before dispatch and all three bound 
   assert.equal(new Set(record.reviewRuns.map((run) => run.invocationId)).size, 3);
 });
 
+test("a changed candidate without acceptance criteria cannot bypass the mandatory quality gate", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-gate-no-criteria-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-quality-gate-no-criteria", [
+    { id: "u1", title: "u1", prompt: "Make a repository change.", executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
+  ]);
+  const runner = new OperationRunner(state, { executor: writingExecutor });
+
+  const result = await runner.run();
+
+  assert.equal(result.status, "BLOCKED", "missing task criteria must not disable pre-merge evidence requirements");
+  assert.equal((result.integrations ?? []).some((receipt) => receipt.unitId === "u1"), false);
+  const record = result.qualityChanges.find((item) => item.binding.sourceUnitId === "u1");
+  assert.ok(record, "the frozen candidate must have a durable quality record");
+  assert.equal(record.checkRuns[0]?.outcome, "PASSED", "the configured candidate check should run before the incomplete-context block");
+  assert.equal(record.reviewRuns.length, 0, "reviewers must not approve a change without acceptance criteria");
+});
+
 test("a failing frozen-candidate check blocks reviewers and integration", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-candidate-check-failure-"));
   const workspace = makeRepo();
