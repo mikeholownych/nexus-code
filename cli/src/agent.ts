@@ -505,6 +505,7 @@ export class AutonomousAgent {
 
     if ((this.role && isReadOnlyRole(this.role)) || this.isolatedReviewer) {
       this.config = { ...this.config, readOnly: true, approvalMode: "read-only", fullAccess: false };
+      config = this.config;
     }
     this.configuredFullAccess = Boolean(this.config.fullAccess);
     const initialReadOnly = this.isReadOnly();
