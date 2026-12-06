@@ -2048,6 +2048,27 @@ function pauseForStaleDriver(state: DurableOperationState): string | undefined {
   return verdict.reason;
 }
 
+/** Settle reviewer intents only after stale-driver detection proves the previous operation process is gone. */
+function settleStaleQualityReviews(state: DurableOperationState, store: OperationStore): string | undefined {
+  for (const record of state.qualityChanges) {
+    for (const pending of record.reviewRuns.filter((run) => run.outcome === "PENDING")) {
+      const settled: QualityReviewRun = {
+        ...pending,
+        completedAt: new Date().toISOString(),
+        outcome: "UNKNOWN",
+        failureReason: "the process ended before the reviewer result was durably observed; automatic replay is disabled",
+      };
+      try {
+        const persisted = store.appendQualityChangeEvidence(state.id, record.binding.changeId, { reviewRuns: [settled] });
+        record.reviewRuns = persisted.reviewRuns;
+      } catch (error: any) {
+        return `an interrupted quality review '${pending.role}' could not be reconciled (${String(error?.message ?? error)})`;
+      }
+    }
+  }
+  return undefined;
+}
+
 /** A paused/cancelled operation may still contain a provider request whose response was never durably observed. */
 function pauseForPendingProviderRequests(state: DurableOperationState, store: OperationStore): boolean {
   if (state.status !== "CANCELLED" && state.status !== "PAUSED") return false;
@@ -2130,6 +2151,15 @@ function reconcileExistingDriver(
   if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
   refuseLiveForeignDriver(state);
   pauseForStaleDriver(state);
+  if (hasStaleDriverPause(state)) {
+    const reviewFailure = settleStaleQualityReviews(state, store);
+    if (reviewFailure) {
+      state.pauseReason = `${state.pauseReason ?? "Paused after an interrupted operation."} ${reviewFailure}; no reviewer was replayed.`;
+      state.updatedAt = new Date().toISOString();
+      store.save(state);
+      return state;
+    }
+  }
   // The first explicit resume after cancellation or a failed settlement only records an outstanding request as unknown.
   // A subsequent resume is a separate operator action after this pause has been persisted and displayed.
   if (pauseForPendingProviderRequests(state, store)) return state;
