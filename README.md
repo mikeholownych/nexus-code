@@ -307,3 +307,13 @@ Contributions are welcome:
 Nexus Code is dual-licensed open-source software:
 - The TypeScript agent, CLI, and sidecar (`cli/`) and root repository files are licensed under the **[MIT License](LICENSE)**.
 - The Rust workspace tools and native terminal UI (`core/`) are licensed under the **[Apache-2.0 License](https://www.apache.org/licenses/LICENSE-2.0)** (see `core/Cargo.toml`).
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=mikeholownych%2Fnexus-code&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=mikeholownych/nexus-code&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=mikeholownych/nexus-code&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=mikeholownych/nexus-code&type=date&legend=top-left" />
+ </picture>
+</a>
