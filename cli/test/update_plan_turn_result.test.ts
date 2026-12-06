@@ -76,7 +76,9 @@ test("an interrupted durable researcher plan update does not become carried work
     const completed = await resumed.runTurn("Finish the read-only research task.", undefined, { resume: true, step: true });
     assert.equal(completed.outcome, "NOT_REQUIRED");
     assert.equal(completed.unverifiedChangesPending, false);
-    assert.deepEqual(fs.readdirSync(repo).filter((entry) => entry !== ".git"), ["base.txt"], "read-only researcher leaves the workspace unchanged");
+    // Inference receipts are intentionally stored under .nexus; they are runtime metadata, not workspace code changes.
+    const workspaceFiles = fs.readdirSync(repo).filter((entry) => entry !== ".git" && entry !== ".nexus");
+    assert.deepEqual(workspaceFiles, ["base.txt"], "read-only researcher leaves workspace code unchanged");
   } finally {
     first.shutdown();
     resumed?.shutdown();
