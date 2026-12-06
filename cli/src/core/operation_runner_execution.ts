@@ -546,7 +546,9 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
     const durable = qualityRole === undefined;
     const agent = this.opts.createAgent
       ? this.opts.createAgent(agentConfig, 1, { durable, role: unit.role, unitId: unit.id })
-      : new AutonomousAgent(agentConfig, 1, undefined, { durable, role: unit.role, unitId: unit.id });
+      : qualityRole
+        ? new AutonomousAgent(agentConfig, 1, undefined, { durable: false, role: unit.role, unitId: unit.id })
+        : new AutonomousAgent(agentConfig, 1, undefined, { durable: true, role: unit.role, unitId: unit.id });
     if (this.opts.createAgent) {
       if (agent.durable !== durable) (agent as any).durable = durable;
       if (unit.role && !agent.role) (agent as any).role = unit.role;
