@@ -851,9 +851,20 @@ function persistOperationStart(
     }
     const prior = agent.stateManager.loadTaskState(durableTaskId).currentOperation;
     if (prior && ["in_flight", "outcome_unknown", "interrupted"].includes(prior.status) && !reissuesInterrupted) {
-      throw new Error(
-        `a prior ${prior.status.replaceAll("_", " ")} operation (${prior.toolName}) may already have taken effect; inspect and reconcile it before starting another side effect`,
-      );
+      const capability = agent.capabilityRegistry?.getByToolName?.(toolName);
+      // Non-mutating orchestration tools (such as task_completed) do not perform workspace side effects
+      // and must neither overwrite the unresolved operation slot nor poison persistenceFailure.
+      if (capability?.mutating !== true) {
+        return { persisted: false };
+      }
+      // Block unrelated mutating side effects while an active or outcome-unknown operation awaits reconciliation.
+      // Distinct calls after a process-crash interruption (I-EFFECT-3) remain allowed while identical/legacy retries
+      // are guarded by `reissuesInterrupted`.
+      if (prior.status === "in_flight" || prior.status === "outcome_unknown" || prior.outcomeUnknown === true) {
+        throw new Error(
+          `a prior ${prior.status.replaceAll("_", " ")} operation (${prior.toolName}) may already have taken effect; inspect and reconcile it before starting another side effect`,
+        );
+      }
     }
     const targetResources = toolName === "browser_screenshot"
       ? [path.resolve(

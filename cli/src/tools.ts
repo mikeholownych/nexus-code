@@ -1666,10 +1666,11 @@ export class RustCoreBridge {
         };
       }
       if (["run_tests", "lsp_hover", "lsp_definition", "lsp_diagnostics"].includes(toolName)) {
+        const suffix = toolName.startsWith("lsp_") ? "; language server not started." : ".";
         return {
           success: false,
           output: "",
-          error: `Read-only mode violation: Execution tool '${toolName}' is blocked in read-only mode.`,
+          error: `Read-only mode violation: Execution tool '${toolName}' is blocked in read-only mode${suffix}`,
           denialReason: "READ_ONLY_DENIED",
         };
       }

@@ -142,7 +142,7 @@ export function getProjectRules(workspace: string, options: { trusted?: boolean 
           // suspected prompt injections so they cannot override Nexus policy, approvals, or task boundaries.
           const scan = scanForInjection(trimmed);
           const body = scan.suspected ? fenceSuspected(`project_rules:${filename}`, trimmed, scan) : trimmed;
-          sections.push(`### Project Instructions (loaded from ${loaded}; untrusted repository data):\n${body}`);
+          sections.push(`### Project Instructions (loaded from ${loaded}) [untrusted repository data]:\n${body}`);
         }
       } catch {
         // ignore read error
