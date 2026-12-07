@@ -18,12 +18,13 @@ const report = (message) => fs.writeSync(3, `${JSON.stringify(message)}\n`);
 const stream = run({ files, concurrency: 1, isolation: "process", execArgv: ["--import", "tsx"] });
 let timer;
 let tail = [];
+let activeTest;
 const lastLines = (text) => { tail = [...tail, ...String(text).split("\n").filter(Boolean)].slice(-20); };
 const watch = (file) => {
   clearTimeout(timer);
   tail = [];
   const timeoutSecs = timeoutSecondsForTestFile(file, cwd, defaultTimeoutSecs, hasExplicitTimeout);
-  timer = setTimeout(() => report({ timeout: file, timeoutSecs, tail }), timeoutSecs * 1000);
+  timer = setTimeout(() => report({ timeout: file, timeoutSecs, activeTest, tail }), timeoutSecs * 1000);
 };
 // The watchdog is armed by the first top-level event of each file. Node 24 emits one named after the file itself; Node 22
 // (process isolation) emits only the file's own top-level tests, so keying on a file-named event never armed it there.
@@ -35,6 +36,11 @@ const reportDuration = (file) => {
   report({ duration: { file: path.relative(cwd, file).split(path.sep).join("/"), secs: Math.round(secondsSinceStart() * 100) / 100 } });
 };
 stream.on("test:dequeue", (e) => {
+  if (e.file) {
+    // Preserve the last test Node started so a file-level timeout identifies the blocked test, not only its file.
+    // This state is emitted only if the watchdog fires; successful runs remain silent.
+    activeTest = { name: String(e.name).replace(/\s+/g, " ").slice(0, 240), nesting: e.nesting };
+  }
   if (e.nesting === 0 && e.file && e.file !== current) {
     reportDuration(current);
     current = e.file;
