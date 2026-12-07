@@ -29,7 +29,7 @@ test("a scheduled run that asks for approval is denied and ends BLOCKED, never l
   );
   try {
     await trustRepo(world, repo);
-    await addSchedule(world, repo, "Fetch https://example.test/ and run touch ran.txt.", "--name", "asks", "--every", "5m", "--allow-worktree-write", "-e", gw.url, "-m", "m");
+    await addSchedule(world, repo, "Fetch https://example.test/ and run touch ran.txt.", "--name", "asks", "--every", "5m", "--allow-worktree-write", "--verifier", "node --test", "-e", gw.url, "-m", "m");
     await addSchedule(world, repo, "Say that you are alive.", "--name", "other", "--every", "5m", "-e", gw.url, "-m", "m");
     await world.startRunner();
     reseed(world, "asks", 4);
