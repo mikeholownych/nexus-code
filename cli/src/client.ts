@@ -362,6 +362,32 @@ const MAX_TIMER_MS = 2_147_483_647;
 export const DEFAULT_INFERENCE_TOTAL_TIMEOUT_MS = 900_000;
 export const MAX_INFERENCE_TOTAL_TIMEOUT_MS = 3_600_000;
 
+/** Read a Fetch Response body while enforcing an AbortSignal bound even if the runtime stream stalls on abort. */
+async function readResponseBodyWithSignal<T>(res: Response, read: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  const abortError = () => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  if (signal.aborted) {
+    res.body?.cancel(abortError()).catch(() => {});
+    throw abortError();
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      const reason = abortError();
+      res.body?.cancel(reason).catch(() => {});
+      reject(reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const pending = read();
+  // Prevent unhandled rejection if the abort promise settles first and `read()` rejects later.
+  pending.catch(() => {});
+  try {
+    return await Promise.race([pending, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export function inferenceTotalTimeoutMs(raw: string | undefined = process.env.LOCAL_LLM_TIMEOUT_MS): number {
   const configured = raw === undefined || raw === "" ? Number.NaN : Number(raw);
   return Number.isFinite(configured) && configured > 0
@@ -1929,11 +1955,11 @@ export class LocalLlmClient {
         }
 
         if (!res.ok) {
-          const errText = await res.text();
+          const errText = await readResponseBodyWithSignal(res, () => res.text(), watchdog.signal);
           throw this.httpError(res.status, errText, requestId, res.headers);
         }
         parsingSuccessfulJsonBody = true;
-        data = await res.json();
+        data = await readResponseBodyWithSignal(res, () => res.json(), watchdog.signal);
         parsingSuccessfulJsonBody = false;
       } catch (err: any) {
         watchdog?.done();
@@ -2146,7 +2172,7 @@ export class LocalLlmClient {
 
       if (!res.ok || !res.body) {
         try {
-          const errText = await res.text();
+          const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
           const failure = this.httpError(res.status, errText, requestId, res.headers);
           settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
           throw failure;
@@ -2352,7 +2378,7 @@ export class LocalLlmClient {
       const requestWatchdog = watchdog!;
       if (!res.ok || (stream && !res.body)) {
         try {
-          const errText = await res.text();
+          const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
           const failure = this.httpError(res.status, errText, requestId, res.headers);
           settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
           throw failure;
@@ -2370,7 +2396,7 @@ export class LocalLlmClient {
       if (!stream) {
         let data: any;
         try {
-          data = await res.json();
+          data = await readResponseBodyWithSignal(res, () => res.json(), requestWatchdog.signal);
           settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
         } catch (err: any) {
           if (err instanceof InferenceAdmissionPersistenceError) throw err;

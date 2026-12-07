@@ -13,6 +13,7 @@ import { activateInferenceSubmissionAdmissionScope, InferenceAdmissionPersistenc
 import { newOperation } from "../src/core/operation.js";
 import { driveOperation, OperationRunner } from "../src/core/operation_runner.js";
 import { OperationStore } from "../src/core/operation_runner_persistence.js";
+import { SharedResourceAdmission } from "../src/core/shared_resource_admission.js";
 import { staleDriver } from "../src/core/driver_identity.js";
 import { setOperatorProviders } from "../src/providers.js";
 import { encodeFrame } from "../src/protocols/aws_eventstream.js";
@@ -344,6 +345,7 @@ test("a non-streaming response body timeout is durably unknown after headers arr
       );
       let failure: unknown;
       const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
         executor: {
           run: async () => {
             try {
@@ -422,6 +424,7 @@ test("native non-streaming response body timeouts are durably unknown across sup
         );
         let failure: unknown;
         const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
           executor: {
             run: async () => {
               try {
@@ -506,6 +509,7 @@ test("malformed native non-streaming HTTP 200 bodies stay incomplete and durably
         );
         let failure: unknown;
         const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
           executor: {
             run: async () => {
               try {
@@ -599,6 +603,7 @@ test("native malformed-response settlement stays pending until recovery after pe
           const primaryStart = primarySeen.length;
           const fallbackStart = fallbackSeen.length;
           const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
             executor: {
               run: async () => {
                 try {
@@ -701,6 +706,7 @@ test("HTTP failure settlement follows provider execution classification across c
         );
         let failure: unknown;
         const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
           executor: {
             run: async () => {
               try {
@@ -766,6 +772,7 @@ test("a local chat endpoint finish_reason=error cannot complete a durable operat
       );
       let failure: unknown;
       const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
         executor: {
           run: async () => {
             try {
@@ -817,6 +824,7 @@ test("DNS failures settle as NOT_EXECUTED in chat, stream, and native dispatch",
     const state = newOperation(`op-${id}`, "Classify provider DNS failures", [{ id: "unit", prompt: "one bounded request" }], [resource], Date.now(), { maxInferenceCalls: 1 });
     let failure: unknown;
     const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
       executor: {
         run: async () => {
           try {
@@ -946,6 +954,7 @@ describe("inference transport: TLS with a private trust root", { skip: !haveOpen
         { maxInferenceCalls: 1 },
       );
       const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
         executor: {
           run: async () => {
             await request();
@@ -1157,6 +1166,7 @@ test("a response lost after provider dispatch remains a durable unknown outcome"
         { maxInferenceCalls: 1 },
       );
       const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
         executor: {
           run: async () => {
             await client(base).chatCompletionStream(msgs, [], () => {});
@@ -1212,6 +1222,7 @@ test("a failed durable response settlement does not fail over or replay a provid
           { maxInferenceCalls: 2 },
         );
         const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
           executor: {
             run: async () => {
               const llm = client(primary, { fallbackEndpoints: [fallback] });
@@ -1298,6 +1309,7 @@ test("malformed non-streaming HTTP 200 response is reported as provider output a
       );
       let failure: unknown;
       const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
         executor: {
           run: async () => {
             try {
@@ -1356,6 +1368,7 @@ test("a failed durable dispatch marker sends no provider request and does not fa
         );
         let injected = false;
         const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
           executor: {
             run: async () => {
               const llm = client(primary, { fallbackEndpoints: [fallback] });
@@ -1432,6 +1445,7 @@ test("a failed native dispatch-marker save sends no provider request", async (t)
       let injected = false;
       try {
         const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
           executor: { run: async () => {
             const answer = await client(primary, {
               provider: "test-anthropic-native-dispatch-marker",
@@ -2328,6 +2342,7 @@ test("native response-settlement persistence failure remains pending until recov
     let settlementFailureInjected = false;
     try {
       const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
         executor: { run: async () => {
           const answer = await client(base, { provider: "test-anthropic-native-recovery" }).chatCompletion(msgs, []);
           return { kind: "completed", summary: answer.content, outcome: "NOT_REQUIRED" };
@@ -2401,6 +2416,7 @@ test("operator cancellation after a partial provider stream persists an unknown 
         { maxInferenceCalls: 1 },
       );
       const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
         executor: {
           run: async () => {
             try {
@@ -2463,6 +2479,7 @@ test("a stale keep-alive reset cannot send an operation POST more than once", as
     );
     const llm = client(base);
     const runner = new OperationRunner(state, {
+        resourceAdmission: new SharedResourceAdmission(path.join(home, "resource-admission")),
       executor: {
         run: async () => {
           await llm.chatCompletion(msgs, []);
