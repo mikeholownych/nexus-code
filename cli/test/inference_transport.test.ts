@@ -374,6 +374,52 @@ test("a non-streaming response body timeout is durably unknown after headers arr
   }
 });
 
+test("request token counting stops reading a stalled body when its caller cancels", async () => {
+  const realFetch = globalThis.fetch;
+  let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  globalThis.fetch = (async () => new Response(new ReadableStream<Uint8Array>({ start: (controller) => { bodyController = controller; } }))) as any;
+  const abort = new AbortController();
+  try {
+    const pending = client("http://127.0.0.1:1/v1").countRequestTokens(msgs, [], "token-count-cancel", abort.signal);
+    setTimeout(() => abort.abort(new Error("operator cancelled token counting")), 20);
+    const outcome = await Promise.race([
+      pending.then((value) => ({ kind: "resolved" as const, value }), (error) => ({ kind: "rejected" as const, error })),
+      new Promise<{ kind: "hung" }>((resolve) => setTimeout(() => resolve({ kind: "hung" }), 250)),
+    ]);
+    assert.notEqual(outcome.kind, "hung", "a stalled metadata response must not outlive caller cancellation");
+    assert.equal(outcome.kind, "rejected");
+    if (outcome.kind === "rejected") assert.equal((outcome.error as any).kind, "aborted");
+  } finally {
+    bodyController?.error(new Error("test cleanup"));
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("embedding response body reads stop at the metadata deadline", async () => {
+  const realFetch = globalThis.fetch;
+  const realTimeout = AbortSignal.timeout;
+  let bodyController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let status = 200;
+  globalThis.fetch = (async () => new Response(new ReadableStream<Uint8Array>({ start: (controller) => { bodyController = controller; } }), { status })) as any;
+  AbortSignal.timeout = ((ms: number) => realTimeout.call(AbortSignal, Math.min(ms, 20))) as typeof AbortSignal.timeout;
+  try {
+    for (status of [200, 503]) {
+      bodyController = undefined;
+      const pending = client("http://127.0.0.1:1/v1").generateEmbedding("small test input");
+      const outcome = await Promise.race([
+        pending.then((value) => ({ kind: "resolved" as const, value }), (error) => ({ kind: "rejected" as const, error })),
+        new Promise<{ kind: "hung" }>((resolve) => setTimeout(() => resolve({ kind: "hung" }), 250)),
+      ]);
+      assert.notEqual(outcome.kind, "hung", `HTTP ${status}: a stalled embedding body must not outlive the metadata deadline`);
+      assert.equal(outcome.kind, "rejected", `HTTP ${status}: incomplete embedding responses cannot succeed`);
+      bodyController?.error(new Error("test cleanup"));
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    AbortSignal.timeout = realTimeout;
+  }
+});
+
 test("native non-streaming response body timeouts are durably unknown across supported adapters", async (t) => {
   const savedTimeout = process.env.LOCAL_LLM_TIMEOUT_MS;
   const savedAws = {
