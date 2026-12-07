@@ -367,6 +367,15 @@ export interface OperationGitState {
   integrationVerifiers?: string[];
   /** Operator-accepted definitions for the isolated candidate. */
   verificationChecks?: OperationVerificationCheck[];
+  /** Explicit owner adoption of a current verifier policy for a legacy operation that had no typed checks. */
+  verificationPolicyAdoption?: {
+    source: "current-operator-policy";
+    adoptedAt: string;
+    actor: string;
+    reason: string;
+    checkIds: string[];
+    recoveryDecisions: Array<{ unitId: string; decisionId: string; optionId: string }>;
+  };
   acceptedPlanDigest?: string;
   /** The most recent declared-check failure retained per integrating unit. */
   retainedVerificationCandidates?: RetainedVerificationCandidate[];

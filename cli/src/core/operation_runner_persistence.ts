@@ -89,6 +89,14 @@ const QUALITY_EVIDENCE_COLLECTIONS = ["checkRuns", "reviewRuns", "findingDisposi
  * entire state file remain outside the store's trust boundary.
  */
 function assertQualityEvidenceAppendOnly(existing: DurableOperationState, next: DurableOperationState): void {
+  if (existing.git?.verificationChecks !== undefined
+      && !isDeepStrictEqual(existing.git.verificationChecks, next.git?.verificationChecks)) {
+    throw new Error("An operation's accepted verification checks cannot be changed or removed.");
+  }
+  if (existing.git?.verificationPolicyAdoption !== undefined
+      && !isDeepStrictEqual(existing.git.verificationPolicyAdoption, next.git?.verificationPolicyAdoption)) {
+    throw new Error("An operation's verifier policy adoption record cannot be changed or removed.");
+  }
   const nextById = new Map(next.qualityChanges.map((change) => [change.binding.changeId, change]));
   for (const prior of existing.qualityChanges) {
     const current = nextById.get(prior.binding.changeId);
