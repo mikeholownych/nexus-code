@@ -1664,7 +1664,7 @@ describe("V2: process death while a subagent ran", () => {
     let run: ReturnType<typeof cliProcess> | undefined;
     try {
       const spec = writeSpec(home, "cont-subagent", gw, "OBJ-DELEGATE: have a subagent write child.txt.", true);
-      run = cliProcess(["operation", "run", spec, "-w", ws, "-s", "6", "-j"], { cwd: ws, home });
+      run = cliProcess(["--authoritative-verifier", "true", "operation", "run", spec, "-w", ws, "-s", "6", "-j"], { cwd: ws, home });
       const result = await run.done();
       assert.equal(result.code, 0, result.err);
       assert.ok(gw.requests.length >= 1, "the durable parent ran");

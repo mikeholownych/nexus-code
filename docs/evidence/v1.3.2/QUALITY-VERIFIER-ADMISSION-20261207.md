@@ -45,6 +45,22 @@ An earlier broader targeted run on Node 24 reported **26/27**, with the accepted
 
 Another broad CLI suite remains active in a separate worktree, owned by another session. It was not modified or stopped. The successful four-file reruns occurred while that process was still present.
 
+## PR CI failure and root cause
+
+On PR #1187 head `d0716c26dfffc4d8fa189d24154de34cf083aa06`, Node 24 shard 4 failed after the 10-minute hang bound. The uploaded `test-shard-node24-4of4` artifact reports **958 tests, 957 passed, 1 failed**. The failed test was `test/durable_continuity.test.ts:1647`, “a durable unit without a transient worktree refuses a writable child before inference.” The failure was a direct admission error: expected CLI exit code 0, observed 2, with `isolated operations require an operator-configured verifier`.
+
+Five-whys trace:
+
+1. Why did the shard fail? The test process exited 2 instead of 0.
+2. Why did the CLI exit 2? Isolated operation admission refused to start without an operator-configured verifier.
+3. Why was no verifier available? This test's `cliProcess()` arguments did not provide one, and its per-test HOME deliberately clears inherited operator environment values.
+4. Why did the missing fixture precondition go unnoticed? Before verifier admission became mandatory, the test only needed an isolated spec and gateway to reach the subagent behavior.
+5. Why does this not indicate a subagent-containment regression? The refusal happened before provider inference and before the subagent path; the test never reached its assertions about writable child worktrees.
+
+The fix adds `--authoritative-verifier true` to this test's CLI invocation, making the operator-owned verifier precondition explicit while retaining the intended assertion that a child cannot write without an admitted transient worktree. The exact test passed 1/1 on Node 24.11.1 and Node 22.23.5 after the fixture correction; `npm run build` and `git diff --check` also passed after the correction. The rest of the failed shard was green. The root cause of the earlier separate one-test parallel scheduling observation remains unknown.
+
+PR #1187 must be rerun on the corrected head. Do not merge based on the initial failed CI run or the single local regression pass.
+
 ## Remaining limits
 
 - No real local-provider task was run for this slice; the tests use a loopback provider fixture to prove admission ordering only.
