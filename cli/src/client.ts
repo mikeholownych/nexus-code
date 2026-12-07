@@ -1693,6 +1693,7 @@ export class LocalLlmClient {
     }
     let res: Response | undefined;
     let text = "";
+    const requestSignal = metadataSignal(signal);
     for (let i = 0; i < urls.length; i++) {
       const url = urls[i];
       const reqBody = kind === "llamacpp" && url === `${root}/tokenize`
@@ -1703,14 +1704,19 @@ export class LocalLlmClient {
           method: "POST",
           headers: { "Content-Type": "application/json", ...this.authorization(url), "X-Request-ID": requestId, ...this.routingHeaders(ep) },
           body: JSON.stringify(reqBody),
-          signal: metadataSignal(signal),
+          signal: requestSignal,
           ...this.fetchPolicy(),
         });
       } catch (err: any) {
         if (signal?.aborted) throw new TokenCountError("aborted", "cancelled");
         throw new TokenCountError("unavailable", boundedProviderText(String(err?.message ?? err)).slice(0, 160));
       }
-      text = await res.text().catch(() => "");
+      try {
+        text = await readResponseBodyWithSignal(res, () => res!.text(), requestSignal);
+      } catch (err: any) {
+        if (signal?.aborted) throw new TokenCountError("aborted", "cancelled");
+        throw new TokenCountError("unavailable", boundedProviderText(String(err?.message ?? err)).slice(0, 160));
+      }
       if ((res.status === 404 || res.status === 405) && i + 1 < urls.length && !/blocked|capacity/i.test(text)) {
         continue;
       }
@@ -2493,6 +2499,7 @@ export class LocalLlmClient {
     if (this.embeddingsUnsupported) throw new Error(this.embeddingsUnsupported);
     return this.executeWithFailover("generateEmbedding", async (currentEp) => {
       const url = this.endpointUrl(currentEp, "/embeddings");
+      const requestSignal = metadataSignal();
 
       // 1. Egress Interception & Quarantine (DISC-001..003, CTX-006, FAIL-003)
       const egressEvaluation = this.boundary.evaluateEgress(
@@ -2523,17 +2530,18 @@ export class LocalLlmClient {
           model: model || this.model,
           input: outboundText,
         }),
-        signal: metadataSignal(),
+        signal: requestSignal,
         ...this.fetchPolicy(),
       });
 
       if (!res.ok) {
-        const message = `Embedding request failed (${res.status}): ${boundedProviderText(await res.text())}`;
+        const responseText = await readResponseBodyWithSignal(res, () => res.text(), requestSignal);
+        const message = `Embedding request failed (${res.status}): ${boundedProviderText(responseText)}`;
         if (res.status === 404 || res.status === 501) this.embeddingsUnsupported = `${message} (embeddings are off for this session)`;
         throw new Error(message);
       }
 
-      const data: any = await res.json();
+      const data: any = await readResponseBodyWithSignal(res, () => res.json(), requestSignal);
       if (data.data && Array.isArray(data.data) && data.data[0]?.embedding) {
         return data.data[0].embedding;
       }
