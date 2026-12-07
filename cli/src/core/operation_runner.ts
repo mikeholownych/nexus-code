@@ -23,7 +23,7 @@ import {
   type ResourceDescriptor,
 } from "./resources.js";
 import { createOperationAccountIdentity } from "./account_identity.js";
-import { computeCandidateIdentitySync } from "./candidate.js";
+import { computeCandidateIdentitySync, type CandidateIdentity } from "./candidate.js";
 import type { InferenceFailure } from "./turn.js";
 import { OperationRevalidator } from "./operation_runner_revalidation.js";
 import { reportOperationDiagnostic, type OperationDiagnosticHandler } from "./operation_runner_diagnostics.js";
@@ -868,13 +868,22 @@ export class OperationRunner {
       let frozenCandidate: FrozenOperationCandidate;
       let boundResult = result;
       try {
-        const preFreezeCandidateId = this.candidateFor(unit)?.digest;
+        const preFreezeIdentity = result.verification ? this.candidateIdentityFor(unit) : undefined;
+        const preFreezeCandidateId = preFreezeIdentity?.candidateId;
         frozenCandidate = this.git.freezeCandidate(unit.id);
+        let frozenTreeMatchesVerifierCandidate = false;
+        if (preFreezeIdentity) {
+          try {
+            frozenTreeMatchesVerifierCandidate = this.git.candidateMatchesFrozenTree(frozenCandidate, preFreezeIdentity);
+          } catch {
+            // An uninspectable frozen tree cannot establish that the unit verifier saw the committed candidate.
+          }
+        }
         const boundVerification = result.verification ? {
           ...result.verification,
           frozenCandidateRelationship:
             result.verification.candidateId && preFreezeCandidateId
-              ? result.verification.candidateId === preFreezeCandidateId
+              ? result.verification.candidateId === preFreezeCandidateId && frozenTreeMatchesVerifierCandidate
                 ? (result.verification.filtered !== true && result.verification.definitionBound !== false ? "bound" as const : "not_established" as const)
                 : "stale_mismatch" as const
               : "not_established" as const,
@@ -1879,10 +1888,15 @@ export class OperationRunner {
    * than fabricated: the receipt stays honest about not having observed it.
    */
   private candidateFor(unit: WorkUnit): { digest: string; scope: "tree" | "commit" } | undefined {
+    const identity = this.candidateIdentityFor(unit);
+    return identity ? { digest: identity.candidateId, scope: "tree" } : undefined;
+  }
+
+  private candidateIdentityFor(unit: WorkUnit): CandidateIdentity | undefined {
     const worktree = this.git?.unitState(unit.id)?.worktree;
     if (!worktree) return undefined;
     try {
-      return { digest: computeCandidateIdentitySync(worktree).candidateId, scope: "tree" };
+      return computeCandidateIdentitySync(worktree);
     } catch {
       return undefined;
     }
