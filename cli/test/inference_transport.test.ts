@@ -401,6 +401,15 @@ test("native non-streaming response body timeouts are durably unknown across sup
   process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
   process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
   process.env.AWS_REGION = "us-east-1";
+  let phase = "preparing fixture";
+  let currentAdapter = "none";
+  let requestsReceived = 0;
+  let headersSent = false;
+  let partialBodySent = false;
+  const phaseTimer = setTimeout(() => {
+    console.error(`[inference_transport.test] native body timeout still running after 30s: ${JSON.stringify({ phase, currentAdapter, requestsReceived, headersSent, partialBodySent })}`);
+  }, 30_000);
+  phaseTimer.unref?.();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-native-body-timeout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   try {
@@ -410,10 +419,16 @@ test("native non-streaming response body timeouts are durably unknown across sup
       { id: "timeout-gemini", protocol: "gemini-generate-content", auth: "bearer" },
       { id: "timeout-bedrock-native", protocol: "bedrock-converse", auth: "sigv4" },
     ] as const;
+    phase = "waiting for fixture server";
     await withServer((_req, res) => {
+      requestsReceived++;
       res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      headersSent = true;
       res.write('{"partial":');
+      partialBodySent = true;
+      phase = `partial response sent for ${currentAdapter}; waiting for client settlement`;
     }, async (base, seen) => {
+      phase = "fixture listening; preparing operation state";
       const workspace = path.join(root, "workspace");
       const stateDir = path.join(root, "state");
       const home = path.join(root, "home");
@@ -421,6 +436,8 @@ test("native non-streaming response body timeouts are durably unknown across sup
       fs.mkdirSync(home);
       const store = new OperationStore(workspace, stateDir, home);
       for (const [index, adapter] of adapters.entries()) {
+        currentAdapter = adapter.protocol;
+        phase = `preparing operation for ${currentAdapter}`;
         setOperatorProviders([{
           id: adapter.id,
           label: `${adapter.protocol} timeout fixture`,
@@ -454,7 +471,9 @@ test("native non-streaming response body timeouts are durably unknown across sup
           persist: (saved) => store.save(saved),
         });
         const requestCount = seen.length;
+        phase = `awaiting OperationRunner.run for ${currentAdapter}`;
         const result = await runner.run();
+        phase = `operation returned for ${currentAdapter}; reading durable state`;
         const durable = store.load(state.id);
         assert.ok(failure instanceof InferenceError, `${adapter.protocol}: timeout remains a typed inference failure`);
         assert.equal((failure as InferenceError).kind, "timeout", `${adapter.protocol}: partial body ends in timeout`);
@@ -464,10 +483,12 @@ test("native non-streaming response body timeouts are durably unknown across sup
         assert.equal(durable.inferenceCalls, 1, `${adapter.protocol}: admitted request remains charged`);
         assert.equal(durable.inferenceOutcomeUnknowns, 1, `${adapter.protocol}: incomplete post-dispatch response is durably unknown`);
         assert.deepEqual(durable.pendingInferenceCalls, [], `${adapter.protocol}: unknown outcome is settled, not left pending`);
+        phase = `${currentAdapter} assertions completed`;
       }
       setOperatorProviders([]);
     });
   } finally {
+    clearTimeout(phaseTimer);
     setOperatorProviders([]);
     if (savedTimeout === undefined) delete process.env.LOCAL_LLM_TIMEOUT_MS; else process.env.LOCAL_LLM_TIMEOUT_MS = savedTimeout;
     if (savedAws.id === undefined) delete process.env.AWS_ACCESS_KEY_ID; else process.env.AWS_ACCESS_KEY_ID = savedAws.id;
