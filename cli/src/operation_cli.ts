@@ -14,6 +14,7 @@ import { userInfo } from "node:os";
 import { createInterface } from "node:readline/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Command } from "commander";
 import pc from "picocolors";
 import { buildConfig, mergeOperationPolicy } from "./config.js";
@@ -92,7 +93,7 @@ export function isolatedOperatorVerificationChecks(
     ...(config.batchVerifierCommands ?? []).map((command) => command.trim()),
   ].filter((command): command is string => Boolean(command)))];
   if (!commands.length) {
-    throw new OperationSpecError("isolated operations require an operator-configured verifier; set --authoritative-verifier before starting this work");
+    throw new OperationSpecError("isolated operations require an operator-configured verifier; set --authoritative-verifier or configure a batch verifier before starting or adopting this work");
   }
   return parseOperationVerificationChecks(commands.map((command, index) => ({
     id: index === 0 ? "nexus-operator-verifier" : `nexus-operator-verifier-${index + 1}`,
@@ -104,6 +105,105 @@ export function isolatedOperatorVerificationChecks(
     cwd: ".",
     timeoutMs: 300_000,
   })));
+}
+
+/**
+ * Repair a legacy isolated operation only after an explicit operator command.
+ * New identifiers force a fresh run on any frozen candidate, so old check results
+ * cannot accidentally satisfy the adopted policy.
+ */
+export function adoptCurrentVerifierPolicy(
+  store: OperationStore,
+  id: string,
+  config: Pick<HarnessConfig, "authoritativeVerifierCommand" | "batchVerifierCommands">,
+  reason: string,
+  actor = userInfo().username,
+  now: () => number = Date.now,
+): DurableOperationState {
+  const note = reason.trim();
+  if (!note || note.length > 500 || /[\u0000-\u001f\u007f]/.test(note)) {
+    throw new OperationSpecError("--reason must contain 1 to 500 printable characters");
+  }
+  const configuredChecks = isolatedOperatorVerificationChecks(config);
+  const release = store.acquire(id);
+  try {
+    const state = store.load(id);
+    if (state.git?.isolate !== true || state.git.qualityGateRequired !== true) {
+      throw new OperationSpecError(`operation ${id} is not an isolated operation with a mandatory quality gate`);
+    }
+    if (state.git.verificationChecks?.length) {
+      throw new OperationSpecError(`operation ${id} already has typed verifier checks; policy adoption is only for legacy records`);
+    }
+    if (!["RUNNING", "WAITING", "BLOCKED", "PAUSED"].includes(state.status)) {
+      throw new OperationSpecError(`operation ${id} is ${state.status}; verifier policy adoption is limited to unfinished operations`);
+    }
+    if (state.qualityChanges.some((change) => change.checkRuns.some((run) => run.outcome === "PENDING" || run.outcome === "UNKNOWN"))) {
+      throw new OperationSpecError(`operation ${id} has an unresolved verifier attempt; reconcile it before adopting another policy`);
+    }
+
+    const usedIds = new Set(state.qualityChanges.flatMap((change) => change.checkRuns.map((run) => run.checkId)));
+    const checks = configuredChecks.map((check, index) => {
+      let suffix = index + 1;
+      let checkId = `nexus-operator-adopted-${suffix}`;
+      while (usedIds.has(checkId)) checkId = `nexus-operator-adopted-${++suffix}`;
+      usedIds.add(checkId);
+      return { ...check, id: checkId };
+    });
+    const adoptedAt = new Date(now()).toISOString();
+    const recoveryDecisions: Array<{ unitId: string; decisionId: string; optionId: string }> = [];
+    for (const unit of state.units) {
+      if (unit.status !== "BLOCKED" || !unit.blocked) continue;
+      const gitUnit = state.git.units[unit.id];
+      const frozen = gitUnit?.frozenCandidate;
+      const pending = gitUnit?.pendingIntegration;
+      const quality = state.qualityChanges.find((change) => change.binding.sourceUnitId === unit.id
+        && change.binding.candidateRevision === frozen?.candidateRevision);
+      if (!frozen || !pending || !quality) continue;
+
+      const decision = unit.blocked.decision;
+      let option = decision.options.find((candidate) => candidate.action.kind === "resume_integration");
+      if (!option) {
+        const usedOptionIds = new Set(decision.options.map((candidate) => candidate.id));
+        let suffix = 1;
+        let optionId = `adopted-verifier-${suffix}`;
+        while (usedOptionIds.has(optionId)) optionId = `adopted-verifier-${++suffix}`;
+        option = {
+          id: optionId,
+          label: "re-evaluate this frozen candidate with the adopted verifier policy",
+          action: { kind: "resume_integration" },
+        };
+        decision.options.push(option);
+        decision.question += " The verifier policy is now explicitly recorded; this option re-evaluates the exact frozen candidate without rerunning implementation work.";
+        if (state.blocked) {
+          state.blocked.decisions = state.blocked.decisions.map((candidate) => candidate.id === decision.id ? structuredClone(decision) : candidate);
+        }
+      }
+      recoveryDecisions.push({ unitId: unit.id, decisionId: decision.id, optionId: option.id });
+    }
+    state.git.verificationChecks = checks;
+    state.git.verificationPolicyAdoption = {
+      source: "current-operator-policy",
+      adoptedAt,
+      actor: actor.trim(),
+      reason: note,
+      checkIds: checks.map((check) => check.id),
+      recoveryDecisions,
+    };
+    state.updatedAt = adoptedAt;
+    try {
+      store.save(state);
+      const persisted = store.load(id);
+      if (!isDeepStrictEqual(persisted.git?.verificationChecks, checks)
+          || !isDeepStrictEqual(persisted.git?.verificationPolicyAdoption, state.git.verificationPolicyAdoption)) {
+        throw new Error("the persisted verifier definitions or adoption record differ from the requested policy");
+      }
+      return persisted;
+    } catch (error: any) {
+      throw new Error(`operation ${id} verifier policy adoption could not be confirmed; its durable outcome may be unknown. No work was resumed. Inspect 'nexus operation status ${id}' before retrying. Cause: ${String(error?.message ?? error)}`);
+    }
+  } finally {
+    release();
+  }
 }
 
 // The spec is untrusted operator input. Unknown keys are rejected rather than ignored: a silently ignored
@@ -517,6 +617,31 @@ export function registerOperationCommands(program: Command): void {
           }
         },
       });
+    }));
+
+  common(op.command("adopt-verifier-policy").argument("<id>", "Legacy isolated operation id"))
+    .requiredOption("--reason <text>", "Why the current operator verifier policy is being adopted")
+    .description("Persist the current operator verifier policy for an unfinished legacy isolated operation; does not resume it")
+    .action(operationAction((id: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
+      const config = buildConfig(options);
+      if (config.readOnly || config.approvalMode === "read-only" || config.dryRun || !isWorkspaceTrusted(config.workspace)) {
+        throw new OperationSpecError("Adopting a verifier policy requires a trusted writable workspace.");
+      }
+      const store = new OperationStore(config.workspace);
+      const saved = adoptCurrentVerifierPolicy(store, id, config, options.reason);
+      const adoption = saved.git?.verificationPolicyAdoption;
+      const checkIds = adoption?.checkIds.join(", ") ?? "";
+      console.log(pc.green(`Adopted the current operator verifier policy for ${safeTerminal(id)} (${safeTerminal(checkIds)}).`));
+      console.log("The exact checks and adoption reason are stored in the operation record. No work was resumed.");
+      if (adoption?.recoveryDecisions.length) {
+        if (saved.status === "PAUSED") console.log(`Resume explicitly first: nexus operation resume ${safeTerminal(id)}`);
+        for (const recovery of adoption.recoveryDecisions) {
+          console.log(`Re-evaluate frozen candidate ${safeTerminal(recovery.unitId)} only with: nexus operation decide ${safeTerminal(id)} ${safeTerminal(recovery.decisionId)} ${safeTerminal(recovery.optionId)}`);
+        }
+      } else {
+        console.log(`Resume explicitly with: nexus operation resume ${safeTerminal(id)}`);
+      }
     }));
 
   common(op.command("decide").argument("<id>", "Operation id").argument("<decision>", "Decision id (e.g. review#1)").argument("<option>", "Option id"))

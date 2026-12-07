@@ -34,7 +34,9 @@
  *      before integration is queued. v21 adds the completed executor result beside that candidate so restart recovery
  *      can integrate completed work without rerunning the unit. v22 binds applicable base-revision AGENTS.md paths and
  *      hashes; older records remain readable but cannot satisfy the complete frozen-review-context gate. v23 adds an
- *      explicit UNKNOWN terminal outcome for candidate-check attempts interrupted after their durable PENDING intent.
+ *      explicit UNKNOWN terminal outcome for candidate-check attempts interrupted after their durable PENDING intent. v25
+ *      records one explicit operator adoption of current verifier policy for a legacy isolated operation; older builds
+ *      must refuse rather than silently ignore the adoption record.
  *   3. A record from a newer build is refused. It is not corrupt: a build that wrote it can still read it, and
  *      quarantining it would destroy evidence. It is also never interpreted as if it were current.
  *
@@ -58,7 +60,7 @@ import {
 export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 24;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 25;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -145,6 +147,22 @@ function validFrozenOperationCandidate(value: unknown, unitId: string): boolean 
     && candidate.changedPaths.every(qualityRepositoryPath)
     && new Set(candidate.changedPaths).size === candidate.changedPaths.length
     && candidate.changedPaths.every((file, index, files) => index === 0 || files[index - 1] <= file);
+}
+
+function validVerifierRecoveryDecisions(value: unknown, state: DurableOperationState): boolean {
+  if (!Array.isArray(value)) return false;
+  const seen = new Set<string>();
+  return value.every((entry) => {
+    if (!qualityObject(entry) || Object.keys(entry).some((key) => !["unitId", "decisionId", "optionId"].includes(key))
+        || typeof entry.unitId !== "string" || typeof entry.decisionId !== "string" || typeof entry.optionId !== "string"
+        || seen.has(entry.unitId)) return false;
+    seen.add(entry.unitId);
+    const unit = state.units.find((candidate) => candidate.id === entry.unitId);
+    const decision = unit?.blocked?.decision;
+    return Boolean((decision && decision.id === entry.decisionId
+      && decision.options.some((option) => option.id === entry.optionId && option.action.kind === "resume_integration"))
+      || unit?.decisions?.some((applied) => applied.decisionId === entry.decisionId && applied.optionId === entry.optionId && applied.action.kind === "resume_integration"));
+  });
 }
 
 function qualityUniqueTextList(value: unknown, maxItems: number, maxText: number): value is string[] {
@@ -970,6 +988,28 @@ export function validateOperationState(state: DurableOperationState): void {
       }
     } catch (error) {
       throw new InvalidOperationStateError(`operation ${state.id}: invalid git.verificationChecks: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  const adoption = state.git?.verificationPolicyAdoption;
+  if (adoption !== undefined) {
+    if (!qualityObject(adoption)) {
+      throw new InvalidOperationStateError(`operation ${state.id}: invalid git.verificationPolicyAdoption`);
+    }
+    const validTimestamp = typeof adoption.adoptedAt === "string"
+      && Number.isFinite(Date.parse(adoption.adoptedAt))
+      && new Date(adoption.adoptedAt).toISOString() === adoption.adoptedAt;
+    if (state.git?.isolate !== true || !definitions?.length
+        || Object.keys(adoption).some((key) => !["source", "adoptedAt", "actor", "reason", "checkIds", "recoveryDecisions"].includes(key))
+        || adoption.source !== "current-operator-policy" || !validTimestamp
+        || typeof adoption.actor !== "string" || !adoption.actor.trim() || adoption.actor.length > 100
+        || /[\u0000-\u001f\u007f]/.test(adoption.actor)
+        || typeof adoption.reason !== "string" || !adoption.reason.trim() || adoption.reason.length > 500
+        || /[\u0000-\u001f\u007f]/.test(adoption.reason)
+        || !Array.isArray(adoption.checkIds) || !adoption.checkIds.length
+        || new Set(adoption.checkIds).size !== adoption.checkIds.length
+        || adoption.checkIds.some((id) => typeof id !== "string" || !definitions.some((check) => check.id === id))
+        || !validVerifierRecoveryDecisions(adoption.recoveryDecisions, state)) {
+      throw new InvalidOperationStateError(`operation ${state.id}: invalid git.verificationPolicyAdoption`);
     }
   }
   const approvalProblem = verificationApprovalStateProblem(state);

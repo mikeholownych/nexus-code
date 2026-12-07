@@ -1,6 +1,6 @@
 # V132-09 operator verifier admission: root-cause correction
 
-**Status:** Implemented in worktree; focused deterministic checks pass on Node 22 and Node 24. Not yet committed or landed. This evidence covers one verifier-admission gap only and does not complete V132-09.
+**Status:** PR #1187 merged at `c710e45e35c1d661bea4e690173a785f497fbc89`; post-merge CI run [47752459088](https://github.com/mikeholownych/nexus-code/actions/runs/47752459088) and CodeQL run [47752459158](https://github.com/mikeholownych/nexus-code/actions/runs/47752459158) passed on that exact release commit. This evidence covers one verifier-admission gap only and does not complete V132-09.
 
 **Inspected base:** `release/v1.3.2` at `93c0ec862d194914f66c0bb173721fed70fe152e`.
 
@@ -43,7 +43,7 @@ Worktree head before this slice: `93c0ec862d194914f66c0bb173721fed70fe152e`.
 
 An earlier broader targeted run on Node 24 reported **26/27**, with the accepted-plan parallel worktree test observing one active workspace where it expected two. The isolated test was rerun directly and passed (1/1), then the four-file suite passed 27/27 on both supported Node versions. This establishes that the failure was not reproducible in those reruns; it does not establish the precise cause of the original observation. It is retained as a transient, unexplained test failure, not reclassified as an infrastructure failure or proof of correctness. The test shares operation admission and resource slots; any future recurrence should capture durable scheduler/admission events and the environment values at the failing assertion before changing implementation.
 
-Another broad CLI suite remains active in a separate worktree, owned by another session. It was not modified or stopped. The successful four-file reruns occurred while that process was still present.
+At the time of the original four-file reruns, another broad CLI suite was active in a separate worktree. It was not modified or stopped. The later exact-head PR and post-merge CI results provide separate validation for the merged change.
 
 ## PR CI failure and root cause
 
@@ -59,11 +59,11 @@ Five-whys trace:
 
 The fix adds `--authoritative-verifier true` to this test's CLI invocation, making the operator-owned verifier precondition explicit while retaining the intended assertion that a child cannot write without an admitted transient worktree. The exact test passed 1/1 on Node 24.11.1 and Node 22.23.5 after the fixture correction; `npm run build` and `git diff --check` also passed after the correction. The rest of the failed shard was green. The root cause of the earlier separate one-test parallel scheduling observation remains unknown.
 
-PR #1187 must be rerun on the corrected head. Do not merge based on the initial failed CI run or the single local regression pass.
+**Resolution:** The corrected PR head was rerun and merged only after required checks passed. Post-merge release CI and CodeQL also passed on merge commit `c710e45e35c1d661bea4e690173a785f497fbc89` (runs linked above). The initial failed run remains recorded as a real fixture-precondition failure; the later green runs do not erase that evidence.
 
 ## Remaining limits
 
 - No real local-provider task was run for this slice; the tests use a loopback provider fixture to prove admission ordering only.
-- Existing saved isolated operations that already lack `verificationChecks` are not silently rewritten. Their current fail-closed behavior remains; any migration needs separately evidenced operator intent and a recovery design.
+- At this merge, existing saved isolated operations that lack `verificationChecks` still fail closed. PR #1187 does not silently rewrite them. The separate legacy-recovery follow-up adds an explicit, durable operator policy-adoption step; until that work lands, such records remain blocked and require manual recovery.
 - This change does not prove verifier semantic quality, test independence, durable record tamper resistance, reviewer isolation, or live-provider reliability.
 - V132-09 and the v1.3.2 local-provider qualification remain open.
