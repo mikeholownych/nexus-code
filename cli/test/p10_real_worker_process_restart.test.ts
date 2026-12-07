@@ -63,9 +63,13 @@ child.on("error", (error) => { console.error(error); process.exitCode = 1; });
 child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (signal ? 23 : 0))));
 `, { mode: 0o755 });
 
-  const gateway = await startGateway(() => ({
+  const gateway = await startGateway((requestNumber) => ({
     kind: "tools",
-    calls: [{ name: "write_file", id: "restart-lost-ack-write", args: {
+    calls: [{ name: "write_file", id: requestNumber === 2 ? "unrelated-write" : "restart-lost-ack-write", args: requestNumber === 2 ? {
+      path: "unrelated.txt",
+      content: "a different side effect must stay blocked while the first is unresolved\n",
+      overwrite: true,
+    } : {
       path: "restart-lost-ack.txt",
       content: "the real Rust worker completed this mutation before its acknowledgement was lost\n",
       overwrite: true,
@@ -87,8 +91,8 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
       endpoint: ${JSON.stringify(gateway.url)}, model: "m", maxSteps: 1, temperature: 0,
       workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true,
       coreBinaryPath: ${JSON.stringify(proxy)}, sandbox: "none",
-    }, 1, undefined, { durable: true });
-    const a = agent as any;
+    }, 0, undefined, { durable: true });
+    const a = agent;
     a.stateManager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [a.primaryWorkspacePathIdentity] });
     const policy = policyWorld({});
     a.bridge.securityManager = new SecurityManager(repo, { policyFor: (workspace) => policy.load(workspace), notify: () => {} });
@@ -110,9 +114,9 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
       assert.equal(recovery.state.taskId, ${JSON.stringify(taskId)});
       assert.equal(recovery.interruptedOperation?.outcomeUnknown, true, "the restarted process recovers the unknown side effect");
       await agent.runTurn("Continue the task using the recovered conversation.");
-      assert.ok(a.pendingNeedsInput, "the repeated write requires an operator decision after process restart");
+      assert.equal(a.pendingNeedsInput, undefined, "a different effect is blocked without an operator prompt");
+      await agent.runTurn("Repeat the original write only after inspection.");
       const saved = a.getStateManager().loadTaskState(${JSON.stringify(taskId)});
-      assert.equal(saved.currentOperation?.outcomeUnknown, true, "the unresolved effect remains durable while the retry is blocked");
       fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ phase: "resumed", pendingNeedsInput: a.pendingNeedsInput, currentOperation: saved.currentOperation }));
       await agent.shutdown();
     }
@@ -163,9 +167,9 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
   await waitForFile(marker, resumed.child, resumed.output);
   const resumedState = JSON.parse(fs.readFileSync(marker, "utf8"));
   assert.equal(resumedState.phase, "resumed");
-  assert.ok(resumedState.pendingNeedsInput, "the resumed process presents an operator decision");
-  assert.equal(resumedState.currentOperation.outcomeUnknown, true);
-  assert.equal(gateway.requests.length, 2, "the second process made exactly one scripted provider request");
+  assert.ok(resumedState.pendingNeedsInput, `the resumed process presents an operator decision; state=${JSON.stringify(resumedState)}`);
+  assert.equal(resumedState.currentOperation?.outcomeUnknown, true, `the unresolved effect remains durable while the retry is blocked; state=${JSON.stringify(resumedState)}`);
+  assert.equal(gateway.requests.length, 3, "the restarted process made the expected blocked-different and operator-gated retry requests");
   assert.equal(fs.readFileSync(writeResponses, "utf8").trim().split("\n").length, 1, "the repeated side effect never reached the real Rust worker");
   assert.equal(fs.readFileSync(effectPath, "utf8"), "the real Rust worker completed this mutation before its acknowledgement was lost\n", "restart did not duplicate the effect");
   const resumedExit = await onceClose(resumed.child);
