@@ -600,6 +600,11 @@ export class OperationGit {
       if (!existing) {
         throw new Error(`worktree ${worktree} exists but is not recorded for unit ${unit.id}; remove it or restart the unit`);
       }
+      if (!this.isUsableWorktree(worktree)) {
+        throw new Error(
+          `unit ${unit.id}'s worktree at ${worktree} has a missing or corrupted Git gitdir; restart the unit from the integration tip or restore its Git metadata`,
+        );
+      }
       if (ownerId) this.state.units[unit.id] = { ...existing, ownerId };
       return { workspace: worktree, branch: existing.branch, reused: true };
     }
@@ -970,19 +975,26 @@ export class OperationGit {
     return out;
   }
 
-  /** A missing worktree is recoverable only when its retained branch is already merged. */
+  /** True only when the unit worktree directory exists AND resolves as a valid Git worktree. */
+  private isUsableWorktree(worktree: string): boolean {
+    if (!fs.existsSync(worktree)) return false;
+    const probe = gitResult(worktree, ["rev-parse", "--is-inside-work-tree"]);
+    return probe.ok && probe.stdout.trim() === "true";
+  }
+
+  /** A missing or gitdir-corrupted worktree is recoverable only when its retained branch is already merged. */
   canRecoverMissingWorktree(unitId: string): boolean {
     const entry = this.state.units[unitId];
     return Boolean(
-      entry && entry.integratedCommit === undefined && !fs.existsSync(entry.worktree) && this.mergedUnitCommit(entry),
+      entry && entry.integratedCommit === undefined && !this.isUsableWorktree(entry.worktree) && this.mergedUnitCommit(entry),
     );
   }
 
-  /** Integrity check at runner start: an unmerged missing worktree fails closed instead of rerunning blind. */
+  /** Integrity check at runner start: an unmerged missing or gitdir-corrupted worktree fails closed instead of rerunning blind. */
   missingWorktrees(): Array<{ unitId: string; worktree: string }> {
     return Object.entries(this.state.units)
       .filter(([, entry]) =>
-        entry.integratedCommit === undefined && !fs.existsSync(entry.worktree) && !this.mergedUnitCommit(entry))
+        entry.integratedCommit === undefined && !this.isUsableWorktree(entry.worktree) && !this.mergedUnitCommit(entry))
       .map(([unitId, entry]) => ({ unitId, worktree: entry.worktree }));
   }
 
