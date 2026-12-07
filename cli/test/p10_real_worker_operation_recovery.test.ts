@@ -15,7 +15,7 @@ test("a real Rust RPC lost acknowledgement stays operator-gated after task recov
   const realCore = resolveCoreBinary();
   assert.ok(realCore && fs.existsSync(realCore), "the worktree's built harness-core is required");
   const effectPath = path.join(world.repo, "lost-ack-spine.txt");
-  const writeLog = path.join(world.home, "real-worker-write-count.log");
+  const writeResponseLog = path.join(world.home, "real-worker-write-response-count.log");
   const workerPids = path.join(world.home, "real-worker-pids.log");
   const lostAck = path.join(world.home, "real-worker-ack-withheld");
   const proxy = path.join(world.home, "real-worker-rpc-proxy");
@@ -50,8 +50,8 @@ child.stdout.on("data", (chunk) => {
       const method = methods.get(String(response.id));
       methods.delete(String(response.id));
       if (method === "write_file") {
-        fs.appendFileSync(${JSON.stringify(writeLog)}, "write\\n");
-        const count = fs.readFileSync(${JSON.stringify(writeLog)}, "utf8").trim().split("\\n").length;
+        fs.appendFileSync(${JSON.stringify(writeResponseLog)}, "write_file response\\n");
+        const count = fs.readFileSync(${JSON.stringify(writeResponseLog)}, "utf8").trim().split("\\n").length;
         if (count === 1) {
           firstAckLost = true;
           fs.writeFileSync(${JSON.stringify(lostAck)}, "Rust worker returned after mutation; proxy withheld the response\\n");
@@ -72,7 +72,7 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
     kind: "tools",
     calls: [requestNumber === 2
       ? { name: "write_file", id: "unrelated-write", args: { path: "unrelated.txt", content: "must stay blocked while the first effect is unresolved\n" } }
-      : { name: "write_file", id: "lost-ack-write", args: { path: "lost-ack-spine.txt", content: "effect happened before the Rust RPC acknowledgement\n" } }],
+      : { name: "write_file", id: "lost-ack-write", args: { path: "lost-ack-spine.txt", content: "effect happened before the Rust RPC acknowledgement\n", overwrite: true } }],
   }));
   t.after(() => gateway.close());
 
@@ -89,7 +89,7 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
 
   assert.ok(fs.existsSync(lostAck), "the proxy saw the real Rust response after the filesystem mutation");
   assert.equal(fs.readFileSync(effectPath, "utf8"), "effect happened before the Rust RPC acknowledgement\n");
-  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 1);
+  assert.equal(fs.readFileSync(writeResponseLog, "utf8").trim().split("\n").length, 1);
   assert.equal(firstReceipt.success, false);
   assert.equal(firstReceipt.outcomeUnknown, true);
   assert.equal(firstReceipt.status, "UNKNOWN");
@@ -111,13 +111,13 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
 
   await recoveredAgent.runTurn("Continue the task using the recovered conversation.");
   assert.equal(gateway.requests.length, 2);
-  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 1, "unrelated effects are not sent to the real worker");
+  assert.equal(fs.readFileSync(writeResponseLog, "utf8").trim().split("\n").length, 1, "unrelated effects are not sent to the real worker");
   assert.equal(fs.existsSync(path.join(world.repo, "unrelated.txt")), false);
   assert.equal((recoveredAgent as any).pendingNeedsInput, undefined);
 
   await recoveredAgent.runTurn("Repeat the original write only after inspection.");
   assert.equal(gateway.requests.length, 3);
-  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 1, "the exact repeated side effect still needs an operator decision");
+  assert.equal(fs.readFileSync(writeResponseLog, "utf8").trim().split("\n").length, 1, "the exact repeated side effect still needs an operator decision");
   const pendingNeedsInput = (recoveredAgent as any).pendingNeedsInput as { id: string } | undefined;
   assert.ok(pendingNeedsInput);
 
@@ -125,7 +125,7 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
   await recoveredAgent.runTurn("I inspected the file and approve retrying that exact operation once.");
 
   assert.equal(gateway.requests.length, 4);
-  assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 2, "approval permits one explicit retry through the real Rust worker");
+  assert.equal(fs.readFileSync(writeResponseLog, "utf8").trim().split("\n").length, 2, "approval permits one explicit retry response from the real Rust worker");
   const retryReceipt = recoveredAgent.lastToolReceipts.at(-1);
   assert.equal(retryReceipt?.success, true, `approved retry receipt: ${JSON.stringify(retryReceipt)}`);
   const reconciled = recoveredAgent.getStateManager().loadTaskState(taskId);
