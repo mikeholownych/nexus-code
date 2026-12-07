@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { GoalOrchestrator, goalStatus } from "../src/goal.js";
 import { executeGoalCommand } from "../src/goal_command.js";
 import { routeSlash } from "../src/slash/router.js";
@@ -15,6 +18,8 @@ import { OperationStore, currentBootId, type WorkUnitExecutor } from "../src/cor
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
 import { TeamOrchestrator } from "../src/team.js";
+
+const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const resource = (id: string, model: string): ResourceDescriptor => ({
   id,
@@ -219,6 +224,159 @@ test("the initial objective ledger and operation publish together before goal wo
     manager.saveTaskState = saveTaskState;
     f.cleanup();
   }
+});
+
+test("a goal survives process death after atomic admission and resumes with its saved policy before provider dispatch", { timeout: 45_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-admission-crash-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const objective = "Persist the initial goal and effective policy before dispatch";
+  const config = {
+    endpoint: "",
+    model: "fixture-model",
+    maxSteps: 1,
+    temperature: 0,
+    workspace,
+    shell: "bash",
+    operationPolicy: { maxInferenceCalls: 1, maxTotalTokens: 100_000, maxTotalActiveMs: 600_000 },
+  };
+  let providerRequests = 0;
+  let observedAtDispatch: { id: string; policy: typeof config.operationPolicy; objective?: string } | undefined;
+  let observerError: unknown;
+  const server = http.createServer((request, response) => {
+    if (request.method === "GET" && request.url?.endsWith("/models")) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fixture-model", object: "model" }] }));
+      return;
+    }
+    if (request.method !== "POST" || !request.url?.endsWith("/chat/completions")) {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    providerRequests++;
+    try {
+      const persisted = new OperationStore(workspace, path.join(stateDir, "tasks"), home)
+        .list().find((operation) => operation.id.startsWith("goal-"));
+      assert.ok(persisted, "the goal record exists before the resumed provider request");
+      const task = new OperationStore(workspace, path.join(stateDir, "tasks"), home).manager.loadTaskState(persisted.id, workspace);
+      observedAtDispatch = {
+        id: persisted.id,
+        policy: { ...persisted.policy },
+        objective: task.objective?.objective,
+      };
+    } catch (error) {
+      observerError = error;
+    }
+    response.writeHead(401, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "fixture stops after observing resumed goal dispatch", type: "invalid_api_key", code: "invalid_api_key" } }));
+  });
+  t.after(async () => {
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  config.endpoint = `http://127.0.0.1:${address.port}/v1`;
+
+  const executeScript = path.join(root, "goal-command.mjs");
+  fs.writeFileSync(executeScript, `
+    import { executeGoalCommand } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/goal_command.js")).href)};
+    const config = JSON.parse(process.env.TEST_GOAL_CONFIG);
+    const command = process.env.TEST_GOAL_ACTION === "start"
+      ? process.env.TEST_GOAL_OBJECTIVE
+      : "resume " + process.env.TEST_GOAL_ID;
+    await executeGoalCommand(command, config);
+  `);
+  const crashPreload = path.join(root, "crash-after-goal-admission.mjs");
+  fs.writeFileSync(crashPreload, `
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const save = OperationStore.prototype.save;
+    let crashed = false;
+    OperationStore.prototype.save = function(state, ...args) {
+      const result = save.call(this, state, ...args);
+      if (!crashed && state.id.startsWith("goal-") && state.objective === ${JSON.stringify(objective)} && state.activePid === process.pid) {
+        crashed = true;
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+  `);
+
+  const runGoalProcess = async (action: "start" | "resume", goalId?: string, preload?: string, policy = config.operationPolicy) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(process.execPath, [
+      "--import", "tsx",
+      ...(preload ? ["--import", preload] : []),
+      executeScript,
+    ], {
+      cwd: cliDir,
+      env: {
+        ...process.env,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_STATE_DIR: stateDir,
+        TEST_GOAL_CONFIG: JSON.stringify({ ...config, operationPolicy: policy }),
+        TEST_GOAL_ACTION: action,
+        TEST_GOAL_OBJECTIVE: objective,
+        ...(goalId ? { TEST_GOAL_ID: goalId } : {}),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    return await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`goal command process exceeded 30 seconds\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      }, 30_000);
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, stdout, stderr });
+      });
+    });
+  };
+
+  const interrupted = await runGoalProcess("start", undefined, crashPreload);
+  assert.equal(interrupted.signal, "SIGKILL", `goal admission must be durable before the injected crash\nstdout:\n${interrupted.stdout}\nstderr:\n${interrupted.stderr}`);
+  assert.equal(providerRequests, 0, "no model request is sent before the initial goal save");
+
+  const store = new OperationStore(workspace, path.join(stateDir, "tasks"), home);
+  const admitted = store.list().find((operation) => operation.id.startsWith("goal-"));
+  assert.ok(admitted, "the initial goal operation survives process death");
+  assert.equal(admitted.objective, objective);
+  assert.equal(admitted.policy.maxInferenceCalls, 1);
+  assert.equal(admitted.policy.maxTotalTokens, 100_000);
+  assert.equal(admitted.policy.maxTotalActiveMs, 600_000);
+  assert.equal(store.manager.loadTaskState(admitted.id, workspace).objective?.objective, objective, "the objective ledger is committed with the operation");
+  assert.equal(admitted.inferenceCalls, 0);
+
+  const resumed = await runGoalProcess("resume", admitted.id, undefined, { maxInferenceCalls: 3, maxTotalTokens: 300_000, maxTotalActiveMs: 900_000 });
+  assert.equal(resumed.signal, null, `explicit goal resume should settle normally\nstdout:\n${resumed.stdout}\nstderr:\n${resumed.stderr}`);
+  assert.equal(observerError, undefined, String(observerError));
+  assert.equal(providerRequests, 1, "only explicit resume sends a model request after the crash");
+  assert.deepEqual(observedAtDispatch, {
+    id: admitted.id,
+    policy: admitted.policy,
+    objective,
+  }, "the request boundary reads the atomic goal and original policy after restart");
+  const final = store.load(admitted.id);
+  assert.notEqual(final.status, "COMPLETE", "the fixture's authentication error cannot become goal completion");
+  assert.equal(final.inferenceCalls, 1);
+  assert.equal(final.policy.maxInferenceCalls, 1);
 });
 
 test("a goal completes only with a closed requirement ledger, passing verifier and independent ACCEPT receipt", () => {
