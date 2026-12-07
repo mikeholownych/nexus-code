@@ -141,6 +141,7 @@ test("operation run saves operator budgets before its first provider request", {
   let stderr = "";
   const child = spawn(process.execPath, [
     "--import", "tsx", path.join(cliDir, "src/index.ts"),
+    "--authoritative-verifier", "true",
     "operation", "run", specPath,
     "--workspace", workspace,
     "--endpoint", `http://127.0.0.1:${address.port}/v1`,
