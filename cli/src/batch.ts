@@ -18,7 +18,7 @@ import { ResourceRegistry, type ResourceDescriptor } from "./core/resources.js";
 import { credentialStorageHome } from "./client.js";
 import { mergeOperationPolicy } from "./config.js";
 import { validateBatchSpec, type BatchSpecification } from "./batch_spec.js";
-import { normalizeResources, type OperationSpec } from "./operation_cli.js";
+import { isolatedOperatorVerificationChecks, normalizeResources, type OperationSpec } from "./operation_cli.js";
 import type { BatchPlanAcceptance, BatchPlanStore } from "./batch_plan.js";
 import { batchPlanExecution } from "./batch_plan_execution.js";
 import { parseOperationVerificationChecks } from "./core/operation_verification.js";
@@ -217,8 +217,10 @@ export class BatchOrchestrator {
     const operation = newOperation(id, spec.objective, spec.units, resources, createdAt, policy);
     if (spec.boundaries) operation.boundaries = parseBoundaryRules(spec.boundaries);
     if (spec.git?.isolate) {
+      const verifierChecks = isolatedOperatorVerificationChecks(this.config);
       const plan = planOperationGit(this.config.workspace, operation.id, spec.git.baseRef);
       const git = newOperationGitState(plan);
+      git.verificationChecks = verifierChecks;
       ensureIntegrationWorktree(plan, git);
       operation.git = git;
     }
