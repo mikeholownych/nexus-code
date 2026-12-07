@@ -83,6 +83,29 @@ export class OperationSpecError extends Error {
   }
 }
 
+/** Build required candidate checks from the operator's configured verifier policy. */
+export function isolatedOperatorVerificationChecks(
+  config: Pick<HarnessConfig, "authoritativeVerifierCommand" | "batchVerifierCommands">,
+): OperationVerificationCheck[] {
+  const commands = [...new Set([
+    config.authoritativeVerifierCommand?.trim(),
+    ...(config.batchVerifierCommands ?? []).map((command) => command.trim()),
+  ].filter((command): command is string => Boolean(command)))];
+  if (!commands.length) {
+    throw new OperationSpecError("isolated operations require an operator-configured verifier; set --authoritative-verifier before starting this work");
+  }
+  return parseOperationVerificationChecks(commands.map((command, index) => ({
+    id: index === 0 ? "nexus-operator-verifier" : `nexus-operator-verifier-${index + 1}`,
+    purpose: commands.length === 1
+      ? "Run the operator-configured verifier on the frozen candidate"
+      : `Run operator-configured verifier ${index + 1} of ${commands.length} on the frozen candidate`,
+    command,
+    requirement: "required",
+    cwd: ".",
+    timeoutMs: 300_000,
+  })));
+}
+
 // The spec is untrusted operator input. Unknown keys are rejected rather than ignored: a silently ignored
 // `git.publish` would leave the operator believing a PR will be opened, and a typo such as `depends` would drop a
 // dependency and run work out of order.
@@ -450,9 +473,11 @@ export function registerOperationCommands(program: Command): void {
       const state = newOperation(id, spec.objective, spec.units, normalizeResources(spec, config, identity), createdAt, policy);
       if (spec.boundaries) state.boundaries = parseBoundaryRules(spec.boundaries);
       if (spec.git?.isolate) {
+        const verifierChecks = isolatedOperatorVerificationChecks(config);
         try {
           const plan = planOperationGit(config.workspace, state.id, spec.git.baseRef);
           const gitState = newOperationGitState(plan);
+          gitState.verificationChecks = verifierChecks;
           ensureIntegrationWorktree(plan, gitState);
           state.git = gitState;
         } catch (error: any) {
