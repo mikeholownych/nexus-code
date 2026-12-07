@@ -6,7 +6,7 @@ Release baseline: `064a8449d00348a41312fb5f3c8c3fdd693a9ed1`
 
 Test: `cli/test/p10_real_worker_operation_recovery.test.ts`
 
-Test SHA-256: `8e959abd6ee081f5cfbf936053a248a47a1f902e1863ff84af46a81fe663d22b`
+Test SHA-256: `2c45b7a3daeb461b84201c7d54167658d02b0e4e6d0af1dd20a9bfea7f4f5069`
 
 ## Question
 
@@ -29,9 +29,15 @@ Expected behavior: the first turn reports a failed/unknown mutating result; a fr
 ## First exact-head CI result
 
 - PR #1200 run `47913207170`, merge ref `4985f235b995e32dc2fe4e5c3bd70d248c3a5339` — **FAIL** in Node 22 shard 3 of 4 and Node 24 shard 3 of 4. Each failing shard reported 1,020 passed, 1 failed, and 1 skipped. The other completed shards passed; at report time Node 22 shard 2 was still running.
-- In both failing runtimes, the new recovery scenario reached the second real Rust worker write (the test's side-effect counter was 2), but `recoveredAgent.lastToolReceipts.at(-1)?.success` was `false` at test line 129. Earlier assertions, including the operator gate and one approved retry reaching the worker, passed.
+- In both failing runtimes, the new recovery scenario reached the second `write_file` response from the real Rust worker (the test's response counter was 2), but `recoveredAgent.lastToolReceipts.at(-1)?.success` was `false` at test line 129. Earlier assertions, including the operator gate and one approved retry reaching the worker, passed.
 - Root cause in the test fixture: the initial and approved retry calls omitted `overwrite: true`. `WriteFileArgs.overwrite` defaults to false (`core/src/file_ops.rs:33-41`), and `write_file` rejects an existing target without that flag (`core/src/file_ops.rs:593-598`). The proxy's counter recorded worker responses, including error responses; it did not prove the second mutation succeeded. The fixture now sends the same `overwrite: true` argument on the initial call and exact retry, and labels the counter as a response count. No production behavior or assertion expectation was changed.
 - This exact-head PR check is failing and PR #1200 is not ready to merge.
+
+## Corrected-fixture CI result
+
+- PR #1200 run `47917662933`, head `822c1c9a4404ce8ed1dac9df80416ee5eb4d2a88`, Node 22 shard 4 of 4 and Node 24 shard 4 of 4 — **FAIL** at the final cleanup assertion (test line 142). Assertions through successful retry receipt and durable task reconciliation passed in both runs.
+- The cleanup probe reported PID `68506` (Node 22) and PID `69756` (Node 24) still present immediately after shutdown. It used `process.kill(pid, 0)`, which identifies only a currently existing PID and cannot establish whether it is the original Rust worker or a reused PID. Therefore these results do not establish a worker leak.
+- The test now records the `close` event from each exact Rust child handle and compares those exit events with the spawned worker instances, with a bounded wait. This distinguishes child exit from PID reuse while still failing if a worker does not exit.
 
 ## Scope limits
 

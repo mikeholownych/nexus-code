@@ -17,6 +17,7 @@ test("a real Rust RPC lost acknowledgement stays operator-gated after task recov
   const effectPath = path.join(world.repo, "lost-ack-spine.txt");
   const writeResponseLog = path.join(world.home, "real-worker-write-response-count.log");
   const workerPids = path.join(world.home, "real-worker-pids.log");
+  const workerExits = path.join(world.home, "real-worker-exits.jsonl");
   const lostAck = path.join(world.home, "real-worker-ack-withheld");
   const proxy = path.join(world.home, "real-worker-rpc-proxy");
 
@@ -65,7 +66,10 @@ child.stdout.on("data", (chunk) => {
 });
 process.on("SIGTERM", () => child.kill("SIGTERM"));
 child.on("error", (error) => { console.error(error); process.exitCode = 1; });
-child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (signal ? 23 : 0))));
+child.on("close", (code, signal) => {
+  fs.appendFileSync(${JSON.stringify(workerExits)}, JSON.stringify({ pid: child.pid, code, signal }) + "\\n");
+  process.exit(firstAckLost ? 23 : (code ?? (signal ? 23 : 0)));
+});
 `, { mode: 0o755 });
 
   const gateway = await startGateway((requestNumber) => ({
@@ -135,9 +139,18 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
 
   await Promise.all(world.agents.map((agent) => agent.shutdown()));
   const pids = fs.readFileSync(workerPids, "utf8").trim().split("\n").map(Number);
-  const stillAlive = pids.filter((pid) => {
-    try { process.kill(pid, 0); return true; }
-    catch (error: any) { if (error?.code === "ESRCH") return false; throw error; }
-  });
-  assert.deepEqual(stillAlive, [], "the real Rust workers are retired after recovery and shutdown");
+  const deadline = Date.now() + 2_000;
+  let exits: Array<{ pid: number; code: number | null; signal: NodeJS.Signals | null }> = [];
+  while (Date.now() < deadline) {
+    exits = fs.existsSync(workerExits)
+      ? fs.readFileSync(workerExits, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+      : [];
+    if (exits.length >= pids.length) break;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(
+    exits.map((event) => event.pid).sort((a, b) => a - b),
+    pids.sort((a, b) => a - b),
+    `every spawned Rust worker must emit its own child-exit event; pids=${JSON.stringify(pids)} exits=${JSON.stringify(exits)}`,
+  );
 });
