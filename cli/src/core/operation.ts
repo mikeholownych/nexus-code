@@ -354,6 +354,8 @@ export interface OperationGitUnit {
 /** Opt-in Git isolation for an operation (`spec.git.isolate`). */
 export interface OperationGitState {
   isolate: true;
+  /** Persisted invariant: isolated changed candidates cannot infer gate applicability from model-authored criteria/evidence. */
+  qualityGateRequired: true;
   repoRoot: string;
   baseRef: string;
   baseCommit: string;

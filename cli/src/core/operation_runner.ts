@@ -1732,16 +1732,15 @@ export class OperationRunner {
     return undefined;
   }
 
-  private qualityGateConfiguredFor(unit: WorkUnit): boolean {
-    if ((unit.acceptanceCriteria?.length ?? 0) > 0) return true;
-    return this.state.qualityChanges.some((record) =>
-      record.binding.sourceUnitId === unit.id
-      && (record.checkRuns.length > 0 || record.reviewRuns.length > 0 || record.findingDispositions.length > 0));
+  private qualityGateRequired(): boolean {
+    // Gate applicability is fixed before inference by the operation creator. Criteria and evidence arrive later and
+    // are model/workflow-controlled; using either as the switch let a changed candidate omit all context and skip review.
+    return this.state.git?.qualityGateRequired === true;
   }
 
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
   private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, leasedResourceId?: string, signal?: AbortSignal): Promise<UnitRunResult> {
-    if (frozenCandidate.changedPaths.length > 0 && this.qualityGateConfiguredFor(unit)) {
+    if (frozenCandidate.changedPaths.length > 0 && this.qualityGateRequired()) {
       const checkFailure = await this.runQualityChecks(unit, frozenCandidate, signal);
       if (checkFailure) return checkFailure;
       const qualityFailure = await this.runQualityReviews(unit, result, frozenCandidate, leasedResourceId, signal);

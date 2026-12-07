@@ -661,6 +661,48 @@ test("quality reviewer attempts are durable before dispatch and all three bound 
   assert.equal(new Set(record.reviewRuns.map((run) => run.invocationId)).size, 3);
 });
 
+test("required quality gate cannot be skipped by omitting model-authored acceptance criteria", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-gate-policy-required-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-quality-gate-no-criteria", [
+    { id: "u1", title: "u1", prompt: "write a changed file", executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
+  ]);
+  const store = new OperationStore(workspace, path.join(root, "tasks"), root);
+  const runner = new OperationRunner(state, { executor: writingExecutor, persist: (current) => store.save(current) });
+
+  await runner.run();
+
+  assert.equal(state.git!.qualityGateRequired, true);
+  assert.equal(state.status, "BLOCKED");
+  assert.equal(state.integrations?.length ?? 0, 0, "missing acceptance criteria must not skip the merge gate");
+  const record = state.qualityChanges.find((item) => item.binding.sourceUnitId === "u1");
+  assert.ok(record, "the changed candidate should still receive its frozen quality record");
+  assert.equal(record.binding.acceptanceCriteria, undefined);
+  assert.equal(record.checkRuns.at(-1)?.outcome, "PASSED", "configured candidate checks run before context failure is reported");
+  assert.equal(record.reviewRuns.length, 0, "reviewers are not dispatched without complete trusted review context");
+  assert.match(state.units.find((unit) => unit.id === "u1")?.blocked?.decision.question ?? "", /acceptance criteria.*missing/i);
+});
+
+test("durable operation policy cannot be downgraded after creation", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-quality-gate-policy-downgrade-"));
+  const workspace = makeRepo();
+  t.after(() => {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const state = isolatedGitState(workspace, "op-quality-gate-policy-immutable", [
+    { id: "u1", title: "u1", prompt: "write a changed file", acceptanceCriteria: ["u1 writes its requested result."], executionResources: { cpuMilli: 1000, memoryBytes: 1024 } },
+  ]);
+  const store = new OperationStore(workspace, path.join(root, "tasks"), root);
+  store.save(state);
+  (state.git as any).qualityGateRequired = false;
+  assert.throws(() => store.save(state), /qualityGateRequired=true/);
+});
+
 test("a failing frozen-candidate check blocks reviewers and integration", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-candidate-check-failure-"));
   const workspace = makeRepo();

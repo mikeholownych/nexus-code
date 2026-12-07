@@ -109,6 +109,8 @@ export function planOperationGit(workspace: string, operationId: string, baseRef
 export function newOperationGitState(plan: OperationGitPlan): OperationGitState {
   return {
     isolate: true,
+    // Isolated candidates are never allowed to infer away the pre-merge quality gate.
+    qualityGateRequired: true,
     repoRoot: plan.repoRoot,
     baseRef: plan.baseRef,
     baseCommit: plan.baseCommit,

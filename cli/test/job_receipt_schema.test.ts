@@ -32,7 +32,7 @@ function job(overrides: Partial<JobRecord> = {}): JobRecord {
 
 function operation(id: string): DurableOperationState {
   const op = newOperation(id, "objective", [{ id: "task", title: "task", prompt: "do it" }, { id: "second", title: "second", prompt: "then this", dependsOn: ["task"] }], [], NOW.getTime());
-  op.git = { isolate: true, repoRoot: "/work/repo", baseRef: "a".repeat(40), baseCommit: "a".repeat(40), integrationBranch: `nexus/op-${id}/integration`, integrationWorktree: "/work/repo/.nexus/worktrees/x", baseDir: "/work/repo/.nexus/worktrees", units: {} };
+  op.git = { isolate: true, qualityGateRequired: true, repoRoot: "/work/repo", baseRef: "a".repeat(40), baseCommit: "a".repeat(40), integrationBranch: `nexus/op-${id}/integration`, integrationWorktree: "/work/repo/.nexus/worktrees/x", baseDir: "/work/repo/.nexus/worktrees", units: {} };
   return op;
 }
 

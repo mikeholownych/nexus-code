@@ -58,7 +58,7 @@ import {
 export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 23;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 24;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -308,6 +308,7 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
     migrated.inferenceOutcomeUnknowns ??= 0;
     migrated.pendingInferenceCalls ??= [];
     migrated.historyKnown ??= false;
+    if (migrated.git?.isolate === true) migrated.git.qualityGateRequired = true;
     if (migrated.qualityChanges === undefined) migrated.qualityChanges = [];
     else if (!Array.isArray(migrated.qualityChanges)) {
       throw new InvalidOperationStateError("operation qualityChanges is not an array during migration");
@@ -683,6 +684,9 @@ export function validateOperationState(state: DurableOperationState): void {
     throw new InvalidOperationStateError(`operation ${state.id}: invalid status (${String(state.status)})`);
   }
   if (!Array.isArray(state.units)) throw new InvalidOperationStateError("operation record has no units array");
+  if (state.git?.isolate === true && state.git.qualityGateRequired !== true) {
+    throw new InvalidOperationStateError(`operation ${state.id}: isolated Git operations require qualityGateRequired=true`);
+  }
   for (const field of ["resources", "conditions", "events", "qualityChanges"] as const) {
     if (!Array.isArray(state[field])) throw new InvalidOperationStateError(`operation ${state.id}: ${field} is not an array`);
   }

@@ -174,6 +174,7 @@ test("operation token accounting reads numeric usage from an isolated child work
   operation.units[0].status = "COMPLETE";
   operation.git = {
     isolate: true,
+    qualityGateRequired: true,
     repoRoot: f.workspace,
     baseRef: "HEAD",
     baseCommit: "0".repeat(40),

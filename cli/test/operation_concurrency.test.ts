@@ -329,6 +329,14 @@ function repo(): string {
   return root;
 }
 
+function stubQualityGateForGitIntegrationTests(runner: OperationRunner): void {
+  // These tests cover Git merge ordering and worktree retention. The mandatory quality gate has dedicated
+  // end-to-end coverage in operation_release_acceptance.test.ts, so isolate that dependency here.
+  const fixture = runner as any;
+  fixture.runQualityChecks = async () => undefined;
+  fixture.runQualityReviews = async () => undefined;
+}
+
 test("ACC-V11-GIT-01/03: concurrent isolated units integrate serially with ordered, evidenced receipts", async (t) => {
   const root = repo();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -358,6 +366,7 @@ test("ACC-V11-GIT-01/03: concurrent isolated units integrate serially with order
     },
   };
   const runner = new OperationRunner(state, { executor, clock, persist: () => {} });
+  stubQualityGateForGitIntegrationTests(runner);
   await runner.run();
 
   assert.equal(state.status, "COMPLETE");
@@ -395,7 +404,9 @@ test("ACC-V11-GIT-05: a worktree kept for ignored files is named in the event lo
       return { kind: "completed", summary: "kept a log", outcome: "NOT_REQUIRED" };
     },
   };
-  await new OperationRunner(state, { executor, clock, persist: () => {} }).run();
+  const runner = new OperationRunner(state, { executor, clock, persist: () => {} });
+  stubQualityGateForGitIntegrationTests(runner);
+  await runner.run();
 
   assert.equal(state.status, "COMPLETE");
   const retained = state.events.find((e) => e.type === "WORKTREE_RETAINED");
