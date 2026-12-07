@@ -2191,6 +2191,10 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
     if (entry === "existing") state = store.load(state.id);
     const reconciled = entry === "existing" ? reconcileExistingDriver(state, store, resumeAfterDecision, runnerOpts) : undefined;
     if (reconciled) return reconciled;
+    // Admission is a durability barrier: persist the complete objective and effective policy before `prepare` can
+    // create worktrees or perform another setup side effect. Keep this initial record unowned so a crash during
+    // preparation can be resumed without mistaking it for an interrupted agent/tool execution.
+    if (entry === "new") store.save(state);
     prepare?.(state);
     if (hasStaleDriverPause(state)) {
       store.save(state);
