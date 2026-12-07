@@ -422,11 +422,13 @@ function validateQualityReviewReport(
         || report.topReasons.some((reason) => !qualityObject(reason) || !exactKeys(reason, ["reason", "evidence"])
           || !qualityText(reason.reason, 4096) || !Array.isArray(reason.evidence) || reason.evidence.length > 64
           || !reason.evidence.every(validEvidenceReference)
-          || (complete && reason.evidence.length === 0))
-        || (complete && ((report.rating !== "Low" && report.rating !== "Medium" && report.rating !== "Large")
+          || (complete && reason.evidence.length === 0))) {
+      fail("has invalid AI Slop role fields: topReasons must contain exactly 2 entries with non-empty evidence");
+    }
+    if ((complete && ((report.rating !== "Low" && report.rating !== "Medium" && report.rating !== "Large")
           || typeof report.slopConcern !== "boolean" || report.slopConcern !== (report.findings.length > 0)))
         || (!complete && (report.rating !== null || report.slopConcern !== null))) {
-      fail("has invalid AI Slop role fields");
+      fail("has invalid AI Slop role fields: rating or slopConcern does not match findings");
     }
   } else if (run.role === "security") {
     const report = value as Extract<QualityReviewerReport, { role: "security" }>;
@@ -965,7 +967,9 @@ export function validateOperationState(state: DurableOperationState): void {
             || (pending.verification.definitionBound !== undefined && pending.verification.definitionBound !== false)
             || (pending.verification.candidateId !== undefined && !qualityHash(pending.verification.candidateId))
             || (pending.verification.isDeliverableBound !== undefined && typeof pending.verification.isDeliverableBound !== "boolean")
-            || (pending.verification.filtered !== undefined && typeof pending.verification.filtered !== "boolean"))))) {
+            || (pending.verification.filtered !== undefined && typeof pending.verification.filtered !== "boolean")
+            || (pending.verification.frozenCandidateRelationship !== undefined
+              && !["bound", "stale_mismatch", "not_established"].includes(String(pending.verification.frozenCandidateRelationship))))))) {
         throw new InvalidOperationStateError(`operation ${state.id}: git unit '${unitId}' has an invalid pendingIntegration result`);
       }
       if (pending !== undefined && !(entry as any).frozenCandidate) {

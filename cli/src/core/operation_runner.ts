@@ -866,8 +866,20 @@ export class OperationRunner {
         return result;
       }
       let frozenCandidate: FrozenOperationCandidate;
+      let boundResult = result;
       try {
+        const preFreezeCandidateId = this.candidateFor(unit)?.digest;
         frozenCandidate = this.git.freezeCandidate(unit.id);
+        const boundVerification = result.verification ? {
+          ...result.verification,
+          frozenCandidateRelationship:
+            result.verification.candidateId && preFreezeCandidateId
+              ? result.verification.candidateId === preFreezeCandidateId
+                ? (result.verification.filtered !== true && result.verification.definitionBound !== false ? "bound" as const : "not_established" as const)
+                : "stale_mismatch" as const
+              : "not_established" as const,
+        } : undefined;
+        boundResult = boundVerification ? { ...result, verification: boundVerification } : result;
         const gitUnit = this.state.git?.units[unit.id];
         if (!gitUnit) throw new Error(`unit ${unit.id} has no durable Git state for its frozen candidate`);
         const previousCandidate = gitUnit.frozenCandidate;
@@ -875,9 +887,9 @@ export class OperationRunner {
         const previousQualityChanges = this.state.qualityChanges;
         gitUnit.frozenCandidate = frozenCandidate;
         gitUnit.pendingIntegration = {
-          summary: result.summary,
-          outcome: result.outcome,
-          ...(result.verification ? { verification: { ...result.verification } } : {}),
+          summary: boundResult.summary,
+          outcome: boundResult.outcome,
+          ...(boundVerification ? { verification: { ...boundVerification } } : {}),
         };
         try {
           const qualityRecord = createQualityChangeRecord({
@@ -919,7 +931,7 @@ export class OperationRunner {
       // The provider slot protects inference dispatch only. The implementation result, frozen tree, and
       // pending-integration record are now durable; release capacity before checks/review need inference.
       releaseProviderLease?.();
-      return this.enqueueIntegration(unit, result, frozenCandidate, signal);
+      return this.enqueueIntegration(unit, boundResult, frozenCandidate, signal);
     } catch (err: any) {
       if (signal?.aborted) return { kind: "cancelled" };
       if (err instanceof OperationInferenceAdmissionError) {
@@ -1508,10 +1520,13 @@ export class OperationRunner {
     } catch (error: any) {
       return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${String(error?.message ?? error)})`);
     }
+    if (result.verification?.frozenCandidateRelationship === "stale_mismatch") {
+      return this.qualityReviewFailure(unit, "unit verifier candidateId does not match the frozen candidate tree (stale verification)");
+    }
     const checkEvidence = [
       ...record.checkRuns.map((run) => `candidate check id=${run.checkId}; outcome=${run.outcome}; configuration=${run.configurationSha256}; candidate=${binding.candidateRevision}`),
       ...(result.verification
-        ? [`unit verifier outcome=${result.verification.status}; executedTests=${result.verification.hasExecutedTests}; candidateId=${result.verification.candidateId ?? "unbound"}; relationshipToFrozenCandidate=not_established`]
+        ? [`unit verifier outcome=${result.verification.status}; executedTests=${result.verification.hasExecutedTests}; candidateId=${result.verification.candidateId ?? "unbound"}; relationshipToFrozenCandidate=${result.verification.frozenCandidateRelationship ?? "not_established"}`]
         : []),
     ];
 

@@ -799,6 +799,7 @@ export interface UnitVerificationReceipt {
   candidateId?: string;
   isDeliverableBound?: boolean;
   filtered?: boolean;
+  frozenCandidateRelationship?: "bound" | "stale_mismatch" | "not_established";
 }
 
 /** The longest rejected output kept on a unit; the rest is cut and the record says so. */
