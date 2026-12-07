@@ -5,7 +5,7 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { OperationStore } from "../src/core/operation_runner.js";
 import { newOperation } from "../src/core/operation.js";
 import { STALE_PAUSE_PREFIX } from "../src/core/driver_identity.js";
@@ -195,6 +195,143 @@ test("operation run saves operator budgets before its first provider request", {
   assert.equal(final.policy.maxTotalTokens, 100_000);
   assert.equal(final.policy.maxTotalActiveMs, 60_000);
   assert.equal(final.git?.qualityGateRequired, true);
+});
+
+test("operation policy survives process death after admission and is loaded before an explicit resumed request", { timeout: 45_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-operation-admission-crash-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const stateDir = path.join(root, "state");
+  const operationId = "cli-admission-crash-policy";
+  const specPath = path.join(workspace, "operation.json");
+  fs.writeFileSync(specPath, JSON.stringify({
+    id: operationId,
+    objective: "Retain the effective operation limits across a process restart",
+    units: [{ id: "one", prompt: "Perform one bounded check." }],
+  }));
+
+  const store = new OperationStore(workspace, path.join(stateDir, "tasks"));
+  let observedPolicy: { maxInferenceCalls?: number; maxTotalTokens?: number; maxTotalActiveMs?: number } | undefined;
+  let observedStatus: string | undefined;
+  let observerError: unknown;
+  let inferenceRequests = 0;
+  const server = http.createServer((request, response) => {
+    if (request.method === "GET" && request.url?.endsWith("/models")) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fixture-model", object: "model" }] }));
+      return;
+    }
+    if (request.method !== "POST" || !request.url?.endsWith("/chat/completions")) {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    inferenceRequests++;
+    try {
+      const persisted = store.load(operationId);
+      observedPolicy = { ...persisted.policy };
+      observedStatus = persisted.status;
+    } catch (error) {
+      observerError = error;
+    }
+    response.writeHead(401, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "fixture stops after observing the resumed request", type: "invalid_api_key", code: "invalid_api_key" } }));
+  });
+  t.after(async () => {
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+
+  const crashPreload = path.join(root, "crash-after-admission.mjs");
+  fs.writeFileSync(crashPreload, `
+    import fs from "node:fs";
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const save = OperationStore.prototype.save;
+    let crashed = false;
+    OperationStore.prototype.save = function(state, ...args) {
+      const result = save.call(this, state, ...args);
+      fs.appendFileSync(${JSON.stringify(path.join(root, "save-observations.jsonl"))}, JSON.stringify({id: state.id, status: state.status, activeSinceMs: state.activeSinceMs, activePid: state.activePid, processPid: process.pid}) + "\\n");
+      if (!crashed && state.id === ${JSON.stringify(operationId)} && state.activeSinceMs !== undefined && state.activePid === process.pid) {
+        crashed = true;
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+  `);
+
+  const spawnCli = async (args: string[], extraImports: string[] = [], policy: { calls: string; tokens: string; activeMs: string } = { calls: "1", tokens: "100000", activeMs: "600000" }) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(process.execPath, ["--import", "tsx", ...extraImports.flatMap((file) => ["--import", file]), path.join(cliDir, "src/index.ts"), ...args], {
+      cwd: cliDir,
+      env: {
+        ...process.env,
+        HOME: root,
+        XDG_CONFIG_HOME: path.join(root, ".config"),
+        NEXUS_STATE_DIR: stateDir,
+        NEXUS_OPERATION_MAX_INFERENCE_CALLS: policy.calls,
+        NEXUS_OPERATION_MAX_TOTAL_TOKENS: policy.tokens,
+        NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS: policy.activeMs,
+        NO_COLOR: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    return await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`CLI process exceeded 30 seconds\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      }, 30_000);
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, stdout, stderr });
+      });
+    });
+  };
+
+  const interrupted = await spawnCli(
+    ["operation", "run", specPath, "--endpoint", `http://127.0.0.1:${address.port}/v1`, "--model", "fixture-model", "--max-steps", "1", "--workspace", workspace, "--json"],
+    [crashPreload],
+  );
+  assert.equal(interrupted.signal, "SIGKILL", `the crash must occur after the durable admission save; code=${interrupted.code}; observations=${fs.existsSync(path.join(root, "save-observations.jsonl")) ? fs.readFileSync(path.join(root, "save-observations.jsonl"), "utf8") : "none"}\nstdout:\n${interrupted.stdout}\nstderr:\n${interrupted.stderr}`);
+  assert.equal(inferenceRequests, 0, "admission crash occurs before any provider request");
+  const afterCrash = store.load(operationId);
+  assert.equal(afterCrash.status, "RUNNING");
+  assert.equal(afterCrash.inferenceCalls, 0);
+  assert.equal(afterCrash.policy.maxInferenceCalls, 1);
+  assert.equal(afterCrash.policy.maxTotalTokens, 100_000);
+  assert.equal(afterCrash.policy.maxTotalActiveMs, 600_000);
+
+  const resumed = await spawnCli(
+    ["operation", "resume", operationId, "--endpoint", `http://127.0.0.1:${address.port}/v1`, "--model", "fixture-model", "--max-steps", "1", "--workspace", workspace, "--json"],
+    [],
+    { calls: "3", tokens: "300000", activeMs: "900000" },
+  );
+  assert.equal(resumed.signal, null, `explicit resume should settle normally\nstdout:\n${resumed.stdout}\nstderr:\n${resumed.stderr}`);
+  assert.equal(observerError, undefined, String(observerError));
+  assert.equal(inferenceRequests, 1, "only the explicit resume may dispatch after the crash");
+  assert.equal(observedPolicy?.maxInferenceCalls, 1, "the saved submission cap survives changed current configuration");
+  assert.equal(observedPolicy?.maxTotalTokens, 100_000, "the saved token cap survives changed current configuration");
+  assert.equal(observedPolicy?.maxTotalActiveMs, 600_000, "the saved active-time cap survives changed current configuration");
+  assert.equal(observedStatus, "RUNNING", "the request boundary observes the recovered operation state");
+
+  const final = store.load(operationId);
+  assert.equal(final.policy.maxInferenceCalls, 1);
+  assert.equal(final.policy.maxTotalTokens, 100_000);
+  assert.equal(final.policy.maxTotalActiveMs, 600_000);
+  assert.equal(final.inferenceCalls, 1);
+  assert.notEqual(final.status, "COMPLETE", "an authentication failure cannot become task completion");
 });
 
 test("operation run persists an insufficient token cap and pauses before provider dispatch", { timeout: 30_000 }, async (t) => {
