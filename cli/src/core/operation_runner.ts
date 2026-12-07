@@ -37,6 +37,7 @@ import { createQualityChangeRecord, evaluateQualityGate, requiredQualityChecks }
 import { operationVerificationApplies, operationVerificationDefinitionDigest } from "./operation_verification.js";
 import { ROLE_PROFILES, qualityReviewerRoleName, roleRequirements, type QualityReviewerRoleName } from "./roles.js";
 import { buildQualityReviewPrompt, materializeQualityBaseInstructions, qualityReviewPromptSha256 } from "./quality_review_prompts.js";
+import { redactForPersistence } from "./persistence_protection.js";
 import { hasFrozenQualityReviewContext, qualityReviewReportSha256, validateQualityReviewerReportForBinding } from "./operation_schema.js";
 import {
   activateInferenceSubmissionAdmissionScope,
@@ -1653,7 +1654,7 @@ export class OperationRunner {
       let settled: QualityReviewRun;
       if (reviewerResult.kind === "completed") {
         try {
-          const parsed = JSON.parse(reviewerResult.summary) as unknown;
+          const parsed = redactForPersistence(JSON.parse(reviewerResult.summary) as unknown);
           const report = validateQualityReviewerReportForBinding(parsed, reviewRole, binding);
           const outcome = report.reviewStatus === "COMPLETE" ? "SUBMITTED" : "INCOMPLETE";
           settled = {
