@@ -975,9 +975,9 @@ export class OperationGit {
     return out;
   }
 
-  /** True only when the unit worktree directory exists AND resolves as a valid Git worktree. */
+  /** True only when the unit worktree directory and its own `.git` entry exist AND resolve as a valid Git worktree. */
   private isUsableWorktree(worktree: string): boolean {
-    if (!fs.existsSync(worktree)) return false;
+    if (!fs.existsSync(worktree) || !fs.existsSync(path.join(worktree, ".git"))) return false;
     const probe = gitResult(worktree, ["rev-parse", "--is-inside-work-tree"]);
     return probe.ok && probe.stdout.trim() === "true";
   }

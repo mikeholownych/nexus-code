@@ -365,8 +365,9 @@ export function verifyRetrospectiveActionResolution(params: {
     reasons.push(
       `Proposal '${action.proposal.id}' is '${action.proposal.approvalStatus}'; explicit independent review approval is required`,
     );
+  } else if (!action.proposal.reviewerAgent || !action.proposal.reviewerAgent.trim()) {
+    reasons.push(`Proposal '${action.proposal.id}' is marked APPROVED without an attributed reviewerAgent`);
   } else if (
-    action.proposal.reviewerAgent &&
     action.proposal.reviewerAgent.trim().toLowerCase() === action.proposal.authorAgent.trim().toLowerCase()
   ) {
     reasons.push("Circular self-approval detected: proposal reviewer matches proposal author");
