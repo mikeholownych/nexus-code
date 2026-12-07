@@ -12,6 +12,7 @@ import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import type { HarnessConfig } from "../src/types.js";
 import { makeRepo, startGateway } from "./helpers/fixtures.js";
 import { isolateGitConfig } from "./helpers/isolate_git_config.js";
+import { acceptedQualityReview, type QualityReviewerAgentRole } from "./helpers/quality_reviewer_fixture.js";
 
 function config(workspace: string, endpoint: string): HarnessConfig {
   return { workspace, endpoint, model: "fixture", maxSteps: 2, shell: "bash", temperature: 0 };
@@ -120,9 +121,16 @@ test("simplify requires a currently verified candidate and cannot edit it", asyn
   });
   const acceptedBytes = "const original = 2;\nconst alias = original;\nexport const size = 2;\n";
   const batch = new BatchOrchestrator(settings, {
-    resources: [{ id: "fixture", model: "fixture", endpoint: fixture.url, provider: "fixture", capabilities: [] }],
+    resources: [{ id: "fixture", model: "fixture", endpoint: fixture.url, provider: "fixture", capabilities: ["tools"] }],
     executor: {
-      async run(_unit, _resource, context) {
+      async run(unit, _resource, context) {
+        if (context.qualityReviewBinding && unit.role?.startsWith("quality_")) {
+          return {
+            kind: "completed",
+            summary: JSON.stringify(acceptedQualityReview(unit.role as QualityReviewerAgentRole, context.qualityReviewBinding)),
+            outcome: "REVIEW_SUBMITTED",
+          };
+        }
         fs.writeFileSync(path.join(context.workspace!, "app.js"), acceptedBytes);
         return { kind: "completed", summary: "The declaration was updated", outcome: "VERIFIED" };
       },

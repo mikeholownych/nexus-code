@@ -56,13 +56,46 @@ export const DEFAULT_RUNNER_TIMINGS: RunnerTimings = { pollMs: 500, adoptPollMs:
 // ---------------------------------------------------------------- what a client and the runner both check
 
 /** The spec a job runs: the operator's spec with the job's own operation id and a forced fresh worktree. */
-export function unattendedSpec(spec: unknown, job: Pick<JobSubmission, "operationId" | "baseCommit">): Record<string, unknown> {
+export function unattendedSpec(
+  spec: unknown,
+  job: Pick<JobSubmission, "operationId" | "baseCommit"> & Partial<Pick<JobSubmission, "policy" | "verifier">>,
+): Record<string, unknown> {
   validateOperationSpec(spec as unknown);
   const given = spec as Record<string, unknown> & { git?: { isolate?: boolean; baseRef?: string } };
   if (given.id !== undefined && given.id !== job.operationId) throw new OperationSpecError("a job names its own operation; remove 'id' from the spec");
   if (given.git?.isolate === false) throw new OperationSpecError("a job always runs in a fresh worktree; 'git.isolate: false' is refused");
   if (given.git?.baseRef !== undefined && given.git.baseRef !== job.baseCommit) throw new OperationSpecError("a job runs from the commit that was HEAD when it was submitted; remove 'git.baseRef' from the spec");
-  const forced: Record<string, unknown> = { ...given, id: job.operationId, git: { isolate: true, baseRef: job.baseCommit } };
+  if (job.policy === "worktree-write" && !job.verifier?.trim()) {
+    throw new OperationSpecError("a worktree-write job requires an operator-configured verifier before it can be submitted");
+  }
+  const verifier = job.verifier?.trim();
+  const operatorCheck = verifier ? {
+    id: "nexus-operator-verifier",
+    purpose: "The operator-configured verifier passes on the frozen candidate.",
+    command: verifier,
+    requirement: "required",
+    cwd: ".",
+    timeoutMs: 300_000,
+  } : undefined;
+  if (given.verificationChecks !== undefined
+      && (!operatorCheck || canonicalJson(given.verificationChecks) !== canonicalJson([operatorCheck]))) {
+    throw new OperationSpecError("job verification checks are derived from the operator-configured verifier; remove custom 'verificationChecks'");
+  }
+  const units = verifier && job.policy === "worktree-write"
+    ? (given.units as Array<Record<string, unknown>>).map((unit) => ({
+      ...unit,
+      acceptanceCriteria: Array.isArray(unit.acceptanceCriteria) && unit.acceptanceCriteria.length
+        ? unit.acceptanceCriteria
+        : ["Complete the operator-approved task and pass the operator-configured verifier on the frozen candidate."],
+    }))
+    : given.units;
+  const forced: Record<string, unknown> = {
+    ...given,
+    units,
+    ...(operatorCheck ? { verificationChecks: [operatorCheck] } : {}),
+    id: job.operationId,
+    git: { isolate: true, baseRef: job.baseCommit },
+  };
   // Checked again in its final form: isolation changes what the concurrency rules allow.
   validateOperationSpec(forced as unknown);
   return forced;

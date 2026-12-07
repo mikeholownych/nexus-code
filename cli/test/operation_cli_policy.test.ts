@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { OperationStore } from "../src/core/operation_runner.js";
 import { newOperation } from "../src/core/operation.js";
@@ -87,17 +87,21 @@ test("operation run saves operator budgets before its first provider request", {
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const workspace = path.join(root, "workspace");
   fs.mkdirSync(workspace);
+  execFileSync("git", ["init", "--quiet"], { cwd: workspace });
+  execFileSync("git", ["-c", "user.name=Policy Test", "-c", "user.email=policy-test@example.invalid", "commit", "--allow-empty", "-m", "base"], { cwd: workspace });
   const stateDir = path.join(root, "state");
   const operationId = "cli-policy-boundary";
   const specPath = path.join(workspace, "operation.json");
   fs.writeFileSync(specPath, JSON.stringify({
     id: operationId,
     objective: "Persist effective budgets before inference begins",
+    git: { isolate: true },
     units: [{ id: "one", prompt: "Perform one bounded check." }],
   }));
 
   const store = new OperationStore(workspace, path.join(stateDir, "tasks"));
   let observedPolicy: { maxInferenceCalls?: number; maxTotalTokens?: number; maxTotalActiveMs?: number } | undefined;
+  let observedQualityGateRequired: boolean | undefined;
   let observerError: unknown;
   const inferenceRequests: string[] = [];
   const server = http.createServer((request, response) => {
@@ -113,7 +117,9 @@ test("operation run saves operator budgets before its first provider request", {
     }
     inferenceRequests.push(`${request.method} ${request.url}`);
     try {
-      observedPolicy = { ...store.load(operationId).policy };
+      const persisted = store.load(operationId);
+      observedPolicy = { ...persisted.policy };
+      observedQualityGateRequired = persisted.git?.qualityGateRequired;
     } catch (error) {
       observerError = error;
     }
@@ -180,12 +186,14 @@ test("operation run saves operator budgets before its first provider request", {
   assert.equal(observedPolicy.maxInferenceCalls, 1, "saved submission cap is visible before the first request");
   assert.equal(observedPolicy.maxTotalTokens, 100_000, "saved token cap is visible before the first request");
   assert.equal(observedPolicy.maxTotalActiveMs, 60_000, "saved active-time cap is visible before the first request");
+  assert.equal(observedQualityGateRequired, true, "mandatory quality-gate policy is durable before the first request");
 
   const final = store.load(operationId);
   assert.equal(final.inferenceCalls, 1);
   assert.equal(final.policy.maxInferenceCalls, 1);
   assert.equal(final.policy.maxTotalTokens, 100_000);
   assert.equal(final.policy.maxTotalActiveMs, 60_000);
+  assert.equal(final.git?.qualityGateRequired, true);
 });
 
 test("operation run persists an insufficient token cap and pauses before provider dispatch", { timeout: 30_000 }, async (t) => {

@@ -78,7 +78,7 @@ test("a runner started with auto mode, workspace trust and sandbox network in it
   const gw = await startGateway((n) => (n === 1 ? { kind: "tools", calls: [command, command] } : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "could not run it" } }] }));
   try {
     await world.startRunner([], { NEXUS_APPROVAL_MODE: "auto", NEXUS_TRUST_WORKSPACE: "1", NEXUS_SANDBOX_NETWORK: "1" });
-    const started = await world.run(["job", "start", "--prompt", "Run touch ran.txt.", "--allow-worktree-write", "-w", repo, "-e", gw.url, "-m", "m"]);
+    const started = await world.run(["job", "start", "--prompt", "Run touch ran.txt.", "--allow-worktree-write", "--verifier", "node --test", "-w", repo, "-e", gw.url, "-m", "m"]);
     assert.equal(started.code, 0, started.stderr);
     const id = startedJobId(started.stdout);
     const ended = await world.waitJob(id, ["BLOCKED", "COMPLETE", "FAILED", "CANCELLED", "TIMED_OUT"], 200_000);

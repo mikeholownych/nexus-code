@@ -40,7 +40,7 @@ test("kill the worker mid-tool-call: the runner resumes the job, nothing is repl
   };
   try {
     await world.startRunner();
-    const started = await world.run(["job", "start", "--prompt", "Run the counter command.", "--allow-worktree-write", "-w", repo, "-e", gw.url, "-m", "m"]);
+    const started = await world.run(["job", "start", "--prompt", "Run the counter command.", "--allow-worktree-write", "--verifier", "node --test", "-w", repo, "-e", gw.url, "-m", "m"]);
     assert.equal(started.code, 0, started.stderr);
     const id = startedJobId(started.stdout);
     await until(() => counts() === 1, 150_000, () => `the allowed command to be running\n${JSON.stringify(world.job(id))}\n${fs.existsSync(world.paths.stderr(id)) ? fs.readFileSync(world.paths.stderr(id), "utf8") : ""}`);

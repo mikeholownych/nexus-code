@@ -521,6 +521,7 @@ export class OperationRunner {
         }
         const admitted: Assignment[] = [];
         const leases: ResourceSlotLease[] = [];
+        const providerLeases = new Map<string, ResourceSlotLease>();
         let operationCapacityBusy = false;
         try {
           for (const assignment of ready) {
@@ -564,6 +565,7 @@ export class OperationRunner {
             }
             // Release provider admission, weighted execution resources, then the aggregate unit slot.
             leases.push(resourceLease, executionLease, operationLease);
+            providerLeases.set(assignment.unit.id, resourceLease);
             admitted.push(assignment);
           }
         } catch (error) {
@@ -602,7 +604,7 @@ export class OperationRunner {
         try {
           for (const assignment of admitted) this.scheduler.start(assignment);
           this.save();
-          await this.executeBatch(admitted, owed, signal);
+          await this.executeBatch(admitted, owed, providerLeases, signal);
         } finally {
           for (const lease of leases) lease.release();
         }
@@ -681,12 +683,18 @@ export class OperationRunner {
   private async executeBatch(
     assignments: Assignment[],
     owed: Map<string, OperationMessage[]>,
+    providerLeases: Map<string, ResourceSlotLease>,
     signal?: AbortSignal,
   ): Promise<void> {
     await Promise.all(assignments.map(async (assignment) => {
       let result: UnitRunResult;
       try {
-        result = await this.execute(assignment, owed.get(assignment.unit.id), signal);
+        result = await this.execute(
+          assignment,
+          owed.get(assignment.unit.id),
+          signal,
+          () => providerLeases.get(assignment.unit.id)?.release(),
+        );
       } catch (error: any) {
         const reason = error?.message ?? String(error);
         result = {
@@ -713,7 +721,12 @@ export class OperationRunner {
     }));
   }
 
-  private async execute(d: Assignment, messages?: OperationMessage[], signal?: AbortSignal): Promise<UnitRunResult> {
+  private async execute(
+    d: Assignment,
+    messages?: OperationMessage[],
+    signal?: AbortSignal,
+    releaseProviderLease?: () => void,
+  ): Promise<UnitRunResult> {
     const { unit, resource } = d;
     let workspace: string | undefined;
     let recoverMerged = false;
@@ -823,7 +836,10 @@ export class OperationRunner {
         this.recordDelivery(unit.id, messages);
         this.save();
       }
-      if (result.kind !== "completed" || !this.git) return result;
+      if (result.kind !== "completed" || !this.git) {
+        releaseProviderLease?.();
+        return result;
+      }
       if (qualityReviewerRoleName(unit.role)) {
         const reason = `dedicated quality reviewer unit ${unit.id} cannot be integrated as a source-code candidate; its report must first be appended to its frozen quality change`;
         this.scheduler.emit("INTEGRATION_SKIPPED", reason, {
@@ -899,7 +915,10 @@ export class OperationRunner {
           options: [{ label: "retry", action: { kind: "retry" } }],
         };
       }
-      return this.enqueueIntegration(unit, result, frozenCandidate, resource.id, signal);
+      // The provider slot protects inference dispatch only. The implementation result, frozen tree, and
+      // pending-integration record are now durable; release capacity before checks/review need inference.
+      releaseProviderLease?.();
+      return this.enqueueIntegration(unit, result, frozenCandidate, signal);
     } catch (err: any) {
       if (signal?.aborted) return { kind: "cancelled" };
       if (err instanceof OperationInferenceAdmissionError) {
@@ -1237,7 +1256,7 @@ export class OperationRunner {
    * worktree, so merges happen one at a time. The returned promise resolves with what the unit's completion becomes
    * (the original result on success, or a decision-bearing failure).
    */
-  private enqueueIntegration(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, leasedResourceId: string, signal?: AbortSignal): Promise<UnitRunResult> {
+  private enqueueIntegration(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, signal?: AbortSignal): Promise<UnitRunResult> {
     this.scheduler.emit("INTEGRATION_QUEUED", `${unit.id} queued for integration.`, { unitId: unit.id });
     const job = async (): Promise<UnitRunResult> => {
       const current = this.scheduler.unit(unit.id);
@@ -1248,7 +1267,7 @@ export class OperationRunner {
         });
         return { kind: "cancelled" };
       }
-      return this.integrateUnit(unit, result, frozenCandidate, leasedResourceId, signal);
+      return this.integrateUnit(unit, result, frozenCandidate, signal);
     };
     const next = this.integrationChain.then(job, job);
     this.integrationChain = next.then(
@@ -1470,7 +1489,6 @@ export class OperationRunner {
     unit: WorkUnit,
     result: Extract<UnitRunResult, { kind: "completed" }>,
     frozenCandidate: FrozenOperationCandidate,
-    leasedResourceId: string | undefined,
     signal?: AbortSignal,
   ): Promise<UnitRunResult | undefined> {
     const record = this.state.qualityChanges.find((candidate) =>
@@ -1543,7 +1561,7 @@ export class OperationRunner {
       }
 
       let lease: ResourceSlotLease | undefined;
-      if (resource.id !== leasedResourceId) {
+      while (!lease) {
         try {
           lease = this.resourceAdmission.acquire(resource) ?? undefined;
         } catch (error: any) {
@@ -1558,15 +1576,9 @@ export class OperationRunner {
           return this.qualityReviewFailure(unit, `${reviewRole}: reviewer resource admission failed`);
         }
         if (!lease) {
-          const unavailable: QualityReviewRun = {
-            runId, role: reviewRole, invocationId, provider: resource.provider, model: resource.model,
-            promptSha256, instructionsSha256: binding.instructionsDigest, bindingSha256: binding.bindingSha256,
-            startedAt: now, completedAt: now, outcome: "UNAVAILABLE",
-            failureReason: "reviewer resource slot is already reserved",
-          };
-          try { this.appendQualityReviewRun(record, unavailable); }
-          catch (error: any) { return this.qualityReviewFailure(unit, `busy reviewer resource and its evidence could not be saved (${String(error?.message ?? error)})`); }
-          return this.qualityReviewFailure(unit, `${reviewRole}: reviewer resource slot is already reserved`);
+          if (signal?.aborted) return this.qualityReviewFailure(unit, `${reviewRole}: cancelled while waiting for a reviewer resource slot`);
+          try { await this.clock.sleep(100, signal); }
+          catch { return this.qualityReviewFailure(unit, `${reviewRole}: cancelled while waiting for a reviewer resource slot`); }
         }
       }
 
@@ -1732,19 +1744,18 @@ export class OperationRunner {
     return undefined;
   }
 
-  private qualityGateConfiguredFor(unit: WorkUnit): boolean {
-    if ((unit.acceptanceCriteria?.length ?? 0) > 0) return true;
-    return this.state.qualityChanges.some((record) =>
-      record.binding.sourceUnitId === unit.id
-      && (record.checkRuns.length > 0 || record.reviewRuns.length > 0 || record.findingDispositions.length > 0));
+  private qualityGateRequired(): boolean {
+    // Gate applicability is fixed before inference by the operation creator. Criteria and evidence arrive later and
+    // are model/workflow-controlled; using either as the switch let a changed candidate omit all context and skip review.
+    return this.state.git?.qualityGateRequired === true;
   }
 
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
-  private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, leasedResourceId?: string, signal?: AbortSignal): Promise<UnitRunResult> {
-    if (frozenCandidate.changedPaths.length > 0 && this.qualityGateConfiguredFor(unit)) {
+  private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, signal?: AbortSignal): Promise<UnitRunResult> {
+    if (frozenCandidate.changedPaths.length > 0 && this.qualityGateRequired()) {
       const checkFailure = await this.runQualityChecks(unit, frozenCandidate, signal);
       if (checkFailure) return checkFailure;
-      const qualityFailure = await this.runQualityReviews(unit, result, frozenCandidate, leasedResourceId, signal);
+      const qualityFailure = await this.runQualityReviews(unit, result, frozenCandidate, signal);
       if (qualityFailure) return qualityFailure;
     }
     const candidate = this.candidateFor(unit);
@@ -1932,7 +1943,7 @@ export class OperationRunner {
         outcome: pending.outcome,
         ...(pending.verification ? { verification: pending.verification } : {}),
       };
-      const recovered = await this.integrateUnit(unit, result, gitUnit.frozenCandidate, undefined, signal);
+      const recovered = await this.integrateUnit(unit, result, gitUnit.frozenCandidate, signal);
       if (recovered.kind !== "completed") {
         this.scheduler.apply(unit.id, recovered);
         this.save();

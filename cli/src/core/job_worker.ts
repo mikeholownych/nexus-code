@@ -85,6 +85,7 @@ function createOperation(job: JobRecord, spec: OperationSpec, config: HarnessCon
   // The base is the commit that was HEAD at submit; the operation id is new, so these worktrees did not exist before.
   const plan = planOperationGit(config.workspace, state.id, job.baseCommit);
   const git = newOperationGitState(plan);
+  git.verificationChecks = spec.verificationChecks;
   ensureIntegrationWorktree(plan, git);
   state.git = git;
   state.origin = { kind: "job", jobId: job.id, ...(job.origin.kind === "schedule" ? { scheduleId: job.origin.scheduleId } : {}), unattended: true };

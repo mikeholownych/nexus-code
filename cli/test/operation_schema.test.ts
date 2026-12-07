@@ -68,6 +68,7 @@ test("v20 migration does not invent a completed result for an existing frozen ca
 
   const migrated = migrateOperationState(legacy);
   assert.equal(migrated.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
+  assert.equal(migrated.git!.qualityGateRequired, true, "legacy isolated operations fail closed into the quality gate");
   assert.equal(migrated.git!.units.work.frozenCandidate!.unitId, "work");
   assert.equal(migrated.git!.units.work.pendingIntegration, undefined);
 });
@@ -80,7 +81,7 @@ test("durable Git candidate checkpoints validate exact revisions, paths, and dig
     baseTree: "3".repeat(40), candidateTree: "4".repeat(40), changedPaths: ["src/file.ts"], patchSha256: "a".repeat(64),
   };
   state.git = {
-    isolate: true, repoRoot: "/repo", baseRef: "HEAD", baseCommit: revision,
+    isolate: true, qualityGateRequired: true, repoRoot: "/repo", baseRef: "HEAD", baseCommit: revision,
     integrationBranch: "nexus/op-test/integration", integrationWorktree: "/repo/.nexus/worktrees/op-test/integration",
     baseDir: "/repo/.nexus/worktrees/op-test", units: { work: { branch: "nexus/op-test/work", worktree: "/repo/.nexus/worktrees/op-test/units/work", baseCommit: revision, frozenCandidate: candidate } },
   };
@@ -246,6 +247,20 @@ test("structural invariants name the field and the unit", () => {
     mutate(op);
     assert.throws(() => validateOperationState(op), expected, label);
   }
+});
+
+test("current isolated operation records require an explicit quality-gate policy", () => {
+  const op = state();
+  op.git = {
+    isolate: true, qualityGateRequired: true, repoRoot: "/repo", baseRef: "HEAD", baseCommit: "1".repeat(40),
+    integrationBranch: "nexus/op-test/integration", integrationWorktree: "/repo/.nexus/worktrees/op-test/integration",
+    baseDir: "/repo/.nexus/worktrees/op-test", units: {},
+  };
+  assert.doesNotThrow(() => validateOperationState(op));
+  delete (op.git as any).qualityGateRequired;
+  assert.throws(() => validateOperationState(op), /qualityGateRequired=true/);
+  (op.git as any).qualityGateRequired = false;
+  assert.throws(() => validateOperationState(op), /qualityGateRequired=true/);
 });
 
 test("operation store refuses invalid lifecycle state before persisting it", (t) => {

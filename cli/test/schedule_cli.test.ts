@@ -60,7 +60,7 @@ test("add, list, status, pause, resume and remove: the operator's whole loop", {
     assert.equal(fs.statSync(paths.dir).mode & 0o777, 0o700);
     assert.equal(readSchedule(paths, "nightly")?.workspace, repo);
 
-    const text = await add(world, repo, "--name", "weekly", "--every", "1d", "--allow-worktree-write", "--on-missed", "report");
+    const text = await add(world, repo, "--name", "weekly", "--every", "1d", "--allow-worktree-write", "--verifier", "node --test", "--on-missed", "report");
     assert.equal(text.code, 0, text.stderr);
     assert.match(text.stdout, /Added schedule weekly/);
     assert.match(text.stdout, /next runs: /);

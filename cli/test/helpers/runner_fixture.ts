@@ -184,8 +184,13 @@ export function bench(repoDir: string): Bench {
 
   const submission: Bench["submission"] = (overrides = {}, given) => {
     const ids = { ...newJobIds(), ...(overrides.id ? { id: overrides.id, operationId: `bg-${overrides.id.slice(4)}` } : {}) };
-    const spec = given ?? unattendedSpec({ objective: "look", units: [{ id: "task", title: "task", role: "researcher", prompt: "look" }] }, { ...ids, baseCommit });
-    return { job: { ...ids, workspace: fs.realpathSync(repoDir), baseCommit, specSha256: specDigest(spec), origin: { kind: "cli" }, unattended: true, policy: "read-only", verifier: null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS }, ...overrides }, spec };
+    const job = { ...ids, workspace: fs.realpathSync(repoDir), baseCommit, origin: { kind: "cli" as const }, unattended: true, policy: "read-only" as const, verifier: null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS }, ...overrides };
+    const spec = given ?? unattendedSpec(
+      { objective: "look", units: [{ id: "task", title: "task", role: job.policy === "worktree-write" ? "implementer" : "researcher", prompt: "look" }] },
+      { ...ids, baseCommit, policy: job.policy, verifier: job.verifier },
+    );
+    const jobWithDigest = { ...job, specSha256: overrides.specSha256 ?? specDigest(spec) };
+    return { job: jobWithDigest, spec };
   };
 
   return {
