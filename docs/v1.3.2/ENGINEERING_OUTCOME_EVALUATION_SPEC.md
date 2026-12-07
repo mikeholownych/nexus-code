@@ -49,8 +49,8 @@ Every run is classified strictly from bound evidence into one of 5 closed verdic
 
 **Statistical & Comparability Discipline:**
 - Reports exact `numerator / denominator` (`passedWithEvidence / totalRuns` and `passedWithEvidence / executedRuns`) plus explicit counts for all 5 verdicts and a full list of non-passing and unexpectedly expensive runs.
-- Computes a 95% Wilson score interval **only** when `n >= 5` homogeneous live stochastic runs exist for the same `(taskId, taskVersion, provider, modelId)`; otherwise omits CI with an explicit `ciOmittedReason`.
-- `checkRunsComparable()` refuses treating runs with different `taskId`, `taskVersion`, `executionMode`, `endpointClass`, `provider`, or `modelId` as controlled equivalents.
+- Computes a 95% Wilson score interval **only** when `n >= 5` homogeneous live stochastic runs exist for the same task/evaluation version and execution identity: execution mode, endpoint class, provider, model ID/version, runtime version, adapter, capability state, configuration digest, and context budget. Otherwise it omits CI with an explicit `ciOmittedReason` naming the mismatch.
+- `checkRunsComparable()` applies the same task, evaluation, provider, model, runtime, and effective adapter/configuration identity checks before treating runs as controlled equivalents. Repository revision is excluded because candidate-source comparisons are intentional; the bound source fingerprints remain in each run record.
 
 ---
 

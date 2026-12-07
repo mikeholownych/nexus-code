@@ -78,6 +78,7 @@ export interface ProviderExecutionMetadata {
   endpointClass: EndpointClass;
   modelId: string;
   modelVersion?: string;
+  runtimeVersion: string;
   adapter: string;
   capabilityState: string;
   configDigest: string;
@@ -488,6 +489,9 @@ export function classifyEngineeringOutcome(
 
   // 6. Typecheck-only or missing evidence or stale source/diff fingerprint -> INCONCLUSIVE
   const inconclusiveReasons: string[] = [];
+  if (typeof input.providerMetadata.runtimeVersion !== "string" || input.providerMetadata.runtimeVersion.trim() === "") {
+    inconclusiveReasons.push("Provider execution metadata is missing runtimeVersion");
+  }
   if (input.qualityChecks.typecheckOnlyClaim) {
     inconclusiveReasons.push("Passing typecheck alone does not establish engineering task correctness");
   }
@@ -611,6 +615,40 @@ export function computeWilson95Interval(passes: number, total: number): WilsonIn
   };
 }
 
+/** Fields that define whether two runs exercised the same stochastic setup. */
+function getRunComparabilityReasons(
+  baseline: EngineeringOutcomeRunRecord,
+  candidate: EngineeringOutcomeRunRecord,
+): string[] {
+  const reasons: string[] = [];
+  const fields: Array<[string, string | undefined, string | undefined]> = [
+    ["taskId", baseline.taskId, candidate.taskId],
+    ["taskVersion", baseline.taskVersion, candidate.taskVersion],
+    ["evaluationVersion", baseline.evaluationVersion, candidate.evaluationVersion],
+    ["executionMode", baseline.executionMode, candidate.executionMode],
+    ["endpointClass", baseline.providerMetadata.endpointClass, candidate.providerMetadata.endpointClass],
+    ["provider", baseline.providerMetadata.provider, candidate.providerMetadata.provider],
+    ["modelId", baseline.providerMetadata.modelId, candidate.providerMetadata.modelId],
+    ["modelVersion", baseline.providerMetadata.modelVersion, candidate.providerMetadata.modelVersion],
+    ["runtimeVersion", baseline.providerMetadata.runtimeVersion, candidate.providerMetadata.runtimeVersion],
+    ["adapter", baseline.providerMetadata.adapter, candidate.providerMetadata.adapter],
+    ["capabilityState", baseline.providerMetadata.capabilityState, candidate.providerMetadata.capabilityState],
+    ["configDigest", baseline.providerMetadata.configDigest, candidate.providerMetadata.configDigest],
+    [
+      "contextBudgetTokens",
+      baseline.providerMetadata.contextBudgetTokens?.toString(),
+      candidate.providerMetadata.contextBudgetTokens?.toString(),
+    ],
+  ];
+  for (const [field, left, right] of fields) {
+    if (left !== right) reasons.push(`Different ${field}: '${left ?? "unspecified"}' vs '${right ?? "unspecified"}'`);
+  }
+  if (!baseline.providerMetadata.runtimeVersion?.trim() || !candidate.providerMetadata.runtimeVersion?.trim()) {
+    reasons.push("runtimeVersion is missing from one or both runs");
+  }
+  return reasons;
+}
+
 export function summarizeEngineeringOutcomeSuite(
   runs: EngineeringOutcomeRunRecord[],
   options: {
@@ -687,16 +725,20 @@ export function summarizeEngineeringOutcomeSuite(
     const allStochastic = taskRuns.every(
       (r) => r.executionMode === "live_local_provider" || r.executionMode === "live_cloud_provider",
     );
-    const sameProviderConfig =
-      new Set(taskRuns.map((r) => `${r.providerMetadata.provider}:${r.providerMetadata.modelId}:${r.taskVersion}`))
-        .size === 1;
+    const populationMismatchReasons = taskRuns
+      .slice(1)
+      .flatMap((run) => getRunComparabilityReasons(taskRuns[0], run));
+    if (taskRuns.some((run) => run.evaluationVersion !== options.evaluationVersion)) {
+      populationMismatchReasons.push("Run evaluationVersion does not match the requested suite evaluationVersion");
+    }
+    const uniquePopulationMismatchReasons = [...new Set(populationMismatchReasons)];
 
     let confidenceInterval: WilsonInterval | undefined;
     let ciOmittedReason: string | undefined;
     if (!allStochastic) {
       ciOmittedReason = "Deterministic or non-live run(s); confidence interval not applicable";
-    } else if (!sameProviderConfig) {
-      ciOmittedReason = "Mixed provider/model/version population; cannot pool into one confidence interval";
+    } else if (uniquePopulationMismatchReasons.length > 0) {
+      ciOmittedReason = `Heterogeneous execution population; cannot pool into one confidence interval (${uniquePopulationMismatchReasons.join("; ")})`;
     } else if (executed < 5) {
       ciOmittedReason = `Sample size n=${executed} is below minimum n=5 for Wilson 95% confidence interval`;
     } else {
@@ -740,37 +782,15 @@ export function summarizeEngineeringOutcomeSuite(
 
 /**
  * Checks whether two runs are controlled equivalents before comparing them.
- * Refuses cross-task, cross-version, or cross-provider comparisons as controlled equivalents.
+ * Refuses comparisons when task, evaluation, provider, model, runtime, or effective
+ * adapter/configuration identity differs. Repository revision is intentionally
+ * excluded because this comparator is also used to compare candidate source changes.
  */
 export function checkRunsComparable(
   baseline: EngineeringOutcomeRunRecord,
   candidate: EngineeringOutcomeRunRecord,
 ): SuiteComparabilityResult {
-  const reasons: string[] = [];
-  if (baseline.taskId !== candidate.taskId) {
-    reasons.push(`Different taskId: '${baseline.taskId}' vs '${candidate.taskId}'`);
-  }
-  if (baseline.taskVersion !== candidate.taskVersion) {
-    reasons.push(`Different taskVersion: '${baseline.taskVersion}' vs '${candidate.taskVersion}'`);
-  }
-  if (baseline.executionMode !== candidate.executionMode) {
-    reasons.push(`Different executionMode: '${baseline.executionMode}' vs '${candidate.executionMode}'`);
-  }
-  if (baseline.providerMetadata.endpointClass !== candidate.providerMetadata.endpointClass) {
-    reasons.push(
-      `Different endpointClass: '${baseline.providerMetadata.endpointClass}' vs '${candidate.providerMetadata.endpointClass}'`,
-    );
-  }
-  if (baseline.providerMetadata.provider !== candidate.providerMetadata.provider) {
-    reasons.push(
-      `Different provider: '${baseline.providerMetadata.provider}' vs '${candidate.providerMetadata.provider}'`,
-    );
-  }
-  if (baseline.providerMetadata.modelId !== candidate.providerMetadata.modelId) {
-    reasons.push(
-      `Different modelId: '${baseline.providerMetadata.modelId}' vs '${candidate.providerMetadata.modelId}'`,
-    );
-  }
+  const reasons = getRunComparabilityReasons(baseline, candidate);
   return {
     comparable: reasons.length === 0,
     reasons,

@@ -74,6 +74,7 @@ function makeBaseInput(overrides: Partial<EngineeringOutcomeRunInput> = {}): Eng
       provider: "nexus-local-deterministic",
       endpointClass: "local_deterministic",
       modelId: "deterministic-verifier",
+      runtimeVersion: process.version,
       adapter: "v132-core",
       capabilityState: "v132-deterministic",
       configDigest: sha256Text("cfg"),
@@ -214,7 +215,14 @@ test("classifies all 5 engineering outcome verdicts distinctly and rejects self-
   assert.equal(staleFp.verdict, "INCONCLUSIVE_OR_EVIDENCE_UNAVAILABLE");
   assert.ok(staleFp.reasons.some((r) => r.includes("fingerprint")));
 
-  // 5c. INCONCLUSIVE_OR_EVIDENCE_UNAVAILABLE when mocked provider is used for live-provider task (V132-05 guard)
+  // 5c. A missing runtime identity cannot produce an accepted result.
+  const missingRuntime = makeBaseInput();
+  (missingRuntime.providerMetadata as Partial<EngineeringOutcomeRunInput["providerMetadata"]>).runtimeVersion = "";
+  const missingRuntimeResult = classifyEngineeringOutcome(missingRuntime);
+  assert.equal(missingRuntimeResult.verdict, "INCONCLUSIVE_OR_EVIDENCE_UNAVAILABLE");
+  assert.ok(missingRuntimeResult.reasons.some((reason) => reason.includes("runtimeVersion")));
+
+  // 5d. INCONCLUSIVE_OR_EVIDENCE_UNAVAILABLE when mocked provider is used for live-provider task (V132-05 guard)
   const mockLive = classifyEngineeringOutcome(
     makeBaseInput({
       task: makeBaseTask({ requiresLiveProvider: true }),
@@ -278,6 +286,88 @@ test("failure accounting preserves numerator/denominator, Wilson CI guard (n>=5)
   const diffProvider = checkRunsComparable(r1, rCloud);
   assert.equal(diffProvider.comparable, false);
   assert.ok(diffProvider.reasons.some((r) => r.includes("provider")));
+
+  const metadataDifferences: Array<[string, Partial<EngineeringOutcomeRunInput["providerMetadata"]>]> = [
+    ["modelVersion", { modelVersion: "model-v2" }],
+    ["runtimeVersion", { runtimeVersion: `${process.version}-different` }],
+    ["adapter", { adapter: "other-adapter" }],
+    ["capabilityState", { capabilityState: "different-capabilities" }],
+    ["configDigest", { configDigest: sha256Text("other-config") }],
+    ["contextBudgetTokens", { contextBudgetTokens: 8192 }],
+  ];
+  for (const [field, change] of metadataDifferences) {
+    const changed = buildEngineeringOutcomeRunRecord(
+      makeBaseInput({ runId: `changed-${field}`, providerMetadata: { ...makeBaseInput().providerMetadata, ...change } }),
+    );
+    const comparison = checkRunsComparable(r1, changed);
+    assert.equal(comparison.comparable, false, `${field} mismatch must reject comparability`);
+    assert.ok(comparison.reasons.some((reason) => reason.includes(field)), `${field} mismatch needs a reason`);
+  }
+
+  const differentEvaluationVersion = buildEngineeringOutcomeRunRecord(
+    makeBaseInput({ runId: "different-evaluation", evaluationVersion: "1.3.2-outcome-v2" }),
+  );
+  assert.ok(checkRunsComparable(r1, differentEvaluationVersion).reasons.some((reason) => reason.includes("evaluationVersion")));
+
+  const liveInput = (runId: string, providerMetadata = makeBaseInput().providerMetadata) =>
+    makeBaseInput({
+      runId,
+      executionMode: "live_local_provider",
+      providerMetadata: { ...providerMetadata, endpointClass: "local_provider" },
+    });
+  const homogeneous = Array.from({ length: 5 }, (_, index) =>
+    buildEngineeringOutcomeRunRecord(liveInput(`live-${index}`)),
+  );
+  const homogeneousSummary = summarizeEngineeringOutcomeSuite(homogeneous, {
+    evaluationVersion: "1.3.2-outcome-v1",
+    populationDescription: "homogeneous live runs",
+  });
+  assert.equal(homogeneousSummary.perTaskDistribution[0].confidenceInterval?.sampleSize, 5);
+
+  const mixedRuntime = buildEngineeringOutcomeRunRecord(
+    liveInput("live-runtime-mismatch", { ...makeBaseInput().providerMetadata, runtimeVersion: "v99.0.0" }),
+  );
+  const mixedSummary = summarizeEngineeringOutcomeSuite([...homogeneous.slice(0, 4), mixedRuntime], {
+    evaluationVersion: "1.3.2-outcome-v1",
+    populationDescription: "mixed runtime live runs",
+  });
+  assert.equal(mixedSummary.perTaskDistribution[0].confidenceInterval, undefined);
+  assert.match(mixedSummary.perTaskDistribution[0].ciOmittedReason ?? "", /runtimeVersion/);
+
+  const mixedConfig = buildEngineeringOutcomeRunRecord(
+    liveInput("live-config-mismatch", { ...makeBaseInput().providerMetadata, configDigest: sha256Text("another-config") }),
+  );
+  const mixedConfigSummary = summarizeEngineeringOutcomeSuite([...homogeneous.slice(0, 4), mixedConfig], {
+    evaluationVersion: "1.3.2-outcome-v1",
+    populationDescription: "mixed config live runs",
+  });
+  assert.equal(mixedConfigSummary.perTaskDistribution[0].confidenceInterval, undefined);
+  assert.match(mixedConfigSummary.perTaskDistribution[0].ciOmittedReason ?? "", /configDigest/);
+
+  const mixedEvaluation = buildEngineeringOutcomeRunRecord(
+    makeBaseInput({
+      runId: "live-evaluation-mismatch",
+      executionMode: "live_local_provider",
+      evaluationVersion: "1.3.2-outcome-v2",
+      providerMetadata: { ...makeBaseInput().providerMetadata, endpointClass: "local_provider" },
+    }),
+  );
+  const mixedEvaluationSummary = summarizeEngineeringOutcomeSuite([...homogeneous.slice(0, 4), mixedEvaluation], {
+    evaluationVersion: "1.3.2-outcome-v1",
+    populationDescription: "mixed evaluation live runs",
+  });
+  assert.equal(mixedEvaluationSummary.perTaskDistribution[0].confidenceInterval, undefined);
+  assert.match(mixedEvaluationSummary.perTaskDistribution[0].ciOmittedReason ?? "", /evaluationVersion/);
+
+  const missingRuntime = buildEngineeringOutcomeRunRecord(liveInput("live-missing-runtime"));
+  delete (missingRuntime.providerMetadata as Partial<EngineeringOutcomeRunInput["providerMetadata"]>).runtimeVersion;
+  assert.ok(checkRunsComparable(homogeneous[0], missingRuntime).reasons.some((reason) => reason.includes("runtimeVersion")));
+  const missingRuntimeSummary = summarizeEngineeringOutcomeSuite([...homogeneous.slice(0, 4), missingRuntime], {
+    evaluationVersion: "1.3.2-outcome-v1",
+    populationDescription: "legacy run without runtime identity",
+  });
+  assert.equal(missingRuntimeSummary.perTaskDistribution[0].confidenceInterval, undefined);
+  assert.match(missingRuntimeSummary.perTaskDistribution[0].ciOmittedReason ?? "", /runtimeVersion/);
 });
 
 test("controlled retrospective enforces non-mutation governance, epistemological separation, and anti-circular self-approval", () => {

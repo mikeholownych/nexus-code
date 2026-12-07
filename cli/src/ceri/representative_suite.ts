@@ -1070,6 +1070,7 @@ export async function runRepresentativeEngineeringSuite(
     provider: "nexus-local-deterministic-harness",
     endpointClass: "local_deterministic",
     modelId: "deterministic-verifier-only",
+    runtimeVersion: process.version,
     adapter: "v132-core-modules",
     capabilityState: "v132-10-14-deterministic;v132-05-live-not-invoked;v132-09-3rev-open",
     configDigest: computePayloadHash({ suiteVersion: REPRESENTATIVE_SUITE_VERSION, node: process.version }),
