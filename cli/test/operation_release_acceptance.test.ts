@@ -21,6 +21,7 @@ import {
 import {
   ensureIntegrationWorktree,
   newOperationGitState,
+  OperationGit,
   planOperationGit,
 } from "../src/core/operation_git.js";
 import {
@@ -1026,4 +1027,119 @@ test("ACC-V11-CTX-04: checkpoint restore then resume fails closed as UNVERIFIED"
   assert.equal(task.unverifiedChangesPending, true);
   assert.notEqual(task.lastTurn?.outcome, "VERIFIED");
   assert.equal(gw.requests.some((body) => isResume(body)), true, "the restored conversation drove a real resume turn");
+});
+
+test("unit verifier candidateId is host-bound to the frozen candidate and rejects stale mismatch", async (t) => {
+  const { computeCandidateIdentitySync } = await import("../src/core/candidate.js");
+  const workspace = makeRepo({ "src.txt": "base\n" });
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+
+  // Case 1: matching pre-freeze candidateId -> relationshipToFrozenCandidate=bound
+  const boundState = isolatedGitState(workspace, "op-unit-verifier-bound", unitSpecs(["u1"]));
+  const seenEvidence: string[] = [];
+  const boundRunner = new OperationRunner(boundState, {
+    executor: {
+      ...writingExecutor,
+      run: async (unit, selectedResource, ctx) => {
+        if (unit.role === "quality_ai_slop" || unit.role === "quality_security" || unit.role === "quality_code") {
+          seenEvidence.push(...(ctx.qualityReviewCheckEvidence ?? []));
+          return writingExecutor.run(unit, selectedResource, ctx);
+        }
+        const out = await writingExecutor.run(unit, selectedResource, ctx);
+        if (out.kind === "completed") {
+          const digest = computeCandidateIdentitySync(ctx.workspace!).candidateId;
+          return {
+            ...out,
+            verification: { command: REQUIRED_CANDIDATE_CHECK, status: "PASSED", hasExecutedTests: true, candidateId: digest, isDeliverableBound: true },
+          };
+        }
+        return out;
+      },
+    },
+    persist: () => undefined,
+  });
+  const boundResult = await boundRunner.run();
+  assert.equal(boundResult.status, "COMPLETE", `bound operation failed: ${JSON.stringify(boundState.units[0]?.blocked)}`);
+  assert.ok(seenEvidence.some((line) => line.includes("relationshipToFrozenCandidate=bound")), "matching pre-freeze digest must bind unit verifier");
+
+  // Case 2: mismatched candidateId (stale verification) -> fails closed before review/integration
+  const staleState = isolatedGitState(workspace, "op-unit-verifier-stale", unitSpecs(["u1"]));
+  const before = git(staleState.git!.integrationWorktree, ["rev-parse", "HEAD"]);
+  let reviewerDispatched = false;
+  const staleRunner = new OperationRunner(staleState, {
+    executor: {
+      ...writingExecutor,
+      run: async (unit, selectedResource, ctx) => {
+        if (unit.role === "quality_ai_slop" || unit.role === "quality_security" || unit.role === "quality_code") {
+          reviewerDispatched = true;
+          return writingExecutor.run(unit, selectedResource, ctx);
+        }
+        const out = await writingExecutor.run(unit, selectedResource, ctx);
+        if (out.kind === "completed") {
+          return {
+            ...out,
+            verification: { command: "test-cmd", status: "PASSED", hasExecutedTests: true, candidateId: "0".repeat(64), isDeliverableBound: true },
+          };
+        }
+        return out;
+      },
+    },
+    persist: () => undefined,
+  });
+  const staleResult = await staleRunner.run();
+  assert.equal(staleResult.status, "BLOCKED");
+  assert.equal(reviewerDispatched, false, "stale unit verifier mismatch must block before dispatching reviewers");
+  assert.equal(git(staleState.git!.integrationWorktree, ["rev-parse", "HEAD"]), before);
+  assert.match(staleState.units[0]!.blocked?.reason ?? "", /stale verification/);
+});
+
+test("unit verifier receipt is rejected when the worktree changes between identity capture and freeze", async (t) => {
+  const { computeCandidateIdentitySync } = await import("../src/core/candidate.js");
+  const workspace = makeRepo({ "src.txt": "base\n" });
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const state = isolatedGitState(workspace, "op-unit-verifier-freeze-race", unitSpecs(["u1"]));
+  const originalFreeze = OperationGit.prototype.freezeCandidate;
+  let injected = false;
+  let reviewerDispatched = false;
+  let verifiedCandidateId: string | undefined;
+  OperationGit.prototype.freezeCandidate = function (unitId) {
+    if (unitId === "u1" && !injected) {
+      const worktree = this.unitState(unitId)?.worktree;
+      assert.ok(worktree, "unit worktree should exist at freeze boundary");
+      fs.writeFileSync(path.join(worktree, "u1.txt"), "changed after verifier identity capture\n");
+      injected = true;
+    }
+    return originalFreeze.call(this, unitId);
+  };
+  t.after(() => { OperationGit.prototype.freezeCandidate = originalFreeze; });
+
+  const runner = new OperationRunner(state, {
+    executor: {
+      ...writingExecutor,
+      run: async (unit, selectedResource, ctx) => {
+        if (["quality_ai_slop", "quality_security", "quality_code"].includes(unit.role)) reviewerDispatched = true;
+        const result = await writingExecutor.run(unit, selectedResource, ctx);
+        if (result.kind !== "completed" || unit.role === "quality_ai_slop" || unit.role === "quality_security" || unit.role === "quality_code") return result;
+        const candidateId = computeCandidateIdentitySync(ctx.workspace!).candidateId;
+        verifiedCandidateId = candidateId;
+        return {
+          ...result,
+          verification: { command: REQUIRED_CANDIDATE_CHECK, status: "PASSED", hasExecutedTests: true, candidateId, isDeliverableBound: true },
+        };
+      },
+    },
+    persist: () => undefined,
+  });
+
+  const result = await runner.run();
+  assert.equal(injected, true, "the deterministic race was injected at the actual freeze boundary");
+  assert.equal(result.status, "BLOCKED", `candidate mismatch must stop before reviewer or integration dispatch: ${JSON.stringify(state.units[0]?.blocked)}`);
+  assert.equal(reviewerDispatched, false);
+  assert.match(state.units[0]!.blocked?.reason ?? "", /candidate|verification/i);
+  const frozen = state.git!.units.u1!.frozenCandidate;
+  assert.ok(frozen, "the attempted frozen candidate should remain available for diagnosis");
+  assert.ok(verifiedCandidateId);
+  assert.equal(state.git!.units.u1!.pendingIntegration?.verification?.candidateId, verifiedCandidateId);
+  assert.equal(state.git!.units.u1!.pendingIntegration?.verification?.frozenCandidateRelationship, "stale_mismatch");
+  assert.equal(git(state.git!.units.u1!.worktree, ["show", `${frozen.candidateRevision}:u1.txt`]), "changed after verifier identity capture");
 });

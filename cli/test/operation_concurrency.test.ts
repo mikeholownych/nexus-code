@@ -377,7 +377,12 @@ test("ACC-V11-GIT-01/03: concurrent isolated units integrate serially with order
   for (const receipt of receipts) {
     assert.ok(receipt.candidate?.digest, "the receipt names the candidate it merged");
     assert.equal(receipt.candidate?.scope, "tree");
-    assert.deepEqual(receipt.tests, { command: `test -f ${receipt.unitId}.txt`, status: "PASSED", hasExecutedTests: true });
+    assert.deepEqual(receipt.tests, {
+      command: `test -f ${receipt.unitId}.txt`,
+      status: "PASSED",
+      hasExecutedTests: true,
+      frozenCandidateRelationship: "not_established",
+    });
     assert.ok(
       git(plan.integrationWorktree, ["merge-base", "--is-ancestor", receipt.integratedCommit, "HEAD"]) === "",
       "the integrated commit is reachable from the operation tip",

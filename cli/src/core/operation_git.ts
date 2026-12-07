@@ -30,6 +30,7 @@ import { printable } from "../worktrunk/git.js";
 import { sandboxedVerifierCommand, usableSandboxEngine } from "./verify.js";
 import { formatDiagnosticForOutput } from "../ui.js";
 import { verificationMaterialDigest, verificationWorkingDirectory } from "./operation_verification_material.js";
+import type { CandidateIdentity, FileCandidateEntry } from "./candidate.js";
 import {
   MAX_INTEGRATION_CHECKS, isWaivableCheckFailure, matchingVerificationWaiver, operationVerificationApplies, operationVerificationDefinitionDigest, type OperationVerificationCheck,
 } from "./operation_verification.js";
@@ -285,6 +286,67 @@ export class OperationGit {
       changedPaths,
       patchSha256: createHash("sha256").update(patch).digest("hex"),
     };
+  }
+
+  /**
+   * Compare a previously verified filesystem manifest with the immutable tree that was actually frozen. This reads
+   * Git objects, not the now-mutable unit worktree, so a writer racing the snapshot cannot make a stale receipt appear
+   * bound to the new commit.
+   */
+  candidateMatchesFrozenTree(candidate: FrozenOperationCandidate, expected: CandidateIdentity): boolean {
+    const entry = this.state.units[candidate.unitId];
+    if (!entry || expected.rootBaseSha !== candidate.baseRevision) return false;
+    const pin = trustedGitArgs(entry.worktree);
+    const runBuffer = (args: string[]): Buffer => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
+      cwd: entry.worktree,
+      encoding: "buffer",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_TIMEOUT_MS,
+      env: safeGitEnv(undefined),
+      maxBuffer: 256 * 1024 * 1024,
+    });
+    const decodePath = (bytes: Buffer): string => new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const inManagedState = (value: string): boolean => value === ".nexus" || value.startsWith(".nexus/");
+    const expectedEntries = [...expected.trackedChanges, ...expected.untrackedFiles]
+      .filter((file) => !inManagedState(file.path))
+      .map(({ path: filePath, mode, contentHash, size }) => ({ path: filePath, mode, contentHash, size }))
+      .sort((left, right) => left.path.localeCompare(right.path));
+    const raw = runBuffer(["diff", "--raw", "-z", "--no-renames", candidate.baseRevision, candidate.candidateRevision]);
+    const tokens = raw.toString("binary").split("\0");
+    const actualEntries: Array<Omit<FileCandidateEntry, "status">> = [];
+    for (let index = 0; index < tokens.length;) {
+      const header = tokens[index++];
+      if (!header) continue;
+      const pathToken = tokens[index++];
+      if (pathToken === undefined) return false;
+      const fields = header.replace(/^:/, "").split(" ");
+      if (fields.length !== 5) return false;
+      const newMode = fields[1];
+      const newObject = fields[3];
+      const filePath = decodePath(Buffer.from(pathToken, "binary"));
+      if (inManagedState(filePath)) continue;
+      if (newMode === "000000") {
+        actualEntries.push({
+          path: filePath,
+          mode: "000000",
+          contentHash: "0".repeat(64),
+          size: 0,
+        });
+        continue;
+      }
+      if (!newObject || newObject === "0".repeat(newObject.length)) return false;
+      const content = runBuffer(["cat-file", "blob", newObject]);
+      actualEntries.push({
+        path: filePath,
+        mode: newMode,
+        contentHash: createHash("sha256").update(content).digest("hex"),
+        size: content.byteLength,
+      });
+    }
+    actualEntries.sort((left, right) => left.path.localeCompare(right.path));
+    if (JSON.stringify(actualEntries) !== JSON.stringify(expectedEntries)) return false;
+
+    return true;
   }
 
   /** Execute one trusted typed check in a disposable worktree pinned to the frozen unit candidate. */
@@ -599,6 +661,11 @@ export class OperationGit {
       const existing = this.state.units[unit.id];
       if (!existing) {
         throw new Error(`worktree ${worktree} exists but is not recorded for unit ${unit.id}; remove it or restart the unit`);
+      }
+      if (!this.isUsableWorktree(worktree)) {
+        throw new Error(
+          `unit ${unit.id}'s worktree at ${worktree} has a missing or corrupted Git gitdir; restart the unit from the integration tip or restore its Git metadata`,
+        );
       }
       if (ownerId) this.state.units[unit.id] = { ...existing, ownerId };
       return { workspace: worktree, branch: existing.branch, reused: true };
@@ -970,19 +1037,26 @@ export class OperationGit {
     return out;
   }
 
-  /** A missing worktree is recoverable only when its retained branch is already merged. */
+  /** True only when the unit worktree directory and its own `.git` entry exist AND resolve as a valid Git worktree. */
+  private isUsableWorktree(worktree: string): boolean {
+    if (!fs.existsSync(worktree) || !fs.existsSync(path.join(worktree, ".git"))) return false;
+    const probe = gitResult(worktree, ["rev-parse", "--is-inside-work-tree"]);
+    return probe.ok && probe.stdout.trim() === "true";
+  }
+
+  /** A missing or gitdir-corrupted worktree is recoverable only when its retained branch is already merged. */
   canRecoverMissingWorktree(unitId: string): boolean {
     const entry = this.state.units[unitId];
     return Boolean(
-      entry && entry.integratedCommit === undefined && !fs.existsSync(entry.worktree) && this.mergedUnitCommit(entry),
+      entry && entry.integratedCommit === undefined && !this.isUsableWorktree(entry.worktree) && this.mergedUnitCommit(entry),
     );
   }
 
-  /** Integrity check at runner start: an unmerged missing worktree fails closed instead of rerunning blind. */
+  /** Integrity check at runner start: an unmerged missing or gitdir-corrupted worktree fails closed instead of rerunning blind. */
   missingWorktrees(): Array<{ unitId: string; worktree: string }> {
     return Object.entries(this.state.units)
       .filter(([, entry]) =>
-        entry.integratedCommit === undefined && !fs.existsSync(entry.worktree) && !this.mergedUnitCommit(entry))
+        entry.integratedCommit === undefined && !this.isUsableWorktree(entry.worktree) && !this.mergedUnitCommit(entry))
       .map(([unitId, entry]) => ({ unitId, worktree: entry.worktree }));
   }
 

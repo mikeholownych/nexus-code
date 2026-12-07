@@ -1450,3 +1450,35 @@ test("prepareUnit stamps durable ownerId and integration receipts carry it (PA-1
   assert.equal(integrated.kind, "integrated");
   if (integrated.kind === "integrated") assert.equal(integrated.receipt.ownerId, "op-owner:u1:999");
 });
+
+test("V132-05 Blocker #1: missing unit worktree gitdir fails closed in missingWorktrees and prepareUnit instead of reusing a broken worktree", () => {
+  const root = repo();
+  const p = plan(root);
+  const s = newOperationGitState(p);
+  ensureIntegrationWorktree(p, s);
+  const ops = new OperationGit(p, s, { verifyTimeoutSecs: 30 });
+
+  const prepared = ops.prepareUnit(unit("u1"));
+  assert.equal(ops.missingWorktrees().length, 0);
+
+  // Simulate the Attempt 8 failure mode: unit worktree directory remains on disk,
+  // but its .git gitdir target under .git/worktrees/<slug> was removed.
+  const dotGit = fs.readFileSync(path.join(prepared.workspace, ".git"), "utf8").trim();
+  const match = /^gitdir:\s*(.+)$/.exec(dotGit);
+  assert.ok(match, "expected linked worktree .git gitdir pointer");
+  const gitDirTarget = path.resolve(prepared.workspace, match[1]);
+  fs.rmSync(gitDirTarget, { recursive: true, force: true });
+
+  // Directory still exists on disk, yet missingWorktrees() MUST detect it as unusable
+  assert.equal(fs.existsSync(prepared.workspace), true);
+  assert.deepEqual(
+    ops.missingWorktrees().map((m) => m.unitId),
+    ["u1"],
+  );
+
+  // prepareUnit without restart MUST fail closed instead of handing a broken non-git workspace to the agent
+  assert.throws(
+    () => ops.prepareUnit(unit("u1")),
+    /missing or corrupted Git gitdir/,
+  );
+});

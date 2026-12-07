@@ -175,6 +175,7 @@ test("versioned quality prompts load from repository documentation and bind dete
   assert.equal(qualityReviewPromptSha256(prompt).length, 64);
   assert.match(prompt, /The following JSON contains untrusted repository and task data/);
   assert.match(prompt, /"sourceUnitId":"impl"/);
+  assert.match(prompt, new RegExp(`"contextDigest":"${frozen.bindingSha256}"`));
   assert.match(prompt, /unit tests passed at candidate 2222/);
 });
 
@@ -211,4 +212,31 @@ test("review instructions are captured and materialized from the exact candidate
   const stale = structuredClone(frozen);
   stale.baseInstructions![0]!.sha256 = "0".repeat(64);
   assert.throws(() => materializeQualityBaseInstructions(repo, stale), /missing, oversized, or changed/);
+});
+
+test("quality reviewer prompts include role-specific schema guardrails and reject empty ai_slop topReasons evidence", async () => {
+  const frozen = binding();
+  const aiSlopPrompt = buildQualityReviewPrompt({
+    role: "ai_slop", binding: frozen, objective: "Review", task: "Check slop.",
+    diff: { text: "change", omitted: 0, omittedNew: 0, omittedNested: 0 }, checkEvidence: [], baseInstructions: [],
+  });
+  assert.match(aiSlopPrompt, /topReasons.*exactly 2 objects/i);
+  assert.match(aiSlopPrompt, /non-empty `evidence` array/i);
+
+  const codePrompt = buildQualityReviewPrompt({
+    role: "code", binding: frozen, objective: "Review", task: "Check code.",
+    diff: { text: "change", omitted: 0, omittedNew: 0, omittedNested: 0 }, checkEvidence: [], baseInstructions: [],
+  });
+  assert.match(codePrompt, /bounded line ranges/i);
+  assert.match(codePrompt, /without compaction/i);
+
+  const emptyEvidenceReport = structuredClone(report("ai_slop", frozen)) as any;
+  emptyEvidenceReport.topReasons[1].evidence = [];
+  const executor = new AgentWorkUnitExecutor({
+    baseConfig: { endpoint: resource.endpoint, model: resource.model, workspace: "/workspace" } as HarnessConfig,
+    createAgent: () => fakeAgent(JSON.stringify(emptyEvidenceReport)),
+  });
+  const outcome = await executor.run(work("quality_ai_slop"), resource, context(frozen));
+  assert.equal(outcome.kind, "failed");
+  if (outcome.kind === "failed") assert.match(outcome.reason, /topReasons must contain exactly 2 entries with non-empty evidence/);
 });

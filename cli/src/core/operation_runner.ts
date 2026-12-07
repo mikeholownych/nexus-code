@@ -23,7 +23,7 @@ import {
   type ResourceDescriptor,
 } from "./resources.js";
 import { createOperationAccountIdentity } from "./account_identity.js";
-import { computeCandidateIdentitySync } from "./candidate.js";
+import { computeCandidateIdentitySync, type CandidateIdentity } from "./candidate.js";
 import type { InferenceFailure } from "./turn.js";
 import { OperationRevalidator } from "./operation_runner_revalidation.js";
 import { reportOperationDiagnostic, type OperationDiagnosticHandler } from "./operation_runner_diagnostics.js";
@@ -37,6 +37,7 @@ import { createQualityChangeRecord, evaluateQualityGate, requiredQualityChecks }
 import { operationVerificationApplies, operationVerificationDefinitionDigest } from "./operation_verification.js";
 import { ROLE_PROFILES, qualityReviewerRoleName, roleRequirements, type QualityReviewerRoleName } from "./roles.js";
 import { buildQualityReviewPrompt, materializeQualityBaseInstructions, qualityReviewPromptSha256 } from "./quality_review_prompts.js";
+import { redactForPersistence } from "./persistence_protection.js";
 import { hasFrozenQualityReviewContext, qualityReviewReportSha256, validateQualityReviewerReportForBinding } from "./operation_schema.js";
 import {
   activateInferenceSubmissionAdmissionScope,
@@ -865,8 +866,29 @@ export class OperationRunner {
         return result;
       }
       let frozenCandidate: FrozenOperationCandidate;
+      let boundResult = result;
       try {
+        const preFreezeIdentity = result.verification ? this.candidateIdentityFor(unit) : undefined;
+        const preFreezeCandidateId = preFreezeIdentity?.candidateId;
         frozenCandidate = this.git.freezeCandidate(unit.id);
+        let frozenTreeMatchesVerifierCandidate = false;
+        if (preFreezeIdentity) {
+          try {
+            frozenTreeMatchesVerifierCandidate = this.git.candidateMatchesFrozenTree(frozenCandidate, preFreezeIdentity);
+          } catch {
+            // An uninspectable frozen tree cannot establish that the unit verifier saw the committed candidate.
+          }
+        }
+        const boundVerification = result.verification ? {
+          ...result.verification,
+          frozenCandidateRelationship:
+            result.verification.candidateId && preFreezeCandidateId
+              ? result.verification.candidateId === preFreezeCandidateId && frozenTreeMatchesVerifierCandidate
+                ? (result.verification.filtered !== true && result.verification.definitionBound !== false ? "bound" as const : "not_established" as const)
+                : "stale_mismatch" as const
+              : "not_established" as const,
+        } : undefined;
+        boundResult = boundVerification ? { ...result, verification: boundVerification } : result;
         const gitUnit = this.state.git?.units[unit.id];
         if (!gitUnit) throw new Error(`unit ${unit.id} has no durable Git state for its frozen candidate`);
         const previousCandidate = gitUnit.frozenCandidate;
@@ -874,9 +896,9 @@ export class OperationRunner {
         const previousQualityChanges = this.state.qualityChanges;
         gitUnit.frozenCandidate = frozenCandidate;
         gitUnit.pendingIntegration = {
-          summary: result.summary,
-          outcome: result.outcome,
-          ...(result.verification ? { verification: { ...result.verification } } : {}),
+          summary: boundResult.summary,
+          outcome: boundResult.outcome,
+          ...(boundVerification ? { verification: { ...boundVerification } } : {}),
         };
         try {
           const qualityRecord = createQualityChangeRecord({
@@ -918,7 +940,7 @@ export class OperationRunner {
       // The provider slot protects inference dispatch only. The implementation result, frozen tree, and
       // pending-integration record are now durable; release capacity before checks/review need inference.
       releaseProviderLease?.();
-      return this.enqueueIntegration(unit, result, frozenCandidate, signal);
+      return this.enqueueIntegration(unit, boundResult, frozenCandidate, signal);
     } catch (err: any) {
       if (signal?.aborted) return { kind: "cancelled" };
       if (err instanceof OperationInferenceAdmissionError) {
@@ -1507,10 +1529,13 @@ export class OperationRunner {
     } catch (error: any) {
       return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${String(error?.message ?? error)})`);
     }
+    if (result.verification?.frozenCandidateRelationship === "stale_mismatch") {
+      return this.qualityReviewFailure(unit, "unit verifier candidateId does not match the frozen candidate tree (stale verification)");
+    }
     const checkEvidence = [
       ...record.checkRuns.map((run) => `candidate check id=${run.checkId}; outcome=${run.outcome}; configuration=${run.configurationSha256}; candidate=${binding.candidateRevision}`),
       ...(result.verification
-        ? [`unit verifier outcome=${result.verification.status}; executedTests=${result.verification.hasExecutedTests}; candidateId=${result.verification.candidateId ?? "unbound"}; relationshipToFrozenCandidate=not_established`]
+        ? [`unit verifier outcome=${result.verification.status}; executedTests=${result.verification.hasExecutedTests}; candidateId=${result.verification.candidateId ?? "unbound"}; relationshipToFrozenCandidate=${result.verification.frozenCandidateRelationship ?? "not_established"}`]
         : []),
     ];
 
@@ -1653,7 +1678,7 @@ export class OperationRunner {
       let settled: QualityReviewRun;
       if (reviewerResult.kind === "completed") {
         try {
-          const parsed = JSON.parse(reviewerResult.summary) as unknown;
+          const parsed = redactForPersistence(JSON.parse(reviewerResult.summary) as unknown);
           const report = validateQualityReviewerReportForBinding(parsed, reviewRole, binding);
           const outcome = report.reviewStatus === "COMPLETE" ? "SUBMITTED" : "INCOMPLETE";
           settled = {
@@ -1863,10 +1888,15 @@ export class OperationRunner {
    * than fabricated: the receipt stays honest about not having observed it.
    */
   private candidateFor(unit: WorkUnit): { digest: string; scope: "tree" | "commit" } | undefined {
+    const identity = this.candidateIdentityFor(unit);
+    return identity ? { digest: identity.candidateId, scope: "tree" } : undefined;
+  }
+
+  private candidateIdentityFor(unit: WorkUnit): CandidateIdentity | undefined {
     const worktree = this.git?.unitState(unit.id)?.worktree;
     if (!worktree) return undefined;
     try {
-      return { digest: computeCandidateIdentitySync(worktree).candidateId, scope: "tree" };
+      return computeCandidateIdentitySync(worktree);
     } catch {
       return undefined;
     }
