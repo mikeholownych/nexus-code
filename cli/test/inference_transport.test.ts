@@ -321,13 +321,27 @@ describe("inference transport: failures are classified, keep their cause, and ar
 test("a non-streaming response body timeout is durably unknown after headers arrive", async (t) => {
   const savedTimeout = process.env.LOCAL_LLM_TIMEOUT_MS;
   process.env.LOCAL_LLM_TIMEOUT_MS = "300";
+  let phase = "preparing fixture";
+  let requestReceived = false;
+  let headersSent = false;
+  let partialBodySent = false;
+  const phaseTimer = setTimeout(() => {
+    console.error(`[inference_transport.test] still running after 30s: ${JSON.stringify({ phase, requestReceived, headersSent, partialBodySent })}`);
+  }, 30_000);
+  phaseTimer.unref?.();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-chat-body-timeout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   try {
+    phase = "waiting for fixture server";
     await withServer((_req, res) => {
+      requestReceived = true;
       res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      headersSent = true;
       res.write('{"choices":');
+      partialBodySent = true;
+      phase = "partial response sent; waiting for client settlement";
     }, async (base, seen) => {
+      phase = "fixture listening; preparing operation state";
       const workspace = path.join(root, "workspace");
       const stateDir = path.join(root, "state");
       const home = path.join(root, "home");
@@ -357,7 +371,9 @@ test("a non-streaming response body timeout is durably unknown after headers arr
         },
         persist: (saved) => store.save(saved),
       });
+      phase = "awaiting OperationRunner.run";
       const result = await runner.run();
+      phase = "operation returned; reading durable state";
       const durable = store.load(state.id);
       assert.ok(failure instanceof InferenceError, "the timeout remains a typed inference failure");
       assert.equal((failure as InferenceError).kind, "timeout");
@@ -366,8 +382,10 @@ test("a non-streaming response body timeout is durably unknown after headers arr
       assert.equal(durable.inferenceCalls, 1, "the admitted request remains charged");
       assert.equal(durable.inferenceOutcomeUnknowns, 1, "the incomplete post-dispatch response is durably unknown");
       assert.deepEqual(durable.pendingInferenceCalls, [], "the unknown outcome is settled, not left pending");
+      phase = "all assertions completed";
     });
   } finally {
+    clearTimeout(phaseTimer);
     if (savedTimeout === undefined) delete process.env.LOCAL_LLM_TIMEOUT_MS; else process.env.LOCAL_LLM_TIMEOUT_MS = savedTimeout;
   }
 });
