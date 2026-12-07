@@ -126,7 +126,8 @@ child.on("close", (code, signal) => process.exit(firstAckLost ? 23 : (code ?? (s
 
   assert.equal(gateway.requests.length, 4);
   assert.equal(fs.readFileSync(writeLog, "utf8").trim().split("\n").length, 2, "approval permits one explicit retry through the real Rust worker");
-  assert.equal(recoveredAgent.lastToolReceipts.at(-1)?.success, true);
+  const retryReceipt = recoveredAgent.lastToolReceipts.at(-1);
+  assert.equal(retryReceipt?.success, true, `approved retry receipt: ${JSON.stringify(retryReceipt)}`);
   const reconciled = recoveredAgent.getStateManager().loadTaskState(taskId);
   assert.equal(reconciled.currentOperation, null);
   assert.ok(reconciled.messages.some((message) => message.role === "tool" && message.name === "write_file" && /bytes_written/.test(String(message.content))));

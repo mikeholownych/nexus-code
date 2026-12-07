@@ -6,7 +6,7 @@ Release baseline: `064a8449d00348a41312fb5f3c8c3fdd693a9ed1`
 
 Test: `cli/test/p10_real_worker_operation_recovery.test.ts`
 
-Test SHA-256: `8b7229456faa714068bebd8121daeb52a69c218c985d14cc2ed66a9a5efb62f6`
+Test SHA-256: `6ad83e23ef7a9593c057c8596292a78b47998b5008d61d83790afc121b5620ab`
 
 ## Question
 
@@ -25,6 +25,13 @@ Expected behavior: the first turn reports a failed/unknown mutating result; a fr
 - `CARGO_TARGET_DIR="$PWD/core/target" cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core` — PASS.
 - `git diff --check` — PASS.
 - Focused runtime test — **NOT RUN locally**. A separate 20-file test batch in `/home/mike/nexus-wt/v132-durable-execution/cli` has remained alive since 2026-12-06 07:16 UTC, including child processes running `inference_transport.test.ts`, `loop_lifecycle.test.ts`, `operation_release_review.test.ts`, and `operation_semantic_conflict.test.ts`. This checkout and its processes were left untouched. Exact-head PR CI is required to provide the runtime result.
+
+## First exact-head CI result
+
+- PR #1200 run `47913207170`, merge ref `4985f235b995e32dc2fe4e5c3bd70d248c3a5339` — **FAIL** in Node 22 shard 3 of 4 and Node 24 shard 3 of 4. Each failing shard reported 1,020 passed, 1 failed, and 1 skipped. The other completed shards passed; at report time Node 22 shard 2 was still running.
+- In both failing runtimes, the new recovery scenario reached the second real Rust worker write (the test's side-effect counter was 2), but `recoveredAgent.lastToolReceipts.at(-1)?.success` was `false` at test line 129. Earlier assertions, including the operator gate and one approved retry reaching the worker, passed.
+- This establishes a repeatable receipt/side-effect disagreement in the scenario, but not why the receipt is false. The assertion now includes the full final receipt in its failure message so the next run captures that missing evidence. No production behavior or assertion expectation was changed.
+- This exact-head PR check is failing and PR #1200 is not ready to merge.
 
 ## Scope limits
 
