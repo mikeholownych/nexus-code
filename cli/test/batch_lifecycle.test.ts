@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as fs from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { BatchOrchestrator, batchStatus, parseBatchWords, readBatchSpecFile } from "../src/batch.js";
 import { routeSlash } from "../src/slash/router.js";
 import { findSlash } from "../src/slash/catalog.js";
@@ -13,6 +16,8 @@ import { STALE_PAUSE_PREFIX } from "../src/core/driver_identity.js";
 import { newOperation } from "../src/core/operation.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
+
+const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const resource: ResourceDescriptor = {
   id: "fixture",
@@ -166,6 +171,158 @@ test("batch persists configured operation budgets before executor dispatch", asy
   } finally {
     fixture.cleanup();
   }
+});
+
+test("batch admission survives process death and explicit resume uses its saved policy before provider dispatch", { timeout: 45_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-batch-admission-crash-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const operationId = "batch-admission-crash";
+  const specPath = path.join(workspace, "batch.json");
+  fs.writeFileSync(specPath, JSON.stringify({
+    id: "admission-crash",
+    objective: "Keep batch admission and limits across a process restart",
+    units: [{ id: "one", prompt: "Perform one bounded check." }],
+  }));
+  const config: HarnessConfig = {
+    endpoint: "",
+    model: "fixture-model",
+    maxSteps: 1,
+    temperature: 0,
+    workspace,
+    shell: "bash",
+    operationPolicy: { maxInferenceCalls: 1, maxTotalTokens: 100_000, maxTotalActiveMs: 600_000 },
+  };
+  let providerRequests = 0;
+  let observedAtDispatch: { id: string; policy: unknown; objective: string; status: string } | undefined;
+  let observerError: unknown;
+  const store = new OperationStore(workspace, path.join(stateDir, "tasks"), home);
+  const server = http.createServer((request, response) => {
+    if (request.method === "GET" && request.url?.endsWith("/models")) {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ data: [{ id: "fixture-model", object: "model" }] }));
+      return;
+    }
+    if (request.method !== "POST" || !request.url?.endsWith("/chat/completions")) {
+      response.writeHead(404);
+      response.end();
+      return;
+    }
+    providerRequests++;
+    try {
+      const persisted = store.load(operationId);
+      observedAtDispatch = {
+        id: persisted.id,
+        policy: { ...persisted.policy },
+        objective: persisted.objective,
+        status: persisted.status,
+      };
+    } catch (error) {
+      observerError = error;
+    }
+    response.writeHead(401, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "fixture stops after observing resumed batch dispatch", type: "invalid_api_key", code: "invalid_api_key" } }));
+  });
+  t.after(async () => {
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address === "object");
+  config.endpoint = `http://127.0.0.1:${address.port}/v1`;
+
+  const executeScript = path.join(root, "batch-command.mjs");
+  fs.writeFileSync(executeScript, `
+    import { executeBatchCommand } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/batch_command.js")).href)};
+    const config = JSON.parse(process.env.TEST_BATCH_CONFIG);
+    const command = process.env.TEST_BATCH_ACTION === "start" ? "run batch.json" : "resume " + process.env.TEST_BATCH_ID;
+    await executeBatchCommand(command, config);
+  `);
+  const crashPreload = path.join(root, "crash-after-batch-admission.mjs");
+  fs.writeFileSync(crashPreload, `
+    import fs from "node:fs";
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const save = OperationStore.prototype.save;
+    let crashed = false;
+    OperationStore.prototype.save = function(state, ...args) {
+      const result = save.call(this, state, ...args);
+      fs.appendFileSync(${JSON.stringify(path.join(root, "save-observations.jsonl"))}, JSON.stringify({ id: state.id, status: state.status, activeSinceMs: state.activeSinceMs, activePid: state.activePid, processPid: process.pid }) + "\\n");
+      if (!crashed && state.id === ${JSON.stringify(operationId)} && state.status === "RUNNING" && state.activeSinceMs !== undefined && state.activePid === process.pid) {
+        crashed = true;
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+  `);
+
+  const runBatchProcess = async (action: "start" | "resume", preload?: string, policy = config.operationPolicy) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(process.execPath, ["--import", "tsx", ...(preload ? ["--import", preload] : []), executeScript], {
+      cwd: cliDir,
+      env: {
+        ...process.env,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_STATE_DIR: stateDir,
+        TEST_BATCH_CONFIG: JSON.stringify({ ...config, operationPolicy: policy }),
+        TEST_BATCH_ACTION: action,
+        TEST_BATCH_ID: operationId,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    return await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`batch command process exceeded 30 seconds\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      }, 30_000);
+      child.once("error", (error) => {
+        clearTimeout(timer);
+        reject(error);
+      });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, stdout, stderr });
+      });
+    });
+  };
+
+  const interrupted = await runBatchProcess("start", crashPreload);
+  const observationsPath = path.join(root, "save-observations.jsonl");
+  assert.equal(interrupted.signal, "SIGKILL", `the crash must follow durable batch admission; observations=${fs.existsSync(observationsPath) ? fs.readFileSync(observationsPath, "utf8") : "none"}\nstdout:\n${interrupted.stdout}\nstderr:\n${interrupted.stderr}`);
+  assert.equal(providerRequests, 0, "no inference POST occurs before the admission crash");
+  const admitted = store.load(operationId);
+  assert.equal(admitted.status, "RUNNING");
+  assert.equal(admitted.objective, "Keep batch admission and limits across a process restart");
+  assert.equal(admitted.inferenceCalls, 0);
+  assert.equal(admitted.policy.maxInferenceCalls, 1);
+  assert.equal(admitted.policy.maxTotalTokens, 100_000);
+  assert.equal(admitted.policy.maxTotalActiveMs, 600_000);
+
+  const resumed = await runBatchProcess("resume", undefined, { maxInferenceCalls: 3, maxTotalTokens: 300_000, maxTotalActiveMs: 900_000 });
+  assert.equal(resumed.signal, null, `explicit batch resume should settle normally\nstdout:\n${resumed.stdout}\nstderr:\n${resumed.stderr}`);
+  assert.equal(observerError, undefined, String(observerError));
+  assert.equal(providerRequests, 1, "only explicit resume dispatches an inference POST after the crash");
+  assert.deepEqual(observedAtDispatch, {
+    id: operationId,
+    policy: admitted.policy,
+    objective: admitted.objective,
+    status: "RUNNING",
+  }, "the provider boundary reads the original durable batch and effective policy");
+  const final = store.load(operationId);
+  assert.notEqual(final.status, "COMPLETE", "an authentication error cannot become batch completion");
+  assert.equal(final.inferenceCalls, 1);
+  assert.equal(final.policy.maxInferenceCalls, 1);
 });
 
 test("cancelling an active batch preserves its durable cancelled status", async () => {
