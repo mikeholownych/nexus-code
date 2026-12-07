@@ -29,6 +29,7 @@ export function batchPlanExecution(plan: BatchPlan) {
     requires: unit.requires,
     executionResources: unit.executionResources,
     ...(unit.mode === "write" ? { authorizedScope: unit.scope } : {}),
+    acceptanceCriteria: [...unit.acceptanceCriteria],
     prompt: [
       unit.objective,
       `Operation objective: ${plan.objective}`,

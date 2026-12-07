@@ -100,6 +100,31 @@ test("a blocked job's receipt carries the turn's reason, the question and the co
   assert.equal(buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED }).reason, "INTERRUPTED");
 });
 
+test("a candidate-bound operator verifier run is reported when review blocks before a unit verifier receipt exists", () => {
+  const j = job();
+  const op = operation(j.operationId);
+  op.qualityChanges.push({
+    formatVersion: 1,
+    binding: {} as any,
+    checkRuns: [{
+      runId: "run-1", checkId: "nexus-operator-verifier", required: true, applicability: "APPLICABLE",
+      command: "npm test", workingDirectory: "/work/repo", configurationSha256: "c".repeat(64),
+      tool: "nexus-verifier-shell", toolVersion: "v24", startedAt: "2026-11-24T10:02:00.000Z",
+      completedAt: "2026-11-24T10:02:01.000Z", outcome: "PASSED", exitCode: 0, outputSha256: "d".repeat(64),
+    }],
+    reviewRuns: [], findingDispositions: [], deliveryAttempts: [],
+  });
+  const receipt = buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED });
+  assert.equal(receipt.verifier?.status, "PASSED");
+  assert.doesNotMatch(receipt.summary, /Verifier not run/);
+
+  op.qualityChanges[0].checkRuns[0].outcome = "FAILED";
+  const failed = buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED });
+  assert.equal(failed.reason, "VERIFIER_FAILED");
+  assert.equal(failed.verifier?.status, "FAILED");
+  assert.match(failed.summary, /VERIFIER_FAILED.*npm test/);
+});
+
 test("a completed job copies each unit's outcome and says nothing was merged; a job that ended outside its operation says why", () => {
   const j = job({ policy: "read-only", verifier: null, origin: { kind: "schedule", scheduleId: "nightly-lint", dueAt: "2026-11-24T03:00:00.000Z" } });
   const op = operation(j.operationId);

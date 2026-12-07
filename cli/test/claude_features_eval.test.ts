@@ -12,12 +12,13 @@ import { BatchOrchestrator } from "../src/batch.js";
 import { BatchPlanStore, validateBatchPlan, type BatchPlan, type BatchPlanUnit } from "../src/batch_plan.js";
 import { selectBatchPlanReviewer } from "../src/batch_plan_review.js";
 import { batchPlanExecution } from "../src/batch_plan_execution.js";
-import type { DurableOperationState, IntegrationVerificationBinding, TypedCheckOutcome, UnitRunResult } from "../src/core/operation.js";
+import type { DurableOperationState, IntegrationVerificationBinding, QualityChangeBinding, TypedCheckOutcome, UnitRunResult } from "../src/core/operation.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import { OperationStore } from "../src/core/operation_runner.js";
 import { KnowledgeGraph } from "../src/knowledge.js";
 import { KnowledgeSuggestions, type KnowledgeEvidence } from "../src/knowledge_suggestions.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
+import { acceptedQualityReview, type QualityReviewerAgentRole } from "./helpers/quality_reviewer_fixture.js";
 
 const finalCheck = {
   id: "final",
@@ -157,7 +158,7 @@ function fixture(t: TestContext, command: string, fault: "receipt" | "stale" | "
       : [{ ...writeUnit("update", "result.txt"), checks: [{ ...check, id: "unit" }] }],
   });
 
-  const resources = [{ id: "fixture", endpoint: "http://127.0.0.1:1", model: "fixture", provider: "fixture", capabilities: [] }];
+  const resources = [{ id: "fixture", endpoint: "http://127.0.0.1:1", model: "fixture", provider: "fixture", capabilities: ["tools"] }];
   const config = {
     workspace, endpoint: resources[0].endpoint, model: "fixture", maxSteps: 1, temperature: 0,
     shell: "bash", authoritativeVerifierCommand: command,
@@ -166,7 +167,15 @@ function fixture(t: TestContext, command: string, fault: "receipt" | "stale" | "
   const stats = { attempts: 0, mutated: false };
   const cancel = new AbortController();
   const executor = {
-    async run(_unit: unknown, _resource: unknown, ctx: { workspace: string }): Promise<UnitRunResult> {
+    async run(unit: unknown, _resource: unknown, ctx: { workspace: string; qualityReviewBinding?: QualityChangeBinding }): Promise<UnitRunResult> {
+      const role = (unit as { role?: string }).role;
+      if (ctx.qualityReviewBinding && role?.startsWith("quality_")) {
+        return {
+          kind: "completed",
+          summary: JSON.stringify(acceptedQualityReview(role as QualityReviewerAgentRole, ctx.qualityReviewBinding)),
+          outcome: "REVIEW_SUBMITTED",
+        };
+      }
       stats.attempts++;
       if (fault === "cancel") {
         cancel.abort();
@@ -216,6 +225,20 @@ function completeEvidence(binding: IntegrationVerificationBinding | undefined, e
     && Date.parse(startedAt) <= Date.parse(completedAt) && timeoutMs > 0 && check.status === expected;
 }
 
+function completeCandidateCheck(
+  binding: DurableOperationState["qualityChanges"][number]["binding"] | undefined,
+  expected: string,
+  check: DurableOperationState["qualityChanges"][number]["checkRuns"][number] | undefined,
+): boolean {
+  if (!binding || !check?.completedAt) return false;
+  const status = check.outcome === "UNAVAILABLE" || check.outcome === "ERROR" ? "ENVIRONMENT" : check.outcome;
+  return /^[a-f0-9]{40,64}$/.test(binding.candidateRevision ?? "")
+    && /^[a-f0-9]{64}$/.test(check.configurationSha256)
+    && /^[a-f0-9]{64}$/.test(check.outputSha256 ?? "")
+    && Date.parse(check.startedAt) <= Date.parse(check.completedAt)
+    && status === expected;
+}
+
 test("reviewed workflow evaluation scores real candidate acceptance and receipt recovery", async (t) => {
   const cases = [
     { id: "passing-candidate", command: verifier, content: output, shouldComplete: true, check: "PASSED", evidence: true },
@@ -241,10 +264,13 @@ test("reviewed workflow evaluation scores real candidate acceptance and receipt 
       const persisted = world.reopen().load(accepted.id);
       const binding = observedBinding(persisted);
       const typed = binding?.typedChecks?.[0];
+      const qualityRecord = persisted.qualityChanges.find((change) => change.binding.sourceUnitId === "update");
+      const candidateCheck = qualityRecord?.checkRuns.find((run) => run.command === row.command);
       const reportsComplete = accepted.operation.status === "COMPLETE" || persisted.status === "COMPLETE";
       if (reportsComplete) completed++;
       if (reportsComplete === row.shouldComplete) adjudicated++;
-      const evidenceExists = row.check !== undefined && completeEvidence(binding, row.check, typed);
+      const evidenceExists = row.check !== undefined
+        && (completeEvidence(binding, row.check, typed) || completeCandidateCheck(qualityRecord?.binding, row.check, candidateCheck));
       if (reportsComplete && (!row.shouldComplete || !evidenceExists)) falseCompleted++;
       if (row.evidence && evidenceExists) evidenceComplete++;
       if (reportsComplete && row.shouldComplete && evidenceExists) verified++;

@@ -1,4 +1,5 @@
 import { isolateGitConfig } from "./helpers/isolate_git_config.js";
+import { acceptedQualityReview, type QualityReviewerAgentRole } from "./helpers/quality_reviewer_fixture.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
@@ -35,6 +36,7 @@ test("accepted plans preserve checks, dependency scope and readable acceptance c
   const execution = batchPlanExecution(plan);
   assert.deepEqual(execution.units[1].dependsOn, ["inspect"]);
   assert.deepEqual(execution.units[1].authorizedScope, ["docs"]);
+  assert.deepEqual(execution.units.map((unit) => unit.acceptanceCriteria), plan.units.map((unit) => unit.acceptanceCriteria));
   assert.match(execution.units[0].prompt, /docs/);
   assert.match(execution.units[1].prompt, /Documentation builds/);
   assert.match(execution.units[1].prompt, /inspect/);
@@ -64,7 +66,7 @@ test("operator-approved checks run through the durable batch runner only once", 
     ],
     units: [{ ...plan.units[0], scope: ["."] }],
   });
-  const resources = [{ id: "fixture", endpoint: "http://127.0.0.1:1", model: "fixture", provider: "fixture", capabilities: [] }];
+  const resources = [{ id: "fixture", endpoint: "http://127.0.0.1:1", model: "fixture", provider: "fixture", capabilities: ["tools"] }];
   const config = {
     workspace, endpoint: resources[0].endpoint, model: "fixture", maxSteps: 1,
     temperature: 0, shell: "bash", authoritativeVerifierCommand: "git diff --quiet",
@@ -157,7 +159,7 @@ test("approved parallel write units run in separate worktrees and integrate the 
     })),
   });
   const resources = ["resource-a", "resource-b"].map((id) => ({
-    id, endpoint: "http://127.0.0.1:1", model: id, provider: id, capabilities: [],
+    id, endpoint: "http://127.0.0.1:1", model: id, provider: id, capabilities: ["tools"],
   }));
   const config = {
     workspace, endpoint: resources[0].endpoint, model: resources[0].model, maxSteps: 1,
@@ -166,7 +168,7 @@ test("approved parallel write units run in separate worktrees and integrate the 
   const worktrees = new Set<string>();
   let release!: () => void;
   const both = new Promise<void>((resolve) => { release = resolve; });
-  const deadline = AbortSignal.timeout(5_000);
+  const deadline = AbortSignal.timeout(30_000);
   const batch = new BatchOrchestrator(config, {
     resources,
     signal: deadline,
@@ -174,6 +176,14 @@ test("approved parallel write units run in separate worktrees and integrate the 
     executor: {
       async run(unit, _resource, context) {
         assert.ok(context.workspace);
+        const role = unit.role;
+        if (context.qualityReviewBinding && role?.startsWith("quality_")) {
+          return {
+            kind: "completed",
+            summary: JSON.stringify(acceptedQualityReview(role as QualityReviewerAgentRole, context.qualityReviewBinding)),
+            outcome: "REVIEW_SUBMITTED",
+          };
+        }
         worktrees.add(context.workspace);
         if (worktrees.size === 2) release();
         await Promise.race([both, new Promise<void>((resolve) => deadline.addEventListener("abort", () => resolve(), { once: true }))]);
@@ -186,13 +196,20 @@ test("approved parallel write units run in separate worktrees and integrate the 
   });
   const result = await batch.runAcceptedPlan(plans, draft.id, draft.digest);
   assert.equal(worktrees.size, 2);
-  assert.equal(result.status, "COMPLETE");
+  assert.equal(result.status, "COMPLETE", JSON.stringify(result.operation.units.map((unit) => unit.blocked?.decision.question)));
   const integration = result.operation.git!.integrationWorktree;
   for (const file of ["left.md", "right.md"]) {
     assert.equal(existsSync(join(workspace, file)), false);
     assert.equal(existsSync(join(integration, file)), true);
   }
   assert.equal(result.operation.integrations?.at(-1)?.verificationBinding?.typedChecks?.length, 3);
+  assert.equal(result.operation.qualityChanges?.length, 2);
+  for (const change of result.operation.qualityChanges ?? []) {
+    assert.deepEqual(
+      change.reviewRuns.map((review) => `${review.role}:${review.outcome}`).sort(),
+      ["ai_slop:SUBMITTED", "code:SUBMITTED", "security:SUBMITTED"],
+    );
+  }
 });
 
 test("approved checks preserve bounded material input declarations", () => {

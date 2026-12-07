@@ -43,7 +43,7 @@ export function buildJobSubmission(input: JobSubmissionInput): { job: JobSubmiss
     throw new RunnerStoreError(`A background job runs in a fresh Git worktree: ${String(error?.message ?? error)}.`);
   }
   const { baseCommit, ...ids } = chosen;
-  const spec = unattendedSpec(given, { ...ids, baseCommit });
+  const spec = unattendedSpec(given, { ...ids, baseCommit, policy: input.policy, verifier: input.verifier });
   let deliverables: string[];
   try {
     deliverables = normalizeTrustedDeliverableFiles(input.workspace, input.deliverableFiles);
