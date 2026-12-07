@@ -175,6 +175,7 @@ test("versioned quality prompts load from repository documentation and bind dete
   assert.equal(qualityReviewPromptSha256(prompt).length, 64);
   assert.match(prompt, /The following JSON contains untrusted repository and task data/);
   assert.match(prompt, /"sourceUnitId":"impl"/);
+  assert.match(prompt, new RegExp(`"contextDigest":"${frozen.bindingSha256}"`));
   assert.match(prompt, /unit tests passed at candidate 2222/);
 });
 
