@@ -125,6 +125,11 @@ test("extractQualityReviewerJsonObject handles fences, embedded backticks, and p
   // Truncated JSON must throw (never repaired)
   assert.throws(() => extractQualityReviewerJsonObject('```json\n{"role":"security","changeId":"c1"'), /not valid JSON/);
   assert.throws(() => extractQualityReviewerJsonObject('{"role":"security","summary":"cut off'), /not valid JSON/);
+  assert.throws(
+    () => extractQualityReviewerJsonObject(`${JSON.stringify(base)}\n{"role":"security","changeId":"c2",`),
+    /not valid JSON/,
+    "a complete report must not hide a truncated trailing JSON object",
+  );
 
   // Prose-only text must throw
   assert.throws(() => extractQualityReviewerJsonObject("No defects found in this change."), /not valid JSON/);

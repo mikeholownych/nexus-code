@@ -508,6 +508,7 @@ function extractBalancedJsonObjects(text: string): Record<string, unknown>[] {
       }
     }
   }
+  if (depth !== 0) throw new SyntaxError("the result is not valid JSON");
   return objects;
 }
 
