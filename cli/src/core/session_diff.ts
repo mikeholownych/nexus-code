@@ -17,7 +17,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
+import { ensurePrivateDir, writeFileDurably, writePrivateFile } from "./durable_file.js";
 import { MAX_SNAPSHOT_BYTES, unifiedDiff, visibleControls, type FileChange, type FileSnapshot } from "../file_diff.js";
 import { getGitInfo, trustedGitArgs } from "../git.js";
 import { pathEscapesRoot } from "../path_within.js";
@@ -677,12 +677,18 @@ export class SessionDiffTracker {
     }
     const abs = path.resolve(this.workspace, rel);
 
-    // Symlink confinement check
+    // Symlink confinement check (covers both existing targets and nearest existing ancestor when target is absent)
     try {
       const realWs = fs.realpathSync(this.workspace);
-      if (fs.existsSync(abs)) {
-        const realTarget = fs.realpathSync(abs);
-        if (pathEscapesRoot(realTarget, realWs)) {
+      let checkPath = abs;
+      while (!fs.existsSync(checkPath)) {
+        const parent = path.dirname(checkPath);
+        if (parent === checkPath) break;
+        checkPath = parent;
+      }
+      if (fs.existsSync(checkPath)) {
+        const realCheck = fs.realpathSync(checkPath);
+        if (pathEscapesRoot(realCheck, realWs)) {
           return {
             success: false,
             code: "WORKSPACE_CONFINEMENT",
@@ -691,7 +697,11 @@ export class SessionDiffTracker {
         }
       }
     } catch {
-      // Missing target is handled below.
+      return {
+        success: false,
+        code: "WORKSPACE_CONFINEMENT",
+        message: `Security Violation: could not verify realpath confinement for '${rel}'.`,
+      };
     }
 
     if (options.isPathProtected) {
@@ -752,7 +762,7 @@ export class SessionDiffTracker {
         if (fs.existsSync(abs)) fs.unlinkSync(abs);
       } else {
         fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, record.baseline.content, "utf8");
+        writeFileDurably(abs, record.baseline.content);
       }
       delete this.ledger.files[rel];
       this.persist();
@@ -923,16 +933,25 @@ export class SessionDiffTracker {
 
             if (record) {
               const diskMatchesAfter = snapshotsEqual(diskSnap, record.lastAfter);
-              conflict = !diskMatchesAfter;
-              ownership = conflict ? "session_with_user_edits" : "session";
+              const isUnknown = Boolean(record.unknownProvenance) || record.baseline.state === "unreadable";
+              conflict = !diskMatchesAfter || Boolean(record.externalInterveningEdit);
+              ownership = isUnknown
+                ? "unknown"
+                : conflict
+                  ? "session_with_user_edits"
+                  : "session";
               const currentHash = snapshotHash(diskSnap) ?? snapshotHash(record.lastAfter);
               staleReview = Boolean(record.reviewed && record.reviewedHash && currentHash && record.reviewedHash !== currentHash);
               reviewed = Boolean(record.reviewed && !staleReview);
-              if (!conflict && (record.baseline.state === "absent" || record.baseline.state === "text")) {
+              if (isUnknown) {
+                revertReason = record.provenanceNote || "Provenance is unknown; automatic revert disabled.";
+              } else if (record.externalInterveningEdit) {
+                revertReason = "External/user edits interleaved between Nexus turns; revert disabled to protect user changes.";
+              } else if (!diskMatchesAfter) {
+                revertReason = "Modified externally after Nexus's last edit; revert disabled.";
+              } else if (record.baseline.state === "absent" || record.baseline.state === "text") {
                 revertible = true;
                 revertReason = undefined;
-              } else if (conflict) {
-                revertReason = "Modified externally after Nexus's last edit; revert disabled.";
               } else {
                 revertReason = `Pre-session baseline is ${record.baseline.state}; revert unavailable.`;
               }

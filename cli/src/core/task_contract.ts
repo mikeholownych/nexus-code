@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { trustedGitArgs } from "../git.js";
 import { CandidateTracker } from "./candidate.js";
 import { externalInputsFingerprint } from "./agent_support.js";
 import { redactForPersistence } from "./persistence_protection.js";
@@ -324,29 +325,52 @@ function gitMetadata(workspace: string): { isGit: boolean; repositoryId: string;
     try { return fs.realpathSync(workspace); } catch { return path.resolve(workspace); }
   })();
   try {
-    const commonDir = execFileSync("git", ["-C", canonicalWs, "rev-parse", "--git-common-dir"], {
+    const pin = trustedGitArgs(canonicalWs);
+    const topLevel = execFileSync("git", [...pin, "rev-parse", "--show-toplevel"], {
+      cwd: canonicalWs,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    const headSha = execFileSync("git", ["-C", canonicalWs, "rev-parse", "HEAD"], {
+    const realTopLevel = (() => {
+      try { return fs.realpathSync(topLevel); } catch { return path.resolve(topLevel); }
+    })();
+    if (realTopLevel !== canonicalWs) {
+      return {
+        isGit: false,
+        repositoryId: `dir:${sha256Hex(canonicalWs).slice(0, 16)}`,
+      };
+    }
+    const commonDir = execFileSync("git", [...pin, "rev-parse", "--git-common-dir"], {
+      cwd: canonicalWs,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    let branch: string | undefined;
+    let headSha: string | undefined;
     try {
-      branch = execFileSync("git", ["-C", canonicalWs, "branch", "--show-current"], {
+      headSha = execFileSync("git", [...pin, "rev-parse", "HEAD"], {
+        cwd: canonicalWs,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
-      }).trim() || "HEAD";
+      }).trim() || undefined;
     } catch {
-      branch = "HEAD";
+      headSha = undefined;
+    }
+    let branch: string | undefined;
+    try {
+      branch = execFileSync("git", [...pin, "branch", "--show-current"], {
+        cwd: canonicalWs,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim() || (headSha ? "HEAD" : undefined);
+    } catch {
+      branch = headSha ? "HEAD" : undefined;
     }
     const resolvedCommon = path.resolve(canonicalWs, commonDir);
     return {
       isGit: true,
       repositoryId: `git:${sha256Hex(resolvedCommon).slice(0, 16)}`,
-      branch,
-      headSha,
+      ...(branch ? { branch } : {}),
+      ...(headSha ? { headSha } : {}),
     };
   } catch {
     return {
