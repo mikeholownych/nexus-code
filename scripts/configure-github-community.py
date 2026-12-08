@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from urllib.parse import quote
 
 REPO = "mikeholownych/nexus-code"
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +34,24 @@ def object_payload(value):
     return value if isinstance(value, dict) else {}
 
 
+def fetch_existing_labels(prefix):
+    """Return existing label names, lowercased and mapped to their API objects, or None if any page is malformed."""
+    existing = {}
+    page = 1
+    while True:
+        batch = api("GET", prefix + f"/labels?per_page=100&page={page}")
+        if not isinstance(batch, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]
+            for item in batch
+        ):
+            return None
+        existing.update({item["name"].lower(): item for item in batch})
+        if len(batch) < 100:
+            break
+        page += 1
+    return existing
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true", help="Apply settings with the authenticated admin account")
@@ -54,20 +73,10 @@ def main():
         return 1
 
     failures = []
-    existing = {}
-    page = 1
-    while True:
-        batch = api("GET", prefix + f"/labels?per_page=100&page={page}")
-        if not isinstance(batch, list) or any(
-            not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"]
-            for item in batch
-        ):
-            print("UNRESOLVED: GitHub labels could not be read; no settings were changed.", file=sys.stderr)
-            return 1
-        existing.update({item["name"].lower(): item for item in batch})
-        if len(batch) < 100:
-            break
-        page += 1
+    existing = fetch_existing_labels(prefix)
+    if existing is None:
+        print("UNRESOLVED: GitHub labels could not be read; no settings were changed.", file=sys.stderr)
+        return 1
 
     api("PATCH", prefix, {"description": DESCRIPTION, "has_issues": True, "has_discussions": True})
     api("PUT", prefix + "/topics", {"names": sorted(set(existing_topics) | set(TOPICS))})
@@ -82,7 +91,6 @@ def main():
             print(f"Applied {method} {suffix or '/repository'}")
         except RuntimeError as error:
             failures.append(str(error))
-    from urllib.parse import quote
     for label in labels:
         old = existing.get(label["name"].lower())
         if old:
