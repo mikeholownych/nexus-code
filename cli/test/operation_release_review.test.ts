@@ -239,6 +239,37 @@ test("Git unit restoration keeps protected keys and branches while restoring onl
   assert.equal(unit.baseCommit, plan.baseCommit);
 });
 
+test("a generated unit branch survives durable persistence only when its managed worktree confirms it", (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-release-git-unit-branch-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: workspace });
+  execFileSync("git", ["config", "user.email", "t@t.invalid"], { cwd: workspace });
+  execFileSync("git", ["config", "user.name", "t"], { cwd: workspace });
+  fs.writeFileSync(path.join(workspace, "base.txt"), "base\n");
+  execFileSync("git", ["add", "."], { cwd: workspace });
+  execFileSync("git", ["commit", "-qm", "base"], { cwd: workspace });
+
+  const store = new OperationStore(workspace, path.join(workspace, "tasks"), workspace);
+  const op = newOperation("op-unit-branch-persist", "preserve managed branch identity", [{ id: "u1", prompt: "work" }], [resource], Date.now());
+  const plan = planOperationGit(workspace, op.id);
+  op.git = newOperationGitState(plan);
+  ensureIntegrationWorktree(plan, op.git);
+  const branch = "nexus/op-v132-05-qual-20261208-attempt23-f982140f/implement-f9bb818d";
+  const worktree = path.join(plan.baseDir, "units", "u1");
+  fs.mkdirSync(path.dirname(worktree), { recursive: true });
+  execFileSync("git", ["worktree", "add", "-b", branch, worktree, plan.baseCommit], { cwd: workspace, stdio: "ignore" });
+  op.git.units = { u1: { branch, worktree, baseCommit: plan.baseCommit } };
+
+  store.save(op);
+  const loaded = store.load(op.id);
+  assert.equal(loaded.git!.units.u1.branch, branch, "the checked-out branch is required to resume and freeze this candidate");
+  assert.equal(loaded.git!.units.u1.worktree, worktree);
+
+  loaded.git!.units.u1.branch = "nexus/op-v132-05-qual-20261208-attempt23-f982140f/implement-a8d214cf";
+  store.save(loaded);
+  assert.match(store.load(op.id).git!.units.u1.branch, /REDACTED/, "a branch that Git does not confirm must not be restored");
+});
+
 test("Git unit restoration fails closed when protected unit IDs collide", (t) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-release-git-collision-"));
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
