@@ -38,8 +38,18 @@ Run 6 used the original unit prompt. Run 7 added one sentence requiring the unit
 
 - **Run 12 (`run-eng-local-06-1796752319569-9fd13e`, op `ceri-eng06-204403e2`, same configuration as run 11):** implementation VERIFIED, `ai_slop` and `security` reviews SUBMITTED (2/3), `code` reviewer settled MALFORMED ("result is not valid JSON"); candidate frozen, not integrated; integrations 0. FAILED_WITH_EVIDENCE. Together with run 11 (a different reviewer role malformed), this is a 3-of-3-roles-vary pattern of reviewer JSON output failures on this route, consistent with V132-05 attempts 9-12. The gate fails closed as designed. No further attempts were made; whether to keep sampling, improve reviewer-output robustness, or accept a bounded retry policy is an owner decision.
 
+## Run 13 (with PR #1236 V132-09 reviewer JSON robustness)
+
+- **Run 13 (`run-eng-local-06-1796754202473-7aa0df`, op `ceri-eng06-a9b2e6bc`, combined `origin/release/v1.3.2` `9b0beaf8` + PR #1236 `934ed3d14`, `2026-12-08T18:29:06Z`):**
+  - Implementation unit (`fix-schema`): `VERIFIED` on candidate `de5f2d64ccd62aef6837f898c858f9fc39661f63` (`node --test test/schema_target.test.mjs` exit 0, `2/2`, deliverable-bound).
+  - Operator candidate check (`nexus-operator-verifier`): `PASSED`.
+  - V132-09 quality reviews: **3/3 `SUBMITTED`** (`ai_slop`, `security`, `code`), 15 inference calls, 0 unknown outcomes, 203,834 reserved tokens, 343,676 ms duration.
+  - Observed in-turn recovery: Reviewer 2 (`security`) initially triggered `✖ Working: task_completed` under the new in-turn `spine_handlers.ts` validation guard, corrected its payload on the next step within the same fresh invocation (`✔ Working: task_completed`), and settled `SUBMITTED` (0 `MALFORMED` reviews in this run).
+  - Final gate disposition: `ai_slop` reported two `low`-severity findings (`slop-001`: shallow copy aliases nested input values; `slop-002`: single-level normalization vs. "Any property" comment wording), while `security` and `code` reported `0` findings (`defectFound: false`). Operation settled `BLOCKED` (`FINDING_UNDISPOSITIONED` for `slop-001` and `slop-002`), candidate remained frozen and unmerged (`integrations: 0`), and CERI classified the run as **`FAILED_WITH_EVIDENCE`** (`AC-1` passed; `AC-2` failed because the operation ended `BLOCKED` with 0 integrations).
+  - `outcome-runs.json` SHA-256 `2ef223a6b7db155b8ffefae38638576d80f361b81e9f91435c317f418c30d7c3` (kept in `/tmp/e06-live8-out/outcome-runs.json`).
+
 ## Disposition
-`eng-local-06` live: **not passed**. 12 invocations: 3 setup failures, 2 build-gap failures, 2 approval-mode harness failures (runs 6-7), 2 diagnostics, 1 run blocked by the verifier-definition binding (since fixed in the harness), and 2 runs (11-12) where the implementation was VERIFIED but a reviewer returned malformed JSON. No reliability claim.
+`eng-local-06` live: **not passed**. 13 invocations: 3 setup failures, 2 build-gap failures, 2 approval-mode harness failures (runs 6-7), 2 diagnostics, 1 run blocked by the verifier-definition binding (since fixed in the harness), 2 runs (11-12) where the implementation was VERIFIED but a reviewer returned malformed JSON, and 1 run (13, with PR #1236) where all 3/3 reviewers settled `SUBMITTED` (including one in-turn `task_completed` recovery) and the gate failed closed (`BLOCKED` / `FAILED_WITH_EVIDENCE`) on two undispositioned `low`-severity `ai_slop` findings. No reliability claim.
 
 ## Limits
 - One real model attempt, one task, one route; no reliability claim in either direction.
