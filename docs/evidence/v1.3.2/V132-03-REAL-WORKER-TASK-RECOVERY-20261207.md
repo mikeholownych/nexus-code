@@ -39,6 +39,11 @@ Expected behavior: the first turn reports a failed/unknown mutating result; a fr
 - The cleanup probe reported PID `68506` (Node 22) and PID `69756` (Node 24) still present immediately after shutdown. It used `process.kill(pid, 0)`, which identifies only a currently existing PID and cannot establish whether it is the original Rust worker or a reused PID. Therefore these results do not establish a worker leak.
 - The test now records the `close` event from each exact Rust child handle and compares those exit events with the spawned worker instances, with a bounded wait. This distinguishes child exit from PID reuse while still failing if a worker does not exit.
 
+## Final passing CI result
+
+- PR #1200 final commit `994cb51cb08e7c330fcb5e36a63fa1559486629c` merged into `release/v1.3.2` at `cde52879c`.
+- Verified passing on `origin/release/v1.3.2` tip `b9fc813bdd342c3562bac8cf6bca52de16e05aeb` in exact-head CI run `47941512465` (`2026-12-07T23:22:59Z`; `test-matrix (22)`, `test-matrix (24)`, `linux-x86_64`, and all 8 CLI shards green).
+
 ## Scope limits
 
 This is process-level local workspace evidence, not host/power-loss testing, remote-service reconciliation, or proof of exactly-once effects. The test changes no production code. Existing fake-worker coverage remains useful for deterministic protocol fault injection; this test adds evidence across the real Rust worker boundary.

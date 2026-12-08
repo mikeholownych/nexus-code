@@ -137,10 +137,10 @@ export class TeamOrchestrator {
   }
 
   async run(target: TeamTarget, objective: string): Promise<TeamOutcome> {
-    return this.drive(this.plan(target, objective));
+    return this.drive(this.plan(target, objective), { entry: "new" });
   }
 
-  async drive(state: DurableOperationState): Promise<TeamOutcome> {
+  async drive(state: DurableOperationState, driveOpts: { entry?: "new" | "existing" } = {}): Promise<TeamOutcome> {
     const store = this.opts.store ?? new OperationStore(this.config.workspace);
     const executor =
       this.opts.executor ?? new AgentWorkUnitExecutor({ baseConfig: { ...this.config, maxSteps: Math.min(this.config.maxSteps, ROLE_MAX_STEPS) } });
@@ -149,6 +149,7 @@ export class TeamOrchestrator {
       executor,
       signal: this.opts.signal,
       workspace: this.config.workspace,
+      ...(driveOpts.entry ? { entry: driveOpts.entry } : {}),
       ...(this.opts.clock ? { clock: this.opts.clock } : {}),
       ...(this.opts.onEvent ? { onEvent: this.opts.onEvent } : {}),
       ...(this.opts.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.opts.maxInProcessWaitMs } : {}),

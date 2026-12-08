@@ -2213,6 +2213,36 @@ function reconcileExistingDriver(
   return undefined;
 }
 
+export class OperationPolicyReadbackMismatchError extends Error {
+  constructor(id: string, mismatches: string[]) {
+    super(`Operation '${id}' persisted policy readback mismatch before dispatch: ${mismatches.join("; ")}`);
+    this.name = "OperationPolicyReadbackMismatchError";
+  }
+}
+
+function verifyPersistedOperationPolicy(
+  expected: DurableOperationState["policy"],
+  persisted: DurableOperationState["policy"],
+  id: string,
+): void {
+  const mismatches: string[] = [];
+  if (persisted.maxInferenceCalls !== expected.maxInferenceCalls) {
+    mismatches.push(`maxInferenceCalls expected ${expected.maxInferenceCalls}, read ${persisted.maxInferenceCalls}`);
+  }
+  if (persisted.maxTotalTokens !== expected.maxTotalTokens) {
+    mismatches.push(`maxTotalTokens expected ${expected.maxTotalTokens ?? "none"}, read ${persisted.maxTotalTokens ?? "none"}`);
+  }
+  if (persisted.maxTotalActiveMs !== expected.maxTotalActiveMs) {
+    mismatches.push(`maxTotalActiveMs expected ${expected.maxTotalActiveMs}, read ${persisted.maxTotalActiveMs}`);
+  }
+  if (persisted.maxToolInvocationsPerUnit !== expected.maxToolInvocationsPerUnit) {
+    mismatches.push(`maxToolInvocationsPerUnit expected ${expected.maxToolInvocationsPerUnit ?? "none"}, read ${persisted.maxToolInvocationsPerUnit ?? "none"}`);
+  }
+  if (mismatches.length > 0) {
+    throw new OperationPolicyReadbackMismatchError(id, mismatches);
+  }
+}
+
 export async function driveOperation(state: DurableOperationState, opts: DriveOptions): Promise<DurableOperationState> {
   const { store, signal, entry, prepare, resumeAfterDecision, ...runnerOpts } = opts;
   const release = store.acquire(state.id);
@@ -2224,7 +2254,11 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
     // Admission is a durability barrier: persist the complete objective and effective policy before `prepare` can
     // create worktrees or perform another setup side effect. Keep this initial record unowned so a crash during
     // preparation can be resumed without mistaking it for an interrupted agent/tool execution.
-    if (entry === "new") store.save(state);
+    if (entry === "new") {
+      store.save(state);
+      const readBack = store.load(state.id);
+      verifyPersistedOperationPolicy(state.policy, readBack.policy, state.id);
+    }
     prepare?.(state);
     if (hasStaleDriverPause(state)) {
       store.save(state);
