@@ -446,6 +446,96 @@ function validateQualityReviewReport(
   }
 }
 
+function parsePlainJsonObject(candidate: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(candidate) as unknown;
+    return qualityObject(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Strip a single outer markdown code fence from a reviewer response without being fooled by
+ * triple-backtick code fences embedded inside JSON string literals.
+ */
+function stripOuterCodeFence(trimmed: string): string | undefined {
+  const lines = trimmed.split(/\r?\n/);
+  const openIdx = lines.findIndex((line) => /^```(?:json)?\s*$/i.test(line.trim()));
+  if (openIdx < 0) return undefined;
+  let closeIdx = -1;
+  for (let i = lines.length - 1; i > openIdx; i--) {
+    if (/^```\s*$/.test(lines[i].trim())) {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx <= openIdx) return undefined;
+  return lines.slice(openIdx + 1, closeIdx).join("\n").trim();
+}
+
+/**
+ * Scan for balanced top-level `{ ... }` JSON object candidates while honoring JSON string
+ * quoting and backslash escapes. Never repairs truncated or syntactically invalid JSON.
+ */
+function extractBalancedJsonObjects(text: string): Record<string, unknown>[] {
+  const objects: Record<string, unknown>[] = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") {
+      if (depth > 0) inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}" && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        const parsed = parsePlainJsonObject(text.slice(start, i + 1));
+        if (parsed) objects.push(parsed);
+        start = -1;
+      }
+    }
+  }
+  return objects;
+}
+
+/**
+ * Extract a single complete JSON object from a quality reviewer response.
+ * Tolerates markdown code fences (including embedded fences inside string values) and short prose
+ * wrappers around a valid JSON object, while failing closed on truncated, invalid, or ambiguous JSON.
+ */
+export function extractQualityReviewerJsonObject(raw: string): Record<string, unknown> {
+  const trimmed = raw.trim();
+  const direct = parsePlainJsonObject(trimmed);
+  if (direct) return direct;
+
+  const fenced = stripOuterCodeFence(trimmed);
+  if (fenced) {
+    const parsedFenced = parsePlainJsonObject(fenced);
+    if (parsedFenced) return parsedFenced;
+  }
+
+  const candidates = extractBalancedJsonObjects(fenced ?? trimmed);
+  if (candidates.length === 1) return candidates[0];
+  if (candidates.length > 1) {
+    const reportLike = candidates.filter((obj) => typeof obj.role === "string" && typeof obj.changeId === "string");
+    if (reportLike.length === 1) return reportLike[0];
+  }
+  throw new SyntaxError("the result is not valid JSON");
+}
+
 /** Validate a model-returned report against the exact binding supplied by the trusted quality coordinator. */
 export function validateQualityReviewerReportForBinding(
   value: unknown,
