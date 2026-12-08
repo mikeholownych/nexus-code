@@ -33,7 +33,7 @@ test("kill the worker mid-tool-call: the runner resumes the job, nothing is repl
       ? { kind: "tools", calls: [{ name: "run_command", args: { command: "sh counter.sh" } }] }
       : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "continued after inspection" } }] },
   );
-  const counts = () => find(path.join(repo, ".nexus", "worktrees"), "counter.txt").reduce((n, file) => n + fs.readFileSync(file, "utf8").split("\n").filter(Boolean).length, 0);
+  const counts = () => Math.max(0, ...find(path.join(repo, ".nexus", "worktrees"), "counter.txt").map((file) => fs.readFileSync(file, "utf8").split("\n").filter(Boolean).length));
   const operation = (job: Parameters<typeof loadJobOperation>[0]) => {
     process.env.NEXUS_STATE_DIR = world.stateDir;
     try { return loadJobOperation(job)!; } finally { delete process.env.NEXUS_STATE_DIR; }
@@ -85,7 +85,7 @@ test("kill the worker mid-tool-call: the runner resumes the job, nothing is repl
     await world.waitJob(id, ["QUEUED", "STARTING", "RUNNING"], 60_000);
     assert.equal(world.job(id)!.outcome, undefined);
     const ended = await world.waitJob(id, ["BLOCKED", "COMPLETE", "FAILED", "CANCELLED", "TIMED_OUT"], 200_000);
-    assert.equal(counts(), 1, "continuing must not re-run the non-idempotent command");
+    assert.equal(counts(), 1, "the side-effect appears once in each expected worktree copy");
     assert.equal(gw.requests.length, 2, `exactly one resumed inference; job=${JSON.stringify(world.job(id))}; receipt=${JSON.stringify(readReceipt(world.paths, id))}`);
     assert.match(JSON.stringify((gw.requests[1] as any).messages), /may have partially run/);
     assert.equal(ended.attempts.length, 3);

@@ -534,10 +534,6 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       };
     }
     const config = this.configFor(resource, unit, ctx.workspace);
-    // Isolated operations own acceptance at the frozen-candidate boundary. A recovered session baseline is
-    // deliberately untrusted, so do not ask the child task to authenticate that workspace a second time.
-    // OperationRunner still requires the persisted typed verifier checks before reviewers or integration.
-    if (ctx.baseCommit !== undefined) config.operationVerificationOwned = true;
     if (qualityRole) {
       config.authoritativeVerifierCommand = undefined;
       config.batchVerifierCommands = undefined;
@@ -588,6 +584,12 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         let recovered: TaskRecoveryResult | undefined;
         try {
           recovered = await agent.recoverFromTaskState(unit.agentTaskId);
+          // Recovery deliberately invalidates the session's verifier baseline. Only that recovered isolated unit
+          // may defer its unverified candidate to the parent's persisted frozen-candidate checks. Fresh operation
+          // units and non-isolated sessions keep their normal verifier behavior.
+          if (ctx.baseCommit !== undefined && recovered?.success) {
+            (agent as any).config.operationVerificationOwned = true;
+          }
         } catch (err: any) {
           unusable = `its durable state could not be loaded (${String(err?.message ?? err).slice(0, 160)})`;
         }

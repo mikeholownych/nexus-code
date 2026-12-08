@@ -39,8 +39,9 @@ const unit: WorkUnit = {
   unknownResumes: 0, modelsUsed: [], acceptanceCriteria: ["README.md contains the requested text."],
 };
 
-function fakeAgent(turn: TurnResult) {
+function fakeAgent(turn: TurnResult, config?: HarnessConfig, onRun?: () => void) {
   return {
+    config,
     durable: false,
     role: "implementer",
     unitId: unit.id,
@@ -51,7 +52,18 @@ function fakeAgent(turn: TurnResult) {
     checkpointDurableState: () => {},
     setProviderRecoveryHooks: () => {},
     estimateTurnAdmission: () => ({ estimatedPromptTokens: 1_000, contextLimit: 32_000, completionReserve: 1_000, toolResponseReserve: 1_000, admissible: true }),
-    runTurn: async () => turn,
+    runTurn: async () => { onRun?.(); return turn; },
+    recoverFromTaskState: async () => ({
+      success: true,
+      state: {},
+      obligationRecordPresent: true,
+      interrupted: false,
+      worktreeStatus: "consistent",
+      candidateStatus: "consistent",
+      invalidatedReceiptCount: 0,
+      reconstructedStateSummary: { milestonesRecovered: 0, planPhasesRecovered: 0, messagesRecovered: 0, ephemeralPidsCleared: true, authorityResurrected: false },
+      diagnostics: [],
+    }),
     shutdown: () => {},
   } as any;
 }
@@ -77,16 +89,17 @@ test("isolated operation defers child verification and accepts only the explicit
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const baseCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
   fs.writeFileSync(path.join(root, "README.md"), "requested change\n");
+  const recoveredUnit = { ...unit, agentTaskId: "recovered-operation-unit" };
   let childConfig: HarnessConfig | undefined;
   const executor = new AgentWorkUnitExecutor({
     baseConfig: { workspace: root, endpoint: resource.endpoint, model: resource.model, authoritativeVerifierCommand: "npm test" } as HarnessConfig,
     createAgent: (config) => {
       childConfig = config;
-      return fakeAgent(completedTurn("VERIFICATION_DEFERRED_TO_OPERATION")) as any;
+      return fakeAgent(completedTurn("VERIFICATION_DEFERRED_TO_OPERATION"), config) as any;
     },
   });
 
-  const result = await executor.run(unit, resource, context(root, baseCommit));
+  const result = await executor.run(recoveredUnit, resource, context(root, baseCommit));
 
   assert.equal(childConfig?.operationVerificationOwned, true);
   assert.equal(result.kind, "completed", "the explicit pending-verification result is work output, not acceptance");
@@ -112,16 +125,17 @@ test("ordinary unverified completion is still refused even in an isolated operat
 test("operation deferral is never enabled for a non-isolated unit", async (t) => {
   const root = workspace();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const recoveredUnit = { ...unit, agentTaskId: "recovered-standalone-unit" };
   let childConfig: HarnessConfig | undefined;
   const executor = new AgentWorkUnitExecutor({
     baseConfig: { workspace: root, endpoint: resource.endpoint, model: resource.model } as HarnessConfig,
     createAgent: (config) => {
       childConfig = config;
-      return fakeAgent(completedTurn("VERIFICATION_DEFERRED_TO_OPERATION")) as any;
+      return fakeAgent(completedTurn("VERIFICATION_DEFERRED_TO_OPERATION"), config) as any;
     },
   });
 
-  const result = await executor.run(unit, resource, context(root));
+  const result = await executor.run(recoveredUnit, resource, context(root));
 
   assert.equal(childConfig?.operationVerificationOwned, undefined);
   assert.equal(result.kind, "failed", "a standalone session cannot borrow an operation-level verifier");
@@ -183,6 +197,35 @@ test("turn result labels operation-deferred work UNVERIFIED instead of VERIFIED 
   assert.match(result.detail ?? "", /frozen candidate before review or integration/);
 });
 
+test("operation-owned no-change completion stays NOT_REQUIRED for the no-op gate", () => {
+  const host: any = {
+    verificationEvidence: null,
+    depth: 0,
+    objective: undefined,
+    config: { operationVerificationOwned: true, authoritativeVerifierCommand: "npm test", maxSteps: 10 },
+    hasPendingModifications: false,
+    turnCarriedChanges: false,
+    turnLatchLifted: false,
+    turnRemovedObservations: new Set(),
+    turnWorkspaceChanged: () => "no",
+    pendingWindowField: () => ({}),
+    turnToolCallSyntax: { native: 0, trailing: 0, structural: 0, invalid: 0, schema: 0 },
+    durable: false,
+    turnPersistenceFailures: [],
+    turnDenials: 0,
+    turnVerifierRuns: [],
+    completionSummary: { summary: "The requested work is ready." },
+  };
+
+  const result = buildTurnResultImpl.call(host, {
+    modelStop: "TASK_COMPLETED_TOOL", finalOutputComplete: true, inferenceFailure: null, interruption: null,
+    limitReached: false, stepsUsed: 2,
+  });
+
+  assert.equal(result.outcome, "NOT_REQUIRED");
+  assert.equal(result.unverifiedChangesPending, false);
+});
+
 test("plain final text cannot claim verification was deferred to an operation", () => {
   const host: any = {
     verificationEvidence: null,
@@ -221,6 +264,7 @@ test("operation's persisted candidate verifier remains the acceptance gate for d
     maxConcurrentUnits: 1,
     executionBudget: { cpuMilli: 1000, memoryBytes: 1024 },
   });
+  state.units[0].agentTaskId = "recovered-operation-unit";
   const plan = planOperationGit(root, state.id);
   state.git = newOperationGitState(plan);
   state.git.verificationChecks = [{
@@ -236,10 +280,11 @@ test("operation's persisted candidate verifier remains the acceptance gate for d
     baseConfig: { workspace: root, endpoint: resource.endpoint, model: resource.model, authoritativeVerifierCommand: failingCheck } as HarnessConfig,
     createAgent: (config) => {
       childConfig = config;
-      if (config.operationVerificationOwned && config.workspace) {
-        fs.writeFileSync(path.join(config.workspace, "README.md"), "unverified requested change\n");
-      }
-      return fakeAgent(completedTurn("VERIFICATION_DEFERRED_TO_OPERATION")) as any;
+      return fakeAgent(completedTurn("VERIFICATION_DEFERRED_TO_OPERATION"), config, () => {
+        if (config.operationVerificationOwned && config.workspace) {
+          fs.writeFileSync(path.join(config.workspace, "README.md"), "unverified requested change\n");
+        }
+      }) as any;
     },
   });
   const runner = new OperationRunner(state, {
@@ -260,5 +305,5 @@ test("operation's persisted candidate verifier remains the acceptance gate for d
   assert.equal(result.status, "BLOCKED", "the parent must block after its required typed check fails");
   assert.equal(reviewerDispatches, 0, "reviewers must not run on a candidate that failed the required check");
   assert.equal(result.integrations?.length ?? 0, 0, "a failed required check must prevent integration");
-  assert.equal(result.qualityChanges[0]?.checkRuns.at(-1)?.outcome, "FAILED");
+  assert.equal(result.qualityChanges[0]?.checkRuns.at(-1)?.outcome, "FAILED", JSON.stringify(result.qualityChanges));
 });

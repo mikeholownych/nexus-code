@@ -1651,6 +1651,16 @@ export function buildTurnResultImpl(this: any, input: {
     if (this.turnRemovedObservations.size > 0) return contextEvidenceLost();
     return deepFreezeTurn(assertTurnResultInvariants({ ...base, unverifiedChangesPending: false, execution: "COMPLETED", outcome: "NOT_REQUIRED" }));
   }
+  // There is no candidate to hand to the operation verifier. Preserve the ordinary no-op path so the operation
+  // runner can reject prose-only implementer completion instead of misreporting it as an unverified change.
+  if (this.config.operationVerificationOwned && !this.hasPendingModifications && this.completionSummary) {
+    return deepFreezeTurn(assertTurnResultInvariants({
+      ...base,
+      execution: "COMPLETED",
+      outcome: "NOT_REQUIRED",
+      unverifiedChangesPending: false,
+    }));
+  }
   // Isolated operation units report work before the parent runs trusted typed checks against the frozen candidate.
   // Keep this explicitly UNVERIFIED; the operation runner may accept it only as pending work and must pass its gate.
   if (this.config.operationVerificationOwned && this.hasPendingModifications && this.completionSummary) {
