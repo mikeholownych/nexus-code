@@ -409,8 +409,10 @@ test("a secret inside a longer match is redacted at its other occurrences too", 
 
 /**
  * Replacement is one pass over the text, not one pass per distinct secret: 20k distinct keys in about 1 MB. Timed
- * against 2.5k keys in the same process, so a slow host does not matter: 8 times the keys is about 12 times the time
- * when linear, and about 120 times with one replaceAll per key (the quadratic version took about 20 s).
+ * against 2.5k keys in the same process. Alternating paired samples and taking the median ratio limits sensitivity to
+ * one slow run; failure output retains each pair so a runner outlier can be distinguished from consistently poor
+ * scaling. Eight times the keys is about 12 times the time when linear, and about 120 times with one replaceAll per key
+ * (the quadratic version took about 20 s).
  */
 test("many distinct secrets are redacted in linear time", () => {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -422,19 +424,26 @@ test("many distinct secrets are redacted in linear time", () => {
   const keys = Array.from({ length: 20_000 }, () => `sk-${Array.from({ length: 44 }, () => alphabet[next()]).join("")}`);
   const boundary = new InformationFlowBoundary();
   let output = "";
-  const fastest = (count: number, runs: number): number => {
-    const text = keys.slice(0, count).join(" ");
-    let best = Infinity;
-    for (let run = 0; run < runs; run++) {
-      const started = performance.now();
-      output = boundary.redactForTelemetry(text);
-      best = Math.min(best, performance.now() - started);
-    }
-    return best;
+  const fewText = keys.slice(0, 2_500).join(" ");
+  const manyText = keys.join(" ");
+  const elapsed = (text: string): number => {
+    const started = performance.now();
+    output = boundary.redactForTelemetry(text);
+    return performance.now() - started;
   };
-  const few = fastest(2_500, 3);
-  const many = fastest(20_000, 2);
-  assert.ok(many / few < 32, `${Math.round(few)} ms for 2.5k keys, ${Math.round(many)} ms for 20k keys`);
+  const samples: Array<{ fewMs: number; manyMs: number }> = [];
+  for (let sample = 0; sample < 3; sample++) {
+    const smallFirst = sample % 2 === 0;
+    const first = elapsed(smallFirst ? fewText : manyText);
+    const second = elapsed(smallFirst ? manyText : fewText);
+    samples.push(smallFirst ? { fewMs: first, manyMs: second } : { fewMs: second, manyMs: first });
+  }
+  const ratios = samples.map(({ fewMs, manyMs }) => manyMs / fewMs).sort((a, b) => a - b);
+  const medianRatio = ratios[Math.floor(ratios.length / 2)]!;
+  assert.ok(
+    medianRatio < 32,
+    `median paired 20k/2.5k ratio ${medianRatio.toFixed(1)} must be <32; samples (fewMs,manyMs): ${JSON.stringify(samples)}`,
+  );
   assert.ok(!keys.some((key) => output.includes(key.slice(3, 15))), "every key is redacted");
 });
 
