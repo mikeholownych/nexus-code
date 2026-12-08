@@ -66,3 +66,7 @@ Run 6 used the original unit prompt. Run 7 added one sentence requiring the unit
 - No cloud fallback (`NEXUS_ALLOW_CLOUD=0`); isolated HOME/state; credentials never printed.
 - Task criteria are retained in `cli/src/ceri/representative_suite.ts` (`executeLiveLocalEng06Task`), so a retry is digest-bindable, unlike the V132-05 operation.
 - A retry is a new run; do not overwrite run 6.
+
+## Subsequent versioned v1.1.0 run (2026-12-08)
+
+The preceding “no further live run” statement is scoped to the v1.0.0 series summarized above. A separately versioned v1.1.0 live attempt was later executed and is recorded at [`CERI-ENG-LOCAL-06-V1.1.0-LIVE-20261208/README.md`](CERI-ENG-LOCAL-06-V1.1.0-LIVE-20261208/README.md). It produced a candidate with a passing task-bound verifier and three submitted reviews, but an undispositioned low-severity `ai_slop` finding correctly left the operation blocked with zero integrations. It is `FAILED_WITH_EVIDENCE`, not a pass, and does not rewrite any v1.0.0 outcome. The v1.1.0 report also documents that its original generated summary contains inaccurate diagnostic fields from before the evaluator correction in PR #1240; those original artifacts remain unchanged.
