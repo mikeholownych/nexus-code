@@ -4,14 +4,14 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BatchOrchestrator, batchStatus, parseBatchWords, readBatchSpecFile } from "../src/batch.js";
 import { routeSlash } from "../src/slash/router.js";
 import { findSlash } from "../src/slash/catalog.js";
 import { replReadOnlyAllowed } from "../src/repl.js";
 import { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission } from "../src/core/inference_admission.js";
-import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
+import { OperationExistsError, OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import { STALE_PAUSE_PREFIX } from "../src/core/driver_identity.js";
 import { newOperation } from "../src/core/operation.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
@@ -423,6 +423,45 @@ test("a batch with completed and blocked required work is partial, never complet
       policy: { maxWaitMs: 1000, unknownResumeBudget: 0, maxRunsPerUnit: 1, minWaitMs: 1 },
     } as any;
     assert.equal(batchStatus(operation), "PARTIAL");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("isolated batch run does not leave an orphaned integration worktree when driveOperation admission fails", async () => {
+  const fixture = workspaceFixture();
+  try {
+    execFileSync("git", ["init", "--quiet"], { cwd: fixture.workspace });
+    execFileSync("git", ["-c", "user.name=Batch Test", "-c", "user.email=batch@example.invalid", "commit", "--allow-empty", "--quiet", "-m", "base"], { cwd: fixture.workspace });
+    fixture.config.authoritativeVerifierCommand = "true";
+
+    // Pre-create an operation with the same id so driveOperation refuses admission under lock.
+    const existing = newOperation("batch-dup-isolated", "Already exists", [{ id: "one", prompt: "done" }], [resource], Date.now());
+    fixture.store.save(existing);
+
+    const executor: WorkUnitExecutor = {
+      async run() {
+        throw new Error("executor must not run when admission fails");
+      },
+    };
+    const runner = new BatchOrchestrator(fixture.config, { store: fixture.store, executor, resources: [resource] });
+    await assert.rejects(
+      () => runner.run({
+        id: "batch-dup-isolated",
+        objective: "Should fail admission before creating integration worktree",
+        git: { isolate: true },
+        units: [{ id: "one", prompt: "Implement change", acceptanceCriteria: ["Change is verified."] }],
+      }),
+      OperationExistsError,
+    );
+
+    assert.equal(
+      fs.existsSync(path.join(fixture.workspace, ".nexus", "worktrees", "batch-dup-isolated")),
+      false,
+      "no integration worktree should be created when driveOperation admission fails",
+    );
+    const branches = execFileSync("git", ["branch", "--list", "nexus/batch-dup-isolated/*"], { cwd: fixture.workspace, encoding: "utf8" }).trim();
+    assert.equal(branches, "", "no integration branch should be created when driveOperation admission fails");
   } finally {
     fixture.cleanup();
   }
