@@ -379,6 +379,86 @@ test("a goal survives process death after atomic admission and resumes with its 
   assert.equal(final.policy.maxInferenceCalls, 1);
 });
 
+test("a durably paused goal stays paused after process death and is not auto-resumed", { timeout: 45_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-pause-restart-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const id = "goal-pause-restart";
+  const objective = "Remain paused after a process restart";
+  const config = { endpoint: "http://127.0.0.1:1/v1", model: "unused", maxSteps: 1, temperature: 0, workspace, shell: "bash" };
+  const store = new OperationStore(workspace, path.join(stateDir, "tasks"), home);
+  const operation = new TeamOrchestrator(config, { id, independentReview: true, resources: [] }).plan("full", objective);
+  operation.status = "RUNNING";
+  const boot = currentBootId();
+  if (boot) operation.activeBootId = boot;
+  operation.activePid = 99999999;
+  operation.activeHost = os.hostname();
+  store.save(operation);
+  const task = store.manager.loadTaskState(id, workspace);
+  task.objective = createLedger(objective);
+  store.manager.saveTaskState(task);
+
+  const command = path.join(root, "goal-command.mjs");
+  fs.writeFileSync(command, `
+    import { GoalOrchestrator } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/goal.js")).href)};
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const config = JSON.parse(process.env.TEST_GOAL_CONFIG);
+    const store = new OperationStore(config.workspace, process.env.NEXUS_STATE_DIR + "/tasks", process.env.HOME);
+    const calls = process.env.TEST_EXECUTOR_CALLS;
+    const executor = { async run() { await import("node:fs").then(({ appendFileSync }) => appendFileSync(calls, "called\\n")); return { kind: "completed", summary: "unexpected execution", outcome: "COMPLETED" }; } };
+    const goals = new GoalOrchestrator(config, { store, executor, resources: [] });
+    if (process.env.TEST_GOAL_ACTION === "pause") await goals.pause(${JSON.stringify(id)});
+    else process.stdout.write(JSON.stringify(goals.list().map((goal) => ({ id: goal.id, status: goal.status, pauseReason: goal.operation.pauseReason }))));
+  `);
+  const crashPreload = path.join(root, "crash-after-pause-save.mjs");
+  fs.writeFileSync(crashPreload, `
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const save = OperationStore.prototype.save;
+    let crashed = false;
+    OperationStore.prototype.save = function(state, ...args) {
+      const result = save.call(this, state, ...args);
+      if (!crashed && state.id === ${JSON.stringify(id)} && state.status === "PAUSED" && state.pauseReason?.includes("no longer running")) {
+        crashed = true;
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+  `);
+  const run = async (action: "pause" | "list", preload?: string) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(process.execPath, ["--import", "tsx", ...(preload ? ["--import", preload] : []), command], {
+      cwd: cliDir,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NEXUS_STATE_DIR: stateDir,
+        TEST_GOAL_CONFIG: JSON.stringify(config), TEST_GOAL_ACTION: action, TEST_EXECUTOR_CALLS: path.join(root, "executor-calls") },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    return await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`goal process exceeded 30 seconds\\nstdout:\\n${stdout}\\nstderr:\\n${stderr}`)); }, 30_000);
+      child.once("error", (error) => { clearTimeout(timer); reject(error); });
+      child.once("close", (code, signal) => { clearTimeout(timer); resolve({ code, signal, stdout, stderr }); });
+    });
+  };
+
+  const interrupted = await run("pause", crashPreload);
+  assert.equal(interrupted.signal, "SIGKILL", `operator pause must be durable before the injected crash\\nstdout:\\n${interrupted.stdout}\\nstderr:\\n${interrupted.stderr}`);
+  const persisted = store.load(id);
+  assert.equal(persisted.status, "PAUSED");
+  assert.match(persisted.pauseReason ?? "", /no longer running/);
+
+  const restarted = await run("list");
+  assert.equal(restarted.signal, null, `listing after restart should settle normally\\nstdout:\\n${restarted.stdout}\\nstderr:\\n${restarted.stderr}`);
+  assert.deepEqual(JSON.parse(restarted.stdout), [{ id, status: "PAUSED", pauseReason: persisted.pauseReason }]);
+  assert.equal(fs.existsSync(path.join(root, "executor-calls")), false, "a read-only restart/list does not dispatch work or auto-resume the goal");
+});
+
 test("a goal completes only with a closed requirement ledger, passing verifier and independent ACCEPT receipt", () => {
   const f = fixture();
   try {
