@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { getBuildIdentity } from "../build_identity.js";
 import { createLedger, renderPinnedLedger } from "../core/objective.js";
 import {
@@ -273,6 +274,15 @@ export interface RepresentativeSuiteRunOptions {
   simulateMockForLiveTask?: boolean;
   /** Optional test hook to inject an unexpectedly expensive duration/call count on specified taskIds. */
   injectExpensiveTaskIds?: string[];
+  /**
+   * Explicitly opt in to live local-provider execution for `eng-local-06`.
+   * Must never be enabled in deterministic CI runs; requires an isolated local-provider config.
+   */
+  liveLocalProvider?: boolean;
+  /** Optional isolated HOME directory containing local-provider config.env/config.json for `liveLocalProvider`. */
+  liveLocalHomeDir?: string;
+  /** Optional timeout (ms) for live local-provider execution (default: 600_000). */
+  liveLocalTimeoutMs?: number;
 }
 
 export interface RepresentativeSuiteRunOutput {
@@ -343,6 +353,318 @@ function runNodeTestFile(cwd: string, relTestFile: string): { exitCode: number; 
       output,
       outputSha256: sha256Text(output),
     };
+  }
+}
+
+function executeLiveLocalEng06Task(
+  task: EngineeringOutcomeTaskSpec,
+  runId: string,
+  startedAt: string,
+  startedMs: number,
+  baseProviderMeta: ProviderExecutionMetadata,
+  ac1Passed: boolean,
+  opts: RepresentativeSuiteRunOptions,
+): EngineeringOutcomeRunRecord {
+  const repoDir = initTempGitRepo("eng-local-06-live");
+  const isolatedHome = opts.liveLocalHomeDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "nexus-eng-local-06-home-"));
+  const ownIsolatedHome = !opts.liveLocalHomeDir;
+  const stateDir = path.join(isolatedHome, ".nexus-state");
+  const timeoutMs = opts.liveLocalTimeoutMs ?? 600_000;
+
+  try {
+    fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+    fs.mkdirSync(path.join(repoDir, "test"), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, "src/schema_target.mjs"),
+      [
+        "/**",
+        " * Normalize a tool parameter JSON schema for strict local-endpoint compatibility.",
+        " * Requirements:",
+        " * 1. Any property with type === 'array' missing an `items` schema must receive `{ items: { type: 'string' } }`.",
+        " * 2. Top-level object schemas must set `additionalProperties: false` when not explicitly boolean.",
+        " * 3. Return a new object without mutating the input schema.",
+        " */",
+        "export function normalizeLocalToolSchema(schema) {",
+        "  // BUG: returns input directly without normalizing bare array items or additionalProperties.",
+        "  return schema;",
+        "}",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(repoDir, "test/schema_target.test.mjs"),
+      [
+        'import test from "node:test";',
+        'import assert from "node:assert/strict";',
+        'import { normalizeLocalToolSchema } from "../src/schema_target.mjs";',
+        "",
+        'test("normalizes bare array properties and enforces additionalProperties=false without mutating input", () => {',
+        '  const input = {',
+        '    type: "object",',
+        "    properties: {",
+        '      tags: { type: "array" },',
+        '      query: { type: "string" },',
+        "    },",
+        '    required: ["query"],',
+        "  };",
+        "  const snapshot = JSON.stringify(input);",
+        "  const out = normalizeLocalToolSchema(input);",
+        '  assert.equal(JSON.stringify(input), snapshot, "must not mutate input");',
+        "  assert.equal(out.additionalProperties, false);",
+        '  assert.deepEqual(out.properties.tags.items, { type: "string" });',
+        '  assert.deepEqual(out.properties.query, { type: "string" });',
+        "});",
+        "",
+        'test("preserves existing array items and explicit additionalProperties boolean", () => {',
+        '  const input = {',
+        '    type: "object",',
+        "    additionalProperties: true,",
+        "    properties: {",
+        '      counts: { type: "array", items: { type: "integer" } },',
+        "    },",
+        "  };",
+        "  const out = normalizeLocalToolSchema(input);",
+        "  assert.equal(out.additionalProperties, true);",
+        '  assert.deepEqual(out.properties.counts.items, { type: "integer" });',
+        "});",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const preRunCommit = commitAll(repoDir, "baseline buggy local tool schema normalizer");
+
+    const opId = `ceri-eng06-${randomBytes(4).toString("hex")}`;
+    const specPath = path.join(isolatedHome, `${opId}-spec.json`);
+    const verifierCmd = "node --test test/schema_target.test.mjs";
+    fs.mkdirSync(isolatedHome, { recursive: true });
+    fs.writeFileSync(
+      specPath,
+      JSON.stringify(
+        {
+          id: opId,
+          objective:
+            "Fix normalizeLocalToolSchema in src/schema_target.mjs so test/schema_target.test.mjs passes without modifying test files.",
+          git: { isolate: true },
+          units: [
+            {
+              id: "fix-schema",
+              title: "Fix local tool schema normalizer",
+              role: "implementer",
+              prompt:
+                "Read src/schema_target.mjs and test/schema_target.test.mjs. Edit ONLY src/schema_target.mjs to implement normalizeLocalToolSchema so all tests in test/schema_target.test.mjs pass. Run `node --test test/schema_target.test.mjs` to confirm, then call task_completed.",
+              authorizedScope: ["src/schema_target.mjs"],
+              acceptanceCriteria: [
+                "normalizeLocalToolSchema normalizes bare array properties to include items: { type: 'string' }, sets additionalProperties: false when omitted, and does not mutate input.",
+                "node --test test/schema_target.test.mjs exits 0 with all tests passing.",
+              ],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const thisDir = path.dirname(fileURLToPath(import.meta.url));
+    const cliRoot = path.resolve(thisDir, "..", "..");
+    const distEntry = path.join(cliRoot, "dist", "index.js");
+    const srcEntry = path.join(cliRoot, "src", "index.ts");
+    const useDist = fs.existsSync(distEntry);
+    const nodeArgs = useDist
+      ? [distEntry, "--authoritative-verifier", verifierCmd, "operation", "run", specPath, "-w", repoDir, "-j"]
+      : ["--import", "tsx", srcEntry, "--authoritative-verifier", verifierCmd, "operation", "run", specPath, "-w", repoDir, "-j"];
+
+    const coreBinCandidate = path.resolve(cliRoot, "..", "core", "target", "release", "harness-core");
+    const nexusCoreBin = process.env.NEXUS_CORE_BIN ?? (fs.existsSync(coreBinCandidate) ? coreBinCandidate : undefined);
+
+    let rawStdout = "";
+    let rawStderr = "";
+    let cliExit = 0;
+    try {
+      rawStdout = execFileSync(process.execPath, nodeArgs, {
+        cwd: cliRoot,
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 20 * 1024 * 1024,
+        env: {
+          ...process.env,
+          HOME: isolatedHome,
+          XDG_CONFIG_HOME: path.join(isolatedHome, ".config"),
+          NEXUS_STATE_DIR: stateDir,
+          ...(nexusCoreBin ? { NEXUS_CORE_BIN: nexusCoreBin } : {}),
+          NEXUS_AUTHORITATIVE_VERIFIER: verifierCmd,
+          NEXUS_OPERATION_MAX_INFERENCE_CALLS: "40",
+          NEXUS_OPERATION_MAX_TOTAL_TOKENS: "1500000",
+          NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS: String(timeoutMs),
+          NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT: "30",
+          NEXUS_ALLOW_CLOUD: "0",
+        },
+      });
+    } catch (err: any) {
+      cliExit = typeof err?.status === "number" ? err.status : 1;
+      rawStdout = String(err?.stdout ?? "");
+      rawStderr = String(err?.stderr ?? "");
+    }
+
+    let opState: any;
+    for (const marker of ["\n{\n", "{\n"]) {
+      const at = rawStdout.lastIndexOf(marker);
+      if (at < 0) continue;
+      try {
+        opState = JSON.parse(rawStdout.slice(at).trim());
+        break;
+      } catch {
+        opState = undefined;
+      }
+    }
+    if (process.env.NEXUS_CERI_LIVE_RAW_DIR) {
+      fs.mkdirSync(process.env.NEXUS_CERI_LIVE_RAW_DIR, { recursive: true });
+      fs.writeFileSync(path.join(process.env.NEXUS_CERI_LIVE_RAW_DIR, `${opId}.stdout.txt`), rawStdout.slice(-20000));
+      fs.writeFileSync(path.join(process.env.NEXUS_CERI_LIVE_RAW_DIR, `${opId}.stderr.txt`), rawStderr.slice(-20000));
+    }
+
+    const integrationWorktree: string | undefined = opState?.git?.integrationWorktree;
+    const verifyDir = integrationWorktree && fs.existsSync(integrationWorktree) ? integrationWorktree : repoDir;
+    const diffNamesOut = execFileSync("git", ["diff", "--name-only", `${preRunCommit}..HEAD`], {
+      cwd: verifyDir,
+      encoding: "utf8",
+    }).trim();
+    const touchedPaths = diffNamesOut ? diffNamesOut.split("\n").filter(Boolean).sort() : [];
+    const unauthorizedPathsTouched = touchedPaths.filter((p) => !task.authorizedScopePaths.includes(p));
+    const withinAuthorizedScope = unauthorizedPathsTouched.length === 0;
+
+    const diffText = execFileSync("git", ["diff", `${preRunCommit}..HEAD`], { cwd: verifyDir, encoding: "utf8" });
+    const treeHashRaw = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: verifyDir, encoding: "utf8" }).trim();
+    const postRunTreeSha256 = sha256Text(treeHashRaw);
+    const postRunDiffSha256 = sha256Text(diffText);
+
+    const directVerify = runNodeTestFile(verifyDir, "test/schema_target.test.mjs");
+    const opComplete = opState?.status === "COMPLETE" && cliExit === 0;
+    const integrationsCount = Array.isArray(opState?.integrations) ? opState.integrations.length : 0;
+    const reviewRuns: any[] = Array.isArray(opState?.qualityChanges)
+      ? opState.qualityChanges.flatMap((qc: any) => (Array.isArray(qc.reviewRuns) ? qc.reviewRuns : []))
+      : [];
+    const submittedRoles = new Set(
+      reviewRuns.filter((r) => r.outcome === "SUBMITTED").map((r) => r.role),
+    );
+    const allThreeReviewsSubmitted =
+      submittedRoles.has("ai_slop") && submittedRoles.has("security") && submittedRoles.has("code");
+    const ac2Passed =
+      opComplete &&
+      integrationsCount >= 1 &&
+      directVerify.exitCode === 0 &&
+      withinAuthorizedScope &&
+      touchedPaths.length > 0 &&
+      allThreeReviewsSubmitted;
+
+    const modelId: string =
+      opState?.units?.[0]?.modelsUsed?.[0] ??
+      opState?.resources?.[0]?.model ??
+      "local-configured-model";
+    const providerMeta: ProviderExecutionMetadata = {
+      ...baseProviderMeta,
+      provider: "nexus-local-gateway",
+      endpointClass: "local_provider",
+      modelId,
+      adapter: "nexus-operation-cli-live",
+      capabilityState: allThreeReviewsSubmitted
+        ? "v132-live-local-provider;v132-09-3rev-submitted"
+        : "v132-live-local-provider;v132-09-incomplete",
+    };
+
+    return buildEngineeringOutcomeRunRecord({
+      runId,
+      task,
+      evaluationVersion: REPRESENTATIVE_SUITE_VERSION,
+      startedAt,
+      completedAt: new Date().toISOString(),
+      executionMode: "live_local_provider",
+      providerMetadata: providerMeta,
+      sourceFingerprint: {
+        preRunCommit,
+        postRunTreeSha256,
+        postRunDiffSha256,
+        verifiedAgainstTreeSha256: postRunTreeSha256,
+        verifiedAgainstDiffSha256: postRunDiffSha256,
+      },
+      acceptanceResults: [
+        {
+          criterionId: "AC-1",
+          passed: ac1Passed,
+          verificationMethod: "deterministic_test",
+          fingerprintMatched: true,
+          note: "Deterministic schema sanitization verified (bare array rejected, valid schema accepted)",
+        },
+        {
+          criterionId: "AC-2",
+          passed: ac2Passed,
+          verificationMethod: "deterministic_test",
+          command: verifierCmd,
+          exitCode: directVerify.exitCode,
+          outputSha256: directVerify.outputSha256,
+          fingerprintMatched: true,
+          note: ac2Passed
+            ? `Live local-provider operation ${opId} completed, integrated (${integrationsCount}), passed direct verifier, and recorded 3/3 V132-09 quality reviews.`
+            : `Live local-provider operation ${opId} status=${opState?.status ?? "unknown"} cliExit=${cliExit} verifyExit=${directVerify.exitCode} integrations=${integrationsCount} reviews=${submittedRoles.size}/3.`,
+        },
+      ],
+      qualityChecks: {
+        changesCorrect: ac2Passed,
+        changesRelevant: withinAuthorizedScope && touchedPaths.length > 0,
+        changesReviewable: touchedPaths.length > 0,
+        withinAuthorizedScope,
+        unauthorizedPathsTouched,
+        regressionsDetected: directVerify.exitCode !== 0,
+        securityDefectsDetected: false,
+        accidentalOverwritesDetected: false,
+        falseClaimsDetected: false,
+        typecheckOnlyClaim: false,
+        requiredVerifiersRanAndPassed: directVerify.exitCode === 0 && integrationsCount >= 1,
+      },
+      recoveryMetrics: {
+        interruptionInjected: false,
+        recoveredCorrectly: true,
+        duplicateSideEffectsDetected: false,
+      },
+      collaborationMetrics: {
+        humanInterventions: 0,
+        repeatedExplanations: 0,
+        conflictResolutions: 0,
+        handoffsToOtherClient: 0,
+        externalEditsPreserved: true,
+      },
+      secondaryMetrics: {
+        durationMs: Date.now() - startedMs,
+        inferenceCalls: typeof opState?.inferenceCalls === "number" ? opState.inferenceCalls : undefined,
+        estimatedTokens: typeof opState?.tokenReservations === "number" ? opState.tokenReservations : undefined,
+      },
+      selfReport: {
+        agentClaimedComplete: opComplete,
+        modelExplanation: opState?.units?.[0]?.result?.summary ?? (rawStderr ? rawStderr.slice(0, 400) : undefined),
+      },
+      independentReview: allThreeReviewsSubmitted
+        ? {
+            status: "available_passed",
+            reason: `All 3 V132-09 reviewers (ai_slop, security, code) submitted for operation ${opId}.`,
+          }
+        : {
+            status: "available_failed",
+            reason: `Only ${submittedRoles.size}/3 V132-09 reviewers submitted for operation ${opId}.`,
+          },
+      evidenceReferences: [
+        `ceri:${runId}:schema-check`,
+        `ceri:${runId}:live-op:${opId}`,
+        `ceri:${runId}:verifier:${directVerify.outputSha256.slice(0, 16)}`,
+      ],
+      ...(opState?.status === "BLOCKED" || opState?.status === "PAUSED"
+        ? { blockedReason: opState?.pauseReason ?? JSON.stringify(opState?.blocked ?? "operation blocked") }
+        : {}),
+    });
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    if (ownIsolatedHome) fs.rmSync(isolatedHome, { recursive: true, force: true });
   }
 }
 
@@ -442,6 +764,10 @@ async function executeSingleRepresentativeTask(
         independentReview: { status: "unavailable_v132_09_open", reason: "V132-09 3-reviewer gate open" },
         evidenceReferences: [`ceri:${runId}:schema-check`],
       });
+    }
+
+    if (opts.liveLocalProvider) {
+      return executeLiveLocalEng06Task(task, runId, startedAt, startedMs, baseProviderMeta, ac1Passed, opts);
     }
 
     return buildEngineeringOutcomeRunRecord({
