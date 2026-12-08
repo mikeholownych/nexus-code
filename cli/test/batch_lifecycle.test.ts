@@ -355,6 +355,98 @@ test("cancelling an active batch preserves its durable cancelled status", async 
   }
 });
 
+test("a batch remains cancelled after process death and resumes only after an explicit command", { timeout: 60_000 }, async () => {
+  const fixture = workspaceFixture();
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-batch-cancel-home-"));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-batch-cancel-state-"));
+  const store = new OperationStore(fixture.workspace, stateDir, home);
+  const id = "batch-cancel-restart";
+  const executorCalls = path.join(fixture.workspace, "executor-calls");
+  const command = path.join(fixture.workspace, "batch-command.mjs");
+  const crashPreload = path.join(fixture.workspace, "crash-after-cancel-save.mjs");
+  const operation = newOperation(id, "Remain cancelled across restart", [{ id: "work", prompt: "work" }], [resource], Date.now());
+  store.save(operation);
+  fs.writeFileSync(command, `
+    import { appendFileSync } from "node:fs";
+    import { BatchOrchestrator } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/batch.js")).href)};
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const config = JSON.parse(process.env.TEST_BATCH_CONFIG);
+    const store = new OperationStore(config.workspace, process.env.TEST_BATCH_STATE, process.env.HOME);
+    const executor = { async run() {
+      appendFileSync(process.env.TEST_EXECUTOR_CALLS, "called\\n");
+      return { kind: "completed", summary: "explicitly resumed", outcome: "NOT_REQUIRED" };
+    } };
+    const batch = new BatchOrchestrator(config, { store, executor, resources: [JSON.parse(process.env.TEST_BATCH_RESOURCE)] });
+    const action = process.env.TEST_BATCH_ACTION;
+    if (action === "cancel") await batch.cancel(${JSON.stringify(id)});
+    else if (action === "resume") await batch.resume(${JSON.stringify(id)});
+    else process.stdout.write(JSON.stringify(batch.list().map((item) => ({ id: item.id, status: item.status }))));
+  `);
+  fs.writeFileSync(crashPreload, `
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const save = OperationStore.prototype.save;
+    let crashed = false;
+    OperationStore.prototype.save = function(state, ...args) {
+      const result = save.call(this, state, ...args);
+      if (!crashed && state.id === ${JSON.stringify(id)} && state.status === "CANCELLED") {
+        crashed = true;
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+  `);
+  const run = async (action: "cancel" | "list" | "resume", preload?: string) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(process.execPath, ["--import", "tsx", ...(preload ? ["--import", preload] : []), command], {
+      cwd: cliDir,
+      env: {
+        ...process.env,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_STATE_DIR: stateDir,
+        TEST_BATCH_CONFIG: JSON.stringify(fixture.config),
+        TEST_BATCH_STATE: stateDir,
+        TEST_BATCH_RESOURCE: JSON.stringify(resource),
+        TEST_BATCH_ACTION: action,
+        TEST_EXECUTOR_CALLS: executorCalls,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    return await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`batch ${action} process exceeded 30 seconds\\nstdout:\\n${stdout}\\nstderr:\\n${stderr}`));
+      }, 30_000);
+      child.once("error", (error) => { clearTimeout(timer); reject(error); });
+      child.once("close", (code, signal) => { clearTimeout(timer); resolve({ code, signal, stdout, stderr }); });
+    });
+  };
+
+  try {
+    const cancelled = await run("cancel", crashPreload);
+    assert.equal(cancelled.signal, "SIGKILL", `the process must stop after the durable cancellation save\\nstdout:\\n${cancelled.stdout}\\nstderr:\\n${cancelled.stderr}`);
+    assert.equal(store.load(id).status, "CANCELLED", "cancellation is persisted before process death");
+
+    const listed = await run("list");
+    assert.equal(listed.signal, null, `listing after restart should settle normally\\nstdout:\\n${listed.stdout}\\nstderr:\\n${listed.stderr}`);
+    assert.deepEqual(JSON.parse(listed.stdout), [{ id, status: "CANCELLED" }]);
+    assert.equal(fs.existsSync(executorCalls), false, "restart and listing must not dispatch the cancelled batch");
+
+    const resumed = await run("resume");
+    assert.equal(resumed.signal, null, `explicit resume should settle normally\\nstdout:\\n${resumed.stdout}\\nstderr:\\n${resumed.stderr}`);
+    assert.equal(resumed.code, 0, `explicit resume should complete the batch\\nstderr:\\n${resumed.stderr}`);
+    assert.equal(store.load(id).status, "COMPLETE");
+    assert.equal(fs.readFileSync(executorCalls, "utf8"), "called\n", "work runs once, only after explicit resume");
+  } finally {
+    fixture.cleanup();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("pause is durable and resume continues the same batch", async () => {
   const fixture = workspaceFixture();
   const executor: WorkUnitExecutor = {
