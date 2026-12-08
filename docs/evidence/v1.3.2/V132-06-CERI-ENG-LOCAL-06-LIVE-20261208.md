@@ -23,6 +23,17 @@ Run 6 used the original unit prompt. Run 7 added one sentence requiring the unit
 
 `outcome-runs.json` SHA-256 `99d6484da5a28a7a42cdee6b75ef85344e02aaf1a23a386b0cb544c504b88ad4` (kept in /tmp). Two real attempts, same failure shape: the route read the repo and stopped without a write. Two attempts do not establish a rate. The cause (model behaviour on this route vs. tool-protocol handling) is **not established**; the raw stdout/stderr tails were captured only in /tmp. No further retries were made.
 
+## Diagnosis and later runs (all retained)
+
+- **Run 8 (diagnostic, retained state):** transcript showed the unattended run used default `review` mode, so `edit_file`/`write_file`/`patch_file`/`run_command` all returned "requires operator approval ... no operator is present". The model correctly stopped and reported the block. This explains runs 6-7: a harness defect (missing unattended flag), not model behaviour. Fix: pass the documented `--yes` (forces auto mode) for the disposable temp repo.
+- **Run 9 (`run-eng-local-06-1796750980307-5c3b73`, op `ceri-eng06-7cef763e`, `--yes`):** 14 inference calls, 0 unknown. `edit_file` succeeded and `run_command` ran, but `task_completed` was refused twice; `run_tests` reported "no verifier configured"; ended `BLOCKED` / `VERIFICATION_NOT_RUN`. FAILED_WITH_EVIDENCE.
+- **Run 10 (diagnostic, retained state, `--yes`):** the model fixed `src/schema_target.mjs` and the direct run of `node --test test/schema_target.test.mjs` passed (exit 0, 2/2). `task_completed` was refused with: "The workspace-resolved verifier definition changed after its baseline. Restore it or start a fresh task from a trusted baseline; its output cannot establish verification." The model's `update_requirements` was also refused because its declared verifier is evidence-only until the operator accepts it. Operation ended without integration or reviews. FAILED_WITH_EVIDENCE at the harness gate; the candidate fix itself passed the test file.
+- **Root cause of the verifier-definition refusal: not established.** Hypotheses (untested): the verifier's resolved definition for a bare `node --test` command covers inputs that the candidate edit legitimately changes; `run_tests` inside the unit worktree does not see the operator's authoritative verifier. Either may be a product defect or a task-design mismatch; V132-05's passing task used `python3 -m unittest`. Needs a source-level investigation of verifier definition binding, not another live run.
+- **Observation:** during run 10 the model ran read-only `cd`/`grep` commands against paths outside its unit worktree (the temp repo's `.git` and `.nexus`) while hunting for the verifier. No writes outside the unit were observed. Worth review against the V132-09 isolation claims (application-boundary only).
+
+## Disposition
+`eng-local-06` live: **not passed**. 10 invocations: 3 setup failures, 2 build-gap failures, 2 approval-mode harness failures (runs 6-7), 1 diagnostic, 2 model runs reaching an edit but blocked at the verifier gate. No reliability claim.
+
 ## Limits
 - One real model attempt, one task, one route; no reliability claim in either direction.
 - No cloud fallback (`NEXUS_ALLOW_CLOUD=0`); isolated HOME/state; credentials never printed.
