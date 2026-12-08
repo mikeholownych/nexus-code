@@ -137,15 +137,24 @@ export async function readEventStream(
   body: ReadableStream<Uint8Array>,
   onEvent: (name: string | undefined, data: string) => void,
   onChunk?: () => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new EventStreamDecoder();
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
+  };
   try {
     while (true) {
+      throwIfAborted();
       const { done, value } = await reader.read();
       if (done) break;
+      throwIfAborted();
       onChunk?.();
       for (const f of decoder.push(value)) {
+        throwIfAborted();
         const h = f.headers;
         const kind = h[":message-type"];
         const name =
@@ -157,6 +166,7 @@ export async function readEventStream(
         onEvent(name, name?.startsWith("error:") ? JSON.stringify({ message: String(h[":error-message"] ?? text) }) : text);
       }
     }
+    throwIfAborted();
     if (decoder.pending) throw bad("stream ended inside a frame");
   } catch (err) {
     try { await reader.cancel(); } catch {}

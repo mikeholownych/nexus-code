@@ -70,13 +70,20 @@ export async function readSse(
   body: ReadableStream<Uint8Array>,
   onEvent: (name: string | undefined, data: string) => void,
   onChunk?: () => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let name: string | undefined;
   let data: string[] = [];
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
+  };
   const dispatch = () => {
+    throwIfAborted();
     if (data.length) {
       const joined = data.join("\n");
       if (joined.trim() !== "[DONE]") onEvent(name, joined);
@@ -97,14 +104,20 @@ export async function readSse(
   };
   try {
     while (true) {
+      throwIfAborted();
       const { done, value } = await reader.read();
       if (done) break;
+      throwIfAborted();
       onChunk?.();
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
-      for (const l of lines) line(l);
+      for (const l of lines) {
+        throwIfAborted();
+        line(l);
+      }
     }
+    throwIfAborted();
     buffer += decoder.decode();
     if (buffer) line(buffer);
     dispatch();

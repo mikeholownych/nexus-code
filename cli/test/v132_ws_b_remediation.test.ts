@@ -293,3 +293,134 @@ test("WS-B #10: SessionDiffTracker.revertFile rejects symlinked parent when targ
   assert.equal(result.code, "WORKSPACE_CONFINEMENT");
   assert.equal(fs.existsSync(path.join(outside, "file.txt")), false);
 });
+
+test("WS-B audit #1a: ValidationCommandManager.cancelCheck does not send SIGKILL when process exits cleanly during grace period", { timeout: 20_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wsb-val-clean-cancel-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ws = path.join(root, "ws");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(ws, { recursive: true });
+
+  const mgr = new ValidationCommandManager({ stateDir });
+  const started = await mgr.startCheck({
+    taskId: "t-cancel-clean",
+    workspace: ws,
+    command: "sleep 30",
+    authorize: async () => ({ allowed: true }),
+    waitMs: 0,
+  });
+  assert.equal(started.record.outcome, "running");
+
+  const signals: Array<{ pid: number; sig: string | number | undefined }> = [];
+  const origKill = process.kill.bind(process);
+  (process as any).kill = (pid: number, sig?: string | number) => {
+    signals.push({ pid, sig });
+    return origKill(pid, sig as any);
+  };
+  try {
+    const cancelled = await mgr.cancelCheck("t-cancel-clean", started.record.checkId, { workspace: ws, graceMs: 2_000 });
+    assert.equal(cancelled.record.outcome, "cancelled");
+  } finally {
+    (process as any).kill = origKill;
+  }
+
+  const sigkills = signals.filter((s) => s.sig === "SIGKILL");
+  assert.deepEqual(sigkills, [], `clean exit during grace period must not send SIGKILL, got ${JSON.stringify(sigkills)}`);
+});
+
+test("WS-B audit #1b: ValidationCommandManager.cancelCheck never signals childPgid <= 1 or a reused child PID", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wsb-val-pgid-guard-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ws = path.join(root, "ws");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(ws, { recursive: true });
+
+  const supervisorPid = 54321;
+  const reusedChildPid = 54322;
+  let supervisorAlive = true;
+  const fakeReader = {
+    bootId: () => "boot-test-1",
+    startTicks: (pid: number) => {
+      if (pid === supervisorPid) return supervisorAlive ? "1000" : undefined;
+      if (pid === reusedChildPid) return "9999"; // reused PID with different startTicks
+      if (pid === 1) return "1";
+      return undefined;
+    },
+  };
+
+  const baseDir = path.join(stateDir, "validation-commands");
+  const mgr = new ValidationCommandManager({ baseDir, identityReader: fakeReader });
+  const writeSyntheticCheck = (taskId: string, checkId: string, childPgid: number, withReusedIdentity = false) => {
+    const checkDir = path.join(baseDir, taskId, checkId);
+    fs.mkdirSync(checkDir, { recursive: true });
+    const logRef = path.join(checkDir, "output.log");
+    const exitReceiptPath = path.join(checkDir, "exit.json");
+    const readyPath = path.join(checkDir, "ready.json");
+    fs.writeFileSync(logRef, "");
+    fs.writeFileSync(readyPath, JSON.stringify({
+      version: 1,
+      checkId,
+      supervisorPid,
+      childPgid,
+      startedAt: new Date().toISOString(),
+    }));
+    const record = {
+      checkId,
+      taskId,
+      command: "sleep 30",
+      cwd: ws,
+      environmentProfile: "test",
+      startedAt: new Date().toISOString(),
+      outcome: "running",
+      required: true,
+      repositoryId: "repo-1",
+      worktreePath: ws,
+      diffFingerprint: "fp-1",
+      stale: false,
+      logRef,
+      exitReceiptPath,
+      attemptNumber: 1,
+      processIdentity: { pid: supervisorPid, startTicks: "1000", bootId: "boot-test-1" },
+      childPgid,
+      ...(withReusedIdentity
+        ? { childProcessIdentity: { pid: childPgid, startTicks: "1001", bootId: "boot-test-1" } }
+        : {}),
+    };
+    fs.writeFileSync(path.join(checkDir, "record.json"), JSON.stringify(record, null, 2));
+  };
+
+  const signals: Array<{ pid: number; sig: string | number | undefined }> = [];
+  const origKill = process.kill.bind(process);
+  (process as any).kill = (pid: number, sig?: string | number) => {
+    signals.push({ pid, sig });
+    if (pid === supervisorPid || pid === -supervisorPid) {
+      supervisorAlive = false;
+    }
+    return true;
+  };
+  try {
+    // 1. childPgid <= 1 must never be signalled
+    supervisorAlive = true;
+    writeSyntheticCheck("t-guard", "chk-pgid-1", 1);
+    await mgr.cancelCheck("t-guard", "chk-pgid-1", { workspace: ws, graceMs: 100 });
+
+    supervisorAlive = true;
+    writeSyntheticCheck("t-guard", "chk-pgid-neg", -1);
+    await mgr.cancelCheck("t-guard", "chk-pgid-neg", { workspace: ws, graceMs: 100 });
+
+    // 2. Reused child PID (mismatched childProcessIdentity) must never be signalled
+    supervisorAlive = true;
+    writeSyntheticCheck("t-guard", "chk-reused", reusedChildPid, true);
+    await mgr.cancelCheck("t-guard", "chk-reused", { workspace: ws, graceMs: 100 });
+  } finally {
+    (process as any).kill = origKill;
+  }
+
+  for (const forbidden of [0, 1, -1, reusedChildPid, -reusedChildPid]) {
+    assert.equal(
+      signals.some((s) => s.pid === forbidden),
+      false,
+      `must never signal pid/pgid ${forbidden}, saw ${JSON.stringify(signals)}`,
+    );
+  }
+});
