@@ -11,7 +11,7 @@
 - Changed path: `scripts/configure-github-community.py` only.
 - The candidate change was submitted as [PR #1224](https://github.com/mikeholownych/nexus-code/pull/1224), then merged into `release/v1.3.2` as `e3d27b7bdf3a09ba63f506727c52277b24600754`.
 - To verify patch identity across the release-branch advance, the binary diff from base `e3e3309` to frozen candidate `b0f0ec9` and the PR diff from base `36e1a77` to head `25b5a4b` both hashed to `bbffbdf14f424cfde9a314b5b9922e5861d1763a150826b8fc9fa5afded28985`; both diffs contain only the changed path above.
-- PR exact-head checks passed, including Node 22 and Node 24 test shards, Linux x86-64, and CodeQL. Post-merge CodeQL passed on `e3d27b7` (run `48044596653`); post-merge CI run `48044596931` is still in progress at the time this record was prepared.
+- PR exact-head checks passed, including Node 22 and Node 24 test shards, Linux x86-64, and CodeQL. Post-merge [CI run 48044596931](https://github.com/mikeholownych/nexus-code/actions/runs/48044596931) and [CodeQL run 48044596653](https://github.com/mikeholownych/nexus-code/actions/runs/48044596653) both passed on exact release merge commit `e3d27b7bdf3a09ba63f506727c52277b24600754`.
 
 ## Live operation result
 
@@ -37,4 +37,4 @@ At `2026-12-08T10:48:39Z`, a read-only deep doctor check used an isolated tempor
 
 - The evidence is one successful task with one specific local route and repository change. It does not establish a completion probability, broad workload coverage, host-loss durability, or support for every local or cloud provider.
 - Historical blocked attempts, including Attempt 16, remain unchanged. This successful operation is a new outcome, not a retroactive reinterpretation of them.
-- The live-provider qualification for this candidate is **PASS**. Overall v1.3.2 release readiness remains a separate gate pending post-merge CI and the remaining release evidence and owner acceptance.
+- The live-provider qualification for this candidate is **PASS**. Overall v1.3.2 release readiness remains a separate gate pending the remaining release evidence and owner acceptance.
