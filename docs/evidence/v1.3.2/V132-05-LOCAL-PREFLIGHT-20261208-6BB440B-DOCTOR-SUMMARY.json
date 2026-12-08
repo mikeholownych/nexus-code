@@ -1,0 +1,60 @@
+{
+  "generatedAt": "2026-12-08T07:25:46.525Z",
+  "buildIdentity": {
+    "version": "1.3.1",
+    "commit": "6bb440b14f5e",
+    "commitTime": "2026-12-08T02:11:55-05:00",
+    "branch": "codex/v132-local-qualification-20261208-exact",
+    "dirty": false,
+    "string": "1.3.1 (6bb440b14f5e, codex/v132-local-qualification-20261208-exact)"
+  },
+  "summary": {
+    "pass": 17,
+    "warn": 3,
+    "fail": 1,
+    "skip": 17
+  },
+  "checks": [
+    {
+      "id": "endpoint.configured",
+      "status": "pass",
+      "explanation": "An inference endpoint is configured.",
+      "evidence": [
+        "https://10.0.8.5:8443/v1"
+      ]
+    },
+    {
+      "id": "endpoint.reachable",
+      "status": "fail",
+      "explanation": "The endpoint did not answer.",
+      "evidence": [
+        "https://10.0.8.5:8443/v1",
+        "fetch failed (cause: ECONNREFUSED: connect ECONNREFUSED 10.0.8.5:8443)"
+      ]
+    },
+    {
+      "id": "endpoint.authenticated",
+      "status": "skip",
+      "explanation": "Skipped: the endpoint was not reachable.",
+      "evidence": []
+    },
+    {
+      "id": "model.available",
+      "status": "skip",
+      "explanation": "Skipped: the endpoint was not reachable.",
+      "evidence": []
+    },
+    {
+      "id": "inference.verified",
+      "status": "skip",
+      "explanation": "Skipped: the endpoint is not reachable and authenticated.",
+      "evidence": []
+    },
+    {
+      "id": "config.custom_ca",
+      "status": "pass",
+      "explanation": "Configured CA bundle exists and contains one valid X.509 certificate.",
+      "evidence": []
+    }
+  ]
+}
