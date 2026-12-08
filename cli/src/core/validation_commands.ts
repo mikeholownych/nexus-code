@@ -383,12 +383,6 @@ export class ValidationCommandManager {
         throw new Error(`Validation command cwd traverses a symlink outside workspace: ${options.cwd}`);
       }
     }
-    // Fail closed if sandbox mode is active: detached host-supervisor execution must never silently bypass --sandbox.
-    if (options.sandbox && options.sandbox !== "none" && options.sandbox !== "off") {
-      throw new Error(
-        `Validation command execution refused: detached validation supervisor does not yet wrap sandbox '${options.sandbox}' (privileges are never expanded).`,
-      );
-    }
     const shell = options.shell || "bash";
     const timeoutSecs = Math.max(1, Math.min(86_400, Math.floor(options.timeoutSecs ?? 300)));
     const required = options.required ?? true;
@@ -453,12 +447,14 @@ export class ValidationCommandManager {
     const validSandboxModes: readonly string[] = ["auto", "bwrap", "docker", "none"];
     const sandboxMode: SandboxMode = options.sandbox === true
       ? "auto"
-      : rawSandboxMode && validSandboxModes.includes(rawSandboxMode)
-        ? rawSandboxMode as SandboxMode
-        : "none";
+      : rawSandboxMode === "off"
+        ? "none"
+        : rawSandboxMode && validSandboxModes.includes(rawSandboxMode)
+          ? rawSandboxMode as SandboxMode
+          : "none";
     const sandboxRequested = sandboxMode !== "none";
     let executionCommand = options.command;
-    let sandboxRefusal: string | undefined = rawSandboxMode && !validSandboxModes.includes(rawSandboxMode)
+    let sandboxRefusal: string | undefined = rawSandboxMode && rawSandboxMode !== "off" && !validSandboxModes.includes(rawSandboxMode)
       ? `Unsupported sandbox mode '${rawSandboxMode}'.`
       : undefined;
     let effectiveSandbox = sandboxRefusal

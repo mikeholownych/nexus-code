@@ -101,7 +101,7 @@ test("WS-B #4: tools.ts concurrency baseline check uses canonical 'batch_read' (
   assert.equal(src.includes('toolName === "batch_read" && Array.isArray(args.paths)'), true, "canonical 'batch_read' must record concurrency baselines");
 });
 
-test("WS-B #5: ValidationCommandManager.startCheck fails closed on active sandbox and symlinked cwd escape", async (t) => {
+test("WS-B #5: ValidationCommandManager.startCheck wraps active sandbox requests and rejects symlinked cwd escape", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wsb-val-sandbox-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const ws = path.join(root, "ws");
@@ -112,20 +112,46 @@ test("WS-B #5: ValidationCommandManager.startCheck fails closed on active sandbo
   fs.symlinkSync(outside, path.join(ws, "escape-link"));
 
   const mgr = new ValidationCommandManager({ stateDir });
-  const allowAll = async () => ({ allowed: true });
+  let authorizationCalls = 0;
+  const allowAll = async () => {
+    authorizationCalls++;
+    return { allowed: true };
+  };
 
-  // Active sandbox must fail closed (never silently run unsandboxed).
-  await assert.rejects(
-    () =>
-      mgr.startCheck({
-        taskId: "t-sandbox",
-        workspace: ws,
-        command: "echo should-not-run",
-        sandbox: "bwrap",
-        authorize: allowAll,
-      }),
-    /privileges are never expanded|sandbox/i,
-  );
+  // Boolean `true` is the public configuration form for `auto`. It must reach the wrapper,
+  // and an unavailable/refused sandbox must not fall back to executing on the host.
+  const marker = path.join(ws, "sandbox-command-ran");
+  const sandboxed = await mgr.startCheck({
+    taskId: "t-sandbox",
+    workspace: ws,
+    command: "printf ran > sandbox-command-ran",
+    sandbox: true,
+    waitMs: 5_000,
+    authorize: allowAll,
+  });
+  assert.notEqual(sandboxed.record.environmentProfile, undefined);
+  assert.match(sandboxed.record.environmentProfile, /sandbox=(auto:denied|bwrap|docker)/);
+  assert.ok(["passed", "failed"].includes(sandboxed.record.outcome), `unexpected outcome: ${sandboxed.record.outcome}`);
+  if (sandboxed.record.outcome === "passed") {
+    assert.equal(fs.readFileSync(marker, "utf8"), "ran");
+    assert.equal(authorizationCalls, 1);
+  } else {
+    assert.equal(fs.existsSync(marker), false, "a denied or failed sandbox must not run the command on the host");
+    if (sandboxed.record.environmentProfile.includes("sandbox=auto:denied")) assert.equal(authorizationCalls, 0);
+  }
+
+  // Preserve the existing explicit `off` alias for an intentionally unsandboxed check.
+  const off = await mgr.startCheck({
+    taskId: "t-sandbox-off",
+    workspace: ws,
+    command: "printf ran > sandbox-off-command-ran",
+    sandbox: "off",
+    waitMs: 5_000,
+    authorize: allowAll,
+  });
+  assert.equal(off.record.outcome, "passed");
+  assert.match(off.record.environmentProfile, /sandbox=none/);
+  assert.equal(fs.readFileSync(path.join(ws, "sandbox-off-command-ran"), "utf8"), "ran");
 
   // Symlinked cwd escaping workspace must be rejected.
   await assert.rejects(
