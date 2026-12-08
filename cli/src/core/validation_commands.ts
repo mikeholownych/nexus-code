@@ -21,6 +21,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildCommandEnvironment } from "../command_env.js";
+import { quoteForShell, wrapSandboxedCommand, type SandboxMode } from "../sandbox.js";
 import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
 import {
   identityOf,
@@ -426,21 +427,53 @@ export class ValidationCommandManager {
     const cfgPath = path.join(dir, "launch-config.json");
     const startedAt = this.now().toISOString();
 
-    const envProfile = buildEnvironmentProfile({
+    const rawSandboxMode = typeof options.sandbox === "string" ? options.sandbox.trim().toLowerCase() : undefined;
+    const validSandboxModes: readonly string[] = ["auto", "bwrap", "docker", "none"];
+    const sandboxMode: SandboxMode = options.sandbox === true
+      ? "auto"
+      : rawSandboxMode && validSandboxModes.includes(rawSandboxMode)
+        ? rawSandboxMode as SandboxMode
+        : "none";
+    const sandboxRequested = sandboxMode !== "none";
+    let executionCommand = options.command;
+    let sandboxRefusal: string | undefined = rawSandboxMode && !validSandboxModes.includes(rawSandboxMode)
+      ? `Unsupported sandbox mode '${rawSandboxMode}'.`
+      : undefined;
+    let effectiveSandbox = sandboxRefusal
+      ? `${rawSandboxMode}:denied`
+      : sandboxRequested
+        ? sandboxMode
+        : "none";
+    if (sandboxRequested && !sandboxRefusal) {
+      const commandFromCwd = cwd === workspace
+        ? options.command
+        : `cd -- ${quoteForShell(cwd)} && ${options.command}`;
+      const wrapped = wrapSandboxedCommand(commandFromCwd, workspace, { mode: sandboxMode, shell });
+      if (!wrapped.sandboxed) {
+        sandboxRefusal = wrapped.denial?.reason ?? wrapped.warning ?? `Requested ${sandboxMode} sandbox could not be applied.`;
+        effectiveSandbox = `${sandboxMode}:denied`;
+      } else {
+        executionCommand = wrapped.command;
+        effectiveSandbox = wrapped.engine;
+      }
+    }
+    const effectiveEnvironmentProfile = buildEnvironmentProfile({
       shell,
-      sandbox: options.sandbox,
+      sandbox: effectiveSandbox,
       externalFingerprint: fingerprint.externalFingerprint,
     });
 
     // 2. Mandatory ExecutionSpine / Policy / Approval / Read-Only authorization BEFORE spawn.
-    const auth = await options.authorize({
-      command: options.command,
-      cwd,
-      workspace,
-      shell,
-      timeoutSecs,
-      required,
-    });
+    const auth = sandboxRefusal
+      ? { allowed: false, reason: sandboxRefusal }
+      : await options.authorize({
+          command: options.command,
+          cwd,
+          workspace,
+          shell,
+          timeoutSecs,
+          required,
+        });
     if (!auth.allowed) {
       const deniedRecord: ValidationCheckRecord = {
         checkId,
@@ -449,7 +482,7 @@ export class ValidationCommandManager {
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         command: cleanCommand,
         cwd,
-        environmentProfile: envProfile,
+        environmentProfile: effectiveEnvironmentProfile,
         startedAt,
         endedAt: this.now().toISOString(),
         durationMs: 0,
@@ -484,7 +517,7 @@ export class ValidationCommandManager {
       ...(options.sessionId ? { sessionId: options.sessionId } : {}),
       command: cleanCommand,
       cwd,
-      environmentProfile: envProfile,
+      environmentProfile: effectiveEnvironmentProfile,
       startedAt,
       outcome: "starting",
       required,
@@ -509,7 +542,7 @@ export class ValidationCommandManager {
       cfgPath,
       JSON.stringify({
         checkId,
-        command: options.command,
+        command: executionCommand,
         cwd,
         shell,
         timeoutMs: timeoutSecs * 1000,
@@ -534,7 +567,9 @@ export class ValidationCommandManager {
     let readyInfo: SupervisorStartInfo | undefined;
     while (Date.now() < readyDeadline) {
       readyInfo = readJsonIfExists<SupervisorStartInfo>(readyPath);
-      if (readyInfo || fs.existsSync(exitReceiptPath)) break;
+      if (readyInfo?.version === 1 && readyInfo.checkId === checkId && Number.isSafeInteger(readyInfo.childPgid) && readyInfo.childPgid > 1) break;
+      readyInfo = undefined;
+      if (fs.existsSync(exitReceiptPath)) break;
       await sleepMs(20);
     }
 
@@ -543,6 +578,9 @@ export class ValidationCommandManager {
 
     initialRecord.outcome = "running";
     if (processIdentity) initialRecord.processIdentity = processIdentity;
+    if (readyInfo && Number.isSafeInteger(readyInfo.childPgid) && readyInfo.childPgid > 1 && readyInfo.childPgid !== supervisorPid) {
+      initialRecord.childPgid = readyInfo.childPgid;
+    }
     let currentRecord = this.persistRecord(options.taskId, initialRecord, options.ledger);
 
     // Optional bounded synchronous wait window (returns `running` if still alive when window elapses).
@@ -643,6 +681,14 @@ export class ValidationCommandManager {
         await sleepMs(30);
       }
       if (sameProcess(identity, this.identityReader)) {
+        const childPgid = reconciled.childPgid;
+        if (Number.isSafeInteger(childPgid) && childPgid! > 1 && childPgid !== identity.pid) {
+          // The supervisor normally kills its detached child group itself. If it was stopped or
+          // could not finish its handler, kill that group before escalating against the supervisor.
+          try {
+            process.kill(-childPgid!, "SIGKILL");
+          } catch {}
+        }
         try {
           process.kill(-identity.pid, "SIGKILL");
         } catch {
