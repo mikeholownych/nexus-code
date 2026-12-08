@@ -7,6 +7,7 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import "./helpers/leak_guard.js";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
