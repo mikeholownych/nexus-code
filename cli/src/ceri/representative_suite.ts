@@ -452,7 +452,7 @@ function executeLiveLocalEng06Task(
               title: "Fix local tool schema normalizer",
               role: "implementer",
               prompt:
-                "Read src/schema_target.mjs and test/schema_target.test.mjs. Edit ONLY src/schema_target.mjs to implement normalizeLocalToolSchema so all tests in test/schema_target.test.mjs pass. Run `node --test test/schema_target.test.mjs` to confirm, then call task_completed.",
+                "Read src/schema_target.mjs and test/schema_target.test.mjs. Edit ONLY src/schema_target.mjs to implement normalizeLocalToolSchema so all tests in test/schema_target.test.mjs pass. You MUST modify src/schema_target.mjs with a write/edit tool (reading alone does not complete the task). Run `node --test test/schema_target.test.mjs` to confirm it passes, and only then call task_completed.",
               authorizedScope: ["src/schema_target.mjs"],
               acceptanceCriteria: [
                 "normalizeLocalToolSchema normalizes bare array properties to include items: { type: 'string' }, sets additionalProperties: false when omitted, and does not mutate input.",

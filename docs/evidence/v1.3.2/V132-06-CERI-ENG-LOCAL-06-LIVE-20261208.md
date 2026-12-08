@@ -15,6 +15,14 @@ Separate from V132-05 (which remains PASS for its own one task). The determinist
 
 Run 6 outcome records SHA-256 `4ae540250a493f1db43dbf5a583275940b20fdb9ab70fe8f3f0c6889726961d7` (`outcome-runs.json`, kept outside the repo in /tmp). AC-1 (deterministic sanitizer) passed; AC-2 (live task, verifier, 3 reviews) failed.
 
+## Retry with prompt v2 (new run, run 6 not overwritten)
+
+Run 6 used the original unit prompt. Run 7 added one sentence requiring the unit to modify `src/schema_target.mjs` with a write/edit tool before calling `task_completed`; the prompt text is now the v2 text in `executeLiveLocalEng06Task`.
+
+| 7 | **FAILED_WITH_EVIDENCE (model attempt)** | run `run-eng-local-06-1796750530788-b88af6`, op `ceri-eng06-d10a4a34`, `engineering/auto`, 9 inference calls, 0 unknown outcomes; unit read files (`read_file`, `file_tree`) and ended its turn without editing; `VERIFICATION_NOT_RUN`, `BLOCKED`, integrations 0, reviews 0/3 |
+
+`outcome-runs.json` SHA-256 `99d6484da5a28a7a42cdee6b75ef85344e02aaf1a23a386b0cb544c504b88ad4` (kept in /tmp). Two real attempts, same failure shape: the route read the repo and stopped without a write. Two attempts do not establish a rate. The cause (model behaviour on this route vs. tool-protocol handling) is **not established**; the raw stdout/stderr tails were captured only in /tmp. No further retries were made.
+
 ## Limits
 - One real model attempt, one task, one route; no reliability claim in either direction.
 - No cloud fallback (`NEXUS_ALLOW_CLOUD=0`); isolated HOME/state; credentials never printed.
