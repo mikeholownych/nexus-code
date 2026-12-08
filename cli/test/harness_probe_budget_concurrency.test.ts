@@ -132,7 +132,9 @@ describe("HIR concurrent probe budget reservations", () => {
     const f = await fixture(16);
     t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
     f.run.budgets.maxRounds = 2;
-    f.run.budgets.maxWallClockMs = 1000;
+    // Leave headroom for setup and the first round on slower/contended CI
+    // workers; the proposal itself must still outlast the remaining budget.
+    f.run.budgets.maxWallClockMs = 5000;
     f.store.saveRun(f.run);
     let proposalSignal: AbortSignal | undefined;
     const result = await new HarnessOrchestrator(f.store).run(f.run.id, {
@@ -140,7 +142,7 @@ describe("HIR concurrent probe budget reservations", () => {
       proposalAdapter: {
         async propose({ signal }) {
           proposalSignal = signal;
-          await delay(2000, undefined, { signal });
+          await delay(6000, undefined, { signal });
           return [];
         },
       },
