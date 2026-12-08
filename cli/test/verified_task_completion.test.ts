@@ -465,6 +465,70 @@ test("4. Long-running command: start, stream poll, duplicate prevention, secret 
   }
 });
 
+test("validation sandbox requests never fall back to running on the host", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  const outside = path.join(path.dirname(repo.dir), `nexus-v132-sandbox-escape-${process.pid}`);
+  fs.rmSync(outside, { force: true });
+  try {
+    const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
+    const started = await mgr.startCheck({
+      taskId: "task-validation-sandbox",
+      workspace: repo.dir,
+      command: `printf escaped > '${outside}'`,
+      sandbox: "bwrap",
+      waitMs: 2_000,
+      authorize: async () => ({ allowed: true }),
+    });
+
+    assert.equal(fs.existsSync(outside), false, "a requested sandbox must confine writes or refuse to run");
+    assert.match(started.record.environmentProfile, /sandbox=bwrap/);
+    if (started.record.environmentProfile.includes(":denied")) {
+      assert.equal(started.record.failureClassification, "policy_denied");
+    }
+  } finally {
+    fs.rmSync(outside, { force: true });
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("forced validation cancellation kills the detached command group if its supervisor is stopped", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  const survivorMarker = path.join(stateDir.dir, "child-survived-cancellation");
+  let childPgid: number | undefined;
+  try {
+    const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
+    const started = await mgr.startCheck({
+      taskId: "task-validation-cancel-escalation",
+      workspace: repo.dir,
+      command: `node -e 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 800); setInterval(() => {}, 1000)' '${survivorMarker}'`,
+      authorize: async () => ({ allowed: true }),
+    });
+    assert.equal(started.record.outcome, "running");
+    const readyPath = path.join(path.dirname(started.record.exitReceiptPath!), "ready.json");
+    const ready = JSON.parse(fs.readFileSync(readyPath, "utf8")) as { childPgid: number };
+    childPgid = ready.childPgid;
+    assert.ok(childPgid > 1);
+
+    process.kill(started.record.processIdentity!.pid, "SIGSTOP");
+    const cancelled = await mgr.cancelCheck("task-validation-cancel-escalation", started.record.checkId, {
+      workspace: repo.dir,
+      graceMs: 100,
+    });
+    assert.equal(cancelled.record.outcome, "cancelled");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(fs.existsSync(survivorMarker), false, "a child process must not continue side effects after cancellation returns");
+  } finally {
+    if (childPgid !== undefined) {
+      try { process.kill(-childPgid, "SIGKILL"); } catch {}
+    }
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
 test("5. Worktree mutation DURING validation execution invalidates the passing result immediately", async () => {
   const repo = makeTempGitRepo();
   const stateDir = makeTempStateDir();

@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { trustedGitArgs } from "../git.js";
 import { countTokens } from "../tokens.js";
 import { pathEscapesRoot } from "../path_within.js";
 import {
@@ -349,30 +350,56 @@ function getRepoMeta(workspace: string): {
     try { return fs.realpathSync(workspace); } catch { return path.resolve(workspace); }
   })();
   try {
-    const commonDir = execFileSync("git", ["-C", canonicalWs, "rev-parse", "--git-common-dir"], {
+    const pin = trustedGitArgs(canonicalWs);
+    const topLevel = execFileSync("git", [...pin, "rev-parse", "--show-toplevel"], {
+      cwd: canonicalWs,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    const headSha = execFileSync("git", ["-C", canonicalWs, "rev-parse", "HEAD"], {
+    const realTopLevel = (() => {
+      try { return fs.realpathSync(topLevel); } catch { return path.resolve(topLevel); }
+    })();
+    // Confine to workspace root (V132-10 Decision #6): never leak parent Git repository identity.
+    if (realTopLevel !== canonicalWs) {
+      return {
+        workspacePath: canonicalWs,
+        repositoryId: `dir:${sha256Hex(canonicalWs).slice(0, 16)}`,
+        isGit: false,
+      };
+    }
+    const commonDir = execFileSync("git", [...pin, "rev-parse", "--git-common-dir"], {
+      cwd: canonicalWs,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    let branch: string | undefined;
+    let headSha: string | undefined;
     try {
-      branch = execFileSync("git", ["-C", canonicalWs, "branch", "--show-current"], {
+      headSha = execFileSync("git", [...pin, "rev-parse", "HEAD"], {
+        cwd: canonicalWs,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
-      }).trim() || "HEAD";
+      }).trim() || undefined;
     } catch {
-      branch = "HEAD";
+      // Unborn Git repository (no commits yet): still a valid Git workspace.
+      headSha = undefined;
+    }
+    let branch: string | undefined;
+    try {
+      branch = execFileSync("git", [...pin, "branch", "--show-current"], {
+        cwd: canonicalWs,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim() || (headSha ? "HEAD" : undefined);
+    } catch {
+      branch = headSha ? "HEAD" : undefined;
     }
     const resolvedCommon = path.resolve(canonicalWs, commonDir);
     return {
       workspacePath: canonicalWs,
       repositoryId: `git:${sha256Hex(resolvedCommon).slice(0, 16)}`,
       isGit: true,
-      branch,
-      headSha,
+      ...(branch ? { branch } : {}),
+      ...(headSha ? { headSha } : {}),
     };
   } catch {
     return {
@@ -1123,14 +1150,12 @@ export async function discoverRepositoryContext(
 
   const tryAddItem = (candidate: Omit<ContextEvidenceItem, "id" | "repositoryId" | "workspacePath" | "branch" | "headSha" | "retrievedAt" | "stale">): boolean => {
     if (items.length >= maxItems) return false;
-    // Deduplicate overlapping line ranges on the same file.
+    // Deduplicate overlapping line ranges on the same file (check before budget, commit after budget passes).
     if (candidate.startLine !== undefined && candidate.endLine !== undefined) {
       const prev = seenRanges.get(candidate.path) ?? [];
       if (prev.some(([s, e]) => candidate.startLine! <= e && candidate.endLine! >= s)) {
         return false;
       }
-      prev.push([candidate.startLine, candidate.endLine]);
-      seenRanges.set(candidate.path, prev);
     } else if (items.some((existing) => existing.path === candidate.path && existing.fileKind === candidate.fileKind)) {
       return false;
     }
@@ -1139,6 +1164,12 @@ export async function discoverRepositoryContext(
     if (items.length > 0 && estimatedTokens + itemTokens > maxTokens) {
       notInspected.push(`Omitted ${candidate.path} (${itemTokens} est. tokens) to respect context budget (${maxTokens} tokens).`);
       return false;
+    }
+
+    if (candidate.startLine !== undefined && candidate.endLine !== undefined) {
+      const prev = seenRanges.get(candidate.path) ?? [];
+      prev.push([candidate.startLine, candidate.endLine]);
+      seenRanges.set(candidate.path, prev);
     }
 
     estimatedTokens += itemTokens;
