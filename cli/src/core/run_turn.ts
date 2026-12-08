@@ -1651,6 +1651,17 @@ export function buildTurnResultImpl(this: any, input: {
     if (this.turnRemovedObservations.size > 0) return contextEvidenceLost();
     return deepFreezeTurn(assertTurnResultInvariants({ ...base, unverifiedChangesPending: false, execution: "COMPLETED", outcome: "NOT_REQUIRED" }));
   }
+  // Isolated operation units report work before the parent runs trusted typed checks against the frozen candidate.
+  // Keep this explicitly UNVERIFIED; the operation runner may accept it only as pending work and must pass its gate.
+  if (this.config.operationVerificationOwned && this.hasPendingModifications && this.completionSummary) {
+    return deepFreezeTurn(assertTurnResultInvariants({
+      ...base,
+      execution: "COMPLETED",
+      outcome: "UNVERIFIED",
+      reason: "VERIFICATION_DEFERRED_TO_OPERATION",
+      detail: "The isolated operation must verify this unit's frozen candidate before review or integration.",
+    }));
+  }
   // Execution COMPLETED: derive the engineering outcome strictly from verifier evidence.
   if (this.hasPendingModifications) {
     if (evidence?.status === "PASSED" && evidence?.hasExecutedTests === false) {

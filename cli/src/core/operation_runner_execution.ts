@@ -534,6 +534,10 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       };
     }
     const config = this.configFor(resource, unit, ctx.workspace);
+    // Isolated operations own acceptance at the frozen-candidate boundary. A recovered session baseline is
+    // deliberately untrusted, so do not ask the child task to authenticate that workspace a second time.
+    // OperationRunner still requires the persisted typed verifier checks before reviewers or integration.
+    if (ctx.baseCommit !== undefined) config.operationVerificationOwned = true;
     if (qualityRole) {
       config.authoritativeVerifierCommand = undefined;
       config.batchVerifierCommands = undefined;
@@ -1065,7 +1069,10 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         ],
       };
     }
-    if (turnSucceeded(turn) || (unit.role === "tester" && regressionFreeTesterEvidence && turn.execution === "COMPLETED" && turn.outcome === "REGRESSION_FREE")) {
+    const verificationDeferredToOperation = ctx.baseCommit !== undefined &&
+      turn.execution === "COMPLETED" && turn.outcome === "UNVERIFIED" &&
+      turn.reason === "VERIFICATION_DEFERRED_TO_OPERATION";
+    if (turnSucceeded(turn) || verificationDeferredToOperation || (unit.role === "tester" && regressionFreeTesterEvidence && turn.execution === "COMPLETED" && turn.outcome === "REGRESSION_FREE")) {
       if (
         (turn.modelStop === "FINAL_TEXT" ||
           (turn.outcome === "NOT_REQUIRED" && !(unit.role === "tester" && testerVerifiedThisTurn)) ||
