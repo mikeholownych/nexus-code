@@ -473,8 +473,8 @@ function executeLiveLocalEng06Task(
     const srcEntry = path.join(cliRoot, "src", "index.ts");
     const useDist = fs.existsSync(distEntry);
     const nodeArgs = useDist
-      ? [distEntry, "--yes", "--authoritative-verifier", verifierCmd, "operation", "run", specPath, "-w", repoDir, "-j"]
-      : ["--import", "tsx", srcEntry, "--yes", "--authoritative-verifier", verifierCmd, "operation", "run", specPath, "-w", repoDir, "-j"];
+      ? [distEntry, "--yes", "--authoritative-verifier", verifierCmd, "--deliverable-file", "src/schema_target.mjs", "operation", "run", specPath, "-w", repoDir, "-j"]
+      : ["--import", "tsx", srcEntry, "--yes", "--authoritative-verifier", verifierCmd, "--deliverable-file", "src/schema_target.mjs", "operation", "run", specPath, "-w", repoDir, "-j"];
 
     const coreBinCandidate = path.resolve(cliRoot, "..", "core", "target", "release", "harness-core");
     const nexusCoreBin = process.env.NEXUS_CORE_BIN ?? (fs.existsSync(coreBinCandidate) ? coreBinCandidate : undefined);
