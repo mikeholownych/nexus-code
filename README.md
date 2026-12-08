@@ -1,26 +1,29 @@
 # Nexus Code
 
 [![GitHub Release](https://img.shields.io/github/v/release/mikeholownych/nexus-code?include_prereleases&style=flat-square&color=blue)](https://github.com/mikeholownych/nexus-code/releases)
+[![npm](https://img.shields.io/npm/v/@nexus-code-ai/nexus-code?style=flat-square&color=cb3837)](https://www.npmjs.com/package/@nexus-code-ai/nexus-code)
 [![CI Status](https://img.shields.io/github/actions/workflow/status/mikeholownych/nexus-code/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mikeholownych/nexus-code/actions)
 [![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-yellow.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20x86__64-orange?style=flat-square)](docs/DEVELOPMENT.md#release-package)
 [![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-brightgreen?style=flat-square)](https://nodejs.org/)
 [![Rust](https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-red?style=flat-square)](https://www.rust-lang.org/)
 
-**Nexus Code exists to make AI-assisted coding work recoverable, isolated, and verifiable before merge.** Supported long-running jobs persist progress and allow bounded recovery after a crash. Agents can work in separate Git worktrees. Before `nexus worktree merge`, Nexus requires a passing verification record bound to the exact Git tree; verification receipts carry a SHA-256 digest. Skipping the merge gate requires an explicit waiver with a recorded reason.
+**Open-source local AI coding agent & CLI built to make agentic engineering recoverable, isolated, and verifiable before merge.** Powered by a native Rust Ratatui terminal UI, sandboxed Rust workspace tools, Git worktree isolation, and universal LLM support (Ollama, vLLM, llama.cpp, LM Studio, Anthropic Claude, OpenAI, Gemini, Bedrock, and MCP).
 
-> **Status:** the latest stable release is [v1.3.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.1). Exact-artifact T4 fault injection passed; held-out T2/T3 and external E5 provider checks remain deferred and unqualified. This single-maintainer release has no independent human review and does not claim G6 completion or frontier-grade performance. See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for evidence and known limits.
->
+![Nexus Code Ratatui TUI showing live inline diff review and turn steering](docs/reviews/evidence/tui_diff/screens/01-first-edit-wide-active.png)
+
+> **Release status:** the latest stable release is [v1.3.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.1). See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for qualification evidence, deferred checks, and known limits.
+
 ---
 
 ## Table of Contents
 
 - [Why Nexus Code?](#why-nexus-code)
-- [Architecture Overview](#architecture-overview)
 - [Quick Start](#quick-start)
   - [Installation](#1-installation)
   - [Inference Setup](#2-inference-setup)
   - [First Run](#3-first-run)
+- [Architecture Overview](#architecture-overview)
 - [Execution Modes & Workflows](#execution-modes--workflows)
   - [Interactive TUI](#interactive-terminal-ui)
   - [Command-Line REPL](#command-line-repl)
@@ -50,37 +53,6 @@ Nexus makes three commitments for supported workflows:
 
 ---
 
-## Architecture Overview
-
-Nexus Code uses a hybrid, decoupled architecture:
-1. **Front-End & Terminal Experience (`core/src/bin/nexus_tui`):** Rust binary using Ratatui and crossterm for diff rendering, event handling, and terminal management.
-2. **Agent Brain & Sidecar (`cli/`):** TypeScript-driven execution loop handling turn dispatch, LLM conversation state, tool calling, Model Context Protocol (MCP), and context compaction.
-3. **Workspace Tools Engine (`core/src/` / `harness-core`):** Rust tools implementing file operations, unified diff generation, symbol parsing, and command execution.
-
-```mermaid
-graph TD
-    User([Developer / Terminal]) <-->|Keystrokes / ANSI Output| TUI[nexus-tui\nRatatui / Rust]
-    TUI <-->|NDJSON over stdio| Sidecar[Agent Sidecar\nTypeScript / Node.js 22+]
-    
-    subgraph Agent Runtime
-        Sidecar --> Context[Context Budgeting & Compaction]
-        Sidecar --> Approval[Approval Policy & Egress Guard]
-        Sidecar --> Models[Local & Cloud LLMs\nvLLM / Ollama / Anthropic / OpenAI]
-        Sidecar --> MCP[Model Context Protocol Hub]
-    end
-
-    Sidecar <-->|CLI / NDJSON| CoreTools[harness-core\nRust Native Engine]
-
-    subgraph Workspace ["Workspace (opt-in sandbox / worktree)"]
-        CoreTools --> Disk[(Project Workspace)]
-        CoreTools -.->|--sandbox| Sandbox[Linux bwrap / Docker]
-        Sandbox -.-> Disk
-        Worktrees[Optional git worktree\n.nexus/worktrees/branch] -.-> Disk
-    end
-```
-
----
-
 ## Quick Start
 
 ### 1. Installation
@@ -88,10 +60,17 @@ graph TD
 On Linux x86-64 (glibc 2.35+ and Node.js 22+):
 
 ```sh
+# Recommended: signed release installer (bundles native Rust TUI + workspace engine)
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
-The installer verifies SHA-256 checksums, installs the client package into `~/.local/lib/nexus`, and creates a symlink at `~/.local/bin/nexus`. Ensure `~/.local/bin` is in your `PATH`:
+Or install the CLI package from npm:
+
+```sh
+npm install -g @nexus-code-ai/nexus-code
+```
+
+The release installer verifies SHA-256 checksums, installs the package into `~/.local/lib/nexus`, and creates a symlink at `~/.local/bin/nexus`. Ensure `~/.local/bin` is in your `PATH`:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -136,6 +115,37 @@ Navigate to any git repository and start Nexus Code:
 ```sh
 cd /path/to/your/project
 nexus
+```
+
+---
+
+## Architecture Overview
+
+Nexus Code uses a hybrid, decoupled architecture:
+1. **Front-End & Terminal Experience (`core/src/bin/nexus_tui`):** Rust binary using Ratatui and crossterm for diff rendering, event handling, and terminal management.
+2. **Agent Brain & Sidecar (`cli/`):** TypeScript-driven execution loop handling turn dispatch, LLM conversation state, tool calling, Model Context Protocol (MCP), and context compaction.
+3. **Workspace Tools Engine (`core/src/` / `harness-core`):** Rust tools implementing file operations, unified diff generation, symbol parsing, and command execution.
+
+```mermaid
+graph TD
+    User([Developer / Terminal]) <-->|Keystrokes / ANSI Output| TUI[nexus-tui\nRatatui / Rust]
+    TUI <-->|NDJSON over stdio| Sidecar[Agent Sidecar\nTypeScript / Node.js 22+]
+
+    subgraph Agent Runtime
+        Sidecar --> Context[Context Budgeting & Compaction]
+        Sidecar --> Approval[Approval Policy & Egress Guard]
+        Sidecar --> Models[Local & Cloud LLMs\nvLLM / Ollama / Anthropic / OpenAI]
+        Sidecar --> MCP[Model Context Protocol Hub]
+    end
+
+    Sidecar <-->|CLI / NDJSON| CoreTools[harness-core\nRust Native Engine]
+
+    subgraph Workspace ["Workspace (opt-in sandbox / worktree)"]
+        CoreTools --> Disk[(Project Workspace)]
+        CoreTools -.->|--sandbox| Sandbox[Linux bwrap / Docker]
+        Sandbox -.-> Disk
+        Worktrees[Optional git worktree\n.nexus/worktrees/branch] -.-> Disk
+    end
 ```
 
 ---
