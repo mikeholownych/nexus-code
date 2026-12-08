@@ -154,6 +154,35 @@ describe("V132-12: Collaborative Work and Concurrent Change Safety", () => {
     }
   });
 
+  test("batch_read records read baselines so stale whole-file writes are refused", async () => {
+    const repo = makeTempDir("nexus-collab-batch-read-");
+    const sessionsDir = makeTempDir("nexus-collab-sess-");
+    const bridge = new RustCoreBridge(repo);
+    bridge.getConcurrencyCoordinator().setSessionId("sess-batch-read", sessionsDir);
+    try {
+      const target = path.join(repo, "target.ts");
+      fs.writeFileSync(target, "export const value = 1;\n");
+
+      const readRes = await bridge.executeTool("batch_read", { paths: ["target.ts"] });
+      assert.equal(readRes.success, true, readRes.error);
+
+      fs.writeFileSync(target, "export const value = 2; // user change\n");
+      const writeRes = await bridge.executeTool("write_file", {
+        path: "target.ts",
+        content: "export const value = 3;\n",
+        overwrite: true,
+      });
+
+      assert.equal(writeRes.success, false);
+      assert.equal(writeRes.denialReason, "CONFLICT_STALE_READ");
+      assert.equal(fs.readFileSync(target, "utf8"), "export const value = 2; // user change\n");
+    } finally {
+      await bridge.shutdown();
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(sessionsDir, { recursive: true, force: true });
+    }
+  });
+
   test("4. two concurrent Nexus sessions succeed on disjoint files, detect overlap on shared file, and stay isolated", async () => {
     const repo = makeTempDir("nexus-collab-2sess-");
     const sessionsDir = makeTempDir("nexus-collab-sess-");
