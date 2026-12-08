@@ -26,7 +26,7 @@ const TOOLS: ToolDefinition[] = [{ type: "function", function: { name: "read_fil
 const msgs: ChatMessage[] = [{ role: "system", content: "sys" }, { role: "user", content: "hi" }];
 const KEY = "sk-matrix-key-0001";
 
-type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel" | "incomplete" | "mid-event" | "malformed" | "stall" | "post-terminal";
+type Scenario = "text" | "tool" | "reasoning" | "truncated" | "error" | "cancel" | "cancel-buffered" | "incomplete" | "mid-event" | "malformed" | "stall" | "post-terminal";
 
 /** The streamed reply a provider of this protocol sends for a scenario. */
 function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): string {
@@ -69,6 +69,44 @@ function reply(protocol: ProviderDefinition["protocol"], scenario: Scenario): st
     + sse({ type: incomplete ? "response.incomplete" : "response.completed", response: { id: "responses-response-1", model: "responses-effective-model", status: incomplete ? "incomplete" : "completed", ...(incomplete ? { incomplete_details: { reason: "max_output_tokens" } } : {}), output: [item], usage: { input_tokens: 3, output_tokens: 2 } } });
 }
 
+/** One response write with partial output, trailing output, and a valid terminal event. */
+function bufferedCancellationReply(protocol: ProviderDefinition["protocol"]): string | Buffer {
+  if (protocol === "openai-chat") {
+    return sse({ choices: [{ index: 0, delta: { content: "partial" } }] })
+      + sse({ choices: [{ index: 0, delta: { content: "late" } }] })
+      + sse({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })
+      + "data: [DONE]\n\n";
+  }
+  if (protocol === "openai-responses") {
+    const item = { type: "message", content: [{ type: "output_text", text: "partial late" }] };
+    return sse({ type: "response.output_text.delta", delta: "partial" })
+      + sse({ type: "response.output_text.delta", delta: "late" })
+      + sse({ type: "response.output_item.done", output_index: 0, item })
+      + sse({ type: "response.completed", response: { id: "responses-cancel-buffered", model: "model-x", status: "completed", output: [item], usage: { input_tokens: 1, output_tokens: 2 } } });
+  }
+  if (protocol === "anthropic-messages") {
+    return sse({ type: "message_start", message: { id: "anthropic-cancel-buffered", model: "model-x", usage: { input_tokens: 1, output_tokens: 0 } } }, "message_start")
+      + sse({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, "content_block_start")
+      + sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } }, "content_block_delta")
+      + sse({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "late" } }, "content_block_delta")
+      + sse({ type: "content_block_stop", index: 0 }, "content_block_stop")
+      + sse({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }, "message_delta")
+      + sse({ type: "message_stop" }, "message_stop");
+  }
+  if (protocol === "gemini-generate-content") {
+    return sse({ candidates: [{ content: { role: "model", parts: [{ text: "partial" }] } }] })
+      + sse({ candidates: [{ content: { role: "model", parts: [{ text: "late" }] }, finishReason: "STOP" }] });
+  }
+  return Buffer.concat([
+    encodeFrame({ ":event-type": "contentBlockStart", ":message-type": "event" }, JSON.stringify({ contentBlockIndex: 0, start: {} })),
+    encodeFrame({ ":event-type": "contentBlockDelta", ":message-type": "event" }, JSON.stringify({ contentBlockIndex: 0, delta: { text: "partial" } })),
+    encodeFrame({ ":event-type": "contentBlockDelta", ":message-type": "event" }, JSON.stringify({ contentBlockIndex: 0, delta: { text: "late" } })),
+    encodeFrame({ ":event-type": "contentBlockStop", ":message-type": "event" }, JSON.stringify({ contentBlockIndex: 0 })),
+    encodeFrame({ ":event-type": "messageStop", ":message-type": "event" }, JSON.stringify({ stopReason: "end_turn" })),
+    encodeFrame({ ":event-type": "metadata", ":message-type": "event" }, JSON.stringify({ usage: { inputTokens: 1, outputTokens: 2 } })),
+  ]);
+}
+
 interface Seen { method: string; url: string; headers: http.IncomingHttpHeaders; body: any }
 async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario) {
   const seen: Seen[] = [];
@@ -84,6 +122,11 @@ async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario
       try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
       seen.push({ method: req.method!, url: req.url!, headers: req.headers, body });
       received();
+      if (scenario === "cancel-buffered") {
+        res.writeHead(200, { "Content-Type": protocol === "bedrock-converse" ? "application/vnd.amazon.eventstream" : "text/event-stream" });
+        res.end(bufferedCancellationReply(protocol));
+        return;
+      }
       if (scenario === "cancel" || scenario === "incomplete" || scenario === "mid-event" || scenario === "malformed" || scenario === "stall") {
         res.on("close", closed);
         let partial: string | Buffer;
@@ -609,6 +652,48 @@ describe("provider stream cancellation conformance", () => {
         if (timeoutEnv.total === undefined) delete process.env.LOCAL_LLM_TIMEOUT_MS; else process.env.LOCAL_LLM_TIMEOUT_MS = timeoutEnv.total;
         if (timeoutEnv.idle === undefined) delete process.env.LOCAL_LLM_IDLE_TIMEOUT_MS; else process.env.LOCAL_LLM_IDLE_TIMEOUT_MS = timeoutEnv.idle;
         if (timeoutEnv.firstByte === undefined) delete process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS; else process.env.LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS = timeoutEnv.firstByte;
+      }
+    });
+  }
+
+  for (const { id, protocol } of protocols) {
+    test(`${protocol}: abort during a buffered response suppresses later output and completion`, { timeout: 10_000 }, async () => {
+      const m = await mock(protocol, "cancel-buffered");
+      const savedAws = { id: process.env.AWS_ACCESS_KEY_ID, key: process.env.AWS_SECRET_ACCESS_KEY, region: process.env.AWS_REGION };
+      const controller = new AbortController();
+      const tokens: string[] = [];
+      try {
+        if (protocol === "bedrock-converse") {
+          process.env.AWS_ACCESS_KEY_ID = "AKIDTEST";
+          process.env.AWS_SECRET_ACCESS_KEY = "secret-test-value";
+          process.env.AWS_REGION = "us-east-1";
+          setOperatorProviders([...OPERATOR_FIXTURES, parseProvidersDocument({ providers: {
+            "bedrock-cancel": { label: "Bedrock cancellation fixture", protocol: "bedrock-converse", baseUrl: "http://127.0.0.1/v1", auth: "sigv4" },
+          } })[0]!]);
+        }
+        const d = allProviders().find((provider) => provider.id === id)!;
+        const config = { provider: d.id, endpoint: `${m.origin}${basePathOf(d)}`, model: "model-x", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: os.tmpdir(), shell: "bash" } as HarnessConfig;
+        await assert.rejects(
+          new LocalLlmClient(config).chatCompletionStream(
+            msgs,
+            TOOLS,
+            (token) => {
+              tokens.push(token);
+              if (tokens.length === 1) controller.abort();
+            },
+            "req-cancel-buffered",
+            controller.signal,
+          ),
+          (error: unknown) => error instanceof InferenceError && error.kind === "aborted" && error.origin === "operator",
+        );
+        assert.deepEqual(tokens, ["partial"], "no output from events buffered after cancellation may escape");
+        assert.equal(m.seen.length, 1, "buffered cancellation does not dispatch another provider request");
+      } finally {
+        setOperatorProviders([]);
+        for (const [key, value] of [["AWS_ACCESS_KEY_ID", savedAws.id], ["AWS_SECRET_ACCESS_KEY", savedAws.key], ["AWS_REGION", savedAws.region]] as const) {
+          if (value === undefined) delete process.env[key]; else process.env[key] = value;
+        }
+        await m.close();
       }
     });
   }

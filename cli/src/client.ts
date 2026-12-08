@@ -601,6 +601,16 @@ function abortedError(requestId?: string, partialText?: string): InferenceError 
   return new InferenceError("aborted", "operator", "Inference request aborted by operator", { requestId, partialText, failoverEligible: false });
 }
 
+function guardedStreamTokenCallback(onToken: StreamTokenCallback | undefined, signal: AbortSignal | undefined, requestId: string): StreamTokenCallback | undefined {
+  if (!onToken) return undefined;
+  return (token) => {
+    if (signal?.aborted) throw abortedError(requestId);
+    onToken(token);
+    // A callback may synchronously cancel the request while a single network chunk is still being parsed.
+    if (signal?.aborted) throw abortedError(requestId);
+  };
+}
+
 /** Walk `err.cause` (and AggregateError members): fetch reports only "fetch failed"/"terminated" at the top. */
 export function transportCauseChain(err: any): TransportCause[] {
   const out: TransportCause[] = [];
@@ -2194,7 +2204,7 @@ export class LocalLlmClient {
 
       this.lastAdmission = parseAdmissionHeaders((name) => res.headers.get(name));
       this.pending = { endpoint: currentEp, executions: this.pending?.executions };
-      const parser = chatStreamParser(onToken);
+      const parser = chatStreamParser(guardedStreamTokenCallback(onToken, signal, requestId));
       const syncReported = () => {
         const r = parser.reported();
         if (this.pending) {
@@ -2418,7 +2428,7 @@ export class LocalLlmClient {
           throw e instanceof ProviderStreamError ? this.fromStreamError(e, requestId) : e;
         }
       } else {
-        const parser = wire.stream(owner, keepReasoning, onToken);
+        const parser = wire.stream(owner, keepReasoning, guardedStreamTokenCallback(onToken, signal, requestId));
         try {
           await (wire.readStream ?? readSse)(
             res.body!,
