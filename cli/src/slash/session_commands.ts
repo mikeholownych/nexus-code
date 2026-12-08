@@ -154,6 +154,7 @@ async function requirements({ host, args, signal }: SlashContext): Promise<Slash
         sessionId: taskId,
         workspace,
         command,
+        sandbox: agent.getEffectiveSandboxSetting(),
         required: true,
         waitMs: 500,
         ledger,

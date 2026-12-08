@@ -148,6 +148,8 @@ export interface ValidationCheckRecord {
   failingTests?: string[];
   failedCheck?: string;
   processIdentity?: ProcessIdentity;
+  /** Detached process group created by the validation supervisor for command cancellation. */
+  childPgid?: number;
   guardPath?: string;
   exitReceiptPath?: string;
   retryOf?: string;

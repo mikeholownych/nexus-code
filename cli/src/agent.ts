@@ -2501,6 +2501,10 @@ export class AutonomousAgent {
     return this.validationCommandManager;
   }
 
+  public getEffectiveSandboxSetting(): boolean | string | undefined {
+    return this.bridgeSandboxSetting();
+  }
+
   /**
    * Builds a policy-enforcing authorizer for validation commands that routes through
    * read-only checks, AuthorityAdmissionEngine, CS-8 egress quarantine, managed policy,
