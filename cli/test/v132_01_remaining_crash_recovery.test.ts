@@ -524,8 +524,38 @@ test("V132-01: SIGKILL after git.integrate() and before IntegrationReceipt save 
     integrationPolicy: () => ({ verificationCommands: ["git rev-parse --is-inside-work-tree"] }),
   };
 
+  // Step 1 (unguarded existing-operation gate): calling `entry: "existing"` without `resumeAfterDecision`
+  // on a copy of the crashed state directory triggers reconcileExistingDriver() -> stale-driver BLOCKED/INTERRUPTED
+  // with zero dispatches and zero synthesized receipts.
+  const staleProbeTasksDir = path.join(root, "stale-probe-tasks");
+  fs.cpSync(tasksDir, staleProbeTasksDir, { recursive: true });
+  const staleProbeStore = new OperationStore(workspace, staleProbeTasksDir, home);
+  const staleBlocked = await driveOperation(staleProbeStore.load(opId), {
+    store: staleProbeStore,
+    entry: "existing",
+    workspace,
+    executor: resumeExecutor,
+  });
+  assert.equal(staleBlocked.status, "BLOCKED", "unguarded entry='existing' after SIGKILL must fail closed at stale-driver gate");
+  assert.equal(staleBlocked.blocked?.decisions?.[0]?.cause, "INTERRUPTED");
+  assert.equal(implReruns, 0, "stale-driver gate must NOT re-run implementation");
+  assert.equal(reviewReruns, 0, "stale-driver gate must NOT re-run quality reviewers");
+  assert.equal((staleBlocked.integrations ?? []).length, 0, "stale-driver gate must not synthesize a receipt");
+
+  // Step 2 (production `nexus operation resume` path: entry='existing', resumeAfterDecision=true, prepare):
+  // passes reconcileExistingDriver() and reconciles the already-merged branch into COMPLETE with 1 PASSED_POSTHOC receipt.
+  const productionResumePrepare = (fresh: OperationState) => {
+    if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
+    else if (fresh.status === "PAUSED") {
+      fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+      delete fresh.pauseReason;
+    }
+  };
   const resumed = await driveOperation(freshStore.load(opId), {
     store: freshStore,
+    entry: "existing",
+    resumeAfterDecision: true,
+    prepare: productionResumePrepare,
     workspace,
     executor: resumeExecutor,
   });
@@ -537,9 +567,12 @@ test("V132-01: SIGKILL after git.integrate() and before IntegrationReceipt save 
   assert.equal(resumed.integrations?.[0]?.verification, "PASSED_POSTHOC", "post-merge crash recovery must mark the receipt PASSED_POSTHOC");
   assert.equal(resumed.git?.units?.u1?.pendingIntegration, undefined, "pendingIntegration must be cleared once receipt is durable");
 
-  // Re-driving the completed operation is idempotent: still 1 receipt, zero reruns.
+  // Re-driving the completed operation via entry='existing' is idempotent: still 1 receipt, zero reruns.
   const idempotent = await driveOperation(freshStore.load(opId), {
     store: freshStore,
+    entry: "existing",
+    resumeAfterDecision: true,
+    prepare: productionResumePrepare,
     workspace,
     executor: resumeExecutor,
   });
