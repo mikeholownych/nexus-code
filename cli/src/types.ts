@@ -1,3 +1,5 @@
+import type { QualityChangeBinding } from "./core/operation.js";
+
 export interface FunctionCall {
   name: string;
   arguments: string;
@@ -132,6 +134,8 @@ export interface HarnessConfig {
   authoritativeVerifierCommand?: string; // Explicit trusted verifier: gates every task completion and authorizes automatic worktree merge
   /** Internal: an isolated operation will verify the frozen candidate after this unit reports its work. */
   operationVerificationOwned?: boolean;
+  /** Internal: frozen quality-review binding passed to dedicated V132-09 reviewer roles for in-turn schema validation. */
+  qualityReviewBinding?: QualityChangeBinding;
   /** Workspace-relative deliverable paths declared by the operator before the task starts. */
   trustedDeliverableFiles?: string[];
   typecheck?: "off" | "record" | "enforce"; // Type-check beside the verifier (default enforce; record with a configured verifier); env NEXUS_TYPECHECK=off|enforce
