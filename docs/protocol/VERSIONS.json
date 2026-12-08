@@ -63,5 +63,10 @@
     "protocol": 1,
     "schemaSha256": "b2f0ba148ed8503a7042461397250837f932a07f023d023175d4b2a1a02b1725",
     "note": "Replace the single pending provider request marker with a list so overlapping in-flight submissions remain explicitly represented; additive sidecar protocol v1 field."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "d30f9115c2a78b484347271b1d255095c57b9a1d2fc3f684f2de7f2b3f7f78c6",
+    "note": "Add VERIFICATION_DEFERRED_TO_OPERATION to turn results for recovered isolated units whose frozen candidate is verified by the parent operation gate; additive sidecar protocol v1 reason."
   }
 ]

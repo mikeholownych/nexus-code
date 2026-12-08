@@ -23,7 +23,7 @@ import * as path from "node:path";
 import { trustedGitArgs } from "../git.js";
 import { ensureGitExclude } from "./git_exclude.js";
 import { GIT_SAFE, attributesTree, driverRefusal, safeGitEnv, snapshotSupport } from "./specialist_inputs.js";
-import { buildVerifierEnvironment, environmentHint, runCancellableVerifierShell, verifierTimeoutSecs } from "../tester.js";
+import { buildVerifierEnvironment, environmentHint, hasExecutedTests, runCancellableVerifierShell, verifierTimeoutSecs } from "../tester.js";
 import { sandboxNetworkEnabled } from "../sandbox.js";
 import { SecurityManager } from "../security.js";
 import { printable } from "../worktrunk/git.js";
@@ -53,6 +53,11 @@ import type {
 } from "./operation.js";
 
 const GIT_TIMEOUT_MS = 300_000;
+
+/** Test commands cannot pass an acceptance gate without output proving that tests actually ran. */
+function isTestRunnerCommand(command: string): boolean {
+  return /(?:^|[\s;&|])(?:node(?:@\d+(?:\.\d+)?)?\s+(?:\S+\s+)*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:[:\s]|$)|(?:make(?:\s+-C\s+\S+)?\s+test|cargo\s+test|go\s+test|python\d?(?:\.\d+)?\s+-m\s+pytest)\b|(?:\S*\/)?pytest\b|(?:npx\s+)?(?:jest|vitest|mocha)\b)/i.test(command);
+}
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS }).trim();
@@ -1345,7 +1350,12 @@ export class OperationGit {
         reason: `${verificationKind} could not retain its evidence on the ${verificationTarget} (output truncated): ${command}`,
       };
     }
-    if (!process.timedOut && !process.error && process.status === 0) return { ok: true, status: "PASSED", ...capture };
+    if (!process.timedOut && !process.error && process.status === 0) {
+      if (isTestRunnerCommand(command) && !hasExecutedTests(output)) {
+        return { ok: false, status: "FAILED", ...capture, reason: `test verifier completed successfully but did not establish that any tests executed: ${command}` };
+      }
+      return { ok: true, status: "PASSED", ...capture };
+    }
     const tail = run.outputPreview!.split("\n").slice(-6).join("\n");
     if (!process.timedOut && (process.status === 126 || process.status === 127)) {
       return {

@@ -32,6 +32,8 @@ export type TurnReason =
   | "NO_APPLICABLE_VERIFIER"
   | "NO_TESTS_EXECUTED"
   | "VERIFICATION_NOT_RUN"
+  /** An isolated operation will verify the unit's frozen candidate before review or integration. */
+  | "VERIFICATION_DEFERRED_TO_OPERATION"
   | "REGRESSION_FREE"
   | "CONTEXT_EVIDENCE_NOT_RETAINED"
   | "VERIFIER_FAILED"
