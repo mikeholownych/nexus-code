@@ -488,6 +488,95 @@ test("a goal completes only with a closed requirement ledger, passing verifier a
   }
 });
 
+test("a goal cancelled through GoalOrchestrator stays cancelled after process death", { timeout: 45_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-cancel-restart-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  const stateDir = path.join(root, "state");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+
+  const id = "goal-cancel-restart";
+  const objective = "Remain cancelled after a process restart";
+  const config = { endpoint: "http://127.0.0.1:1/v1", model: "unused", maxSteps: 1, temperature: 0, workspace, shell: "bash" };
+  const store = new OperationStore(workspace, path.join(stateDir, "tasks"), home);
+  const operation = new TeamOrchestrator(config, { id, independentReview: true, resources: [] }).plan("full", objective);
+  operation.status = "RUNNING";
+  store.save(operation);
+  const task = store.manager.loadTaskState(id, workspace);
+  task.objective = createLedger(objective);
+  store.manager.saveTaskState(task);
+
+  const command = path.join(root, "goal-command.mjs");
+  fs.writeFileSync(command, `
+    import { GoalOrchestrator } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/goal.js")).href)};
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const config = JSON.parse(process.env.TEST_GOAL_CONFIG);
+    const store = new OperationStore(config.workspace, process.env.NEXUS_STATE_DIR + "/tasks", process.env.HOME);
+    const goals = new GoalOrchestrator(config, {
+      store,
+      resources: [],
+      executor: { async run() { throw new Error("cancelled goal must not dispatch work"); } },
+    });
+    if (process.env.TEST_GOAL_ACTION === "cancel") await goals.cancel(${JSON.stringify(id)});
+    else if (process.env.TEST_GOAL_ACTION === "resume") await goals.resume(${JSON.stringify(id)});
+    else process.stdout.write(JSON.stringify(goals.list().map((goal) => ({ id: goal.id, status: goal.status }))));
+  `);
+  const crashPreload = path.join(root, "crash-after-cancel-save.mjs");
+  fs.writeFileSync(crashPreload, `
+    import { OperationStore } from ${JSON.stringify(pathToFileURL(path.join(cliDir, "src/core/operation_runner.js")).href)};
+    const save = OperationStore.prototype.save;
+    let crashed = false;
+    OperationStore.prototype.save = function(state, ...args) {
+      const result = save.call(this, state, ...args);
+      if (!crashed && state.id === ${JSON.stringify(id)} && state.status === "CANCELLED") {
+        crashed = true;
+        process.kill(process.pid, "SIGKILL");
+      }
+      return result;
+    };
+  `);
+  const run = async (action: "cancel" | "list" | "resume", preload?: string) => {
+    let stdout = "";
+    let stderr = "";
+    const child = spawn(process.execPath, ["--import", "tsx", ...(preload ? ["--import", preload] : []), command], {
+      cwd: cliDir,
+      env: {
+        ...process.env,
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_STATE_DIR: stateDir,
+        TEST_GOAL_CONFIG: JSON.stringify(config),
+        TEST_GOAL_ACTION: action,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    return await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`goal ${action} process exceeded 30 seconds\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      }, 30_000);
+      child.once("error", (error) => { clearTimeout(timer); reject(error); });
+      child.once("close", (code, signal) => { clearTimeout(timer); resolve({ code, signal, stdout, stderr }); });
+    });
+  };
+
+  const cancelled = await run("cancel", crashPreload);
+  assert.equal(cancelled.signal, "SIGKILL", `the process must die immediately after the cancellation save\nstdout:\n${cancelled.stdout}\nstderr:\n${cancelled.stderr}`);
+  assert.equal(store.load(id).status, "CANCELLED", "the actual GoalOrchestrator cancellation is durable before process death");
+
+  const listed = await run("list");
+  assert.equal(listed.signal, null, `listing after restart should settle normally\nstdout:\n${listed.stdout}\nstderr:\n${listed.stderr}`);
+  assert.deepEqual(JSON.parse(listed.stdout), [{ id, status: "CANCELLED" }]);
+
+  const resumed = await run("resume");
+  assert.notEqual(resumed.code, 0, "explicit resume must reject a cancelled goal");
+  assert.match(resumed.stderr, /was cancelled and cannot be resumed/);
+});
+
 test("pause and resume preserve the same goal record and objective ledger", async () => {
   const f = fixture();
   try {
