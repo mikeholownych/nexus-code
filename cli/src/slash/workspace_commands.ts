@@ -31,6 +31,55 @@ function workspace(ctx: SlashContext): string {
   return ctx.host.app.getConfig().workspace;
 }
 
+const REVIEW_MODE_TOKENS = new Set(["done", "true", "reviewed", "todo", "false", "clear", "unreviewed"]);
+
+function extractQuotedPathPrefix(rest: string): { path: string; tail: string } | null {
+  const trimmed = rest.trimStart();
+  if (!trimmed.startsWith('"') && !trimmed.startsWith("'")) return null;
+  const quote = trimmed[0];
+  let escaped = false;
+  for (let i = 1; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === '"' && ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === quote) {
+      const literal = trimmed.slice(0, i + 1);
+      const tail = trimmed.slice(i + 1).trim();
+      if (quote === '"') {
+        try {
+          const parsed = JSON.parse(literal);
+          if (typeof parsed === "string") return { path: parsed, tail };
+        } catch {
+          return { path: trimmed.slice(1, i), tail };
+        }
+      }
+      return { path: trimmed.slice(1, i), tail };
+    }
+  }
+  return null;
+}
+
+function stripJsonFlagFromRest(rest: string): { text: string; jsonOut: boolean } {
+  let text = rest.trim();
+  let jsonOut = false;
+  if (text === "--json") return { text: "", jsonOut: true };
+  if (/^--json\s+/.test(text)) {
+    jsonOut = true;
+    text = text.replace(/^--json\s+/, "");
+  }
+  if (/\s+--json$/.test(text)) {
+    jsonOut = true;
+    text = text.replace(/\s+--json$/, "");
+  }
+  return { text, jsonOut };
+}
+
 function parseDiffScope(token: string | undefined): DiffReviewScope | undefined {
   const lower = token?.toLowerCase();
   if (lower === "session") return "session";
@@ -64,19 +113,34 @@ function diff(ctx: SlashContext): SlashOutcome {
 
   const agent = ctx.host.app.getAgent();
   const tracker = agent.getSessionDiffTracker();
-  const tokens = rawArgs.split(/\s+/).filter(Boolean);
-  const head = tokens[0]?.toLowerCase();
+  const headMatch = rawArgs.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  const head = headMatch?.[1]?.toLowerCase();
+  const afterHead = headMatch?.[2] ?? "";
 
   // `/diff review <path> [done|todo|clear]` — durable per-file reviewed toggle
   if (head === "review") {
-    const rest = tokens.slice(1);
-    const jsonOut = rest.includes("--json");
-    const positional = rest.filter((t) => t !== "--json");
-    const target = positional[0];
+    const stripped = stripJsonFlagFromRest(afterHead);
+    let jsonOut = stripped.jsonOut;
+    let target = "";
+    let modeToken: string | undefined;
+    const quoted = extractQuotedPathPrefix(stripped.text);
+    if (quoted) {
+      target = quoted.path;
+      const tailTokens = quoted.tail ? quoted.tail.split(/\s+/).filter(Boolean) : [];
+      if (tailTokens.includes("--json")) jsonOut = true;
+      modeToken = tailTokens.find((t) => t !== "--json")?.toLowerCase();
+    } else {
+      const modeMatch = stripped.text.match(/^(.*)\s+(\S+)$/);
+      if (modeMatch && REVIEW_MODE_TOKENS.has(modeMatch[2].toLowerCase())) {
+        target = modeMatch[1];
+        modeToken = modeMatch[2].toLowerCase();
+      } else {
+        target = stripped.text;
+      }
+    }
     if (!target) {
       return reply("diff", "Usage: /diff review <path> [done|todo]", false);
     }
-    const modeToken = positional[1]?.toLowerCase();
     const explicit = modeToken === "done" || modeToken === "true" || modeToken === "reviewed"
       ? true
       : modeToken === "todo" || modeToken === "false" || modeToken === "clear" || modeToken === "unreviewed"
@@ -92,9 +156,16 @@ function diff(ctx: SlashContext): SlashOutcome {
 
   // `/diff revert <path>` — conflict-checked, read-only-refused, workspace-confined per-file revert
   if (head === "revert") {
-    const rest = tokens.slice(1);
-    const jsonOut = rest.includes("--json");
-    const target = rest.filter((t) => t !== "--json").join(" ").trim();
+    const stripped = stripJsonFlagFromRest(afterHead);
+    let jsonOut = stripped.jsonOut;
+    let target = "";
+    const quoted = extractQuotedPathPrefix(stripped.text);
+    if (quoted) {
+      target = quoted.path;
+      if (quoted.tail.split(/\s+/).includes("--json")) jsonOut = true;
+    } else {
+      target = stripped.text;
+    }
     if (!target) {
       return reply("diff", "Usage: /diff revert <path>", false);
     }
@@ -111,6 +182,7 @@ function diff(ctx: SlashContext): SlashOutcome {
   }
 
   // Scoped review / structured JSON output: `/diff [session|turn|working|base] [--json|--review-json] [--refresh]`
+  const tokens = rawArgs.split(/\s+/).filter(Boolean);
   const wantsReviewJson = tokens.includes("--review-json");
   const wantsJson = wantsReviewJson || tokens.includes("--json");
   const refreshed = tokens.includes("--refresh");

@@ -317,6 +317,7 @@ pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
                 layout.overlay_rows,
                 layout.overlay_limit,
                 layout.overlay_hlimit,
+                layout.overlay_diff_width,
             ) = render_review(frame, rows[1], state, review);
         }
         None => {}
@@ -408,7 +409,7 @@ fn render_review(
     area: Rect,
     state: &LiveState,
     review: &DiffReview,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, usize) {
     let pal = diff_view::palette(state.depth);
     let muted = Style::default().fg(MUTED);
     let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
@@ -966,13 +967,19 @@ fn render_review(
                 let row_lines =
                     |row| diff_view::panel_row_lines(&content.patch, row, geo, fit, &pal);
                 // The largest `top` that still fills the body: walk up from the last row.
+                // Reserve one row for the narrow-terminal split-fallback banner when active.
+                let row_height = if split_fallback {
+                    height.saturating_sub(1).max(1)
+                } else {
+                    height
+                };
                 let mut limit = content.rows.len();
                 let mut filled = 0;
-                while limit > 0 && filled < height {
+                while limit > 0 && filled < row_height {
                     limit -= 1;
                     filled += row_lines(content.rows[limit]).len();
                 }
-                if filled > height {
+                if filled > row_height {
                     limit += 1;
                 }
                 let limit = limit.min(content.rows.len().saturating_sub(1));
@@ -997,7 +1004,8 @@ fn render_review(
                         muted,
                     )));
                 }
-                let shown_last = (top + lines.len()).min(content.rows.len());
+                let shown_rows = lines.len().saturating_sub(usize::from(split_fallback));
+                let shown_last = (top + shown_rows).min(content.rows.len());
                 block = block.title(
                     Line::from(Span::styled(
                         format!(" rows {}–{shown_last} of {} ", top + 1, content.rows.len()),
@@ -1141,7 +1149,7 @@ fn render_review(
         ]);
         frame.render_widget(Paragraph::new(confirm), bar);
     }
-    (height, limit, hlimit)
+    (height, limit, hlimit, usize::from(diff_rect.width))
 }
 
 /// Breaks a styled line into lines no wider than `width`, after a space or `/` where possible (paths and headings).
@@ -8622,7 +8630,8 @@ mod surface_tests {
             "{mono_text}"
         );
 
-        // 5. Safe revert: inline confirmation on clean session file (`src/auth.ts`), cancel with `n`
+        // 5. Safe revert: inline confirmation on clean session file (`src/auth.ts`) once idle, cancel with `n`
+        feed(&mut st, &[IDLE]);
         st.on_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Char('u'),
             crossterm::event::KeyModifiers::NONE,
@@ -8698,6 +8707,91 @@ mod surface_tests {
             );
             println!("=== AFTER_MONO_140 ===\n{}", mono_rows.join("\n"));
         }
+    }
+
+    #[test]
+    fn narrow_split_fallback_scrolls_to_final_diff_row_and_records_diff_width() {
+        let mut st = state(true);
+        let Some(crate::live_state::Action::Send(crate::protocol::Command::Slash { id, .. })) =
+            st.open_session_review(SessionScope::Session, false)
+        else {
+            panic!("expected slash diff");
+        };
+        let mut diff = String::from("--- a/src/long.ts\n+++ b/src/long.ts\n@@ -1,1 +1,20 @@\n-old\n");
+        for i in 1..=20 {
+            diff.push_str(&format!("+line_{i:02}_marker\n"));
+        }
+        let payload = serde_json::json!({
+            "version": 1,
+            "scope": "session",
+            "sessionId": "session_narrow_tail",
+            "workspace": "/workspace",
+            "freshness": "final",
+            "summary": {
+                "fileCount": 1,
+                "sessionOwnedCount": 1,
+                "externalCount": 0,
+                "reviewedCount": 0,
+                "conflictCount": 0,
+                "added": 20,
+                "removed": 1
+            },
+            "files": [{
+                "path": "src/long.ts",
+                "status": "modified",
+                "ownership": "session",
+                "added": 20,
+                "removed": 1,
+                "hunks": 1,
+                "reviewed": false,
+                "revertible": true,
+                "diff": diff
+            }],
+            "requirements": [],
+            "validation": { "verdict": "UNVERIFIED", "staleAfterEdit": false },
+            "errors": []
+        });
+        st.apply(crate::protocol::Event::SlashResult {
+            id,
+            command: "diff".into(),
+            success: true,
+            output: payload.to_string(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+
+        // Switch to split view, then scroll all the way to the bottom on a narrow 72x18 terminal.
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('v'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('G'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 18)).unwrap();
+        let mut layout = crate::live_state::LiveLayout::default();
+        term.draw(|f| {
+            layout = render_live(f, &st);
+        })
+        .unwrap();
+        let (rows, _) = screen(&mut st, 72, 18);
+        let text = rows.join("\n");
+        assert!(
+            layout.overlay_diff_width < crate::diff_view::MIN_SPLIT_WIDTH,
+            "narrow layout should report diff width < 76: {}",
+            layout.overlay_diff_width
+        );
+        assert!(
+            text.contains("Split view requires >=76 cols"),
+            "narrow split fallback banner should be shown:\n{text}"
+        );
+        assert!(
+            text.contains("line_20_marker"),
+            "final diff row must remain reachable with split fallback banner:\n{text}"
+        );
     }
 }
 

@@ -1,5 +1,7 @@
 # Nexus Code v1.3.2 Release-Gate Reconciliation & Owner Authorization Record (`2026-12-07`)
 
+> **Head & Attempt 16 reconciliation (`2026-12-08`):** The audited `origin/release/v1.3.2` head is now `6ad4f2714` (PR #1208, superseding `b9fc813bd`). Attempt 16 ([`V132-05-LOCAL-QUALIFICATION-20261208-ATTEMPT16.md`](V132-05-LOCAL-QUALIFICATION-20261208-ATTEMPT16.md), run on `a3210ff7f`) verified retained pre-flight `doctor`, all 4 persisted finite caps (`V132-05-ATTEMPT-16-POLICY-READBACK.json`), and controlled restart/resume live, but settled `BLOCKED` at `45/45` per-unit tool dispatches (`integrations: 0`, `qualityChanges: 0`). Historical December 7 owner decisions below remain unchanged; **V132-05 remains `NOT_ESTABLISHED` on `6ad4f2714`**.
+
 > **Technical status correction (`2026-12-08`):** This record preserves the owner decisions made on December 7. Those decisions close decision gates only; they do not establish implementation or release qualification. The release branch is now audited at `b9fc813bdd342c3562bac8cf6bca52de16e05aeb`. V132-05 is **`NOT_ESTABLISHED`** on that head: Attempt 15 was run on ancestor `4e8773316`, its persisted policy omitted the stated token and tool-invocation limits, and the retained Attempt 15 evidence does not establish a restart/resume boundary. See the corrected Attempt 13–15 record and the preserved Attempt 8 report.
 
 - **Selected Exact Candidate Worktree:** `/home/mike/nexus-wt/v132-outcome-eval` (branch `v1/v132-outcome-eval`, includes `origin/release/v1.3.2` through `02f6e1855` / PRs #1185–#1194).

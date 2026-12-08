@@ -406,4 +406,111 @@ describe("V132-11: Session-Aware Diff Provenance & Review Model", () => {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  test("round-trips file paths with spaces (including double spaces) for /diff review and /diff revert", async () => {
+    const repo = makeTempDir("nexus-diff-spaces-");
+    try {
+      initGitRepo(repo);
+      const rel = "docs/my  file.md";
+      const abs = path.join(repo, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, "original line\n", "utf8");
+      commitAll(repo, "base");
+
+      const config = buildConfig({ workspace: repo, model: "test-model", endpoint: "http://127.0.0.1:1/v1" });
+      const app = new ApplicationCore(config);
+      const events: SidecarEvent[] = [];
+      const server = new SidecarServer({
+        app,
+        write: (line) => {
+          for (const l of line.split("\n").filter(Boolean)) {
+            events.push(JSON.parse(l));
+          }
+        },
+        mode: "auto",
+      });
+
+      const before = snapshot(abs);
+      fs.writeFileSync(abs, "original line\nupdated line\n", "utf8");
+      const after = snapshot(abs);
+      const change = describeChange(rel, before, after)!;
+      app.getAgent().recordSessionFileEdit({ callId: "c-sp", tool: "edit_file", filePath: abs, before, after, change });
+
+      const sendSlash = async (id: string, args: string): Promise<Extract<SidecarEvent, { type: "slash.result" }>> => {
+        const startIdx = events.length;
+        await server.handleLine(JSON.stringify({ v: 1, type: "slash", id, command: "diff", args }));
+        for (let i = 0; i < 50; i++) {
+          const hit = events.slice(startIdx).find((e): e is Extract<SidecarEvent, { type: "slash.result" }> => e.type === "slash.result" && e.id === id);
+          if (hit) return hit;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error(`Timed out waiting for slash.result ${id}`);
+      };
+
+      // Quoted path with consecutive spaces (TUI protocol format)
+      const markDone = await sendSlash("s1", 'review "docs/my  file.md" done --json');
+      assert.equal(markDone.success, true, markDone.output);
+      assert.equal(JSON.parse(markDone.output).reviewed, true);
+      assert.equal(JSON.parse(markDone.output).path, rel);
+
+      // Unquoted path with consecutive spaces (CLI fallback)
+      const markTodo = await sendSlash("s2", "review docs/my  file.md todo --json");
+      assert.equal(markTodo.success, true, markTodo.output);
+      assert.equal(JSON.parse(markTodo.output).reviewed, false);
+
+      // Quoted revert preserves exact double-space path and restores baseline
+      const rev = await sendSlash("s3", 'revert "docs/my  file.md" --json');
+      assert.equal(rev.success, true, rev.output);
+      assert.equal(JSON.parse(rev.output).success, true);
+      assert.equal(fs.readFileSync(abs, "utf8"), "original line\n");
+
+      app.shutdown();
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("working and base scopes produce distinct diffs when HEAD advances past session baseCommit", () => {
+    const repo = makeTempDir("nexus-diff-base-vs-working-");
+    const sessionsDir = makeTempDir("nexus-diff-sessions-");
+    try {
+      initGitRepo(repo);
+      fs.writeFileSync(path.join(repo, "committed.ts"), "export const v = 1;\n");
+      fs.writeFileSync(path.join(repo, "wip.ts"), "export const w = 1;\n");
+      commitAll(repo, "initial-base");
+
+      // Initialize tracker at initial-base commit
+      const tracker = new SessionDiffTracker(repo, "session_base_diff", sessionsDir);
+
+      // Edit and commit committed.ts during the session (advancing HEAD past baseCommit)
+      applyEdit(tracker, repo, "committed.ts", "export const v = 2;\n", "turn-1", "c1");
+      commitAll(repo, "mid-session-commit");
+
+      // Leave wip.ts modified in the working tree (uncommitted against new HEAD)
+      applyEdit(tracker, repo, "wip.ts", "export const w = 2;\n", "turn-2", "c2");
+
+      // Working scope diffs against current HEAD -> only uncommitted wip.ts
+      const workingSnap = tracker.buildReviewSnapshot("working");
+      assert.equal(workingSnap.errors.length, 0);
+      assert.deepEqual(
+        workingSnap.files.map((f) => f.path),
+        ["wip.ts"],
+        "working scope must only show changes relative to current HEAD",
+      );
+
+      // Base scope diffs against session baseCommit -> both committed.ts and wip.ts
+      const baseSnap = tracker.buildReviewSnapshot("base");
+      assert.equal(baseSnap.errors.length, 0);
+      assert.deepEqual(
+        baseSnap.files.map((f) => f.path),
+        ["committed.ts", "wip.ts"],
+        "base scope must show cumulative changes since session baseCommit even after HEAD advances",
+      );
+      const baseCommitted = baseSnap.files.find((f) => f.path === "committed.ts")!;
+      assert.match(baseCommitted.diff, /\+export const v = 2;/);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+      fs.rmSync(sessionsDir, { recursive: true, force: true });
+    }
+  });
 });

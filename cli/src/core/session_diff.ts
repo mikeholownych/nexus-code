@@ -72,6 +72,8 @@ export interface SessionDiffLedgerData {
   version: 1;
   sessionId: string;
   workspace: string;
+  /** Git HEAD commit captured when the session ledger was initialized (used by `base` scope). */
+  baseCommit?: string;
   updatedAt: string;
   turnOrder: string[];
   files: Record<string, SessionFileRecord>;
@@ -434,10 +436,21 @@ export class SessionDiffTracker {
   }
 
   private emptyLedger(sessionId: string): SessionDiffLedgerData {
+    let baseCommit: string | undefined;
+    const info = getGitInfo(this.workspace);
+    if (info.isRepo) {
+      try {
+        const sha = runGit(this.workspace, ["rev-parse", "--verify", "HEAD"]).trim();
+        if (/^[0-9a-f]{7,64}$/i.test(sha)) baseCommit = sha;
+      } catch {
+        // Unborn HEAD or unavailable ref; `base` scope will fall back to HEAD/working-tree diff.
+      }
+    }
     return {
       version: DIFF_LEDGER_VERSION,
       sessionId,
       workspace: this.workspace,
+      ...(baseCommit ? { baseCommit } : {}),
       updatedAt: new Date().toISOString(),
       turnOrder: [],
       files: {},
@@ -450,10 +463,15 @@ export class SessionDiffTracker {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<SessionDiffLedgerData>;
       if (parsed && parsed.version === DIFF_LEDGER_VERSION && parsed.files && typeof parsed.files === "object") {
+        const baseCommit =
+          typeof parsed.baseCommit === "string" && /^[0-9a-f]{7,64}$/i.test(parsed.baseCommit)
+            ? parsed.baseCommit
+            : undefined;
         return {
           version: DIFF_LEDGER_VERSION,
           sessionId,
           workspace: parsed.workspace || this.workspace,
+          ...(baseCommit ? { baseCommit } : {}),
           updatedAt: parsed.updatedAt || new Date().toISOString(),
           turnOrder: Array.isArray(parsed.turnOrder) ? parsed.turnOrder.filter((t) => typeof t === "string") : [],
           files: parsed.files,
@@ -882,19 +900,29 @@ export class SessionDiffTracker {
         });
       }
     } else {
-      // `working` (staged + unstaged + untracked) or `base` (HEAD vs working tree + untracked)
+      // `working` (staged + unstaged + untracked vs current HEAD) or `base` (cumulative vs session baseCommit, falling back to HEAD)
       const info = getGitInfo(this.workspace);
       if (!info.isRepo) {
         errors.push(info.refusal || "Git metadata is unavailable in this workspace; switch to Session scope to inspect Nexus-owned changes.");
       } else {
         try {
-          const gitArgs = scope === "base"
-            ? ["diff", "--no-color", "-M", "HEAD"]
-            : ["diff", "--no-color", "-M", "HEAD"];
-          let rawDiff = "";
-          try {
-            rawDiff = runGit(this.workspace, gitArgs);
-          } catch {
+          const diffCandidates: string[][] =
+            scope === "base" && this.ledger.baseCommit
+              ? [
+                  ["diff", "--no-color", "-M", this.ledger.baseCommit],
+                  ["diff", "--no-color", "-M", "HEAD"],
+                ]
+              : [["diff", "--no-color", "-M", "HEAD"]];
+          let rawDiff: string | undefined;
+          for (const gitArgs of diffCandidates) {
+            try {
+              rawDiff = runGit(this.workspace, gitArgs);
+              break;
+            } catch {
+              // Fall back to the next candidate ref.
+            }
+          }
+          if (rawDiff === undefined) {
             // Unborn HEAD (no commits yet): combine cached + unstaged diffs.
             const unstaged = runGit(this.workspace, ["diff", "--no-color", "-M"]);
             const staged = runGit(this.workspace, ["diff", "--no-color", "--cached", "-M"]);
@@ -1050,7 +1078,7 @@ export function formatSessionDiffText(snapshot: SessionDiffReviewSnapshot): stri
     : snapshot.scope === "turn"
       ? `Turn diff (changes in turn ${snapshot.turnId ?? "latest"})`
       : snapshot.scope === "base"
-        ? "Base diff (HEAD vs working tree + untracked; ownership annotated)"
+        ? "Base diff (session base vs working tree + untracked; ownership annotated)"
         : "Working-tree diff (staged + unstaged + untracked; ownership annotated)";
 
   const lines: string[] = [];
