@@ -8,12 +8,18 @@ async function main() {
   const args = process.argv.slice(2);
   let outDir = "";
   let taskIds: string[] | undefined;
+  let liveLocalProvider = false;
+  let liveLocalHomeDir: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--out-dir" && args[i + 1]) {
       outDir = path.resolve(args[++i]);
     } else if (args[i] === "--tasks" && args[i + 1]) {
       taskIds = args[++i].split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (args[i] === "--live-local") {
+      liveLocalProvider = true;
+    } else if (args[i] === "--live-home" && args[i + 1]) {
+      liveLocalHomeDir = path.resolve(args[++i]);
     }
   }
 
@@ -26,6 +32,8 @@ async function main() {
   const result = await runRepresentativeEngineeringSuite({
     evidenceDir,
     ...(taskIds ? { taskIds } : {}),
+    ...(liveLocalProvider ? { liveLocalProvider: true } : {}),
+    ...(liveLocalHomeDir ? { liveLocalHomeDir } : {}),
   });
 
   fs.writeFileSync(path.join(outDir, "outcome-summary.json"), JSON.stringify(result.summary, null, 2) + "\n", "utf8");
