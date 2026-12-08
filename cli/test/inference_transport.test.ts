@@ -2554,3 +2554,137 @@ test("a stale keep-alive reset cannot send an operation POST more than once", as
     assert.deepEqual(durable.pendingInferenceCalls, []);
   });
 });
+
+test("chatCompletion 401 token-reload retry settles first lease as response_received before recursing", async () => {
+  let reqCount = 0;
+  await withServer((_req, res) => {
+    reqCount++;
+    if (reqCount === 1) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "expired token" } }));
+    } else {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "upstream error" } }));
+    }
+  }, async (base) => {
+    const events: string[] = [];
+    let nextId = 0;
+    const llm = client(base);
+    let reloaded = 0;
+    (llm as any).reloadAuthToken = () => {
+      reloaded++;
+      return reloaded === 1;
+    };
+
+    await withInferenceSubmissionAdmissionScope(async (scope) => {
+      activateInferenceSubmissionAdmissionScope(scope, () => 256, {
+        reserve: () => {
+          const id = ++nextId;
+          events.push(`reserve:${id}`);
+          return id;
+        },
+        markDispatched: (r) => {
+          events.push(`dispatch:${r}`);
+        },
+        settle: (r, outcome) => {
+          events.push(`settle:${r}:${outcome}`);
+        },
+      });
+      await assert.rejects(
+        () => llm.chatCompletion(msgs, []),
+        (err: unknown) => err instanceof InferenceError && err.httpStatus === 500,
+      );
+    });
+
+    assert.deepEqual(events, [
+      "reserve:1",
+      "dispatch:1",
+      "settle:1:response_received",
+      "reserve:2",
+      "dispatch:2",
+      "settle:2:unknown",
+    ]);
+  });
+});
+
+test("pre-dispatch throw after admission settles lease as not_dispatched in chat, stream, and native paths", async () => {
+  const runCase = async (
+    label: string,
+    makeClient: () => LocalLlmClient,
+    invoke: (llm: LocalLlmClient) => Promise<unknown>,
+  ) => {
+    const events: string[] = [];
+    let nextId = 0;
+    await withInferenceSubmissionAdmissionScope(async (scope) => {
+      activateInferenceSubmissionAdmissionScope(scope, () => 256, {
+        reserve: () => {
+          const id = ++nextId;
+          events.push(`reserve:${id}`);
+          return id;
+        },
+        markDispatched: (r) => {
+          events.push(`dispatch:${r}`);
+        },
+        settle: (r, outcome) => {
+          events.push(`settle:${r}:${outcome}`);
+        },
+      });
+      const llm = makeClient();
+      await assert.rejects(() => invoke(llm));
+    });
+    assert.deepEqual(events, ["reserve:1", "settle:1:not_dispatched"], `${label} must settle pre-dispatch failure as not_dispatched`);
+  };
+
+  // Trigger pre-dispatch failure via prepareCredential throwing before fetch
+  const failingClient = (extra: Record<string, unknown> = {}) => {
+    const llm = client("http://127.0.0.1:1/v1", extra);
+    (llm as any).prepareCredential = async () => {
+      throw new Error("simulated pre-dispatch credential failure");
+    };
+    return llm;
+  };
+
+  await runCase("chatCompletion", () => failingClient(), (llm) => llm.chatCompletion(msgs, []));
+  await runCase("chatCompletionStream", () => failingClient(), (llm) => llm.chatCompletionStream(msgs, [], () => {}));
+
+  setOperatorProviders([
+    { id: "anthropic-predispatch", label: "Anthropic predispatch fixture", protocol: "anthropic-messages", auth: "x-api-key", baseUrl: "http://127.0.0.1:1/v1", usage: "native", methods: [] },
+  ]);
+  try {
+    await runCase(
+      "nativeCompletion",
+      () => failingClient({ provider: "anthropic-predispatch" }),
+      (llm) => llm.chatCompletionStream(msgs, [], () => {}),
+    );
+  } finally {
+    setOperatorProviders([]);
+  }
+});
+
+test("stalled response body in probeAvailability and listModels aborts within deadline", async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.flushHeaders();
+    // Intentionally never end the body to simulate a stalled server after headers.
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const llm = client(base);
+
+    const probeStart = Date.now();
+    const probe = await llm.probeAvailability(undefined, { timeoutMs: 150 });
+    const probeElapsed = Date.now() - probeStart;
+    assert.equal(probe.available, false);
+    assert.equal(probe.timedOut, true);
+    assert.ok(probeElapsed < 2_000, `probeAvailability should abort stalled body promptly, took ${probeElapsed}ms`);
+
+    const listStart = Date.now();
+    await assert.rejects(() => llm.listModels(AbortSignal.timeout(150)));
+    const listElapsed = Date.now() - listStart;
+    assert.ok(listElapsed < 2_000, `listModels should abort stalled body promptly, took ${listElapsed}ms`);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
