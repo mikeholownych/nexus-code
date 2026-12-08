@@ -601,13 +601,18 @@ function abortedError(requestId?: string, partialText?: string): InferenceError 
   return new InferenceError("aborted", "operator", "Inference request aborted by operator", { requestId, partialText, failoverEligible: false });
 }
 
-function guardedStreamTokenCallback(onToken: StreamTokenCallback | undefined, signal: AbortSignal | undefined, requestId: string): StreamTokenCallback | undefined {
+function guardedStreamTokenCallback(
+  onToken: StreamTokenCallback | undefined,
+  signal: AbortSignal | undefined,
+  requestId: string,
+  partialText?: () => string,
+): StreamTokenCallback | undefined {
   if (!onToken) return undefined;
   return (token) => {
-    if (signal?.aborted) throw abortedError(requestId);
+    if (signal?.aborted) throw abortedError(requestId, partialText?.());
     onToken(token);
     // A callback may synchronously cancel the request while a single network chunk is still being parsed.
-    if (signal?.aborted) throw abortedError(requestId);
+    if (signal?.aborted) throw abortedError(requestId, partialText?.());
   };
 }
 
@@ -643,7 +648,12 @@ function formatCause(chain: TransportCause[]): string {
 
 /** Classify a fetch/read rejection. `operatorSignal` distinguishes operator abort from the request timeout. */
 function classifyTransportError(err: any, operatorSignal: AbortSignal | undefined, requestId: string, phase: "connect" | "stream", partialText = ""): InferenceError {
-  if (err instanceof InferenceError) return err;
+  if (err instanceof InferenceError) {
+    if (err.kind === "aborted" && !err.partialText && partialText) {
+      return abortedError(err.requestId ?? requestId, partialText);
+    }
+    return err;
+  }
   if (operatorSignal?.aborted) return abortedError(requestId, partialText);
   const transportCause = transportCauseChain(err);
   const timedOut = err?.name === "TimeoutError";
@@ -1369,39 +1379,42 @@ export class LocalLlmClient {
       await this.prepareCredential(currentEp);
       const query = this.conn.protocol === "anthropic-messages" ? "?limit=1000" : this.conn.protocol === "gemini-generate-content" ? "?pageSize=1000" : this.conn.providerId === "chatgpt" ? "?client_version=1.0.0" : "";
       const url = this.endpointUrl(currentEp, `/models${query}`);
+      const reqSignal = metadataSignal(signal);
       const res = await fetch(url, {
         headers: this.authorization(url),
-        signal: metadataSignal(signal),
+        signal: reqSignal,
         ...this.fetchPolicy(),
       });
 
       if (res.status === 401 && this.reloadAuthToken(url)) {
+        const retrySignal = metadataSignal(signal);
         const retryRes = await fetch(url, {
           headers: this.authorization(url),
-          signal: metadataSignal(signal),
+          signal: retrySignal,
           ...this.fetchPolicy(),
         });
-        if (retryRes.ok) return modelIds(await retryRes.json());
+        if (retryRes.ok) return modelIds(await readResponseBodyWithSignal(retryRes, () => retryRes.json(), retrySignal));
       }
 
       if (!res.ok) {
-        const text = await res.text().catch(() => "");
+        const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
       }
 
-      return modelIds(await res.json());
+      return modelIds(await readResponseBodyWithSignal(res, () => res.json(), reqSignal));
     });
   }
 
   /** Raw `/models` entries. Providers that publish capability metadata let the scheduler qualify resources. */
   async listModelCatalog(signal?: AbortSignal): Promise<Array<Record<string, any>>> {
     return this.executeWithFailover("listModelCatalog", async (currentEp) => {
-      const res = await fetch(this.endpointUrl(currentEp, "/models"), { headers: this.authorization(currentEp), signal: metadataSignal(signal), ...this.fetchPolicy() });
+      const reqSignal = metadataSignal(signal);
+      const res = await fetch(this.endpointUrl(currentEp, "/models"), { headers: this.authorization(currentEp), signal: reqSignal, ...this.fetchPolicy() });
       if (!res.ok) {
-        const text = await res.text().catch(() => "");
+        const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
       }
-      const data = (await res.json()) as { data?: Array<Record<string, any>> };
+      const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
       return Array.isArray(data.data) ? data.data : [];
     });
   }
@@ -1421,6 +1434,7 @@ export class LocalLlmClient {
     const required = currentInferenceOutputTokenLimitRequired();
     const admitted = beginCurrentInferenceSubmission(this.estimatedInferenceInputTokens(payloadChars), this.maxOutputTokens);
     if (required && (!Number.isSafeInteger(admitted.outputTokenLimit) || admitted.outputTokenLimit! < 1)) {
+      if (!admitted.lease.settled) settleCurrentInferenceSubmission(admitted.lease, "not_dispatched");
       throw new OperationInferenceAdmissionError("output_limit_unsupported", "A configured durable token budget did not produce a provider output-token limit; no provider request was sent.");
     }
     return { required, maxOutputTokens: admitted.outputTokenLimit ?? this.maxOutputTokens, lease: admitted.lease };
@@ -1467,10 +1481,11 @@ export class LocalLlmClient {
     const url = this.endpointUrl(ep, "/models");
     try {
       await this.prepareCredential(ep);
+      const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000);
       const res = await fetch(url, {
         // Marked so providers (and their logs) can tell a capability read from an availability probe.
         headers: { ...this.authorization(url), "X-Nexus-Purpose": "capabilities" },
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+        signal: reqSignal,
         ...this.fetchPolicy(),
       });
       if (res.status === 404) {
@@ -1482,7 +1497,7 @@ export class LocalLlmClient {
       if (!res.ok) {
         return { state: "unavailable", detail: `HTTP ${res.status}` };
       }
-      const data = (await res.json()) as { data?: Array<Record<string, any>> };
+      const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
       const entry = Array.isArray(data?.data) ? data.data.find((e) => e?.id === this.model) : undefined;
       // A catalog that cannot identify this model provides no contradictory identity evidence.
       if (!entry) {
@@ -1581,13 +1596,14 @@ export class LocalLlmClient {
     const url = `${root}/version`;
     try {
       await this.prepareCredential(this.endpoint);
+      const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
       const res = await fetch(url, {
         headers: { ...this.authorization(url), "X-Nexus-Purpose": "capabilities" },
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000),
+        signal: reqSignal,
         ...this.fetchPolicy(),
       });
       if (!res.ok) return undefined;
-      return parseVllmVersion(await res.json());
+      return parseVllmVersion(await readResponseBodyWithSignal(res, () => res.json(), reqSignal));
     } catch (err: any) {
       if (signal?.aborted) throw abortedError(randomUUID());
       return undefined;
@@ -1601,21 +1617,23 @@ export class LocalLlmClient {
     const cacheKey = `${this.endpoint}::${this.model}`;
     try {
       await this.prepareCredential(this.endpoint);
+      const versionSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
       const versionResponse = await fetch(versionUrl, {
         headers: { ...this.authorization(versionUrl), "X-Nexus-Purpose": "capabilities" },
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000),
+        signal: versionSignal,
         ...this.fetchPolicy(),
       });
-      if (!versionResponse.ok || !parseOllamaVersion(await versionResponse.json())) return false;
+      if (!versionResponse.ok || !parseOllamaVersion(await readResponseBodyWithSignal(versionResponse, () => versionResponse.json(), versionSignal))) return false;
+      const showSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
       const showResponse = await fetch(showUrl, {
         method: "POST",
         headers: { ...this.authorization(showUrl), "content-type": "application/json", "X-Nexus-Purpose": "capabilities" },
         body: JSON.stringify({ model: this.model }),
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000),
+        signal: showSignal,
         ...this.fetchPolicy(),
       });
       if (!showResponse.ok) return false;
-      const show = await showResponse.json();
+      const show = await readResponseBodyWithSignal(showResponse, () => showResponse.json(), showSignal);
       if (!show || typeof show !== "object" || Array.isArray(show)) return false;
       const showRecord = show as Record<string, unknown>;
       if (typeof showRecord.model === "string" && showRecord.model !== this.model) return false;
@@ -1652,14 +1670,15 @@ export class LocalLlmClient {
     ].filter((p) => p.kind === kind);
     for (const probe of probes) {
       try {
+        const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
         const res = await fetch(probe.url, {
           ...probe.init,
           headers: { ...(probe.init?.headers as Record<string, string> | undefined), ...this.authorization(probe.url), "X-Nexus-Purpose": "capabilities" },
-          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000),
+          signal: reqSignal,
           ...this.fetchPolicy(),
         });
         if (!res.ok) continue;
-        const found = parseServerContext(probe.kind, await res.json(), this.model);
+        const found = parseServerContext(probe.kind, await readResponseBodyWithSignal(res, () => res.json(), reqSignal), this.model);
         if (found) {
           LocalLlmClient.serverContextCache.set(cacheKey, found);
           return found;
@@ -1783,13 +1802,14 @@ export class LocalLlmClient {
 
   private async probeEndpointAt(idx: number, signal: AbortSignal | undefined, timeoutMs: number | undefined): Promise<ProbeResult> {
     const timeout = AbortSignal.timeout(timeoutMs ?? 5_000);
+    const reqSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
     try {
       const res = await this.fetchResendingStale(this.endpointUrl(this.endpoints[idx], "/models"), {
         headers: this.authorization(this.endpoints[idx]),
-        signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
+        signal: reqSignal,
         ...this.fetchPolicy(),
       });
-      const body = await res.text().catch(() => "");
+      const body = await readResponseBodyWithSignal(res, () => res.text(), reqSignal);
       if (res.status < 500 && res.status !== 429 && res.status !== 408) {
         return { available: true, condition: "AVAILABLE", httpStatus: res.status };
       }
@@ -1881,33 +1901,21 @@ export class LocalLlmClient {
     return this.executeWithFailover("chatCompletion", async (currentEp) => {
       if (signal?.aborted) throw abortedError(requestId);
       const outputLimit = this.admitInferenceOutputTokens(JSON.stringify(messages).length + JSON.stringify(tools).length);
-      const url = this.endpointUrl(currentEp, "/chat/completions");
-      await this.prepareCredential(currentEp, requestId);
-      this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
+      let leaseSettled = false;
+      let dispatchMarked = false;
+      const settleLease = (outcome: "response_received" | "unknown" | "not_dispatched"): void => {
+        if (leaseSettled) return;
+        leaseSettled = true;
+        settleCurrentInferenceSubmission(outputLimit.lease, outcome);
+      };
+      try {
+        const url = this.endpointUrl(currentEp, "/chat/completions");
+        await this.prepareCredential(currentEp, requestId);
+        this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
 
-      // 1. Egress Interception & Quarantine (DISC-001..003, CTX-006, FAIL-003)
-      const egressEvaluation = this.boundary.evaluateEgress(
-        messages,
-        currentEp,
-        {
-          taskId: this.taskId,
-          sessionId: this.sessionId,
-          sourceBoundary: "HOST_LOCAL",
-        }
-      );
-
-      if (!egressEvaluation.allowed) {
-        throw egressDenied(
-          egressEvaluation.reason || `Egress to endpoint '${currentEp}' denied by InformationFlowBoundary [FAIL-003].`
-        );
-      }
-
-      const outboundMessages: ChatMessage[] = this.sanitizeHistory(egressEvaluation.sanitizedPayload || messages);
-
-      let outboundTools = tools;
-      if (tools.length > 0) {
-        const toolsEgress = this.boundary.evaluateEgress(
-          tools,
+        // 1. Egress Interception & Quarantine (DISC-001..003, CTX-006, FAIL-003)
+        const egressEvaluation = this.boundary.evaluateEgress(
+          messages,
           currentEp,
           {
             taskId: this.taskId,
@@ -1915,97 +1923,122 @@ export class LocalLlmClient {
             sourceBoundary: "HOST_LOCAL",
           }
         );
-        if (!toolsEgress.allowed) {
+
+        if (!egressEvaluation.allowed) {
           throw egressDenied(
-            toolsEgress.reason || `Egress of tools to endpoint '${currentEp}' denied by InformationFlowBoundary [FAIL-003].`
+            egressEvaluation.reason || `Egress to endpoint '${currentEp}' denied by InformationFlowBoundary [FAIL-003].`
           );
         }
-        outboundTools = toolsEgress.sanitizedPayload || tools;
-      }
-      outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", outboundTools);
 
-      const payload: any = this.chatBody(
-        false,
-        outboundMessages,
-        outboundTools,
-        toolChoice,
-        outputLimit.maxOutputTokens,
-        outputLimit.required || !this.conn.providerId,
-      ).body;
-      this.omitUnsupported(payload);
-      this.requireSerializedOutputTokenLimit(payload, requestId, outputLimit.required, outputLimit.maxOutputTokens);
-      this.applyToolGrammar(currentEp, requestId, payload, outboundTools);
+        const outboundMessages: ChatMessage[] = this.sanitizeHistory(egressEvaluation.sanitizedPayload || messages);
 
-      let watchdog: StreamWatchdog | undefined;
-      let res: Response;
-      let data: any;
-      let responseHeadersReceived = false;
-      let parsingSuccessfulJsonBody = false;
-      let dispatchMarked = false;
-      let requestFailure: InferenceError | undefined;
-      try {
-        markCurrentInferenceSubmissionDispatched(outputLimit.lease);
-        dispatchMarked = true;
-        // The dispatch marker is a durability barrier and may be slow on a loaded filesystem. Start the
-        // provider request deadline only after it is saved, so checkpoint latency cannot expire an unsent request.
-        watchdog = this.createWatchdog(signal, currentEp);
-        res = await this.fetchResendingStale(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...this.authorization(url),
-            ...this.providerHeaders(messages),
-            "X-Request-ID": requestId,
-            ...this.routingHeaders(currentEp),
-          },
-          body: JSON.stringify(payload),
-          signal: watchdog.signal,
-          ...this.fetchPolicy(),
-        });
-        responseHeadersReceived = true;
+        let outboundTools = tools;
+        if (tools.length > 0) {
+          const toolsEgress = this.boundary.evaluateEgress(
+            tools,
+            currentEp,
+            {
+              taskId: this.taskId,
+              sessionId: this.sessionId,
+              sourceBoundary: "HOST_LOCAL",
+            }
+          );
+          if (!toolsEgress.allowed) {
+            throw egressDenied(
+              toolsEgress.reason || `Egress of tools to endpoint '${currentEp}' denied by InformationFlowBoundary [FAIL-003].`
+            );
+          }
+          outboundTools = toolsEgress.sanitizedPayload || tools;
+        }
+        outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", outboundTools);
 
-        if (res.status === 401 && this.reloadAuthToken(url)) {
-          watchdog.done();
+        const payload: any = this.chatBody(
+          false,
+          outboundMessages,
+          outboundTools,
+          toolChoice,
+          outputLimit.maxOutputTokens,
+          outputLimit.required || !this.conn.providerId,
+        ).body;
+        this.omitUnsupported(payload);
+        this.requireSerializedOutputTokenLimit(payload, requestId, outputLimit.required, outputLimit.maxOutputTokens);
+        this.applyToolGrammar(currentEp, requestId, payload, outboundTools);
+
+        let watchdog: StreamWatchdog | undefined;
+        let res: Response;
+        let data: any;
+        let responseHeadersReceived = false;
+        let parsingSuccessfulJsonBody = false;
+        let requestFailure: InferenceError | undefined;
+        let retryAfter401 = false;
+        try {
+          markCurrentInferenceSubmissionDispatched(outputLimit.lease);
+          dispatchMarked = true;
+          // The dispatch marker is a durability barrier and may be slow on a loaded filesystem. Start the
+          // provider request deadline only after it is saved, so checkpoint latency cannot expire an unsent request.
+          watchdog = this.createWatchdog(signal, currentEp);
+          res = await this.fetchResendingStale(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...this.authorization(url),
+              ...this.providerHeaders(messages),
+              "X-Request-ID": requestId,
+              ...this.routingHeaders(currentEp),
+            },
+            body: JSON.stringify(payload),
+            signal: watchdog.signal,
+            ...this.fetchPolicy(),
+          });
+          responseHeadersReceived = true;
+
+          if (res.status === 401 && this.reloadAuthToken(url)) {
+            settleLease("response_received");
+            watchdog.done();
+            retryAfter401 = true;
+          } else if (!res.ok) {
+            const errText = await readResponseBodyWithSignal(res, () => res.text(), watchdog.signal);
+            throw this.httpError(res.status, errText, requestId, res.headers);
+          } else {
+            parsingSuccessfulJsonBody = true;
+            data = await readResponseBodyWithSignal(res, () => res.json(), watchdog.signal);
+            parsingSuccessfulJsonBody = false;
+          }
+        } catch (err: any) {
+          watchdog?.done();
+          if (err instanceof InferenceAdmissionPersistenceError) throw err;
+          requestFailure = parsingSuccessfulJsonBody && err?.name === "SyntaxError"
+            ? new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false })
+            : classifyTransportError(err, signal, requestId, "connect");
+          throw requestFailure;
+        } finally {
+          watchdog?.done();
+          settleLease(
+            requestFailure ? failureAdmissionOutcome(requestFailure, dispatchMarked) : responseHeadersReceived ? "response_received" : dispatchMarked ? "unknown" : "not_dispatched",
+          );
+        }
+        if (retryAfter401) {
           await this.reverifyExpiredKind(signal);
           return this.chatCompletionOnce(messages, tools, requestId, signal, toolChoice);
         }
-
-        if (!res.ok) {
-          const errText = await readResponseBodyWithSignal(res, () => res.text(), watchdog.signal);
-          throw this.httpError(res.status, errText, requestId, res.headers);
+        const executions = this.pending?.executions;
+        this.pending = {
+          usage: chatUsage(data.usage),
+          providerRequestId: data.id,
+          effectiveModel: (data as any).model,
+          endpoint: currentEp,
+          ...(executions !== undefined ? { executions } : {}),
+        };
+        if (!data.choices || data.choices.length === 0) {
+          throw new InferenceError("protocol_error", "provider", "Model returned empty choices array", { requestId, failoverEligible: false });
         }
-        parsingSuccessfulJsonBody = true;
-        data = await readResponseBodyWithSignal(res, () => res.json(), watchdog.signal);
-        parsingSuccessfulJsonBody = false;
-      } catch (err: any) {
-        watchdog?.done();
-        if (err instanceof InferenceAdmissionPersistenceError) throw err;
-        requestFailure = parsingSuccessfulJsonBody && err?.name === "SyntaxError"
-          ? new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false })
-          : classifyTransportError(err, signal, requestId, "connect");
-        throw requestFailure;
-      } finally {
-        watchdog?.done();
-        settleCurrentInferenceSubmission(
-          outputLimit.lease,
-          requestFailure ? failureAdmissionOutcome(requestFailure, dispatchMarked) : responseHeadersReceived ? "response_received" : dispatchMarked ? "unknown" : "not_dispatched",
-        );
-      }
-      const executions = this.pending?.executions;
-      this.pending = {
-        usage: chatUsage(data.usage),
-        providerRequestId: data.id,
-        effectiveModel: (data as any).model,
-        endpoint: currentEp,
-        ...(executions !== undefined ? { executions } : {}),
-      };
-      if (!data.choices || data.choices.length === 0) {
-        throw new InferenceError("protocol_error", "provider", "Model returned empty choices array", { requestId, failoverEligible: false });
-      }
 
-      const result = parseChatResponse(data);
-      this.refuseChatFinish(result, requestId);
-      return result.message;
+        const result = parseChatResponse(data);
+        this.refuseChatFinish(result, requestId);
+        return result.message;
+      } finally {
+        if (!leaseSettled) settleLease(dispatchMarked ? "unknown" : "not_dispatched");
+      }
     });
   }
 
@@ -2138,125 +2171,136 @@ export class LocalLlmClient {
     return this.executeWithFailover("chatCompletionStream", async (currentEp) => {
       if (signal?.aborted) throw abortedError(requestId);
       const outputLimit = this.admitInferenceOutputTokens(JSON.stringify(messages).length + JSON.stringify(tools).length);
-      const url = this.endpointUrl(currentEp, "/chat/completions");
-      await this.prepareCredential(currentEp, requestId);
-      this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
-
-      const payload = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
-
-      let watchdog: StreamWatchdog | undefined;
-      let res: Response;
+      let leaseSettled = false;
       let dispatchMarked = false;
+      const settleLease = (outcome: "response_received" | "unknown" | "not_dispatched"): void => {
+        if (leaseSettled) return;
+        leaseSettled = true;
+        settleCurrentInferenceSubmission(outputLimit.lease, outcome);
+      };
       try {
-        markCurrentInferenceSubmissionDispatched(outputLimit.lease);
-        dispatchMarked = true;
-        // Do not charge the durable dispatch-marker write against the provider's response deadline.
-        watchdog = this.createWatchdog(signal, currentEp, true);
-        res = await this.fetchResendingStale(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...this.authorization(url),
-            ...this.providerHeaders(messages),
-            "X-Request-ID": requestId,
-            ...this.routingHeaders(currentEp),
-          },
-          body: JSON.stringify(payload),
-          signal: watchdog.signal,
-          ...this.fetchPolicy(),
-        });
-      } catch (err: any) {
-        watchdog?.done();
-        if (err instanceof InferenceAdmissionPersistenceError) {
-          settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
-          throw err;
-        }
-        const classified = classifyTransportError(err, signal, requestId, "connect");
-        settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
-        // A resend happens only inside fetchResendingStale (stale keep-alive, before any response byte); any other
-        // rejection goes to the agent loop.
-        throw classified;
-      }
+        const url = this.endpointUrl(currentEp, "/chat/completions");
+        await this.prepareCredential(currentEp, requestId);
+        this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
 
-      const requestWatchdog = watchdog!;
-      if (res.status === 401 && this.reloadAuthToken(url)) {
-        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-        requestWatchdog.done();
-        await this.reverifyExpiredKind(signal);
-        return this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal);
-      }
+        const payload = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
 
-      if (!res.ok || !res.body) {
+        let watchdog: StreamWatchdog | undefined;
+        let res: Response;
         try {
-          const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
-          const failure = this.httpError(res.status, errText, requestId, res.headers);
-          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
-          throw failure;
+          markCurrentInferenceSubmissionDispatched(outputLimit.lease);
+          dispatchMarked = true;
+          // Do not charge the durable dispatch-marker write against the provider's response deadline.
+          watchdog = this.createWatchdog(signal, currentEp, true);
+          res = await this.fetchResendingStale(url, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...this.authorization(url),
+              ...this.providerHeaders(messages),
+              "X-Request-ID": requestId,
+              ...this.routingHeaders(currentEp),
+            },
+            body: JSON.stringify(payload),
+            signal: watchdog.signal,
+            ...this.fetchPolicy(),
+          });
         } catch (err: any) {
-          if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
-          const classified = classifyTransportError(err, signal, requestId, "stream");
-          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
+          watchdog?.done();
+          if (err instanceof InferenceAdmissionPersistenceError) {
+            settleLease(dispatchMarked ? "unknown" : "not_dispatched");
+            throw err;
+          }
+          const classified = classifyTransportError(err, signal, requestId, "connect");
+          settleLease(failureAdmissionOutcome(classified, dispatchMarked));
+          // A resend happens only inside fetchResendingStale (stale keep-alive, before any response byte); any other
+          // rejection goes to the agent loop.
           throw classified;
+        }
+
+        const requestWatchdog = watchdog!;
+        if (res.status === 401 && this.reloadAuthToken(url)) {
+          settleLease("response_received");
+          requestWatchdog.done();
+          await this.reverifyExpiredKind(signal);
+          return this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal);
+        }
+
+        if (!res.ok || !res.body) {
+          try {
+            const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
+            const failure = this.httpError(res.status, errText, requestId, res.headers);
+            settleLease(failureAdmissionOutcome(failure, dispatchMarked));
+            throw failure;
+          } catch (err: any) {
+            if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
+            const classified = classifyTransportError(err, signal, requestId, "stream");
+            settleLease(failureAdmissionOutcome(classified, dispatchMarked));
+            throw classified;
+          } finally {
+            requestWatchdog.done();
+          }
+        }
+
+        this.lastAdmission = parseAdmissionHeaders((name) => res.headers.get(name));
+        this.pending = { endpoint: currentEp, executions: this.pending?.executions };
+        let parser!: ReturnType<typeof chatStreamParser>;
+        parser = chatStreamParser(guardedStreamTokenCallback(onToken, signal, requestId, () => parser.text()));
+        const syncReported = () => {
+          const r = parser.reported();
+          if (this.pending) {
+            if (r.usage) this.pending.usage = r.usage;
+            if (r.id) this.pending.providerRequestId ??= r.id;
+            if (r.model) this.pending.effectiveModel ??= r.model;
+          }
+        };
+
+        try {
+          await readChatStream(res.body, parser, () => requestWatchdog.onChunk(), requestWatchdog.signal);
+        } catch (streamErr: any) {
+          syncReported();
+          if (streamErr instanceof ChatErrorFrame) {
+            const failure = this.fromChatErrorFrame(streamErr, requestId);
+            settleLease(failureAdmissionOutcome(failure, dispatchMarked));
+            throw failure;
+          }
+          if (streamErr instanceof ProviderStreamError) {
+            const failure = this.fromStreamError(streamErr, requestId);
+            settleLease(failureAdmissionOutcome(failure, dispatchMarked));
+            throw failure;
+          }
+          const classified = classifyTransportError(streamErr, signal, requestId, "stream", parser.text());
+          // A transport error after the terminal event cannot change the (already complete) response.
+          const postCompletionTransportError = parser.complete() && !(streamErr instanceof InferenceError) && classified.kind !== "aborted";
+          if (!postCompletionTransportError) {
+            settleLease("unknown");
+            throw classified;
+          }
         } finally {
           requestWatchdog.done();
         }
-      }
-
-      this.lastAdmission = parseAdmissionHeaders((name) => res.headers.get(name));
-      this.pending = { endpoint: currentEp, executions: this.pending?.executions };
-      const parser = chatStreamParser(guardedStreamTokenCallback(onToken, signal, requestId));
-      const syncReported = () => {
-        const r = parser.reported();
-        if (this.pending) {
-          if (r.usage) this.pending.usage = r.usage;
-          if (r.id) this.pending.providerRequestId ??= r.id;
-          if (r.model) this.pending.effectiveModel ??= r.model;
-        }
-      };
-
-      try {
-        await readChatStream(res.body, parser, () => requestWatchdog.onChunk());
-      } catch (streamErr: any) {
+        settleLease("response_received");
         syncReported();
-        if (streamErr instanceof ChatErrorFrame) {
-          const failure = this.fromChatErrorFrame(streamErr, requestId);
-          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
-          throw failure;
+
+        const result = parser.result();
+        this.refuseChatFinish(result, requestId, true);
+
+        // The stream completed with nothing in it; the non-streaming re-request is a new operation with its own
+        // X-Request-ID so the provider's records never show two executions under one request ID.
+        if (!result.text && !(result.message as any).reasoning_content && !result.message.tool_calls?.length) {
+          if (this.pending) this.pending.executions = 2;
+          else this.pending = { endpoint: currentEp, executions: 2 };
+          this.emitDiagnostic("error", pc.dim(`[nexus] Empty stream from ${this.conn.label}; re-requesting non-streaming completion (executions: 2).`));
+          const res = await this.chatCompletionOnce(messages, tools, randomUUID(), signal);
+          if (this.pending) this.pending.executions = 2;
+          else this.pending = { endpoint: currentEp, executions: 2 };
+          return res;
         }
-        if (streamErr instanceof ProviderStreamError) {
-          const failure = this.fromStreamError(streamErr, requestId);
-          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
-          throw failure;
-        }
-        const classified = classifyTransportError(streamErr, signal, requestId, "stream", parser.text());
-        // A transport error after the terminal event cannot change the (already complete) response.
-        const postCompletionTransportError = parser.complete() && !(streamErr instanceof InferenceError) && classified.kind !== "aborted";
-        if (!postCompletionTransportError) {
-          settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
-          throw classified;
-        }
+
+        return result.message;
       } finally {
-        requestWatchdog.done();
+        if (!leaseSettled) settleLease(dispatchMarked ? "unknown" : "not_dispatched");
       }
-      settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-      syncReported();
-
-      const result = parser.result();
-      this.refuseChatFinish(result, requestId, true);
-
-      // The stream completed with nothing in it; the non-streaming re-request is a new operation with its own
-      // X-Request-ID so the provider's records never show two executions under one request ID.
-      if (!result.text && !(result.message as any).reasoning_content && !result.message.tool_calls?.length) {
-        if (this.pending) this.pending.executions = 2;
-        else this.pending = { endpoint: currentEp, executions: 2 };
-        this.emitDiagnostic("error", pc.dim(`[nexus] Empty stream from ${this.conn.label}; re-requesting non-streaming completion (executions: 2).`));
-        const res = await this.chatCompletionOnce(messages, tools, randomUUID(), signal);
-        if (this.pending) this.pending.executions = 2;
-        else this.pending = { endpoint: currentEp, executions: 2 };
-        return res;
-      }
-
-      return result.message;
     });
   }
 
@@ -2325,155 +2369,171 @@ export class LocalLlmClient {
     return this.executeWithFailover(stream ? "chatCompletionStream" : "chatCompletion", async (currentEp) => {
       if (signal?.aborted) throw abortedError(requestId);
       const outputLimit = this.admitInferenceOutputTokens(JSON.stringify(messages).length + JSON.stringify(tools).length);
-      await this.prepareCredential(currentEp, requestId);
-      this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
-      const outbound = this.egress(messages, tools, currentEp);
-      const wire = wireProtocol(this.conn.protocol);
-      const owner = `${this.conn.providerId}:${this.model}`;
-      const input: NativeRequestInput = {
-        model: this.model,
-        messages: outbound.messages,
-        tools: outbound.tools,
-        temperature: this.temperature,
-        maxOutputTokens: outputLimit.maxOutputTokens,
-        stream,
-        owner,
-        reasoningEffort: this.reasoningEffort,
-        thinkingBudget: this.thinkingBudget,
-        ...(promptCacheEnabled(this.conn) ? { cacheHints: true } : {}),
-      };
-      const req = wire.build(input);
-      this.omitUnsupported(req.body);
-      this.requireSerializedOutputTokenLimit(req.body, requestId, outputLimit.required, outputLimit.maxOutputTokens);
-      if (req.droppedState) {
-        this.emitDiagnostic("error", pc.dim(`[nexus] ${req.droppedState} earlier assistant turn(s) carry reasoning state owned by another provider/model or altered since capture; it is not replayed to ${owner} (visible text and tool calls are kept).`));
-      }
-      if (this.conn.auth === "gcp-adc") {
-        try {
-          req.path = vertexPath(req.path, resolveVertexTarget(process.env));
-        } catch (err: any) {
-          throw new InferenceError("configuration_error", "client", `Cannot build the ${this.conn.label} URL: ${err?.message ?? "invalid project or location"}`, { requestId, failoverEligible: false });
-        }
-      }
-      const url = this.endpointUrl(currentEp, req.path);
-      this.pending = { endpoint: currentEp };
-      let watchdog: StreamWatchdog | undefined;
-      let res: Response;
+      let leaseSettled = false;
       let dispatchMarked = false;
-      const payload = JSON.stringify(req.body);
-      const headers: Record<string, string> = { "Content-Type": "application/json", ...this.authorization(url), ...this.providerHeaders(outbound.messages), "X-Request-ID": requestId };
-      if (wire.sign) {
-        try {
-          Object.assign(headers, wire.sign({ url, method: "POST", headers, body: payload }, process.env));
-        } catch (err: any) {
-          throw new InferenceError("configuration_error", "client", `Cannot sign the request for provider '${this.conn.providerId}': ${err?.message ?? "signing failed"}`, { requestId, failoverEligible: false, condition: "AUTH_FAILURE" });
-        }
-      }
+      const settleLease = (outcome: "response_received" | "unknown" | "not_dispatched"): void => {
+        if (leaseSettled) return;
+        leaseSettled = true;
+        settleCurrentInferenceSubmission(outputLimit.lease, outcome);
+      };
       try {
-        markCurrentInferenceSubmissionDispatched(outputLimit.lease);
-        dispatchMarked = true;
-        // The durable dispatch marker must be saved before starting the per-request deadline.
-        watchdog = this.createWatchdog(signal, currentEp, stream);
-        res = await this.fetchResendingStale(url, {
-          method: "POST",
-          headers,
-          body: payload,
-          signal: watchdog.signal,
-          ...this.fetchPolicy(),
-        });
-      } catch (err: any) {
-        watchdog?.done();
-        if (err instanceof InferenceAdmissionPersistenceError) {
-          settleCurrentInferenceSubmission(outputLimit.lease, dispatchMarked ? "unknown" : "not_dispatched");
-          throw err;
+        await this.prepareCredential(currentEp, requestId);
+        this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
+        const outbound = this.egress(messages, tools, currentEp);
+        const wire = wireProtocol(this.conn.protocol);
+        const owner = `${this.conn.providerId}:${this.model}`;
+        const input: NativeRequestInput = {
+          model: this.model,
+          messages: outbound.messages,
+          tools: outbound.tools,
+          temperature: this.temperature,
+          maxOutputTokens: outputLimit.maxOutputTokens,
+          stream,
+          owner,
+          reasoningEffort: this.reasoningEffort,
+          thinkingBudget: this.thinkingBudget,
+          ...(promptCacheEnabled(this.conn) ? { cacheHints: true } : {}),
+        };
+        const req = wire.build(input);
+        this.omitUnsupported(req.body);
+        this.requireSerializedOutputTokenLimit(req.body, requestId, outputLimit.required, outputLimit.maxOutputTokens);
+        if (req.droppedState) {
+          this.emitDiagnostic("error", pc.dim(`[nexus] ${req.droppedState} earlier assistant turn(s) carry reasoning state owned by another provider/model or altered since capture; it is not replayed to ${owner} (visible text and tool calls are kept).`));
         }
-        const classified = classifyTransportError(err, signal, requestId, "connect");
-        settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
-        throw classified;
-      }
-      const requestWatchdog = watchdog!;
-      if (!res.ok || (stream && !res.body)) {
+        if (this.conn.auth === "gcp-adc") {
+          try {
+            req.path = vertexPath(req.path, resolveVertexTarget(process.env));
+          } catch (err: any) {
+            throw new InferenceError("configuration_error", "client", `Cannot build the ${this.conn.label} URL: ${err?.message ?? "invalid project or location"}`, { requestId, failoverEligible: false });
+          }
+        }
+        const url = this.endpointUrl(currentEp, req.path);
+        this.pending = { endpoint: currentEp };
+        let watchdog: StreamWatchdog | undefined;
+        let res: Response;
+        const payload = JSON.stringify(req.body);
+        const headers: Record<string, string> = { "Content-Type": "application/json", ...this.authorization(url), ...this.providerHeaders(outbound.messages), "X-Request-ID": requestId };
+        if (wire.sign) {
+          try {
+            Object.assign(headers, wire.sign({ url, method: "POST", headers, body: payload }, process.env));
+          } catch (err: any) {
+            throw new InferenceError("configuration_error", "client", `Cannot sign the request for provider '${this.conn.providerId}': ${err?.message ?? "signing failed"}`, { requestId, failoverEligible: false, condition: "AUTH_FAILURE" });
+          }
+        }
         try {
-          const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
-          const failure = this.httpError(res.status, errText, requestId, res.headers);
-          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
-          throw failure;
+          markCurrentInferenceSubmissionDispatched(outputLimit.lease);
+          dispatchMarked = true;
+          // The durable dispatch marker must be saved before starting the per-request deadline.
+          watchdog = this.createWatchdog(signal, currentEp, stream);
+          res = await this.fetchResendingStale(url, {
+            method: "POST",
+            headers,
+            body: payload,
+            signal: watchdog.signal,
+            ...this.fetchPolicy(),
+          });
         } catch (err: any) {
-          if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
-          const classified = classifyTransportError(err, signal, requestId, "stream");
-          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(classified, dispatchMarked));
+          watchdog?.done();
+          if (err instanceof InferenceAdmissionPersistenceError) {
+            settleLease(dispatchMarked ? "unknown" : "not_dispatched");
+            throw err;
+          }
+          const classified = classifyTransportError(err, signal, requestId, "connect");
+          settleLease(failureAdmissionOutcome(classified, dispatchMarked));
           throw classified;
-        } finally {
-          requestWatchdog.done();
         }
-      }
-      const keepReasoning = Boolean(this.reasoningEffort);
-      let result: NativeResult;
-      if (!stream) {
-        let data: any;
-        try {
-          data = await readResponseBodyWithSignal(res, () => res.json(), requestWatchdog.signal);
-          settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-        } catch (err: any) {
-          if (err instanceof InferenceAdmissionPersistenceError) throw err;
-          settleCurrentInferenceSubmission(outputLimit.lease, "unknown");
-          if (err?.name === "SyntaxError") throw new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false });
-          throw classifyTransportError(err, signal, requestId, "stream");
-        } finally {
-          watchdog.done();
+        const requestWatchdog = watchdog!;
+        if (!res.ok || (stream && !res.body)) {
+          try {
+            const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
+            const failure = this.httpError(res.status, errText, requestId, res.headers);
+            settleLease(failureAdmissionOutcome(failure, dispatchMarked));
+            throw failure;
+          } catch (err: any) {
+            if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
+            const classified = classifyTransportError(err, signal, requestId, "stream");
+            settleLease(failureAdmissionOutcome(classified, dispatchMarked));
+            throw classified;
+          } finally {
+            requestWatchdog.done();
+          }
         }
-        try {
-          result = wire.parse(data, owner, keepReasoning);
-        } catch (e) {
-          throw e instanceof ProviderStreamError ? this.fromStreamError(e, requestId) : e;
+        const keepReasoning = Boolean(this.reasoningEffort);
+        let result: NativeResult;
+        if (!stream) {
+          let data: any;
+          try {
+            data = await readResponseBodyWithSignal(res, () => res.json(), requestWatchdog.signal);
+            settleLease("response_received");
+          } catch (err: any) {
+            if (err instanceof InferenceAdmissionPersistenceError) throw err;
+            settleLease("unknown");
+            if (err?.name === "SyntaxError") throw new InferenceError("malformed_event", "provider", "Provider returned a non-JSON response body.", { requestId, failoverEligible: false });
+            throw classifyTransportError(err, signal, requestId, "stream");
+          } finally {
+            watchdog.done();
+          }
+          try {
+            result = wire.parse(data, owner, keepReasoning);
+          } catch (e) {
+            throw e instanceof ProviderStreamError ? this.fromStreamError(e, requestId) : e;
+          }
+        } else {
+          let parser!: ReturnType<typeof wire.stream>;
+          parser = wire.stream(owner, keepReasoning, guardedStreamTokenCallback(onToken, signal, requestId, () => parser.text()));
+          try {
+            await (wire.readStream ?? readSse)(
+              res.body!,
+              (name, raw) => {
+                let data: any;
+                try {
+                  data = JSON.parse(raw);
+                } catch {
+                  throw new ProviderStreamError(`Malformed stream event: ${raw.slice(0, 120)}`, undefined, parser.text(), true);
+                }
+                parser.event(name, data);
+              },
+              () => requestWatchdog.onChunk(),
+              requestWatchdog.signal,
+            );
+          } catch (err: any) {
+            if (err instanceof InferenceAdmissionPersistenceError) throw err;
+            const failure = err instanceof ProviderStreamError
+              ? this.fromStreamError(err, requestId)
+              : classifyTransportError(err, signal, requestId, "stream", parser.text());
+            settleLease(failureAdmissionOutcome(failure, dispatchMarked));
+            throw failure;
+          } finally {
+            requestWatchdog.done();
+          }
+          settleLease("response_received");
+          try {
+            result = parser.result();
+          } catch (e) {
+            throw e instanceof ProviderStreamError ? this.fromStreamError(e, requestId) : e;
+          }
         }
-      } else {
-        const parser = wire.stream(owner, keepReasoning, guardedStreamTokenCallback(onToken, signal, requestId));
-        try {
-          await (wire.readStream ?? readSse)(
-            res.body!,
-            (name, raw) => {
-              let data: any;
-              try {
-                data = JSON.parse(raw);
-              } catch {
-                throw new ProviderStreamError(`Malformed stream event: ${raw.slice(0, 120)}`, undefined, parser.text(), true);
-              }
-              parser.event(name, data);
-            },
-            () => requestWatchdog.onChunk(),
+        this.pending = { endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel, executions: this.pending?.executions };
+        if (result.finish === "incomplete") {
+          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended before the provider's terminal event; response is incomplete and no tool call from it runs.", {
+            requestId,
+            partialText: result.text,
+          });
+        }
+        if (result.finish === "length") {
+          throw new InferenceError(
+            "output_truncated",
+            "client",
+            result.message.tool_calls?.length
+              ? "Model output was truncated (max output tokens) inside a tool call; refusing to run partial arguments."
+              : "Model output was truncated (max output tokens); refusing to treat it as a complete answer.",
+            { requestId, partialText: result.text, failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
           );
-        } catch (err: any) {
-          if (err instanceof InferenceAdmissionPersistenceError) throw err;
-          const failure = err instanceof ProviderStreamError
-            ? this.fromStreamError(err, requestId)
-            : classifyTransportError(err, signal, requestId, "stream", parser.text());
-          settleCurrentInferenceSubmission(outputLimit.lease, failureAdmissionOutcome(failure, dispatchMarked));
-          throw failure;
-        } finally {
-          requestWatchdog.done();
         }
-        settleCurrentInferenceSubmission(outputLimit.lease, "response_received");
-        result = parser.result();
+        return result.message;
+      } finally {
+        if (!leaseSettled) settleLease(dispatchMarked ? "unknown" : "not_dispatched");
       }
-      this.pending = { endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel, executions: this.pending?.executions };
-      if (result.finish === "incomplete") {
-        throw new InferenceError("stream_incomplete", "transport", "Inference stream ended before the provider's terminal event; response is incomplete and no tool call from it runs.", {
-          requestId,
-          partialText: result.text,
-        });
-      }
-      if (result.finish === "length") {
-        throw new InferenceError(
-          "output_truncated",
-          "client",
-          result.message.tool_calls?.length
-            ? "Model output was truncated (max output tokens) inside a tool call; refusing to run partial arguments."
-            : "Model output was truncated (max output tokens); refusing to treat it as a complete answer.",
-          { requestId, partialText: result.text, failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
-        );
-      }
-      return result.message;
     });
   }
 

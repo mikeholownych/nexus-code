@@ -151,6 +151,8 @@ export interface ValidationCheckRecord {
   processIdentity?: ProcessIdentity;
   /** Detached process group created by the validation supervisor for command cancellation. */
   childPgid?: number;
+  /** Kernel identity of the detached child process group leader captured at start time. */
+  childProcessIdentity?: ProcessIdentity;
   guardPath?: string;
   exitReceiptPath?: string;
   retryOf?: string;
