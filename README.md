@@ -1,24 +1,37 @@
-# Nexus Code
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/nexus-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/nexus-logo-light.svg" />
+    <img alt="Nexus Code" src="docs/assets/nexus-logo-light.svg" width="360" height="72" />
+  </picture>
 
-[![GitHub Release](https://img.shields.io/github/v/release/mikeholownych/nexus-code?include_prereleases&style=flat-square&color=blue)](https://github.com/mikeholownych/nexus-code/releases)
-[![npm](https://img.shields.io/npm/v/@nexus-code-ai/nexus-code?style=flat-square&color=cb3837)](https://www.npmjs.com/package/@nexus-code-ai/nexus-code)
-[![CI Status](https://img.shields.io/github/actions/workflow/status/mikeholownych/nexus-code/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mikeholownych/nexus-code/actions)
-[![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-yellow.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20x86__64-orange?style=flat-square)](docs/DEVELOPMENT.md#release-package)
-[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-brightgreen?style=flat-square)](https://nodejs.org/)
-[![Rust](https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-red?style=flat-square)](https://www.rust-lang.org/)
+  <p><strong>Open-source local AI coding agent &amp; CLI built to make agentic engineering recoverable, isolated, and verifiable before merge.</strong></p>
 
-**Open-source local AI coding agent & CLI built to make agentic engineering recoverable, isolated, and verifiable before merge.** Powered by a native Rust Ratatui terminal UI, sandboxed Rust workspace tools, Git worktree isolation, and universal LLM support (Ollama, vLLM, llama.cpp, LM Studio, Anthropic Claude, OpenAI, Gemini, Bedrock, and MCP).
+  <p>
+    <a href="https://github.com/mikeholownych/nexus-code/releases"><img src="https://img.shields.io/github/v/release/mikeholownych/nexus-code?include_prereleases&style=flat-square&color=blue" alt="GitHub Release" /></a>
+    <a href="https://www.npmjs.com/package/@nexus-code-ai/nexus-code"><img src="https://img.shields.io/npm/v/@nexus-code-ai/nexus-code?style=flat-square&color=cb3837" alt="npm" /></a>
+    <a href="https://github.com/mikeholownych/nexus-code/actions"><img src="https://img.shields.io/github/actions/workflow/status/mikeholownych/nexus-code/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+    <a href="https://github.com/mikeholownych/nexus-code/discussions"><img src="https://img.shields.io/github/discussions/mikeholownych/nexus-code?style=flat-square&color=8957e5&label=Discussions" alt="GitHub Discussions" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-yellow.svg?style=flat-square" alt="License" /></a>
+    <a href="docs/DEVELOPMENT.md#release-package"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64-orange?style=flat-square" alt="Platform" /></a>
+    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%E2%89%A522-brightgreen?style=flat-square" alt="Node.js" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-red?style=flat-square" alt="Rust" /></a>
+  </p>
+
+  <p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
+</div>
+
+Powered by a native Rust Ratatui terminal UI, sandboxed Rust workspace tools, Git worktree isolation, and universal LLM support (Ollama, vLLM, llama.cpp, LM Studio, Anthropic Claude, OpenAI, Gemini, Bedrock, and MCP).
 
 ![Nexus Code Ratatui TUI showing live inline diff review and turn steering](docs/reviews/evidence/tui_diff/screens/01-first-edit-wide-active.png)
 
 > **Release status:** the latest stable release is [v1.3.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.1). See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for qualification evidence, deferred checks, and known limits.
 
----
-
-## Table of Contents
+<details>
+<summary><strong>Table of Contents</strong></summary>
 
 - [Why Nexus Code?](#why-nexus-code)
+  - [Durability & Verification Guarantees](#durability--verification-guarantees)
 - [Quick Start](#quick-start)
   - [Installation](#1-installation)
   - [Inference Setup](#2-inference-setup)
@@ -28,6 +41,7 @@
   - [Interactive TUI](#interactive-terminal-ui)
   - [Command-Line REPL](#command-line-repl)
   - [Autonomous Non-Interactive Run](#autonomous-task-execution)
+  - [Use in CI (GitHub Action)](#use-in-ci-github-action)
 - [Core Capabilities](#core-capabilities)
   - [Security & Sandboxing](#defense-in-depth-sandboxing)
   - [Git Worktree Isolation](#git-worktree-isolation)
@@ -41,6 +55,8 @@
 - [Contributing & Community](#contributing--community)
 - [License](#license)
 
+</details>
+
 ---
 
 ## Why Nexus Code?
@@ -50,6 +66,15 @@ Nexus makes three commitments for supported workflows:
 - **Recoverable operations:** Long-running jobs persist their progress and can resume after interruption within bounded recovery limits. A crash does not make an in-flight external action safe to repeat automatically; uncertain outcomes are reconciled before recovery. See [runner recovery](docs/RUNNER.md).
 - **Isolated changes:** Pass `--worktree` (ephemeral) or `--worktree-branch <name>` (named, kept) to put agent edits in a separate Git worktree instead of the active checkout. Worktree isolation is opt-in for interactive runs. See [Git worktree isolation](docs/WORKTREES.md).
 - **Verified merges:** Verification is tied to the exact Git tree being merged, and verification receipts carry a SHA-256 digest. `nexus worktree merge` requires a passing record for that state; bypassing it requires `--no-verify-receipt --reason` and records the operator's reason. See [verification and merge behavior](docs/WORKTREES.md).
+
+### Durability & Verification Guarantees
+
+| Failure / Risk Class | Nexus Code Guarantee | Evidence / Reference |
+|---|---|---|
+| Mid-operation / mid-stream `SIGKILL` | Durable state recovery with zero silent side-effect replay; uncertain in-flight actions reconcile before resuming | [`docs/RUNNER.md`](docs/RUNNER.md) |
+| Unverified merge attempt | Blocked unless a passing SHA-256 tree-bound verification receipt matches the exact Git tree (`nexus worktree merge`) | [`docs/WORKTREES.md`](docs/WORKTREES.md) |
+| Fault-injection suite (T4) | 45/45 exact-artifact pass (9 fault classes × 5 runs), 0 false `VERIFIED` claims | [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) |
+| Untrusted command / egress | Opt-in `bwrap` / Docker sandbox (no network by default) + files-only worker + `--read-only` egress & mutation denial | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 
 ---
 
@@ -176,9 +201,21 @@ nexus run "Add unit tests for the token bucket rate limiter in src/rate_limiter.
 ```
 Approval prompts still apply unless you choose `--mode auto` or `--yes`; see the [User Manual](docs/USER_MANUAL.md). Add `--worktree-branch <name>` to run inside a named worktree that is kept after the run.
 
-For CI, the [`action/`](action/action.yml) wrapper runs a task and fails the job unless it completed and verified, and
-[`examples/`](examples/README.md) has runnable examples (verified completion, worktree, an operation with `git.isolate`,
-a pull-request workflow). `nexus run --output stream-json` streams events instead ([schema](docs/STREAM_JSON.md)).
+### Use in CI (GitHub Action)
+Run a verified Nexus task directly in GitHub Actions using [`action/action.yml`](action/action.yml) — the job fails unless the task completes and passes your `authoritative-verifier`:
+
+```yaml
+- uses: mikeholownych/nexus-code/action@v1.3.1
+  with:
+    prompt: Fix the failing tests without changing the tests.
+    authoritative-verifier: npm test
+    provider: openrouter
+    model: anthropic/claude-haiku-4.5
+  env:
+    OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+```
+
+See [`examples/`](examples/README.md) for runnable workflows (verified completion, worktrees, isolated operations, hooks, library embedding, sandbox profiles, session attach, supervised runner, and full PR workflow). For machine-readable event streaming, use `nexus run --output stream-json` ([schema](docs/STREAM_JSON.md)).
 
 ---
 
