@@ -15,6 +15,25 @@ if [[ -n "${NEXUS_PACKAGE_SOURCE:-}" ]]; then
 fi
 VERSION=${1:?usage: package-linux.sh VERSION OUTPUT_DIR}
 OUT=${2:?usage: package-linux.sh VERSION OUTPUT_DIR}
+NEXUS_TARGET_ARCH=${NEXUS_TARGET_ARCH:-x86_64}
+case "$NEXUS_TARGET_ARCH" in
+  x86_64|amd64)
+    TARGET_ARCH_CANON=x86_64
+    PLATFORM_KEY=linux-x86_64
+    DOCKER_PLATFORM=linux/amd64
+    IS_PRIMARY_X86_64=1
+    ;;
+  aarch64|arm64)
+    TARGET_ARCH_CANON=arm64
+    PLATFORM_KEY=linux-arm64
+    DOCKER_PLATFORM=linux/arm64
+    IS_PRIMARY_X86_64=0
+    ;;
+  *)
+    echo "Unsupported NEXUS_TARGET_ARCH '$NEXUS_TARGET_ARCH' (supported: x86_64, aarch64)" >&2
+    exit 2
+    ;;
+esac
 APPROVED_RUST_BUILD_IMAGE='rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb'
 APPROVED_RELEASE_TOOLS_IMAGE='node:24.22.2-bookworm-slim@sha256:a43f7fc3e52e87d12a905f46eea0275def84ca8f2981a5b53fed44d7fb398ee0'
 case "$VERSION" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "version must look like v1.2.3" >&2; exit 2 ;; esac
@@ -42,7 +61,7 @@ if [[ -n "${NEXUS_BUILD_CONTAINER_IMAGE:-}" ]]; then
   fi
   command -v docker >/dev/null || { echo "docker is required for the pinned Rust build image" >&2; exit 2; }
   mkdir -p "$WORK/rust-build"
-  docker run --rm --pull=always --platform linux/amd64 \
+  docker run --rm --pull=always --platform "$DOCKER_PLATFORM" \
     --user "$(id -u):$(id -g)" \
     --mount "type=bind,src=$ROOT,dst=/nexus-source,readonly" \
     --mount "type=bind,src=$WORK/rust-build,dst=/nexus-build" \
@@ -72,17 +91,19 @@ npm ci --omit=dev --prefix "$PKG/lib/cli"
 rm -rf "$PKG/lib/cli/node_modules/.bin"
 cp "$RUST_CORE_TARGET/harness-core" "$RUST_CORE_TARGET/nexus-tui" "$PKG/lib/core/"
 node "$ROOT/scripts/stage_eval_runtime.mjs" "$ROOT" "$PKG"
-command -v readelf >/dev/null || { echo "readelf is required to verify package glibc compatibility" >&2; exit 2; }
-for binary in "$PKG/lib/core/harness-core" "$PKG/lib/core/nexus-tui"; do
-  required_glibc=$(readelf --version-info --wide "$binary" | grep -oE 'Name: GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/.*GLIBC_//' | sort -V | tail -n 1)
-  if [[ -n "$required_glibc" ]]; then
-    IFS=. read -r glibc_major glibc_minor _ <<< "$required_glibc"
-    if (( glibc_major > 2 || (glibc_major == 2 && glibc_minor > 35) )); then
-      echo "$binary requires GLIBC_$required_glibc, above the GLIBC_2.35 compatibility ceiling" >&2
-      exit 1
+if [[ "$IS_PRIMARY_X86_64" = "1" ]]; then
+  command -v readelf >/dev/null || { echo "readelf is required to verify package glibc compatibility" >&2; exit 2; }
+  for binary in "$PKG/lib/core/harness-core" "$PKG/lib/core/nexus-tui"; do
+    required_glibc=$(readelf --version-info --wide "$binary" | grep -oE 'Name: GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/.*GLIBC_//' | sort -V | tail -n 1)
+    if [[ -n "$required_glibc" ]]; then
+      IFS=. read -r glibc_major glibc_minor _ <<< "$required_glibc"
+      if (( glibc_major > 2 || (glibc_major == 2 && glibc_minor > 35) )); then
+        echo "$binary requires GLIBC_$required_glibc, above the GLIBC_2.35 compatibility ceiling" >&2
+        exit 1
+      fi
     fi
-  fi
-done
+  done
+fi
 cp "$ROOT/LICENSE" "$PKG/LICENSE"
 printf '%s\n' "$VERSION" > "$PKG/VERSION"
 
@@ -90,7 +111,11 @@ SOURCE_DATE_EPOCH=$(git -C "$ROOT" log -1 --format=%ct)
 export SOURCE_DATE_EPOCH
 GIT_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 BUILD_DATE=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
-ARCHIVE="nexus-linux-x86_64-$VERSION.tar.gz"
+if [[ "$IS_PRIMARY_X86_64" = "1" ]]; then
+  ARCHIVE="nexus-linux-x86_64-$VERSION.tar.gz"
+else
+  ARCHIVE="nexus-code-$VERSION-$PLATFORM_KEY.tar.gz"
+fi
 STATE_SCHEMA_VERSION=$(node --input-type=module - "$PKG/lib/cli/dist/core/state.js" <<'EOF'
 import { pathToFileURL } from 'node:url';
 const { CURRENT_STATE_SCHEMA_VERSION: version } = await import(pathToFileURL(process.argv[2]).href);
@@ -122,10 +147,10 @@ cat > "$PKG/compatibility.json" <<EOF
     "minSupportedStateVersion": 0
   },
   "platforms": {
-    "linux-x86_64": {
+    "$PLATFORM_KEY": {
       "archive": "$ARCHIVE",
       "os": "linux",
-      "arch": "x86_64",
+      "arch": "$TARGET_ARCH_CANON",
       "libc": "glibc-2.35"
     }
   }
@@ -133,6 +158,7 @@ cat > "$PKG/compatibility.json" <<EOF
 EOF
 node "$ROOT/scripts/validate_compatibility.mjs" "$PKG/compatibility.json"
 
+if [[ "$IS_PRIMARY_X86_64" = "1" ]]; then
 cargo about generate -m "$ROOT/core/Cargo.toml" -c "$ROOT/about.toml" "$ROOT/about.hbs" > "$WORK/notices-rust.txt"
 # Keep the full release-tool dependency graph and runtime fixed across RC builds.
 # Product npm builds above continue to use the workflow's pinned Node 22/npm 10.
@@ -197,6 +223,7 @@ Section 2: Node.js / npm Components (CLI Runtime)
 EOF
 cat "$WORK/notices-npm.txt" >> "$PKG/THIRD_PARTY_NOTICES.txt"
 cp "$PKG/THIRD_PARTY_NOTICES.txt" "$OUT/THIRD_PARTY_NOTICES.txt"
+fi
 cat > "$PKG/bin/nexus" <<'EOF'
 #!/bin/sh
 set -eu
@@ -227,7 +254,7 @@ find "$PKG" -depth -mindepth 1 -type d -empty -delete
 # independent of the host runner. The explicitly opted-in local development
 # path remains host-built and must not be used as reproducibility evidence.
 if [[ -n "${NEXUS_BUILD_CONTAINER_IMAGE:-}" ]]; then
-  docker run --rm --pull=always --platform linux/amd64 \
+  docker run --rm --pull=always --platform "$DOCKER_PLATFORM" \
     --user "$(id -u):$(id -g)" \
     --mount "type=bind,src=$WORK,dst=/nexus-package,readonly" \
     --mount "type=bind,src=$OUT,dst=/nexus-output" \
@@ -241,10 +268,11 @@ else
     --pax-option=delete=atime,delete=ctime -C "$WORK" -cf - nexus | gzip -n > "$OUT/$ARCHIVE"
 fi
 
-# The detached metadata repeats only the authenticated in-archive contract and
-# adds the digest of the exact archive. The release checksum index covers both.
-ARCHIVE_SHA=$(sha256sum "$OUT/$ARCHIVE" | awk '{print $1}')
-node - "$PKG/compatibility.json" "$OUT/compatibility.json" "$ARCHIVE" "$ARCHIVE_SHA" <<'NODE'
+if [[ "$IS_PRIMARY_X86_64" = "1" ]]; then
+  # The detached metadata repeats only the authenticated in-archive contract and
+  # adds the digest of the exact archive. The release checksum index covers both.
+  ARCHIVE_SHA=$(sha256sum "$OUT/$ARCHIVE" | awk '{print $1}')
+  node - "$PKG/compatibility.json" "$OUT/compatibility.json" "$ARCHIVE" "$ARCHIVE_SHA" <<'NODE'
 const fs = require("node:fs");
 const [source, destination, archive, sha256] = process.argv.slice(2);
 const metadata = JSON.parse(fs.readFileSync(source, "utf8"));
@@ -252,14 +280,17 @@ metadata.platforms["linux-x86_64"].sha256 = sha256;
 if (metadata.platforms["linux-x86_64"].archive !== archive) throw new Error("compatibility archive name mismatch");
 fs.writeFileSync(destination, `${JSON.stringify(metadata, null, 2)}\n`);
 NODE
-(cd "$OUT" && sha256sum "$ARCHIVE" compatibility.json > SHA256SUMS)
+  (cd "$OUT" && sha256sum "$ARCHIVE" compatibility.json > SHA256SUMS)
 
-# Generate lockfile-derived merged CycloneDX SBOM (REQ-REL-108, ACC-SUP-02)
-"$ROOT/scripts/generate_sbom.sh" "$OUT/sbom.cdx.json"
+  # Generate lockfile-derived merged CycloneDX SBOM (REQ-REL-108, ACC-SUP-02)
+  "$ROOT/scripts/generate_sbom.sh" "$OUT/sbom.cdx.json"
 
-# Publish install.sh as release asset (REQ-REL-109)
-cp "$ROOT/install.sh" "$OUT/install.sh"
+  # Publish install.sh as release asset (REQ-REL-109)
+  cp "$ROOT/install.sh" "$OUT/install.sh"
 
-node "$ROOT/scripts/validate_compatibility.mjs" "$OUT/compatibility.json" --require-digest
+  node "$ROOT/scripts/validate_compatibility.mjs" "$OUT/compatibility.json" --require-digest
+else
+  (cd "$OUT" && sha256sum "$ARCHIVE" > "$ARCHIVE.sha256")
+fi
 
 printf 'Built %s\n' "$OUT/$ARCHIVE"

@@ -62,7 +62,11 @@ try {
     if (!asset || typeof asset.archive !== "string" || typeof asset.os !== "string" || typeof asset.arch !== "string") {
       throw new Error(`Invalid platforms.${key} asset`);
     }
-    if (asset.archive !== `nexus-${asset.os}-${asset.arch}-v${content.version}.tar.gz`) {
+    const validArchiveNames = new Set([
+      `nexus-${asset.os}-${asset.arch}-v${content.version}.tar.gz`,
+      `nexus-code-v${content.version}-${key}.tar.gz`,
+    ]);
+    if (!validArchiveNames.has(asset.archive)) {
       throw new Error(`platforms.${key}.archive is not bound to release version`);
     }
     if (asset.sha256 !== undefined && (typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(asset.sha256))) {
