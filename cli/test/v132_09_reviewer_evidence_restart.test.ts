@@ -530,27 +530,58 @@ test("V132-09: SIGKILL after Reviewer 1 settles preserves Reviewer 1 immutably a
   const priorRunId = priorRuns[0].runId;
   const priorReportSha = priorRuns[0].reportSha256;
 
-  // Resume: neither implementation nor ai_slop may be replayed; only security and code run.
+  // Production existing-operation recovery path:
+  // Step 1: first entry='existing' detects dead driver and pauses at stale-driver gate with zero dispatches.
+  const productionResumePrepare = (fresh: OperationState) => {
+    if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
+    else if (fresh.status === "PAUSED") {
+      fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+      delete fresh.pauseReason;
+    }
+  };
   const resumedRoles: string[] = [];
   let implReruns = 0;
-  const resumed = await driveOperation(beforeResume, {
-    store: freshStore,
-    workspace,
-    executor: {
-      async run(unit, _resource, ctx) {
-        if (unit.role === "quality_ai_slop" || unit.role === "quality_security" || unit.role === "quality_code") {
-          resumedRoles.push(unit.role);
-          return {
-            kind: "completed",
-            summary: JSON.stringify(acceptedQualityReview(unit.role as QualityReviewerAgentRole, ctx.qualityReviewBinding!)),
-            outcome: "REVIEW_SUBMITTED",
-          };
-        }
-        implReruns += 1;
-        return { kind: "completed", summary: "must not rerun impl", outcome: "NOT_REQUIRED" };
-      },
-      integrationPolicy: () => ({ verificationCommands: [CHECK_CMD] }),
+  const resumeExecutor: WorkUnitExecutor = {
+    async run(unit, _resource, ctx) {
+      if (unit.role === "quality_ai_slop" || unit.role === "quality_security" || unit.role === "quality_code") {
+        resumedRoles.push(unit.role);
+        return {
+          kind: "completed",
+          summary: JSON.stringify(acceptedQualityReview(unit.role as QualityReviewerAgentRole, ctx.qualityReviewBinding!)),
+          outcome: "REVIEW_SUBMITTED",
+        };
+      }
+      implReruns += 1;
+      return { kind: "completed", summary: "must not rerun impl", outcome: "NOT_REQUIRED" };
     },
+    integrationPolicy: () => ({ verificationCommands: [CHECK_CMD] }),
+  };
+
+  // Step 1 (unguarded existing-operation gate): calling `entry: "existing"` without `resumeAfterDecision`
+  // on a copy of the crashed state triggers reconcileExistingDriver() -> stale-driver BLOCKED/INTERRUPTED with 0 dispatches.
+  const staleProbeTasksDir = path.join(root, "stale-probe-tasks");
+  fs.cpSync(tasksDir, staleProbeTasksDir, { recursive: true });
+  const staleProbeStore = new OperationStore(workspace, staleProbeTasksDir, home);
+  const staleBlocked = await driveOperation(staleProbeStore.load(opId), {
+    store: staleProbeStore,
+    entry: "existing",
+    workspace,
+    executor: resumeExecutor,
+  });
+  assert.equal(staleBlocked.status, "BLOCKED", "unguarded entry='existing' after mid-review SIGKILL must fail closed at stale-driver gate");
+  assert.equal(staleBlocked.blocked?.decisions?.[0]?.cause, "INTERRUPTED");
+  assert.equal(implReruns, 0, "stale-driver gate must not dispatch implementation");
+  assert.deepEqual(resumedRoles, [], "stale-driver gate must not dispatch reviewers");
+
+  // Step 2 (production `nexus operation resume` path: entry='existing', resumeAfterDecision=true, prepare):
+  // completes only unsettled reviewers without replaying ai_slop.
+  const resumed = await driveOperation(freshStore.load(opId), {
+    store: freshStore,
+    entry: "existing",
+    resumeAfterDecision: true,
+    prepare: productionResumePrepare,
+    workspace,
+    executor: resumeExecutor,
   });
 
   assert.equal(implReruns, 0, "implementation unit must not be replayed on mid-review restart");
@@ -674,18 +705,47 @@ test("V132-09: SIGKILL after blocking HIGH finding settles preserves all 3 repor
   assert.equal(beforeResume.qualityChanges[0].reviewRuns.length, 3);
   assert.equal((beforeResume.integrations ?? []).length, 0);
 
+  const productionResumePrepare = (fresh: OperationState) => {
+    if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
+    else if (fresh.status === "PAUSED") {
+      fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+      delete fresh.pauseReason;
+    }
+  };
   let anyDispatches = 0;
-  const resumed = await driveOperation(beforeResume, {
-    store: freshStore,
-    workspace,
-    executor: {
-      async run() {
-        anyDispatches += 1;
-        return { kind: "completed", summary: "must not replay", outcome: "NOT_REQUIRED" };
-      },
-      integrationPolicy: () => ({ verificationCommands: [CHECK_CMD] }),
+  const resumeExecutor: WorkUnitExecutor = {
+    async run() {
+      anyDispatches += 1;
+      return { kind: "completed", summary: "must not replay", outcome: "NOT_REQUIRED" };
     },
+    integrationPolicy: () => ({ verificationCommands: [CHECK_CMD] }),
+  };
+
+  // Step 1 (unguarded existing-operation gate): entry='existing' without resumeAfterDecision fails closed at stale-driver gate.
+  const staleProbeTasksDir = path.join(root, "stale-probe-tasks");
+  fs.cpSync(tasksDir, staleProbeTasksDir, { recursive: true });
+  const staleProbeStore = new OperationStore(workspace, staleProbeTasksDir, home);
+  const staleBlocked = await driveOperation(staleProbeStore.load(opId), {
+    store: staleProbeStore,
+    entry: "existing",
+    workspace,
+    executor: resumeExecutor,
   });
+  assert.equal(staleBlocked.status, "BLOCKED", "unguarded entry='existing' after high-finding SIGKILL must fail closed at stale-driver gate");
+  assert.equal(staleBlocked.blocked?.decisions?.[0]?.cause, "INTERRUPTED");
+  assert.equal(anyDispatches, 0);
+
+  // Step 2 (production `nexus operation resume` path: entry='existing', resumeAfterDecision=true, prepare):
+  // evaluates the 3 preserved reports and stays BLOCKED on the HIGH finding (not INTERRUPTED), with 0 replays.
+  const resumed = await driveOperation(freshStore.load(opId), {
+    store: freshStore,
+    entry: "existing",
+    resumeAfterDecision: true,
+    prepare: productionResumePrepare,
+    workspace,
+    executor: resumeExecutor,
+  });
+  assert.notEqual(resumed.blocked?.decisions?.[0]?.cause, "INTERRUPTED", "explicit resume must advance past stale-driver gate to the quality-gate block");
 
   assert.equal(anyDispatches, 0, "restart with 3 settled reviews and a blocking HIGH finding must not replay impl or reviewers");
   assert.equal(resumed.status, "BLOCKED", "blocking HIGH finding must keep operation BLOCKED after restart");
