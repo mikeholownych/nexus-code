@@ -537,7 +537,8 @@ pub fn file_tree(args: FileTreeArgs, base_dir: &Path) -> Result<FileTreeResult, 
     let mut output = state.out;
     let mut truncated = state.truncated;
     let included_entries = state.included_entries;
-    let omitted_entries = total_dirs + total_files - included_entries;
+    let total_entries: usize = total_dirs + total_files;
+    let omitted_entries = total_entries.saturating_sub(included_entries);
     truncated |= omitted_entries > 0;
     if truncated {
         output.push_str(&format!("\n[TRUNCATED: {omitted_entries} entries omitted; narrow the path or reduce max_depth]\n"));
