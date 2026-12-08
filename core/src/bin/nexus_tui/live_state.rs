@@ -3316,8 +3316,8 @@ impl LiveState {
                     session.action_request =
                         Some((req.clone(), ReviewMutation::RevertFile(target_path.clone())));
                     session.banner = Some((Tone::Caution, format!("Reverting {target_path}…")));
-                    let encoded_path = serde_json::to_string(&target_path)
-                        .unwrap_or_else(|_| target_path.clone());
+                    let encoded_path =
+                        serde_json::to_string(&target_path).unwrap_or_else(|_| target_path.clone());
                     return Some(Action::Send(Command::Slash {
                         id: req,
                         command: "diff".into(),
@@ -7794,8 +7794,9 @@ mod tests {
             id: revert_id,
             command: "diff".into(),
             success: true,
-            output: r#"{"success":true,"message":"Reverted 'src/app.ts' to its pre-session baseline."}"#
-                .into(),
+            output:
+                r#"{"success":true,"message":"Reverted 'src/app.ts' to its pre-session baseline."}"#
+                    .into(),
             format: None,
             clipboard: None,
             composer: None,
@@ -7875,16 +7876,18 @@ mod tests {
             "--- a/docs/my  file.md\n+++ b/docs/my  file.md\n@@ -1 +1 @@\n-old\n+new\n",
         );
 
-        let Some(Action::Send(Command::Slash { args: review_args, .. })) =
-            state.on_key(key(KeyCode::Char('m')))
+        let Some(Action::Send(Command::Slash {
+            args: review_args, ..
+        })) = state.on_key(key(KeyCode::Char('m')))
         else {
             panic!("expected review slash command");
         };
         assert_eq!(review_args, r#"review "docs/my  file.md" done --json"#);
 
         state.on_key(key(KeyCode::Char('u')));
-        let Some(Action::Send(Command::Slash { args: revert_args, .. })) =
-            state.on_key(key(KeyCode::Char('y')))
+        let Some(Action::Send(Command::Slash {
+            args: revert_args, ..
+        })) = state.on_key(key(KeyCode::Char('y')))
         else {
             panic!("expected revert slash command");
         };

@@ -8717,7 +8717,8 @@ mod surface_tests {
         else {
             panic!("expected slash diff");
         };
-        let mut diff = String::from("--- a/src/long.ts\n+++ b/src/long.ts\n@@ -1,1 +1,20 @@\n-old\n");
+        let mut diff =
+            String::from("--- a/src/long.ts\n+++ b/src/long.ts\n@@ -1,1 +1,20 @@\n-old\n");
         for i in 1..=20 {
             diff.push_str(&format!("+line_{i:02}_marker\n"));
         }
