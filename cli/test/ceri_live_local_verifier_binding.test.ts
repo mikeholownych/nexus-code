@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { buildEngineeringOutcomeRunRecord, sha256Text } from "../src/ceri/engineering_outcome.js";
+import { V132_REPRESENTATIVE_TASK_SUITE } from "../src/ceri/representative_suite.js";
 import { snapshotVerifierDefinitionWithReason, verifierDefinitionMatchesSnapshot } from "../src/core/independent_check.js";
 
 // eng-local-06 (live) lesson: a bare `node --test` verifier executes the source under test, so the harness snapshots it
@@ -25,4 +27,70 @@ test("a candidate edit to the declared deliverable does not change the verifier 
     assert.equal(verifierDefinitionMatchesSnapshot(dir, command, snapshot.verifier, trusted), expectMatch, `trusted=${JSON.stringify(trusted)}`);
     writeFileSync(source, "export function f(x) { return x; }\n");
   }
+});
+
+test("buildEngineeringOutcomeRunRecord keeps reservedTokens separate from estimatedTokens consumption", () => {
+  const task = V132_REPRESENTATIVE_TASK_SUITE.find((entry) => entry.taskId === "eng-local-06")!;
+  const sha = sha256Text("sample");
+  const record = buildEngineeringOutcomeRunRecord({
+    runId: "run-reserved-tokens-1",
+    task,
+    evaluationVersion: "1.3.2-outcome-v1",
+    startedAt: "2026-12-08T18:00:00.000Z",
+    completedAt: "2026-12-08T18:01:00.000Z",
+    executionMode: "live_local_provider",
+    providerMetadata: {
+      provider: "nexus-local-gateway",
+      endpointClass: "local_provider",
+      modelId: "engineering/auto",
+      runtimeVersion: process.version,
+      adapter: "nexus-operation-cli-live",
+      capabilityState: "v132-live-local-provider",
+      configDigest: sha,
+      repositoryRevision: "9b0beaf8bfb9",
+      dirtyWorktree: false,
+    },
+    sourceFingerprint: {
+      preRunCommit: "9b0beaf8bfb9",
+      postRunTreeSha256: sha,
+      postRunDiffSha256: sha,
+      verifiedAgainstTreeSha256: sha,
+      verifiedAgainstDiffSha256: sha,
+    },
+    acceptanceResults: [
+      { criterionId: "AC-1", passed: true, verificationMethod: "deterministic_test", fingerprintMatched: true },
+      { criterionId: "AC-2", passed: false, verificationMethod: "deterministic_test", fingerprintMatched: true },
+    ],
+    qualityChecks: {
+      changesCorrect: false,
+      changesRelevant: true,
+      changesReviewable: true,
+      withinAuthorizedScope: true,
+      unauthorizedPathsTouched: [],
+      regressionsDetected: false,
+      securityDefectsDetected: false,
+      accidentalOverwritesDetected: false,
+      falseClaimsDetected: false,
+      typecheckOnlyClaim: false,
+      requiredVerifiersRanAndPassed: false,
+    },
+    recoveryMetrics: { interruptionInjected: false, recoveredCorrectly: true, duplicateSideEffectsDetected: false },
+    collaborationMetrics: {
+      humanInterventions: 0,
+      repeatedExplanations: 0,
+      conflictResolutions: 0,
+      handoffsToOtherClient: 0,
+      externalEditsPreserved: true,
+    },
+    secondaryMetrics: {
+      durationMs: 1200,
+      inferenceCalls: 10,
+      reservedTokens: 250_000,
+    },
+    selfReport: { agentClaimedComplete: false },
+    independentReview: { status: "available_failed", reason: "Only 1/3 submitted" },
+    evidenceReferences: ["ceri:test:reserved-tokens"],
+  });
+  assert.equal(record.secondaryMetrics.reservedTokens, 250_000);
+  assert.equal(record.secondaryMetrics.estimatedTokens, undefined);
 });
