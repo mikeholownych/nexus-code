@@ -593,12 +593,16 @@ export class ValidationCommandManager {
 
     const supervisorPid = readyInfo?.supervisorPid ?? child.pid;
     const processIdentity = supervisorPid ? identityOf(supervisorPid, this.identityReader) : undefined;
+    const validChildPgid =
+      readyInfo && Number.isSafeInteger(readyInfo.childPgid) && readyInfo.childPgid > 1 && readyInfo.childPgid !== supervisorPid
+        ? readyInfo.childPgid
+        : undefined;
+    const childProcessIdentity = validChildPgid !== undefined ? identityOf(validChildPgid, this.identityReader) : undefined;
 
     initialRecord.outcome = "running";
     if (processIdentity) initialRecord.processIdentity = processIdentity;
-    if (readyInfo && Number.isSafeInteger(readyInfo.childPgid) && readyInfo.childPgid > 1 && readyInfo.childPgid !== supervisorPid) {
-      initialRecord.childPgid = readyInfo.childPgid;
-    }
+    if (validChildPgid !== undefined) initialRecord.childPgid = validChildPgid;
+    if (childProcessIdentity) initialRecord.childProcessIdentity = childProcessIdentity;
     let currentRecord = this.persistRecord(options.taskId, initialRecord, options.ledger);
 
     // Optional bounded synchronous wait window (returns `running` if still alive when window elapses).
@@ -689,44 +693,65 @@ export class ValidationCommandManager {
     const identity = reconciled.processIdentity;
     const readyPath = reconciled.logRef ? path.join(path.dirname(reconciled.logRef), "ready.json") : undefined;
     const readyInfo = readyPath ? readJsonIfExists<SupervisorStartInfo>(readyPath) : undefined;
-    const childPgid = readyInfo?.childPgid;
-    const childIdentity = childPgid ? identityOf(childPgid, this.identityReader) : undefined;
+    const rawChildPgid = reconciled.childPgid ?? readyInfo?.childPgid;
+    const childPgid =
+      identity && Number.isSafeInteger(rawChildPgid) && rawChildPgid! > 1 && rawChildPgid !== identity.pid
+        ? rawChildPgid!
+        : undefined;
+    // Prefer kernel identity recorded at start time so a reused PID is never signalled; fall back to
+    // live lookup only for legacy records that predate childProcessIdentity.
+    const childIdentity =
+      reconciled.childProcessIdentity ??
+      (childPgid !== undefined ? identityOf(childPgid, this.identityReader) : undefined);
+    const isChildAlive = (): boolean =>
+      Boolean(childPgid !== undefined && childIdentity && sameProcess(childIdentity, this.identityReader));
+    const hasExitReceipt = (): boolean =>
+      Boolean(reconciled.exitReceiptPath && fs.existsSync(reconciled.exitReceiptPath));
+
     if (identity && sameProcess(identity, this.identityReader)) {
       try {
         process.kill(identity.pid, "SIGTERM");
       } catch {}
-      if (childPgid && childPgid !== identity.pid && (!childIdentity || sameProcess(childIdentity, this.identityReader))) {
+      if (isChildAlive()) {
         try {
-          process.kill(-childPgid, "SIGTERM");
+          process.kill(-childPgid!, "SIGTERM");
         } catch {}
       }
       const graceMs = Math.max(100, opts.graceMs ?? DEFAULT_CANCEL_GRACE_MS);
       const deadline = Date.now() + graceMs;
+      let exitedCleanly = false;
       while (Date.now() < deadline) {
-        if (reconciled.exitReceiptPath && fs.existsSync(reconciled.exitReceiptPath)) break;
-        if (!sameProcess(identity, this.identityReader) && (!childIdentity || !sameProcess(childIdentity, this.identityReader))) break;
+        if (hasExitReceipt()) {
+          exitedCleanly = true;
+          break;
+        }
+        if (!sameProcess(identity, this.identityReader) && !isChildAlive()) {
+          exitedCleanly = true;
+          break;
+        }
         await sleepMs(30);
       }
-      if (childPgid && childPgid !== identity.pid && (!childIdentity || sameProcess(childIdentity, this.identityReader))) {
-        try {
-          process.kill(-childPgid, "SIGKILL");
-        } catch {
-          try { process.kill(childPgid, "SIGKILL"); } catch {}
-        }
+      if (!exitedCleanly && hasExitReceipt()) {
+        exitedCleanly = true;
       }
-      if (sameProcess(identity, this.identityReader)) {
-        const childPgid = reconciled.childPgid;
-        if (Number.isSafeInteger(childPgid) && childPgid! > 1 && childPgid !== identity.pid) {
+      if (!exitedCleanly) {
+        const supervisorAlive = sameProcess(identity, this.identityReader);
+        const childAlive = isChildAlive();
+        if (childAlive) {
           // The supervisor normally kills its detached child group itself. If it was stopped or
           // could not finish its handler, kill that group before escalating against the supervisor.
           try {
             process.kill(-childPgid!, "SIGKILL");
-          } catch {}
+          } catch {
+            try { process.kill(childPgid!, "SIGKILL"); } catch {}
+          }
         }
-        try {
-          process.kill(-identity.pid, "SIGKILL");
-        } catch {
-          try { process.kill(identity.pid, "SIGKILL"); } catch {}
+        if (supervisorAlive) {
+          try {
+            process.kill(-identity.pid, "SIGKILL");
+          } catch {
+            try { process.kill(identity.pid, "SIGKILL"); } catch {}
+          }
         }
       }
     }

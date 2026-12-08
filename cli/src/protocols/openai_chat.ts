@@ -235,20 +235,36 @@ export function chatStreamParser(onToken?: (t: string) => void): ChatStreamParse
 }
 
 /** Feeds the body to `parser` line by line; a read failure cancels the body and is rethrown. */
-export async function readChatStream(body: ReadableStream<Uint8Array>, parser: ChatStreamParser, onChunk?: () => void): Promise<void> {
+export async function readChatStream(
+  body: ReadableStream<Uint8Array>,
+  parser: ChatStreamParser,
+  onChunk?: () => void,
+  signal?: AbortSignal,
+): Promise<void> {
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+    }
+  };
   try {
     while (true) {
+      throwIfAborted();
       const { done, value } = await reader.read();
       if (done) break;
+      throwIfAborted();
       onChunk?.();
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split("\n");
       buffer = lines.pop() || "";
-      for (const line of lines) parser.line(line);
+      for (const line of lines) {
+        throwIfAborted();
+        parser.line(line);
+      }
     }
+    throwIfAborted();
     if (buffer.trim()) parser.line(buffer);
   } catch (err) {
     try { await reader.cancel(); } catch {}

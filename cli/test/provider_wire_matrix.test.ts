@@ -17,6 +17,8 @@ import { parseProvidersDocument } from "../src/provider_file.js";
 import { allProviders, connectionFor, setOperatorProviders, type ProviderDefinition } from "../src/providers.js";
 import { UsageLedger } from "../src/usage.js";
 import { encodeFrame } from "../src/protocols/aws_eventstream.js";
+import { readSse } from "../src/protocols/common.js";
+import { chatStreamParser, readChatStream } from "../src/protocols/openai_chat.js";
 import type { ChatMessage, HarnessConfig, ToolDefinition } from "../src/types.js";
 import { newOperation } from "../src/core/operation.js";
 import { driveOperation, OperationRunner, OperationStore } from "../src/core/operation_runner.js";
@@ -684,7 +686,11 @@ describe("provider stream cancellation conformance", () => {
             "req-cancel-buffered",
             controller.signal,
           ),
-          (error: unknown) => error instanceof InferenceError && error.kind === "aborted" && error.origin === "operator",
+          (error: unknown) =>
+            error instanceof InferenceError &&
+            error.kind === "aborted" &&
+            error.origin === "operator" &&
+            error.partialText === "partial",
         );
         assert.deepEqual(tokens, ["partial"], "no output from events buffered after cancellation may escape");
         assert.equal(m.seen.length, 1, "buffered cancellation does not dispatch another provider request");
@@ -779,5 +785,167 @@ describe("sign-in-only definitions", () => {
     assert.deepEqual(connectionFor("chatgpt").omitParams, ["temperature", "max_output_tokens"]);
     assert.equal(connectionFor("chatgpt").streamOnly, true);
     assert.equal(connectionFor("copilot", "gpt-5").protocol, "openai-responses");
+  });
+});
+
+describe("audit remediation regressions", () => {
+  test("Gemini streaming MALFORMED_FUNCTION_CALL maps parser.result() ProviderStreamError to typed malformed_event", async () => {
+    setOperatorProviders(OPERATOR_FIXTURES);
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(
+          sse({
+            candidates: [
+              {
+                content: { role: "model", parts: [{ text: "partial-gemini" }] },
+                finishReason: "MALFORMED_FUNCTION_CALL",
+              },
+            ],
+            responseId: "gem-malformed-1",
+            modelVersion: "gemini-2.5-pro",
+          }),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const d = allProviders().find((p) => p.id === "gemini-like")!;
+      const config = {
+        provider: d.id,
+        endpoint: `${origin}${basePathOf(d)}`,
+        model: "model-x",
+        apiKey: KEY,
+        maxSteps: 2,
+        temperature: 0.2,
+        workspace: os.tmpdir(),
+        shell: "bash",
+      } as HarnessConfig;
+      await assert.rejects(
+        new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-gemini-malformed"),
+        (error: unknown) =>
+          error instanceof InferenceError &&
+          error.kind === "malformed_event" &&
+          error.origin === "provider" &&
+          error.partialText === "partial-gemini",
+      );
+    } finally {
+      setOperatorProviders([]);
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("mid-chunk abort preserves partialText and stops buffered tool-call frames in readChatStream and readSse", async () => {
+    // 1. End-to-end openai-chat: single chunk contains text delta followed by tool-call delta.
+    const server = http.createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.end(
+          sse({ id: "c1", choices: [{ index: 0, delta: { content: "before-abort" } }] }) +
+          sse({
+            id: "c1",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }],
+                },
+                finish_reason: "tool_calls",
+              },
+            ],
+          }) +
+          "data: [DONE]\n\n",
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const controller = new AbortController();
+      const config = {
+        provider: "compatible",
+        endpoint: `${origin}/v1`,
+        model: "model-x",
+        apiKey: KEY,
+        maxSteps: 2,
+        temperature: 0.2,
+        workspace: os.tmpdir(),
+        shell: "bash",
+      } as HarnessConfig;
+      await assert.rejects(
+        new LocalLlmClient(config).chatCompletionStream(
+          msgs,
+          TOOLS,
+          () => controller.abort(),
+          "req-abort-tool-delta",
+          controller.signal,
+        ),
+        (error: unknown) =>
+          error instanceof InferenceError &&
+          error.kind === "aborted" &&
+          error.origin === "operator" &&
+          error.partialText === "before-abort",
+      );
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // 2. Direct readChatStream with no onToken callback: abort between buffered tool-call frames stops parsing.
+    const chatAc = new AbortController();
+    const chatParser = chatStreamParser();
+    const origLine = chatParser.line.bind(chatParser);
+    let chatFrames = 0;
+    chatParser.line = (raw: string) => {
+      origLine(raw);
+      if (raw.startsWith("data:")) {
+        chatFrames++;
+        if (chatFrames === 1) chatAc.abort(new DOMException("aborted", "AbortError"));
+      }
+    };
+    const chatChunk = new TextEncoder().encode(
+      sse({ id: "c1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read_file", arguments: '{"path":' } }] } }] }) +
+      sse({ id: "c1", choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"a.txt"}' } }] }, finish_reason: "tool_calls" }] }),
+    );
+    const chatBody = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(chatChunk);
+        c.close();
+      },
+    });
+    await assert.rejects(() => readChatStream(chatBody, chatParser, undefined, chatAc.signal), /aborted/i);
+    assert.equal(chatFrames, 1, "buffered tool-call frames after abort must not be parsed in readChatStream");
+
+    // 3. Direct readSse: abort between buffered SSE events stops dispatching subsequent events.
+    const sseAc = new AbortController();
+    let sseEvents = 0;
+    const sseChunk = new TextEncoder().encode(
+      sse({ type: "content_block_start", index: 0 }, "content_block_start") +
+      sse({ type: "content_block_delta", index: 0 }, "content_block_delta"),
+    );
+    const sseBody = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(sseChunk);
+        c.close();
+      },
+    });
+    await assert.rejects(
+      () =>
+        readSse(
+          sseBody,
+          () => {
+            sseEvents++;
+            if (sseEvents === 1) sseAc.abort(new DOMException("aborted", "AbortError"));
+          },
+          undefined,
+          sseAc.signal,
+        ),
+      /aborted/i,
+    );
+    assert.equal(sseEvents, 1, "buffered SSE events after abort must not be dispatched in readSse");
   });
 });
