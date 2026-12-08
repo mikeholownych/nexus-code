@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
+import "./helpers/leak_guard.js";
 import type { QualityChangeBinding, QualityReviewRole, WorkUnit } from "../src/core/operation.js";
 import { AgentWorkUnitExecutor } from "../src/core/operation_runner_execution.js";
 import type { UnitRunContext } from "../src/core/operation_runner.js";
