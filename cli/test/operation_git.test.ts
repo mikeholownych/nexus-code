@@ -247,6 +247,28 @@ test("candidate verification runs in a disposable checkout of the frozen candida
   assert.equal(fs.existsSync(path.join(prepared.workspace, "checked.txt")), true, "the agent-owned candidate checkout is not used as the verifier workspace");
 });
 
+test("a test verifier that exits successfully without executing tests is not a passing candidate check", async () => {
+  const root = repo();
+  const p = plan(root, "empty-test-verifier");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prepared = ops.prepareUnit(unit("u-empty-tests"));
+  fs.writeFileSync(path.join(prepared.workspace, "checked.txt"), "candidate\n");
+  const candidate = ops.freezeCandidate("u-empty-tests");
+  const definition = { id: "operator-test-verifier", purpose: "Run the operator test verifier", command: "node --test", requirement: "required" as const, cwd: ".", timeoutMs: 10_000 };
+  const pending: QualityCheckRun = {
+    runId: "a5f856ef-5a0d-4e96-a522-d677e62e5052", checkId: definition.id, required: true, applicability: "APPLICABLE",
+    command: definition.command, workingDirectory: definition.cwd, configurationSha256: "a".repeat(64),
+    tool: "nexus-verifier-shell", toolVersion: process.version, startedAt: new Date().toISOString(), outcome: "PENDING",
+  };
+
+  const result = await ops.runFrozenCandidateCheck(pending, candidate, definition);
+
+  assert.equal(result.outcome, "FAILED");
+  assert.match(result.failureReason ?? "", /did not establish that any tests executed/);
+});
+
 test("integration refuses a candidate that changed after its frozen review identity", async () => {
   const root = repo();
   const p = plan(root, "stale-freeze-test");

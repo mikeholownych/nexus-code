@@ -192,6 +192,7 @@ export function setupSpineHandlersImpl(this: any): void {
       (this.hasPendingModifications || worktreeHasChanges || this.configuredVerifierGatesCompletion()) &&
       !this.config.dryRun &&
       !this.config.diagnosticRun &&
+      !this.config.operationVerificationOwned &&
       !this.isReadOnly()
     ) {
       try {
@@ -697,7 +698,9 @@ export function setupSpineHandlersImpl(this: any): void {
         status: "completed",
         summary: args.summary || "Task completed.",
         notes: args.notes || "",
-        verification: noApplicableVerifier ? "NO_APPLICABLE_VERIFIER" : verifierSucceeded ? "PASSED" : "NOT_REQUIRED",
+        verification: this.config.operationVerificationOwned
+          ? "DEFERRED_TO_OPERATION"
+          : noApplicableVerifier ? "NO_APPLICABLE_VERIFIER" : verifierSucceeded ? "PASSED" : "NOT_REQUIRED",
       }),
     };
   });

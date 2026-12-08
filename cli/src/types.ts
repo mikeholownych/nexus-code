@@ -130,6 +130,8 @@ export interface HarnessConfig {
   worktreeBranch?: string;   // Run in a named worktree for this branch instead of nexus/<task-id> (implies worktree; kept, never auto-merged)
   batchVerifierCommands?: readonly string[]; // Additional operator-authorized commands for reviewed batch checks
   authoritativeVerifierCommand?: string; // Explicit trusted verifier: gates every task completion and authorizes automatic worktree merge
+  /** Internal: an isolated operation will verify the frozen candidate after this unit reports its work. */
+  operationVerificationOwned?: boolean;
   /** Workspace-relative deliverable paths declared by the operator before the task starts. */
   trustedDeliverableFiles?: string[];
   typecheck?: "off" | "record" | "enforce"; // Type-check beside the verifier (default enforce; record with a configured verifier); env NEXUS_TYPECHECK=off|enforce

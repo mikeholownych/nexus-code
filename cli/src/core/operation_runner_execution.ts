@@ -584,6 +584,12 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         let recovered: TaskRecoveryResult | undefined;
         try {
           recovered = await agent.recoverFromTaskState(unit.agentTaskId);
+          // Recovery deliberately invalidates the session's verifier baseline. Only that recovered isolated unit
+          // may defer its unverified candidate to the parent's persisted frozen-candidate checks. Fresh operation
+          // units and non-isolated sessions keep their normal verifier behavior.
+          if (ctx.baseCommit !== undefined && recovered?.success) {
+            (agent as any).config.operationVerificationOwned = true;
+          }
         } catch (err: any) {
           unusable = `its durable state could not be loaded (${String(err?.message ?? err).slice(0, 160)})`;
         }
@@ -1065,7 +1071,10 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         ],
       };
     }
-    if (turnSucceeded(turn) || (unit.role === "tester" && regressionFreeTesterEvidence && turn.execution === "COMPLETED" && turn.outcome === "REGRESSION_FREE")) {
+    const verificationDeferredToOperation = ctx.baseCommit !== undefined &&
+      turn.execution === "COMPLETED" && turn.outcome === "UNVERIFIED" &&
+      turn.reason === "VERIFICATION_DEFERRED_TO_OPERATION";
+    if (turnSucceeded(turn) || verificationDeferredToOperation || (unit.role === "tester" && regressionFreeTesterEvidence && turn.execution === "COMPLETED" && turn.outcome === "REGRESSION_FREE")) {
       if (
         (turn.modelStop === "FINAL_TEXT" ||
           (turn.outcome === "NOT_REQUIRED" && !(unit.role === "tester" && testerVerifiedThisTurn)) ||
