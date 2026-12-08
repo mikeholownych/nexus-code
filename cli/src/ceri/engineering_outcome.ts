@@ -140,7 +140,10 @@ export interface CollaborationOutcomeMetrics {
 export interface SecondaryResourceMetrics {
   durationMs: number;
   inferenceCalls?: number;
+  /** Actual or estimated token consumption; distinct from durable admission reservations. */
   estimatedTokens?: number;
+  /** Durable admission token reservation (input estimate plus output allowance), not consumption. */
+  reservedTokens?: number;
   toolCalls?: number;
   budgetExceeded?: boolean;
 }

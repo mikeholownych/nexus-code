@@ -638,7 +638,7 @@ function executeLiveLocalEng06Task(
       secondaryMetrics: {
         durationMs: Date.now() - startedMs,
         inferenceCalls: typeof opState?.inferenceCalls === "number" ? opState.inferenceCalls : undefined,
-        estimatedTokens: typeof opState?.tokenReservations === "number" ? opState.tokenReservations : undefined,
+        reservedTokens: typeof opState?.tokenReservations === "number" ? opState.tokenReservations : undefined,
       },
       selfReport: {
         agentClaimedComplete: opComplete,
