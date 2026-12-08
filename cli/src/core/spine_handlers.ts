@@ -27,6 +27,9 @@ import { DEFAULT_VERIFIER_TIMEOUT_SECS, foldVoluminousOutput, externalInputsFing
 import type { AutonomousAgent } from "../agent.js";
 import type { KnowledgeGraph } from "../knowledge.js";
 import { ROLE_PROFILES, isReadOnlyRole, roleToolAllowList, type AgentRole } from "./roles.js";
+import { extractQualityReviewerJsonObject, validateQualityReviewerReportForBinding } from "./operation_schema.js";
+import { redactForPersistence } from "./persistence_protection.js";
+import type { QualityReviewerRole } from "./operation.js";
 import { acquireTransientDelegationSlot, createDelegationOutcome, delegationRuntimeLimits, resolveDelegationContract } from "./delegation_contract.js";
 import { isSpecialistRole, missingSpecialistInputs, specialistInputsProblem } from "./specialist_profiles.js";
 import { evaluateCapabilityAvailability } from "./capability_availability.js";
@@ -129,6 +132,28 @@ export function setupSpineHandlersImpl(this: any): void {
         error:
           "Invalid task_completed payload: summary must be a non-empty string and notes, when present, must be a string.",
       };
+    }
+
+    // V132-09: validate dedicated quality-reviewer reports in-turn so prose wrappers or missing schema fields
+    // get immediate actionable feedback within the same fresh invocation rather than aborting as MALFORMED.
+    const qualityRole: QualityReviewerRole | undefined =
+      this.role === "quality_ai_slop" ? "ai_slop"
+        : this.role === "quality_security" ? "security"
+          : this.role === "quality_code" ? "code"
+            : undefined;
+    if (qualityRole && this.config?.qualityReviewBinding) {
+      try {
+        const parsed = redactForPersistence(extractQualityReviewerJsonObject(args.summary));
+        validateQualityReviewerReportForBinding(parsed, qualityRole, this.config.qualityReviewBinding);
+      } catch (err: any) {
+        return {
+          success: false,
+          output: "",
+          error:
+            `Invalid quality review report in task_completed (${String(err?.message ?? err)}). ` +
+            `Call task_completed again with ONLY the raw valid JSON object matching the frozen binding schema (no prose wrapper).`,
+        };
+      }
     }
 
     // The operator's acceptance requirements gate completion; a coarse completed plan does not.

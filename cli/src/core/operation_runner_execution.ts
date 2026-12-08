@@ -20,7 +20,7 @@ import { reportOperationDiagnostic, type OperationDiagnosticHandler } from "./op
 import type { ObjectiveLedger } from "./objective.js";
 import { isTestPath } from "../tester.js";
 import { isContextAdmissible } from "../tokens.js";
-import { validateQualityReviewerReportForBinding } from "./operation_schema.js";
+import { extractQualityReviewerJsonObject, validateQualityReviewerReportForBinding } from "./operation_schema.js";
 import { buildQualityReviewPrompt, materializeQualityBaseInstructions, qualityReviewInstructionsDigest } from "./quality_review_prompts.js";
 import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
 import {
@@ -537,6 +537,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
     if (qualityRole) {
       config.authoritativeVerifierCommand = undefined;
       config.batchVerifierCommands = undefined;
+      config.qualityReviewBinding = ctx.qualityReviewBinding;
     }
     if (ctx.maxToolInvocations !== undefined) config.maxToolInvocations = ctx.maxToolInvocations;
     // A diagnostic unit works on a candidate whose verifier fails by definition: any completion verifier (the configured
@@ -975,7 +976,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
     if (!binding) return reject("trusted frozen binding is unavailable");
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/, "$1"));
+      parsed = redactForPersistence(extractQualityReviewerJsonObject(raw));
     } catch {
       return reject("the result is not valid JSON");
     }
@@ -1012,7 +1013,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
     };
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/, "$1"));
+      parsed = redactForPersistence(extractQualityReviewerJsonObject(raw));
     } catch {
       return reject("the result is not valid JSON");
     }
