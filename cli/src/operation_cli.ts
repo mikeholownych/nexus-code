@@ -572,13 +572,13 @@ export function registerOperationCommands(program: Command): void {
       const policy = mergeOperationPolicy(config.operationPolicy, spec.policy);
       const state = newOperation(id, spec.objective, spec.units, normalizeResources(spec, config, identity), createdAt, policy);
       if (spec.boundaries) state.boundaries = parseBoundaryRules(spec.boundaries);
+      let gitPlan: ReturnType<typeof planOperationGit> | undefined;
       if (spec.git?.isolate) {
         const verifierChecks = isolatedOperatorVerificationChecks(config);
         try {
-          const plan = planOperationGit(config.workspace, state.id, spec.git.baseRef);
-          const gitState = newOperationGitState(plan);
+          gitPlan = planOperationGit(config.workspace, state.id, spec.git.baseRef);
+          const gitState = newOperationGitState(gitPlan);
           gitState.verificationChecks = verifierChecks;
-          ensureIntegrationWorktree(plan, gitState);
           state.git = gitState;
         } catch (error: any) {
           // Leave any partially created pair in place: it is visible in `git worktree list` and may be the very state the
@@ -594,7 +594,14 @@ export function registerOperationCommands(program: Command): void {
           console.log(pc.dim(`  isolated: units run on their own worktrees; integrations land on ${safeTerminal(state.git.integrationBranch)} (${safeTerminal(state.git.integrationWorktree)})`));
         }
       }
-      await drive(state, config, store, Boolean(options.discover || spec.discoverCatalog), Boolean(options.json), { entry: "new" });
+      await drive(state, config, store, Boolean(options.discover || spec.discoverCatalog), Boolean(options.json), {
+        entry: "new",
+        ...(gitPlan ? {
+          prepare: (fresh) => {
+            if (fresh.git?.isolate) ensureIntegrationWorktree(gitPlan!, fresh.git);
+          },
+        } : {}),
+      });
     }));
 
   common(op.command("resume").argument("[id]", "Operation id (default: latest resumable operation in this workspace)"))

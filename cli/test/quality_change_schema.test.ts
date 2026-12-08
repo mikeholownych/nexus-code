@@ -440,3 +440,119 @@ test("FIXED disposition must reference a submitted review of a new candidate hea
   newChange.reviewRuns[0].reportSha256 = qualityReviewReportSha256(newChange.reviewRuns[0].report!);
   assert.throws(() => validateOperationState(op), /same-role submitted review of a new candidate/);
 });
+
+test("v22-v24 quality records preserve SUBMITTED, INCOMPLETE, and FIXED dispositions on upgrade to v25", () => {
+  for (const version of [22, 23, 24]) {
+    const raw = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
+    raw.schemaVersion = version;
+
+    const oldChange = qualityChange(`v${version}-change-1`);
+    const submitted = submittedCodeReview(`v${version}-submitted`, `v${version}-inv-1`, oldChange);
+    const incomplete = submittedCodeReview(`v${version}-incomplete`, `v${version}-inv-2`, oldChange);
+    const incReport = incomplete.report as Extract<NonNullable<QualityReviewRun["report"]>, { role: "code" }>;
+    incomplete.outcome = "INCOMPLETE";
+    incReport.reviewStatus = "INCOMPLETE";
+    incReport.baseRevision = null;
+    incReport.candidateRevision = null;
+    incReport.contextDigest = null;
+    incReport.defectFound = null;
+    incReport.findings = [];
+    incReport.limitations = ["Missing diff context for generated module."];
+    incomplete.reportSha256 = qualityReviewReportSha256(incReport);
+    incomplete.failureReason = "Missing diff context for generated module.";
+    oldChange.reviewRuns.push(submitted, incomplete);
+    oldChange.findingDispositions.push({
+      dispositionId: `v${version}-disp-fixed`,
+      reviewRunId: submitted.runId,
+      findingId: submitted.report!.findings[0].id,
+      decision: "FIXED",
+      actor: "owner",
+      reason: "Fixed and re-reviewed.",
+      at: new Date(NOW + 2000).toISOString(),
+      replacementReviewRunId: `v${version}-replacement`,
+    });
+
+    const newChange = qualityChange(`v${version}-change-2`);
+    const newBinding = { ...newChange.binding, headTree: "9".repeat(40), candidateRevision: "8".repeat(40) };
+    newChange.binding = { ...newBinding, bindingSha256: qualityChangeBindingSha256(newBinding) };
+    const replacement = submittedCodeReview(`v${version}-replacement`, `v${version}-inv-3`, newChange);
+    newChange.reviewRuns.push(replacement);
+    raw.qualityChanges = [oldChange, newChange];
+
+    const migrated = migrateOperationState(raw);
+    assert.equal(migrated.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION, `v${version} should migrate to current`);
+    const [mOld, mNew] = migrated.qualityChanges;
+    assert.equal(mOld.reviewRuns[0].outcome, "SUBMITTED", `v${version} SUBMITTED must not be downgraded`);
+    assert.deepEqual(mOld.reviewRuns[0].report, submitted.report);
+    assert.equal(mOld.reviewRuns[0].reportSha256, submitted.reportSha256);
+    assert.equal(mOld.reviewRuns[1].outcome, "INCOMPLETE", `v${version} INCOMPLETE must stay INCOMPLETE`);
+    assert.deepEqual(mOld.reviewRuns[1].report, incomplete.report);
+    assert.equal(mOld.reviewRuns[1].reportSha256, incomplete.reportSha256);
+    assert.equal(mNew.reviewRuns[0].outcome, "SUBMITTED", `v${version} replacement review must stay SUBMITTED`);
+  }
+});
+
+test("pre-v22 quality records with SUBMITTED, INCOMPLETE, and FIXED dispositions migrate to v25 without quarantine", () => {
+  for (const version of [17, 21]) {
+    const raw = JSON.parse(JSON.stringify(operation())) as Record<string, any>;
+    raw.schemaVersion = version;
+
+    const oldChange = qualityChange(`v${version}-change-1`);
+    delete oldChange.binding.baseInstructions;
+    if (version === 17) {
+      delete oldChange.binding.sourceUnitId;
+      delete oldChange.binding.repositoryIdentity;
+      delete oldChange.binding.taskIntent;
+      delete oldChange.binding.acceptanceCriteria;
+      delete oldChange.binding.changedPaths;
+    }
+    oldChange.binding.bindingSha256 = qualityChangeBindingSha256(oldChange.binding);
+
+    const submitted = submittedCodeReview(`v${version}-submitted`, `v${version}-inv-1`, oldChange);
+    const incomplete = submittedCodeReview(`v${version}-incomplete`, `v${version}-inv-2`, oldChange);
+    const incReport = incomplete.report as Extract<NonNullable<QualityReviewRun["report"]>, { role: "code" }>;
+    incomplete.outcome = "INCOMPLETE";
+    incReport.reviewStatus = "INCOMPLETE";
+    incReport.baseRevision = null;
+    incReport.candidateRevision = null;
+    incReport.contextDigest = null;
+    incReport.defectFound = null;
+    incReport.findings = [];
+    incReport.limitations = ["Context truncated."];
+    incomplete.reportSha256 = qualityReviewReportSha256(incReport);
+    oldChange.reviewRuns.push(submitted, incomplete);
+
+    const newChange = qualityChange(`v${version}-change-2`);
+    delete newChange.binding.baseInstructions;
+    if (version === 17) {
+      delete newChange.binding.sourceUnitId;
+      delete newChange.binding.repositoryIdentity;
+      delete newChange.binding.taskIntent;
+      delete newChange.binding.acceptanceCriteria;
+      delete newChange.binding.changedPaths;
+    }
+    newChange.binding = { ...newChange.binding, headTree: "9".repeat(40), candidateRevision: "8".repeat(40) };
+    newChange.binding.bindingSha256 = qualityChangeBindingSha256(newChange.binding);
+    const replacement = submittedCodeReview(`v${version}-replacement`, `v${version}-inv-3`, newChange);
+    newChange.reviewRuns.push(replacement);
+
+    oldChange.findingDispositions.push({
+      dispositionId: `v${version}-disp-fixed`,
+      reviewRunId: submitted.runId,
+      findingId: submitted.report!.findings[0].id,
+      decision: "FIXED",
+      actor: "owner",
+      reason: "Fixed in follow-up candidate.",
+      at: new Date(NOW + 2000).toISOString(),
+      replacementReviewRunId: replacement.runId,
+    });
+    raw.qualityChanges = [oldChange, newChange];
+
+    const migrated = migrateOperationState(raw);
+    assert.equal(migrated.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
+    assert.equal(migrated.qualityChanges[0].reviewRuns[0].outcome, "LEGACY_UNBOUND");
+    assert.equal(migrated.qualityChanges[0].reviewRuns[1].outcome, "LEGACY_UNBOUND");
+    assert.deepEqual(migrated.qualityChanges[0].reviewRuns[1].legacy?.structuredReport, incReport);
+    assert.equal(migrated.qualityChanges[1].reviewRuns[0].outcome, "LEGACY_UNBOUND");
+  }
+});

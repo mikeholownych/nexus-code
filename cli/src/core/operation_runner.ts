@@ -33,7 +33,7 @@ import type { BoundaryRules } from "./boundary_rules.js";
 import { MAX_CONCURRENT_UNITS, MAX_OPERATION_ACTIVE_MS } from "./operation_schema.js";
 import { SharedResourceAdmission, type ExecutionResourceVector, type ResourceSlotLease } from "./shared_resource_admission.js";
 import { collectOperationUsage, operationTaskWorkspace } from "./operation_usage.js";
-import { createQualityChangeRecord, evaluateQualityGate, requiredQualityChecks } from "./quality_gate.js";
+import { createQualityChangeRecord, evaluateQualityGate, qualityCheckConfigurationSha256, requiredQualityChecks } from "./quality_gate.js";
 import { operationVerificationApplies, operationVerificationDefinitionDigest } from "./operation_verification.js";
 import { ROLE_PROFILES, qualityReviewerRoleName, roleRequirements, type QualityReviewerRoleName } from "./roles.js";
 import { buildQualityReviewPrompt, materializeQualityBaseInstructions, qualityReviewPromptSha256 } from "./quality_review_prompts.js";
@@ -209,6 +209,7 @@ const QUALITY_REVIEWER_AGENT_ROLES: Record<QualityReviewerRole, NonNullable<Work
   code: "quality_code",
 };
 const QUALITY_REVIEWER_ROLES: readonly QualityReviewerRole[] = ["ai_slop", "security", "code"];
+const QUALITY_REVIEW_ADMISSION_PAUSE_PREFIX = "Paused before dispatch by operation inference admission: ";
 
 function latestQualityReview(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun | undefined {
   return record.reviewRuns.filter((run) => run.role === role)
@@ -435,6 +436,7 @@ export class OperationRunner {
     this.recordStartCommit();
     this.reconcileIntegrated();
     await this.recoverPendingIntegrations(signal);
+    if (this.preservePendingProviderRequestOnPause || this.operationBudgetAdmissionPaused) return this.state;
     this.reconcileIntegrated();
     this.scheduler.reconcileInterruptedRuns();
     // Persist every interrupted-run accounting transition before the first revalidation await.
@@ -716,6 +718,7 @@ export class OperationRunner {
         return;
       }
       if (this.preservePendingProviderRequestOnPause) return;
+      if (this.operationBudgetAdmissionPaused && this.state.git?.units[assignment.unit.id]?.pendingIntegration) return;
       this.scheduler.apply(assignment.unit.id, result);
       if (result.kind === "completed") this.publishCompletion(assignment.unit);
       this.save();
@@ -956,7 +959,7 @@ export class OperationRunner {
           delete this.state.wait;
           delete this.state.blocked;
           for (const candidate of this.state.units) {
-            if (candidate.status === "RUNNING") candidate.status = "RUNNABLE";
+            if (candidate.status === "RUNNING" && !this.state.git?.units[candidate.id]?.pendingIntegration) candidate.status = "RUNNABLE";
           }
           this.state.updatedAt = new Date(this.clock.now()).toISOString();
           try {
@@ -1032,7 +1035,7 @@ export class OperationRunner {
     delete this.state.wait;
     delete this.state.blocked;
     for (const unit of this.state.units) {
-      if (unit.status === "RUNNING") unit.status = "RUNNABLE";
+      if (unit.status === "RUNNING" && !this.state.git?.units[unit.id]?.pendingIntegration) unit.status = "RUNNABLE";
     }
     this.state.updatedAt = new Date(this.clock.now()).toISOString();
     this.scheduler.emit("OPERATION_PAUSED", reason, { detail: { reason: "token_budget_unmeasured", maxTotalTokens: cap } });
@@ -1048,7 +1051,7 @@ export class OperationRunner {
     delete this.state.wait;
     delete this.state.blocked;
     for (const unit of this.state.units) {
-      if (unit.status === "RUNNING") unit.status = "RUNNABLE";
+      if (unit.status === "RUNNING" && !this.state.git?.units[unit.id]?.pendingIntegration) unit.status = "RUNNABLE";
       if (unit.status === "BLOCKED" && unit.blocked) {
         // Keep blocked decisions? No, pausing at safe boundary; blocked units remain blocked but operation paused.
       }
@@ -1548,10 +1551,15 @@ export class OperationRunner {
             && existing.report?.contextDigest === binding.bindingSha256) {
           continue;
         }
-        const state = existing.outcome === "PENDING" || existing.outcome === "UNKNOWN"
-          ? `review attempt is ${existing.outcome}; it will not be silently replayed`
-          : `latest review attempt is ${existing.outcome}; a new candidate or explicit review retry is required`;
-        return this.qualityReviewFailure(unit, `${reviewRole}: ${state}${existing.failureReason ? ` (${existing.failureReason})` : ""}`);
+        if (existing.outcome === "CANCELLED" && existing.failureReason?.startsWith(QUALITY_REVIEW_ADMISSION_PAUSE_PREFIX)) {
+          // The prior attempt was stopped at the pre-dispatch inference-admission gate before any provider request
+          // was sent, so resuming after the operator raises the budget may launch a fresh reviewer invocation.
+        } else {
+          const state = existing.outcome === "PENDING" || existing.outcome === "UNKNOWN"
+            ? `review attempt is ${existing.outcome}; it will not be silently replayed`
+            : `latest review attempt is ${existing.outcome}; a new candidate or explicit review retry is required`;
+          return this.qualityReviewFailure(unit, `${reviewRole}: ${state}${existing.failureReason ? ` (${existing.failureReason})` : ""}`);
+        }
       }
 
       const agentRole = QUALITY_REVIEWER_AGENT_ROLES[reviewRole];
@@ -1607,6 +1615,18 @@ export class OperationRunner {
         }
       }
 
+      if (!this.state.historyKnown) {
+        lease?.release();
+        this.pauseForUnknownInferenceHistory();
+        this.operationBudgetAdmissionPaused = true;
+        return { kind: "admission_denied", reason: this.state.pauseReason ?? "Operation inference request history is unknown; no provider request was sent.", failure: "history_unknown" };
+      }
+      if (this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
+        lease?.release();
+        this.pauseForInferenceSubmissionBudget();
+        return { kind: "admission_denied", reason: this.state.pauseReason ?? "Operation inference submission budget exhausted; no provider request was sent.", failure: "budget_exhausted" };
+      }
+
       const pending: QualityReviewRun = {
         runId, role: reviewRole, invocationId, provider: resource.provider, model: resource.model,
         promptSha256, instructionsSha256: binding.instructionsDigest, bindingSha256: binding.bindingSha256,
@@ -1628,7 +1648,7 @@ export class OperationRunner {
         id: `quality-${reviewRole}-${binding.changeId.slice(-12)}`,
         title: ROLE_PROFILES[agentRole]?.title ?? `${reviewRole} reviewer`,
         role: agentRole,
-        prompt: "Review only the supplied frozen Nexus Change and return the role-specific structured report.",
+        prompt: unit.prompt,
         dependsOn: [],
         requires: requirements,
         status: "RUNNABLE",
@@ -1659,20 +1679,127 @@ export class OperationRunner {
         if (signal?.aborted) reviewerResult = { kind: "cancelled" };
         else reviewerResult = await this.withInferenceAdmission(() => this.opts.executor.run(reviewerUnit, resource, reviewContext));
       } catch (error: any) {
-        const admissionDenied = error instanceof OperationInferenceAdmissionError || error instanceof InferenceAdmissionPersistenceError;
-        const outcome = signal?.aborted ? "CANCELLED" : admissionDenied ? "UNAVAILABLE" : "UNKNOWN";
-        const reason = signal?.aborted
-          ? "review was cancelled before a result was observed"
-          : admissionDenied
-            ? `operation inference admission refused reviewer dispatch: ${String(error?.message ?? error)}`
-            : `review execution ended without a trustworthy result: ${String(error?.message ?? error)}`;
-        const settled: QualityReviewRun = { ...pending, completedAt: new Date(this.clock.now()).toISOString(), outcome, failureReason: reason.slice(0, 1800) };
+        if (signal?.aborted) {
+          const reason = "review was cancelled before a result was observed";
+          const settled: QualityReviewRun = { ...pending, completedAt: new Date(this.clock.now()).toISOString(), outcome: "CANCELLED", failureReason: reason };
+          try { this.settleQualityReviewRun(record, runId, settled); }
+          catch (saveError: any) { return this.qualityReviewFailure(unit, `${reviewRole}: result settlement failed; the durable attempt remains PENDING (${String(saveError?.message ?? saveError)})`); }
+          return this.qualityReviewFailure(unit, `${reviewRole}: ${reason}`);
+        }
+        if (error instanceof OperationInferenceAdmissionError) {
+          // Admission runs before provider dispatch: settle the unsent PENDING attempt as an admission-paused
+          // CANCELLED marker (preserving append-only history) and pause cleanly so raising the budget and
+          // resuming re-runs this reviewer without rerunning implementation.
+          let admissionError = error;
+          const settled: QualityReviewRun = {
+            ...pending,
+            completedAt: new Date(this.clock.now()).toISOString(),
+            outcome: "CANCELLED",
+            failureReason: `${QUALITY_REVIEW_ADMISSION_PAUSE_PREFIX}${admissionError.message}`.slice(0, 1800),
+          };
+          try { this.settleQualityReviewRun(record, runId, settled); }
+          catch (saveError: any) {
+            this.state.status = "PAUSED";
+            this.state.pauseReason = `Paused: ${admissionError.message} (could not record unsent review pause: ${String(saveError?.message ?? saveError)}).`;
+            this.operationBudgetAdmissionPaused = true;
+            admissionError = new OperationInferenceAdmissionError("persistence_failed", this.state.pauseReason);
+          }
+          if (admissionError.failure === "persistence_failed") {
+            this.state.status = "PAUSED";
+            this.state.pauseReason = this.state.pauseReason ?? `Paused: ${admissionError.message}`;
+            this.operationBudgetAdmissionPaused = true;
+          } else if (admissionError.failure === "output_limit_unsupported") {
+            this.state.status = "PAUSED";
+            this.state.pauseReason = `Paused: ${admissionError.message} Configure a provider that honors an output-token limit, or explicitly change the operation token cap before resuming.`;
+            this.operationBudgetAdmissionPaused = true;
+            delete this.state.wait;
+            delete this.state.blocked;
+            this.state.updatedAt = new Date(this.clock.now()).toISOString();
+            try { this.save(); }
+            catch (saveError: any) {
+              this.state.pauseReason = `Paused: required provider output-token limit is unavailable, and the pause could not be durably saved (${String(saveError?.message ?? saveError)}).`;
+              admissionError = new OperationInferenceAdmissionError("persistence_failed", this.state.pauseReason);
+            }
+          } else {
+            this.state.status = "PAUSED";
+            this.operationBudgetAdmissionPaused = true;
+          }
+          this.scheduler.emit("OPERATION_PAUSED", admissionError.message, {
+            unitId: unit.id,
+            detail: { reason: "inference_admission", failure: admissionError.failure, reviewRole },
+          });
+          return {
+            kind: "admission_denied",
+            reason: admissionError.message,
+            failure: admissionError.failure === "output_limit_unsupported" ? "token_budget_exhausted" : admissionError.failure,
+          };
+        }
+        if (error instanceof InferenceAdmissionPersistenceError) {
+          if (error.boundary === "dispatch") {
+            const settled: QualityReviewRun = {
+              ...pending,
+              completedAt: new Date(this.clock.now()).toISOString(),
+              outcome: "CANCELLED",
+              failureReason: `${QUALITY_REVIEW_ADMISSION_PAUSE_PREFIX}${error.message}`.slice(0, 1800),
+            };
+            try { this.settleQualityReviewRun(record, runId, settled); } catch { /* best-effort; persistence already failed */ }
+            this.state.status = "PAUSED";
+            this.state.pauseReason = `Paused: ${error.message} No provider request was sent because its dispatch marker was not saved.`;
+            this.operationBudgetAdmissionPaused = true;
+            delete this.state.wait;
+            delete this.state.blocked;
+            this.scheduler.emit("OPERATION_PAUSED", this.state.pauseReason, {
+              unitId: unit.id,
+              detail: { reason: "inference_dispatch_persistence", reviewRole },
+            });
+            try { this.save(); } catch { /* fail closed in memory; disk keeps last durable state */ }
+            return { kind: "admission_denied", reason: this.state.pauseReason, failure: "persistence_failed" };
+          }
+          // boundary === "outcome": the provider request may have executed; preserve PENDING and pause without
+          // settling or applying unit failure so explicit resume records the outcome as UNKNOWN.
+          this.state.status = "PAUSED";
+          this.state.pauseReason = `Paused: ${error.message} Any dispatched request remains pending until an explicit resume records its outcome as unknown.`;
+          this.operationBudgetAdmissionPaused = true;
+          this.preservePendingProviderRequestOnPause = true;
+          delete this.state.wait;
+          delete this.state.blocked;
+          this.scheduler.emit("OPERATION_PAUSED", this.state.pauseReason, {
+            unitId: unit.id,
+            detail: { reason: "inference_outcome_persistence", reviewRole },
+          });
+          try { this.save(); } catch { /* durable in-flight marker already makes next driver fail closed */ }
+          return { kind: "admission_denied", reason: this.state.pauseReason, failure: "persistence_failed" };
+        }
+        const reason = `review execution ended without a trustworthy result: ${String(error?.message ?? error)}`;
+        const settled: QualityReviewRun = { ...pending, completedAt: new Date(this.clock.now()).toISOString(), outcome: "UNKNOWN", failureReason: reason.slice(0, 1800) };
         try { this.settleQualityReviewRun(record, runId, settled); }
-        catch (saveError: any) { lease?.release(); return this.qualityReviewFailure(unit, `${reviewRole}: result settlement failed; the durable attempt remains PENDING (${String(saveError?.message ?? saveError)})`); }
-        lease?.release();
+        catch (saveError: any) { return this.qualityReviewFailure(unit, `${reviewRole}: result settlement failed; the durable attempt remains PENDING (${String(saveError?.message ?? saveError)})`); }
         return this.qualityReviewFailure(unit, `${reviewRole}: ${reason}`);
       } finally {
         lease?.release();
+      }
+
+      if (reviewerResult.kind === "admission_denied") {
+        // The executor stopped before dispatching a provider request due to operation budget admission.
+        // Settle the unsent PENDING attempt as an admission-paused CANCELLED marker and pause cleanly.
+        const settled: QualityReviewRun = {
+          ...pending,
+          completedAt: new Date(this.clock.now()).toISOString(),
+          outcome: "CANCELLED",
+          failureReason: `${QUALITY_REVIEW_ADMISSION_PAUSE_PREFIX}${reviewerResult.reason}`.slice(0, 1800),
+        };
+        try { this.settleQualityReviewRun(record, runId, settled); } catch { /* keep paused state below */ }
+        this.state.status = "PAUSED";
+        this.state.pauseReason = this.state.pauseReason ?? `Paused: ${reviewerResult.reason}`;
+        this.operationBudgetAdmissionPaused = true;
+        delete this.state.wait;
+        delete this.state.blocked;
+        this.scheduler.emit("OPERATION_PAUSED", reviewerResult.reason, {
+          unitId: unit.id,
+          detail: { reason: "inference_admission", failure: reviewerResult.failure, reviewRole },
+        });
+        try { this.save(); } catch { /* keep paused state in memory */ }
+        return reviewerResult;
       }
 
       let settled: QualityReviewRun;
@@ -1711,13 +1838,6 @@ export class OperationRunner {
           outcome: "UNAVAILABLE",
           failureReason: `${reviewerResult.failure.kind}: ${reviewerResult.failure.message}`.slice(0, 1800),
         };
-      } else if (reviewerResult.kind === "admission_denied") {
-        settled = {
-          ...pending,
-          completedAt: new Date(this.clock.now()).toISOString(),
-          outcome: "UNAVAILABLE",
-          failureReason: reviewerResult.reason.slice(0, 1800),
-        };
       } else if (reviewerResult.kind === "cancelled") {
         settled = {
           ...pending,
@@ -1755,11 +1875,26 @@ export class OperationRunner {
       .filter((candidate) => candidate.binding.changeId !== binding.changeId)
       .flatMap((candidate) => candidate.reviewRuns.map((run) => run.invocationId)));
     const requiredChecks = requiredQualityChecks(this.state.git?.verificationChecks ?? [], binding.changedPaths ?? []);
+    const expectedCheckConfigDigest = qualityCheckConfigurationSha256({
+      verificationChecks: this.state.git?.verificationChecks ?? [],
+      integrationVerifiers: this.state.git?.integrationVerifiers ?? [],
+      executorPolicy: this.opts.executor.integrationPolicy?.() ?? null,
+    });
+    const adoptedPreChecksDigest = this.state.git?.verificationPolicyAdoption?.recoveryDecisions.some((entry) => entry.unitId === unit.id)
+      ? qualityCheckConfigurationSha256({
+        verificationChecks: [],
+        integrationVerifiers: this.state.git?.integrationVerifiers ?? [],
+        executorPolicy: this.opts.executor.integrationPolicy?.() ?? null,
+      })
+      : undefined;
+    const effectiveExpectedCheckConfigDigest = adoptedPreChecksDigest && binding.checkConfigDigest === adoptedPreChecksDigest
+      ? adoptedPreChecksDigest
+      : expectedCheckConfigDigest;
     const gate = evaluateQualityGate(
       { qualityChanges: this.state.qualityChanges, units: this.state.units },
       binding.changeId,
       binding.bindingSha256,
-      { expectedCheckConfigDigest: binding.checkConfigDigest, requiredChecks, previouslyUsedInvocationIds },
+      { expectedCheckConfigDigest: effectiveExpectedCheckConfigDigest, requiredChecks, previouslyUsedInvocationIds },
     );
     if (!gate.eligible) {
       const dispositionCanResolve = gate.reasons.length > 0 && gate.reasons.every((reason) =>
@@ -1974,6 +2109,7 @@ export class OperationRunner {
         ...(pending.verification ? { verification: pending.verification } : {}),
       };
       const recovered = await this.integrateUnit(unit, result, gitUnit.frozenCandidate, signal);
+      if (this.preservePendingProviderRequestOnPause || this.operationBudgetAdmissionPaused) break;
       if (recovered.kind !== "completed") {
         this.scheduler.apply(unit.id, recovered);
         this.save();

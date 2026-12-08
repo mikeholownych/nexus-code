@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { AgentWorkUnitExecutor } from "../src/core/operation_runner_execution.js";
-import type { UnitRunContext } from "../src/core/operation_runner.js";
-import { qualityChangeBindingSha256 } from "../src/core/operation_schema.js";
-import type { QualityChangeBinding, QualityReviewRole, WorkUnit } from "../src/core/operation.js";
+import { OperationRunner, OperationStore, type UnitRunContext, type WorkUnitExecutor } from "../src/core/operation_runner.js";
+import { newOperationGitState, planOperationGit } from "../src/core/operation_git.js";
+import { InferenceAdmissionPersistenceError } from "../src/core/inference_admission.js";
+import { qualityChangeBindingSha256, qualityReviewReportSha256 } from "../src/core/operation_schema.js";
+import { newOperation, type QualityChangeBinding, type QualityReviewRole, type WorkUnit } from "../src/core/operation.js";
 import { isReadOnlyRole, qualityReviewerRoleName, ROLE_PROFILES, roleToolAllowList } from "../src/core/roles.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { TurnResult } from "../src/core/turn.js";
@@ -239,4 +241,262 @@ test("quality reviewer prompts include role-specific schema guardrails and rejec
   const outcome = await executor.run(work("quality_ai_slop"), resource, context(frozen));
   assert.equal(outcome.kind, "failed");
   if (outcome.kind === "failed") assert.match(outcome.reason, /topReasons must contain exactly 2 entries with non-empty evidence/);
+});
+
+function incompleteReport(role: QualityReviewRole, frozen: QualityChangeBinding): unknown {
+  const common = {
+    role, promptVersion: "1", changeId: frozen.changeId, baseRevision: null,
+    candidateRevision: null, contextDigest: null,
+    reviewStatus: "INCOMPLETE", findings: [], limitations: ["Required diff context was truncated."],
+  };
+  if (role === "ai_slop") return {
+    ...common, rating: null, slopConcern: null,
+    topReasons: [{ reason: "Context incomplete.", evidence: [] }, { reason: "Unable to complete second reason.", evidence: [] }],
+  };
+  if (role === "security") return { ...common, securityConcern: null };
+  return {
+    ...common, defectFound: null,
+    navigation: { changedSymbols: [], callersInspected: [], calleesInspected: [], constraintsAndTestsInspected: [], untracedAreas: ["src/example.ts"] },
+  };
+}
+
+function isolatedQualityRepo(t: { after(cb: () => void): void }, prefix: string) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  execFileSync("git", ["init", "-q"], { cwd: workspace });
+  execFileSync("git", ["config", "user.name", "Nexus Test"], { cwd: workspace });
+  execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: workspace });
+  fs.writeFileSync(path.join(workspace, "README.md"), "base\n");
+  execFileSync("git", ["add", "README.md"], { cwd: workspace });
+  execFileSync("git", ["commit", "-qm", "base"], { cwd: workspace });
+  const store = new OperationStore(workspace, path.join(root, "tasks"), root);
+  return { root, workspace, store };
+}
+
+test("valid INCOMPLETE reviewer reports settle as INCOMPLETE with persisted report rather than MALFORMED", async (t) => {
+  const frozen = binding();
+  const inc = incompleteReport("code", frozen);
+  const directExecutor = new AgentWorkUnitExecutor({
+    baseConfig: { endpoint: resource.endpoint, model: resource.model, workspace: "/workspace" } as HarnessConfig,
+    createAgent: () => fakeAgent(JSON.stringify(inc)),
+  });
+  const directOutcome = await directExecutor.run(work("quality_code"), resource, context(frozen));
+  assert.equal(directOutcome.kind, "completed");
+  if (directOutcome.kind === "completed") {
+    assert.equal(directOutcome.outcome, "REVIEW_INCOMPLETE");
+    assert.deepEqual(JSON.parse(directOutcome.summary), inc);
+  }
+
+  const { workspace, store } = isolatedQualityRepo(t, "nexus-quality-incomplete-");
+  const op = newOperation("op-incomplete-review", "Verify INCOMPLETE settlement", [
+    { id: "impl", prompt: "Update README safely.", role: "implementer", acceptanceCriteria: ["README updated."] },
+  ], [resource], Date.now());
+  const gitPlan = planOperationGit(workspace, op.id);
+  op.git = {
+    ...newOperationGitState(gitPlan),
+    verificationChecks: [{ id: "check-1", purpose: "verify", command: "true", requirement: "required", cwd: ".", timeoutMs: 30_000 }],
+  };
+  store.save(op);
+
+  const runnerExecutor: WorkUnitExecutor = {
+    integrationPolicy: () => ({ verifier: "true", verificationCommands: ["true"] }),
+    async run(unit, _res, ctx) {
+      if (unit.role === "implementer") {
+        fs.writeFileSync(path.join(ctx.workspace!, "README.md"), "base\nupdated\n");
+        return { kind: "completed", summary: "Updated README", outcome: "VERIFIED" };
+      }
+      const role = qualityReviewerRoleName(unit.role)!;
+      const agentExec = new AgentWorkUnitExecutor({
+        baseConfig: { endpoint: resource.endpoint, model: resource.model, workspace: ctx.workspace! } as HarnessConfig,
+        createAgent: () => fakeAgent(JSON.stringify(incompleteReport(role, ctx.qualityReviewBinding!))),
+      });
+      return agentExec.run(unit, _res, ctx);
+    },
+  };
+
+  const finalState = await new OperationRunner(op, { store, executor: runnerExecutor, workspace, persist: (s) => store.save(s) }).run();
+  assert.equal(finalState.status, "BLOCKED");
+  const run = finalState.qualityChanges[0].reviewRuns[0];
+  assert.equal(run.outcome, "INCOMPLETE");
+  assert.ok(run.report, "INCOMPLETE run must persist its validated report");
+  assert.equal(run.reportSha256, qualityReviewReportSha256(run.report));
+  assert.match(run.failureReason ?? "", /Required diff context was truncated/);
+});
+
+test("QualityReviewRun.promptSha256 matches the exact prompt sent to the reviewer including the implementation unit task", async (t) => {
+  const { workspace, store } = isolatedQualityRepo(t, "nexus-quality-prompt-sha-");
+  const implTask = "Implement the exact sentinel task 9f4e2a for prompt hash verification.";
+  const op = newOperation("op-prompt-sha", "Verify prompt hash binding", [
+    { id: "impl", prompt: implTask, role: "implementer", acceptanceCriteria: ["README updated."] },
+  ], [resource], Date.now());
+  const gitPlan = planOperationGit(workspace, op.id);
+  op.git = {
+    ...newOperationGitState(gitPlan),
+    verificationChecks: [{ id: "check-1", purpose: "verify", command: "true", requirement: "required", cwd: ".", timeoutMs: 30_000 }],
+  };
+  store.save(op);
+
+  const sentPrompts = new Map<QualityReviewRole, string>();
+  const runnerExecutor: WorkUnitExecutor = {
+    integrationPolicy: () => ({ verifier: "true", verificationCommands: ["true"] }),
+    async run(unit, _res, ctx) {
+      if (unit.role === "implementer") {
+        fs.writeFileSync(path.join(ctx.workspace!, "README.md"), "base\nupdated\n");
+        return { kind: "completed", summary: "Updated README", outcome: "VERIFIED" };
+      }
+      const role = qualityReviewerRoleName(unit.role)!;
+      const captured: string[] = [];
+      const agentExec = new AgentWorkUnitExecutor({
+        baseConfig: { endpoint: resource.endpoint, model: resource.model, workspace: ctx.workspace! } as HarnessConfig,
+        createAgent: () => fakeAgent(JSON.stringify(report(role, ctx.qualityReviewBinding!)), captured),
+      });
+      const out = await agentExec.run(unit, _res, ctx);
+      sentPrompts.set(role, captured[0]!);
+      return out;
+    },
+  };
+
+  const finalState = await new OperationRunner(op, { store, executor: runnerExecutor, workspace, persist: (s) => store.save(s) }).run();
+  assert.equal(finalState.status, "COMPLETE");
+  assert.equal(finalState.qualityChanges[0].reviewRuns.length, 3);
+  for (const run of finalState.qualityChanges[0].reviewRuns) {
+    const sent = sentPrompts.get(run.role);
+    assert.ok(sent, `expected prompt for ${run.role}`);
+    assert.ok(sent.includes(implTask), `${run.role} prompt must include the real implementation unit task`);
+    assert.equal(run.promptSha256, qualityReviewPromptSha256(sent), `${run.role} promptSha256 must match exact sent prompt`);
+  }
+});
+
+test("evaluateQualityGate rejects a tampered checkConfigDigest with CHECK_CONFIGURATION_MISMATCH", async (t) => {
+  const { workspace, store } = isolatedQualityRepo(t, "nexus-quality-check-config-");
+  const op = newOperation("op-check-config", "Verify checkConfigDigest enforcement", [
+    { id: "impl", prompt: "Update README safely.", role: "implementer", acceptanceCriteria: ["README updated."] },
+  ], [resource], Date.now(), { maxInferenceCalls: 1 });
+  const gitPlan = planOperationGit(workspace, op.id);
+  op.git = {
+    ...newOperationGitState(gitPlan),
+    verificationChecks: [{ id: "check-1", purpose: "verify", command: "true", requirement: "required", cwd: ".", timeoutMs: 30_000 }],
+  };
+  store.save(op);
+
+  const { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission } = await import("../src/core/inference_admission.js");
+  const runnerExecutor: WorkUnitExecutor = {
+    integrationPolicy: () => ({ verifier: "true", verificationCommands: ["true"] }),
+    async run(unit, _res, ctx) {
+      const admission = beginCurrentInferenceSubmission(100, 100);
+      markCurrentInferenceSubmissionDispatched(admission.lease);
+      settleCurrentInferenceSubmission(admission.lease, "response_received");
+      if (unit.role === "implementer") {
+        fs.writeFileSync(path.join(ctx.workspace!, "README.md"), "base\nupdated\n");
+        return { kind: "completed", summary: "Updated README", outcome: "VERIFIED" };
+      }
+      const role = qualityReviewerRoleName(unit.role)!;
+      return { kind: "completed", summary: JSON.stringify(report(role, ctx.qualityReviewBinding!)), outcome: "REVIEW_SUBMITTED" };
+    },
+  };
+
+  // Phase 1: impl freezes candidate, check-1 runs, then budget pauses before reviewers.
+  const paused = await new OperationRunner(op, { store, executor: runnerExecutor, workspace, persist: (s) => store.save(s) }).run();
+  assert.equal(paused.status, "PAUSED");
+
+  // Tamper the persisted binding's checkConfigDigest directly on disk and raise budget to resume.
+  const task = store.manager.loadTaskState(op.id)!;
+  const tamperedRecord = task.operation!.qualityChanges[0];
+  tamperedRecord.binding.checkConfigDigest = "0".repeat(64);
+  tamperedRecord.binding.bindingSha256 = qualityChangeBindingSha256(tamperedRecord.binding);
+  task.operation!.policy.maxInferenceCalls = 10;
+  task.operation!.status = "RUNNING";
+  delete task.operation!.pauseReason;
+  store.manager.saveTaskState(task);
+
+  const loaded = store.load(op.id);
+  const finalState = await new OperationRunner(loaded, { store, executor: runnerExecutor, workspace, persist: (s) => store.save(s) }).run();
+  assert.equal(finalState.status, "BLOCKED");
+  assert.match(finalState.units[0].blocked?.reason ?? "", /CHECK_CONFIGURATION_MISMATCH/);
+});
+
+test("budget pause during runQualityReviews pauses cleanly and resumes without blocking or rerunning implementation", async (t) => {
+  const { workspace, store } = isolatedQualityRepo(t, "nexus-quality-budget-pause-");
+  // Allow only 2 inference submissions: 1 for implementer + 1 for ai_slop; security hits the budget cap.
+  const op = newOperation("op-review-budget-pause", "Pause and resume quality review on budget", [
+    { id: "impl", prompt: "Update README safely.", role: "implementer", acceptanceCriteria: ["README updated."] },
+  ], [resource], Date.now(), { maxInferenceCalls: 2 });
+  const gitPlan = planOperationGit(workspace, op.id);
+  op.git = {
+    ...newOperationGitState(gitPlan),
+    verificationChecks: [{ id: "check-1", purpose: "verify", command: "true", requirement: "required", cwd: ".", timeoutMs: 30_000 }],
+  };
+  store.save(op);
+
+  let implRuns = 0;
+  const reviewerRolesRun: QualityReviewRole[] = [];
+  const { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission } = await import("../src/core/inference_admission.js");
+  const runnerExecutor: WorkUnitExecutor = {
+    integrationPolicy: () => ({ verifier: "true", verificationCommands: ["true"] }),
+    async run(unit, _res, ctx) {
+      const admission = beginCurrentInferenceSubmission(100, 100);
+      markCurrentInferenceSubmissionDispatched(admission.lease);
+      settleCurrentInferenceSubmission(admission.lease, "response_received");
+      if (unit.role === "implementer") {
+        implRuns += 1;
+        fs.writeFileSync(path.join(ctx.workspace!, "README.md"), "base\nupdated\n");
+        return { kind: "completed", summary: "Updated README", outcome: "VERIFIED" };
+      }
+      const role = qualityReviewerRoleName(unit.role)!;
+      reviewerRolesRun.push(role);
+      return { kind: "completed", summary: JSON.stringify(report(role, ctx.qualityReviewBinding!)), outcome: "REVIEW_SUBMITTED" };
+    },
+  };
+
+  const paused = await new OperationRunner(op, { store, executor: runnerExecutor, workspace, persist: (s) => store.save(s) }).run();
+  assert.equal(paused.status, "PAUSED", "budget exhaustion during quality review must pause cleanly");
+  assert.equal(paused.units[0].status, "RUNNING", "unit with frozen pendingIntegration stays RUNNING for recovery");
+  assert.equal(paused.units[0].blocked, undefined, "unit must not be blocked with cancel_operation");
+  assert.equal(paused.qualityChanges[0].reviewRuns.length, 1, "unsent reviewer run must not be settled as UNAVAILABLE");
+  assert.equal(paused.qualityChanges[0].reviewRuns[0].outcome, "SUBMITTED");
+
+  // Raise budget and resume: should complete the remaining 2 reviews and integrate without rerunning impl.
+  const loaded = store.load(op.id);
+  loaded.policy.maxInferenceCalls = 10;
+  loaded.status = "RUNNING";
+  delete loaded.pauseReason;
+  store.save(loaded);
+
+  const resumed = await new OperationRunner(loaded, { store, executor: runnerExecutor, workspace, persist: (s) => store.save(s) }).run();
+  assert.equal(resumed.status, "COMPLETE");
+  assert.equal(implRuns, 1, "implementation unit must not be rerun on resume");
+  assert.deepEqual(reviewerRolesRun, ["ai_slop", "security", "code"]);
+});
+
+test("outcome persistence failure during runQualityReviews pauses while preserving PENDING without blocking unit", async (t) => {
+  const { workspace, store } = isolatedQualityRepo(t, "nexus-quality-outcome-persist-");
+  const op = newOperation("op-review-outcome-persist", "Pause on outcome persistence failure", [
+    { id: "impl", prompt: "Update README safely.", role: "implementer", acceptanceCriteria: ["README updated."] },
+  ], [resource], Date.now());
+  const gitPlan = planOperationGit(workspace, op.id);
+  op.git = {
+    ...newOperationGitState(gitPlan),
+    verificationChecks: [{ id: "check-1", purpose: "verify", command: "true", requirement: "required", cwd: ".", timeoutMs: 30_000 }],
+  };
+  store.save(op);
+
+  const runnerExecutor: WorkUnitExecutor = {
+    integrationPolicy: () => ({ verifier: "true", verificationCommands: ["true"] }),
+    async run(unit, _res, ctx) {
+      if (unit.role === "implementer") {
+        fs.writeFileSync(path.join(ctx.workspace!, "README.md"), "base\nupdated\n");
+        return { kind: "completed", summary: "Updated README", outcome: "VERIFIED" };
+      }
+      throw new InferenceAdmissionPersistenceError("outcome", "simulated disk full on outcome settle");
+    },
+  };
+
+  const paused = await new OperationRunner(op, { store, executor: runnerExecutor, workspace, persist: (s) => store.save(s) }).run();
+  assert.equal(paused.status, "PAUSED");
+  assert.equal(paused.units[0].status, "RUNNING");
+  assert.equal(paused.units[0].blocked, undefined);
+  assert.equal(paused.qualityChanges[0].reviewRuns.length, 1);
+  assert.equal(paused.qualityChanges[0].reviewRuns[0].outcome, "PENDING", "dispatched review must remain PENDING until explicit resume");
 });
