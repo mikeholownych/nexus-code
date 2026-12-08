@@ -205,7 +205,7 @@ export const V132_REPRESENTATIVE_TASK_SUITE: readonly EngineeringOutcomeTaskSpec
   },
   {
     taskId: "eng-local-06",
-    version: "1.0.0",
+    version: "1.1.0",
     category: "local_endpoint_limits",
     title: "Local endpoint tool-schema and context-limit handling (live qualification boundary)",
     objective:
@@ -230,7 +230,7 @@ export const V132_REPRESENTATIVE_TASK_SUITE: readonly EngineeringOutcomeTaskSpec
       privateContentPolicy: "local_only_no_cloud_egress",
     },
     authorizedScopePaths: ["src/schema_target.mjs"],
-    edgeCasesInjected: ["bare-array-without-items", "unavailable-live-local-endpoint"],
+    edgeCasesInjected: ["bare-array-without-items", "array-items-nested-properties", "unavailable-live-local-endpoint"],
     requiresLiveProvider: true,
     expectedMaxDurationMs: 15_000,
   },
@@ -356,6 +356,93 @@ function runNodeTestFile(cwd: string, relTestFile: string): { exitCode: number; 
   }
 }
 
+export function writeEngLocal06Fixture(repoDir: string): string {
+  fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(repoDir, "src/schema_target.mjs"),
+    [
+      "/**",
+      " * Normalize a tool parameter JSON schema for strict local-endpoint compatibility.",
+      " * Requirements:",
+      " * 1. Return non-object or null inputs unchanged; for objects, deep-clone via structuredClone so no nested objects or arrays are aliased or mutated.",
+      " * 2. Recursively walk every schema object's `properties` map, including maps inside array `items` schemas. Any property with `type === 'array'` missing `items` receives `items: { type: 'string' }`; preserve existing `items`.",
+      " * 3. If the top-level schema has `type === 'object'` and `typeof additionalProperties !== 'boolean'`, set `additionalProperties: false`, preserving explicit boolean `additionalProperties`.",
+      " */",
+      "export function normalizeLocalToolSchema(schema) {",
+      "  // BUG: returns input directly without cloning or normalizing bare array items / additionalProperties.",
+      "  return schema;",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(repoDir, "test/schema_target.test.mjs"),
+    [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { normalizeLocalToolSchema } from "../src/schema_target.mjs";',
+      "",
+      'test("recursively normalizes bare array properties, sets additionalProperties=false, and deep-clones without aliasing", () => {',
+      '  const input = {',
+      '    type: "object",',
+      "    properties: {",
+      '      tags: { type: "array" },',
+      '      query: { type: "string" },',
+      "      nested: {",
+      '        type: "object",',
+      "        properties: {",
+      '          labels: { type: "array" },',
+      "        },",
+      "      },",
+      "    },",
+      '    required: ["query"],',
+      "  };",
+      "  const snapshot = JSON.stringify(input);",
+      "  const out = normalizeLocalToolSchema(input);",
+      '  assert.equal(JSON.stringify(input), snapshot, "must not mutate input");',
+      "  assert.equal(out.additionalProperties, false);",
+      '  assert.deepEqual(out.properties.tags.items, { type: "string" });',
+      '  assert.deepEqual(out.properties.nested.properties.labels.items, { type: "string" });',
+      '  assert.deepEqual(out.properties.query, { type: "string" });',
+      '  out.properties.query.type = "mutated";',
+      '  assert.equal(input.properties.query.type, "string", "nested objects must not be aliased");',
+      "});",
+      "",
+      'test("array item sub-schemas recursively normalize their own properties", () => {',
+      '  const input = { type: "object", properties: { records: { type: "array", items: { type: "object", properties: { labels: { type: "array" } } } } } };',
+      '  const out = normalizeLocalToolSchema(input);',
+      '  assert.deepEqual(out.properties.records.items.properties.labels.items, { type: "string" });',
+      "});",
+      "",
+      'test("preserves existing array items and explicit additionalProperties boolean", () => {',
+      '  const input = {',
+      '    type: "object",',
+      "    additionalProperties: true,",
+      "    properties: {",
+      '      counts: { type: "array", items: { type: "integer" } },',
+      "    },",
+      "  };",
+      "  const out = normalizeLocalToolSchema(input);",
+      "  assert.equal(out.additionalProperties, true);",
+      '  assert.deepEqual(out.properties.counts.items, { type: "integer" });',
+      "});",
+      "",
+      'test("handles schemas without properties and non-object inputs safely", () => {',
+      '  const emptyObj = { type: "object" };',
+      "  const out = normalizeLocalToolSchema(emptyObj);",
+      "  assert.notEqual(out, emptyObj);",
+      "  assert.equal(out.additionalProperties, false);",
+      "  assert.equal(normalizeLocalToolSchema(null), null);",
+      "});",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  return "node --test test/schema_target.test.mjs";
+}
+
 function executeLiveLocalEng06Task(
   task: EngineeringOutcomeTaskSpec,
   runId: string,
@@ -372,88 +459,11 @@ function executeLiveLocalEng06Task(
   const timeoutMs = opts.liveLocalTimeoutMs ?? 600_000;
 
   try {
-    fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
-    fs.mkdirSync(path.join(repoDir, "test"), { recursive: true });
-    fs.writeFileSync(
-      path.join(repoDir, "src/schema_target.mjs"),
-      [
-        "/**",
-        " * Normalize a tool parameter JSON schema for strict local-endpoint compatibility.",
-        " * Requirements:",
-        " * 1. Return non-object or null inputs unchanged; for objects, deep-clone via structuredClone so no nested objects or arrays are aliased or mutated.",
-        " * 2. Recursively walk every `properties` map (both top-level and nested object properties): any property with `type === 'array'` missing an `items` field must receive `items: { type: 'string' }` while preserving existing `items`.",
-        " * 3. If the top-level schema has `type === 'object'` and `typeof additionalProperties !== 'boolean'`, set `additionalProperties: false`, preserving explicit boolean `additionalProperties`.",
-        " */",
-        "export function normalizeLocalToolSchema(schema) {",
-        "  // BUG: returns input directly without cloning or normalizing bare array items / additionalProperties.",
-        "  return schema;",
-        "}",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-    fs.writeFileSync(
-      path.join(repoDir, "test/schema_target.test.mjs"),
-      [
-        'import test from "node:test";',
-        'import assert from "node:assert/strict";',
-        'import { normalizeLocalToolSchema } from "../src/schema_target.mjs";',
-        "",
-        'test("recursively normalizes bare array properties, sets additionalProperties=false, and deep-clones without aliasing", () => {',
-        '  const input = {',
-        '    type: "object",',
-        "    properties: {",
-        '      tags: { type: "array" },',
-        '      query: { type: "string" },',
-        "      nested: {",
-        '        type: "object",',
-        "        properties: {",
-        '          labels: { type: "array" },',
-        "        },",
-        "      },",
-        "    },",
-        '    required: ["query"],',
-        "  };",
-        "  const snapshot = JSON.stringify(input);",
-        "  const out = normalizeLocalToolSchema(input);",
-        '  assert.equal(JSON.stringify(input), snapshot, "must not mutate input");',
-        "  assert.equal(out.additionalProperties, false);",
-        '  assert.deepEqual(out.properties.tags.items, { type: "string" });',
-        '  assert.deepEqual(out.properties.nested.properties.labels.items, { type: "string" });',
-        '  assert.deepEqual(out.properties.query, { type: "string" });',
-        '  out.properties.query.type = "mutated";',
-        '  assert.equal(input.properties.query.type, "string", "nested objects must not be aliased");',
-        "});",
-        "",
-        'test("preserves existing array items and explicit additionalProperties boolean", () => {',
-        '  const input = {',
-        '    type: "object",',
-        "    additionalProperties: true,",
-        "    properties: {",
-        '      counts: { type: "array", items: { type: "integer" } },',
-        "    },",
-        "  };",
-        "  const out = normalizeLocalToolSchema(input);",
-        "  assert.equal(out.additionalProperties, true);",
-        '  assert.deepEqual(out.properties.counts.items, { type: "integer" });',
-        "});",
-        "",
-        'test("handles schemas without properties and non-object inputs safely", () => {',
-        '  const emptyObj = { type: "object" };',
-        "  const out = normalizeLocalToolSchema(emptyObj);",
-        "  assert.notEqual(out, emptyObj);",
-        "  assert.equal(out.additionalProperties, false);",
-        "  assert.equal(normalizeLocalToolSchema(null), null);",
-        "});",
-        "",
-      ].join("\n"),
-      "utf8",
-    );
+    const verifierCmd = writeEngLocal06Fixture(repoDir);
     const preRunCommit = commitAll(repoDir, "baseline buggy local tool schema normalizer");
 
     const opId = `ceri-eng06-${randomBytes(4).toString("hex")}`;
     const specPath = path.join(isolatedHome, `${opId}-spec.json`);
-    const verifierCmd = "node --test test/schema_target.test.mjs";
     fs.mkdirSync(isolatedHome, { recursive: true });
     fs.writeFileSync(
       specPath,
@@ -469,10 +479,10 @@ function executeLiveLocalEng06Task(
               title: "Fix local tool schema normalizer",
               role: "implementer",
               prompt:
-                "Read src/schema_target.mjs and test/schema_target.test.mjs. Edit ONLY src/schema_target.mjs to implement normalizeLocalToolSchema so all tests in test/schema_target.test.mjs pass: deep-clone objects with structuredClone (return non-objects/null unchanged), recursively normalize bare type==='array' properties in all properties maps to include items: { type: 'string' }, and set top-level additionalProperties: false when type==='object' and additionalProperties is not boolean. You MUST modify src/schema_target.mjs with a write/edit tool. Run `node --test test/schema_target.test.mjs` to confirm it passes, and only then call task_completed.",
+                "Read src/schema_target.mjs and test/schema_target.test.mjs. Edit ONLY src/schema_target.mjs to implement normalizeLocalToolSchema so all tests in test/schema_target.test.mjs pass: deep-clone objects with structuredClone (return non-objects/null unchanged), recursively normalize bare type==='array' properties in every schema object's properties map, including maps inside array items sub-schemas, to include items: { type: 'string' }, and set top-level additionalProperties: false when type==='object' and additionalProperties is not boolean. You MUST modify src/schema_target.mjs with a write/edit tool. Run `node --test test/schema_target.test.mjs` to confirm it passes, and only then call task_completed.",
               authorizedScope: ["src/schema_target.mjs"],
               acceptanceCriteria: [
-                "normalizeLocalToolSchema deep-clones objects with structuredClone (returning non-objects/null unchanged), recursively adds items: { type: 'string' } to bare array properties across top-level and nested properties maps, and sets top-level additionalProperties: false when type==='object' and additionalProperties is not boolean.",
+                "normalizeLocalToolSchema deep-clones objects with structuredClone (returning non-objects/null unchanged), recursively adds items: { type: 'string' } to bare array properties across every schema object's properties map, including maps inside array items sub-schemas, and sets top-level additionalProperties: false when type==='object' and additionalProperties is not boolean.",
                 "node --test test/schema_target.test.mjs exits 0 with all tests passing.",
               ],
             },
