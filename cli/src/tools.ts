@@ -2157,7 +2157,7 @@ export class RustCoreBridge {
       if (toolName === "read_file" || toolName === "file_info") {
         const p = String(args.path || "").trim();
         if (p) this.concurrency.recordRead(p);
-      } else if (toolName === "read_files" && Array.isArray(args.paths)) {
+      } else if (toolName === "batch_read" && Array.isArray(args.paths)) {
         for (const p of args.paths) {
           if (typeof p === "string" && p.trim()) this.concurrency.recordRead(p.trim());
         }
