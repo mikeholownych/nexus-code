@@ -356,6 +356,76 @@ function runNodeTestFile(cwd: string, relTestFile: string): { exitCode: number; 
   }
 }
 
+export interface LiveVerificationOperationState {
+  integrations?: unknown[];
+  git?: {
+    integrationWorktree?: string;
+    units?: Record<string, { worktree?: string }>;
+  };
+}
+
+export interface LiveVerificationTarget {
+  path: string;
+  kind: "integration_worktree" | "candidate_unit_worktree" | "baseline_fallback";
+}
+
+/** Select the tree that contains the frozen candidate when review blocks integration. */
+export function selectLiveVerificationTarget(
+  opState: LiveVerificationOperationState | undefined,
+  repoDir: string,
+): LiveVerificationTarget {
+  const integration = opState?.git?.integrationWorktree;
+  if ((opState?.integrations?.length ?? 0) > 0 && integration && fs.existsSync(integration)) {
+    return { path: integration, kind: "integration_worktree" };
+  }
+
+  for (const unit of Object.values(opState?.git?.units ?? {})) {
+    if (unit.worktree && fs.existsSync(unit.worktree)) {
+      return { path: unit.worktree, kind: "candidate_unit_worktree" };
+    }
+  }
+
+  if (integration && fs.existsSync(integration)) {
+    return { path: integration, kind: "integration_worktree" };
+  }
+  return { path: repoDir, kind: "baseline_fallback" };
+}
+
+export function classifyCandidateVerification(
+  touchedPaths: string[],
+  verifierExitCode: number,
+  withinAuthorizedScope: boolean,
+): {
+  changesCorrect: boolean;
+  changesRelevant: boolean;
+  changesReviewable: boolean;
+  regressionsDetected: boolean;
+  requiredVerifiersRanAndPassed: boolean;
+} {
+  const hasCandidateChanges = touchedPaths.length > 0;
+  const verifierPassed = hasCandidateChanges && verifierExitCode === 0;
+  return {
+    changesCorrect: verifierPassed,
+    changesRelevant: hasCandidateChanges && withinAuthorizedScope,
+    changesReviewable: hasCandidateChanges,
+    regressionsDetected: hasCandidateChanges && verifierExitCode !== 0,
+    requiredVerifiersRanAndPassed: verifierPassed,
+  };
+}
+
+export function representativeSuiteLimitations(
+  runs: ReadonlyArray<Pick<EngineeringOutcomeRunRecord, "taskId" | "executionMode" | "verdict" | "independentReview">>,
+): string[] {
+  const localLiveRun = runs.find((run) => run.taskId === "eng-local-06" && run.executionMode === "live_local_provider");
+  const localTaskLimitation = localLiveRun
+    ? `Task eng-local-06 live attempt was executed and recorded as ${localLiveRun.verdict}; only PASSED_WITH_EVIDENCE satisfies its live qualification criteria.`
+    : "Task eng-local-06 remains NOT_RUN in this suite unless explicitly run with a live local provider; deterministic or mocked runs never establish V132-05.";
+  const reviewLimitation = localLiveRun
+    ? `The eng-local-06 live attempt recorded independent review as ${localLiveRun.independentReview.status}; the per-run record controls its scope and does not imply a pass unless the task verdict is PASSED_WITH_EVIDENCE.`
+    : "Deterministic runs do not exercise the V132-09 three-reviewer runtime gate; no live independent-review result is claimed.";
+  return [localTaskLimitation, reviewLimitation];
+}
+
 export function writeEngLocal06Fixture(repoDir: string): string {
   fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
   fs.mkdirSync(path.join(repoDir, "test"), { recursive: true });
@@ -552,8 +622,8 @@ function executeLiveLocalEng06Task(
       fs.writeFileSync(path.join(process.env.NEXUS_CERI_LIVE_RAW_DIR, `${opId}.stderr.txt`), rawStderr.slice(-20000));
     }
 
-    const integrationWorktree: string | undefined = opState?.git?.integrationWorktree;
-    const verifyDir = integrationWorktree && fs.existsSync(integrationWorktree) ? integrationWorktree : repoDir;
+    const verificationTarget = selectLiveVerificationTarget(opState, repoDir);
+    const verifyDir = verificationTarget.path;
     const diffNamesOut = execFileSync("git", ["diff", "--name-only", `${preRunCommit}..HEAD`], {
       cwd: verifyDir,
       encoding: "utf8",
@@ -578,6 +648,7 @@ function executeLiveLocalEng06Task(
     );
     const allThreeReviewsSubmitted =
       submittedRoles.has("ai_slop") && submittedRoles.has("security") && submittedRoles.has("code");
+    const candidateVerification = classifyCandidateVerification(touchedPaths, directVerify.exitCode, withinAuthorizedScope);
     const ac2Passed =
       opComplete &&
       integrationsCount >= 1 &&
@@ -633,22 +704,18 @@ function executeLiveLocalEng06Task(
           outputSha256: directVerify.outputSha256,
           fingerprintMatched: true,
           note: ac2Passed
-            ? `Live local-provider operation ${opId} completed, integrated (${integrationsCount}), passed direct verifier, and recorded 3/3 V132-09 quality reviews.`
-            : `Live local-provider operation ${opId} status=${opState?.status ?? "unknown"} cliExit=${cliExit} verifyExit=${directVerify.exitCode} integrations=${integrationsCount} reviews=${submittedRoles.size}/3.`,
+            ? `Live local-provider operation ${opId} completed, integrated (${integrationsCount}), passed direct verifier against ${verificationTarget.kind}, and recorded 3/3 V132-09 quality reviews.`
+            : `Live local-provider operation ${opId} status=${opState?.status ?? "unknown"} cliExit=${cliExit} verifyExit=${directVerify.exitCode} verifierTarget=${verificationTarget.kind} integrations=${integrationsCount} reviews=${submittedRoles.size}/3.`,
         },
       ],
       qualityChecks: {
-        changesCorrect: ac2Passed,
-        changesRelevant: withinAuthorizedScope && touchedPaths.length > 0,
-        changesReviewable: touchedPaths.length > 0,
+        ...candidateVerification,
         withinAuthorizedScope,
         unauthorizedPathsTouched,
-        regressionsDetected: directVerify.exitCode !== 0,
         securityDefectsDetected: false,
         accidentalOverwritesDetected: false,
         falseClaimsDetected: false,
         typecheckOnlyClaim: false,
-        requiredVerifiersRanAndPassed: directVerify.exitCode === 0 && integrationsCount >= 1,
       },
       recoveryMetrics: {
         interruptionInjected: false,
@@ -1507,8 +1574,7 @@ export async function runRepresentativeEngineeringSuite(
     populationDescription: `${selectedTasks.length} synthetic representative v1.3.2 engineering tasks (repo ${repoRev.slice(0, 12)}, dirty=${dirty})`,
     limitations: [
       "Deterministic runs validate Nexus v1.3.2 task contract, context discovery, concurrency/diff provenance, schema sanitization, and read-only review parsing.",
-      "Task eng-local-06 remains NOT_RUN without a live local provider; deterministic or mocked runs never establish V132-05.",
-      "V132-09 3-reviewer runtime merge gate remains open; independentReview is reported as unavailable_v132_09_open rather than passed.",
+      ...representativeSuiteLimitations(runs),
       "Retrospectives are non-mutating proposals (PENDING_REVIEW) requiring independent review and fresh post-fix verification.",
     ],
   });

@@ -1,0 +1,18 @@
+[
+  {
+    "id": "AC-1",
+    "passed": true,
+    "verificationMethod": "deterministic_test",
+    "fingerprintMatched": true,
+    "note": "Deterministic schema sanitization verified (bare array rejected, valid schema accepted)"
+  },
+  {
+    "id": "AC-2",
+    "passed": false,
+    "verificationMethod": "deterministic_test",
+    "fingerprintMatched": true,
+    "exitCode": 1,
+    "outputSha256": "299cb8a8fd4c5891ffd4e2756648e53ca2dbc2ef2f8b6e82fff6df93c2d346dc",
+    "note": "Live local-provider operation ceri-eng06-f748b71e status=BLOCKED cliExit=2 verifyExit=1 integrations=0 reviews=3/3."
+  }
+]

@@ -1,0 +1,11 @@
+{
+  "runId": "run-eng-local-06-1796764089687-3fefe4",
+  "calculatedAt": "2026-12-08T21:14:34.644Z",
+  "fileHashes": {
+    "assertions.json": "6047088add7d03160ccf5ae847016ebb957f01a41ac020bb69f3aeda58d11935",
+    "events.jsonl": "8868ebd8ec9ed86d6ce6082cce67f499bfaa7a1e42d78d7997c5f706c52de030",
+    "manifest.json": "10a76f95bb6876202bc275d97bb258fe87b1d18cdb20b750cb9e205c058525e6",
+    "receipts.json": "7d279c2f968253f8981e9c4be61602056d47d4a36b8b1ee3ec9a098471e2cdab"
+  },
+  "compositeSha256": "dd55463e8eb891b256ec397e7804ef7caefd2ceb741fc904d0c557814591f490"
+}
