@@ -1,6 +1,6 @@
 # V132-05 Live Local-Provider 3-Reviewer Qualification Record (2026-12-07, Attempts 13–15)
 
-**Overall V132-05 Classification:** **`ESTABLISHED` (1 observed end-to-end 3-reviewer pass on Attempt 15 + 1 observed pre-3-reviewer pass on Attempt 7 across 15 documented attempts + separate test-only operation; 1/3 complete end-to-end 3-reviewer integrations in Attempts 13–15; 1/6 across Attempts 10–15; no reliability percentage claimed).**
+**Overall V132-05 Classification:** **`NOT_ESTABLISHED` for `origin/release/v1.3.2` at `b9fc813bdd342c3562bac8cf6bca52de16e05aeb`.** Attempt 15 is one observed complete live 3-reviewer cell on the older candidate `4e87733160a748438eb349084fda1ccd65cc42fd`; it does not qualify the current release head. Its raw persisted policy also differs from the limits described in the attempt narrative, and its retained record does not establish a controlled restart/resume on the current candidate. The earlier passing cells remain useful historical evidence, not current release qualification.
 
 ## Shared Execution Environment & Isolation
 - **Endpoint / Model:** Local appliance endpoint `https://10.0.8.5:8443/v1`, `engineering/auto` (`context_limit=65536`, `output_allowance=8192`), custom CA verified via `nexus doctor --deep --read-only --json` (`20–21 pass, 3–4 warn, 0 fail, 14 skip`).
@@ -33,8 +33,8 @@
   - `security` (`d17a66e5-de1b-41aa-bba3-2f7a02117694`): **`SUBMITTED` (`COMPLETE`)**, 0 findings.
   - `code` (`5832b88f-1d52-4c7c-8571-430591a0a564`): **`UNAVAILABLE`** (`operation inference submission budget exhausted (40/40)`). Integration worktree remained cleanly at base commit (`7/7 OK`).
 
-## Attempt 15 (`v132-05-qual-20261207-attempt15` on `4e8773316`, `16:35:17Z–16:58:14Z`, duration `22m57s`) — **OBSERVED PASSING LIVE 3-REVIEWER END-TO-END CELL**
-- **Task & Pinned Operator Verifier:** Same test-covered refactoring task as Attempt 14 on exact candidate `4e87733160a748438eb349084fda1ccd65cc42fd`; pinned `--authoritative-verifier "python3 -m unittest scripts/test-configure-github-community.py"` (`7/7 OK` in `0.021s` at baseline; test file unmodified); budgets `60` calls / `1,800,000` est. tokens / `25m` / `25` tool calls/unit; pre-flight `doctor` `21 pass, 3 warn, 0 fail, 14 skip`.
+## Attempt 15 (`v132-05-qual-20261207-attempt15` on `4e8773316`, `16:35:17Z–16:58:14Z`, duration `22m57s`) — **OBSERVED PASSING LIVE 3-REVIEWER CELL ON AN OLDER CANDIDATE**
+- **Task & Pinned Operator Verifier:** Same test-covered refactoring task as Attempt 14 on candidate `4e87733160a748438eb349084fda1ccd65cc42fd`; pinned `--authoritative-verifier "python3 -m unittest scripts/test-configure-github-community.py"` (`7/7 OK` in `0.021s` at baseline; test file unmodified). The attempt narrative specified 60 calls / 1,800,000 estimated tokens / 25 minutes / 25 tool calls per unit and reported pre-flight `doctor` results of `21 pass, 3 warn, 0 fail, 14 skip`; the persisted policy and raw doctor evidence do not support all of those claims, as detailed below.
 - **Result:** **`COMPLETE`** (`OP_EXIT=0`, `schemaVersion: 25`, `pendingInferenceCalls: []`, `inferenceOutcomeUnknowns: 0`, `integrations: 1`).
 - **Observed evidence:**
   - Frozen candidate `change-52ae959ccf2214f88d5040302062eb8075329fe072fd156f94ce1e7ce5717e01` (`candidateRevision: 8641ea6a930307f1658d55eb5a08fee5bd871570`, `headTree: 0b89be0ad6ee04101dbe3f081488d193b4d69cce`, `bindingSha256: 9e26a766fa75556efd4c7d91b7a4d10fa28773a22496cf3ebd59158f5823c431`).
@@ -49,3 +49,11 @@
     - `git diff --stat 4e8773316..89fcb0906`: 1 file changed (`scripts/configure-github-community.py`, `+23/-15`), SHA-256 `68918fc058111b921bb3aa0173c0eca8029cb9537e4c59e8a020c0945a8f3c35` → `3ec0f2d1e2ab7e4396f4826ebbdf0f221ed9f7b39926b1b322b075db8ae761e8`.
     - `scripts/test-configure-github-community.py`: byte-for-byte unchanged (`0596810586b8102d0a49e6d4ce2dda3bd878ddfedb451e30ef45df76ae1e81de`).
     - Independent `python3 -m unittest scripts/test-configure-github-community.py`: **`Ran 7 tests in 0.034s OK`**.
+
+### Attempt 15 qualification limits
+
+- The sanitized [`Attempt 15 policy readback`](V132-05-ATTEMPT-15-POLICY-READBACK.json) preserves the relevant fields from the raw task record at `/tmp/nexus-v132-attempt15.YbN4cY/state/tasks/v132-05-qual-20261207-attempt15.json` (SHA-256 `37b7cb2f0ad0dacc74ed3d638d1ba5ffd744387bc251dd33ff30060bb2fece68`). Its `operation.policy` persisted `maxInferenceCalls: 60`, `maxTotalActiveMs: 259200000` (72 hours), and `maxRunsPerUnit: 25`. It did **not** persist `maxTotalTokens` or `maxToolInvocationsPerUnit`; `tokenReservations` was `0`. `maxRunsPerUnit` is not evidence that the stated per-unit tool-invocation cap was enforced.
+- The retained raw evidence does not include the pre-flight `doctor` JSON/output claimed in the narrative. That reported summary is therefore not independently confirmed by this artifact.
+- The candidate (`4e8773316`) predates the current release head (`b9fc813…`) and the later provider transport changes in PRs #1198 and #1202. The run is a genuine historical live pass, but it does not qualify the current candidate.
+- The Attempt 15 record describes one uninterrupted run and does not establish a forced restart followed by explicit operator resume. This boundary remains unverified for this attempt.
+- **Closure requirement:** run the bounded local-provider task on the exact release candidate, read back the effective persisted submission/token/active-time/tool limits before dispatch, retain raw pre-flight output, and demonstrate controlled restart plus explicit operator resume. Until that evidence exists, V132-05 remains `NOT_ESTABLISHED` on the release branch.
