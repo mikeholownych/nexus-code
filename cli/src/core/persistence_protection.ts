@@ -223,6 +223,21 @@ function hasValidatedOperationGitPaths(value: { operation?: any }, selectedWorks
   }
 }
 
+/** Preserve only a unit branch that Git confirms is checked out in its expected linked unit worktree. */
+function hasValidatedOperationUnitBranch(git: any, unit: any): boolean {
+  if (typeof unit?.branch !== "string" || typeof unit?.worktree !== "string" || typeof git?.repoRoot !== "string") return false;
+  try {
+    const repo = openRepo(git.repoRoot);
+    const worktree = path.resolve(unit.worktree);
+    return path.resolve(repo.cwd) === path.resolve(git.repoRoot)
+      && worktree === path.join(path.resolve(git.baseDir), "units", path.basename(worktree))
+      && isLinkedWorktreeDir(worktree, repo.commonDir)
+      && repo.entries.some((entry) => entry.path === worktree && entry.branch === unit.branch);
+  } catch {
+    return false;
+  }
+}
+
 /** Resolve the deterministic integration ref. Recover an old entropy marker only from the linked checkout. */
 export function resolveOperationIntegrationBranch(
   id: string,
@@ -327,6 +342,16 @@ export function redactTaskStateForPersistence<T extends {
   const integrationBranch = preserveOperationGitPaths && operation.id === value.taskId
     ? resolveOperationIntegrationBranch(value.taskId, operationGit)
     : undefined;
+  const operationUnits = Object.values(operationGit?.units ?? {}) as any[];
+  const preserveUnitBranches = preserveOperationGitPaths
+    ? operationUnits.map((unit) => {
+        if (typeof unit.branch !== "string") return false;
+        const findings = boundary.classifyText(unit.branch);
+        return findings.length > 0
+          && findings.every((finding) => finding.classificationType === "UNCERTAIN")
+          && hasValidatedOperationUnitBranch(operationGit, unit);
+      })
+    : [];
   const maskWorktreePath = Boolean(worktreePath && (typedPaths.length > 1 || classifyPathComponents(worktreePath).length > 0));
   // Mask validated path fields before classification, then restore their exact values.
   const masked = {
@@ -351,9 +376,9 @@ export function redactTaskStateForPersistence<T extends {
           baseDir: OPERATION_GIT_PATH_PLACEHOLDER,
           integrationWorktree: OPERATION_GIT_PATH_PLACEHOLDER,
           ...(integrationBranch ? { integrationBranch: WORKTREE_BRANCH_PLACEHOLDER } : {}),
-          units: Object.fromEntries(Object.entries(operationGit.units ?? {}).map(([id, unit]: [string, any]) => [
+          units: Object.fromEntries(Object.entries(operationGit.units ?? {}).map(([id, unit]: [string, any], index) => [
             id,
-            { ...unit, worktree: OPERATION_GIT_PATH_PLACEHOLDER },
+            { ...unit, worktree: OPERATION_GIT_PATH_PLACEHOLDER, ...(preserveUnitBranches[index] ? { branch: WORKTREE_BRANCH_PLACEHOLDER } : {}) },
           ])),
         },
       },
@@ -388,7 +413,11 @@ export function redactTaskStateForPersistence<T extends {
           ...(integrationBranch ? { integrationBranch } : {}),
           units: Object.fromEntries(Object.entries(protectedValue.operation.git.units ?? {}).map(([id, unit]: [string, any], index) => [
             id,
-            { ...unit, worktree: (Object.values(operationGit.units ?? {})[index] as any).worktree },
+            {
+              ...unit,
+              worktree: operationUnits[index].worktree,
+              ...(preserveUnitBranches[index] ? { branch: operationUnits[index].branch } : {}),
+            },
           ])),
         },
       },
