@@ -220,7 +220,7 @@ function migrateLegacyQualityReviews(records: QualityChangeRecord[]): void {
   for (const change of records) {
     for (const run of change.reviewRuns ?? []) {
       const old = run as unknown as Record<string, unknown>;
-      if (old.outcome === "SUBMITTED") {
+      if (old.outcome === "SUBMITTED" || old.outcome === "INCOMPLETE") {
         const structuredReport = qualityObject(old.report) ? old.report as unknown as QualityReviewerReport : undefined;
         const legacy: LegacyQualityReviewEvidence = {
           findings: Array.isArray(old.findings) ? old.findings as LegacyQualityFinding[] : [],
@@ -232,12 +232,12 @@ function migrateLegacyQualityReviews(records: QualityChangeRecord[]): void {
         run.legacy = legacy;
         run.outcome = "LEGACY_UNBOUND";
         run.failureReason = "This report predates the full frozen quality context binding; obtain a fresh bound report.";
+        delete old.reportSha256;
+        delete old.report;
       }
       delete old.findings;
       delete old.signal;
       delete old.slopRating;
-      delete old.reportSha256;
-      delete old.report;
     }
   }
 }
@@ -337,7 +337,7 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
         throw new InvalidOperationStateError("operation qualityChanges cannot be copied safely during migration");
       }
     }
-    migrateLegacyQualityReviews(migrated.qualityChanges);
+    if (version < 22) migrateLegacyQualityReviews(migrated.qualityChanges);
   }
   validateOperationState(migrated);
   return migrated;
@@ -659,7 +659,12 @@ function validateQualityChanges(state: DurableOperationState): void {
   }
   for (const fixed of fixedReviewReferences) {
     const replacement = fixed.runId ? reviewById.get(fixed.runId) : undefined;
-    if (!replacement || replacement.run.outcome !== "SUBMITTED" || replacement.run.role !== fixed.role
+    const validReplacementOutcome = Boolean(replacement && (
+      replacement.run.outcome === "SUBMITTED"
+      || (replacement.run.outcome === "LEGACY_UNBOUND"
+        && replacement.run.legacy?.structuredReport?.reviewStatus !== "INCOMPLETE")
+    ));
+    if (!validReplacementOutcome || !replacement || replacement.run.role !== fixed.role
         || replacement.binding.headTree === fixed.oldBinding.headTree
         || replacement.binding.sourceUnitId !== fixed.oldBinding.sourceUnitId
         || replacement.binding.repositoryIdentity !== fixed.oldBinding.repositoryIdentity

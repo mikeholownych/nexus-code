@@ -986,7 +986,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       return reject(String(error?.message ?? error));
     }
     if (report.reviewStatus !== "COMPLETE") {
-      return reject(`the reviewer reported INCOMPLETE: ${report.limitations.join("; ")}`);
+      return { kind: "completed", summary: JSON.stringify(report), outcome: "REVIEW_INCOMPLETE" };
     }
     return { kind: "completed", summary: JSON.stringify(report), outcome: "REVIEW_SUBMITTED" };
   }

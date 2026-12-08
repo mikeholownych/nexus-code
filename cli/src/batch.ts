@@ -216,12 +216,12 @@ export class BatchOrchestrator {
     };
     const operation = newOperation(id, spec.objective, spec.units, resources, createdAt, policy);
     if (spec.boundaries) operation.boundaries = parseBoundaryRules(spec.boundaries);
+    let gitPlan: ReturnType<typeof planOperationGit> | undefined;
     if (spec.git?.isolate) {
       const verifierChecks = isolatedOperatorVerificationChecks(this.config);
-      const plan = planOperationGit(this.config.workspace, operation.id, spec.git.baseRef);
-      const git = newOperationGitState(plan);
+      gitPlan = planOperationGit(this.config.workspace, operation.id, spec.git.baseRef);
+      const git = newOperationGitState(gitPlan);
       git.verificationChecks = verifierChecks;
-      ensureIntegrationWorktree(plan, git);
       operation.git = git;
     }
     const result = await driveOperation(operation, {
@@ -232,6 +232,11 @@ export class BatchOrchestrator {
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
       ...(this.options.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.options.maxInProcessWaitMs } : {}),
       entry: "new",
+      ...(gitPlan ? {
+        prepare: (fresh) => {
+          if (fresh.git?.isolate) ensureIntegrationWorktree(gitPlan!, fresh.git);
+        },
+      } : {}),
     });
     return { id: result.id, status: batchStatus(result), operation: result };
   }

@@ -27,8 +27,8 @@ export function recordQualityFindingDisposition(
   const change = operation.qualityChanges.find((candidate) => candidate.binding.changeId === changeId);
   if (!change) throw new Error(`Quality change '${changeId}' does not exist in operation '${operationId}'.`);
   const sourceRun = change.reviewRuns.find((candidate) => candidate.runId === reviewRunId);
-  if (!sourceRun || sourceRun.outcome !== "SUBMITTED" || !findingIn(sourceRun, findingId)) {
-    throw new Error(`Submitted review '${reviewRunId}' on change '${changeId}' does not contain finding '${findingId}'.`);
+  if (!sourceRun || (sourceRun.outcome !== "SUBMITTED" && sourceRun.outcome !== "LEGACY_UNBOUND") || !findingIn(sourceRun, findingId)) {
+    throw new Error(`Review '${reviewRunId}' on change '${changeId}' does not contain finding '${findingId}'.`);
   }
   const finding = findingIn(sourceRun, findingId)!;
   if (decision === "ACCEPTED_WITH_RATIONALE"
