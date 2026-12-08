@@ -1,4 +1,5 @@
 import * as http from "node:http";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { ensurePrivateDir, writePrivateFile } from "./core/durable_file.js";
@@ -552,13 +553,40 @@ export class BrowserDriver {
     const filename = outputPath || path.join(outDir, `screenshot-${Date.now()}.png`);
     const resolvedPath = path.isAbsolute(filename) ? path.normalize(filename) : path.resolve(this.workspace, filename);
 
-    // Verify workspace confinement (RES-001, RES-002).
+    // Verify workspace confinement (RES-001, RES-002), including symlinked ancestors.
     if (pathEscapesRoot(resolvedPath, this.workspace)) {
       return {
         success: false,
         outcomeState: "denied",
         denialReason: "WORKSPACE_CONFINEMENT",
         error: `Security Violation: Screenshot output path escapes workspace jail: ${outputPath}`,
+      };
+    }
+    try {
+      const realWs = fs.realpathSync(this.workspace);
+      let ancestor = resolvedPath;
+      while (!fs.existsSync(ancestor)) {
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) break;
+        ancestor = parent;
+      }
+      if (fs.existsSync(ancestor)) {
+        const realAncestor = fs.realpathSync(ancestor);
+        if (pathEscapesRoot(realAncestor, realWs)) {
+          return {
+            success: false,
+            outcomeState: "denied",
+            denialReason: "WORKSPACE_CONFINEMENT",
+            error: `Security Violation: Screenshot output path traverses a symlink outside workspace jail: ${outputPath}`,
+          };
+        }
+      }
+    } catch {
+      return {
+        success: false,
+        outcomeState: "denied",
+        denialReason: "WORKSPACE_CONFINEMENT",
+        error: `Security Violation: Could not verify realpath confinement for screenshot path: ${outputPath}`,
       };
     }
 

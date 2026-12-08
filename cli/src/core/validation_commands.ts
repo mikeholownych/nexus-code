@@ -366,6 +366,28 @@ export class ValidationCommandManager {
     if (relCwd.startsWith("..") || path.isAbsolute(relCwd)) {
       throw new Error(`Validation command cwd escapes workspace: ${options.cwd}`);
     }
+    const realWorkspace = (() => {
+      try { return fs.realpathSync(workspace); } catch { return workspace; }
+    })();
+    let cwdAncestor = cwd;
+    while (!fs.existsSync(cwdAncestor)) {
+      const parent = path.dirname(cwdAncestor);
+      if (parent === cwdAncestor) break;
+      cwdAncestor = parent;
+    }
+    if (fs.existsSync(cwdAncestor)) {
+      const realCwd = fs.realpathSync(cwdAncestor);
+      const realRel = path.relative(realWorkspace, realCwd);
+      if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+        throw new Error(`Validation command cwd traverses a symlink outside workspace: ${options.cwd}`);
+      }
+    }
+    // Fail closed if sandbox mode is active: detached host-supervisor execution must never silently bypass --sandbox.
+    if (options.sandbox && options.sandbox !== "none" && options.sandbox !== "off") {
+      throw new Error(
+        `Validation command execution refused: detached validation supervisor does not yet wrap sandbox '${options.sandbox}' (privileges are never expanded).`,
+      );
+    }
     const shell = options.shell || "bash";
     const timeoutSecs = Math.max(1, Math.min(86_400, Math.floor(options.timeoutSecs ?? 300)));
     const required = options.required ?? true;
@@ -631,16 +653,32 @@ export class ValidationCommandManager {
     }
 
     const identity = reconciled.processIdentity;
+    const readyPath = reconciled.logRef ? path.join(path.dirname(reconciled.logRef), "ready.json") : undefined;
+    const readyInfo = readyPath ? readJsonIfExists<SupervisorStartInfo>(readyPath) : undefined;
+    const childPgid = readyInfo?.childPgid;
+    const childIdentity = childPgid ? identityOf(childPgid, this.identityReader) : undefined;
     if (identity && sameProcess(identity, this.identityReader)) {
       try {
         process.kill(identity.pid, "SIGTERM");
       } catch {}
+      if (childPgid && childPgid !== identity.pid && (!childIdentity || sameProcess(childIdentity, this.identityReader))) {
+        try {
+          process.kill(-childPgid, "SIGTERM");
+        } catch {}
+      }
       const graceMs = Math.max(100, opts.graceMs ?? DEFAULT_CANCEL_GRACE_MS);
       const deadline = Date.now() + graceMs;
       while (Date.now() < deadline) {
         if (reconciled.exitReceiptPath && fs.existsSync(reconciled.exitReceiptPath)) break;
-        if (!sameProcess(identity, this.identityReader)) break;
+        if (!sameProcess(identity, this.identityReader) && (!childIdentity || !sameProcess(childIdentity, this.identityReader))) break;
         await sleepMs(30);
+      }
+      if (childPgid && childPgid !== identity.pid && (!childIdentity || sameProcess(childIdentity, this.identityReader))) {
+        try {
+          process.kill(-childPgid, "SIGKILL");
+        } catch {
+          try { process.kill(childPgid, "SIGKILL"); } catch {}
+        }
       }
       if (sameProcess(identity, this.identityReader)) {
         try {
