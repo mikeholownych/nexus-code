@@ -152,9 +152,10 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn hash_file_if_exists(target: &Path) -> Result<Option<String>, String> {
+fn hash_file_if_exists(target: &Path, base_canon: &Path) -> Result<Option<String>, String> {
     match File::open(target) {
-        Ok(mut file) => {
+        Ok(file) => {
+            verify_descriptor_confinement(&file, base_canon)?;
             let size = file
                 .metadata()
                 .map_err(|e| format!("Failed to stat file for precondition check: {e}"))?
@@ -165,8 +166,14 @@ fn hash_file_if_exists(target: &Path) -> Result<Option<String>, String> {
                 ));
             }
             let mut buf = Vec::with_capacity(size as usize);
-            file.read_to_end(&mut buf)
+            file.take((MAX_READ_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
                 .map_err(|e| format!("Failed to read file for precondition check: {e}"))?;
+            if buf.len() > MAX_READ_BYTES {
+                return Err(format!(
+                    "CONFLICT_UNVERIFIABLE: Target file exceeds {MAX_READ_BYTES} bytes for hash verification"
+                ));
+            }
             Ok(Some(sha256_hex(&buf)))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -176,12 +183,13 @@ fn hash_file_if_exists(target: &Path) -> Result<Option<String>, String> {
 
 fn verify_write_precondition(
     target: &Path,
+    base_canon: &Path,
     expected_sha256: Option<&str>,
     expected_absent: Option<bool>,
     rel_path: &str,
 ) -> Result<(), String> {
     if expected_absent == Some(true) {
-        if let Some(current_hash) = hash_file_if_exists(target)? {
+        if let Some(current_hash) = hash_file_if_exists(target, base_canon)? {
             return Err(format!(
                 "CONFLICT_CONCURRENT_CREATE: '{}' was created by another actor before write (current_sha256={}). Re-read the file before overwriting.",
                 rel_path, current_hash
@@ -190,7 +198,7 @@ fn verify_write_precondition(
         return Ok(());
     }
     if let Some(expected) = expected_sha256 {
-        match hash_file_if_exists(target)? {
+        match hash_file_if_exists(target, base_canon)? {
             None => {
                 return Err(format!(
                     "CONFLICT_CONCURRENT_DELETE: '{}' was deleted or moved by another actor before write (expected_sha256={}). Re-read workspace state before retrying.",
@@ -340,6 +348,7 @@ pub fn write_file_atomically_checked(
             if meta.nlink() > 1 {
                 verify_write_precondition(
                     &effective_target,
+                    base_canon,
                     expected_sha256,
                     expected_absent,
                     &label,
@@ -399,7 +408,13 @@ pub fn write_file_atomically_checked(
                 .map_err(|e| format!("Failed to set permissions: {e}"))?;
         }
         // Final pre-rename optimistic check right before publishing the temp inode.
-        verify_write_precondition(&effective_target, expected_sha256, expected_absent, &label)?;
+        verify_write_precondition(
+            &effective_target,
+            base_canon,
+            expected_sha256,
+            expected_absent,
+            &label,
+        )?;
         fs::rename(&temp_path, &effective_target)
             .map_err(|e| format!("Security Violation: Failed to commit write: {e}"))?;
         // Fsync parent directory after rename (REQ-PER-107, Task 10)
@@ -411,7 +426,7 @@ pub fn write_file_atomically_checked(
         // Post-write content verification (detects torn/partial writes or unexpected immediate divergence)
         if content.len() <= MAX_READ_BYTES {
             let expected_after = sha256_hex(content);
-            match hash_file_if_exists(&effective_target)? {
+            match hash_file_if_exists(&effective_target, base_canon)? {
                 Some(actual_after) if actual_after == expected_after => {}
                 Some(actual_after) => {
                     return Err(format!(
@@ -585,6 +600,7 @@ pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResul
     // Pre-write optimistic concurrency precondition check
     verify_write_precondition(
         &target,
+        &base_canon,
         args.expected_sha256.as_deref(),
         args.expected_absent,
         &args.path,
@@ -1387,7 +1403,13 @@ pub fn delete_file(args: DeleteFileArgs, base_dir: &Path) -> Result<DeleteFileRe
         }
         fs::remove_dir_all(&target).map_err(|e| format!("Failed to remove directory: {e}"))?;
     } else {
-        verify_write_precondition(&target, args.expected_sha256.as_deref(), None, &args.path)?;
+        verify_write_precondition(
+            &target,
+            &base_canon,
+            args.expected_sha256.as_deref(),
+            None,
+            &args.path,
+        )?;
         fs::remove_file(&target).map_err(|e| format!("Failed to remove file: {e}"))?;
     }
     Ok(DeleteFileResult {
@@ -3345,5 +3367,62 @@ mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "v2-fresh\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hash_file_if_exists_enforces_descriptor_confinement_and_read_bound() {
+        let base = std::env::temp_dir().join(format!(
+            "nexus_hash_confine_{}_{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "nexus_hash_outside_{}_{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let base_canon = base.canonicalize().unwrap();
+
+        // Missing file -> Ok(None)
+        assert_eq!(
+            hash_file_if_exists(&base.join("missing.txt"), &base_canon).unwrap(),
+            None
+        );
+
+        // In-workspace file -> Ok(Some(sha256))
+        let inside_file = base.join("inside.txt");
+        fs::write(&inside_file, b"hello world").unwrap();
+        assert_eq!(
+            hash_file_if_exists(&inside_file, &base_canon).unwrap(),
+            Some(sha256_hex(b"hello world"))
+        );
+
+        // Outside file / symlink escape -> rejected on Linux by verify_descriptor_confinement
+        #[cfg(target_os = "linux")]
+        {
+            let outside_file = outside.join("secret.txt");
+            fs::write(&outside_file, b"outside secret").unwrap();
+            let link_path = base.join("escape_link.txt");
+            std::os::unix::fs::symlink(&outside_file, &link_path).unwrap();
+            let err = hash_file_if_exists(&link_path, &base_canon).unwrap_err();
+            assert!(
+                err.contains("Security Violation: File descriptor points outside workspace jail"),
+                "{err}"
+            );
+        }
+
+        // Oversized file (> MAX_READ_BYTES) -> rejected with CONFLICT_UNVERIFIABLE
+        let big_file = base.join("oversized.bin");
+        {
+            let f = File::create(&big_file).unwrap();
+            f.set_len((MAX_READ_BYTES + 1) as u64).unwrap();
+        }
+        let err = hash_file_if_exists(&big_file, &base_canon).unwrap_err();
+        assert!(err.contains("CONFLICT_UNVERIFIABLE"), "{err}");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

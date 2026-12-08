@@ -609,6 +609,8 @@ pub struct LiveLayout {
     pub followed: Option<usize>,
     /// Columns the diff review can still pan right, and its content width.
     pub overlay_hlimit: usize,
+    /// Rendered width of the diff review pane (used to keep split-view fallback navigation in sync).
+    pub overlay_diff_width: usize,
     /// The transcript row at the top of the window: (entry index, line index in the entry, row within the line).
     pub top: Option<(usize, usize, usize)>,
     /// Set when the frame kept the window on `LiveState::anchor` while content arrived: the `scroll_back` it drew.
@@ -1479,6 +1481,18 @@ impl LiveState {
                     // A connect or model-select answer with no panel waiting for it still reaches the operator.
                     _ if !waiting && id.starts_with(['c', 'x']) => {
                         self.transcript.push(Entry::Notice(message))
+                    }
+                    Some(Overlay::Review(review))
+                        if review
+                            .session
+                            .as_ref()
+                            .and_then(|s| s.action_request.as_ref())
+                            .is_some_and(|(req_id, _)| req_id == &id) =>
+                    {
+                        if let Some(session) = &mut review.session {
+                            session.action_request = None;
+                            session.banner = Some((Tone::Bad, message));
+                        }
                     }
                     _ if !waiting => {}
                     Some(Overlay::Detail(detail)) => detail.record = Loaded::Failed(message),
@@ -2966,6 +2980,15 @@ impl LiveState {
 
     /// Opens the structured session-aware diff review panel (`Session`, `Turn`, `Working`, or `Base`).
     pub fn open_session_review(&mut self, scope: SessionScope, refresh: bool) -> Option<Action> {
+        self.open_session_review_with_banner(scope, refresh, None)
+    }
+
+    fn open_session_review_with_banner(
+        &mut self,
+        scope: SessionScope,
+        refresh: bool,
+        banner: Option<(Tone, String)>,
+    ) -> Option<Action> {
         let (wrap, view_mode, compact_context, show_sidebar) = match &self.overlay {
             Some(Overlay::Review(existing)) => (
                 existing.wrap,
@@ -3036,7 +3059,7 @@ impl LiveState {
                 stale: false,
                 pending_revert: None,
                 action_request: None,
-                banner: None,
+                banner,
             })),
         }));
         (!unavailable).then_some(Action::Send(Command::Slash {
@@ -3177,9 +3200,12 @@ impl LiveState {
                         } else {
                             (success, output.to_string())
                         };
-                    session.banner = Some((if ok { Tone::Good } else { Tone::Bad }, message));
+                    let banner = Some((if ok { Tone::Good } else { Tone::Bad }, message));
+                    session.banner = banner.clone();
                     if ok && let ReviewScope::Session { scope } = review.scope {
-                        if let Some(action) = self.open_session_review(scope, true) {
+                        if let Some(action) =
+                            self.open_session_review_with_banner(scope, true, banner)
+                        {
                             self.outbox.push(action);
                         }
                     }
@@ -3278,15 +3304,24 @@ impl LiveState {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
                     session.pending_revert = None;
+                    if self.session.busy {
+                        session.banner = Some((
+                            Tone::Caution,
+                            "Cannot revert while a turn is active.".into(),
+                        ));
+                        return None;
+                    }
                     self.panel_seq += 1;
                     let req = format!("d{}", self.panel_seq);
                     session.action_request =
                         Some((req.clone(), ReviewMutation::RevertFile(target_path.clone())));
                     session.banner = Some((Tone::Caution, format!("Reverting {target_path}…")));
+                    let encoded_path =
+                        serde_json::to_string(&target_path).unwrap_or_else(|_| target_path.clone());
                     return Some(Action::Send(Command::Slash {
                         id: req,
                         command: "diff".into(),
-                        args: format!("revert {target_path} --json"),
+                        args: format!("revert {encoded_path} --json"),
                     }));
                 }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
@@ -3373,12 +3408,14 @@ impl LiveState {
                         session.action_request =
                             Some((req.clone(), ReviewMutation::ToggleReviewed(path.clone())));
                     }
+                    let encoded_path =
+                        serde_json::to_string(&path).unwrap_or_else(|_| path.clone());
                     return Some(Action::Send(Command::Slash {
                         id: req,
                         command: "diff".into(),
                         args: format!(
                             "review {} {} --json",
-                            path,
+                            encoded_path,
                             if reviewed { "todo" } else { "done" }
                         ),
                     }));
@@ -3386,12 +3423,18 @@ impl LiveState {
                 return None;
             }
             KeyCode::Char('u') if !ctrl && is_session => {
+                let busy = self.session.busy;
                 let read_only = self.session.mode == "read-only";
                 if let Some(Overlay::Review(review)) = &mut self.overlay
                     && let Some(session) = &mut review.session
                     && let Some(file) = session.snapshot.files.get(session.selected_file)
                 {
-                    if read_only {
+                    if busy {
+                        session.banner = Some((
+                            Tone::Caution,
+                            "Cannot revert while a turn is active.".into(),
+                        ));
+                    } else if read_only {
                         session.banner = Some((
                             Tone::Caution,
                             "Revert refused: session is in read-only mode.".into(),
@@ -3453,7 +3496,9 @@ impl LiveState {
             }
         }
 
-        let use_split = review.view_mode == DiffViewMode::Split;
+        let use_split = review.view_mode == DiffViewMode::Split
+            && (self.layout.overlay_diff_width == 0
+                || self.layout.overlay_diff_width >= diff_view::MIN_SPLIT_WIDTH);
         let hunk_starts = match &review.content {
             Loaded::Ready(content) => {
                 if use_split {
@@ -7630,5 +7675,284 @@ mod tests {
             r#"{"v":1,"type":"error","id":"t2","code":"INTERNAL","message":"boom"}"#,
         ));
         assert!(state.sent_prompt.is_none());
+    }
+
+    fn open_single_file_session_review(state: &mut LiveState, path: &str, diff: &str) {
+        let Some(Action::Send(Command::Slash { id, .. })) =
+            state.open_session_review(SessionScope::Session, false)
+        else {
+            panic!("expected open_session_review to send slash diff");
+        };
+        let payload = serde_json::json!({
+            "version": 1,
+            "scope": "session",
+            "sessionId": "session_test",
+            "workspace": "/workspace",
+            "freshness": "final",
+            "summary": {
+                "fileCount": 1,
+                "sessionOwnedCount": 1,
+                "externalCount": 0,
+                "reviewedCount": 0,
+                "conflictCount": 0,
+                "added": 1,
+                "removed": 1
+            },
+            "files": [{
+                "path": path,
+                "status": "modified",
+                "ownership": "session",
+                "added": 1,
+                "removed": 1,
+                "hunks": 1,
+                "reviewed": false,
+                "revertible": true,
+                "diff": diff
+            }],
+            "requirements": [],
+            "validation": { "verdict": "UNVERIFIED", "staleAfterEdit": false },
+            "errors": []
+        });
+        state.apply(Event::SlashResult {
+            id,
+            command: "diff".into(),
+            success: true,
+            output: payload.to_string(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+    }
+
+    #[test]
+    fn diff_review_refuses_revert_while_busy_and_surfaces_action_request_errors() {
+        let mut state = ready();
+        open_single_file_session_review(
+            &mut state,
+            "src/app.ts",
+            "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+
+        // 1. Pressing `u` while a turn is active shows a caution banner and never opens confirmation.
+        state.session.busy = true;
+        assert!(state.on_key(key(KeyCode::Char('u'))).is_none());
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("expected review overlay");
+        };
+        let session = review.session.as_ref().expect("session review data");
+        assert!(session.pending_revert.is_none());
+        assert_eq!(
+            session.banner.as_ref().map(|(t, m)| (*t, m.as_str())),
+            Some((Tone::Caution, "Cannot revert while a turn is active."))
+        );
+
+        // 2. Event::Error matching an in-flight action_request clears it and updates the banner.
+        state.session.busy = false;
+        assert!(state.on_key(key(KeyCode::Char('u'))).is_none());
+        let Some(Action::Send(Command::Slash { id: revert_id, .. })) =
+            state.on_key(key(KeyCode::Char('y')))
+        else {
+            panic!("expected revert slash command");
+        };
+        state.apply(Event::Error {
+            id: Some(revert_id),
+            code: "BUSY".into(),
+            message: "Another turn is active".into(),
+        });
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("expected review overlay");
+        };
+        let session = review.session.as_ref().expect("session review data");
+        assert!(
+            session.action_request.is_none(),
+            "action_request must clear on Event::Error"
+        );
+        assert_eq!(
+            session.banner.as_ref().map(|(t, m)| (*t, m.as_str())),
+            Some((Tone::Bad, "BUSY: Another turn is active"))
+        );
+    }
+
+    #[test]
+    fn diff_review_preserves_revert_success_banner_across_refresh() {
+        let mut state = ready();
+        open_single_file_session_review(
+            &mut state,
+            "src/app.ts",
+            "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+
+        state.on_key(key(KeyCode::Char('u')));
+        let Some(Action::Send(Command::Slash { id: revert_id, .. })) =
+            state.on_key(key(KeyCode::Char('y')))
+        else {
+            panic!("expected revert slash command");
+        };
+
+        state.apply(Event::SlashResult {
+            id: revert_id,
+            command: "diff".into(),
+            success: true,
+            output:
+                r#"{"success":true,"message":"Reverted 'src/app.ts' to its pre-session baseline."}"#
+                    .into(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+
+        // Banner is preserved immediately while the refresh request is in flight.
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("expected review overlay");
+        };
+        let refresh_id = review.request.clone();
+        assert_eq!(
+            review
+                .session
+                .as_ref()
+                .and_then(|s| s.banner.as_ref())
+                .map(|(t, m)| (*t, m.as_str())),
+            Some((
+                Tone::Good,
+                "Reverted 'src/app.ts' to its pre-session baseline."
+            ))
+        );
+
+        // And remains visible after the refresh snapshot arrives.
+        state.apply(Event::SlashResult {
+            id: refresh_id,
+            command: "diff".into(),
+            success: true,
+            output: serde_json::json!({
+                "version": 1,
+                "scope": "session",
+                "sessionId": "session_test",
+                "workspace": "/workspace",
+                "freshness": "refreshed",
+                "summary": {
+                    "fileCount": 0,
+                    "sessionOwnedCount": 0,
+                    "externalCount": 0,
+                    "reviewedCount": 0,
+                    "conflictCount": 0,
+                    "added": 0,
+                    "removed": 0
+                },
+                "files": [],
+                "requirements": [],
+                "validation": { "verdict": "NONE", "staleAfterEdit": false },
+                "errors": []
+            })
+            .to_string(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("expected review overlay");
+        };
+        assert_eq!(
+            review
+                .session
+                .as_ref()
+                .and_then(|s| s.banner.as_ref())
+                .map(|(t, m)| (*t, m.as_str())),
+            Some((
+                Tone::Good,
+                "Reverted 'src/app.ts' to its pre-session baseline."
+            ))
+        );
+    }
+
+    #[test]
+    fn diff_review_quotes_paths_with_spaces_for_review_and_revert() {
+        let mut state = ready();
+        open_single_file_session_review(
+            &mut state,
+            "docs/my  file.md",
+            "--- a/docs/my  file.md\n+++ b/docs/my  file.md\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+
+        let Some(Action::Send(Command::Slash {
+            args: review_args, ..
+        })) = state.on_key(key(KeyCode::Char('m')))
+        else {
+            panic!("expected review slash command");
+        };
+        assert_eq!(review_args, r#"review "docs/my  file.md" done --json"#);
+
+        state.on_key(key(KeyCode::Char('u')));
+        let Some(Action::Send(Command::Slash {
+            args: revert_args, ..
+        })) = state.on_key(key(KeyCode::Char('y')))
+        else {
+            panic!("expected revert slash command");
+        };
+        assert_eq!(revert_args, r#"revert "docs/my  file.md" --json"#);
+    }
+
+    #[test]
+    fn diff_review_narrow_split_fallback_uses_unified_rows_for_hunk_navigation() {
+        let mut state = ready();
+        let diff = concat!(
+            "--- a/src/a.ts\n",
+            "+++ b/src/a.ts\n",
+            "@@ -1,3 +1,5 @@\n",
+            " ctx1\n",
+            "-old1\n",
+            "+new1\n",
+            "+new2\n",
+            "+new3\n",
+            " ctx2\n",
+            "@@ -20,2 +22,2 @@\n",
+            "-old2\n",
+            "+new4\n",
+            " ctx3\n",
+        );
+        open_single_file_session_review(&mut state, "src/a.ts", diff);
+
+        // Toggle to split view, then simulate a narrow diff pane (< MIN_SPLIT_WIDTH).
+        state.on_key(key(KeyCode::Char('v')));
+        state.layout.overlay_diff_width = diff_view::MIN_SPLIT_WIDTH - 4;
+
+        let expected_unified_gap = match &state.overlay {
+            Some(Overlay::Review(r)) => match &r.content {
+                Loaded::Ready(c) => {
+                    let unified_gaps: Vec<usize> = c
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| matches!(row, diff_view::Row::Gap(..)))
+                        .map(|(i, _)| i)
+                        .collect();
+                    let split_gaps: Vec<usize> = c
+                        .split_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| matches!(row, diff_view::SplitRow::Gap(..)))
+                        .map(|(i, _)| i)
+                        .collect();
+                    assert_ne!(
+                        unified_gaps, split_gaps,
+                        "test diff must have distinct unified vs split hunk offsets"
+                    );
+                    unified_gaps[1]
+                }
+                _ => panic!("expected ready review content"),
+            },
+            _ => panic!("expected review overlay"),
+        };
+
+        state.on_key(key(KeyCode::Char('n')));
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("expected review overlay");
+        };
+        assert_eq!(
+            review.top, expected_unified_gap,
+            "narrow split fallback must jump to unified hunk row index"
+        );
     }
 }
