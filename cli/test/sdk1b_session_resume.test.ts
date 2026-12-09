@@ -30,6 +30,14 @@ test("session.resume rejects empty, unsafe, and overlong session ids", () => {
   }
 });
 
+test("session.resume rejects an overlong request id without echoing it", () => {
+  const oversizedId = "r".repeat(161);
+  assert.throws(
+    () => parseCommand(JSON.stringify({ v: 1, type: "session.resume", id: oversizedId, session: validId })),
+    (error: unknown) => error instanceof ProtocolError && error.id === undefined && /at most 160/.test(error.message),
+  );
+});
+
 test("session.resume is announced as an experimental feature", () => {
   assert.ok(EXPERIMENTAL_FEATURES.includes("session.resume"));
 });

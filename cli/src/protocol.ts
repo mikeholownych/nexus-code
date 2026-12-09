@@ -383,6 +383,7 @@ export function parseCommand(line: string): SidecarCommand {
     }
     case "session.resume": {
       const requestId = requireId("session.resume");
+      if (requestId.length > 160) throw new ProtocolError("session.resume id must be at most 160 characters");
       const session = msg.session;
       if (typeof session !== "string" || !/^[A-Za-z0-9._-]{1,160}$/.test(session) || session === "." || session === "..") {
         throw new ProtocolError("session.resume requires a safe session id", requestId);

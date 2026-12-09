@@ -116,7 +116,7 @@ Client to sidecar. A command that expects an answer carries `id`, a non-empty st
 | Type | Required fields | Meaning |
 |---|---|---|
 | `initialize` | `client`, `id` | Negotiation, which a client may skip: who the client is, the version range it speaks, and whether it wants experimental features. Answered with `initialized`, or `error` (`UNSUPPORTED_PROTOCOL`, `BAD_REQUEST`). Optional: `protocol_min`, `protocol_max`, `experimental`. |
-| `session.resume` | `id`, `session` | Experimental. Requires `initialize` with `experimental: true`. Resume this exact saved session id; unknown ids return `NOT_FOUND`, and the operation never starts a fresh session. A different-workspace record is refused with `NOT_PERMITTED`. On success, `session.resumed` is followed by `history` and current `session.state`. |
+| `session.resume` | `id`, `session` | Experimental. Requires `initialize` with `experimental: true`; `id` and `session` are at most 160 characters. Resume this exact saved session id; unknown ids return `NOT_FOUND`, and the operation never starts a fresh session. A different-workspace record is refused with `NOT_PERMITTED`. On success, `session.resumed` is followed by `history` and current `session.state`. |
 | `prompt.submit` | `id`, `text` | Start a turn with `text`. `id` becomes the `turn_id` of every event of that turn. Refused with `BUSY` while a turn or command runs, and with `NO_PROVIDER` when no model is reachable. |
 | `steer` | `id`, `text` | Guidance for the work in progress. Answered with `steer.ack`; when nothing is running it starts a turn. |
 | `cancel` | none | Interrupt the running turn or command. No answer of its own: the turn ends with its `turn.result`. With nothing running it does nothing. |

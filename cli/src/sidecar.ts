@@ -1601,6 +1601,7 @@ const PATH_FIELDS: Partial<Record<SidecarEvent["type"], readonly string[]>> = {
  * test/sidecar_projection.test.ts classifies every protocol event type.
  */
 export const FIELD_LIMITS: Partial<Record<SidecarEvent["type"], Readonly<Record<string, number>>>> = {
+  "session.resumed": { id: 160, session: 160 },
   "assistant.delta": { text: 64_000 },
   "steer.ack": { message: MAX_TEXT_FIELD, text: 64_000 },
   "file.diff": { path: 400, preview: 2 * DIFF_PREVIEW_CHARS, note: MAX_TEXT_FIELD },
