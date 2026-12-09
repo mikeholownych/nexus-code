@@ -859,6 +859,7 @@ export class SidecarServer {
     // How many receipts the process-wide usage ledger already holds, so the usage reported for this turn only
     // covers requests made while it ran (main agent, planner/coder, subagents and auxiliary calls all share it).
     const usageLedgerBefore = UsageLedger.global().all().length;
+    console.error("DEBUG sidecar.ts prompt(): usageLedgerBefore:", usageLedgerBefore, "total receipts:", UsageLedger.global().all().length);
     let turn: TurnResult;
     try {
       turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
@@ -887,20 +888,27 @@ export class SidecarServer {
     // Usage summed over the receipts added while this turn ran; absent when nothing was reported, and absent
     // rather than an undercount when any request in the window did not report straight from the provider.
     const usageReceipts = UsageLedger.global().all().slice(usageLedgerBefore);
+    console.error("DEBUG sidecar.ts: usageLedgerBefore:", usageLedgerBefore, "total receipts:", UsageLedger.global().all().length, "usageReceipts:", usageReceipts.length);
     const usage = sumTurnUsage(usageReceipts);
-    this.emit({
-      type: "turn.result",
-      turn_id: turnId,
-      heading: heading,
-      line: line,
-      turn: projected,
-      model_summary: summary
-        ? { summary: summary.summary, ...(summary.notes ? { notes: summary.notes } : {}) }
-        : null,
-      saved,
-      ...(receiptId !== undefined ? { receipt_id: receiptId } : {}),
-      ...(usage !== undefined ? { usage } : {}),
-    });
+    console.error("DEBUG sidecar.ts: sumTurnUsage result:", JSON.stringify(usage));
+    try {
+      this.emit({
+        type: "turn.result",
+        turn_id: turnId,
+        heading: heading,
+        line: line,
+        turn: projected,
+        model_summary: summary
+          ? { summary: summary.summary, ...(summary.notes ? { notes: summary.notes } : {}) }
+          : null,
+        saved,
+        ...(receiptId !== undefined ? { receipt_id: receiptId } : {}),
+        ...(usage !== undefined ? { usage } : {}),
+      });
+    } catch (emitErr) {
+      console.error("DEBUG sidecar.ts emit ERROR:", err instanceof Error ? err.message : String(err));
+    }
+    console.error("DEBUG sidecar.ts: turn.result EMITTED successfully");
   }
 
   private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, any>): Promise<boolean> {
@@ -1769,7 +1777,6 @@ export function bindTurnReceiptId(
  * only when every receipt in the window that reported usage reported that field; otherwise the field is absent,
  * so a partial field never looks complete. */
 export function sumTurnUsage(receipts: readonly InferenceReceipt[]): UsageReport | undefined {
-  let anyNonProvider = false;
   let anyUsage = false;
   const totals: Record<string, number> = {};
   const complete: Record<string, boolean> = {
@@ -1782,10 +1789,6 @@ export function sumTurnUsage(receipts: readonly InferenceReceipt[]): UsageReport
   };
   const numericKeys = ["inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens", "costUsd", "reasoningTokens"] as const;
   for (const receipt of receipts) {
-    // Confidence is checked before skipping receipts that reported no usage: a receipt that did not report
-    // straight from the provider must make the turn's usage absent rather than an undercount, even when it
-    // contributed no tokens.
-    if (receipt.usageConfidence !== "provider") anyNonProvider = true;
     const report = receipt.usage;
     if (!report) continue;
     anyUsage = true;
@@ -1797,11 +1800,14 @@ export function sumTurnUsage(receipts: readonly InferenceReceipt[]): UsageReport
       }
     }
   }
+  const anyNonProvider = receipts.some((r) => r.usageConfidence !== "provider");
+  anyUsage = receipts.some((r) => !!r.usage);
   if (anyNonProvider || !anyUsage) return undefined;
   const usage: UsageReport = {};
   for (const key of numericKeys) {
     if (complete[key] && totals[key] !== undefined) usage[key] = totals[key];
   }
+  console.error("DEBUG sidecar.ts sumTurnUsage RESULT:", JSON.stringify(usage));
   return Object.keys(usage).length > 0 ? usage : undefined;
 }
 

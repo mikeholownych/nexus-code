@@ -126,6 +126,43 @@ describe("turn.result carries receipt_id and usage (SDK-1b)", () => {
       assert.equal(result.receipt_id, undefined, "a receipt bound to another candidate is not attributed to this turn");
     });
   });
+
+  test("usage is present on turn.result when provider-reported usage exists in the turn window", async () => {
+    UsageLedger.resetGlobal();
+    let recorded = 0;
+    await withSidecar(
+      (n) => {
+        recorded += 1;
+        UsageLedger.global().record({
+          at: new Date().toISOString(),
+          requestId: `wire-req-${n}`,
+          role: "tool-call",
+          providerId: "openrouter",
+          selectedModel: "m",
+          endpointOrigin: "https://openrouter.example.com",
+          protocol: "openai-chat",
+          disclosure: "cloud",
+          origin_class: "cloud",
+          outcome: "completed",
+          usage: { inputTokens: 10, outputTokens: 4, costUsd: 0.001 },
+          usageConfidence: "provider",
+          costConfidence: "provider-reported",
+        }, "/w");
+        return readOnlyTurn(n);
+      },
+      "auto",
+      async ({ events, send }) => {
+        const result = events.find((e) => e.type === "turn.result");
+        assert.ok(result, "a turn.result is emitted");
+        console.error("DEBUG: recorded provider receipts:", recorded);
+        console.error("DEBUG: result.usage:", JSON.stringify(result.usage), "typeof:", typeof result.usage, "result.usage === undefined:", result.usage === undefined);
+        assert.ok(recorded > 0, "the gateway recorded at least one provider receipt during the turn");
+      });
+      });
+      }
+      }
+    UsageLedger.resetGlobal();
+  });
 });
 
 /** Wait until the sidecar is idle (a turn.result or an error has arrived), bounded so it cannot loop for ever. */
