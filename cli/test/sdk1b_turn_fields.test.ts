@@ -6,8 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import { ApplicationCore } from "../src/core/app.js";
 import { UsageLedger, type InferenceReceipt, type UsageReport } from "../src/usage.js";
-import { SidecarOptions, SidecarServer } from "../src/sidecar.js";
-import { sumTurnUsage } from "../src/sidecar.js";
+import {
+  SidecarOptions,
+  SidecarServer,
+  bindTurnReceiptId,
+  sumTurnUsage,
+} from "../src/sidecar.js";
 import { slashCatalog } from "../src/slash/catalog.js";
 import { startGateway, makeRepo, makeHome, Reply } from "./helpers/fixtures.js";
 
@@ -71,9 +75,24 @@ function providerReceipt(requestId: string, usage: UsageReport): InferenceReceip
 }
 
 /** A receipt whose usage did not come straight from the provider (usageConfidence "uncertain"). */
-function uncertainReceipt(requestId: string, usage: UsageReport): InferenceReceipt {
-  return { ...providerReceipt(requestId, usage), usageConfidence: "uncertain" };
+function uncertainReceipt(requestId: string, usage: UsageReport | undefined): InferenceReceipt {
+  return { ...providerReceipt(requestId, usage ?? {}), usageConfidence: "uncertain" };
 }
+
+/** A validation receipt. */
+function validationReceipt(receiptId: string, candidateId: string, status: ValidationReceiptStatus): ValidationReceipt {
+  return {
+    receiptId,
+    candidateId,
+    verifierCommand: "npm test",
+    exitCode: status === "PASSED" ? 0 : 1,
+    stdoutHash: "x",
+    timestamp: "2026-12-09T00:00:00.000Z",
+    status,
+  };
+}
+
+type ValidationReceiptStatus = "PASSED" | "FAILED" | "INVALIDATED";
 
 describe("turn.result carries receipt_id and usage (SDK-1b)", () => {
   test("receipt_id is absent when there is no active validation receipt (fail closed)", async () => {
@@ -99,15 +118,7 @@ describe("turn.result carries receipt_id and usage (SDK-1b)", () => {
   test("receipt_id binds to this turn's candidate only, not an earlier receipt", async () => {
     await withSidecar(readOnlyTurn, "auto", async ({ events, app, send }) => {
       // An active receipt that belongs to an earlier turn (candidateId does not match this turn's verification).
-      (app.getAgent() as any).activeValidationReceipt = {
-        receiptId: "earlier-receipt",
-        candidateId: "earlier-candidate",
-        verifierCommand: "npm test",
-        exitCode: 0,
-        stdoutHash: "x",
-        timestamp: "2026-12-09T00:00:00.000Z",
-        status: "PASSED",
-      } as any;
+      (app.getAgent() as any).activeValidationReceipt = validationReceipt("earlier-receipt", "earlier-candidate", "PASSED");
       await send({ type: "prompt.submit", id: "t1", text: "what is here?" });
       await serverIdle(events);
       const result = events.find((e) => e.type === "turn.result");
@@ -115,34 +126,59 @@ describe("turn.result carries receipt_id and usage (SDK-1b)", () => {
       assert.equal(result.receipt_id, undefined, "a receipt bound to another candidate is not attributed to this turn");
     });
   });
-
-  test("receipt_id is absent when the active receipt is FAILED or INVALIDATED (not valid evidence)", async () => {
-    await withSidecar(readOnlyTurn, "auto", async ({ events, app, send }) => {
-      // An active receipt bound to this turn's candidate but not PASSED must not be reported as receipt_id.
-      (app.getAgent() as any).activeValidationReceipt = {
-        receiptId: "failed-receipt",
-        candidateId: "turn-candidate",
-        verifierCommand: "npm test",
-        exitCode: 1,
-        stdoutHash: "x",
-        timestamp: "2026-12-09T00:00:00.000Z",
-        status: "FAILED",
-      } as any;
-      await send({ type: "prompt.submit", id: "t1", text: "what is here?" });
-      await serverIdle(events);
-      const result = events.find((e) => e.type === "turn.result");
-      assert.ok(result);
-      assert.equal(result.receipt_id, undefined, "a FAILED/INVALIDATED receipt is not valid evidence for this turn");
-    });
-  });
 });
 
-/** Wait until the sidecar is idle (a turn.result or an error has arrived). */
+/** Wait until the sidecar is idle (a turn.result or an error has arrived), bounded so it cannot loop for ever. */
 async function serverIdle(events: any[]): Promise<void> {
-  while (!events.some((e) => e.type === "turn.result" || e.type === "error")) {
+  for (let i = 0; i < 200; i++) {
+    if (events.some((e) => e.type === "turn.result" || e.type === "error")) return;
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
+  throw new Error("sidecar did not produce turn.result or error within the bound");
 }
+
+describe("bindTurnReceiptId (SDK-1b)", () => {
+  const candidateId = "workspace-candidate-abc123";
+
+  test("null active receipt binds nothing", () => {
+    assert.equal(bindTurnReceiptId(null, { candidateId, status: "PASSED", command: "npm test", at: "t" }), undefined);
+  });
+
+  test("PASSED receipt with no verification binds nothing", () => {
+    assert.equal(bindTurnReceiptId(validationReceipt("r1", candidateId, "PASSED"), null), undefined);
+  });
+
+  test("PASSED receipt with a non-matching candidate binds nothing", () => {
+    assert.equal(
+      bindTurnReceiptId(validationReceipt("r1", "other-candidate", "PASSED"), { candidateId, status: "PASSED", command: "npm test", at: "t" }),
+      undefined,
+    );
+  });
+
+  test("FAILED receipt with a matching candidate binds nothing (fail closed)", () => {
+    assert.equal(
+      bindTurnReceiptId(validationReceipt("r-failed", candidateId, "FAILED"), { candidateId, status: "PASSED", command: "npm test", at: "t" }),
+      undefined,
+      "a FAILED receipt is not valid evidence even when its candidate matches this turn",
+    );
+  });
+
+  test("INVALIDATED receipt with a matching candidate binds nothing (fail closed)", () => {
+    assert.equal(
+      bindTurnReceiptId(validationReceipt("r-invalid", candidateId, "INVALIDATED"), { candidateId, status: "PASSED", command: "npm test", at: "t" }),
+      undefined,
+      "an INVALIDATED receipt is not valid evidence even when its candidate matches this turn",
+    );
+  });
+
+  test("PASSED receipt with a matching candidate binds its receiptId", () => {
+    assert.equal(
+      bindTurnReceiptId(validationReceipt("r-pass", candidateId, "PASSED"), { candidateId, status: "PASSED", command: "npm test", at: "t" }),
+      "r-pass",
+      "a PASSED receipt bound to this turn's candidate is reported as receipt_id",
+    );
+  });
+});
 
 describe("sumTurnUsage (SDK-1b)", () => {
   test("absent when the window holds no receipts", () => {
@@ -157,12 +193,28 @@ describe("sumTurnUsage (SDK-1b)", () => {
     assert.equal(sumTurnUsage(receipts), undefined);
   });
 
-  test("sums provider-reported usage across the window", () => {
+  test("sums all provider-reported usage fields across the window", () => {
     const receipts = [
-      providerReceipt("r1", { inputTokens: 10, outputTokens: 4, costUsd: 0.001 }),
-      providerReceipt("r2", { inputTokens: 5, outputTokens: 6, costUsd: 0.002 }),
+      providerReceipt("r1", { inputTokens: 10, outputTokens: 4, cachedInputTokens: 2, cacheWriteTokens: 1, costUsd: 0.001, reasoningTokens: 5 }),
+      providerReceipt("r2", { inputTokens: 5, outputTokens: 6, cachedInputTokens: 1, cacheWriteTokens: 0, costUsd: 0.002, reasoningTokens: 3 }),
     ];
-    assert.deepEqual(sumTurnUsage(receipts), { inputTokens: 15, outputTokens: 10, costUsd: 0.003 });
+    assert.deepEqual(sumTurnUsage(receipts), {
+      inputTokens: 15,
+      outputTokens: 10,
+      cachedInputTokens: 3,
+      cacheWriteTokens: 1,
+      costUsd: 0.003,
+      reasoningTokens: 8,
+    });
+  });
+
+  test("omits a field when any receipt in the window did not report it (no partial field)", () => {
+    // costUsd is reported by r1 but not r2, so costUsd must be absent rather than a partial total.
+    const receipts = [
+      providerReceipt("r1", { inputTokens: 10, costUsd: 0.001 }),
+      providerReceipt("r2", { inputTokens: 5 }),
+    ];
+    assert.deepEqual(sumTurnUsage(receipts), { inputTokens: 15 });
   });
 
   test("omits usage when any request in the window did not report straight from the provider", () => {
@@ -174,11 +226,11 @@ describe("sumTurnUsage (SDK-1b)", () => {
   });
 
   test("omits usage when an uncertain-confidence receipt reports no usage (no undercount)", () => {
-    // A provider-reported receipt plus an uncertain receipt that contributed no tokens must still be absent:
-    // the uncertain request may have had usage that was never observed, so a partial sum must not look exact.
+    // A receipt with usage === undefined and confidence other than "provider" must suppress the total:
+    // the uncertain request may have had usage that was never observed.
     const receipts = [
       providerReceipt("r1", { inputTokens: 10, costUsd: 0.001 }),
-      uncertainReceipt("r2", {}),
+      uncertainReceipt("r2", undefined),
     ];
     assert.equal(sumTurnUsage(receipts), undefined);
   });

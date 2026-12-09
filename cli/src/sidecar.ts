@@ -9,6 +9,7 @@ import { Command } from "commander";
 import type { AgentObserver } from "./agent.js";
 import type { StartupEndpointProblem } from "./core/provider_recovery.js";
 import { UsageLedger, type InferenceReceipt, type UsageReport } from "./usage.js";
+import type { ValidationReceipt } from "./core/candidate.js";
 import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError } from "./config.js";
 import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
 import { auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX } from "./core/agent_support.js";
@@ -16,7 +17,7 @@ import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/comp
 import { isNexusDirPermissive } from "./doctor.js";
 import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { redactForPersistence, redactPathForOutput, SensitivePersistenceError } from "./core/persistence_protection.js";
-import { TurnResult, failedTurnFromError, lifecycleStatusForTurn, summarizeTurn } from "./core/turn.js";
+import { TurnResult, failedTurnFromError, lifecycleStatusForTurn, summarizeTurn, type VerificationEvidence } from "./core/turn.js";
 import { getGitInfo } from "./git.js";
 import { redactSecrets, redactSecretPatterns } from "./ui.js";
 import { approvalReview } from "./approval_review.js";
@@ -882,13 +883,7 @@ export class SidecarServer {
     // to the last persisted one), and a FAILED/INVALIDATED receipt is not valid evidence for this turn, so bind
     // it only to this turn's candidate when it is PASSED; otherwise report none.
     const activeReceipt = this.app.getActiveValidationReceipt();
-    const receiptId =
-      activeReceipt !== null &&
-      activeReceipt.status === "PASSED" &&
-      turn.verification !== null &&
-      activeReceipt.candidateId === turn.verification.candidateId
-        ? activeReceipt.receiptId
-        : undefined;
+    const receiptId = bindTurnReceiptId(activeReceipt, turn.verification);
     // Usage summed over the receipts added while this turn ran; absent when nothing was reported, and absent
     // rather than an undercount when any request in the window did not report straight from the provider.
     const usageReceipts = UsageLedger.global().all().slice(usageLedgerBefore);
@@ -1752,25 +1747,61 @@ function isEntryPoint(argv1: string | undefined, moduleUrl: string): boolean {
   }
 }
 
+/** Fail-closed binding of a turn's `receipt_id`. The active validation receipt can belong to an earlier turn
+ * (getActiveValidationReceipt falls back to the last persisted one), and a FAILED/INVALIDATED receipt is not valid
+ * evidence for this turn, so bind it only when the receipt is PASSED and its candidateId matches this turn's
+ * verification candidateId; otherwise report none. */
+export function bindTurnReceiptId(
+  activeReceipt: ValidationReceipt | null,
+  verification: VerificationEvidence | null,
+): string | undefined {
+  if (activeReceipt === null) return undefined;
+  if (activeReceipt.status !== "PASSED") return undefined;
+  if (verification === null) return undefined;
+  if (activeReceipt.candidateId !== verification.candidateId) return undefined;
+  return activeReceipt.receiptId;
+}
+
 /** Sum provider-reported usage over the receipts added while one turn ran. Absent when nothing was reported, and
  * absent rather than an undercount when any request in the window did not report straight from the provider
- * (`usageConfidence` other than `"provider"`): a partial sum must not look exact. */
+ * (`usageConfidence` other than `"provider"`): a partial sum must not look exact. Each numeric field is summed
+ * only when every receipt in the window that reported usage reported that field; otherwise the field is absent,
+ * so a partial field never looks complete. */
 export function sumTurnUsage(receipts: readonly InferenceReceipt[]): UsageReport | undefined {
   let anyNonProvider = false;
-  const total: UsageReport = {};
+  let anyUsage = false;
+  const totals: Record<string, number> = {};
+  const complete: Record<string, boolean> = {
+    inputTokens: true,
+    outputTokens: true,
+    cachedInputTokens: true,
+    cacheWriteTokens: true,
+    costUsd: true,
+    reasoningTokens: true,
+  };
+  const numericKeys = ["inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens", "costUsd", "reasoningTokens"] as const;
   for (const receipt of receipts) {
-    // Check confidence before skipping receipts that reported no usage: a receipt
-    // that did not report straight from the provider must make the turn's usage
-    // absent rather than an undercount, even when it contributed no tokens.
+    // Confidence is checked before skipping receipts that reported no usage: a receipt that did not report
+    // straight from the provider must make the turn's usage absent rather than an undercount, even when it
+    // contributed no tokens.
     if (receipt.usageConfidence !== "provider") anyNonProvider = true;
     const report = receipt.usage;
     if (!report) continue;
-    if (report.inputTokens !== undefined) total.inputTokens = (total.inputTokens ?? 0) + report.inputTokens;
-    if (report.outputTokens !== undefined) total.outputTokens = (total.outputTokens ?? 0) + report.outputTokens;
-    if (report.costUsd !== undefined) total.costUsd = (total.costUsd ?? 0) + report.costUsd;
+    anyUsage = true;
+    for (const key of numericKeys) {
+      if (report[key] !== undefined) {
+        totals[key] = (totals[key] ?? 0) + Number(report[key]);
+      } else {
+        complete[key] = false;
+      }
+    }
   }
-  if (anyNonProvider) return undefined;
-  return Object.keys(total).length > 0 ? total : undefined;
+  if (anyNonProvider || !anyUsage) return undefined;
+  const usage: UsageReport = {};
+  for (const key of numericKeys) {
+    if (complete[key] && totals[key] !== undefined) usage[key] = totals[key];
+  }
+  return Object.keys(usage).length > 0 ? usage : undefined;
 }
 
 if (isEntryPoint(process.argv[1], import.meta.url)) {
