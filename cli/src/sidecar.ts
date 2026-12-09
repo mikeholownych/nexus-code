@@ -1749,8 +1749,8 @@ function isEntryPoint(argv1: string | undefined, moduleUrl: string): boolean {
 
 /** Fail-closed binding of a turn's `receipt_id`. The active validation receipt can belong to an earlier turn
  * (getActiveValidationReceipt falls back to the last persisted one), and a FAILED/INVALIDATED receipt is not valid
- * evidence for this turn, so bind it only when the receipt is PASSED and its candidateId matches this turn's
- * verification candidateId; otherwise report none. */
+ * evidence for this turn, so bind it only when both the receipt and the turn's verification are PASSED and their
+ * candidateIds match; otherwise report none. */
 export function bindTurnReceiptId(
   activeReceipt: ValidationReceipt | null,
   verification: VerificationEvidence | null,
@@ -1758,6 +1758,7 @@ export function bindTurnReceiptId(
   if (activeReceipt === null) return undefined;
   if (activeReceipt.status !== "PASSED") return undefined;
   if (verification === null) return undefined;
+  if (verification.status !== "PASSED") return undefined;
   if (activeReceipt.candidateId !== verification.candidateId) return undefined;
   return activeReceipt.receiptId;
 }

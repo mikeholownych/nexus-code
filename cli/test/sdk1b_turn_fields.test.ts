@@ -56,7 +56,7 @@ const readOnlyTurn = (n: number): Reply => n === 1
   : { kind: "text", content: "There is one file." };
 
 /** A minimal cloud receipt whose usage came straight from the provider. */
-function providerReceipt(requestId: string, usage: UsageReport): InferenceReceipt {
+function providerReceipt(requestId: string, usage: UsageReport | undefined): InferenceReceipt {
   return {
     at: "2026-12-09T00:00:00.000Z",
     requestId,
@@ -76,7 +76,7 @@ function providerReceipt(requestId: string, usage: UsageReport): InferenceReceip
 
 /** A receipt whose usage did not come straight from the provider (usageConfidence "uncertain"). */
 function uncertainReceipt(requestId: string, usage: UsageReport | undefined): InferenceReceipt {
-  return { ...providerReceipt(requestId, usage ?? {}), usageConfidence: "uncertain" };
+  return { ...providerReceipt(requestId, usage), usageConfidence: "uncertain" };
 }
 
 /** A validation receipt. */
@@ -175,7 +175,23 @@ describe("bindTurnReceiptId (SDK-1b)", () => {
     assert.equal(
       bindTurnReceiptId(validationReceipt("r-pass", candidateId, "PASSED"), { candidateId, status: "PASSED", command: "npm test", at: "t" }),
       "r-pass",
-      "a PASSED receipt bound to this turn's candidate is reported as receipt_id",
+      "a PASSED receipt bound to this turn's PASSED verification is reported as receipt_id",
+    );
+  });
+
+  test("PASSED receipt with a matching candidate but FAILED verification binds nothing", () => {
+    assert.equal(
+      bindTurnReceiptId(validationReceipt("r-pass", candidateId, "PASSED"), { candidateId, status: "FAILED", command: "npm test", at: "t" }),
+      undefined,
+      "a PASSED receipt is not bound when this turn's verification itself failed",
+    );
+  });
+
+  test("PASSED receipt with a matching candidate but TIMED_OUT verification binds nothing", () => {
+    assert.equal(
+      bindTurnReceiptId(validationReceipt("r-pass", candidateId, "PASSED"), { candidateId, status: "TIMED_OUT", command: "npm test", at: "t" }),
+      undefined,
+      "a PASSED receipt is not bound when this turn's verification timed out",
     );
   });
 });
