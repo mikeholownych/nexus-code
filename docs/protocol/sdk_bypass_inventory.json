@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "source": "docs/v1.4.0/SDK.md §16.1",
+  "components": [
+    { "id": 1, "name": "Rust TUI", "classification": "contract", "source_paths": ["core/src/bin/nexus_tui/sidecar.rs", "core/src/bin/nexus_tui/protocol.rs"] },
+    { "id": 2, "name": "Node REPL / nexus run", "classification": "bypass", "source_paths": ["cli/src/repl.ts", "cli/src/index.ts"] },
+    { "id": 3, "name": "ACP server nexus acp", "classification": "partial", "source_paths": ["cli/src/acp_stdio.ts"] },
+    { "id": 4, "name": "GitHub Action, run", "classification": "bypass", "source_paths": ["action/action.yml"] },
+    { "id": 5, "name": "GitHub Action, verify", "classification": "bypass", "source_paths": ["action/verify/action.yml"] },
+    { "id": 6, "name": "nexus run --output stream-json", "classification": "bypass", "source_paths": ["cli/src/stream_json.ts"] },
+    { "id": 7, "name": "Batch and team", "classification": "bypass", "source_paths": ["cli/src/batch.ts", "cli/src/batch_plan_execution.ts", "cli/src/team.ts"] },
+    { "id": 8, "name": "Background runner / jobs", "classification": "bypass", "source_paths": ["cli/src/background_cli.ts", "cli/src/core/job_runner.ts", "cli/src/core/job_worker.ts"] },
+    { "id": 9, "name": "Schedules and triggers", "classification": "indirect", "source_paths": ["cli/src/schedule_cli.ts", "cli/src/triggers_cli.ts", "cli/src/core/scheduler.ts", "cli/src/core/trigger_firer.ts"] },
+    { "id": 10, "name": "MCP server serve-mcp", "classification": "bypass", "source_paths": ["cli/src/mcp.ts"] },
+    { "id": 11, "name": "Unix-socket attach", "classification": "contract", "source_paths": ["cli/src/session_socket.ts", "examples/attach/attach.mjs"] },
+    { "id": 12, "name": "Embedding example", "classification": "contract", "source_paths": ["examples/embed/embed.mjs"] },
+    { "id": 13, "name": "Audit export", "classification": "undetermined", "source_paths": ["cli/src/audit_cli.ts"] }
+  ],
+  "workflow_candidates": ["action/action.yml", "action/verify/action.yml"]
+}
