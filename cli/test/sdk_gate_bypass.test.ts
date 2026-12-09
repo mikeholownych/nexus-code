@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { parse as parseTs } from "@babel/parser";
 import * as lib from "../src/lib.js";
 import { SidecarClient, SidecarClientError, type SidecarChild } from "../src/sidecar_client.js";
 import { ApplicationCore } from "../src/core/app.js";
@@ -396,9 +397,84 @@ describe("SDK-7 / E-3: SidecarClient fail-closed approval wire invariants", () =
   });
 });
 
+function unwrapTsNode(node: unknown): Record<string, unknown> | undefined {
+  let cur = node as Record<string, unknown> | undefined;
+  while (
+    cur &&
+    typeof cur === "object" &&
+    (cur.type === "ParenthesizedExpression" ||
+      cur.type === "TSAsExpression" ||
+      cur.type === "TSSatisfiesExpression" ||
+      cur.type === "TSNonNullExpression" ||
+      cur.type === "TSTypeAssertion")
+  ) {
+    cur = cur.expression as Record<string, unknown> | undefined;
+  }
+  return cur;
+}
+
+function propertyKeyName(keyNode: unknown, computed: boolean): string | undefined {
+  const key = computed ? unwrapTsNode(keyNode) : (keyNode as Record<string, unknown> | undefined);
+  if (!key) return undefined;
+  if (!computed && key.type === "Identifier" && typeof key.name === "string") return key.name;
+  if (key.type === "StringLiteral" && typeof key.value === "string") return key.value;
+  return undefined;
+}
+
+function isBooleanTrueNode(node: unknown): boolean {
+  const unwrapped = unwrapTsNode(node);
+  if (!unwrapped) return false;
+  if (unwrapped.type === "BooleanLiteral") return unwrapped.value === true;
+  if (unwrapped.type === "TSLiteralType") {
+    const lit = unwrapped.literal as Record<string, unknown> | undefined;
+    return lit?.type === "BooleanLiteral" && lit.value === true;
+  }
+  return false;
+}
+
 function hasAlwaysTrueInCode(raw: string): boolean {
-  const codeOnly = raw.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-  return /\balways\s*:\s*true\b/.test(codeOnly);
+  const file = parseTs(raw, { sourceType: "module", plugins: ["typescript"] });
+  let found = false;
+  const rawJsonAlwaysTrue = /["']always["']\s*:\s*true\b/;
+
+  const visit = (node: unknown): void => {
+    if (found || !node || typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+    if (obj.type === "ObjectProperty") {
+      if (propertyKeyName(obj.key, obj.computed === true) === "always" && isBooleanTrueNode(obj.value)) {
+        found = true;
+        return;
+      }
+    } else if (obj.type === "TSPropertySignature") {
+      const ann = obj.typeAnnotation as Record<string, unknown> | undefined;
+      if (propertyKeyName(obj.key, obj.computed === true) === "always" && isBooleanTrueNode(ann?.typeAnnotation)) {
+        found = true;
+        return;
+      }
+    } else if (obj.type === "StringLiteral" && typeof obj.value === "string" && rawJsonAlwaysTrue.test(obj.value)) {
+      found = true;
+      return;
+    } else if (obj.type === "TemplateElement") {
+      const val = obj.value as { cooked?: string | null; raw?: string } | undefined;
+      const text = val?.cooked ?? val?.raw ?? "";
+      if (rawJsonAlwaysTrue.test(text)) {
+        found = true;
+        return;
+      }
+    }
+
+    for (const [k, v] of Object.entries(obj)) {
+      if (k === "comments" || k === "tokens" || k === "loc" || k === "extra") continue;
+      if (Array.isArray(v)) {
+        for (const item of v) visit(item);
+      } else if (v && typeof v === "object" && "type" in v) {
+        visit(v);
+      }
+    }
+  };
+
+  visit(file.program);
+  return found;
 }
 
 function collectSdkSourceFiles(cliSrcDir: string): string[] {
@@ -482,6 +558,20 @@ describe("SDK-7 / E-3: Static and runtime SDK boundary checks", () => {
       assert.equal(hasAlwaysTrueInCode(fs.readFileSync(path.join(synthDir, "new_sdk_helper.ts"), "utf8")), true);
       assert.equal(hasAlwaysTrueInCode(fs.readFileSync(path.join(synthDir, "acp_helper.ts"), "utf8")), true);
       assert.equal(hasAlwaysTrueInCode(fs.readFileSync(path.join(synthDir, "sdk_comment.ts"), "utf8")), false);
+      assert.equal(
+        hasAlwaysTrueInCode('const url = "http://x"; const cmd = { always: true };\n'),
+        true,
+        "string containing // must not mask always: true on the same line",
+      );
+      assert.equal(
+        hasAlwaysTrueInCode('const raw = \'{"type":"approve","always":true}\';\n'),
+        true,
+        "raw JSON string literal with always:true must be caught",
+      );
+      assert.equal(
+        hasAlwaysTrueInCode('const url = "http://x"; /* always: true */ // always: true\nexport const ok = { always: false };\n'),
+        false,
+      );
     } finally {
       fs.rmSync(synthDir, { recursive: true, force: true });
     }
