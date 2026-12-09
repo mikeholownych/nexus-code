@@ -691,7 +691,7 @@ Known places where the SDK client is currently **not** on par with the TUI (from
 
 #### SidecarClient surface
 
-This table is the current `SidecarClient` surface. NexusClient is not on this branch. A command is exposed only when `cli/src/sidecar_client.ts` sends it. Every schema event is observable because that client emits `event` for each parsed message. A row marked not-exposed records the current client; it does not add the command.
+This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1. A command is exposed only when `cli/src/sidecar_client.ts` sends it. Every schema event is observable because that client emits `event` for each parsed message. A row marked not-exposed records the current client; it does not add the command.
 
 | Message | Kind | Surface | Reason |
 |---|---|---|---|

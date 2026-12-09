@@ -2,6 +2,7 @@ import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { parse } from "@babel/parser";
 import { PROTOCOL_VERSION } from "../src/protocol.js";
 import { schemaFile } from "../scripts/gen_protocol_samples.mjs";
 import "./helpers/leak_guard.js";
@@ -42,7 +43,62 @@ function surfaceRows(): SurfaceRow[] {
 const consts = (def: string): string[] =>
   (schema.$defs[def].oneOf as Schema[]).map((variant) => variant.properties.type.const as string);
 
-const sent = new Set([...source.matchAll(/type: "([^"]+)"/g)].map((match) => match[1]));
+/**
+ * Command names passed as object literals to `this.write` or `this.request`.
+ * Type positions and comments are not sends. TypeScript 7's package root exports only its version,
+ * so this uses the parser `cli/scripts/check_critical_complexity.ts` already uses.
+ */
+function sentCommandTypes(sourceText: string): Set<string> {
+  const file = parse(sourceText, { sourceType: "module", plugins: ["typescript"] });
+  const sent = new Set<string>();
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (isWriteOrRequest(node)) {
+      const name = commandTypeLiteral((node as { arguments?: unknown[] }).arguments?.[0]);
+      if (name) sent.add(name);
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const item of value) visit(item);
+      } else if (value && typeof value === "object" && "type" in value) {
+        visit(value);
+      }
+    }
+  };
+  visit(file);
+  return sent;
+}
+
+function isWriteOrRequest(node: object): boolean {
+  const call = node as { type?: string; callee?: { type?: string; object?: { type?: string }; property?: { type?: string; name?: string } } };
+  const callee = call.callee;
+  return call.type === "CallExpression"
+    && callee?.type === "MemberExpression"
+    && callee.object?.type === "ThisExpression"
+    && callee.property?.type === "Identifier"
+    && (callee.property.name === "write" || callee.property.name === "request");
+}
+
+function commandTypeLiteral(node: unknown): string | undefined {
+  const obj = node as { type?: string; properties?: Array<{ type?: string; computed?: boolean; key?: { type?: string; name?: string; value?: unknown }; value?: { type?: string; value?: unknown; expressions?: unknown[]; quasis?: Array<{ value?: { cooked?: string | null } }> } }> };
+  if (obj?.type !== "ObjectExpression") return undefined;
+  for (const prop of obj.properties ?? []) {
+    if (prop.type !== "ObjectProperty" || prop.computed) continue;
+    const key = prop.key?.type === "Identifier" ? prop.key.name
+      : prop.key?.type === "StringLiteral" && typeof prop.key.value === "string" ? prop.key.value
+      : undefined;
+    if (key !== "type") continue;
+    const init = prop.value;
+    if (init?.type === "StringLiteral" && typeof init.value === "string") return init.value;
+    if (init?.type === "TemplateLiteral" && init.expressions?.length === 0) {
+      const cooked = init.quasis?.[0]?.value?.cooked;
+      if (typeof cooked === "string") return cooked;
+    }
+  }
+  return undefined;
+}
+
+const sent = sentCommandTypes(source);
 const emitsEvents = source.includes('this.emitter.emit("event", event)');
 
 test("the SidecarClient surface table lists every schema command and event once", () => {
@@ -55,7 +111,7 @@ test("the SidecarClient surface table lists every schema command and event once"
     [...commands.map((name) => key("command", name)), ...events.map((name) => key("event", name))].sort(),
   );
   assert.ok(sectionEnd > sectionStart);
-  assert.ok(doc.slice(sectionStart, sectionEnd).includes("NexusClient is not on this branch"));
+  assert.ok(doc.slice(sectionStart, sectionEnd).includes("NexusClient surface rows follow in SDK-1"));
   assert.ok(doc.includes("[DEC] Q20 (2026-12-09): checkpoint choices auto-cancel"));
 
   for (const row of rows) {
@@ -74,14 +130,34 @@ test("the SidecarClient surface table lists every schema command and event once"
     }
   }
 
-  const approve = rows.find((row) => row.name === "approve")!;
+  const approve = rows.find((row) => row.kind === "command" && row.name === "approve");
+  assert.ok(approve);
   assert.match(approve.reason, /always: false/);
-  const choice = rows.find((row) => row.name === "checkpoint.choice")!;
+  const choice = rows.find((row) => row.kind === "command" && row.name === "checkpoint.choice");
+  assert.ok(choice);
   assert.equal(choice.surface, "not-exposed");
   assert.match(choice.reason, /cancel/);
   assert.match(choice.reason, /Q20/);
-  const request = rows.find((row) => row.name === "checkpoint.choice.request")!;
+  const request = rows.find((row) => row.kind === "event" && row.name === "checkpoint.choice.request");
+  assert.ok(request);
   assert.equal(request.surface, "observable");
   assert.match(request.reason, /cancel/);
   assert.match(request.reason, /cannot answer/);
+});
+
+test("a type exclusion or a comment does not count as a sent command", () => {
+  const fixture = `
+    type ClientCommand = Exclude<SidecarCommand, { type: "slash" }>;
+    // this.write({ type: "answer" })
+    class Client {
+      request(command: ClientCommand): void { this.write(command); }
+      write(command: ClientCommand): void {}
+      send(): void {
+        this.request({ type: "initialize", id: "1" }, "1", "initialized");
+        this.write({ type: 'cancel' });
+      }
+    }
+  `;
+  const found = sentCommandTypes(fixture);
+  assert.deepEqual([...found].sort(), ["cancel", "initialize"]);
 });
