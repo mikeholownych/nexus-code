@@ -879,10 +879,12 @@ export class SidecarServer {
     this.lastTurn = { heading, turn: projected };
     const summary = turn.execution === "COMPLETED" ? agent.getCompletionSummary() : undefined;
     // Fail-closed binding: the active receipt can belong to an earlier turn (getActiveValidationReceipt falls back
-    // to the last persisted one), so bind it only to this turn's candidate; otherwise report none.
+    // to the last persisted one), and a FAILED/INVALIDATED receipt is not valid evidence for this turn, so bind
+    // it only to this turn's candidate when it is PASSED; otherwise report none.
     const activeReceipt = this.app.getActiveValidationReceipt();
     const receiptId =
       activeReceipt !== null &&
+      activeReceipt.status === "PASSED" &&
       turn.verification !== null &&
       activeReceipt.candidateId === turn.verification.candidateId
         ? activeReceipt.receiptId
@@ -1757,9 +1759,12 @@ export function sumTurnUsage(receipts: readonly InferenceReceipt[]): UsageReport
   let anyNonProvider = false;
   const total: UsageReport = {};
   for (const receipt of receipts) {
+    // Check confidence before skipping receipts that reported no usage: a receipt
+    // that did not report straight from the provider must make the turn's usage
+    // absent rather than an undercount, even when it contributed no tokens.
+    if (receipt.usageConfidence !== "provider") anyNonProvider = true;
     const report = receipt.usage;
     if (!report) continue;
-    if (receipt.usageConfidence !== "provider") anyNonProvider = true;
     if (report.inputTokens !== undefined) total.inputTokens = (total.inputTokens ?? 0) + report.inputTokens;
     if (report.outputTokens !== undefined) total.outputTokens = (total.outputTokens ?? 0) + report.outputTokens;
     if (report.costUsd !== undefined) total.costUsd = (total.costUsd ?? 0) + report.costUsd;

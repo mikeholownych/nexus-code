@@ -1,3 +1,4 @@
+import "./helpers/leak_guard.js";
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -114,6 +115,26 @@ describe("turn.result carries receipt_id and usage (SDK-1b)", () => {
       assert.equal(result.receipt_id, undefined, "a receipt bound to another candidate is not attributed to this turn");
     });
   });
+
+  test("receipt_id is absent when the active receipt is FAILED or INVALIDATED (not valid evidence)", async () => {
+    await withSidecar(readOnlyTurn, "auto", async ({ events, app, send }) => {
+      // An active receipt bound to this turn's candidate but not PASSED must not be reported as receipt_id.
+      (app.getAgent() as any).activeValidationReceipt = {
+        receiptId: "failed-receipt",
+        candidateId: "turn-candidate",
+        verifierCommand: "npm test",
+        exitCode: 1,
+        stdoutHash: "x",
+        timestamp: "2026-12-09T00:00:00.000Z",
+        status: "FAILED",
+      } as any;
+      await send({ type: "prompt.submit", id: "t1", text: "what is here?" });
+      await serverIdle(events);
+      const result = events.find((e) => e.type === "turn.result");
+      assert.ok(result);
+      assert.equal(result.receipt_id, undefined, "a FAILED/INVALIDATED receipt is not valid evidence for this turn");
+    });
+  });
 });
 
 /** Wait until the sidecar is idle (a turn.result or an error has arrived). */
@@ -148,6 +169,16 @@ describe("sumTurnUsage (SDK-1b)", () => {
     const receipts = [
       providerReceipt("r1", { inputTokens: 10, costUsd: 0.001 }),
       uncertainReceipt("r2", { outputTokens: 3 }),
+    ];
+    assert.equal(sumTurnUsage(receipts), undefined);
+  });
+
+  test("omits usage when an uncertain-confidence receipt reports no usage (no undercount)", () => {
+    // A provider-reported receipt plus an uncertain receipt that contributed no tokens must still be absent:
+    // the uncertain request may have had usage that was never observed, so a partial sum must not look exact.
+    const receipts = [
+      providerReceipt("r1", { inputTokens: 10, costUsd: 0.001 }),
+      uncertainReceipt("r2", {}),
     ];
     assert.equal(sumTurnUsage(receipts), undefined);
   });
