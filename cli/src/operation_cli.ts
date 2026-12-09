@@ -14,21 +14,23 @@ import { userInfo } from "node:os";
 import { createInterface } from "node:readline/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Command } from "commander";
 import pc from "picocolors";
 import { buildConfig, mergeOperationPolicy } from "./config.js";
-import { ConvergenceScheduler, DecisionRejected, newOperation, unresolvedAssumptionsProblem, type DurableOperationState, type OperationEvent, type OperationPolicy, type WorkUnitSpec } from "./core/operation.js";
+import { acceptanceCriteriaProblem, ConvergenceScheduler, DecisionRejected, newOperation, unresolvedAssumptionsProblem, type DurableOperationState, type OperationEvent, type OperationPolicy, type QualityDisposition, type QualityReviewFinding, type WorkUnitSpec } from "./core/operation.js";
 import { BoundaryRules, parseBoundaryRules } from "./core/boundary_rules.js";
 import { UnsupportedOperationSchemaError, clampUnisolatedConcurrency, concurrencyIsolationProblem, parallelResourceBudgetProblem, validateExecutionResources, validateOperationPolicy, validateResourceSlots } from "./core/operation_schema.js";
 import { MessageRejected, publishMessage } from "./core/operation_messages.js";
-import { collectOperationUsage } from "./core/operation_usage.js";
+import { collectOperationUsage, operationTaskWorkspace } from "./core/operation_usage.js";
 import { ROLE_PROFILES, specialistInputsProblem } from "./core/roles.js";
 import { AgentWorkUnitExecutor, applyOperatorDecision, driveOperation, OperationExistsError, type DriveOptions, OperationLockedError, OperationStore, resourcesFromConfig } from "./core/operation_runner.js";
-import { parseActiveMinutesCap, parseInferenceSubmissionCap, parseTokenCap, setOperationBudget } from "./core/operation_budget.js";
+import { parseActiveMinutesCap, parseInferenceSubmissionCap, parseTokenCap, parseToolInvocationCap, setOperationBudget } from "./core/operation_budget.js";
 import { withDerivedPause } from "./core/driver_identity.js";
 import { buildOperationView, renderOperationView, renderReplay, watchOperation } from "./operation_view.js";
 import { ensureIntegrationWorktree, newOperationGitState, planOperationGit } from "./core/operation_git.js";
 import { operationVerificationDefinitionDigest, parseOperationVerificationChecks, recordOperationVerificationWaiver, type OperationVerificationCheck } from "./core/operation_verification.js";
+import { recordQualityFindingDisposition } from "./core/quality_disposition.js";
 import { ContextCheckpointError, createContextCheckpoint, listContextCheckpoints, restoreContextCheckpoint } from "./core/operation_checkpoints.js";
 import { safeTerminal } from "./ui.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
@@ -82,11 +84,133 @@ export class OperationSpecError extends Error {
   }
 }
 
+/** Build required candidate checks from the operator's configured verifier policy. */
+export function isolatedOperatorVerificationChecks(
+  config: Pick<HarnessConfig, "authoritativeVerifierCommand" | "batchVerifierCommands">,
+): OperationVerificationCheck[] {
+  const commands = [...new Set([
+    config.authoritativeVerifierCommand?.trim(),
+    ...(config.batchVerifierCommands ?? []).map((command) => command.trim()),
+  ].filter((command): command is string => Boolean(command)))];
+  if (!commands.length) {
+    throw new OperationSpecError("isolated operations require an operator-configured verifier; set --authoritative-verifier or configure a batch verifier before starting or adopting this work");
+  }
+  return parseOperationVerificationChecks(commands.map((command, index) => ({
+    id: index === 0 ? "nexus-operator-verifier" : `nexus-operator-verifier-${index + 1}`,
+    purpose: commands.length === 1
+      ? "Run the operator-configured verifier on the frozen candidate"
+      : `Run operator-configured verifier ${index + 1} of ${commands.length} on the frozen candidate`,
+    command,
+    requirement: "required",
+    cwd: ".",
+    timeoutMs: 300_000,
+  })));
+}
+
+/**
+ * Repair a legacy isolated operation only after an explicit operator command.
+ * New identifiers force a fresh run on any frozen candidate, so old check results
+ * cannot accidentally satisfy the adopted policy.
+ */
+export function adoptCurrentVerifierPolicy(
+  store: OperationStore,
+  id: string,
+  config: Pick<HarnessConfig, "authoritativeVerifierCommand" | "batchVerifierCommands">,
+  reason: string,
+  actor = userInfo().username,
+  now: () => number = Date.now,
+): DurableOperationState {
+  const note = reason.trim();
+  if (!note || note.length > 500 || /[\u0000-\u001f\u007f]/.test(note)) {
+    throw new OperationSpecError("--reason must contain 1 to 500 printable characters");
+  }
+  const configuredChecks = isolatedOperatorVerificationChecks(config);
+  const release = store.acquire(id);
+  try {
+    const state = store.load(id);
+    if (state.git?.isolate !== true || state.git.qualityGateRequired !== true) {
+      throw new OperationSpecError(`operation ${id} is not an isolated operation with a mandatory quality gate`);
+    }
+    if (state.git.verificationChecks?.length) {
+      throw new OperationSpecError(`operation ${id} already has typed verifier checks; policy adoption is only for legacy records`);
+    }
+    if (!["RUNNING", "WAITING", "BLOCKED", "PAUSED"].includes(state.status)) {
+      throw new OperationSpecError(`operation ${id} is ${state.status}; verifier policy adoption is limited to unfinished operations`);
+    }
+    if (state.qualityChanges.some((change) => change.checkRuns.some((run) => run.outcome === "PENDING" || run.outcome === "UNKNOWN"))) {
+      throw new OperationSpecError(`operation ${id} has an unresolved verifier attempt; reconcile it before adopting another policy`);
+    }
+
+    const usedIds = new Set(state.qualityChanges.flatMap((change) => change.checkRuns.map((run) => run.checkId)));
+    const checks = configuredChecks.map((check, index) => {
+      let suffix = index + 1;
+      let checkId = `nexus-operator-adopted-${suffix}`;
+      while (usedIds.has(checkId)) checkId = `nexus-operator-adopted-${++suffix}`;
+      usedIds.add(checkId);
+      return { ...check, id: checkId };
+    });
+    const adoptedAt = new Date(now()).toISOString();
+    const recoveryDecisions: Array<{ unitId: string; decisionId: string; optionId: string }> = [];
+    for (const unit of state.units) {
+      if (unit.status !== "BLOCKED" || !unit.blocked) continue;
+      const gitUnit = state.git.units[unit.id];
+      const frozen = gitUnit?.frozenCandidate;
+      const pending = gitUnit?.pendingIntegration;
+      const quality = state.qualityChanges.find((change) => change.binding.sourceUnitId === unit.id
+        && change.binding.candidateRevision === frozen?.candidateRevision);
+      if (!frozen || !pending || !quality) continue;
+
+      const decision = unit.blocked.decision;
+      let option = decision.options.find((candidate) => candidate.action.kind === "resume_integration");
+      if (!option) {
+        const usedOptionIds = new Set(decision.options.map((candidate) => candidate.id));
+        let suffix = 1;
+        let optionId = `adopted-verifier-${suffix}`;
+        while (usedOptionIds.has(optionId)) optionId = `adopted-verifier-${++suffix}`;
+        option = {
+          id: optionId,
+          label: "re-evaluate this frozen candidate with the adopted verifier policy",
+          action: { kind: "resume_integration" },
+        };
+        decision.options.push(option);
+        decision.question += " The verifier policy is now explicitly recorded; this option re-evaluates the exact frozen candidate without rerunning implementation work.";
+        if (state.blocked) {
+          state.blocked.decisions = state.blocked.decisions.map((candidate) => candidate.id === decision.id ? structuredClone(decision) : candidate);
+        }
+      }
+      recoveryDecisions.push({ unitId: unit.id, decisionId: decision.id, optionId: option.id });
+    }
+    state.git.verificationChecks = checks;
+    state.git.verificationPolicyAdoption = {
+      source: "current-operator-policy",
+      adoptedAt,
+      actor: actor.trim(),
+      reason: note,
+      checkIds: checks.map((check) => check.id),
+      recoveryDecisions,
+    };
+    state.updatedAt = adoptedAt;
+    try {
+      store.save(state);
+      const persisted = store.load(id);
+      if (!isDeepStrictEqual(persisted.git?.verificationChecks, checks)
+          || !isDeepStrictEqual(persisted.git?.verificationPolicyAdoption, state.git.verificationPolicyAdoption)) {
+        throw new Error("the persisted verifier definitions or adoption record differ from the requested policy");
+      }
+      return persisted;
+    } catch (error: any) {
+      throw new Error(`operation ${id} verifier policy adoption could not be confirmed; its durable outcome may be unknown. No work was resumed. Inspect 'nexus operation status ${id}' before retrying. Cause: ${String(error?.message ?? error)}`);
+    }
+  } finally {
+    release();
+  }
+}
+
 // The spec is untrusted operator input. Unknown keys are rejected rather than ignored: a silently ignored
 // `git.publish` would leave the operator believing a PR will be opened, and a typo such as `depends` would drop a
 // dependency and run work out of order.
 const SPEC_KEYS = ["id", "objective", "units", "resources", "discoverCatalog", "policy", "git", "boundaries", "verificationChecks"] as const;
-const UNIT_KEYS = ["id", "title", "role", "prompt", "dependsOn", "requires", "required", "taskClass", "executionResources", "contextBudget", "inputs", "authorizedScope", "unresolvedAssumptions"] as const;
+const UNIT_KEYS = ["id", "title", "role", "prompt", "dependsOn", "requires", "required", "taskClass", "executionResources", "contextBudget", "inputs", "authorizedScope", "acceptanceCriteria", "unresolvedAssumptions"] as const;
 const POLICY_KEYS = ["maxWaitMs", "unknownResumeBudget", "maxRunsPerUnit", "minWaitMs", "maxConcurrentUnits", "executionBudget"] as const;
 const EXECUTION_RESOURCE_KEYS = ["cpuMilli", "memoryBytes"] as const;
 const GIT_KEYS = ["isolate", "baseRef"] as const;
@@ -211,6 +335,10 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
       const problem = unresolvedAssumptionsProblem(unit.unresolvedAssumptions);
       if (problem) throw new OperationSpecError(`work unit '${unit.id}' ${problem}`);
     }
+    if (unit.acceptanceCriteria !== undefined) {
+      const problem = acceptanceCriteriaProblem(unit.acceptanceCriteria);
+      if (problem) throw new OperationSpecError(`work unit '${unit.id}' ${problem}`);
+    }
     if (unit.inputs !== undefined) {
       const problem = specialistInputsProblem(unit.inputs);
       if (problem) throw new OperationSpecError(`work unit '${unit.id}' ${problem}`);
@@ -258,7 +386,7 @@ function printEvent(e: OperationEvent): void {
 
 function printStatus(op: DurableOperationState, store: OperationStore, workspace: string): void {
   console.log(pc.bold(`Operation ${safeTerminal(op.id)}: ${safeTerminal(op.status)}`) + pc.dim(`  (${safeTerminal(op.objective)})`));
-  const usage = collectOperationUsage(op, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats);
+  const usage = collectOperationUsage(op, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(op, unitId, workspace)));
   const cap = usage.maxTotalTokens === undefined ? "no token cap" : `cap ${usage.maxTotalTokens}`;
   console.log(pc.dim(`  Tokens: ${usage.totalTokens} (${usage.reportedTokens} reported, ${usage.estimatedTokens} estimated), ${usage.inferenceRequests} requests; ${cap}; ${usage.tokenAccountingComplete ? "complete accounting" : "incomplete accounting (persisted subtotal)"}`));
   for (const u of op.units) {
@@ -332,6 +460,22 @@ function operationAction<T extends unknown[]>(action: (...args: T) => void | Pro
   };
 }
 
+function resolveOperationOptions(localOptions: Record<string, any>, cmd?: Command): Record<string, any> {
+  if (!cmd || typeof cmd.optsWithGlobals !== "function") return localOptions;
+  const merged = cmd.optsWithGlobals();
+  for (const option of cmd.options) {
+    const name = option.attributeName();
+    for (let current: Command | null = cmd; current; current = current.parent) {
+      const source = current.getOptionValueSource(name);
+      if (source !== undefined && source !== "default") {
+        merged[name] = current.opts()[name];
+        break;
+      }
+    }
+  }
+  return merged;
+}
+
 export function registerOperationCommands(program: Command): void {
   const op = program.command("operation").description("Convergence-scheduled multi-unit operations (reroute, park, wait, resume)");
   const common = (c: Command) =>
@@ -347,9 +491,49 @@ export function registerOperationCommands(program: Command): void {
       .option("--discover", "Read provider /v1/models metadata (capabilities, context, serving capacity)")
       .option("-j, --json", "Print the final operation state as JSON");
 
+  op.command("reconcile-effect")
+    .argument("<task-id>", "Durable task whose side-effect outcome is unresolved")
+    .option("--seq <number>", "Nexus operation sequence shown by the preview")
+    .option("--confirm-no-effect", "Confirm that inspection established the operation had no effect")
+    .option("--reason <text>", "Record what was inspected and why no effect was confirmed")
+    .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
+    .description("Record an operator-confirmed no-effect result before resuming a task")
+    .action(operationAction(async (taskId: string, options: any) => {
+      const workspace = path.resolve(options.workspace ?? process.cwd());
+      const store = new OperationStore(workspace);
+      const state = store.manager.loadTaskState(taskId, workspace);
+      const current = state.currentOperation;
+      if (!current) throw new OperationSpecError(`task ${taskId} has no unresolved operation`);
+      if (options.seq !== undefined) {
+        const seq = Number(options.seq);
+        if (!Number.isSafeInteger(seq) || seq <= 0) throw new OperationSpecError("--seq must be a positive integer");
+        if (current.seq !== seq) throw new OperationSpecError(`task ${taskId} has no current operation with sequence ${seq}`);
+      }
+      if (!["outcome_unknown", "interrupted"].includes(current.status)) {
+        throw new OperationSpecError(`operation ${current.seq ?? "?"} is ${current.status}; only unknown or interrupted outcomes can be reconciled`);
+      }
+      if (!options.confirmNoEffect) {
+        console.log(`Unresolved operation ${current.seq ?? "unavailable"}: ${safeTerminal(current.toolName)}; outcome may be unknown.`);
+        console.log(`Argument fingerprint: ${current.argsHash ?? "unavailable"}`);
+        console.log("Inspect the external effect first. To clear this exact marker after confirming no effect, rerun with --seq <shown-sequence> --confirm-no-effect --reason <what-you-checked>.");
+        process.exitCode = 2;
+        return;
+      }
+      if (options.seq === undefined) throw new OperationSpecError("pass the exact --seq shown by the preview when confirming reconciliation");
+      const seq = Number(options.seq);
+      if (typeof options.reason !== "string" || !options.reason.trim() || options.reason.trim().length > 500) {
+        throw new OperationSpecError("--reason must contain 1 to 500 characters describing the no-effect inspection");
+      }
+      const saved = store.manager.reconcileOperationNoEffect(taskId, seq, options.reason, workspace);
+      if (saved.currentOperation !== null) throw new Error("reconciliation did not clear the matching operation");
+      console.log(pc.green(`Recorded no-effect reconciliation for ${safeTerminal(taskId)} operation ${seq}.`));
+      console.log("The task may now be resumed; the recorded decision does not prove any later retry will succeed.");
+    }));
+
   common(op.command("validate").argument("<spec>", "Operation spec JSON file"))
     .description("Validate an operation spec without starting work")
-    .action(operationAction(async (specPath: string, options: any) => {
+    .action(operationAction(async (specPath: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       let spec: OperationSpec;
       try {
         spec = JSON.parse(fs.readFileSync(path.resolve(specPath), "utf-8")) as OperationSpec;
@@ -366,7 +550,8 @@ export function registerOperationCommands(program: Command): void {
 
   common(op.command("run").argument("<spec>", "Operation spec JSON file"))
     .description("Start an operation from a work-unit spec")
-    .action(operationAction(async (specPath: string, options: any) => {
+    .action(operationAction(async (specPath: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       let spec: OperationSpec;
       try {
         spec = JSON.parse(fs.readFileSync(path.resolve(specPath), "utf-8")) as OperationSpec;
@@ -387,11 +572,13 @@ export function registerOperationCommands(program: Command): void {
       const policy = mergeOperationPolicy(config.operationPolicy, spec.policy);
       const state = newOperation(id, spec.objective, spec.units, normalizeResources(spec, config, identity), createdAt, policy);
       if (spec.boundaries) state.boundaries = parseBoundaryRules(spec.boundaries);
+      let gitPlan: ReturnType<typeof planOperationGit> | undefined;
       if (spec.git?.isolate) {
+        const verifierChecks = isolatedOperatorVerificationChecks(config);
         try {
-          const plan = planOperationGit(config.workspace, state.id, spec.git.baseRef);
-          const gitState = newOperationGitState(plan);
-          ensureIntegrationWorktree(plan, gitState);
+          gitPlan = planOperationGit(config.workspace, state.id, spec.git.baseRef);
+          const gitState = newOperationGitState(gitPlan);
+          gitState.verificationChecks = verifierChecks;
           state.git = gitState;
         } catch (error: any) {
           // Leave any partially created pair in place: it is visible in `git worktree list` and may be the very state the
@@ -407,12 +594,20 @@ export function registerOperationCommands(program: Command): void {
           console.log(pc.dim(`  isolated: units run on their own worktrees; integrations land on ${safeTerminal(state.git.integrationBranch)} (${safeTerminal(state.git.integrationWorktree)})`));
         }
       }
-      await drive(state, config, store, Boolean(options.discover || spec.discoverCatalog), Boolean(options.json), { entry: "new" });
+      await drive(state, config, store, Boolean(options.discover || spec.discoverCatalog), Boolean(options.json), {
+        entry: "new",
+        ...(gitPlan ? {
+          prepare: (fresh) => {
+            if (fresh.git?.isolate) ensureIntegrationWorktree(gitPlan!, fresh.git);
+          },
+        } : {}),
+      });
     }));
 
   common(op.command("resume").argument("[id]", "Operation id (default: latest resumable operation in this workspace)"))
     .description("Resume an operation from durable state (after a restart, the wait continues or re-evaluates if overdue)")
-    .action(operationAction(async (id: string | undefined, options: any) => {
+    .action(operationAction(async (id: string | undefined, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       const store = new OperationStore(config.workspace);
       const state = id ? store.load(id) : store.latestResumable();
@@ -423,16 +618,45 @@ export function registerOperationCommands(program: Command): void {
         resumeAfterDecision: true,
         prepare: (fresh) => {
           if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
-          else if (fresh.status === "PAUSED") fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+          else if (fresh.status === "PAUSED") {
+            fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+            delete fresh.pauseReason;
+          }
         },
       });
+    }));
+
+  common(op.command("adopt-verifier-policy").argument("<id>", "Legacy isolated operation id"))
+    .requiredOption("--reason <text>", "Why the current operator verifier policy is being adopted")
+    .description("Persist the current operator verifier policy for an unfinished legacy isolated operation; does not resume it")
+    .action(operationAction((id: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
+      const config = buildConfig(options);
+      if (config.readOnly || config.approvalMode === "read-only" || config.dryRun || !isWorkspaceTrusted(config.workspace)) {
+        throw new OperationSpecError("Adopting a verifier policy requires a trusted writable workspace.");
+      }
+      const store = new OperationStore(config.workspace);
+      const saved = adoptCurrentVerifierPolicy(store, id, config, options.reason);
+      const adoption = saved.git?.verificationPolicyAdoption;
+      const checkIds = adoption?.checkIds.join(", ") ?? "";
+      console.log(pc.green(`Adopted the current operator verifier policy for ${safeTerminal(id)} (${safeTerminal(checkIds)}).`));
+      console.log("The exact checks and adoption reason are stored in the operation record. No work was resumed.");
+      if (adoption?.recoveryDecisions.length) {
+        if (saved.status === "PAUSED") console.log(`Resume explicitly first: nexus operation resume ${safeTerminal(id)}`);
+        for (const recovery of adoption.recoveryDecisions) {
+          console.log(`Re-evaluate frozen candidate ${safeTerminal(recovery.unitId)} only with: nexus operation decide ${safeTerminal(id)} ${safeTerminal(recovery.decisionId)} ${safeTerminal(recovery.optionId)}`);
+        }
+      } else {
+        console.log(`Resume explicitly with: nexus operation resume ${safeTerminal(id)}`);
+      }
     }));
 
   common(op.command("decide").argument("<id>", "Operation id").argument("<decision>", "Decision id (e.g. review#1)").argument("<option>", "Option id"))
     .option("--note <text>", "Operator note (required to revise a unit)")
     .option("--no-resume", "Record the decision without resuming the operation")
     .description("Apply an operator decision to a blocked unit, then resume the operation")
-    .action(operationAction(async (id: string, decisionId: string, optionId: string, options: any) => {
+    .action(operationAction(async (id: string, decisionId: string, optionId: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       const store = new OperationStore(config.workspace);
       let state: DurableOperationState;
@@ -456,7 +680,8 @@ export function registerOperationCommands(program: Command): void {
     .requiredOption("--reason <text>", "Operator reason recorded in the waiver")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Record a deliberate waiver for one failed check on an exact candidate")
-    .action(operationAction(async (id: string, attemptId: string, checkId: string, commit: string, options: any) => {
+    .action(operationAction(async (id: string, attemptId: string, checkId: string, commit: string, localOptions: any, cmd?: Command) => {
+      const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       if (config.readOnly || config.approvalMode === "read-only" || config.dryRun || !isWorkspaceTrusted(config.workspace)) {
         throw new OperationSpecError("Recording a verifier waiver requires a trusted writable workspace.");
@@ -522,7 +747,7 @@ export function registerOperationCommands(program: Command): void {
         }
         const views = ops.map((state) => buildOperationView(state, {
           events: Math.floor(eventLimit),
-          tokenUsage: collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats),
+          tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
           ...(options.replay ? { replay: true } : {}),
         }));
         if (options.json) return void console.log(JSON.stringify(views, null, 2));
@@ -537,10 +762,101 @@ export function registerOperationCommands(program: Command): void {
       const ops = (id ? [store.loadForInspection(id)] : store.listForInspection()).map((state) => withDerivedPause(state));
       if (options.json) return void console.log(JSON.stringify(ops.map((state) => ({
         ...state,
-        tokenUsage: collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats),
+        tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
       })), null, 2));
       if (!ops.length) return void console.log("No operations in this workspace.");
       ops.forEach((state) => printStatus(state, store, workspace));
+    }));
+
+  const quality = op.command("quality").description("Inspect review evidence and record operator dispositions");
+  quality.command("status")
+    .argument("<id>", "Operation id")
+    .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
+    .option("-j, --json", "JSON output")
+    .description("Show frozen quality evidence, findings, dispositions, and available decisions")
+    .action(operationAction((id: string, options: any) => {
+      const workspace = path.resolve(options.workspace ?? process.cwd());
+      const state = new OperationStore(workspace).loadForInspection(id);
+      const result = {
+        operationId: state.id,
+        status: state.status,
+        decisions: (state.blocked?.decisions ?? []).map((decision) => ({ unitId: decision.unitId, decisionId: decision.id, options: decision.options })),
+        qualityChanges: state.qualityChanges.map((change) => ({
+        changeId: change.binding.changeId,
+        sourceUnitId: change.binding.sourceUnitId,
+        headTree: change.binding.headTree,
+        reviewRuns: change.reviewRuns.map((run) => ({
+          runId: run.runId, role: run.role, outcome: run.outcome,
+          findings: (run.report?.findings ?? run.legacy?.structuredReport?.findings ?? []).map((finding) => ({
+            ...finding,
+            disposition: [...change.findingDispositions].reverse().find((item) => item.reviewRunId === run.runId && item.findingId === finding.id),
+          })),
+        })),
+        legacyFindings: change.reviewRuns.flatMap((run) => (run.legacy?.findings ?? []).map((finding) => ({ runId: run.runId, role: run.role, ...finding }))),
+      })),
+      };
+      if (options.json) return void console.log(JSON.stringify(result, null, 2));
+      console.log("Operation " + safeTerminal(id) + " — " + safeTerminal(result.status));
+      if (!result.qualityChanges.length) console.log("  No quality review records.");
+      for (const change of result.qualityChanges) {
+        console.log("Change " + safeTerminal(change.changeId) + " · source " + safeTerminal(change.sourceUnitId ?? "unknown") + " · tree " + safeTerminal(change.headTree));
+        for (const run of change.reviewRuns) {
+          console.log("  " + safeTerminal(run.role) + " review " + safeTerminal(run.runId) + ": " + safeTerminal(run.outcome));
+          for (const finding of run.findings) {
+            const severity = finding.severity ?? "unspecified";
+            const disposition = finding.disposition
+              ? " — " + safeTerminal(finding.disposition.decision) + " (" + safeTerminal(finding.disposition.actor) + ": " + safeTerminal(finding.disposition.reason) + ")"
+              : " — UNRESOLVED";
+            const location = finding.path ? " at " + safeTerminal(finding.path) + (finding.lineStart ? ":" + finding.lineStart : "") : "";
+            console.log("    " + safeTerminal(finding.id) + " [" + safeTerminal(severity) + "] " + safeTerminal(finding.title) + location + disposition);
+          }
+        }
+        for (const item of change.legacyFindings) console.log("  Legacy " + safeTerminal(item.role) + " review " + safeTerminal(item.runId) + " finding " + safeTerminal(item.findingId) + ": " + safeTerminal(item.summary) + " (not dispositionable from legacy evidence)");
+      }
+      for (const decision of result.decisions) console.log("Available decision for " + safeTerminal(decision.unitId) + ": nexus operation decide " + safeTerminal(id) + " " + safeTerminal(decision.decisionId) + " <option-id> (" + safeTerminal(decision.options.map((option: any) => option.id).join(", ")) + ")");
+    }));
+
+  quality.command("disposition")
+    .argument("<operation-id>", "Operation id")
+    .argument("<change-id>", "Quality change id")
+    .argument("<review-run-id>", "Submitted review run id")
+    .argument("<finding-id>", "Finding id from that review")
+    .argument("<decision>", "UNRESOLVED | FIXED | ACCEPTED_WITH_RATIONALE | REJECTED_WITH_REASON")
+    .requiredOption("--reason <text>", "Evidence-backed operator reason")
+    .option("--replacement-review-run <id>", "Submitted same-role review of the fixed candidate (required for FIXED)")
+    .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
+    .description("Append an operator disposition to a finding without changing reviewer evidence")
+    .action(operationAction(async (id: string, changeId: string, reviewRunId: string, findingId: string, decision: string, options: any) => {
+      const allowed: QualityDisposition[] = ["UNRESOLVED", "FIXED", "ACCEPTED_WITH_RATIONALE", "REJECTED_WITH_REASON"];
+      const normalized = decision.toUpperCase() as QualityDisposition;
+      if (!allowed.includes(normalized)) throw new OperationSpecError("decision must be one of " + allowed.join(", "));
+      const config = buildConfig({ workspace: options.workspace });
+      if (config.readOnly || config.approvalMode === "read-only" || config.dryRun || !isWorkspaceTrusted(config.workspace)) {
+        throw new OperationSpecError("Recording a quality disposition requires a trusted writable workspace.");
+      }
+      if (!process.stdin.isTTY || !process.stderr.isTTY) throw new OperationSpecError("Confirm a quality disposition from an interactive terminal.");
+      const terminal = createInterface({ input: process.stdin, output: process.stderr });
+      try {
+        const expected = normalized === "ACCEPTED_WITH_RATIONALE" ? "accept" : "record";
+        const prompt = safeTerminal("Record " + normalized + " for finding " + findingId + " on change " + changeId + "? Type " + expected + " to confirm.");
+        if (await terminal.question(prompt + " ") !== expected) throw new OperationSpecError("Quality disposition was not confirmed.");
+      } finally {
+        terminal.close();
+      }
+      const store = new OperationStore(config.workspace);
+      const disposition = recordQualityFindingDisposition(
+        store, id, changeId, reviewRunId, findingId, normalized, userInfo().username,
+        options.reason, options.replacementReviewRun,
+      );
+      console.log(safeTerminal("Recorded " + disposition.decision + " for " + findingId + " as " + disposition.actor + "."));
+      const state = store.load(id);
+      const resume = (state.blocked?.decisions ?? []).find((decision) => decision.options.some((option) => option.action.kind === "resume_integration"));
+      if (resume) {
+        const option = resume.options.find((candidate) => candidate.action.kind === "resume_integration")!;
+        console.log("If updated evidence satisfies policy, resume only the frozen integration with: nexus operation decide " + safeTerminal(id) + " " + safeTerminal(resume.id) + " " + safeTerminal(option.id));
+      } else {
+        console.log("Inspect the updated evidence with: nexus operation quality status " + safeTerminal(id));
+      }
     }));
 
   op.command("budget")
@@ -548,23 +864,25 @@ export function registerOperationCommands(program: Command): void {
     .option("--max-total-tokens <n|none>", "New token cap for the operation's agent runs, or 'none' to remove it")
     .option("--max-total-active-minutes <n>", "New finite active-time cap for the operation (1–4320 minutes)")
     .option("--max-total-inference-submissions <n>", "New finite provider request cap across all operation units (1–10000)")
+    .option("--max-tool-invocations-per-unit <n>", "New objective-wide tool-dispatch cap for each unit (1–10000)")
     .option("--reset-inference-submission-history", "Explicitly start a new request-accounting epoch when older usage is unknown")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Operator command: change operation budgets (audited in its journal; applies to the next active interval)")
     .action(operationAction((id: string, options: any) => {
-      const changes: { maxTotalTokens?: number | undefined; maxTotalActiveMs?: number; maxInferenceCalls?: number; resetInferenceSubmissionHistory?: boolean } = {};
+      const changes: { maxTotalTokens?: number | undefined; maxTotalActiveMs?: number; maxInferenceCalls?: number; maxToolInvocationsPerUnit?: number; resetInferenceSubmissionHistory?: boolean } = {};
       if (options.maxTotalTokens !== undefined) changes.maxTotalTokens = parseTokenCap(String(options.maxTotalTokens));
       if (options.maxTotalActiveMinutes !== undefined) changes.maxTotalActiveMs = parseActiveMinutesCap(String(options.maxTotalActiveMinutes));
       if (options.maxTotalInferenceSubmissions !== undefined) changes.maxInferenceCalls = parseInferenceSubmissionCap(String(options.maxTotalInferenceSubmissions));
+      if (options.maxToolInvocationsPerUnit !== undefined) changes.maxToolInvocationsPerUnit = parseToolInvocationCap(String(options.maxToolInvocationsPerUnit));
       if (options.resetInferenceSubmissionHistory) changes.resetInferenceSubmissionHistory = true;
       if (!Object.keys(changes).length) throw new Error("Supply at least one budget cap.");
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const store = new OperationStore(workspace);
       const state = setOperationBudget(store, id, changes);
-      const usage = collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats);
+      const usage = collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace)));
       const tokenUsage = `${usage.totalTokens} tokens used (${usage.reportedTokens} reported, ${usage.estimatedTokens} estimated; ${usage.inferenceRequests} requests; ${usage.tokenAccountingComplete ? "complete" : "incomplete subtotal"})`;
       console.log(
-        `Operation ${safeTerminal(id)}: ${tokenUsage}; token cap ${state.policy.maxTotalTokens ?? "none"}; active-time cap ${Math.floor(state.policy.maxTotalActiveMs / 60_000)} minutes; inference submissions ${state.inferenceCalls}/${state.policy.maxInferenceCalls} (recorded in its journal); provider outcomes unknown ${state.inferenceOutcomeUnknowns}. ${state.status === "PAUSED" ? "It stays paused; run 'nexus operation resume' to continue." : ""}`.trim(),
+        `Operation ${safeTerminal(id)}: ${tokenUsage}; token cap ${state.policy.maxTotalTokens ?? "none"}; active-time cap ${Math.floor(state.policy.maxTotalActiveMs / 60_000)} minutes; inference submissions ${state.inferenceCalls}/${state.policy.maxInferenceCalls} (recorded in its journal); per-unit tool-dispatch cap ${state.policy.maxToolInvocationsPerUnit ?? "configured per agent"}; provider outcomes unknown ${state.inferenceOutcomeUnknowns}. ${state.status === "PAUSED" ? "It stays paused; run 'nexus operation resume' to continue." : ""}`.trim(),
       );
     }));
 
@@ -764,7 +1082,7 @@ export function registerOperationCommands(program: Command): void {
         }
         const view = buildOperationView(state, {
           events: Math.floor(eventLimit),
-          tokenUsage: collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats),
+          tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
         });
         console.log(renderOperationView(view));
         process.exitCode = state.status === "COMPLETE" ? 0 : state.status === "CANCELLED" ? 130 : 2;
@@ -779,7 +1097,7 @@ export function registerOperationCommands(program: Command): void {
           render: (state) =>
             renderOperationView(buildOperationView(state, {
               events: Math.floor(eventLimit),
-              tokenUsage: collectOperationUsage(state, (taskId) => store.manager.loadTaskState(taskId, workspace).tokenStats),
+              tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
             }), {
               width: process.stdout.columns ?? 0,
             }),

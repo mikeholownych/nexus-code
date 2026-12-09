@@ -2,10 +2,12 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { credentialStorageHome } from "../client.js";
 import { AccountIdentityError, createOperationAccountIdentity, isLegacyCredentialFingerprint, type OperationAccountIdentity } from "./account_identity.js";
-import type { DurableOperationState } from "./operation.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
+import type { DurableOperationState, QualityChangeRecord } from "./operation.js";
+import { CURRENT_OPERATION_SCHEMA_VERSION, hasFrozenQualityReviewContext, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
+import { qualityReviewerRoleName } from "./roles.js";
 import { writePrivateFile } from "./durable_file.js";
 import { CURRENT_STATE_SCHEMA_VERSION, DurableStateManager, type DurableTaskState, UnsupportedSchemaVersionError } from "./state.js";
 import { WorkspacePath } from "./workspace_path.js";
@@ -25,6 +27,92 @@ const LIFECYCLE: Record<DurableOperationState["status"], DurableTaskState["statu
   COMPLETE: "completed",
   CANCELLED: "interrupted",
 };
+
+export type QualityChangeEvidenceAppend = {
+  checkRuns?: QualityChangeRecord["checkRuns"];
+  reviewRuns?: QualityChangeRecord["reviewRuns"];
+  findingDispositions?: QualityChangeRecord["findingDispositions"];
+  deliveryAttempts?: QualityChangeRecord["deliveryAttempts"];
+};
+
+function qualityAppendIdentity(kind: keyof QualityChangeEvidenceAppend, value: unknown): string {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`Invalid ${kind} evidence item.`);
+  const record = value as Record<string, unknown>;
+  const id = kind === "findingDispositions" ? record.dispositionId
+    : kind === "deliveryAttempts" ? record.attemptId : record.runId;
+  if (typeof id !== "string" || !id) throw new Error(`Invalid ${kind} evidence identity.`);
+  return id;
+}
+
+function isPendingReviewSettlement(before: unknown, after: unknown): boolean {
+  if (!before || typeof before !== "object" || Array.isArray(before)
+      || !after || typeof after !== "object" || Array.isArray(after)) return false;
+  const prior = before as Record<string, unknown>;
+  const next = after as Record<string, unknown>;
+  if (prior.outcome !== "PENDING" || typeof next.outcome !== "string" || next.outcome === "PENDING") return false;
+  const immutableFields = ["runId", "role", "invocationId", "provider", "model", "promptSha256", "instructionsSha256", "bindingSha256", "startedAt"];
+  const pendingFields = [...immutableFields, "outcome"];
+  const allowedFields = new Set([...pendingFields, "completedAt", "report", "reportSha256", "legacy", "failureReason"]);
+  if (Object.keys(prior).length !== pendingFields.length || pendingFields.some((field) => !(field in prior))
+      || Object.keys(next).some((field) => !allowedFields.has(field))) return false;
+  if (immutableFields.some((field) => !isDeepStrictEqual(prior[field], next[field]))) return false;
+  return !("completedAt" in prior) && !("report" in prior) && !("reportSha256" in prior)
+    && !("legacy" in prior) && !("failureReason" in prior);
+}
+
+function isPendingQualityCheckSettlement(before: unknown, after: unknown): boolean {
+  if (!before || typeof before !== "object" || Array.isArray(before)
+      || !after || typeof after !== "object" || Array.isArray(after)) return false;
+  const prior = before as Record<string, unknown>;
+  const next = after as Record<string, unknown>;
+  if (prior.outcome !== "PENDING" || typeof next.outcome !== "string" || next.outcome === "PENDING") return false;
+  const immutableFields = ["runId", "checkId", "required", "applicability", "applicabilityReason", "command", "workingDirectory", "configurationSha256", "tool", "toolVersion", "startedAt"];
+  const pendingFields = immutableFields.filter((field) => field in prior).concat("outcome");
+  const allowedFields = new Set([...pendingFields, "completedAt", "exitCode", "outputSha256", "failureReason"]);
+  if (Object.keys(prior).length !== pendingFields.length || pendingFields.some((field) => !(field in prior))
+      || Object.keys(next).some((field) => !allowedFields.has(field))) return false;
+  if (immutableFields.some((field) => !isDeepStrictEqual(prior[field], next[field]))) return false;
+  return !("completedAt" in prior) && !("exitCode" in prior) && !("outputSha256" in prior) && !("failureReason" in prior);
+}
+
+function isAppendOnlyValue(key: typeof QUALITY_EVIDENCE_COLLECTIONS[number], before: unknown, after: unknown): boolean {
+  return isDeepStrictEqual(before, after)
+    || (key === "checkRuns" && isPendingQualityCheckSettlement(before, after))
+    || (key === "reviewRuns" && isPendingReviewSettlement(before, after));
+}
+
+const QUALITY_EVIDENCE_COLLECTIONS = ["checkRuns", "reviewRuns", "findingDispositions", "deliveryAttempts"] as const;
+
+/**
+ * Quality evidence is append-only within an operation snapshot. This is an
+ * accidental-rewrite guard, not tamper evidence: callers that can replace the
+ * entire state file remain outside the store's trust boundary.
+ */
+function assertQualityEvidenceAppendOnly(existing: DurableOperationState, next: DurableOperationState): void {
+  if (existing.git?.verificationChecks !== undefined
+      && !isDeepStrictEqual(existing.git.verificationChecks, next.git?.verificationChecks)) {
+    throw new Error("An operation's accepted verification checks cannot be changed or removed.");
+  }
+  if (existing.git?.verificationPolicyAdoption !== undefined
+      && !isDeepStrictEqual(existing.git.verificationPolicyAdoption, next.git?.verificationPolicyAdoption)) {
+    throw new Error("An operation's verifier policy adoption record cannot be changed or removed.");
+  }
+  const nextById = new Map(next.qualityChanges.map((change) => [change.binding.changeId, change]));
+  for (const prior of existing.qualityChanges) {
+    const current = nextById.get(prior.binding.changeId);
+    if (!current) throw new Error(`Quality change '${prior.binding.changeId}' cannot be removed from an operation.`);
+    if (!isDeepStrictEqual(current.binding, prior.binding) || current.formatVersion !== prior.formatVersion) {
+      throw new Error(`Quality change '${prior.binding.changeId}' binding cannot be rewritten.`);
+    }
+    for (const key of QUALITY_EVIDENCE_COLLECTIONS) {
+      const before = prior[key] as unknown[];
+      const after = current[key] as unknown[];
+      if (after.length < before.length || before.some((item, index) => !isAppendOnlyValue(key, item, after[index]))) {
+        throw new Error(`Quality change '${prior.binding.changeId}' ${key} must be append-only.`);
+      }
+    }
+  }
+}
 
 /** Operations are durable tasks: the same atomic, workspace-bound task store that turn recovery uses. */
 export class OperationStore {
@@ -52,7 +140,7 @@ export class OperationStore {
     return this.manager.hasTaskState(id);
   }
 
-  save(op: DurableOperationState): void {
+  save(op: DurableOperationState, objective?: NonNullable<DurableTaskState["objective"]>): void {
     this.preflightFutureVersion(op.id);
     validateOperationState(op);
     op = migrateLegacyAccountIdentities(op, createOperationAccountIdentity(this.accountIdentityHome));
@@ -61,6 +149,11 @@ export class OperationStore {
     // a later build can read, which is exactly what the load gate refuses to do.
     const onDisk = existing?.operation?.schemaVersion;
     if (typeof onDisk === "number" && onDisk > CURRENT_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(onDisk);
+    if (existing?.operation) {
+      // Compare current schema shapes so an additive migration does not look
+      // like evidence removal or rewriting.
+      assertQualityEvidenceAppendOnly(migrateOperationState(existing.operation), op);
+    }
     // A v1.0.0 operation document is upgraded by this write. Keep the record this build cannot re-create, once,
     // before the first v2 write, so an operator can diff or restore it. The envelope's own migration backup is a
     // different file and a different concern.
@@ -82,13 +175,102 @@ export class OperationStore {
       milestones: existing?.milestones ?? [],
       // Goals keep their immutable objective and requirement ledger in this same durable task record.
       // Operation transitions must not erase it when the operation snapshot is rewritten.
-      objective: existing?.objective ?? null,
+      objective: objective ?? existing?.objective ?? null,
       validationReceipts: [],
       messages: [],
       currentOperation: null,
       operation: op,
     };
     this.manager.saveTaskState(state, [this.workspace]);
+  }
+
+  /**
+   * Create one per-change quality record under the operation lock. Repeating the same write is safe; reusing a
+   * change ID for different evidence fails closed. The operation file remains a snapshot, not a tamper-evident log.
+   */
+  createQualityChange(operationId: string, record: QualityChangeRecord): QualityChangeRecord {
+    if (!hasFrozenQualityReviewContext(record.binding)) {
+      throw new Error(`Quality change '${record.binding.changeId}' requires a complete frozen repository review context.`);
+    }
+    const release = this.acquire(operationId);
+    try {
+      const operation = this.load(operationId);
+      const existing = operation.qualityChanges.find((candidate) => candidate.binding.changeId === record.binding.changeId);
+      if (existing) {
+        if (!isDeepStrictEqual(existing, record)) throw new Error(`Quality change '${record.binding.changeId}' already exists with different evidence.`);
+        return existing;
+      }
+      const sourceUnit = operation.units.find((unit) => unit.id === record.binding.sourceUnitId);
+      const criteriaMatchSource = Boolean(sourceUnit
+        && qualityReviewerRoleName(sourceUnit.role) === undefined
+        && sourceUnit.acceptanceCriteria?.length
+        && sourceUnit.acceptanceCriteria.length === record.binding.acceptanceCriteria?.length
+        && sourceUnit.acceptanceCriteria.every((criterion, index) => criterion === record.binding.acceptanceCriteria?.[index]));
+      if (!criteriaMatchSource) {
+        throw new Error(`Quality change '${record.binding.changeId}' acceptance criteria must match the declared criteria on its non-review source unit.`);
+      }
+      operation.qualityChanges.push(record);
+      this.save(operation);
+      const persisted = this.load(operationId).qualityChanges.find((candidate) => candidate.binding.changeId === record.binding.changeId);
+      if (!persisted || !isDeepStrictEqual(persisted, record)) throw new Error(`Quality change '${record.binding.changeId}' did not persist exactly.`);
+      return persisted;
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Append evidence without allowing an existing item or binding to be rewritten. Exact retries are idempotent,
+   * while an identity collision with different content is rejected. The operation lock coordinates this API with
+   * execution paths that hold the same lock; direct callers of `save()` and external edits remain outside this
+   * guarantee, and the underlying operation file is still a rewriteable snapshot.
+   */
+  appendQualityChangeEvidence(operationId: string, changeId: string, additions: QualityChangeEvidenceAppend): QualityChangeRecord {
+    const release = this.acquire(operationId);
+    try {
+      const operation = this.load(operationId);
+      const change = operation.qualityChanges.find((candidate) => candidate.binding.changeId === changeId);
+      if (!change) throw new Error(`Quality change '${changeId}' does not exist.`);
+      const keys = ["checkRuns", "reviewRuns", "findingDispositions", "deliveryAttempts"] as const;
+      if (!keys.some((key) => (additions[key]?.length ?? 0) > 0)) throw new Error("At least one quality evidence item is required.");
+
+      let changed = false;
+      for (const key of keys) {
+        const current = change[key] as unknown[];
+        for (const item of additions[key] ?? []) {
+          const id = qualityAppendIdentity(key, item);
+          const sameKind = current.find((candidate) => qualityAppendIdentity(key, candidate) === id);
+          const otherRun = key === "checkRuns"
+            ? change.reviewRuns.find((candidate) => candidate.runId === id)
+            : key === "reviewRuns" ? change.checkRuns.find((candidate) => candidate.runId === id) : undefined;
+          const existing = sameKind ?? otherRun;
+          if (existing) {
+            if (!isDeepStrictEqual(existing, item)) {
+              if (!(key === "reviewRuns" && isPendingReviewSettlement(existing, item))
+                  && !(key === "checkRuns" && isPendingQualityCheckSettlement(existing, item))) {
+                throw new Error(`Quality evidence identity '${id}' already exists with different content.`);
+              }
+              const index = current.indexOf(existing);
+              current[index] = item;
+              changed = true;
+            }
+            continue;
+          }
+          current.push(item);
+          changed = true;
+        }
+      }
+      if (!changed) return change;
+      this.save(operation);
+      const persisted = this.load(operationId).qualityChanges.find((candidate) => candidate.binding.changeId === changeId);
+      if (!persisted || keys.some((key) => (additions[key] ?? []).some((item) => {
+        const id = qualityAppendIdentity(key, item);
+        return !(persisted[key] as unknown[]).some((candidate) => qualityAppendIdentity(key, candidate) === id && isDeepStrictEqual(candidate, item));
+      }))) throw new Error(`Quality evidence append for '${changeId}' did not persist exactly.`);
+      return persisted;
+    } finally {
+      release();
+    }
   }
 
   load(id: string): DurableOperationState {

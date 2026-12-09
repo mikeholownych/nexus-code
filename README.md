@@ -1,30 +1,47 @@
-# Nexus Code
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/nexus-logo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/nexus-logo-light.svg" />
+    <img alt="Nexus Code" src="docs/assets/nexus-logo-light.svg" width="360" height="72" />
+  </picture>
 
-[![GitHub Release](https://img.shields.io/github/v/release/mikeholownych/nexus-code?include_prereleases&style=flat-square&color=blue)](https://github.com/mikeholownych/nexus-code/releases)
-[![CI Status](https://img.shields.io/github/actions/workflow/status/mikeholownych/nexus-code/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/mikeholownych/nexus-code/actions)
-[![License](https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-yellow.svg?style=flat-square)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20x86__64-orange?style=flat-square)](docs/DEVELOPMENT.md#release-package)
-[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A522-brightgreen?style=flat-square)](https://nodejs.org/)
-[![Rust](https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-red?style=flat-square)](https://www.rust-lang.org/)
+  <p><strong>Open-source local AI coding agent &amp; CLI built to make agentic engineering recoverable, isolated, and verifiable before merge.</strong></p>
 
-**Nexus Code exists to make AI-assisted coding work recoverable, isolated, and verifiable before merge.** Supported long-running jobs persist progress and allow bounded recovery after a crash. Agents can work in separate Git worktrees. Before `nexus worktree merge`, Nexus requires a passing verification record bound to the exact Git tree; verification receipts carry a SHA-256 digest. Skipping the merge gate requires an explicit waiver with a recorded reason.
+  <p>
+    <a href="https://github.com/mikeholownych/nexus-code/releases"><img src="https://img.shields.io/github/v/release/mikeholownych/nexus-code?include_prereleases&style=flat-square&color=blue" alt="GitHub Release" /></a>
+    <a href="https://www.npmjs.com/package/@nexus-code-ai/nexus-code"><img src="https://img.shields.io/npm/v/@nexus-code-ai/nexus-code?style=flat-square&color=cb3837" alt="npm" /></a>
+    <a href="https://github.com/mikeholownych/nexus-code/actions"><img src="https://img.shields.io/github/actions/workflow/status/mikeholownych/nexus-code/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
+    <a href="https://github.com/mikeholownych/nexus-code/discussions"><img src="https://img.shields.io/github/discussions/mikeholownych/nexus-code?style=flat-square&color=8957e5&label=Discussions" alt="GitHub Discussions" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-yellow.svg?style=flat-square" alt="License" /></a>
+    <a href="docs/DEVELOPMENT.md#release-package"><img src="https://img.shields.io/badge/Platform-Linux%20x86__64-orange?style=flat-square" alt="Platform" /></a>
+    <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%E2%89%A522-brightgreen?style=flat-square" alt="Node.js" /></a>
+    <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024%20%7C%201.85%2B-red?style=flat-square" alt="Rust" /></a>
+  </p>
 
-> **Status:** the latest stable release is [v1.3.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.1). Exact-artifact T4 fault injection passed; held-out T2/T3 and external E5 provider checks remain deferred and unqualified. This single-maintainer release has no independent human review and does not claim G6 completion or frontier-grade performance. See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for evidence and known limits.
->
----
+  <p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a></p>
+</div>
 
-## Table of Contents
+Powered by a native Rust Ratatui terminal UI, sandboxed Rust workspace tools, Git worktree isolation, and universal LLM support (Ollama, vLLM, llama.cpp, LM Studio, Anthropic Claude, OpenAI, Gemini, Bedrock, and MCP).
+
+![Nexus Code Ratatui TUI showing live inline diff review and turn steering](docs/reviews/evidence/tui_diff/screens/01-first-edit-wide-active.png)
+
+> **Release status:** the latest stable release is [v1.3.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.1). See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for qualification evidence, deferred checks, and known limits.
+
+<details>
+<summary><strong>Table of Contents</strong></summary>
 
 - [Why Nexus Code?](#why-nexus-code)
-- [Architecture Overview](#architecture-overview)
+  - [Durability & Verification Guarantees](#durability--verification-guarantees)
 - [Quick Start](#quick-start)
   - [Installation](#1-installation)
   - [Inference Setup](#2-inference-setup)
   - [First Run](#3-first-run)
+- [Architecture Overview](#architecture-overview)
 - [Execution Modes & Workflows](#execution-modes--workflows)
   - [Interactive TUI](#interactive-terminal-ui)
   - [Command-Line REPL](#command-line-repl)
   - [Autonomous Non-Interactive Run](#autonomous-task-execution)
+  - [Use in CI (GitHub Action)](#use-in-ci-github-action)
 - [Core Capabilities](#core-capabilities)
   - [Security & Sandboxing](#defense-in-depth-sandboxing)
   - [Git Worktree Isolation](#git-worktree-isolation)
@@ -38,6 +55,8 @@
 - [Contributing & Community](#contributing--community)
 - [License](#license)
 
+</details>
+
 ---
 
 ## Why Nexus Code?
@@ -48,36 +67,14 @@ Nexus makes three commitments for supported workflows:
 - **Isolated changes:** Pass `--worktree` (ephemeral) or `--worktree-branch <name>` (named, kept) to put agent edits in a separate Git worktree instead of the active checkout. Worktree isolation is opt-in for interactive runs. See [Git worktree isolation](docs/WORKTREES.md).
 - **Verified merges:** Verification is tied to the exact Git tree being merged, and verification receipts carry a SHA-256 digest. `nexus worktree merge` requires a passing record for that state; bypassing it requires `--no-verify-receipt --reason` and records the operator's reason. See [verification and merge behavior](docs/WORKTREES.md).
 
----
+### Durability & Verification Guarantees
 
-## Architecture Overview
-
-Nexus Code uses a hybrid, decoupled architecture:
-1. **Front-End & Terminal Experience (`core/src/bin/nexus_tui`):** Rust binary using Ratatui and crossterm for diff rendering, event handling, and terminal management.
-2. **Agent Brain & Sidecar (`cli/`):** TypeScript-driven execution loop handling turn dispatch, LLM conversation state, tool calling, Model Context Protocol (MCP), and context compaction.
-3. **Workspace Tools Engine (`core/src/` / `harness-core`):** Rust tools implementing file operations, unified diff generation, symbol parsing, and command execution.
-
-```mermaid
-graph TD
-    User([Developer / Terminal]) <-->|Keystrokes / ANSI Output| TUI[nexus-tui\nRatatui / Rust]
-    TUI <-->|NDJSON over stdio| Sidecar[Agent Sidecar\nTypeScript / Node.js 22+]
-    
-    subgraph Agent Runtime
-        Sidecar --> Context[Context Budgeting & Compaction]
-        Sidecar --> Approval[Approval Policy & Egress Guard]
-        Sidecar --> Models[Local & Cloud LLMs\nvLLM / Ollama / Anthropic / OpenAI]
-        Sidecar --> MCP[Model Context Protocol Hub]
-    end
-
-    Sidecar <-->|CLI / NDJSON| CoreTools[harness-core\nRust Native Engine]
-
-    subgraph Workspace ["Workspace (opt-in sandbox / worktree)"]
-        CoreTools --> Disk[(Project Workspace)]
-        CoreTools -.->|--sandbox| Sandbox[Linux bwrap / Docker]
-        Sandbox -.-> Disk
-        Worktrees[Optional git worktree\n.nexus/worktrees/branch] -.-> Disk
-    end
-```
+| Failure / Risk Class | Nexus Code Guarantee | Evidence / Reference |
+|---|---|---|
+| Mid-operation / mid-stream `SIGKILL` | Durable state recovery with zero silent side-effect replay; uncertain in-flight actions reconcile before resuming | [`docs/RUNNER.md`](docs/RUNNER.md) |
+| Unverified merge attempt | Blocked unless a passing SHA-256 tree-bound verification receipt matches the exact Git tree (`nexus worktree merge`) | [`docs/WORKTREES.md`](docs/WORKTREES.md) |
+| Fault-injection suite (T4) | 45/45 exact-artifact pass (9 fault classes × 5 runs), 0 false `VERIFIED` claims | [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) |
+| Untrusted command / egress | Opt-in `bwrap` / Docker sandbox (no network by default) + files-only worker + `--read-only` egress & mutation denial | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 
 ---
 
@@ -88,10 +85,17 @@ graph TD
 On Linux x86-64 (glibc 2.35+ and Node.js 22+):
 
 ```sh
+# Recommended: signed release installer (bundles native Rust TUI + workspace engine)
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
-The installer verifies SHA-256 checksums, installs the client package into `~/.local/lib/nexus`, and creates a symlink at `~/.local/bin/nexus`. Ensure `~/.local/bin` is in your `PATH`:
+Or install the CLI package from npm:
+
+```sh
+npm install -g @nexus-code-ai/nexus-code
+```
+
+The release installer verifies SHA-256 checksums, installs the package into `~/.local/lib/nexus`, and creates a symlink at `~/.local/bin/nexus`. Ensure `~/.local/bin` is in your `PATH`:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -140,6 +144,37 @@ nexus
 
 ---
 
+## Architecture Overview
+
+Nexus Code uses a hybrid, decoupled architecture:
+1. **Front-End & Terminal Experience (`core/src/bin/nexus_tui`):** Rust binary using Ratatui and crossterm for diff rendering, event handling, and terminal management.
+2. **Agent Brain & Sidecar (`cli/`):** TypeScript-driven execution loop handling turn dispatch, LLM conversation state, tool calling, Model Context Protocol (MCP), and context compaction.
+3. **Workspace Tools Engine (`core/src/` / `harness-core`):** Rust tools implementing file operations, unified diff generation, symbol parsing, and command execution.
+
+```mermaid
+graph TD
+    User([Developer / Terminal]) <-->|Keystrokes / ANSI Output| TUI[nexus-tui\nRatatui / Rust]
+    TUI <-->|NDJSON over stdio| Sidecar[Agent Sidecar\nTypeScript / Node.js 22+]
+
+    subgraph Agent Runtime
+        Sidecar --> Context[Context Budgeting & Compaction]
+        Sidecar --> Approval[Approval Policy & Egress Guard]
+        Sidecar --> Models[Local & Cloud LLMs\nvLLM / Ollama / Anthropic / OpenAI]
+        Sidecar --> MCP[Model Context Protocol Hub]
+    end
+
+    Sidecar <-->|CLI / NDJSON| CoreTools[harness-core\nRust Native Engine]
+
+    subgraph Workspace ["Workspace (opt-in sandbox / worktree)"]
+        CoreTools --> Disk[(Project Workspace)]
+        CoreTools -.->|--sandbox| Sandbox[Linux bwrap / Docker]
+        Sandbox -.-> Disk
+        Worktrees[Optional git worktree\n.nexus/worktrees/branch] -.-> Disk
+    end
+```
+
+---
+
 ## Execution Modes & Workflows
 
 ### Interactive Terminal UI
@@ -166,9 +201,21 @@ nexus run "Add unit tests for the token bucket rate limiter in src/rate_limiter.
 ```
 Approval prompts still apply unless you choose `--mode auto` or `--yes`; see the [User Manual](docs/USER_MANUAL.md). Add `--worktree-branch <name>` to run inside a named worktree that is kept after the run.
 
-For CI, the [`action/`](action/action.yml) wrapper runs a task and fails the job unless it completed and verified, and
-[`examples/`](examples/README.md) has runnable examples (verified completion, worktree, an operation with `git.isolate`,
-a pull-request workflow). `nexus run --output stream-json` streams events instead ([schema](docs/STREAM_JSON.md)).
+### Use in CI (GitHub Action)
+Run a verified Nexus task directly in GitHub Actions using [`action/action.yml`](action/action.yml) — the job fails unless the task completes and passes your `authoritative-verifier`:
+
+```yaml
+- uses: mikeholownych/nexus-code/action@v1.3.1
+  with:
+    prompt: Fix the failing tests without changing the tests.
+    authoritative-verifier: npm test
+    provider: openrouter
+    model: anthropic/claude-haiku-4.5
+  env:
+    OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+```
+
+See [`examples/`](examples/README.md) for runnable workflows (verified completion, worktrees, isolated operations, hooks, library embedding, sandbox profiles, session attach, supervised runner, and full PR workflow). For machine-readable event streaming, use `nexus run --output stream-json` ([schema](docs/STREAM_JSON.md)).
 
 ---
 
@@ -307,3 +354,13 @@ Contributions are welcome:
 Nexus Code is dual-licensed open-source software:
 - The TypeScript agent, CLI, and sidecar (`cli/`) and root repository files are licensed under the **[MIT License](LICENSE)**.
 - The Rust workspace tools and native terminal UI (`core/`) are licensed under the **[Apache-2.0 License](https://www.apache.org/licenses/LICENSE-2.0)** (see `core/Cargo.toml`).
+
+## Star History
+
+<a href="https://www.star-history.com/?repos=mikeholownych%2Fnexus-code&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=mikeholownych/nexus-code&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=mikeholownych/nexus-code&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=mikeholownych/nexus-code&type=date&legend=top-left" />
+ </picture>
+</a>

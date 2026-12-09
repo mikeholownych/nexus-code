@@ -1,0 +1,58 @@
+{
+  "source": "/tmp/nexus-v132-attempt16.3OGYyn/state/tasks/v132-05-qual-20261208-attempt16.json",
+  "rawOperationJsonSha256": "2f5061e0261e67b029d3ae1433e072b638f80ee846e607e15458a63bb7d191f5",
+  "doctorPreflightJsonSha256": "ea57830b67b75861f0b5f79a96b5cd341f2bf4b804cef26d20b47453a17313ad",
+  "doctorSummary": {
+    "pass": 20,
+    "warn": 4,
+    "fail": 0,
+    "skip": 14
+  },
+  "candidateSha": "a3210ff7f599edcef64d12a29987f0dc9e578cac",
+  "candidateTree": "7a9541e645489c452d9226f1b50b6e282588740b",
+  "id": "v132-05-qual-20261208-attempt16",
+  "schemaVersion": 25,
+  "phase1PausePolicyReadback": {
+    "status": "PAUSED",
+    "inferenceCalls": 1,
+    "tokenReservations": 14971,
+    "pendingInferenceCalls": [],
+    "inferenceOutcomeUnknowns": 0,
+    "policy": {
+      "maxInferenceCalls": 1,
+      "maxTotalTokens": 1800000,
+      "maxTotalActiveMs": 1800000,
+      "maxToolInvocationsPerUnit": 25,
+      "maxRunsPerUnit": 25,
+      "maxStallsPerFingerprint": 3,
+      "maxWaitMs": 43200000,
+      "minWaitMs": 1000,
+      "unknownResumeBudget": 2
+    }
+  },
+  "finalState": {
+    "status": "BLOCKED",
+    "createdAt": "2026-12-08T00:34:01.295Z",
+    "updatedAt": "2026-12-08T01:03:43.477Z",
+    "activeElapsedMs": 1686999,
+    "inferenceCalls": 43,
+    "tokenReservations": 1333818,
+    "pendingInferenceCalls": [],
+    "inferenceOutcomeUnknowns": 0,
+    "integrations": 0,
+    "qualityChanges": 0,
+    "unitStatus": "BLOCKED",
+    "unitBlockedReason": "tool invocation budget exhausted (45/45): tool invocation budget exhausted (45/25 -> raised to 45/45 dispatcher admissions)",
+    "policy": {
+      "maxInferenceCalls": 60,
+      "maxTotalTokens": 1800000,
+      "maxTotalActiveMs": 1800000,
+      "maxToolInvocationsPerUnit": 45,
+      "maxRunsPerUnit": 25,
+      "maxStallsPerFingerprint": 3,
+      "maxWaitMs": 43200000,
+      "minWaitMs": 1000,
+      "unknownResumeBudget": 2
+    }
+  }
+}

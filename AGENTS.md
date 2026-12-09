@@ -1,6 +1,6 @@
 # nexus-code agent guide
 
-TypeScript CLI (`cli/`), Rust core (`core/`), eval harness (`eval/`). Current plans: `docs/v1.2.1/PLAN.md`, then `docs/v1.3.0/PLAN.md`. Per-release records live in `docs/releases/` and `docs/evidence/`.
+TypeScript CLI (`cli/`), Rust core (`core/`), eval harness (`eval/`). Current plan: `docs/v1.3.2/PLAN.md`. Per-release records live in `docs/releases/` and `docs/evidence/`.
 
 ## Build and test
 - Build: `make build` (core, then `tsc` in `cli/`). Everything: `make test`; the CI-equivalent run: `make test-ci`. Lint the core with `cargo clippy`; `cli/` has no lint script, `npm --prefix cli run build` type-checks it.
@@ -20,9 +20,9 @@ TypeScript CLI (`cli/`), Rust core (`core/`), eval harness (`eval/`). Current pl
 - Push, tag and publish only on an explicit owner instruction; release authority is the owner's.
 
 ## Release branches (from v1.3.0)
-- All development work lands on the release branch, `release/v<major>.<minor>.<patch>` (now `release/v1.3.0`). Branch each slice from `origin/release/v1.3.0` and open its PR against that branch.
+- All development work lands on the release branch, `release/v<major>.<minor>.<patch>` (now `release/v1.3.2`). Branch each slice from `origin/release/v1.3.2` and open its PR against that branch.
 - Nothing is merged into `main` until the release is ready to be tagged. `main` then receives the release branch through one merge-commit PR, because `release.yml` requires the tagged commit to be an ancestor of `main`.
-- When a PR targets `main` by mistake: retarget it (`gh pr edit <n> --base release/v1.3.0`), do not merge it.
+- When a PR targets `main` by mistake: retarget it (`gh pr edit <n> --base release/v1.3.2`), do not merge it.
 - When a slice needs newer release-branch content: merge the release branch into it. Never rebase or force-push a pushed branch.
 - The merge rules below apply to the release branch as they did to `main`: the same three required checks, one PR at a time per subsystem, then the CI run on the release branch.
 

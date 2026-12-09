@@ -4,7 +4,7 @@
  * outcome is the job's own, a unit's `outcome` is copied from the operation, and `unattended` is always true.
  * Schema: docs/protocol/job-receipt-v<N>.schema.json (cli/scripts/gen_job_receipt_schema.mjs).
  */
-import type { DurableOperationState, EscalationDecision, OperationOrigin, WorkUnit } from "./operation.js";
+import type { DurableOperationState, EscalationDecision, OperationOrigin, QualityCheckRun, WorkUnit } from "./operation.js";
 import type { JobBudgets, JobPolicy, JobRecord, TerminalJobState } from "./runner_store.js";
 import { unattendedApprovalMode } from "./unattended.js";
 
@@ -119,10 +119,25 @@ function unitReason(unit: WorkUnit): string | null {
 }
 
 /** The operator verifier's recorded run, newest unit last; NOT_RUN when no unit recorded one (never started: a read-only run, or one that ended first). */
-function verifierState(operation: DurableOperationState | undefined): { status: string; detail?: string } {
+function verifierState(operation: DurableOperationState | undefined, command?: string): { status: string; detail?: string } {
   const recorded = (operation?.units ?? []).flatMap((unit) => [unit.failedRun?.verification, unit.result?.verification]).filter((v) => v !== undefined);
   const last = recorded[recorded.length - 1];
   if (last) return { status: last.status };
+  const candidateRuns = operation?.qualityChanges.flatMap((change) => change.checkRuns)
+    .filter((run) => run.checkId === "nexus-operator-verifier" && run.command === command);
+  let candidateRun: QualityCheckRun | undefined;
+  for (const run of candidateRuns ?? []) {
+    if (!candidateRun || Date.parse(run.startedAt) >= Date.parse(candidateRun.startedAt)) candidateRun = run;
+  }
+  if (candidateRun) {
+    if (candidateRun.outcome === "PENDING" || candidateRun.outcome === "UNKNOWN") {
+      return { status: "UNKNOWN", detail: "the candidate-bound verifier result is unknown; Nexus will not replay that check" };
+    }
+    if (candidateRun.outcome === "PASSED" || candidateRun.outcome === "FAILED" || candidateRun.outcome === "TIMED_OUT") {
+      return { status: candidateRun.outcome };
+    }
+    return { status: candidateRun.outcome, detail: candidateRun.failureReason };
+  }
   // A blocked unit whose turn ended after the verifier ran says how (the run is recorded only when it established a result).
   for (const unit of operation?.units ?? []) {
     const code = unitReason(unit);
@@ -139,6 +154,9 @@ function summarize(job: JobRecord, operation: DurableOperationState | undefined,
   const branch = operation?.git?.integrationBranch;
   if (end.outcome === "COMPLETE") return `COMPLETE: ${operation?.units.length ?? 0} unit(s) finished${branch ? `; results are on ${branch}` : ""}; nothing was merged into your branch.`;
   const blocked = operation?.units.find((unit) => unit.status === "BLOCKED" && unit.blocked);
+  if (end.outcome === "BLOCKED" && blocked && reason === "VERIFIER_FAILED" && job.verifier) {
+    return `BLOCKED: unit '${blocked.id}' VERIFIER_FAILED: operator verifier '${job.verifier.slice(0, 80)}' failed on the frozen candidate; nothing was merged.`.slice(0, 600);
+  }
   if (end.outcome === "BLOCKED" && blocked) return `BLOCKED: unit '${blocked.id}' ${blocked.blocked!.reason}; nothing was merged.`.slice(0, 600);
   return `${end.outcome}: ${end.detail ?? reason ?? "the job ended without a result"}; nothing was merged.`.slice(0, 600);
 }
@@ -146,7 +164,7 @@ function summarize(job: JobRecord, operation: DurableOperationState | undefined,
 /** A job that did not complete says when its operator verifier did not run or did not pass. */
 function withVerifierNote(summary: string, job: JobRecord, operation: DurableOperationState | undefined, end: JobEnd): string {
   if (job.verifier === null || end.outcome === "COMPLETE") return summary;
-  const state = verifierState(operation);
+  const state = verifierState(operation, job.verifier);
   if (state.status === "PASSED" && !state.detail) return summary;
   if (state.status === "PASSED") return `${summary} Verifier passed without establishing the change: ${job.verifier.slice(0, 80)}.`.slice(0, 700);
   const note = state.status === "NOT_RUN" ? ` Verifier not run: ${job.verifier.slice(0, 80)}.` : ` Verifier ${state.status.toLowerCase().replace(/_/g, " ")}: ${job.verifier.slice(0, 80)}.`;
@@ -155,7 +173,8 @@ function withVerifierNote(summary: string, job: JobRecord, operation: DurableOpe
 
 export function buildJobReceipt(job: JobRecord, operation: DurableOperationState | undefined, end: JobEnd): JobReceipt {
   const units = operation?.units ?? [];
-  const reason = end.reason ?? units.map(unitReason).find((r) => r !== null) ?? null;
+  const verifier = job.verifier === null ? undefined : verifierState(operation, job.verifier);
+  const reason = end.reason ?? (verifier?.status === "FAILED" ? "VERIFIER_FAILED" : undefined) ?? units.map(unitReason).find((r) => r !== null) ?? null;
   const decisions = new Map<string, EscalationDecision>();
   for (const decision of [...(operation?.blocked?.decisions ?? []), ...units.flatMap((unit) => (unit.status === "BLOCKED" && unit.blocked ? [unit.blocked.decision] : []))]) {
     if (!decisions.has(decision.id)) decisions.set(decision.id, decision);
@@ -174,7 +193,7 @@ export function buildJobReceipt(job: JobRecord, operation: DurableOperationState
     integration_branch: operation?.git?.integrationBranch ?? null,
     policy: job.policy,
     approval_mode: unattendedApprovalMode(job.policy),
-    verifier: job.verifier === null ? null : { command: job.verifier, source: "operator", ...verifierState(operation) },
+    verifier: job.verifier === null ? null : { command: job.verifier, source: "operator", ...verifier },
     budgets: { ...job.budgets },
     created_at: job.createdAt,
     started_at: job.attempts[0]?.startedAt ?? null,

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AutonomousAgent } from "../src/agent.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { DEFAULT_CONTINUATION } from "../src/types.js";
 import { startGateway, Reply } from "./helpers/fixtures.js";
 import { groupsTriggeredBy } from "../src/core/tool_groups.js";
@@ -34,6 +35,8 @@ test("the operator's request turns groups on", () => {
 
 test("enable_tools and a direct call to a hidden tool both offer its group from the next step", { timeout: 60_000 }, async () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-groups-"));
+  // LSP tools are only advertised/enabled in trusted workspaces (F-08 posture alignment).
+  setWorkspaceTrusted(repo, true);
   const steps: Reply[] = [
     { kind: "tools", calls: [{ name: "enable_tools", args: { groups: ["lsp"] } }] },
     { kind: "tools", calls: [{ name: "cst_symbols", args: { path: "." } }] },

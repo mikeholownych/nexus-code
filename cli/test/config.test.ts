@@ -6,6 +6,7 @@ import os from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildConfig, autoDetectModel, configuredOperationPolicy, mergeOperationPolicy, readBoundedOperatorConfig } from "../src/config.js";
+import { MAX_TOOL_INVOCATIONS } from "../src/types.js";
 import { startGateway } from "./helpers/fixtures.js";
 
 function runOperatorConfig(home: string, workspace: string, extraEnv: Record<string, string> = {}, field = "operationPolicy") {
@@ -225,12 +226,18 @@ describe("config", () => {
       NEXUS_OPERATION_UNKNOWN_RESUME_BUDGET: "0",
       NEXUS_OPERATION_MAX_RUNS_PER_UNIT: "8",
       NEXUS_OPERATION_MIN_WAIT_MS: "250",
+      NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS: "1800000",
+      NEXUS_OPERATION_MAX_INFERENCE_CALLS: "7",
+      NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT: "63",
     };
     assert.deepEqual(configuredOperationPolicy((key) => settings[key]), {
       maxWaitMs: 3_600_000,
       unknownResumeBudget: 0,
       maxRunsPerUnit: 8,
       minWaitMs: 250,
+      maxTotalActiveMs: 1_800_000,
+      maxInferenceCalls: 7,
+      maxToolInvocationsPerUnit: 63,
     });
   });
 
@@ -243,25 +250,36 @@ describe("config", () => {
       fs.writeFileSync(path.join(configDir, "config.env"), [
         "NEXUS_OPERATION_MAX_RUNS_PER_UNIT=9",
         "NEXUS_OPERATION_UNKNOWN_RESUME_BUDGET=3",
+        "NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS=3000000",
+        "NEXUS_OPERATION_MAX_INFERENCE_CALLS=7",
+        "NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT=8",
         "",
       ].join("\n"));
       fs.writeFileSync(path.join(configDir, "config.json"), JSON.stringify({
         version: 1,
-        operationPolicy: { maxWaitMs: 60_000, maxRunsPerUnit: 4, minWaitMs: 250 },
+        operationPolicy: { maxWaitMs: 60_000, maxRunsPerUnit: 4, minWaitMs: 250, maxTotalActiveMs: 1_800_000, maxInferenceCalls: 5, maxToolInvocationsPerUnit: 4 },
       }));
-      fs.writeFileSync(path.join(workspace, ".env"), "NEXUS_OPERATION_MAX_WAIT_MS=5000\n");
+      fs.writeFileSync(path.join(workspace, ".env"), "NEXUS_OPERATION_MAX_WAIT_MS=5000\nNEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS=60000\nNEXUS_OPERATION_MAX_INFERENCE_CALLS=1\nNEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT=2\n");
       fs.writeFileSync(path.join(workspace, "nexus.config.json"), JSON.stringify({
         version: 1,
         operationPolicy: { maxWaitMs: 1000, maxRunsPerUnit: 6 },
       }));
 
-      const shellOverride = runOperatorConfig(home, workspace, { NEXUS_OPERATION_MAX_WAIT_MS: "20000" });
+      const shellOverride = runOperatorConfig(home, workspace, {
+        NEXUS_OPERATION_MAX_WAIT_MS: "20000",
+        NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS: "900000",
+        NEXUS_OPERATION_MAX_INFERENCE_CALLS: "3",
+        NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT: "2",
+      });
       assert.equal(shellOverride.status, 0, shellOverride.stderr);
       assert.deepEqual(JSON.parse(shellOverride.stdout), {
         maxWaitMs: 20_000,
         unknownResumeBudget: 3,
         maxRunsPerUnit: 4,
         minWaitMs: 250,
+        maxTotalActiveMs: 900_000,
+        maxInferenceCalls: 3,
+        maxToolInvocationsPerUnit: 2,
       });
 
       const fileValues = runOperatorConfig(home, workspace);
@@ -271,9 +289,22 @@ describe("config", () => {
         unknownResumeBudget: 3,
         maxRunsPerUnit: 4,
         minWaitMs: 250,
+        maxTotalActiveMs: 1_800_000,
+        maxInferenceCalls: 5,
+        maxToolInvocationsPerUnit: 4,
       });
 
       fs.rmSync(path.join(configDir, "config.json"));
+      const configEnvFallback = runOperatorConfig(home, workspace);
+      assert.equal(configEnvFallback.status, 0, configEnvFallback.stderr);
+      assert.deepEqual(JSON.parse(configEnvFallback.stdout), {
+        unknownResumeBudget: 3,
+        maxRunsPerUnit: 9,
+        maxTotalActiveMs: 3_000_000,
+        maxInferenceCalls: 7,
+        maxToolInvocationsPerUnit: 8,
+      }, "operator config.env is the fallback, and the project .env value is ignored");
+
       fs.rmSync(path.join(configDir, "config.env"));
       const workspaceOnly = runOperatorConfig(home, workspace);
       assert.equal(workspaceOnly.status, 0, workspaceOnly.stderr);
@@ -296,6 +327,33 @@ describe("config", () => {
       const invalidValue = runOperatorConfig(home, workspace);
       assert.notEqual(invalidValue.status, 0);
       assert.match(invalidValue.stderr, /Invalid Nexus config\.json operationPolicy\.maxRunsPerUnit/);
+
+      fs.writeFileSync(configFile, JSON.stringify({ version: 1, operationPolicy: { maxInferenceCalls: 0 } }));
+      const zeroInferenceCap = runOperatorConfig(home, workspace);
+      assert.notEqual(zeroInferenceCap.status, 0);
+      assert.match(zeroInferenceCap.stderr, /Invalid Nexus config\.json operationPolicy\.maxInferenceCalls/);
+
+      fs.writeFileSync(configFile, JSON.stringify({ version: 1, operationPolicy: { maxInferenceCalls: 10_001 } }));
+      const excessiveInferenceCap = runOperatorConfig(home, workspace);
+      assert.notEqual(excessiveInferenceCap.status, 0);
+      assert.match(excessiveInferenceCap.stderr, /Invalid Nexus config\.json operationPolicy\.maxInferenceCalls/);
+
+      for (const value of [0, 1.5, MAX_TOOL_INVOCATIONS + 1]) {
+        fs.writeFileSync(configFile, JSON.stringify({ version: 1, operationPolicy: { maxToolInvocationsPerUnit: value } }));
+        const invalidToolCap = runOperatorConfig(home, workspace);
+        assert.notEqual(invalidToolCap.status, 0);
+        assert.match(invalidToolCap.stderr, /Invalid Nexus config\.json operationPolicy\.maxToolInvocationsPerUnit/);
+      }
+
+      fs.writeFileSync(configFile, JSON.stringify({ version: 1, operationPolicy: { maxTotalActiveMs: 0 } }));
+      const zeroActiveCap = runOperatorConfig(home, workspace);
+      assert.notEqual(zeroActiveCap.status, 0);
+      assert.match(zeroActiveCap.stderr, /Invalid Nexus config\.json operationPolicy\.maxTotalActiveMs/);
+
+      fs.writeFileSync(configFile, JSON.stringify({ version: 1, operationPolicy: { maxTotalActiveMs: 259_200_001 } }));
+      const excessiveActiveCap = runOperatorConfig(home, workspace);
+      assert.notEqual(excessiveActiveCap.status, 0);
+      assert.match(excessiveActiveCap.stderr, /Invalid Nexus config\.json operationPolicy\.maxTotalActiveMs/);
 
       fs.writeFileSync(configFile, JSON.stringify({ version: 1, operationPolicy: { maxWaitMs: 2_147_483_648 } }));
       const oversizedWait = runOperatorConfig(home, workspace);
@@ -324,6 +382,24 @@ describe("config", () => {
       () => configuredOperationPolicy((key) => key === "NEXUS_OPERATION_MAX_RUNS_PER_UNIT" ? "1.5" : undefined),
       /NEXUS_OPERATION_MAX_RUNS_PER_UNIT/,
     );
+    for (const value of ["0", "1.5", "10001"]) {
+      assert.throws(
+        () => configuredOperationPolicy((key) => key === "NEXUS_OPERATION_MAX_INFERENCE_CALLS" ? value : undefined),
+        /NEXUS_OPERATION_MAX_INFERENCE_CALLS/,
+      );
+    }
+    for (const value of ["0", "1.5", String(MAX_TOOL_INVOCATIONS + 1)]) {
+      assert.throws(
+        () => configuredOperationPolicy((key) => key === "NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT" ? value : undefined),
+        /NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT/,
+      );
+    }
+    for (const value of ["0", "1.5", "259200001"]) {
+      assert.throws(
+        () => configuredOperationPolicy((key) => key === "NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS" ? value : undefined),
+        /NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS/,
+      );
+    }
     assert.throws(
       () => configuredOperationPolicy((key) => ({ NEXUS_OPERATION_MAX_WAIT_MS: "3000000000", NEXUS_OPERATION_MIN_WAIT_MS: "2147483648" }[key])),
       /Node's timer limit/,
@@ -335,6 +411,10 @@ describe("config", () => {
     assert.throws(
       () => configuredOperationPolicy((key) => key === "NEXUS_OPERATION_UNKNOWN_RESUME_BUDGET" ? "2e0" : undefined),
       /non-empty decimal integer/,
+    );
+    assert.throws(
+      () => mergeOperationPolicy(undefined, { maxToolInvocationsPerUnit: 1 }),
+      /can only be set in operator configuration/,
     );
   });
 
@@ -367,6 +447,12 @@ describe("config", () => {
       ["string wait", { maxWaitMs: "1000" }],
       ["oversized max wait", { maxWaitMs: 2_147_483_648 }],
       ["oversized minimum wait", { minWaitMs: 2_147_483_648 }],
+      ["zero inference cap", { maxInferenceCalls: 0 }],
+      ["oversized inference cap", { maxInferenceCalls: 10_001 }],
+      ["fractional inference cap", { maxInferenceCalls: 1.5 }],
+      ["zero active-time cap", { maxTotalActiveMs: 0 }],
+      ["oversized active-time cap", { maxTotalActiveMs: 259_200_001 }],
+      ["fractional active-time cap", { maxTotalActiveMs: 1.5 }],
     ];
     for (const [label, value] of invalidOverrides) {
       assert.throws(

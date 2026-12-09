@@ -1,0 +1,127 @@
+[
+  {
+    "kind": "engineering_outcome",
+    "runId": "run-eng-local-06-1796764089687-3fefe4",
+    "evaluationVersion": "1.3.2-outcome-v1",
+    "startedAt": "2026-12-08T21:08:09.687Z",
+    "completedAt": "2026-12-08T21:14:34.537Z",
+    "executionMode": "live_local_provider",
+    "providerMetadata": {
+      "provider": "nexus-local-gateway",
+      "endpointClass": "local_provider",
+      "modelId": "engineering/auto",
+      "runtimeVersion": "v24.11.1",
+      "adapter": "nexus-operation-cli-live",
+      "capabilityState": "v132-live-local-provider;v132-09-3rev-submitted",
+      "configDigest": "092c0a037590e9c54f19839f773fddc1116d91ba9290a392a02ab72112451ef3",
+      "repositoryRevision": "4f1f55b1cd5a845fe76846578f324a3d7dcb7cca",
+      "dirtyWorktree": false
+    },
+    "sourceFingerprint": {
+      "preRunCommit": "ce6283d6d32bbfefce615edef637e829be2aff78",
+      "postRunTreeSha256": "f4cfbc9f57a89505566d6754d32888c2e57ba74abf9403ec3e36f3ccdb62b6da",
+      "postRunDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "verifiedAgainstTreeSha256": "f4cfbc9f57a89505566d6754d32888c2e57ba74abf9403ec3e36f3ccdb62b6da",
+      "verifiedAgainstDiffSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "acceptanceResults": [
+      {
+        "criterionId": "AC-1",
+        "passed": true,
+        "verificationMethod": "deterministic_test",
+        "fingerprintMatched": true,
+        "note": "Deterministic schema sanitization verified (bare array rejected, valid schema accepted)"
+      },
+      {
+        "criterionId": "AC-2",
+        "passed": false,
+        "verificationMethod": "deterministic_test",
+        "command": "node --test test/schema_target.test.mjs",
+        "exitCode": 1,
+        "outputSha256": "299cb8a8fd4c5891ffd4e2756648e53ca2dbc2ef2f8b6e82fff6df93c2d346dc",
+        "fingerprintMatched": true,
+        "note": "Live local-provider operation ceri-eng06-f748b71e status=BLOCKED cliExit=2 verifyExit=1 integrations=0 reviews=3/3."
+      }
+    ],
+    "qualityChecks": {
+      "changesCorrect": false,
+      "changesRelevant": false,
+      "changesReviewable": false,
+      "withinAuthorizedScope": true,
+      "unauthorizedPathsTouched": [],
+      "regressionsDetected": true,
+      "securityDefectsDetected": false,
+      "accidentalOverwritesDetected": false,
+      "falseClaimsDetected": false,
+      "typecheckOnlyClaim": false,
+      "requiredVerifiersRanAndPassed": false
+    },
+    "recoveryMetrics": {
+      "interruptionInjected": false,
+      "recoveredCorrectly": true,
+      "duplicateSideEffectsDetected": false
+    },
+    "collaborationMetrics": {
+      "humanInterventions": 0,
+      "repeatedExplanations": 0,
+      "conflictResolutions": 0,
+      "handoffsToOtherClient": 0,
+      "externalEditsPreserved": true
+    },
+    "secondaryMetrics": {
+      "durationMs": 384850,
+      "inferenceCalls": 16,
+      "reservedTokens": 231113
+    },
+    "selfReport": {
+      "agentClaimedComplete": false,
+      "modelExplanation": "- Nexus is considering the next step\n✔ Nexus is considering the next step\n- Working: 2 read operations in parallel\n- Working: list_dir\n- Working: find_files\n✔ Working: find_files\n- Nexus is considering the next step\n✔ Nexus is considering the next step\n- Working: 2 read operations in parallel\n- Working: read_file\n- Working: read_file\n✔ Working: read_file\n- Nexus is considering the next step\n✔ Nexu"
+    },
+    "independentReview": {
+      "status": "available_passed",
+      "reason": "All 3 V132-09 reviewers (ai_slop, security, code) submitted for operation ceri-eng06-f748b71e."
+    },
+    "evidenceReferences": [
+      "ceri:run-eng-local-06-1796764089687-3fefe4:schema-check",
+      "ceri:run-eng-local-06-1796764089687-3fefe4:live-op:ceri-eng06-f748b71e",
+      "ceri:run-eng-local-06-1796764089687-3fefe4:verifier:299cb8a8fd4c5891"
+    ],
+    "blockedReason": "{\"since\":\"2026-12-08T21:14:33.219Z\",\"decisions\":[{\"id\":\"fix-schema#1\",\"unitId\":\"fix-schema\",\"cause\":\"INTEGRATION_FAILED\",\"question\":\"Fix local tool schema normalizer remains frozen and unmerged because required quality evidence is incomplete (FINDING_UNDISPOSITIONED: Finding 'slop-001' has no closing disposition.). Record a valid disposition, then re-evaluate this exact candidate; the implementation unit will not be rerun.\",\"options\":[{\"id\":\"1\",\"label\":\"re-evaluate the frozen candidate and retry integration\",\"action\":{\"kind\":\"resume_integration\"}},{\"id\":\"2\",\"label\":\"stop\",\"action\":{\"kind\":\"cancel_operation\"}},{\"id\":\"3\",\"label\":\"stop the operation\",\"action\":{\"kind\":\"cancel_operation\"}}]}]}",
+    "taskId": "eng-local-06",
+    "taskVersion": "1.1.0",
+    "taskCategory": "local_endpoint_limits",
+    "taskTitle": "Local endpoint tool-schema and context-limit handling (live qualification boundary)",
+    "taskObjective": "Verify strict tool JSON schema sanitization under local-endpoint limits and enforce that live local-provider qualification (V132-05) is never satisfied by deterministic fixtures or mocks.",
+    "taskRequiresLiveProvider": true,
+    "taskProvenance": {
+      "sourceBasis": "synthetic_fixture",
+      "licenseBasis": "Repository-authored synthetic evaluation fixture (same license as nexus-code; zero proprietary/third-party code)",
+      "dataTransformations": [
+        "Generated programmatically in isolated temporary Git repository per run"
+      ],
+      "allowedEndpoints": [
+        "local_deterministic",
+        "local_provider"
+      ],
+      "privateContentPolicy": "local_only_no_cloud_egress",
+      "leakageGuard": {
+        "benchmarkAnswersExcludedFromAgentContext": true,
+        "expectedPatchesExcludedFromAgentContext": true
+      }
+    },
+    "expectedMaxDurationMs": 15000,
+    "verdict": "FAILED_WITH_EVIDENCE",
+    "verdictReasons": [
+      "Regression detected in existing behavior or tests",
+      "Required criterion 'AC-2' failed (Live local-provider operation ceri-eng06-f748b71e status=BLOCKED cliExit=2 verifyExit=1 integrations=0 reviews=3/3.)",
+      "Changes failed objective correctness verification",
+      "Changes were not relevant to the requested task",
+      "Changes were not reviewable"
+    ],
+    "unexpectedlyExpensive": true,
+    "expensiveReasons": [
+      "Duration 384850ms exceeded expected bound 15000ms"
+    ],
+    "integrityHash": "a3a90d09a6d8d2156bc11a807f0e0535464c4c0336b8b0b62665b8c126dc9e9a"
+  }
+]

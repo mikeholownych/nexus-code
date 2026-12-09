@@ -1,0 +1,908 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { execFileSync } from "node:child_process";
+
+import {
+  createLedger,
+  applyRequirementUpdates,
+  renderPinnedLedger,
+  type ObjectiveLedger,
+} from "../src/core/objective.js";
+import {
+  addTaskAssumption,
+  addTaskNonGoal,
+  assertTaskCompletionInvariants,
+  bindCorrectionRerun,
+  computeValidationFingerprint,
+  deriveTaskCompletionReport,
+  formatTaskCompletionReport,
+  invalidateValidationChecks,
+  reconcileValidationStaleness,
+  recordHumanReviewDecision,
+  recordTaskDecision,
+  recordValidationCheck,
+  recordValidationFailureAndPlanCorrection,
+  registerPlannedCheck,
+  resolveTaskDecision,
+  setHumanReviewRequirement,
+  setTaskScope,
+  TaskCompletionInvariantError,
+} from "../src/core/task_contract.js";
+import { ValidationCommandManager } from "../src/core/validation_commands.js";
+import { DurableStateManager, CURRENT_STATE_SCHEMA_VERSION } from "../src/core/state.js";
+import { WorkspacePath } from "../src/core/workspace_path.js";
+import { SessionDiffTracker } from "../src/core/session_diff.js";
+import { describeChange, snapshot } from "../src/file_diff.js";
+
+function makeTempGitRepo(prefix = "nexus-v132-tc-"): { dir: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@nexus.local"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Nexus Test"], { cwd: dir });
+  fs.writeFileSync(path.join(dir, "app.ts"), "export const value = 1;\n", "utf8");
+  fs.writeFileSync(path.join(dir, "other.ts"), "export const other = 'a';\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: dir });
+  return {
+    dir,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+function makeTempStateDir(prefix = "nexus-v132-state-"): { dir: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  fs.chmodSync(dir, 0o700);
+  return {
+    dir,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+async function waitFor<T>(fn: () => T | Promise<T>, pred: (v: T) => boolean, timeoutMs = 8000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last!: T;
+  while (Date.now() < deadline) {
+    last = await fn();
+    if (pred(last)) return last;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return last;
+}
+
+test("1. Task contract persists across compaction, restart, and provider switch", () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  try {
+    const ledger = createLedger("1. Update app value\n2. Verify build passes");
+    setTaskScope(ledger, "Update app.ts without touching other.ts");
+    addTaskAssumption(ledger, "Node 22+ is available in PATH");
+    addTaskNonGoal(ledger, "Do not rewrite unrelated modules");
+    const decision = recordTaskDecision(ledger, "Should value default to 2 or 3?", {
+      blockingCriteria: ["R1"],
+    });
+    registerPlannedCheck(ledger, {
+      command: "node -e \"console.log('ok')\"",
+      required: true,
+      criteriaIds: ["R1", "R2"],
+      source: "operator",
+    });
+    setHumanReviewRequirement(ledger, true, "Owner review required before merge");
+
+    // Pinned ledger retains full contract even after compaction drops original message.
+    const pinned = renderPinnedLedger(ledger, true);
+    assert.match(pinned, /Task scope: Update app\.ts without touching other\.ts/);
+    assert.match(pinned, /Assumptions: Node 22\+ is available in PATH/);
+    assert.match(pinned, /Non-goals: Do not rewrite unrelated modules/);
+    assert.match(pinned, /Open user decisions/);
+    assert.match(pinned, new RegExp(`${decision.id}: Should value default to 2 or 3\\?`));
+    assert.match(pinned, /Planned validation checks:/);
+    assert.match(pinned, /Human review: pending/);
+
+    // Persist through DurableStateManager and recover in a fresh manager (restart / provider switch).
+    const wsPath = WorkspacePath.fromSelectedWorkspace(repo.dir);
+    const mgr1 = new DurableStateManager({ baseDir: stateDir.dir, workspacePaths: [wsPath] });
+    const now = new Date().toISOString();
+    mgr1.saveTaskState({
+      schemaVersion: CURRENT_STATE_SCHEMA_VERSION,
+      taskId: "task-contract-1",
+      sessionId: "task-contract-1",
+      id: "task-contract-1",
+      title: "Contract persistence test",
+      workspacePath: repo.dir,
+      workspace: repo.dir,
+      model: "local-qwen",
+      createdAt: now,
+      updatedAt: now,
+      status: "in_progress",
+      activePlan: [],
+      milestones: [],
+      validationReceipts: [],
+      messages: [{ role: "user", content: ledger.objective }],
+      objective: ledger,
+    });
+
+    const mgr2 = new DurableStateManager({ baseDir: stateDir.dir, workspacePaths: [wsPath] });
+    const recovered = mgr2.recoverTaskState("task-contract-1", { expectedWorkspace: repo.dir });
+    assert.equal(recovered.success, true);
+    const restoredLedger = recovered.state.objective!;
+    assert.ok(restoredLedger?.contract);
+    assert.equal(restoredLedger.contract.scope, "Update app.ts without touching other.ts");
+    assert.deepEqual(restoredLedger.contract.assumptions, ["Node 22+ is available in PATH"]);
+    assert.deepEqual(restoredLedger.contract.nonGoals, ["Do not rewrite unrelated modules"]);
+    assert.equal(restoredLedger.contract.decisions.length, 1);
+    assert.equal(restoredLedger.contract.decisions[0].status, "open");
+    assert.equal(restoredLedger.contract.plannedChecks.length, 1);
+    assert.equal(restoredLedger.contract.humanReviewRequired, true);
+    assert.equal(restoredLedger.contract.humanReviewStatus, "pending");
+  } finally {
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("2. Six-state product contract (planned -> in_progress -> blocked -> partially_complete -> validated -> complete) and iron invariants", () => {
+  const repo = makeTempGitRepo();
+  try {
+    const ledger = createLedger("1. Implement feature A\n2. Implement feature B");
+    registerPlannedCheck(ledger, {
+      id: "chk-main",
+      command: "npm test",
+      required: true,
+      criteriaIds: ["R1", "R2"],
+      source: "operator",
+    });
+
+    // State 1: PLANNED (no work or checks executed yet)
+    const planned = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(planned.status, "planned");
+    assert.equal(planned.canClaimComplete, false);
+    assert.equal(planned.checks.notRunOrSkipped.length, 1);
+
+    // State 2: IN_PROGRESS (criterion in progress)
+    applyRequirementUpdates(ledger, [{ id: "R1", status: "in_progress" }]);
+    const inProg = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(inProg.status, "in_progress");
+    assert.equal(inProg.canClaimComplete, false);
+
+    // Model prose marking "implemented" WITHOUT fresh bound check MUST NOT complete!
+    applyRequirementUpdates(ledger, [
+      { id: "R1", status: "implemented", evidence: ["edited app.ts"] },
+      { id: "R2", status: "implemented", evidence: ["edited other.ts"] },
+    ]);
+    const unverifiedReport = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.notEqual(unverifiedReport.status, "complete");
+    assert.equal(unverifiedReport.canClaimComplete, false);
+    assert.equal(unverifiedReport.criteria[0].status, "implemented_unverified");
+
+    // State 3: BLOCKED (open user decision on R2 while R1 gets scoped passing check)
+    const decision = recordTaskDecision(ledger, "Confirm B edge-case behavior", { blockingCriteria: ["R2"] });
+    const fp = computeValidationFingerprint(repo.dir);
+    recordValidationCheck(ledger, {
+      checkId: "chk-r1",
+      command: "node test-r1.js",
+      cwd: repo.dir,
+      environmentProfile: "node=test",
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      exitCode: 0,
+      outcome: "passed",
+      required: false,
+      criteriaIds: ["R1"],
+      worktreePath: repo.dir,
+      diffFingerprint: fp.diffFingerprint,
+      stale: false,
+      attemptNumber: 1,
+    });
+    const blocked = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(blocked.status, "blocked");
+    assert.equal(blocked.canClaimComplete, false);
+    assert.equal(blocked.criteria[0].status, "completed_with_evidence");
+    assert.equal(blocked.criteria[1].status, "blocked");
+
+    // State 4: PARTIALLY_COMPLETE (resolve decision; R1 has valid evidence, R2 is still open)
+    resolveTaskDecision(ledger, decision.id, "Use fallback behavior");
+    applyRequirementUpdates(ledger, [{ id: "R2", status: "open" }]);
+    const partial = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(partial.status, "partially_complete");
+    assert.equal(partial.canClaimComplete, false);
+
+    // State 5: VALIDATED (required check passes on exact diff, R2 implemented, but human review still pending)
+    setHumanReviewRequirement(ledger, true, "Needs owner sign-off");
+    applyRequirementUpdates(ledger, [{ id: "R2", status: "implemented", evidence: ["finished B"] }]);
+    recordValidationCheck(ledger, {
+      checkId: "chk-run-1",
+      plannedCheckId: "chk-main",
+      command: "npm test",
+      cwd: repo.dir,
+      environmentProfile: "node=test",
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      exitCode: 0,
+      outcome: "passed",
+      required: true,
+      criteriaIds: ["R1", "R2"],
+      worktreePath: repo.dir,
+      diffFingerprint: fp.diffFingerprint,
+      stale: false,
+      attemptNumber: 1,
+    });
+    const validated = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(validated.status, "validated");
+    assert.equal(validated.canClaimComplete, false);
+    assert.equal(validated.humanReview.status, "pending");
+
+    // State 6: COMPLETE (human review approved + all required checks passed & fresh + all criteria evidenced)
+    recordHumanReviewDecision(ledger, "approved", "LGTM");
+    const complete = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(complete.status, "complete");
+    assert.equal(complete.canClaimComplete, true);
+    const formatted = formatTaskCompletionReport(complete);
+    assert.match(formatted, /Task status: COMPLETE/);
+    assert.match(formatted, /\[PASSED fresh\]/);
+
+    // Iron invariant check: forging status="complete" with a blocker throws!
+    assert.throws(
+      () => assertTaskCompletionInvariants({ ...complete, blockers: ["unresolved blocker"] }),
+      TaskCompletionInvariantError,
+    );
+    assert.throws(
+      () => assertTaskCompletionInvariants({ ...complete, canClaimComplete: false }),
+      TaskCompletionInvariantError,
+    );
+  } finally {
+    repo.cleanup();
+  }
+});
+
+test("3. External actor edit after validation invalidates stale evidence, preserves unrelated scoped checks, and separates provenance", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  try {
+    const ledger = createLedger("1. Update app.ts\n2. Keep other.ts clean");
+    const appPath = path.join(repo.dir, "app.ts");
+    const otherPath = path.join(repo.dir, "other.ts");
+
+    // Nexus edits app.ts and records it in SessionDiffTracker
+    const tracker = new SessionDiffTracker(repo.dir, "sess-prov-1", path.join(stateDir.dir, "sessions"));
+    const beforeApp = snapshot(appPath);
+    fs.writeFileSync(appPath, "export const value = 42;\n", "utf8");
+    const afterApp = snapshot(appPath);
+    const change = describeChange("app.ts", beforeApp, afterApp)!;
+    tracker.recordEdit({ turnId: "t1", callId: "c1", tool: "edit_file", filePath: appPath, before: beforeApp, after: afterApp, change });
+
+    // Record both a repo-wide required check AND a scoped check covering only app.ts
+    const fpGlobal = computeValidationFingerprint(repo.dir);
+    const fpAppScoped = computeValidationFingerprint(repo.dir, ["app.ts"]);
+
+    recordValidationCheck(ledger, {
+      checkId: "chk-global",
+      command: "npm test",
+      cwd: repo.dir,
+      environmentProfile: "node=test",
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      exitCode: 0,
+      outcome: "passed",
+      required: true,
+      criteriaIds: ["R1", "R2"],
+      worktreePath: repo.dir,
+      diffFingerprint: fpGlobal.diffFingerprint,
+      stale: false,
+      attemptNumber: 1,
+    });
+    recordValidationCheck(ledger, {
+      checkId: "chk-app-only",
+      command: "node --check app.ts",
+      cwd: repo.dir,
+      environmentProfile: "node=test",
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      exitCode: 0,
+      outcome: "passed",
+      required: false,
+      criteriaIds: ["R1"],
+      worktreePath: repo.dir,
+      diffFingerprint: fpAppScoped.diffFingerprint,
+      relevantFiles: ["app.ts"],
+      relevantFileHashes: fpAppScoped.relevantFileHashes,
+      stale: false,
+      attemptNumber: 1,
+    });
+
+    applyRequirementUpdates(ledger, [
+      { id: "R1", status: "implemented", evidence: ["app.ts updated"] },
+      { id: "R2", status: "implemented", evidence: ["other.ts untouched"] },
+    ]);
+    // Mark R1 & R2 verified on current state via DurableStateManager save
+    ledger.requirements[0].status = "verified";
+    ledger.requirements[0].verifiedBy = { attempt: 1, command: "npm test", inputs: fpGlobal.candidateId, at: new Date().toISOString() };
+    ledger.requirements[1].status = "verified";
+    ledger.requirements[1].verifiedBy = { attempt: 1, command: "npm test", inputs: fpGlobal.candidateId, at: new Date().toISOString() };
+
+    const beforeExternal = deriveTaskCompletionReport({
+      ledger,
+      workspace: repo.dir,
+      diffSnapshot: tracker.buildReviewSnapshot("working"),
+    });
+    assert.equal(beforeExternal.status, "complete");
+    assert.deepEqual(beforeExternal.changes.nexusChanges, ["app.ts"]);
+    assert.deepEqual(beforeExternal.changes.externalChanges, []);
+
+    // Persist task state before external actor arrives
+    const wsPath = WorkspacePath.fromSelectedWorkspace(repo.dir);
+    const stateMgr = new DurableStateManager({ baseDir: stateDir.dir, workspacePaths: [wsPath] });
+    const now = new Date().toISOString();
+    stateMgr.saveTaskState({
+      schemaVersion: CURRENT_STATE_SCHEMA_VERSION,
+      taskId: "task-stale-ext",
+      sessionId: "task-stale-ext",
+      id: "task-stale-ext",
+      title: "Stale invalidation test",
+      workspacePath: repo.dir,
+      workspace: repo.dir,
+      createdAt: now,
+      updatedAt: now,
+      status: "completed",
+      activePlan: [],
+      milestones: [],
+      candidateId: fpGlobal.candidateId,
+      validationReceipts: [],
+      messages: [],
+      objective: ledger,
+    });
+
+    // Another actor modifies other.ts (NOT app.ts!) while Nexus is paused/offline!
+    fs.writeFileSync(otherPath, "export const other = 'edited-by-human';\n", "utf8");
+
+    // Restart recovery reconciles staleness without touching the external actor's edit!
+    const recovered = stateMgr.recoverTaskState("task-stale-ext", { expectedWorkspace: repo.dir });
+    assert.ok(recovered.invalidatedReceiptCount >= 1);
+    const recLedger = recovered.state.objective!;
+    const globalCheck = recLedger.validationChecks!.find((c) => c.checkId === "chk-global")!;
+    const appCheck = recLedger.validationChecks!.find((c) => c.checkId === "chk-app-only")!;
+
+    assert.equal(globalCheck.stale, true, "Repo-wide check MUST become stale when other.ts changed");
+    assert.equal(appCheck.stale, false, "Scoped check on app.ts MUST remain valid when only other.ts changed");
+
+    // R1 stays verified (backed by fresh chk-app-only), while R2 is demoted!
+    assert.equal(recLedger.requirements[0].status, "verified");
+    assert.equal(recLedger.requirements[1].status, "implemented");
+
+    // Report cannot claim complete, separates Nexus changes from external changes, and keeps external edit intact!
+    const afterExternal = deriveTaskCompletionReport({
+      ledger: recLedger,
+      workspace: repo.dir,
+      diffSnapshot: tracker.buildReviewSnapshot("working"),
+    });
+    assert.notEqual(afterExternal.status, "complete");
+    assert.equal(afterExternal.canClaimComplete, false);
+    assert.equal(afterExternal.checks.stale.length, 1);
+    assert.deepEqual(afterExternal.changes.nexusChanges, ["app.ts"]);
+    assert.deepEqual(afterExternal.changes.externalChanges, ["other.ts"]);
+    assert.equal(fs.readFileSync(otherPath, "utf8"), "export const other = 'edited-by-human';\n");
+  } finally {
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("4. Long-running command: start, stream poll, duplicate prevention, secret redaction, and clean cancellation", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  try {
+    const ledger = createLedger("Run long validation check");
+    const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
+    const allowAll = async () => ({ allowed: true });
+
+    const secretToken = "sk-proj-testSecretValue9876543210abcdef9876543210";
+    const cmd = `node -e "console.log('STEP_1 token=${secretToken}'); setTimeout(() => console.log('STEP_2'), 5000);"`;
+
+    const started = await mgr.startCheck({
+      taskId: "task-long-1",
+      workspace: repo.dir,
+      command: cmd,
+      required: true,
+      waitMs: 0,
+      ledger,
+      authorize: allowAll,
+    });
+    assert.equal(started.deduplicated, false);
+    assert.equal(started.record.outcome, "running");
+    assert.ok(started.record.processIdentity?.pid);
+
+    // Attempt duplicate start while still running -> MUST deduplicate, never spawn twice!
+    const dup = await mgr.startCheck({
+      taskId: "task-long-1",
+      workspace: repo.dir,
+      command: cmd,
+      required: true,
+      waitMs: 0,
+      ledger,
+      authorize: allowAll,
+    });
+    assert.equal(dup.deduplicated, true);
+    assert.equal(dup.record.checkId, started.record.checkId);
+
+    // Poll until STEP_1 appears, verifying incremental offset streaming AND secret redaction
+    const polled1 = await waitFor(
+      () => mgr.pollCheck("task-long-1", started.record.checkId, { workspace: repo.dir, fromOffset: 0, ledger }),
+      (p) => p.chunk.includes("STEP_1"),
+    );
+    assert.equal(polled1.alive, true);
+    assert.equal(polled1.eof, false);
+    assert.match(polled1.chunk, /STEP_1/);
+    assert.ok(!polled1.chunk.includes(secretToken), "Secret token MUST be redacted from streamed output");
+
+    // Polling from nextOffset returns empty without restarting
+    const polled2 = mgr.pollCheck("task-long-1", started.record.checkId, {
+      workspace: repo.dir,
+      fromOffset: polled1.nextOffset,
+      ledger,
+    });
+    assert.equal(polled2.chunk, "");
+    assert.equal(polled2.alive, true);
+
+    // Cancel cleanly -> MUST distinguish `cancelled` from `passed`
+    const cancelled = await mgr.cancelCheck("task-long-1", started.record.checkId, {
+      workspace: repo.dir,
+      graceMs: 2000,
+      ledger,
+    });
+    assert.equal(cancelled.cancelled, true);
+    assert.equal(cancelled.record.outcome, "cancelled");
+    assert.equal(cancelled.record.failureClassification, "cancelled");
+
+    const report = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(report.status, "blocked");
+    assert.equal(report.canClaimComplete, false);
+    assert.equal(report.checks.cancelledTimedOutUnknown.length, 1);
+  } finally {
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("validation sandbox requests never fall back to running on the host", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  const outside = path.join(path.dirname(repo.dir), `nexus-v132-sandbox-escape-${process.pid}`);
+  fs.rmSync(outside, { force: true });
+  try {
+    const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
+    const started = await mgr.startCheck({
+      taskId: "task-validation-sandbox",
+      workspace: repo.dir,
+      command: `printf escaped > '${outside}'`,
+      sandbox: "bwrap",
+      waitMs: 2_000,
+      authorize: async () => ({ allowed: true }),
+    });
+
+    assert.equal(fs.existsSync(outside), false, "a requested sandbox must confine writes or refuse to run");
+    assert.match(started.record.environmentProfile, /sandbox=bwrap/);
+    if (started.record.environmentProfile.includes(":denied")) {
+      assert.equal(started.record.failureClassification, "policy_denied");
+    }
+  } finally {
+    fs.rmSync(outside, { force: true });
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("forced validation cancellation kills the detached command group if its supervisor is stopped", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  const survivorMarker = path.join(stateDir.dir, "child-survived-cancellation");
+  let childPgid: number | undefined;
+  try {
+    const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
+    const started = await mgr.startCheck({
+      taskId: "task-validation-cancel-escalation",
+      workspace: repo.dir,
+      command: `node -e 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 800); setInterval(() => {}, 1000)' '${survivorMarker}'`,
+      authorize: async () => ({ allowed: true }),
+    });
+    assert.equal(started.record.outcome, "running");
+    const readyPath = path.join(path.dirname(started.record.exitReceiptPath!), "ready.json");
+    const ready = JSON.parse(fs.readFileSync(readyPath, "utf8")) as { childPgid: number };
+    childPgid = ready.childPgid;
+    assert.ok(childPgid > 1);
+
+    process.kill(started.record.processIdentity!.pid, "SIGSTOP");
+    const cancelled = await mgr.cancelCheck("task-validation-cancel-escalation", started.record.checkId, {
+      workspace: repo.dir,
+      graceMs: 100,
+    });
+    assert.equal(cancelled.record.outcome, "cancelled");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(fs.existsSync(survivorMarker), false, "a child process must not continue side effects after cancellation returns");
+  } finally {
+    if (childPgid !== undefined) {
+      try { process.kill(-childPgid, "SIGKILL"); } catch {}
+    }
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("5. Worktree mutation DURING validation execution invalidates the passing result immediately", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  try {
+    const ledger = createLedger("Validate while external edit happens");
+    const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
+    const allowAll = async () => ({ allowed: true });
+
+    const started = await mgr.startCheck({
+      taskId: "task-mutate-mid",
+      workspace: repo.dir,
+      command: `node -e "setTimeout(() => { console.log('all tests passed'); process.exit(0); }, 450);"`,
+      required: true,
+      waitMs: 0,
+      ledger,
+      authorize: allowAll,
+    });
+    assert.equal(started.record.outcome, "running");
+
+    // External actor mutates workspace WHILE check is running!
+    await new Promise((r) => setTimeout(r, 120));
+    fs.writeFileSync(path.join(repo.dir, "app.ts"), "export const value = 999;\n", "utf8");
+
+    // Wait for check to finish and settle
+    const finalPoll = await waitFor(
+      () => mgr.pollCheck("task-mutate-mid", started.record.checkId, { workspace: repo.dir, ledger }),
+      (p) => p.eof,
+    );
+    assert.equal(finalPoll.record.outcome, "passed");
+    assert.equal(finalPoll.record.mutatedDuringRun, true);
+    assert.equal(finalPoll.record.stale, true, "Passing check MUST be marked stale when workspace mutated during execution");
+
+    const report = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(report.canClaimComplete, false);
+    assert.equal(report.checks.stale.length, 1);
+    assert.equal(report.checks.passedFresh.length, 0);
+  } finally {
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("6. CLI crash/restart recovery: attaches to live check without duplicating, settles on exit, and blocks blind retry on unknown outcome", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  try {
+    const valDir = path.join(stateDir.dir, "val-cmds");
+    const mgrBeforeCrash = new ValidationCommandManager({ baseDir: valDir });
+    const allowAll = async () => ({ allowed: true });
+    const counterFile = path.join(stateDir.dir, "run-count.txt");
+
+    const cmd = `node -e 'require("fs").appendFileSync(${JSON.stringify(counterFile)}, "x"); setTimeout(() => process.exit(0), 1500);'`;
+    const started = await mgrBeforeCrash.startCheck({
+      taskId: "task-crash-1",
+      workspace: repo.dir,
+      command: cmd,
+      required: true,
+      waitMs: 0,
+      authorize: allowAll,
+    });
+    assert.equal(started.record.outcome, "running");
+
+    // Simulate CLI restart with a fresh ValidationCommandManager instance while command is still alive
+    const mgrAfterRestart = new ValidationCommandManager({ baseDir: valDir });
+    const rec1 = await mgrAfterRestart.recoverChecks("task-crash-1", repo.dir);
+    assert.deepEqual(rec1.stillRunning, [started.record.checkId]);
+
+    // Attempting to start again after restart MUST deduplicate (still running -> never run twice!)
+    const retryAttempt = await mgrAfterRestart.startCheck({
+      taskId: "task-crash-1",
+      workspace: repo.dir,
+      command: cmd,
+      required: true,
+      waitMs: 0,
+      authorize: allowAll,
+    });
+    assert.equal(retryAttempt.deduplicated, true);
+    assert.equal(retryAttempt.record.checkId, started.record.checkId);
+
+    // Wait for natural completion -> fresh recovery settles it cleanly to `passed`
+    const settled = await waitFor(
+      () => mgrAfterRestart.recoverChecks("task-crash-1", repo.dir),
+      (r) => r.checks.some((c) => c.checkId === started.record.checkId && c.outcome === "passed"),
+    );
+    assert.equal(settled.checks[0].outcome, "passed");
+    assert.equal(settled.checks[0].stale, false);
+    assert.equal(fs.readFileSync(counterFile, "utf8"), "x", "Command MUST have executed exactly once");
+
+    // Case B: Unknown outcome (process vanished without writing exit.json)
+    const unknownDir = path.join(valDir, "task-unknown-1", "chk-vanished");
+    fs.mkdirSync(unknownDir, { recursive: true, mode: 0o700 });
+    const fp = computeValidationFingerprint(repo.dir);
+    const deadRecord = {
+      checkId: "chk-vanished",
+      taskId: "task-unknown-1",
+      command: "echo safe-retry-target",
+      cwd: repo.dir,
+      environmentProfile: "node=test",
+      startedAt: new Date().toISOString(),
+      outcome: "running",
+      required: true,
+      worktreePath: repo.dir,
+      diffFingerprint: fp.diffFingerprint,
+      stale: false,
+      exitReceiptPath: path.join(unknownDir, "exit.json"),
+      processIdentity: { pid: 99999999, startTicks: "12345", bootId: "dead-boot" },
+      attemptNumber: 1,
+    };
+    fs.writeFileSync(path.join(unknownDir, "record.json"), JSON.stringify(deadRecord, null, 2), { mode: 0o600 });
+
+    const recUnknown = await mgrAfterRestart.recoverChecks("task-unknown-1", repo.dir);
+    assert.deepEqual(recUnknown.unknown, ["chk-vanished"]);
+    assert.equal(recUnknown.checks[0].outcome, "unknown");
+
+    // Blind retry WITHOUT allowRetryAfterUnknown MUST be blocked!
+    const blindRetry = await mgrAfterRestart.startCheck({
+      taskId: "task-unknown-1",
+      workspace: repo.dir,
+      command: "echo safe-retry-target",
+      required: true,
+      waitMs: 1000,
+      authorize: allowAll,
+    });
+    assert.equal(blindRetry.deduplicated, true);
+    assert.match(blindRetry.blockedReason ?? "", /UNKNOWN/i);
+
+    // Explicit authorized retry AFTER inspection succeeds cleanly!
+    const explicitRetry = await mgrAfterRestart.startCheck({
+      taskId: "task-unknown-1",
+      workspace: repo.dir,
+      command: "echo safe-retry-target",
+      required: true,
+      waitMs: 3000,
+      allowRetryAfterUnknown: true,
+      authorize: allowAll,
+    });
+    assert.equal(explicitRetry.deduplicated, false);
+    assert.equal(explicitRetry.record.outcome, "passed");
+    assert.equal(explicitRetry.record.retryOf, "chk-vanished");
+    assert.equal(explicitRetry.record.attemptNumber, 2);
+  } finally {
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("7. Policy/read-only enforcement prevents execution without expanding privileges", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  try {
+    const ledger = createLedger("Validate under read-only policy");
+    const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
+    const sentinel = path.join(repo.dir, "should-never-exist.txt");
+
+    const res = await mgr.startCheck({
+      taskId: "task-ro-1",
+      workspace: repo.dir,
+      command: `touch ${JSON.stringify(sentinel)}`,
+      required: true,
+      ledger,
+      authorize: async () => ({ allowed: false, reason: "Read-only mode forbids executing validation commands." }),
+    });
+
+    assert.equal(fs.existsSync(sentinel), false, "Denied command MUST never spawn or create side effects");
+    assert.equal(res.record.outcome, "failed");
+    assert.equal(res.record.failureClassification, "policy_denied");
+    assert.equal(ledger.correctionAttempts?.length, 1);
+    assert.equal(ledger.correctionAttempts![0].disposition, "user_blocker");
+
+    const report = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(report.status, "blocked");
+    assert.equal(report.canClaimComplete, false);
+  } finally {
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("8. Failure-to-correction workflow: evidence-linked files, dead-end cap across restarts, and successful fix rerun", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  try {
+    const ledger = createLedger("1. Fix app.ts export value to equal 2");
+    const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
+    const allowAll = async () => ({ allowed: true });
+    const testCmd = `node -e "const s = require('fs').readFileSync('app.ts','utf8'); if (!s.includes('= 2')) { console.error('FAIL app.ts: expected 2'); process.exit(1); } console.log('PASS app.ts');"`;
+
+    // Attempt 1: fails on app.ts
+    const run1 = await mgr.startCheck({
+      taskId: "task-fix-1",
+      workspace: repo.dir,
+      command: testCmd,
+      required: true,
+      criteriaIds: ["R1"],
+      waitMs: 3000,
+      ledger,
+      authorize: allowAll,
+    });
+    assert.equal(run1.record.outcome, "failed");
+    assert.equal(run1.record.failureClassification, "candidate_failed");
+    assert.equal(ledger.correctionAttempts?.length, 1);
+    const fix1 = ledger.correctionAttempts![0];
+    assert.equal(fix1.disposition, "bounded_fix");
+    assert.deepEqual(fix1.unmetCriteriaIds, ["R1"]);
+    assert.ok(fix1.evidenceLinkedFiles.includes("app.ts"), "Must link evidence-backed app.ts");
+    assert.ok(!fix1.evidenceLinkedFiles.includes("other.ts"), "Must NOT fabricate link to unrelated other.ts");
+
+    // Re-running identical failing command on unchanged diff is blocked by bounded retry guard!
+    const redundant = await mgr.startCheck({
+      taskId: "task-fix-1",
+      workspace: repo.dir,
+      command: testCmd,
+      required: true,
+      criteriaIds: ["R1"],
+      waitMs: 3000,
+      ledger,
+      authorize: allowAll,
+    });
+    assert.equal(redundant.deduplicated, true);
+    assert.match(redundant.blockedReason ?? "", /already failed deterministically/i);
+
+    // Recording same failure signature on same diff in correction planner classifies as stop_dead_end
+    const deadEnd = recordValidationFailureAndPlanCorrection(ledger, run1.record, { workspace: repo.dir });
+    assert.equal(deadEnd.disposition, "stop_dead_end");
+    assert.equal(deadEnd.result, "dead_end");
+
+    // Now apply a real fix to app.ts and rerun validation -> binds new evidence to new diff!
+    fs.writeFileSync(path.join(repo.dir, "app.ts"), "export const value = 2;\n", "utf8");
+    invalidateValidationChecks(ledger, "edited app.ts", { changedFiles: ["app.ts"] });
+
+    const run2 = await mgr.startCheck({
+      taskId: "task-fix-1",
+      workspace: repo.dir,
+      command: testCmd,
+      required: true,
+      criteriaIds: ["R1"],
+      waitMs: 3000,
+      ledger,
+      authorize: allowAll,
+    });
+    assert.equal(run2.deduplicated, false);
+    assert.equal(run2.record.outcome, "passed");
+    assert.equal(run2.record.stale, false);
+    assert.notEqual(run2.record.diffFingerprint, run1.record.diffFingerprint);
+
+    bindCorrectionRerun(ledger, fix1.attemptId, run2.record, { attemptedFixSummary: "Updated value to 2 in app.ts" });
+    assert.equal(fix1.result, "resolved");
+    assert.equal(fix1.rerunCheckId, run2.record.checkId);
+
+    applyRequirementUpdates(ledger, [{ id: "R1", status: "implemented", evidence: ["Updated app.ts to 2"] }]);
+    const finalReport = deriveTaskCompletionReport({ ledger, workspace: repo.dir });
+    assert.equal(finalReport.status, "complete");
+    assert.equal(finalReport.canClaimComplete, true);
+    assert.equal(finalReport.checks.passedFresh.length, 1);
+
+    // Environment failure (exit 127) classifies immediately as user_blocker, not bounded_fix
+    const envLedger = createLedger("Run missing tool");
+    const envRun = await mgr.startCheck({
+      taskId: "task-env-1",
+      workspace: repo.dir,
+      command: "nonexistent_nexus_validation_binary_xyz_12345",
+      required: true,
+      waitMs: 3000,
+      ledger: envLedger,
+      authorize: allowAll,
+    });
+    assert.equal(envRun.record.outcome, "failed");
+    assert.equal(envRun.record.failureClassification, "environment");
+    assert.equal(envLedger.correctionAttempts![0].disposition, "user_blocker");
+  } finally {
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});
+
+test("9. End-to-end agent & slash command integration: read-only policy enforcement, /requirements status --json, and /status projection", async () => {
+  const repo = makeTempGitRepo();
+  const stateDir = makeTempStateDir();
+  try {
+    const { ApplicationCore } = await import("../src/core/app.js");
+    const { routeSlash } = await import("../src/slash/router.js");
+    const { CheckpointManager } = await import("../src/checkpoint.js");
+
+    // Test 9a: Read-only agent MUST refuse validation command execution through createValidationCommandAuthorizer
+    const roApp = new ApplicationCore({
+      workspace: repo.dir,
+      endpoint: "http://127.0.0.1:1/v1",
+      model: "test-model",
+      readOnly: true,
+      approvalMode: "read-only",
+      maxSteps: 4,
+    });
+    try {
+      const roAgent = roApp.getAgent();
+      const roAuth = roAgent.createValidationCommandAuthorizer();
+      const decision = await roAuth({
+        command: "echo should-not-run",
+        cwd: repo.dir,
+        workspace: repo.dir,
+        shell: "bash",
+        timeoutSecs: 10,
+        required: true,
+      });
+      assert.equal(decision.allowed, false);
+      assert.match(decision.reason ?? "", /read-only/i);
+    } finally {
+      roApp.shutdown();
+    }
+
+    // Test 9b: Writable agent with objective + /requirements status --json + /status + decision + review
+    const app = new ApplicationCore({
+      workspace: repo.dir,
+      endpoint: "http://127.0.0.1:1/v1",
+      model: "test-model",
+      approvalMode: "auto",
+      maxSteps: 4,
+    });
+    try {
+      const agent = app.getAgent();
+      const ledger = createLedger("1. Add helper\n2. Verify build");
+      (agent as any).objective = ledger;
+
+      const host = {
+        app,
+        mode: () => "auto" as const,
+        setMode: () => {},
+        sessionId: () => "sess-e2e-v132-13",
+        setSessionId: () => {},
+        checkpoints: () => new CheckpointManager(repo.dir),
+        setWorkspace: () => {},
+        saveSession: () => {},
+        resumeSession: () => ({ ok: true, message: "ok" }),
+        history: () => [],
+        confirm: () => undefined,
+        receipt: () => [],
+      };
+      const signal = new AbortController().signal;
+
+      const addChk = await routeSlash(host, "requirements", "check add echo verified-ok", signal);
+      assert.equal(addChk.kind, "reply");
+      assert.equal(addChk.success, true);
+
+      const addDec = await routeSlash(host, "requirements", "decision add Confirm output format?", signal);
+      assert.equal(addDec.kind, "reply");
+      assert.equal(addDec.success, true);
+
+      // /status reflects BLOCKED because decision D1 is open
+      const st = await routeSlash(host, "status", "", signal);
+      assert.equal(st.kind, "reply");
+      assert.match(st.output, /task\s+BLOCKED/i);
+
+      // /requirements status --json returns valid machine-readable report with canClaimComplete=false
+      const jsonRes = await routeSlash(host, "requirements", "status --json", signal);
+      assert.equal(jsonRes.kind, "reply");
+      const parsed = JSON.parse(jsonRes.output);
+      assert.equal(parsed.status, "blocked");
+      assert.equal(parsed.canClaimComplete, false);
+      assert.equal(parsed.openDecisions.length, 1);
+
+      // Resolve decision via slash command -> no longer blocked by decision
+      const resDec = await routeSlash(host, "requirements", "decision resolve D1 Use JSON", signal);
+      assert.equal(resDec.kind, "reply");
+      assert.equal(resDec.success, true);
+
+      const jsonAfter = await routeSlash(host, "requirements", "status --json", signal);
+      assert.equal(jsonAfter.kind, "reply");
+      const parsedAfter = JSON.parse(jsonAfter.output);
+      assert.equal(parsedAfter.status, "planned");
+      assert.equal(parsedAfter.openDecisions.length, 0);
+    } finally {
+      app.shutdown();
+    }
+  } finally {
+    repo.cleanup();
+    stateDir.cleanup();
+  }
+});

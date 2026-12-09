@@ -1,0 +1,619 @@
+/**
+ * Collaborative Work & Optimistic Concurrency Coordinator (V132-12).
+ *
+ * Enforces safe coexistence with uncooperative external actors (users, IDEs, formatters,
+ * generators, CI, other coding clients) AND cooperating Nexus sessions/subagents:
+ *
+ * - Optimistic content-hash baselines captured on read/write and re-verified immediately
+ *   before committing writes (including in-worker Rust pre-rename TOCTOU checks).
+ * - Non-overlapping hunk preservation for edit_file / patch_file when external changes
+ *   occurred elsewhere in the same file, paired with explicit mixed-ownership tagging.
+ * - Typed 5-state mutation outcomes: APPLIED, ALREADY_APPLIED, NOT_APPLIED,
+ *   PARTIALLY_APPLIED, CONFLICTED, UNKNOWN.
+ * - Idempotent retry detection after uncertain/unknown outcomes.
+ * - Anti-retry-loop cap on consecutive conflicts against an unchanged disk hash.
+ * - Non-blocking advisory cross-session file claims stored in private state storage
+ *   (never inside the workspace; never treated as protection against uncooperative actors).
+ */
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
+import { withStateStoreGuard } from "./state_store_guard.js";
+import { pathEscapesRoot } from "../path_within.js";
+import { defaultSessionsDir } from "../session.js";
+
+const MAX_HASH_BYTES = 8 * 1024 * 1024;
+const MAX_CONSECUTIVE_CONFLICTS = 2;
+const ADVISORY_CLAIM_TTL_MS = 10 * 60 * 1000;
+
+export type MutationOutcome =
+  | "APPLIED"
+  | "ALREADY_APPLIED"
+  | "NOT_APPLIED"
+  | "PARTIALLY_APPLIED"
+  | "CONFLICTED"
+  | "UNKNOWN";
+
+export type ConflictCode =
+  | "CONFLICT_STALE_READ"
+  | "CONFLICT_CONCURRENT_CREATE"
+  | "CONFLICT_CONCURRENT_DELETE"
+  | "CONFLICT_STALE_DELETE"
+  | "CONFLICT_HUNK_OVERLAP"
+  | "CONFLICT_TOCTOU"
+  | "CONFLICT_RETRY_LIMIT"
+  | "PARTIAL_WRITE_DETECTED";
+
+export interface FileBaseline {
+  relPath: string;
+  exists: boolean;
+  sha256?: string;
+  size: number;
+  mtimeMs: number;
+  capturedAt: string;
+  source: "read" | "write" | "probe";
+}
+
+export interface PeerClaimWarning {
+  sessionId: string;
+  pid: number;
+  role?: string;
+  claimedAt: string;
+}
+
+export interface WritePreconditionResult {
+  allow: boolean;
+  outcome: MutationOutcome;
+  code?: ConflictCode | "ALREADY_APPLIED";
+  relPath?: string;
+  expectedSha256?: string;
+  expectedAbsent?: boolean;
+  baselineSha256?: string;
+  currentSha256?: string;
+  interveningExternalEdit?: boolean;
+  peerClaims?: PeerClaimWarning[];
+  message?: string;
+}
+
+export interface ActiveSessionClaim {
+  sessionId: string;
+  pid: number;
+  role?: string;
+  relPath: string;
+  claimedAt: string;
+  expiresAt: number;
+}
+
+interface WorkspaceClaimsFile {
+  version: 1;
+  workspace: string;
+  claims: ActiveSessionClaim[];
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+export function sha256String(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function normalizeRelPath(workspace: string, filePath: string): string | null {
+  const ws = path.resolve(workspace);
+  const abs = path.isAbsolute(filePath) ? path.normalize(filePath) : path.resolve(ws, filePath);
+  if (pathEscapesRoot(abs, ws)) return null;
+  const rel = path.relative(ws, abs).split(path.sep).join("/");
+  if (!rel || rel === "." || rel.startsWith("..")) return null;
+  return rel;
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === "EPERM";
+  }
+}
+
+export function captureFileBaseline(
+  workspace: string,
+  filePath: string,
+  source: FileBaseline["source"] = "probe",
+): FileBaseline | null {
+  const rel = normalizeRelPath(workspace, filePath);
+  if (!rel) return null;
+  const abs = path.resolve(workspace, rel);
+  const capturedAt = new Date().toISOString();
+  try {
+    const stat = fs.statSync(abs);
+    if (!stat.isFile()) return null;
+    if (stat.size > MAX_HASH_BYTES) {
+      return {
+        relPath: rel,
+        exists: true,
+        sha256: undefined,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        capturedAt,
+        source,
+      };
+    }
+    const buf = fs.readFileSync(abs);
+    return {
+      relPath: rel,
+      exists: true,
+      sha256: sha256Buffer(buf),
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      capturedAt,
+      source,
+    };
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      return {
+        relPath: rel,
+        exists: false,
+        size: 0,
+        mtimeMs: 0,
+        capturedAt,
+        source,
+      };
+    }
+    return null;
+  }
+}
+
+/**
+ * Detects whether a retried mutation is ALREADY present on disk (idempotent retry safety).
+ */
+export function detectIdempotentRetry(
+  toolName: string,
+  absPath: string,
+  args: Record<string, any>,
+  live: FileBaseline,
+): boolean {
+  if (toolName === "delete_file") {
+    return !live.exists;
+  }
+  if (toolName === "write_file" && typeof args.content === "string") {
+    if (!live.exists || !live.sha256) return false;
+    return live.sha256 === sha256String(args.content);
+  }
+  if (toolName === "edit_file" && typeof args.old_content === "string" && typeof args.new_content === "string") {
+    if (!live.exists || !args.new_content || args.old_content === args.new_content) return false;
+    try {
+      const current = fs.readFileSync(absPath, "utf8");
+      const normCurrent = current.replace(/\r\n/g, "\n");
+      const normOld = args.old_content.replace(/\r\n/g, "\n");
+      const normNew = args.new_content.replace(/\r\n/g, "\n");
+      return normCurrent.includes(normNew) && !normCurrent.includes(normOld);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export class WorkspaceConcurrencyCoordinator {
+  private workspace: string;
+  private sessionId: string;
+  private claimsDir: string;
+  private role?: string;
+  private readOnly: boolean;
+  private baselines = new Map<string, FileBaseline>();
+  /** Tracks consecutive conflicts on `(relPath, currentDiskSha256)` to break infinite retry loops. */
+  private conflictStreak = new Map<string, { diskKey: string; count: number }>();
+  /** Paths whose most recent mutation ended in UNKNOWN outcome (eligible for idempotent retry detection). */
+  private uncertainPaths = new Set<string>();
+
+  constructor(options: {
+    workspace: string;
+    sessionId: string;
+    sessionsDir?: string;
+    role?: string;
+    readOnly?: boolean;
+  }) {
+    this.workspace = path.resolve(options.workspace);
+    this.sessionId = options.sessionId;
+    this.claimsDir = path.join(options.sessionsDir || defaultSessionsDir(), "workspace-claims");
+    this.role = options.role;
+    this.readOnly = Boolean(options.readOnly);
+  }
+
+  public setWorkspace(workspace: string): void {
+    const resolved = path.resolve(workspace);
+    if (resolved !== this.workspace) {
+      this.releaseAllClaims();
+      this.workspace = resolved;
+      this.baselines.clear();
+      this.conflictStreak.clear();
+      this.uncertainPaths.clear();
+    }
+  }
+
+  public setSessionId(sessionId: string, sessionsDir?: string): void {
+    if (sessionId !== this.sessionId) {
+      this.releaseAllClaims();
+      this.sessionId = sessionId;
+    }
+    if (sessionsDir) {
+      this.claimsDir = path.join(sessionsDir, "workspace-claims");
+    }
+  }
+
+  public setReadOnly(readOnly: boolean): void {
+    this.readOnly = readOnly;
+  }
+
+  /** Clears stale in-memory read baselines on session resume so diverged post-interruption work is not clobbered. */
+  public resetBaselinesOnResume(): void {
+    this.baselines.clear();
+    this.conflictStreak.clear();
+  }
+
+  public getBaseline(filePath: string): FileBaseline | undefined {
+    const rel = normalizeRelPath(this.workspace, filePath);
+    return rel ? this.baselines.get(rel) : undefined;
+  }
+
+  /** Record a fresh read baseline (resets any conflict retry streak for that file). */
+  public recordRead(filePath: string): FileBaseline | null {
+    const snap = captureFileBaseline(this.workspace, filePath, "read");
+    if (!snap) return null;
+    this.baselines.set(snap.relPath, snap);
+    this.conflictStreak.delete(snap.relPath);
+    return snap;
+  }
+
+  /** Record a verified post-write baseline (clears conflict streaks & uncertain markers). */
+  public recordWriteSuccess(filePath: string): FileBaseline | null {
+    const snap = captureFileBaseline(this.workspace, filePath, "write");
+    if (!snap) return null;
+    this.baselines.set(snap.relPath, snap);
+    this.conflictStreak.delete(snap.relPath);
+    this.uncertainPaths.delete(snap.relPath);
+    return snap;
+  }
+
+  /** Record that a mutation had an uncertain/unknown outcome so the next retry checks idempotency first. */
+  public recordUncertainOutcome(filePath: string): void {
+    const rel = normalizeRelPath(this.workspace, filePath);
+    if (rel) this.uncertainPaths.add(rel);
+  }
+
+  /**
+   * Evaluates optimistic concurrency preconditions before dispatching a file mutation.
+   * Preserves non-overlapping hunk edits on `edit_file`/`patch_file` while refusing stale whole-file
+   * overwrites, stale deletes, concurrent creates, and infinite conflict retry loops.
+   */
+  public prepareWrite(
+    toolName: string,
+    filePath: string,
+    args: Record<string, any>,
+    options: { isRetry?: boolean } = {},
+  ): WritePreconditionResult {
+    const rel = normalizeRelPath(this.workspace, filePath);
+    if (!rel) return { allow: true, outcome: "NOT_APPLIED" };
+    const abs = path.resolve(this.workspace, rel);
+    const live = captureFileBaseline(this.workspace, abs, "probe");
+    if (!live) return { allow: true, outcome: "NOT_APPLIED", relPath: rel };
+
+    const baseline = this.baselines.get(rel);
+    const diskKey = live.exists ? (live.sha256 || `size:${live.size}`) : "ABSENT";
+    const peerClaims = this.getPeerClaims(rel);
+
+    // 1. Idempotent retry check after an uncertain/unknown outcome or explicit retry
+    if (options.isRetry || this.uncertainPaths.has(rel)) {
+      if (detectIdempotentRetry(toolName, abs, args, live)) {
+        this.recordWriteSuccess(abs);
+        return {
+          allow: false,
+          outcome: "ALREADY_APPLIED",
+          code: "ALREADY_APPLIED",
+          relPath: rel,
+          currentSha256: live.sha256,
+          peerClaims,
+          message: `ALREADY_APPLIED: The intended ${toolName} mutation on '${rel}' is already present on disk (verified current_sha256=${live.sha256 ?? "absent"}). Skipped duplicate write.`,
+        };
+      }
+    }
+
+    // 2. Anti-retry-loop guard against repeated conflicts on the same unchanged disk state
+    const streak = this.conflictStreak.get(rel);
+    if (streak && streak.diskKey === diskKey && streak.count >= MAX_CONSECUTIVE_CONFLICTS) {
+      return {
+        allow: false,
+        outcome: "CONFLICTED",
+        code: "CONFLICT_RETRY_LIMIT",
+        relPath: rel,
+        baselineSha256: baseline?.sha256,
+        currentSha256: live.sha256,
+        peerClaims,
+        message: `CONFLICT_RETRY_LIMIT: '${rel}' conflicted ${streak.count} times against unchanged disk state (${diskKey.slice(0, 12)}). Stop retrying stale edits; call read_file('${rel}') to inspect the current file or ask the operator how to resolve the conflict.`,
+      };
+    }
+
+    // 3. Explicit caller-supplied precondition (if any)
+    if (typeof args.expected_sha256 === "string" && args.expected_sha256.trim()) {
+      const exp = args.expected_sha256.trim();
+      if (!live.exists || live.sha256 !== exp) {
+        this.bumpConflictStreak(rel, diskKey);
+        return {
+          allow: false,
+          outcome: "CONFLICTED",
+          code: !live.exists ? "CONFLICT_CONCURRENT_DELETE" : "CONFLICT_STALE_READ",
+          relPath: rel,
+          baselineSha256: exp,
+          currentSha256: live.sha256,
+          peerClaims,
+          message: `CONFLICT_STALE_READ: '${rel}' changed since expected baseline (expected_sha256=${exp.slice(0, 12)}, current_sha256=${live.sha256?.slice(0, 12) ?? "absent"}). No changes written; re-read the file first.`,
+        };
+      }
+    }
+
+    const interveningExternalEdit = Boolean(
+      baseline &&
+      ((baseline.exists !== live.exists) || (baseline.exists && live.exists && baseline.sha256 && live.sha256 && baseline.sha256 !== live.sha256)),
+    );
+
+    // 4. Whole-file overwrite & create protection (`write_file`)
+    if (toolName === "write_file") {
+      if (baseline && !baseline.exists && live.exists) {
+        this.bumpConflictStreak(rel, diskKey);
+        return {
+          allow: false,
+          outcome: "CONFLICTED",
+          code: "CONFLICT_CONCURRENT_CREATE",
+          relPath: rel,
+          currentSha256: live.sha256,
+          peerClaims,
+          message: `CONFLICT_CONCURRENT_CREATE: '${rel}' did not exist when Nexus last checked, but was created by another actor (current_sha256=${live.sha256?.slice(0, 12)}). Preserved external file; call read_file('${rel}') before modifying.`,
+        };
+      }
+      if (baseline && baseline.exists && !live.exists) {
+        this.bumpConflictStreak(rel, diskKey);
+        return {
+          allow: false,
+          outcome: "CONFLICTED",
+          code: "CONFLICT_CONCURRENT_DELETE",
+          relPath: rel,
+          baselineSha256: baseline.sha256,
+          peerClaims,
+          message: `CONFLICT_CONCURRENT_DELETE: '${rel}' was deleted or moved by another actor after Nexus read it (expected_sha256=${baseline.sha256?.slice(0, 12)}). Re-check workspace state before recreating.`,
+        };
+      }
+      if (baseline && baseline.exists && live.exists && baseline.sha256 && live.sha256 && baseline.sha256 !== live.sha256) {
+        this.bumpConflictStreak(rel, diskKey);
+        return {
+          allow: false,
+          outcome: "CONFLICTED",
+          code: "CONFLICT_STALE_READ",
+          relPath: rel,
+          baselineSha256: baseline.sha256,
+          currentSha256: live.sha256,
+          interveningExternalEdit: true,
+          peerClaims,
+          message: `CONFLICT_STALE_READ: '${rel}' was modified by another actor after Nexus last read/wrote it (expected_sha256=${baseline.sha256.slice(0, 12)}, current_sha256=${live.sha256.slice(0, 12)}). Refused whole-file overwrite to preserve concurrent edits. Re-read '${rel}' and apply targeted changes with edit_file or patch_file.`,
+        };
+      }
+      return {
+        allow: true,
+        outcome: "NOT_APPLIED",
+        relPath: rel,
+        expectedSha256: live.exists ? live.sha256 : undefined,
+        expectedAbsent: !live.exists ? true : undefined,
+        baselineSha256: baseline?.sha256,
+        currentSha256: live.sha256,
+        peerClaims,
+      };
+    }
+
+    // 5. Stale delete protection (`delete_file`)
+    if (toolName === "delete_file") {
+      if (baseline && baseline.exists && live.exists && baseline.sha256 && live.sha256 && baseline.sha256 !== live.sha256) {
+        this.bumpConflictStreak(rel, diskKey);
+        return {
+          allow: false,
+          outcome: "CONFLICTED",
+          code: "CONFLICT_STALE_DELETE",
+          relPath: rel,
+          baselineSha256: baseline.sha256,
+          currentSha256: live.sha256,
+          interveningExternalEdit: true,
+          peerClaims,
+          message: `CONFLICT_STALE_DELETE: '${rel}' was modified by another actor after Nexus last read it (expected_sha256=${baseline.sha256.slice(0, 12)}, current_sha256=${live.sha256.slice(0, 12)}). Refused deletion to preserve concurrent edits.`,
+        };
+      }
+      return {
+        allow: true,
+        outcome: "NOT_APPLIED",
+        relPath: rel,
+        expectedSha256: live.exists ? live.sha256 : undefined,
+        baselineSha256: baseline?.sha256,
+        currentSha256: live.sha256,
+        peerClaims,
+      };
+    }
+
+    // 6. Targeted hunk mutation (`edit_file` / `patch_file`):
+    // Allow independent edits to non-overlapping hunks on disk while guarding exact pre-rename TOCTOU!
+    if (baseline && baseline.exists && !live.exists) {
+      this.bumpConflictStreak(rel, diskKey);
+      return {
+        allow: false,
+        outcome: "CONFLICTED",
+        code: "CONFLICT_CONCURRENT_DELETE",
+        relPath: rel,
+        baselineSha256: baseline.sha256,
+        peerClaims,
+        message: `CONFLICT_CONCURRENT_DELETE: '${rel}' was deleted or moved by another actor after Nexus read it (expected_sha256=${baseline.sha256?.slice(0, 12)}).`,
+      };
+    }
+
+    return {
+      allow: true,
+      outcome: "NOT_APPLIED",
+      relPath: rel,
+      expectedSha256: live.exists ? live.sha256 : undefined,
+      baselineSha256: baseline?.sha256,
+      currentSha256: live.sha256,
+      interveningExternalEdit,
+      peerClaims,
+    };
+  }
+
+  /**
+   * Classifies a failed edit/patch execution so overlapping concurrent edits produce a structured
+   * `CONFLICT_HUNK_OVERLAP` / `CONFLICT_TOCTOU` result rather than a generic mismatch error.
+   */
+  public classifyWriteFailure(
+    toolName: string,
+    filePath: string,
+    precondition: WritePreconditionResult,
+    rawError: string,
+  ): { outcome: MutationOutcome; code?: ConflictCode; enrichedError: string } {
+    const rel = precondition.relPath || normalizeRelPath(this.workspace, filePath) || filePath;
+    const live = captureFileBaseline(this.workspace, filePath, "probe");
+    const diskKey = live?.exists ? (live.sha256 || `size:${live.size}`) : "ABSENT";
+
+    if (rawError.includes("PARTIAL_WRITE_DETECTED")) {
+      this.uncertainPaths.add(rel);
+      return { outcome: "PARTIALLY_APPLIED", code: "PARTIAL_WRITE_DETECTED", enrichedError: rawError };
+    }
+    if (rawError.includes("CONFLICT_TOCTOU")) {
+      this.bumpConflictStreak(rel, diskKey);
+      return { outcome: "CONFLICTED", code: "CONFLICT_TOCTOU", enrichedError: rawError };
+    }
+    if (
+      (toolName === "edit_file" || toolName === "patch_file") &&
+      precondition.interveningExternalEdit &&
+      /Could not find exact text match|Hunk failed to match context|No exact match/i.test(rawError)
+    ) {
+      this.bumpConflictStreak(rel, diskKey);
+      const enriched =
+        `CONFLICT_HUNK_OVERLAP: '${rel}' was modified by another actor after Nexus read it ` +
+        `(read_sha256=${precondition.baselineSha256?.slice(0, 12) ?? "unknown"}, current_sha256=${live?.sha256?.slice(0, 12) ?? "unknown"}), ` +
+        `and the target hunk no longer matches. Both sides were preserved (no write occurred). ` +
+        `Call read_file('${rel}') to refresh your baseline and re-apply only against the current content.\nDetail: ${rawError}`;
+      return { outcome: "CONFLICTED", code: "CONFLICT_HUNK_OVERLAP", enrichedError: enriched };
+    }
+    return { outcome: "NOT_APPLIED", enrichedError: rawError };
+  }
+
+  private bumpConflictStreak(rel: string, diskKey: string): void {
+    const prev = this.conflictStreak.get(rel);
+    if (prev && prev.diskKey === diskKey) {
+      prev.count += 1;
+    } else {
+      this.conflictStreak.set(rel, { diskKey, count: 1 });
+    }
+  }
+
+  // --- Advisory Cross-Session File Claims (private state dir, never inside workspace) ---
+
+  private claimsFilePath(): string {
+    const wsHash = createHash("sha256").update(this.workspace).digest("hex").slice(0, 24);
+    return path.join(this.claimsDir, `${wsHash}.json`);
+  }
+
+  private readClaimsLocked(file: string): WorkspaceClaimsFile {
+    const now = Date.now();
+    if (!fs.existsSync(file)) {
+      return { version: 1, workspace: this.workspace, claims: [] };
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<WorkspaceClaimsFile>;
+      const claims = Array.isArray(parsed.claims)
+        ? parsed.claims.filter(
+            (c): c is ActiveSessionClaim =>
+              Boolean(c) &&
+              typeof c.sessionId === "string" &&
+              typeof c.relPath === "string" &&
+              typeof c.pid === "number" &&
+              typeof c.expiresAt === "number" &&
+              c.expiresAt > now &&
+              isProcessAlive(c.pid),
+          )
+        : [];
+      return { version: 1, workspace: this.workspace, claims };
+    } catch {
+      return { version: 1, workspace: this.workspace, claims: [] };
+    }
+  }
+
+  /** Returns active advisory claims by OTHER live Nexus sessions on `relPath`. */
+  public getPeerClaims(relPath: string): PeerClaimWarning[] {
+    try {
+      const file = this.claimsFilePath();
+      if (!fs.existsSync(file)) return [];
+      const data = this.readClaimsLocked(file);
+      return data.claims
+        .filter((c) => c.relPath === relPath && c.sessionId !== this.sessionId)
+        .map((c) => ({ sessionId: c.sessionId, pid: c.pid, role: c.role, claimedAt: c.claimedAt }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** Publishes an advisory claim for this session on `filePath` (no-op in read-only mode). */
+  public claimPath(filePath: string): PeerClaimWarning[] {
+    if (this.readOnly) return [];
+    const rel = normalizeRelPath(this.workspace, filePath);
+    if (!rel) return [];
+    try {
+      ensurePrivateDir(this.claimsDir);
+      const file = this.claimsFilePath();
+      return withStateStoreGuard(this.claimsDir, () => {
+        const data = this.readClaimsLocked(file);
+        const peers = data.claims
+          .filter((c) => c.relPath === rel && c.sessionId !== this.sessionId)
+          .map((c) => ({ sessionId: c.sessionId, pid: c.pid, role: c.role, claimedAt: c.claimedAt }));
+        const now = Date.now();
+        const filtered = data.claims.filter((c) => !(c.relPath === rel && c.sessionId === this.sessionId));
+        filtered.push({
+          sessionId: this.sessionId,
+          pid: process.pid,
+          ...(this.role ? { role: this.role } : {}),
+          relPath: rel,
+          claimedAt: new Date(now).toISOString(),
+          expiresAt: now + ADVISORY_CLAIM_TTL_MS,
+        });
+        writePrivateFile(file, JSON.stringify({ version: 1, workspace: this.workspace, claims: filtered }, null, 2));
+        return peers;
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  public releasePath(filePath: string): void {
+    if (this.readOnly) return;
+    const rel = normalizeRelPath(this.workspace, filePath);
+    if (!rel) return;
+    try {
+      const file = this.claimsFilePath();
+      if (!fs.existsSync(file)) return;
+      withStateStoreGuard(this.claimsDir, () => {
+        const data = this.readClaimsLocked(file);
+        const remaining = data.claims.filter((c) => !(c.relPath === rel && c.sessionId === this.sessionId));
+        writePrivateFile(file, JSON.stringify({ version: 1, workspace: this.workspace, claims: remaining }, null, 2));
+      });
+    } catch {}
+  }
+
+  public releaseAllClaims(): void {
+    if (this.readOnly) return;
+    try {
+      const file = this.claimsFilePath();
+      if (!fs.existsSync(file)) return;
+      withStateStoreGuard(this.claimsDir, () => {
+        const data = this.readClaimsLocked(file);
+        const remaining = data.claims.filter((c) => c.sessionId !== this.sessionId);
+        writePrivateFile(file, JSON.stringify({ version: 1, workspace: this.workspace, claims: remaining }, null, 2));
+      });
+    } catch {}
+  }
+}

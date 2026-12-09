@@ -195,6 +195,9 @@ export function geminiStreamParser(owner: string, onToken?: (t: string) => void)
       sawBlock = blocked(ev) ?? sawBlock;
       const cand = Array.isArray(ev?.candidates) ? ev.candidates[0] : undefined;
       if (!cand) return;
+      if (reason && (cand.finishReason || (Array.isArray(cand.content?.parts) && cand.content.parts.length > 0))) {
+        throw new ProviderStreamError("Received candidate data after finishReason", undefined, text, true);
+      }
       for (const p of Array.isArray(cand.content?.parts) ? cand.content.parts : []) {
         const last = parts[parts.length - 1];
         // Consecutive text fragments of the same kind (answer or thought) are one part; a signature rides the fragment it signs.

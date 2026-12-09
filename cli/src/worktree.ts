@@ -15,6 +15,7 @@ import { ensureWorktree } from "./worktrunk/core.js";
 import { openRepo } from "./worktrunk/repo.js";
 import { git as pinnedGit, nestedRepositoryReason, printable } from "./worktrunk/git.js";
 import { validateBranchName } from "./worktrunk/paths.js";
+import { withGitMutationGuard } from "./core/git_coordination.js";
 export { ensureGitExclude };
 
 export interface WorktreeInfo {
@@ -30,6 +31,8 @@ export interface WorktreeCreateResult {
   worktreePath: string;
   branch: string;
   created: boolean;
+  /** Destination HEAD SHA captured when the worktree branched (for destination-drift detection at merge). */
+  baseHead?: string;
 }
 
 export interface WorktreeMergeResult {
@@ -37,6 +40,12 @@ export interface WorktreeMergeResult {
   taskId: string;
   branch: string;
   commitsMerged: number;
+  conflict?: boolean;
+  code?: string;
+  conflictingFiles?: string[];
+  expectedDestinationHead?: string;
+  currentDestinationHead?: string;
+  patchSummary?: string;
   error?: string;
 }
 
@@ -149,6 +158,10 @@ export class WorktreeManager {
     }
 
     try {
+      let baseHead: string | undefined;
+      try {
+        baseHead = pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", startPoint || "HEAD"]).stdout.trim() || undefined;
+      } catch {}
       // Add worktree branching from startPoint (default HEAD): HEAD is the originating checkout's, not the main one's
       execFileSync("git", ["worktree", "add", "-b", branch, worktreePath, startPoint || "HEAD"], {
         cwd: this.checkoutRoot,
@@ -161,6 +174,7 @@ export class WorktreeManager {
         worktreePath,
         branch,
         created: true,
+        ...(baseHead ? { baseHead } : {}),
       };
     } catch (err: any) {
       throw new Error(`Failed to create git worktree: ${err.stderr || err.message}`);
@@ -392,7 +406,14 @@ export class WorktreeManager {
     commitMessage: string = `nexus: apply verified speculative changes from ${taskId}`,
     validationReceipt?: ValidationReceipt,
     candidateTracker?: CandidateTracker,
-    options?: { requireValidation?: boolean }
+    options?: {
+      requireValidation?: boolean;
+      /** Destination HEAD SHA captured when worktree/patch was created; detects destination movement (V132-12). */
+      expectedDestinationHead?: string;
+      /** Set true only when explicitly opting to merge onto a moved destination (still aborts cleanly on conflict). */
+      allowDestinationAdvance?: boolean;
+      locksDir?: string;
+    }
   ): WorktreeMergeResult {
     const worktreePath = path.join(this.getWorktreesBaseDir(), taskId);
     const branch = `nexus/${taskId}`;
@@ -482,43 +503,104 @@ export class WorktreeManager {
     }
 
     try {
-      // 1. In worktree: commit any modified or untracked files
-      const statusOut = pinnedGit(worktreePath, ["status", "--porcelain"]).stdout.trim();
+      return withGitMutationGuard(this.gitRoot, () => {
+        // 1. Re-check destination HEAD movement before mutating destination refs (V132-12)
+        let currentDestinationHead: string | undefined;
+        try {
+          currentDestinationHead = pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim() || undefined;
+        } catch {}
 
-      let hasCommits = false;
-      if (statusOut.length > 0) {
-        pinnedGit(worktreePath, ["add", "-A"]);
-        pinnedGit(worktreePath, ["commit", "-m", commitMessage]);
-        hasCommits = true;
-      }
+        // Capture worktree status and commit any uncommitted worktree changes onto the speculative branch first
+        const statusOut = pinnedGit(worktreePath, ["status", "--porcelain"]).stdout.trim();
 
-      // Check commit count on branch relative to main branch
-      let commitCount = hasCommits ? 1 : 0;
-      try {
-        const countOut = pinnedGit(this.checkoutRoot, ["rev-list", "--count", "--end-of-options", `HEAD..refs/heads/${branch}`]).stdout.trim();
-        commitCount = Math.max(commitCount, parseInt(countOut, 10) || 0);
-      } catch {}
+        let hasCommits = false;
+        if (statusOut.length > 0) {
+          pinnedGit(worktreePath, ["add", "-A"]);
+          pinnedGit(worktreePath, ["commit", "-m", commitMessage]);
+          hasCommits = true;
+        }
 
-      // 2. Merge speculative branch into the active branch of the originating checkout
-      if (commitCount > 0) {
-        pinnedGit(this.checkoutRoot, ["merge", "--no-ff", "-m", commitMessage, "--end-of-options", `refs/heads/${branch}`]);
-      }
+        // Exact patch summary for operator visibility
+        let patchSummary = "";
+        try {
+          patchSummary = pinnedGit(this.checkoutRoot, ["diff", "--stat", "--end-of-options", `HEAD...refs/heads/${branch}`]).stdout.trim();
+        } catch {}
 
-      // 3. Remove worktree and delete branch
-      this.discardWorktree(taskId);
+        if (
+          options?.expectedDestinationHead &&
+          currentDestinationHead &&
+          currentDestinationHead !== options.expectedDestinationHead &&
+          !options.allowDestinationAdvance
+        ) {
+          return {
+            success: false,
+            conflict: true,
+            code: "DESTINATION_MOVED",
+            taskId,
+            branch,
+            commitsMerged: 0,
+            expectedDestinationHead: options.expectedDestinationHead,
+            currentDestinationHead,
+            ...(patchSummary ? { patchSummary } : {}),
+            error: `DESTINATION_MOVED: Destination branch HEAD moved from ${options.expectedDestinationHead.slice(0, 12)} to ${currentDestinationHead.slice(0, 12)} since worktree '${taskId}' was created. Review the patch and rebase or re-verify before merging.`,
+          };
+        }
 
-      return {
-        success: true,
-        taskId,
-        branch,
-        commitsMerged: commitCount,
-      };
+        // Check commit count on branch relative to destination HEAD
+        let commitCount = hasCommits ? 1 : 0;
+        try {
+          const countOut = pinnedGit(this.checkoutRoot, ["rev-list", "--count", "--end-of-options", `HEAD..refs/heads/${branch}`]).stdout.trim();
+          commitCount = Math.max(commitCount, parseInt(countOut, 10) || 0);
+        } catch {}
+
+        // 2. Merge speculative branch into the active branch of the originating checkout.
+        // On textual conflict, ALWAYS abort the merge so the user's checkout is NEVER left stuck in MERGING state!
+        if (commitCount > 0) {
+          try {
+            pinnedGit(this.checkoutRoot, ["merge", "--no-ff", "-m", commitMessage, "--end-of-options", `refs/heads/${branch}`]);
+          } catch (mergeErr: any) {
+            let conflictingFiles: string[] = [];
+            try {
+              const cf = pinnedGit(this.checkoutRoot, ["diff", "--name-only", "--diff-filter=U"]).stdout.trim();
+              if (cf) conflictingFiles = cf.split("\n").map((s) => s.trim()).filter(Boolean);
+            } catch {}
+            try {
+              pinnedGit(this.checkoutRoot, ["merge", "--abort"]);
+            } catch {}
+            return {
+              success: false,
+              conflict: true,
+              code: "MERGE_CONFLICT",
+              taskId,
+              branch,
+              commitsMerged: 0,
+              ...(conflictingFiles.length ? { conflictingFiles } : {}),
+              ...(options?.expectedDestinationHead ? { expectedDestinationHead: options.expectedDestinationHead } : {}),
+              ...(currentDestinationHead ? { currentDestinationHead } : {}),
+              ...(patchSummary ? { patchSummary } : {}),
+              error: `MERGE_CONFLICT: Merging '${branch}' conflicted${conflictingFiles.length ? ` in: ${conflictingFiles.join(", ")}` : ""}. Merge aborted cleanly; destination checkout is untouched and worktree '${worktreePath}' was preserved for resolution.`,
+            };
+          }
+        }
+
+        // 3. Remove worktree and delete branch only after clean merge
+        this.discardWorktree(taskId);
+
+        return {
+          success: true,
+          taskId,
+          branch,
+          commitsMerged: commitCount,
+          ...(patchSummary ? { patchSummary } : {}),
+        };
+      }, { locksDir: options?.locksDir });
     } catch (err: any) {
       return {
         success: false,
         taskId,
         branch,
         commitsMerged: 0,
+        ...(err?.code ? { code: String(err.code) } : {}),
         error: err.stderr || err.message,
       };
     }

@@ -129,6 +129,7 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
   return {
     text: () => text,
     event(_name, ev) {
+      if (final) throw new ProviderStreamError("Received stream event after the response terminal event", undefined, text, true);
       switch (ev?.type) {
         case "response.output_text.delta":
           text += ev.delta ?? "";

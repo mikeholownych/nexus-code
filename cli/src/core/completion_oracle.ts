@@ -219,7 +219,7 @@ export async function captureChangeBaselineImpl(this: any, confirmHandler?: Conf
   }
   this.judgeReceiptBaselineOnce(); // see the field: verification proceeds, no receipt is issued
   try {
-    const tests = snapshotTests(this.config.workspace);
+    const tests = snapshotTests(this.config.workspace, undefined, command);
     const trustedDeliverables = [...(this.config.trustedDeliverableFiles ?? [])];
     const definition = this.verifierDefinitionAtCapture(command, trustedDeliverables);
     if (configured) {

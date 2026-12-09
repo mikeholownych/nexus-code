@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   OperationGit,
   ensureIntegrationWorktree,
@@ -12,7 +13,7 @@ import {
   planOperationGit,
 } from "../src/core/operation_git.js";
 import { OperationRunner, type WorkUnitExecutor } from "../src/core/operation_runner.js";
-import { newOperation, type DurableOperationState, type UnitRunResult, type WorkUnit } from "../src/core/operation.js";
+import { newOperation, type DurableOperationState, type QualityCheckRun, type UnitRunResult, type WorkUnit } from "../src/core/operation.js";
 import { ResourceRegistry, type ResourceDescriptor } from "../src/core/resources.js";
 import { ConvergenceScheduler } from "../src/core/scheduler.js";
 
@@ -43,6 +44,37 @@ function resource(): ResourceDescriptor {
     model: "m",
     capabilities: ["tools"],
     rank: 0,
+  };
+}
+
+const CANDIDATE_CHECK = "git show --check --oneline HEAD";
+
+function assuranceExecutor(delegate: WorkUnitExecutor): WorkUnitExecutor {
+  return {
+    integrationPolicy: () => ({ verificationCommands: [CANDIDATE_CHECK] }),
+    async run(current, selected, ctx) {
+      const reviewRole = current.role === "quality_ai_slop" ? "ai_slop"
+        : current.role === "quality_security" ? "security"
+          : current.role === "quality_code" ? "code" : undefined;
+      const binding = ctx.qualityReviewBinding;
+      if (reviewRole && binding) {
+        const evidence = [{ path: binding.changedPaths?.[0] ?? "file.txt", lineStart: 1, lineEnd: 1, kind: "diff" }];
+        const common = {
+          role: reviewRole, promptVersion: "1", changeId: binding.changeId,
+          baseRevision: binding.baseRevision, candidateRevision: binding.candidateRevision,
+          contextDigest: binding.bindingSha256, reviewStatus: "COMPLETE", findings: [], limitations: [],
+        };
+        const report = reviewRole === "ai_slop" ? {
+          ...common, rating: "Low", slopConcern: false,
+          topReasons: [{ reason: "No concern supported by the candidate.", evidence }, { reason: "No second concern supported.", evidence }],
+        } : reviewRole === "security" ? { ...common, securityConcern: false } : {
+          ...common, defectFound: false,
+          navigation: { changedSymbols: [], callersInspected: [], calleesInspected: [], constraintsAndTestsInspected: [], untracedAreas: [] },
+        };
+        return { kind: "completed", summary: JSON.stringify(report), outcome: "REVIEW_SUBMITTED" };
+      }
+      return delegate.run(current, selected, ctx);
+    },
   };
 }
 
@@ -121,6 +153,164 @@ test("a unit runs on its own worktree and its changes integrate into the operati
   if (again.kind === "nothing") assert.equal(again.receipt.verification, "ALREADY_INTEGRATED");
 });
 
+test("freezes a unit candidate to an exact commit, trees, paths and binary patch digest", async () => {
+  const root = repo();
+  const ownerHead = git(root, ["rev-parse", "HEAD"]);
+  const p = plan(root, "freeze-test");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prep = ops.prepareUnit(unit("u-freeze"));
+
+  fs.writeFileSync(path.join(prep.workspace, "delete.txt"), "delete me\n");
+  git(prep.workspace, ["add", "delete.txt"]);
+  git(prep.workspace, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "seed deletion"]);
+  const beforeCandidate = git(prep.workspace, ["rev-parse", "HEAD"]);
+  fs.writeFileSync(path.join(prep.workspace, "file.txt"), "staged replacement\n");
+  git(prep.workspace, ["add", "file.txt"]);
+  fs.writeFileSync(path.join(prep.workspace, "new.txt"), "untracked addition\n");
+  fs.rmSync(path.join(prep.workspace, "delete.txt"));
+
+  const frozen = ops.freezeCandidate("u-freeze");
+  assert.equal(frozen.unitId, "u-freeze");
+  assert.equal(frozen.baseRevision, beforeCandidate);
+  assert.equal(frozen.candidateRevision, git(prep.workspace, ["rev-parse", "HEAD"]));
+  assert.equal(frozen.baseTree, git(prep.workspace, ["rev-parse", `${frozen.baseRevision}^{tree}`]));
+  assert.equal(frozen.candidateTree, git(prep.workspace, ["rev-parse", `${frozen.candidateRevision}^{tree}`]));
+  assert.deepEqual(frozen.changedPaths, ["delete.txt", "file.txt", "new.txt"]);
+  const expectedPatch = execFileSync("git", ["diff", "--binary", "--no-ext-diff", "--no-textconv", frozen.baseRevision, frozen.candidateRevision], {
+    cwd: prep.workspace,
+    encoding: "buffer",
+  });
+  assert.equal(frozen.patchSha256, createHash("sha256").update(expectedPatch).digest("hex"));
+  assert.equal(git(prep.workspace, ["status", "--porcelain"]), "", "freezing commits all tracked and untracked candidate edits");
+  assert.equal(git(root, ["rev-parse", "HEAD"]), ownerHead, "the owner checkout remains untouched");
+
+  const reviewDiff = ops.qualityReviewDiff("u-freeze", frozen);
+  assert.equal(reviewDiff.patchSha256, frozen.patchSha256);
+  assert.deepEqual(reviewDiff.changedPaths, frozen.changedPaths);
+  assert.equal(reviewDiff.omitted + reviewDiff.omittedNew + reviewDiff.omittedNested, 0);
+  assert.match(reviewDiff.text, /staged replacement/);
+  assert.match(reviewDiff.text, /untracked addition/);
+
+  const integrated = await ops.integrate(unit("u-freeze"), completed());
+  assert.equal(integrated.kind, "integrated");
+  if (integrated.kind === "integrated") assert.equal(integrated.receipt.commit, frozen.candidateRevision);
+});
+
+test("candidate freezing re-reads same-size changes despite a fresh private-index timestamp", () => {
+  const root = repo();
+  fs.writeFileSync(path.join(root, "stale.txt"), "old\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-qm", "add tracked snapshot fixture"]);
+  const state = isolatedState([{ id: "u-racy" }], root);
+  const ops = new OperationGit(plan(root, state.id), state.git!);
+  const prepared = ops.prepareUnit(unit("u-racy"));
+  git(root, ["config", "core.trustctime", "false"]);
+
+  const stalePath = path.join(prepared.workspace, "stale.txt");
+  const cachedTime = new Date(Date.now() - 10_000);
+  fs.utimesSync(stalePath, cachedTime, cachedTime);
+  git(prepared.workspace, ["update-index", "--refresh", "--", "stale.txt"]);
+  fs.writeFileSync(stalePath, "new\n");
+  fs.utimesSync(stalePath, cachedTime, cachedTime);
+  fs.writeFileSync(path.join(prepared.workspace, "file.txt"), "changed\n");
+  assert.equal(git(prepared.workspace, ["status", "--porcelain"]), "M file.txt", "the ordinary dirty path enters candidate snapshotting while stale.txt keeps its cached stat");
+
+  const candidate = ops.freezeCandidate("u-racy");
+  assert.equal(git(prepared.workspace, ["show", `${candidate.candidateRevision}:stale.txt`]), "new", "candidate snapshot must include content hidden by stale stat data");
+  assert.equal(git(prepared.workspace, ["status", "--porcelain"]), "", "the frozen candidate leaves no uncommitted work behind");
+});
+
+test("candidate verification runs in a disposable checkout of the frozen candidate before integration", async () => {
+  const root = repo();
+  const p = plan(root, "candidate-check");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prepared = ops.prepareUnit(unit("u-check"));
+  fs.writeFileSync(path.join(prepared.workspace, "checked.txt"), "candidate\n");
+  const candidate = ops.freezeCandidate("u-check");
+  const definition = { id: "candidate-file", purpose: "candidate is present", command: "test -f checked.txt", requirement: "required" as const, cwd: ".", timeoutMs: 10_000 };
+  const startedAt = new Date().toISOString();
+  const pending: QualityCheckRun = {
+    runId: "7f79a1d2-0a39-4d3c-9b02-71b6dbb10db8", checkId: definition.id, required: true, applicability: "APPLICABLE",
+    command: definition.command, workingDirectory: definition.cwd, configurationSha256: "a".repeat(64),
+    tool: "nexus-verifier-shell", toolVersion: process.version, startedAt, outcome: "PENDING",
+  };
+  const result = await ops.runFrozenCandidateCheck(pending, candidate, definition);
+  assert.equal(result.outcome, "PASSED");
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.outputSha256?.length, 64);
+  assert.equal(git(p.integrationWorktree, ["rev-parse", "HEAD"]), p.baseCommit, "candidate check must precede integration");
+  assert.equal(fs.existsSync(path.join(p.baseDir, "quality-checks", pending.runId)), false, "temporary check worktree must be removed");
+  assert.equal(fs.existsSync(path.join(prepared.workspace, "checked.txt")), true, "the agent-owned candidate checkout is not used as the verifier workspace");
+});
+
+test("a test verifier that exits successfully without executing tests is not a passing candidate check", async () => {
+  const root = repo();
+  const p = plan(root, "empty-test-verifier");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prepared = ops.prepareUnit(unit("u-empty-tests"));
+  fs.writeFileSync(path.join(prepared.workspace, "checked.txt"), "candidate\n");
+  const candidate = ops.freezeCandidate("u-empty-tests");
+  const definition = { id: "operator-test-verifier", purpose: "Run the operator test verifier", command: "node --test", requirement: "required" as const, cwd: ".", timeoutMs: 10_000 };
+  const pending: QualityCheckRun = {
+    runId: "a5f856ef-5a0d-4e96-a522-d677e62e5052", checkId: definition.id, required: true, applicability: "APPLICABLE",
+    command: definition.command, workingDirectory: definition.cwd, configurationSha256: "a".repeat(64),
+    tool: "nexus-verifier-shell", toolVersion: process.version, startedAt: new Date().toISOString(), outcome: "PENDING",
+  };
+
+  const result = await ops.runFrozenCandidateCheck(pending, candidate, definition);
+
+  assert.equal(result.outcome, "FAILED");
+  assert.match(result.failureReason ?? "", /did not establish that any tests executed/);
+});
+
+test("integration refuses a candidate that changed after its frozen review identity", async () => {
+  const root = repo();
+  const p = plan(root, "stale-freeze-test");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prep = ops.prepareUnit(unit("u-stale"));
+  fs.writeFileSync(path.join(prep.workspace, "reviewed.txt"), "reviewed content\n");
+  const frozen = ops.freezeCandidate("u-stale");
+  const integrationTip = ops.currentTip();
+
+  fs.writeFileSync(path.join(prep.workspace, "after-review.txt"), "late unreviewed content\n");
+  const refused = await ops.integrate(unit("u-stale"), completed(), { frozenCandidate: frozen });
+  assert.equal(refused.kind, "failed");
+  if (refused.kind === "failed") assert.match(refused.reason, /candidate changed after its quality evidence was frozen/);
+  assert.equal(ops.currentTip(), integrationTip, "stale evidence cannot move the integration branch");
+  assert.equal(fs.readFileSync(path.join(prep.workspace, "after-review.txt"), "utf8"), "late unreviewed content\n", "new work is retained for another review");
+
+  const retried = await ops.integrate(unit("u-stale"), completed());
+  assert.equal(retried.kind, "integrated");
+  if (retried.kind === "integrated") assert.ok(retried.receipt.commit !== frozen.candidateRevision);
+});
+
+test("candidate freezing refuses worktree clean filters without executing them or losing work", () => {
+  const root = repo();
+  const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-filter-marker-"));
+  const marker = path.join(markerDir, "filter-ran");
+  const p = plan(root, "filter-freeze-test");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prep = ops.prepareUnit(unit("u-filter"));
+  fs.writeFileSync(path.join(prep.workspace, ".gitattributes"), "*.txt filter=hostile\n");
+  fs.writeFileSync(path.join(prep.workspace, "hostile.txt"), "candidate bytes\n");
+  git(prep.workspace, ["config", "filter.hostile.clean", "sh -c 'touch " + marker + "; cat'"]);
+
+  assert.throws(() => ops.freezeCandidate("u-filter"), /clean\/smudge filter|filter=.*no workaround/i);
+  assert.equal(fs.existsSync(marker), false, "candidate freezing must never execute the worktree's clean filter");
+  assert.equal(fs.readFileSync(path.join(prep.workspace, "hostile.txt"), "utf8"), "candidate bytes\n", "refusal preserves the worktree content");
+  assert.equal(git(prep.workspace, ["rev-parse", "HEAD"]), state.units["u-filter"].baseCommit, "refusal leaves the candidate branch unchanged");
+});
+
 test("a unit with no changes integrates as NO_CHANGES without moving the tip", async () => {
   const root = repo();
   const p = plan(root);
@@ -164,7 +354,7 @@ test("a conflicting merge aborts, keeps both branches, and reports the conflicte
   assert.equal(ops.currentTip(), tipAfterFirst, "a conflict must not move the integration tip");
   assert.equal(fs.readFileSync(path.join(p.integrationWorktree, "file.txt"), "utf8"), "from u1\n");
   assert.equal(git(p.integrationWorktree, ["status", "--porcelain"]), "", "the merge is aborted, leaving a clean worktree");
-  assert.equal(git(root, ["rev-parse", "--verify", `refs/heads/${b.branch}`]).length > 0, true);
+  assert.ok(git(root, ["rev-parse", "--verify", "refs/heads/" + b.branch]).length > 0);
 });
 
 test("the merged tree is re-verified, and a failure resets the merge", async () => {
@@ -256,12 +446,13 @@ function isolatedState(units: Array<{ id: string; dependsOn?: string[] }>, works
   const state = newOperation(
     "op-runner",
     "integrate isolated units",
-    units.map((entry) => ({ id: entry.id, title: entry.id, prompt: entry.id, ...(entry.dependsOn ? { dependsOn: entry.dependsOn } : {}) })),
+    units.map((entry) => ({ id: entry.id, title: entry.id, prompt: entry.id, acceptanceCriteria: [`${entry.id} produces its requested observable behavior.`], ...(entry.dependsOn ? { dependsOn: entry.dependsOn } : {}) })),
     [resource()],
     Date.now(),
   );
   const p = plan(workspace, state.id);
   const gitState = newOperationGitState(p);
+  gitState.verificationChecks = [{ id: "candidate-whitespace", purpose: "Reject whitespace errors in the frozen candidate", command: CANDIDATE_CHECK, requirement: "required", cwd: ".", timeoutMs: 30_000 }];
   ensureIntegrationWorktree(p, gitState);
   state.git = gitState;
   return state;
@@ -282,7 +473,7 @@ test("the runner isolates units, integrates each completion, and records receipt
       return completed({ verification: { command: `test -f ${unit.id}.txt`, status: "PASSED", hasExecutedTests: true } });
     },
   };
-  const runner = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  const runner = new OperationRunner(state, { executor: assuranceExecutor(executor), clock: clock(), persist: () => {} });
   await runner.run();
 
   assert.equal(state.status, "COMPLETE", JSON.stringify(state.blocked));
@@ -310,7 +501,7 @@ test("a conflicting unit stops the operation with a MERGE_CONFLICT decision", as
       return completed();
     },
   };
-  const runner = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  const runner = new OperationRunner(state, { executor: assuranceExecutor(executor), clock: clock(), persist: () => {} });
   await runner.run();
 
   assert.equal(state.status, "BLOCKED");
@@ -374,7 +565,7 @@ test("a blocked unit keeps its worktree, and resolving the conflict runs it ther
     onU1: (workspace) => fs.writeFileSync(path.join(workspace, "file.txt"), "u1\n"),
     onU2: (workspace) => fs.writeFileSync(path.join(workspace, "file.txt"), "u2\n"),
   });
-  const runner = new OperationRunner(state, { executor: first.executor, clock: clock(), persist: () => {} });
+  const runner = new OperationRunner(state, { executor: assuranceExecutor(first.executor), clock: clock(), persist: () => {} });
   await runner.run();
 
   assert.equal(state.status, "BLOCKED");
@@ -388,7 +579,7 @@ test("a blocked unit keeps its worktree, and resolving the conflict runs it ther
   runner.scheduler.resolve(decision.id, retry.id);
 
   const second = runnableExecutor({ onU2: (workspace) => fs.writeFileSync(path.join(workspace, "file.txt"), "u1\n") });
-  const resumed = new OperationRunner(state, { executor: second.executor, clock: clock(), persist: () => {} });
+  const resumed = new OperationRunner(state, { executor: assuranceExecutor(second.executor), clock: clock(), persist: () => {} });
   await resumed.run();
 
   assert.equal(state.status, "COMPLETE", JSON.stringify(state.blocked));
@@ -406,7 +597,7 @@ test("a worktree removed outside Nexus offers a restart that actually recreates 
   assert.equal(fs.existsSync(state.git!.units.u2.worktree), false);
 
   const first = runnableExecutor();
-  const runner = new OperationRunner(state, { executor: first.executor, clock: clock(), persist: () => {} });
+  const runner = new OperationRunner(state, { executor: assuranceExecutor(first.executor), clock: clock(), persist: () => {} });
   await runner.run();
 
   assert.equal(state.status, "BLOCKED");
@@ -420,7 +611,7 @@ test("a worktree removed outside Nexus offers a restart that actually recreates 
   runner.scheduler.resolve(blocked.blocked!.decision.id, restart.id);
 
   const second = runnableExecutor();
-  const resumed = new OperationRunner(state, { executor: second.executor, clock: clock(), persist: () => {} });
+  const resumed = new OperationRunner(state, { executor: assuranceExecutor(second.executor), clock: clock(), persist: () => {} });
   await resumed.run();
 
   assert.equal(state.status, "COMPLETE", JSON.stringify(state.blocked));
@@ -435,7 +626,7 @@ test("a missing integration worktree is repaired on resume", async () => {
   assert.equal(fs.existsSync(state.git!.integrationWorktree), false);
 
   const { executor } = runnableExecutor();
-  const runner = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  const runner = new OperationRunner(state, { executor: assuranceExecutor(executor), clock: clock(), persist: () => {} });
   await runner.run();
 
   assert.equal(state.status, "COMPLETE", JSON.stringify(state.blocked));
@@ -548,7 +739,7 @@ test("operations with integrated history fail closed when both the branch and wo
       return completed();
     },
   };
-  const runner = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  const runner = new OperationRunner(state, { executor: assuranceExecutor(executor), clock: clock(), persist: () => {} });
   await runner.run();
 
   assert.equal(state.status, "BLOCKED");
@@ -565,7 +756,7 @@ test("operations with integrated history fail closed when both the branch and wo
     baseCommit: p.baseCommit,
     integratedCommit: "c".repeat(40),
   };
-  const again = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  const again = new OperationRunner(state, { executor: assuranceExecutor(executor), clock: clock(), persist: () => {} });
   await again.run();
   assert.equal(state.status, "BLOCKED");
   assert.equal(runs.length, 0);
@@ -589,7 +780,7 @@ test("a rewound integration branch stops the operation instead of losing accepte
     onU1: (workspace) => fs.writeFileSync(path.join(workspace, "file.txt"), "u1\n"),
     onU2: (workspace) => fs.writeFileSync(path.join(workspace, "file.txt"), "u2\n"),
   });
-  const runner = new OperationRunner(state, { executor: first.executor, clock: clock(), persist: () => {} });
+  const runner = new OperationRunner(state, { executor: assuranceExecutor(first.executor), clock: clock(), persist: () => {} });
   await runner.run();
   assert.equal(state.status, "BLOCKED", "the second unit conflicts");
 
@@ -598,7 +789,7 @@ test("a rewound integration branch stops the operation instead of losing accepte
   git(state.git!.integrationWorktree, ["reset", "--hard", base]);
 
   const second = runnableExecutor();
-  const resumed = new OperationRunner(state, { executor: second.executor, clock: clock(), persist: () => {} });
+  const resumed = new OperationRunner(state, { executor: assuranceExecutor(second.executor), clock: clock(), persist: () => {} });
   await resumed.run();
 
   assert.equal(state.status, "BLOCKED");
@@ -619,7 +810,7 @@ test("an unrepairable integration pair becomes an operation decision", async () 
       return completed();
     },
   };
-  const runner = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  const runner = new OperationRunner(state, { executor: assuranceExecutor(executor), clock: clock(), persist: () => {} });
   await runner.run();
 
   assert.equal(state.status, "BLOCKED");
@@ -726,7 +917,7 @@ test("a merged unit without a durable result blocks dependents until restarted a
 
   const runs: string[] = [];
   const runner = new OperationRunner(state, {
-    executor: {
+    executor: assuranceExecutor({
       async run(current, _resource, ctx) {
         runs.push(current.id);
         if (current.id === "u1") {
@@ -737,7 +928,7 @@ test("a merged unit without a durable result blocks dependents until restarted a
         }
         return completed();
       },
-    },
+    }),
     clock: clock(),
     persist: () => {},
   });
@@ -869,7 +1060,7 @@ test("the runner verifies a merged unit after disposal-before-receipt before com
     },
   };
   const runner = new OperationRunner(state, {
-    executor,
+    executor: assuranceExecutor(executor),
     clock: clock(),
     persist: (snapshot) => { persisted.push(structuredClone(snapshot)); },
   });
@@ -1280,4 +1471,36 @@ test("prepareUnit stamps durable ownerId and integration receipts carry it (PA-1
   const integrated = await ops.integrate(unit("u1"), completed({ verification: { command: "true", status: "PASSED", hasExecutedTests: true } }), { tests: { command: "true", status: "PASSED", hasExecutedTests: true } });
   assert.equal(integrated.kind, "integrated");
   if (integrated.kind === "integrated") assert.equal(integrated.receipt.ownerId, "op-owner:u1:999");
+});
+
+test("V132-05 Blocker #1: missing unit worktree gitdir fails closed in missingWorktrees and prepareUnit instead of reusing a broken worktree", () => {
+  const root = repo();
+  const p = plan(root);
+  const s = newOperationGitState(p);
+  ensureIntegrationWorktree(p, s);
+  const ops = new OperationGit(p, s, { verifyTimeoutSecs: 30 });
+
+  const prepared = ops.prepareUnit(unit("u1"));
+  assert.equal(ops.missingWorktrees().length, 0);
+
+  // Simulate the Attempt 8 failure mode: unit worktree directory remains on disk,
+  // but its .git gitdir target under .git/worktrees/<slug> was removed.
+  const dotGit = fs.readFileSync(path.join(prepared.workspace, ".git"), "utf8").trim();
+  const match = /^gitdir:\s*(.+)$/.exec(dotGit);
+  assert.ok(match, "expected linked worktree .git gitdir pointer");
+  const gitDirTarget = path.resolve(prepared.workspace, match[1]);
+  fs.rmSync(gitDirTarget, { recursive: true, force: true });
+
+  // Directory still exists on disk, yet missingWorktrees() MUST detect it as unusable
+  assert.equal(fs.existsSync(prepared.workspace), true);
+  assert.deepEqual(
+    ops.missingWorktrees().map((m) => m.unitId),
+    ["u1"],
+  );
+
+  // prepareUnit without restart MUST fail closed instead of handing a broken non-git workspace to the agent
+  assert.throws(
+    () => ops.prepareUnit(unit("u1")),
+    /missing or corrupted Git gitdir/,
+  );
 });

@@ -35,10 +35,13 @@ after(() => {
   if (realHome === undefined) delete process.env.HOME; else process.env.HOME = realHome;
 });
 
-const record = (workspace: string, overrides: Partial<ScheduleRecord> = {}): ScheduleRecord => ({
-  format: "nexus-schedule", version: 1, id: "hourly", createdAt: iso(T0), enabled: true, workspace, trigger: { kind: "every", seconds: 3600 }, task: { prompt: "look around" }, policy: "read-only",
-  verifier: null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS }, remainingRuns: null, onMissed: "run-once", state: newScheduleState(iso(T0 + HOUR)), ...overrides,
-});
+const record = (workspace: string, overrides: Partial<ScheduleRecord> = {}): ScheduleRecord => {
+  const policy = overrides.policy ?? "read-only";
+  return {
+    format: "nexus-schedule", version: 1, id: "hourly", createdAt: iso(T0), enabled: true, workspace, trigger: { kind: "every", seconds: 3600 }, task: { prompt: "look around" }, policy,
+    verifier: policy === "worktree-write" ? "node --test" : null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS }, remainingRuns: null, onMissed: "run-once", state: newScheduleState(iso(T0 + HOUR)), ...overrides,
+  };
+};
 
 test("the agent's own write tools cannot create, change or delete a schedule, even with full access and the store inside its workspace", async () => {
   // Guard: "nexus-schedules*" in DEFAULT_PROTECTED_PATHS (security.ts). Without it each write below lands.

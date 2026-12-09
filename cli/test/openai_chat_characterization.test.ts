@@ -41,6 +41,27 @@ const sse = (res: http.ServerResponse, ...frames: string[]) => { res.setHeader("
 const json = (res: http.ServerResponse, status: number, o: unknown) => { res.statusCode = status; res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(o)); };
 const delta = (d: unknown, finish: string | null = null) => chunk({ choices: [{ index: 0, delta: d, finish_reason: finish }] });
 
+test("OpenAI-compatible chat requests combine system messages at the protocol boundary", async () => {
+  const messages: ChatMessage[] = [
+    { role: "system", content: "Base agent instructions" },
+    { role: "system", content: "Compacted history summary" },
+    { role: "user", content: "Continue the task" },
+  ];
+  await withServer((body, res) => {
+    if (body.stream) sse(res, delta({ content: "ok" }, "stop"), "data: [DONE]\n\n");
+    else json(res, 200, { choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] });
+  }, async (client, bodies) => {
+    await client.chatCompletion(messages, []);
+    await client.chatCompletionStream(messages, [], () => {});
+    assert.equal(bodies.length, 2);
+    for (const body of bodies) {
+      assert.deepEqual(body.messages.map((message: ChatMessage) => message.role), ["system", "user"]);
+      assert.equal(body.messages[0].content, "Base agent instructions\n\nCompacted history summary");
+      assert.equal(body.messages[1].content, "Continue the task");
+    }
+  });
+});
+
 test("stream fragments without an index: an id or name starts a new call, a bare fragment continues the latest", async () => {
   await withServer((_b, res) => sse(res,
     delta({ tool_calls: [{ id: "a", function: { name: "alpha", arguments: '{"x":' } }] }),

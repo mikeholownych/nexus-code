@@ -38,5 +38,10 @@
     "schema_version": 4,
     "schemaSha256": "4f571fd6730731fb03e07cc52dc30d60d0ede7506c03a17d475975962acc7f3e",
     "note": "The optional `sandbox.profile` label is now included in the nested `_nexus/verify` receipt schema (SB-1 D22). Additive metadata; ACP adapter schema_version remains 4 and earlier v4 results remain valid."
+  },
+  {
+    "schema_version": 4,
+    "schemaSha256": "d000f51879e0e7bc7216830f0268658eda63ade0a87bde1b597bd50bd5ab6cd5",
+    "note": "Add VERIFICATION_DEFERRED_TO_OPERATION to ACP turn results for recovered isolated units verified by the parent operation gate. The new result reason is additive; adapter schema version remains 4."
   }
 ]

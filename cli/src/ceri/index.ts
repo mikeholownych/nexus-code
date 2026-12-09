@@ -7,3 +7,6 @@ export * from "./reporting.js";
 export * from "./runner.js";
 export * from "./fixture_identity.js";
 export * from "./mq7_extensions.js";
+export * from "./engineering_outcome.js";
+export * from "./retrospective.js";
+export * from "./representative_suite.js";

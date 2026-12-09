@@ -1,3 +1,5 @@
+import type { QualityChangeBinding } from "./core/operation.js";
+
 export interface FunctionCall {
   name: string;
   arguments: string;
@@ -43,10 +45,28 @@ export interface ChatMessage {
 }
 
 export interface ToolParameterProperty {
-  type: string;
+  type?: string | string[];
   description?: string;
-  enum?: string[];
-  items?: Record<string, unknown>;
+  enum?: unknown[];
+  const?: unknown;
+  items?: ToolParameterProperty | Record<string, unknown>;
+  properties?: Record<string, ToolParameterProperty>;
+  required?: string[];
+  additionalProperties?: boolean | ToolParameterProperty | Record<string, unknown>;
+  anyOf?: Array<ToolParameterProperty | Record<string, unknown>>;
+  oneOf?: Array<ToolParameterProperty | Record<string, unknown>>;
+  allOf?: Array<ToolParameterProperty | Record<string, unknown>>;
+  nullable?: boolean;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  pattern?: string;
+  format?: string;
+  default?: unknown;
+  [key: string]: unknown;
 }
 
 export interface ToolDefinition {
@@ -58,6 +78,8 @@ export interface ToolDefinition {
       type: "object";
       properties: Record<string, ToolParameterProperty>;
       required?: string[];
+      additionalProperties?: boolean | ToolParameterProperty | Record<string, unknown>;
+      [key: string]: unknown;
     };
   };
 }
@@ -110,6 +132,10 @@ export interface HarnessConfig {
   worktreeBranch?: string;   // Run in a named worktree for this branch instead of nexus/<task-id> (implies worktree; kept, never auto-merged)
   batchVerifierCommands?: readonly string[]; // Additional operator-authorized commands for reviewed batch checks
   authoritativeVerifierCommand?: string; // Explicit trusted verifier: gates every task completion and authorizes automatic worktree merge
+  /** Internal: an isolated operation will verify the frozen candidate after this unit reports its work. */
+  operationVerificationOwned?: boolean;
+  /** Internal: frozen quality-review binding passed to dedicated V132-09 reviewer roles for in-turn schema validation. */
+  qualityReviewBinding?: QualityChangeBinding;
   /** Workspace-relative deliverable paths declared by the operator before the task starts. */
   trustedDeliverableFiles?: string[];
   typecheck?: "off" | "record" | "enforce"; // Type-check beside the verifier (default enforce; record with a configured verifier); env NEXUS_TYPECHECK=off|enforce
@@ -134,13 +160,16 @@ export interface HarnessConfig {
   surface?: "repl" | "tui" | "headless" | string;
   reasoningEffort?: string;  // OpenAI Responses reasoning effort; enables owner-scoped reasoning replay
   anthropicThinkingBudget?: number; // Anthropic extended-thinking budget tokens; enables signed thinking replay
-  /** Operator-owned defaults for durable operation scheduling; operation-spec policy values override these defaults. */
+  /** Operator-owned defaults for durable operation scheduling; the tool-dispatch ceiling is operator-only. */
   operationPolicy?: Partial<{
     maxWaitMs: number;
     unknownResumeBudget: number;
     maxRunsPerUnit: number;
     minWaitMs: number;
     maxTotalTokens: number;
+    maxTotalActiveMs: number;
+    maxInferenceCalls: number;
+    maxToolInvocationsPerUnit: number;
   }>;
   /** Execute one model/tool cycle and pause deterministically for operator confirmation (WP-1106). */
   step?: boolean;

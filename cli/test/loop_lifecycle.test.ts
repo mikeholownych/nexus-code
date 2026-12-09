@@ -9,6 +9,7 @@ import { LoopOrchestrator } from "../src/loop.js";
 import { routeSlash } from "../src/slash/router.js";
 import { findSlash } from "../src/slash/catalog.js";
 import { replReadOnlyAllowed } from "../src/repl.js";
+import { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission } from "../src/core/inference_admission.js";
 import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
@@ -78,6 +79,45 @@ test("a bounded loop completes only with the configured deterministic verifier a
   } finally { f.cleanup(); }
 });
 
+test("loop child persists configured operation budgets before its first executor dispatch", async () => {
+  const f = fixture();
+  f.config.operationPolicy = { maxInferenceCalls: 10, maxTotalActiveMs: 60_000 };
+  fs.writeFileSync(path.join(f.workspace, "ready.txt"), "ready");
+  let firstDispatch = true;
+  const executor: WorkUnitExecutor = {
+    async run(unit, _resource, context) {
+      if (firstDispatch) {
+        firstDispatch = false;
+        assert.ok(context.operationId);
+        const saved = f.store.load(context.operationId);
+        assert.equal(saved.policy.maxInferenceCalls, 10);
+        assert.equal(saved.policy.maxTotalActiveMs, 60_000);
+        const admission = beginCurrentInferenceSubmission(10, 10);
+        markCurrentInferenceSubmissionDispatched(admission.lease);
+        settleCurrentInferenceSubmission(admission.lease, "response_received");
+      }
+      return {
+        kind: "completed",
+        summary: unit.id === "review" ? "ACCEPT: independent evidence review passed" : `${unit.id} complete`,
+        outcome: unit.id === "verify" ? "VERIFIED" : "COMPLETED",
+        ...(unit.id === "verify" ? { verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } } : {}),
+      };
+    },
+  };
+  try {
+    const result = await new LoopOrchestrator(f.config, { store: f.store, executor, resources, maxInProcessWaitMs: 10_000 }).start("Persist loop child limits before work", {
+      condition: { kind: "artifact", path: "ready.txt", command: "npm test" },
+      maxIterations: 1,
+    });
+    const child = f.store.load(result.state.iterations[0].operationId);
+    assert.equal(firstDispatch, false);
+    assert.equal(child.inferenceCalls, 1);
+    assert.equal(child.policy.maxInferenceCalls, 10);
+    assert.equal(child.policy.maxTotalActiveMs, 60_000);
+    assert.equal(result.status, "COMPLETE");
+  } finally { f.cleanup(); }
+});
+
 test("iteration budget exhaustion is not success when the verifier fails", async () => {
   const f = fixture();
   try {
@@ -114,6 +154,103 @@ test("deadline expiry produces EXHAUSTED even when evidence arrives on the deadl
     assert.equal(result.status, "EXHAUSTED");
     assert.match(result.state.reason ?? "", /duration elapsed/i);
   } finally { f.cleanup(); }
+});
+
+test("loop resume reuses its checkpointed child id when child persistence fails before dispatch", async () => {
+  const f = fixture();
+  let executorCalls = 0;
+  const executor: WorkUnitExecutor = {
+    async run(unit) {
+      executorCalls++;
+      return {
+        kind: "completed",
+        summary: unit.id === "review" ? "ACCEPT: independent evidence review passed" : `${unit.id} complete`,
+        outcome: unit.id === "verify" ? "VERIFIED" : "COMPLETED",
+        ...(unit.id === "verify" ? { verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } } : {}),
+      };
+    },
+  };
+  const originalSave = f.store.save.bind(f.store);
+  let failNextChildSave = true;
+  f.store.save = (operation, objective) => {
+    if (failNextChildSave) {
+      failNextChildSave = false;
+      throw new Error("injected child operation persistence failure");
+    }
+    originalSave(operation, objective);
+  };
+  try {
+    await assert.rejects(
+      () => new LoopOrchestrator(f.config, { store: f.store, executor, resources }).start("Resume after child persistence failed", { maxIterations: 2 }),
+      /injected child operation persistence failure/,
+    );
+    assert.equal(executorCalls, 0, "no child work starts before the child record is saved");
+
+    const interrupted = new LoopOrchestrator(f.config, { store: f.store }).list()[0];
+    assert.ok(interrupted);
+    const expectedChildId = `${interrupted.id}-i001`;
+    assert.equal(interrupted.state.currentOperationId, expectedChildId);
+    assert.equal(f.store.has(expectedChildId), false);
+
+    const restartedStore = new OperationStore(f.workspace, f.store.manager.getBaseDir());
+    const resumed = await new LoopOrchestrator(f.config, { store: restartedStore, executor, resources, maxInProcessWaitMs: 10_000 }).resume(interrupted.id);
+    assert.equal(resumed.status, "COMPLETE");
+    assert.equal(resumed.state.iterations.length, 1);
+    assert.equal(resumed.state.iterations[0].operationId, expectedChildId);
+    assert.equal(restartedStore.has(expectedChildId), true);
+    assert.ok(executorCalls > 0);
+  } finally { f.cleanup(); }
+});
+
+test("loop recovery does not rerun a completed child when the parent settlement write fails", async () => {
+  const f = fixture();
+  let executorCalls = 0;
+  const executor: WorkUnitExecutor = {
+    async run(unit) {
+      executorCalls++;
+      return {
+        kind: "completed",
+        summary: unit.id === "review" ? "ACCEPT: independent evidence review passed" : `${unit.id} complete`,
+        outcome: unit.id === "verify" ? "VERIFIED" : "COMPLETED",
+        ...(unit.id === "verify" ? { verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } } : {}),
+      };
+    },
+  };
+  const manager = f.store.manager as any;
+  const saveTaskState = manager.saveTaskState.bind(manager);
+  let failParentSettlement = true;
+  manager.saveTaskState = (...args: unknown[]) => {
+    const task = args[0] as any;
+    if (failParentSettlement && task.loop?.iterations?.[0]?.status === "COMPLETE") {
+      failParentSettlement = false;
+      throw new Error("injected loop parent settlement failure");
+    }
+    return saveTaskState(...args);
+  };
+  try {
+    await assert.rejects(
+      () => new LoopOrchestrator(f.config, { store: f.store, executor, resources, maxInProcessWaitMs: 10_000 }).start("Recover completed child settlement", { maxIterations: 2 }),
+      /injected loop parent settlement failure/,
+    );
+    assert.ok(executorCalls > 0, "the child completed before the parent save failed");
+
+    const interrupted = new LoopOrchestrator(f.config, { store: f.store }).list()[0];
+    assert.ok(interrupted);
+    const childId = `${interrupted.id}-i001`;
+    assert.equal(interrupted.state.currentOperationId, childId);
+    const restartedStore = new OperationStore(f.workspace, f.store.manager.getBaseDir());
+    assert.equal(restartedStore.load(childId).status, "COMPLETE");
+    const completedCalls = executorCalls;
+
+    const resumed = await new LoopOrchestrator(f.config, { store: restartedStore, executor, resources, maxInProcessWaitMs: 10_000 }).resume(interrupted.id);
+    assert.equal(resumed.status, "COMPLETE");
+    assert.equal(resumed.state.iterations.length, 1);
+    assert.equal(resumed.state.iterations[0].operationId, childId);
+    assert.equal(executorCalls, completedCalls, "resume reconciles the settled child without rerunning its work units");
+  } finally {
+    manager.saveTaskState = saveTaskState;
+    f.cleanup();
+  }
 });
 
 test("pause is acknowledged at the durable child boundary and resume starts the next iteration", async () => {

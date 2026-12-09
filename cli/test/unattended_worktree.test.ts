@@ -17,19 +17,33 @@ import { OperationStore } from "../src/core/operation_runner_persistence.js";
 import { redactForPersistence } from "../src/core/persistence_protection.js";
 import { isSandboxAvailable } from "../src/sandbox.js";
 import { makeRepo, startGateway } from "./helpers/fixtures.js";
+import { qualityReviewReply } from "./helpers/quality_reviewer_fixture.js";
 import { runnerWorld, startedJobId } from "./helpers/runner_fixture.js";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
 test("a job runs in a fresh worktree from the submitted commit; the operator's checkout and later commits are untouched", { timeout: 290_000, skip: isSandboxAvailable("auto") ? false : "worktree-write needs a sandbox engine" }, async () => {
   const world = runnerWorld();
-  const repo = makeRepo({ "README.md": "base\n" });
-  const gw = await startGateway((n) =>
+  const repo = makeRepo({
+    "README.md": "base\n",
+    "test/out.test.cjs": [
+      'const test = require("node:test");',
+      'const assert = require("node:assert/strict");',
+      'const { readFileSync } = require("node:fs");',
+      'test("job output is present", () => {',
+      '  assert.equal(readFileSync("out.json", "utf8"), \'{"status":"complete"}\\n\');',
+      '});',
+    ].join("\n") + "\n",
+  });
+  const gw = await startGateway((n, body) => qualityReviewReply(body) ?? (
     n === 1
-      ? { kind: "tools", calls: [{ name: "write_file", args: { path: "out.txt", content: "made by the job\n" } }] }
-      : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "wrote out.txt" } }] },
+      ? { kind: "tools", calls: [{ name: "write_file", args: { path: "out.json", content: '{"status":"complete"}\n' } }] }
+      : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "wrote out.json" } }] }
+  ),
   );
-  const start = ["job", "start", "--allow-worktree-write", "-w", repo, "-e", gw.url, "-m", "m"];
+  const startBase = ["job", "start", "--allow-worktree-write", "-w", repo, "-e", gw.url, "-m", "m"];
+  const verifier = "node --test test/out.test.cjs";
+  const start = [...startBase, "--verifier", verifier, "--deliverable-file", "out.json"];
   try {
     // A spec cannot opt out of isolation, name its own operation, or choose another base.
     const specFile = path.join(world.root, "spec.json");
@@ -41,10 +55,13 @@ test("a job runs in a fresh worktree from the submitted commit; the operator's c
     }
 
     await world.startRunner();
+    const withoutVerifier = await world.run([...startBase, "--prompt", "Write out.json."]);
+    assert.equal(withoutVerifier.code, 2, withoutVerifier.stderr);
+    assert.match(withoutVerifier.stderr, /requires an operator-configured verifier/);
     const submittedAt = git(repo, "rev-parse", "HEAD");
     assert.equal(fs.existsSync(path.join(repo, ".nexus")), false, "no worktree exists before the job");
     fs.writeFileSync(path.join(repo, "scratch.txt"), "uncommitted\n");
-    const started = await world.run([...start, "--prompt", "Write out.txt."]);
+    const started = await world.run([...start, "--prompt", "Write out.json."]);
     assert.equal(started.code, 0, started.stderr);
     assert.match(started.stderr, /uncommitted changes; they are not part of the job/);
     const id = startedJobId(started.stdout);
@@ -77,17 +94,18 @@ test("a job runs in a fresh worktree from the submitted commit; the operator's c
     assert.equal(git(repo, "merge-base", operation.git!.integrationBranch, operatorHead), submittedAt, "the job's branch forks at the submitted commit");
     assert.equal(spawnSync("git", ["merge-base", "--is-ancestor", operatorHead, operation.git!.integrationBranch], { cwd: repo }).status, 1, "the later commit is not in the job's history");
 
-    // What the job wrote is on its side only, and with no verifier it is not called verified.
-    assert.equal(fs.readFileSync(path.join(unit.worktree, "out.txt"), "utf8"), "made by the job\n");
-    assert.equal(fs.existsSync(path.join(repo, "out.txt")), false, "nothing was written into the operator's checkout");
+    // What the job wrote is on its side only. Its configured verifier is bound to the frozen candidate.
+    assert.equal(fs.readFileSync(path.join(unit.worktree, "out.json"), "utf8"), '{"status":"complete"}\n');
+    assert.equal(fs.existsSync(path.join(repo, "out.json")), false, "nothing was written into the operator's checkout");
     assert.equal(git(repo, "status", "--porcelain"), "", "the operator's checkout is clean, as it was");
     assert.equal(git(repo, "rev-parse", "HEAD"), operatorHead, "nothing was merged into the operator's branch");
     assert.equal(git(repo, "rev-parse", "--abbrev-ref", "HEAD"), operatorBranch);
-    assert.equal(ended.state, "BLOCKED", JSON.stringify(receipt));
-    assert.ok(receipt.units.every((entry) => entry.outcome !== "VERIFIED"));
+    assert.equal(ended.state, "COMPLETE", JSON.stringify(receipt));
+    assert.equal(receipt.verifier?.command, verifier);
+    assert.equal(receipt.verifier?.status, "PASSED");
     assert.equal(receipt.unattended, true);
     assert.equal(receipt.policy, "worktree-write");
-    assert.equal(gw.requests.length, 2);
+    assert.equal(gw.requests.length, 5, "two implementation calls and three independent quality reviews");
   } finally {
     await world.cleanup();
     await gw.close();

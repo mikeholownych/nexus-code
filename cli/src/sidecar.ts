@@ -39,7 +39,9 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   const spec = findSlash(command);
   const name = spec?.name ?? command.trim().replace(/^\//, "").toLowerCase();
   const value = args.trim().toLowerCase();
-  if (["help", "status", "tokens", "diff", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
+  if (["help", "status", "tokens", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
+  if (name === "diff") return !/^revert(?:\s|$)/.test(value);
+  if (name === "review") return true;
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
@@ -48,7 +50,7 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   if (name === "plan" || name === "requirements") return !value;
   if (name === "skill") return !value || !/^(init)(?:\s|$)/.test(value);
   if (name === "theme") return !value;
-  if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?)$/.test(value);
+  if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?|map(?:\s+--json)?|discover(?:\s+.+)?)$/.test(value);
   return false;
 }
 import {
@@ -169,6 +171,7 @@ export class SidecarServer {
     this.resume = options.resume;
     this.fullHistoryReplay = options.fullHistoryReplay ?? false;
     this.sessionId = this.app.getSessionManager().generateSessionId();
+    this.app.getAgent().bindSessionDiff(this.sessionId, this.app.getSessionManager().getSessionsDir());
     // Compaction archives the originals beside the current session before the session names it as committed.
     this.app.getAgent().setArchiveSink((compactionId, messages, record) => this.app.getSessionManager().appendArchivedHistory(this.sessionId, messages, compactionId, record));
     // Outside a turn (an operator /compact), a commit still writes this session's record.
@@ -1090,6 +1093,7 @@ export class SidecarServer {
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
         this.sessionId = sessionId;
+        this.app.getAgent().bindSessionDiff(sessionId, this.app.getSessionManager().getSessionsDir());
       },
       checkpoints: () => this.app.getCheckpointManager(),
       setWorkspace: (dir) => this.setWorkspace(dir),
@@ -1099,6 +1103,7 @@ export class SidecarServer {
       confirm: (signal) => this.confirmFor(id, signal),
       requestApproval: (tool, args, signal) => this.requestApproval(id, signal, tool, args),
       receipt: () => this.receipt(),
+      isBusy: () => Boolean(this.app.getAgent().getTurnLifecycle()),
     };
   }
 
@@ -1234,6 +1239,7 @@ export class SidecarServer {
     if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
     this.sessionId = session.id;
+    this.app.getAgent().bindSessionDiff(session.id, manager.getSessionsDir());
     // What compaction replaced stays searchable after a resume (read_archive): only compactions this record committed.
     const sessionHistory = session.history as (typeof session.history & { committedCompactions?: unknown[] }) | undefined;
     const committedCompactions = Array.isArray(sessionHistory?.committedCompactions)
@@ -1427,10 +1433,16 @@ export class SidecarServer {
   }
 }
 
-/** Commands that may run while a turn is in progress: diagnosis without repairs. */
+/** Commands that may run while a turn is in progress: read-only diagnosis and live diff inspection. */
 function busySafe(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
-  return name === "doctor" && !args.split(/\s+/).includes("--fix");
+  if (name === "doctor") return !args.split(/\s+/).includes("--fix");
+  if (name === "diff") {
+    const first = args.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+    // Never revert files while a turn is mutating the workspace; inspection and review-marking are safe.
+    return first !== "revert";
+  }
+  return false;
 }
 
 /** Serialize a diagnostic only after the canonical credential classifier has sanitized it. */

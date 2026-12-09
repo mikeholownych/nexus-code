@@ -38,6 +38,7 @@ import { printable } from "./core/printable.js";
 import { UsageLedger } from "./usage.js";
 import { DOCTOR_EXIT, DOCTOR_SCHEMA_VERSION, doctorExitCode, renderDoctorJson, renderDoctorText, runDoctor, runRepairs } from "./doctor.js";
 import { promptWorkspaceTrust } from "./startup_trust.js";
+import { runFirstRunOnboarding } from "./first_run_onboarding.js";
 import { isolateEvalCommandHome, runVersionedEvalCommand } from "./eval_cli.js";
 import { redactDiagnosticForOutput } from "./core/persistence_protection.js";
 import { formatDiagnosticForOutput } from "./ui.js";
@@ -246,6 +247,26 @@ function triggerBackgroundGc(): void {
   }).catch(() => {});
 }
 
+let firstRunOnboardingAttempted = false;
+async function maybeRunFirstRunOnboarding(options: any): Promise<void> {
+  if (firstRunOnboardingAttempted) return;
+  if (options.resume || options.forkSession !== undefined) return;
+  firstRunOnboardingAttempted = true;
+  const result = await runFirstRunOnboarding({
+    explicit: false,
+    cliOptions: options,
+  });
+  if (result.status === "configured") {
+    loadEnvironment();
+    if (result.selected.kind === "local") {
+      if (!options.endpoint) options.endpoint = result.selected.endpoint;
+      if (!options.model && result.selected.model) options.model = result.selected.model;
+    } else if (!options.provider) {
+      options.provider = result.selected.providerId;
+    }
+  }
+}
+
 async function startRepl(options: any): Promise<void> {
   if (process.env.NEXUS_TEST_RECORD_REPL) {
     const log = process.env.NEXUS_TEST_RECORD_REPL;
@@ -262,6 +283,7 @@ async function startRepl(options: any): Promise<void> {
     exitAfterFlush(2);
     return;
   }
+  await maybeRunFirstRunOnboarding(options);
   const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
   if (trustDecision === "exit") return;
   triggerBackgroundGc();
@@ -321,6 +343,7 @@ async function runDefault(options: any): Promise<void> {
       console.error("nexus sidecar is not built. Run 'npm run build' in cli first.");
       process.exit(1);
     }
+    await maybeRunFirstRunOnboarding(options);
     const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
     if (trustDecision === "exit") return;
     triggerBackgroundGc();
@@ -330,6 +353,7 @@ async function runDefault(options: any): Promise<void> {
 
   const isInteractiveTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
   if (isInteractiveTty && tuiBin && sidecarScript) {
+    await maybeRunFirstRunOnboarding(options);
     const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
     if (trustDecision === "exit") return;
     triggerBackgroundGc();
@@ -1312,19 +1336,37 @@ program
       exitAfterFlush(2);
       return;
     }
-    // Read-only however it was selected (flag, NEXUS_APPROVAL_MODE, config.env): the resolution every command uses.
-    // A configuration that cannot be resolved leaves the mode unknown, so nexus_verify is refused rather than guessed at;
-    // the server still starts, as it did before, for its other tools.
+    // Read-only, sandbox, dry-run, and approval mode however selected (flag, env, config.env): the resolution every command uses.
+    // A configuration that cannot be resolved fails closed to read-only mode for both nexus_verify and all MCP tools (F-03).
     let readOnly = true;
+    let sandbox: string | boolean | undefined;
+    let sandboxProfile: string | undefined;
+    let dryRun = false;
+    let approvalMode: "auto" | "review" | "read-only" = "read-only";
+    let fullAccess = false;
     try {
       const config = configModule.buildConfig(options);
       readOnly = config.readOnly || config.approvalMode === "read-only";
+      sandbox = config.sandbox;
+      sandboxProfile = config.sandboxProfile;
+      dryRun = Boolean(config.dryRun);
+      approvalMode = readOnly ? "read-only" : (config.approvalMode ?? "review");
+      fullAccess = Boolean(config.fullAccess) && !readOnly;
     } catch (err: any) {
-      console.error(`nexus serve-mcp: the configuration could not be resolved, so nexus_verify is refused as in read-only mode: ${formatDiagnosticForOutput(err)}`);
+      console.error(`nexus serve-mcp: the configuration could not be resolved, so serve-mcp fails closed to read-only mode: ${formatDiagnosticForOutput(err)}`);
     }
     if (!verifierCommand) console.error("nexus serve-mcp: no --authoritative-verifier was given, so the nexus_verify tool runs no verifier (start with: nexus --authoritative-verifier <command> serve-mcp).");
     const { McpServer } = await import("./mcp.js");
-    const server = new McpServer(ws, options.shell, { verifierCommand, deliverables, readOnly });
+    const server = new McpServer(ws, options.shell, {
+      verifierCommand,
+      deliverables,
+      readOnly,
+      sandbox,
+      sandboxProfile,
+      dryRun,
+      approvalMode,
+      fullAccess,
+    });
     await server.startStdio();
   });
 
@@ -1623,6 +1665,16 @@ program
   .action(async (options: any) => {
     const { uninstallCommand } = await import("./uninstall.js");
     uninstallCommand(options);
+  });
+
+program
+  .command("setup")
+  .description("Auto-detect local LLM servers and cloud API keys and configure ~/.config/nexus/config.env")
+  .action(async () => {
+    const result = await runFirstRunOnboarding({ explicit: true });
+    if (result.status === "skipped" && result.reason === "non_tty") {
+      process.exitCode = 1;
+    }
   });
 
 program

@@ -18,7 +18,7 @@ import { ResourceRegistry, type ResourceDescriptor } from "./core/resources.js";
 import { credentialStorageHome } from "./client.js";
 import { mergeOperationPolicy } from "./config.js";
 import { validateBatchSpec, type BatchSpecification } from "./batch_spec.js";
-import { normalizeResources, type OperationSpec } from "./operation_cli.js";
+import { isolatedOperatorVerificationChecks, normalizeResources, type OperationSpec } from "./operation_cli.js";
 import type { BatchPlanAcceptance, BatchPlanStore } from "./batch_plan.js";
 import { batchPlanExecution } from "./batch_plan_execution.js";
 import { parseOperationVerificationChecks } from "./core/operation_verification.js";
@@ -216,10 +216,12 @@ export class BatchOrchestrator {
     };
     const operation = newOperation(id, spec.objective, spec.units, resources, createdAt, policy);
     if (spec.boundaries) operation.boundaries = parseBoundaryRules(spec.boundaries);
+    let gitPlan: ReturnType<typeof planOperationGit> | undefined;
     if (spec.git?.isolate) {
-      const plan = planOperationGit(this.config.workspace, operation.id, spec.git.baseRef);
-      const git = newOperationGitState(plan);
-      ensureIntegrationWorktree(plan, git);
+      const verifierChecks = isolatedOperatorVerificationChecks(this.config);
+      gitPlan = planOperationGit(this.config.workspace, operation.id, spec.git.baseRef);
+      const git = newOperationGitState(gitPlan);
+      git.verificationChecks = verifierChecks;
       operation.git = git;
     }
     const result = await driveOperation(operation, {
@@ -230,6 +232,11 @@ export class BatchOrchestrator {
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
       ...(this.options.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.options.maxInProcessWaitMs } : {}),
       entry: "new",
+      ...(gitPlan ? {
+        prepare: (fresh) => {
+          if (fresh.git?.isolate) ensureIntegrationWorktree(gitPlan!, fresh.git);
+        },
+      } : {}),
     });
     return { id: result.id, status: batchStatus(result), operation: result };
   }
@@ -323,7 +330,10 @@ export class BatchOrchestrator {
       resumeAfterDecision: true,
       prepare: (fresh) => {
         if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
-        else if (fresh.status === "PAUSED") fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+        else if (fresh.status === "PAUSED") {
+          fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+          delete fresh.pauseReason;
+        }
       },
     });
     return { id: result.id, status: batchStatus(result), operation: result };

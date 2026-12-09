@@ -32,7 +32,7 @@ function job(overrides: Partial<JobRecord> = {}): JobRecord {
 
 function operation(id: string): DurableOperationState {
   const op = newOperation(id, "objective", [{ id: "task", title: "task", prompt: "do it" }, { id: "second", title: "second", prompt: "then this", dependsOn: ["task"] }], [], NOW.getTime());
-  op.git = { isolate: true, repoRoot: "/work/repo", baseRef: "a".repeat(40), baseCommit: "a".repeat(40), integrationBranch: `nexus/op-${id}/integration`, integrationWorktree: "/work/repo/.nexus/worktrees/x", baseDir: "/work/repo/.nexus/worktrees", units: {} };
+  op.git = { isolate: true, qualityGateRequired: true, repoRoot: "/work/repo", baseRef: "a".repeat(40), baseCommit: "a".repeat(40), integrationBranch: `nexus/op-${id}/integration`, integrationWorktree: "/work/repo/.nexus/worktrees/x", baseDir: "/work/repo/.nexus/worktrees", units: {} };
   return op;
 }
 
@@ -98,6 +98,31 @@ test("a blocked job's receipt carries the turn's reason, the question and the co
   op.units[0].blocked!.reason = "the call may have partially run";
   op.units[0].blocked!.decision = { ...decision, cause: "INTERRUPTED" };
   assert.equal(buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED }).reason, "INTERRUPTED");
+});
+
+test("a candidate-bound operator verifier run is reported when review blocks before a unit verifier receipt exists", () => {
+  const j = job();
+  const op = operation(j.operationId);
+  op.qualityChanges.push({
+    formatVersion: 1,
+    binding: {} as any,
+    checkRuns: [{
+      runId: "run-1", checkId: "nexus-operator-verifier", required: true, applicability: "APPLICABLE",
+      command: "npm test", workingDirectory: "/work/repo", configurationSha256: "c".repeat(64),
+      tool: "nexus-verifier-shell", toolVersion: "v24", startedAt: "2026-11-24T10:02:00.000Z",
+      completedAt: "2026-11-24T10:02:01.000Z", outcome: "PASSED", exitCode: 0, outputSha256: "d".repeat(64),
+    }],
+    reviewRuns: [], findingDispositions: [], deliveryAttempts: [],
+  });
+  const receipt = buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED });
+  assert.equal(receipt.verifier?.status, "PASSED");
+  assert.doesNotMatch(receipt.summary, /Verifier not run/);
+
+  op.qualityChanges[0].checkRuns[0].outcome = "FAILED";
+  const failed = buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED });
+  assert.equal(failed.reason, "VERIFIER_FAILED");
+  assert.equal(failed.verifier?.status, "FAILED");
+  assert.match(failed.summary, /VERIFIER_FAILED.*npm test/);
 });
 
 test("a completed job copies each unit's outcome and says nothing was merged; a job that ended outside its operation says why", () => {

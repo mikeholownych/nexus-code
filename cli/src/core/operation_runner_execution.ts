@@ -8,11 +8,11 @@ import { providerDefinition } from "../providers.js";
 import { providerApiKey } from "../credentials.js";
 import type { ChatMessage, HarnessConfig } from "../types.js";
 import type { TaskRecoveryResult } from "./state.js";
-import { unitBaseTask, type OperationMessage, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
+import { unitBaseTask, type OperationMessage, type QualityChangeBinding, type QualityReviewerRole, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
 import { messagesBlock } from "./operation_messages.js";
 import { boundedRedactedInput, candidateDiff, plainCandidateDiff } from "./specialist_inputs.js";
 import { redactForPersistence } from "./persistence_protection.js";
-import { ROLE_PROFILES, SPECIALIST_CONTRACTS, isReadOnlyRole, isSpecialistRole, missingSpecialistInputs, validateSpecialistOutput, type AgentRole, type SpecialistRole } from "./roles.js";
+import { ROLE_PROFILES, SPECIALIST_CONTRACTS, isReadOnlyRole, isSpecialistRole, missingSpecialistInputs, qualityReviewerRoleName, validateSpecialistOutput, type AgentRole, type SpecialistRole } from "./roles.js";
 import { applyProviderCatalog, ResourceRegistry, type ResourceConditionRecord, type ResourceDescriptor } from "./resources.js";
 import { turnSucceeded, type InferenceFailure, type TurnResult } from "./turn.js";
 import type { UnitRunContext, WorkUnitExecutor } from "./operation_runner.js";
@@ -20,6 +20,8 @@ import { reportOperationDiagnostic, type OperationDiagnosticHandler } from "./op
 import type { ObjectiveLedger } from "./objective.js";
 import { isTestPath } from "../tester.js";
 import { isContextAdmissible } from "../tokens.js";
+import { extractQualityReviewerJsonObject, validateQualityReviewerReportForBinding } from "./operation_schema.js";
+import { buildQualityReviewPrompt, materializeQualityBaseInstructions, qualityReviewInstructionsDigest } from "./quality_review_prompts.js";
 import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
 import {
   buildReviewEvidencePackage,
@@ -52,6 +54,35 @@ export function regressionFreeTesterMatchesVerifiedDependency(
     current?.status === "PASSED" && current.hasExecutedTests === true && current.isDeliverableBound === true &&
     current.filtered !== true && current.definitionBound !== false && current.command === prior.command &&
     current.candidateId === prior.candidateId;
+}
+
+/**
+ * A saved work-unit tool cap requires an explicit durable operation-budget change before the unit is retried. The
+ * denied tool is never replayed; the retry resumes the same objective after its cap and dispatch history are checkpointed.
+ */
+export function toolInvocationBudgetExhaustedResult(
+  unit: Pick<WorkUnit, "title">,
+  turn: TurnResult,
+  operationId?: string,
+): UnitRunResult | undefined {
+  if (turn.execution !== "LIMIT_REACHED" || turn.reason !== "TOOL_INVOCATION_BUDGET_EXHAUSTED") return undefined;
+  const used = turn.continuation?.toolInvocations;
+  const cap = turn.continuation?.maxToolInvocations;
+  const measured = Number.isSafeInteger(used) && Number.isSafeInteger(cap) ? ` (${used}/${cap})` : "";
+  const detail = (turn.detail ?? "the persisted objective tool-dispatch limit was reached").slice(0, 200);
+  return {
+    kind: "failed",
+    cause: "EXECUTION_FAILED",
+    reason: `tool invocation budget exhausted${measured}: ${detail}`.slice(0, 300),
+    question:
+      `${unit.title} reached its saved tool-dispatch limit${measured}; the denied tool was not executed. ` +
+      `To continue safely, first raise the durable per-unit cap with 'nexus operation budget ${operationId ?? "<operation-id>"} --max-tool-invocations-per-unit <n>' where n is greater than ${cap ?? "the saved limit"}, then choose this unit's retry from the operation status. The consumed dispatch count is preserved. ` +
+      `Workspace changes already made remain unverified until the normal verifier passes.`,
+    options: [
+      ...(operationId ? [{ label: "retry this unit after raising the saved cap", action: { kind: "retry" as const } }] : []),
+      { label: "stop the operation", action: { kind: "cancel_operation" } },
+    ],
+  };
 }
 
 /**
@@ -141,6 +172,7 @@ interface TddRedEvidence {
 }
 
 const TDD_STATE_SCHEMA = 1;
+const QUALITY_REVIEW_CONTEXT_TOKEN_CEILING = 32_000;
 const TDD_RED_PROTOCOL = [
   "[TDD PROTOCOL - RED PHASE]",
   "Before changing any product/source file, author or update a test that reproduces the task and fails against the current code.",
@@ -283,7 +315,9 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
    */
   private contextBudgetFailure(agent: AutonomousAgent, unit: WorkUnit, prompt: string, inputs: Record<string, string> | undefined): UnitRunResult | undefined {
     // A specialist's contract ceiling (maxContextTokens) binds like an operator cap, and no operator budget lifts it.
-    const ceiling = isSpecialistRole(unit.role) ? SPECIALIST_CONTRACTS[unit.role].maxContextTokens : undefined;
+    const qualityRole = qualityReviewerRoleName(unit.role);
+    const ceiling = isSpecialistRole(unit.role) ? SPECIALIST_CONTRACTS[unit.role].maxContextTokens
+      : qualityRole ? QUALITY_REVIEW_CONTEXT_TOKEN_CEILING : undefined;
     const operatorBudget = unit.contextBudget && unit.contextBudget > 0 ? unit.contextBudget : undefined;
     if (operatorBudget === undefined && ceiling === undefined) return undefined;
     const roleBinds = ceiling !== undefined && (operatorBudget === undefined || ceiling <= operatorBudget);
@@ -444,16 +478,80 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
   }
 
   async run(unit: WorkUnit, resource: ResourceDescriptor, ctx: UnitRunContext): Promise<UnitRunResult> {
+    const qualityRole = qualityReviewerRoleName(unit.role);
+    if (qualityRole && !ctx.qualityReviewBinding) {
+      return {
+        kind: "failed", cause: "EXECUTION_FAILED",
+        reason: "quality review refused: no trusted frozen change binding was supplied",
+        question: `${unit.title}: this quality review has no trusted frozen change binding. Recreate it from the candidate evidence, or stop?`,
+        options: [{ label: "stop", action: { kind: "cancel_operation" } }],
+      };
+    }
+    if (qualityRole) {
+      const binding = ctx.qualityReviewBinding!;
+      if (!binding.baseInstructions || qualityReviewInstructionsDigest(binding.baseInstructions) !== binding.instructionsDigest) {
+        return {
+          kind: "failed", cause: "EXECUTION_FAILED",
+          reason: "quality review refused: the frozen reviewer prompt or base-instruction manifest is missing or stale",
+          question: `${unit.title}: the candidate's reviewer instructions no longer match the frozen digest. Recreate the review context, or stop?`,
+          options: [{ label: "stop", action: { kind: "cancel_operation" } }],
+        };
+      }
+      try {
+        ctx.qualityReviewBaseInstructions = materializeQualityBaseInstructions(ctx.workspace ?? this.opts.baseConfig.workspace, binding);
+      } catch (error: any) {
+        return {
+          kind: "failed", cause: "EXECUTION_FAILED",
+          reason: `quality review refused: frozen base instructions could not be verified (${error?.message ?? error})`,
+          question: `${unit.title}: repository instructions from the candidate's base revision are unavailable or changed. Recreate the review context, or stop?`,
+          options: [{ label: "stop", action: { kind: "cancel_operation" } }],
+        };
+      }
+      const diff = ctx.qualityReviewDiff;
+      const completeDiff = diff && diff.text.trim().length > 0
+        && Array.isArray(diff.changedPaths)
+        && diff.baseRevision === binding.baseRevision
+        && diff.candidateRevision === binding.candidateRevision
+        && diff.patchSha256 === binding.patchSha256
+        && diff.changedPaths.length === binding.changedPaths?.length
+        && diff.changedPaths.every((file, index) => file === binding.changedPaths?.[index])
+        && diff.omitted === 0 && diff.omittedNew === 0 && diff.omittedNested === 0;
+      if (!completeDiff) {
+        return {
+          kind: "failed", cause: "EXECUTION_FAILED",
+          reason: "quality review refused: the exact candidate diff is missing, incomplete, or does not match its frozen binding",
+          question: `${unit.title}: Nexus could not prove that the complete diff matches the frozen candidate. Rebuild the review context, or stop?`,
+          options: [{ label: "stop", action: { kind: "cancel_operation" } }],
+        };
+      }
+    }
+    if (qualityRole && unit.agentTaskId) {
+      return {
+        kind: "failed", cause: "INTERRUPTED",
+        reason: "quality review refused: a reviewer conversation cannot be resumed",
+        question: `${unit.title}: the prior reviewer conversation cannot be reused. Start a new review invocation, or stop?`,
+        options: [{ label: "start a new review invocation", action: { kind: "retry", restart: true } }],
+      };
+    }
     const config = this.configFor(resource, unit, ctx.workspace);
+    if (qualityRole) {
+      config.authoritativeVerifierCommand = undefined;
+      config.batchVerifierCommands = undefined;
+      config.qualityReviewBinding = ctx.qualityReviewBinding;
+    }
+    if (ctx.maxToolInvocations !== undefined) config.maxToolInvocations = ctx.maxToolInvocations;
     // A diagnostic unit works on a candidate whose verifier fails by definition: any completion verifier (the configured
     // one, or one the agent discovers once it writes a file) would reject its diagnosis, so the agent skips the oracle.
     // The configured command stays in `config` as the reproduction command.
     const agentConfig = ctx.diagnostic ? { ...config, authoritativeVerifierCommand: undefined, diagnosticRun: true } : config;
+    const durable = qualityRole === undefined;
     const agent = this.opts.createAgent
-      ? this.opts.createAgent(agentConfig, 1, { durable: true, role: unit.role, unitId: unit.id })
-      : new AutonomousAgent(agentConfig, 1, undefined, { durable: true, role: unit.role, unitId: unit.id });
+      ? this.opts.createAgent(agentConfig, 1, { durable, role: unit.role, unitId: unit.id })
+      : qualityRole
+        ? new AutonomousAgent(agentConfig, 1, undefined, { durable: false, role: unit.role, unitId: unit.id })
+        : new AutonomousAgent(agentConfig, 1, undefined, { durable: true, role: unit.role, unitId: unit.id });
     if (this.opts.createAgent) {
-      if (!agent.durable) (agent as any).durable = true;
+      if (agent.durable !== durable) (agent as any).durable = durable;
       if (unit.role && !agent.role) (agent as any).role = unit.role;
       if (unit.id && !agent.unitId) (agent as any).unitId = unit.id;
     }
@@ -487,6 +585,12 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         let recovered: TaskRecoveryResult | undefined;
         try {
           recovered = await agent.recoverFromTaskState(unit.agentTaskId);
+          // Recovery deliberately invalidates the session's verifier baseline. Only that recovered isolated unit
+          // may defer its unverified candidate to the parent's persisted frozen-candidate checks. Fresh operation
+          // units and non-isolated sessions keep their normal verifier behavior.
+          if (ctx.baseCommit !== undefined && recovered?.success) {
+            (agent as any).config.operationVerificationOwned = true;
+          }
         } catch (err: any) {
           unusable = `its durable state could not be loaded (${String(err?.message ?? err).slice(0, 160)})`;
         }
@@ -554,7 +658,8 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       } else {
         prompt = this.initialPrompt(promptUnit, ctx, promptMessages, review);
       }
-      ctx.bindAgentTask(agent.getTaskId());
+      if (ctx.maxToolInvocations !== undefined) agent.applyOperationToolInvocationCap(ctx.maxToolInvocations);
+      if (agent.durable) ctx.bindAgentTask(agent.getTaskId());
       if (agent.durable && !unit.agentTaskId) {
         try {
           agent.checkpointDurableState("work unit start");
@@ -672,10 +777,12 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
             : attempt.independent === true;
         }) ?? false);
       const regressionFreeTesterEvidence = unit.role === "tester" && regressionFreeTesterMatchesVerifiedDependency(turn, ctx.dependencies);
-      try {
-        agent.checkpointDurableState(`work unit ${unit.id}`, turn);
-      } catch {
-        reportOperationDiagnostic(this.opts.onDiagnostic, "executor", "turn_checkpoint_failed");
+      if (agent.durable) {
+        try {
+          agent.checkpointDurableState(`work unit ${unit.id}`, turn);
+        } catch {
+          reportOperationDiagnostic(this.opts.onDiagnostic, "executor", "turn_checkpoint_failed");
+        }
       }
       const completion = agent.getCompletionSummary();
       const summary = completion?.summary;
@@ -818,6 +925,8 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
 
   private initialPrompt(unit: WorkUnit, ctx: UnitRunContext, messages?: OperationMessage[], review?: ReviewEvidencePackage): string {
     const role = unit.role ? ROLE_PROFILES[unit.role]?.systemPromptAddendum ?? "" : "";
+    const qualityRole = qualityReviewerRoleName(unit.role);
+    const qualityReview = qualityRole !== undefined;
     if (review) {
       // The independent review boundary: the reviewer sees objective evidence only. Prerequisite summaries are the
       // authors' own narrative, so they are withheld.
@@ -827,6 +936,17 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         "Inspect the workspace as needed, then call task_completed with the JSON verdict as its summary."
       );
     }
+    if (qualityRole && ctx.qualityReviewBinding && ctx.qualityReviewDiff) {
+      return `${role}\n${buildQualityReviewPrompt({
+        role: qualityRole,
+        binding: ctx.qualityReviewBinding,
+        objective: ctx.objective,
+        task: unit.prompt,
+        diff: ctx.qualityReviewDiff,
+        checkEvidence: ctx.qualityReviewCheckEvidence ?? [],
+        baseInstructions: ctx.qualityReviewBaseInstructions ?? [],
+      })}\n\nSubmit only the complete JSON report through task_completed. If any required context is absent or incomplete, report INCOMPLETE.`;
+    }
     // A prerequisite's summary is model-written: it is redacted and rendered as a JSON-encoded string, like the supplied
     // inputs, so instruction-shaped text in it stays data.
     const deps = ctx.dependencies.length
@@ -834,8 +954,42 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       : "";
     return (
       `[Work unit '${unit.id}': ${unit.title}] Part of the operation: ${ctx.objective}\n${role}${inputsBlock(unit, "supplied")}${deps}${messagesBlock(messages)}\n` +
-      `Task:\n${unit.prompt}\n\nCall task_completed with a concise summary when done.`
+      `Task:\n${unit.prompt}\n\n${qualityReview
+        ? "Call task_completed with only the complete JSON reviewer report as its summary; do not add a prose wrapper."
+        : "Call task_completed with a concise summary when done."}`
     );
+  }
+
+  private classifyQualityReviewer(
+    unit: WorkUnit,
+    role: QualityReviewerRole,
+    binding: QualityChangeBinding | undefined,
+    raw: string,
+  ): UnitRunResult {
+    const reject = (why: string): UnitRunResult => ({
+      kind: "failed", cause: "EXECUTION_FAILED",
+      reason: `quality review result rejected: ${why}`.slice(0, 300),
+      question: `${unit.title} returned a quality report that does not match its frozen review contract (${why.slice(0, 180)}). Start a fresh review invocation, or stop?`,
+      options: [{ label: "start a fresh review invocation", action: { kind: "retry", restart: true } }],
+      rejectedOutput: { raw, reason: why },
+    });
+    if (!binding) return reject("trusted frozen binding is unavailable");
+    let parsed: unknown;
+    try {
+      parsed = redactForPersistence(extractQualityReviewerJsonObject(raw));
+    } catch {
+      return reject("the result is not valid JSON");
+    }
+    let report;
+    try {
+      report = validateQualityReviewerReportForBinding(parsed, role, binding);
+    } catch (error: any) {
+      return reject(String(error?.message ?? error));
+    }
+    if (report.reviewStatus !== "COMPLETE") {
+      return { kind: "completed", summary: JSON.stringify(report), outcome: "REVIEW_INCOMPLETE" };
+    }
+    return { kind: "completed", summary: JSON.stringify(report), outcome: "REVIEW_SUBMITTED" };
   }
 
   /**
@@ -859,7 +1013,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
     };
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*\n([\s\S]*?)\n```$/, "$1"));
+      parsed = redactForPersistence(extractQualityReviewerJsonObject(raw));
     } catch {
       return reject("the result is not valid JSON");
     }
@@ -918,7 +1072,10 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         ],
       };
     }
-    if (turnSucceeded(turn) || (unit.role === "tester" && regressionFreeTesterEvidence && turn.execution === "COMPLETED" && turn.outcome === "REGRESSION_FREE")) {
+    const verificationDeferredToOperation = ctx.baseCommit !== undefined &&
+      turn.execution === "COMPLETED" && turn.outcome === "UNVERIFIED" &&
+      turn.reason === "VERIFICATION_DEFERRED_TO_OPERATION";
+    if (turnSucceeded(turn) || verificationDeferredToOperation || (unit.role === "tester" && regressionFreeTesterEvidence && turn.execution === "COMPLETED" && turn.outcome === "REGRESSION_FREE")) {
       if (
         (turn.modelStop === "FINAL_TEXT" ||
           (turn.outcome === "NOT_REQUIRED" && !(unit.role === "tester" && testerVerifiedThisTurn)) ||
@@ -937,6 +1094,10 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         };
       }
       ctx.observeSuccess();
+      const qualityRole = qualityReviewerRoleName(unit.role);
+      if (qualityRole) {
+        return this.classifyQualityReviewer(unit, qualityRole, ctx.qualityReviewBinding, summary ?? turn.detail ?? "");
+      }
       if (review) {
         // A review completes only with a well-formed ACCEPT that survives the deterministic gates; anything else,
         // including prose, a malformed verdict or an out-of-scope diff, is a REJECT the operator must act on. Some
@@ -1000,6 +1161,8 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       };
     }
     if (turn.execution === "LIMIT_REACHED") {
+      const toolBudgetResult = toolInvocationBudgetExhaustedResult(unit, turn, ctx.operationId);
+      if (toolBudgetResult) return toolBudgetResult;
       if (turn.reason === "OPERATION_INFERENCE_SUBMISSION_BUDGET_EXHAUSTED") {
         const detail = turn.detail ?? "the operation-wide provider request allowance is exhausted";
         return {

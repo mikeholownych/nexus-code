@@ -38,5 +38,10 @@
     "schema_version": 1,
     "schemaSha256": "d9a84eba97435a5426d733b17bde39247045cf44d75a9727bc19b43fe776e6d7",
     "note": "Replace the single pending provider request marker with a list so overlapping in-flight submissions remain explicitly represented; additive run-result field, schema version stays 1."
+  },
+  {
+    "schema_version": 1,
+    "schemaSha256": "a369eb3bae25906c8fe53939d637fa2db4927c5d17599fb6ce5e76e1db0a9a87",
+    "note": "Add VERIFICATION_DEFERRED_TO_OPERATION for isolated operation units whose frozen candidate is verified by the parent gate. The new stop reason is additive and preserves existing run-result meanings, so schema_version stays 1."
   }
 ]

@@ -69,4 +69,41 @@ describe("operation entry under the driver lock", () => {
     await driveOperation(store.load("op-prep"), { store, executor, entry: "existing", prepare: (s) => { seen = s.status; } });
     assert.ok(seen, "prepare received the freshly loaded record");
   });
+
+  test("resuming a cancelled operation with an unsettled provider request records unknown before allowing a second resume", async (t) => {
+    const { root, store, executor, ran, fresh } = setup();
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const state = fresh("op-cancelled-pending-provider");
+    state.status = "CANCELLED";
+    state.inferenceCalls = 1;
+    state.pendingInferenceCalls = [1];
+    state.activeSinceMs = Date.now() - 5_000;
+    store.save(state);
+
+    const prepare = (current: ReturnType<typeof store.load>) => {
+      if (current.status === "CANCELLED") current.status = "RUNNING";
+      else if (current.status === "PAUSED") current.status = current.wait ? "WAITING" : "RUNNING";
+    };
+    const firstResume = await driveOperation(store.load(state.id), {
+      store, executor, entry: "existing", resumeAfterDecision: true, prepare,
+    });
+
+    assert.equal(firstResume.status, "PAUSED", "the first resume only reconciles the cancelled provider request");
+    assert.equal(firstResume.inferenceOutcomeUnknowns, 1);
+    assert.deepEqual(firstResume.pendingInferenceCalls, []);
+    assert.equal(firstResume.inferenceCalls, 1, "the dispatched request remains charged to the operation budget");
+    assert.equal(firstResume.activeSinceMs, undefined, "the paused interval is not charged as active execution later");
+    assert.match(firstResume.pauseReason ?? "", /provider request outcome.*unknown/i);
+    assert.equal(firstResume.events.at(-1)?.type, "OPERATION_PAUSED");
+    assert.deepEqual(firstResume.events.at(-1)?.detail?.requestReservations, [1]);
+    assert.deepEqual(ran, [], "no work unit starts while the operator is first shown the unknown outcome");
+
+    const secondResume = await driveOperation(store.load(state.id), {
+      store, executor, entry: "existing", resumeAfterDecision: true, prepare,
+    });
+    assert.equal(secondResume.status, "COMPLETE", "a separate explicit resume can continue after reconciliation is durable");
+    assert.deepEqual(ran, ["u1"]);
+    assert.equal(secondResume.inferenceOutcomeUnknowns, 1);
+    assert.equal(secondResume.inferenceCalls, 1);
+  });
 });

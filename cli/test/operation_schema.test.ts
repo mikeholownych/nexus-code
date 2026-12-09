@@ -33,6 +33,73 @@ test("operation declaration bounds unresolved reviewer assumptions and durable v
   assert.throws(() => validateOperationState(corrupted), /unresolvedAssumptions/);
 });
 
+test("operation declarations retain bounded acceptance criteria", () => {
+  const criteria = ["The command exits successfully for an empty input.", "The result is persisted across restart."];
+  const base = newOperation("acceptance-criteria", "implement a durable command", [{ id: "work", prompt: "implement", acceptanceCriteria: criteria }], [resource("primary")], NOW);
+  assert.deepEqual(base.units[0].acceptanceCriteria, criteria);
+  const malformed = structuredClone(base);
+  malformed.units[0].acceptanceCriteria = [" "];
+  assert.throws(() => validateOperationState(malformed), /acceptanceCriteria/);
+  assert.throws(() => newOperation("too-many-criteria", "implement", [{ id: "work", prompt: "implement", acceptanceCriteria: Array.from({ length: 33 }, (_, i) => `criterion ${i}`) }], [resource("primary")], NOW), /acceptanceCriteria/);
+});
+
+test("v19 migration preserves legacy operations without inventing criteria or candidate checkpoints", () => {
+  const legacy = JSON.parse(JSON.stringify(newOperation("v19-operation", "legacy operation", [{ id: "work", prompt: "work" }], [resource("primary")], NOW))) as any;
+  legacy.schemaVersion = 19;
+
+  const migrated = migrateOperationState(legacy);
+
+  assert.equal(migrated.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
+  assert.equal(migrated.units[0].acceptanceCriteria, undefined);
+  assert.equal(migrated.git, undefined);
+});
+
+test("v20 migration does not invent a completed result for an existing frozen candidate", () => {
+  const legacy = JSON.parse(JSON.stringify(newOperation("v20-operation", "candidate only", [{ id: "work", prompt: "work" }], [resource("primary")], NOW))) as any;
+  legacy.schemaVersion = 20;
+  legacy.git = {
+    isolate: true, repoRoot: "/repo", baseRef: "HEAD", baseCommit: "1".repeat(40),
+    integrationBranch: "nexus/op-test/integration", integrationWorktree: "/repo/.nexus/worktrees/op-test/integration",
+    baseDir: "/repo/.nexus/worktrees/op-test", units: { work: {
+      branch: "nexus/op-test/work", worktree: "/repo/.nexus/worktrees/op-test/units/work", baseCommit: "1".repeat(40),
+      frozenCandidate: { unitId: "work", baseRevision: "1".repeat(40), candidateRevision: "2".repeat(40), baseTree: "3".repeat(40), candidateTree: "4".repeat(40), changedPaths: ["src/file.ts"], patchSha256: "a".repeat(64) },
+    } },
+  };
+
+  const migrated = migrateOperationState(legacy);
+  assert.equal(migrated.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
+  assert.equal(migrated.git!.qualityGateRequired, true, "legacy isolated operations fail closed into the quality gate");
+  assert.equal(migrated.git!.units.work.frozenCandidate!.unitId, "work");
+  assert.equal(migrated.git!.units.work.pendingIntegration, undefined);
+});
+
+test("durable Git candidate checkpoints validate exact revisions, paths, and digest", () => {
+  const state = newOperation("frozen-candidate-schema", "capture a candidate", [{ id: "work", prompt: "work" }], [resource("primary")], NOW);
+  const revision = "1".repeat(40);
+  const candidate = {
+    unitId: "work", baseRevision: revision, candidateRevision: "2".repeat(40),
+    baseTree: "3".repeat(40), candidateTree: "4".repeat(40), changedPaths: ["src/file.ts"], patchSha256: "a".repeat(64),
+  };
+  state.git = {
+    isolate: true, qualityGateRequired: true, repoRoot: "/repo", baseRef: "HEAD", baseCommit: revision,
+    integrationBranch: "nexus/op-test/integration", integrationWorktree: "/repo/.nexus/worktrees/op-test/integration",
+    baseDir: "/repo/.nexus/worktrees/op-test", units: { work: { branch: "nexus/op-test/work", worktree: "/repo/.nexus/worktrees/op-test/units/work", baseCommit: revision, frozenCandidate: candidate } },
+  };
+  state.git.units.work.pendingIntegration = { summary: "done", outcome: "PASSED" };
+  assert.doesNotThrow(() => validateOperationState(state));
+
+  state.git.units.work.pendingIntegration = { summary: "done", outcome: "PASSED" };
+  delete state.git.units.work.frozenCandidate;
+  assert.throws(() => validateOperationState(state), /pendingIntegration without a frozenCandidate/);
+  state.git.units.work.frozenCandidate = candidate;
+  state.git.units.work.pendingIntegration = { summary: "done", outcome: "PASSED", verification: { command: "test", status: "PASSED", hasExecutedTests: true, candidateId: "not-a-digest" } };
+  assert.throws(() => validateOperationState(state), /invalid pendingIntegration result/);
+
+  state.git.units.work.pendingIntegration = undefined;
+  state.git.units.work.frozenCandidate!.changedPaths = ["../outside.ts"];
+  assert.throws(() => validateOperationState(state), /invalid frozenCandidate/);
+});
+
 function resource(id: string, overrides: Partial<ResourceDescriptor> = {}): ResourceDescriptor {
   return { id, provider: "https://api.test", endpoint: "https://api.test/v1", model: `model-${id}`, capabilities: ["tools"], rank: 0, ...overrides };
 }
@@ -182,6 +249,20 @@ test("structural invariants name the field and the unit", () => {
   }
 });
 
+test("current isolated operation records require an explicit quality-gate policy", () => {
+  const op = state();
+  op.git = {
+    isolate: true, qualityGateRequired: true, repoRoot: "/repo", baseRef: "HEAD", baseCommit: "1".repeat(40),
+    integrationBranch: "nexus/op-test/integration", integrationWorktree: "/repo/.nexus/worktrees/op-test/integration",
+    baseDir: "/repo/.nexus/worktrees/op-test", units: {},
+  };
+  assert.doesNotThrow(() => validateOperationState(op));
+  delete (op.git as any).qualityGateRequired;
+  assert.throws(() => validateOperationState(op), /qualityGateRequired=true/);
+  (op.git as any).qualityGateRequired = false;
+  assert.throws(() => validateOperationState(op), /qualityGateRequired=true/);
+});
+
 test("operation store refuses invalid lifecycle state before persisting it", (t) => {
   const dir = tmpdir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -289,7 +370,7 @@ test("the spec validator rejects publish, unknown keys and a bad limit with an a
     objective: "Ship it",
     git: { isolate: true },
     policy: { maxConcurrentUnits: 2, executionBudget: { cpuMilli: 1000, memoryBytes: 1024 } },
-    units: [{ id: "u1", prompt: "do it", role: "implementer", executionResources: { cpuMilli: 500, memoryBytes: 512 }, requires: { independentOf: [] }, unresolvedAssumptions: ["existing callers depend on this behavior"] }],
+    units: [{ id: "u1", prompt: "do it", role: "implementer", executionResources: { cpuMilli: 500, memoryBytes: 512 }, requires: { independentOf: [] }, unresolvedAssumptions: ["existing callers depend on this behavior"], acceptanceCriteria: ["Existing callers retain their behavior."] }],
     resources: [{ id: "r1", endpoint: "https://api.test", model: "m" }],
   };
   assert.doesNotThrow(() => validateOperationSpec(valid));
@@ -303,6 +384,7 @@ test("the spec validator rejects publish, unknown keys and a bad limit with an a
     [{ ...valid, policy: { maxConcurrentUnits: 0 } }, /must be an integer from 1 to 64/],
     [{ ...valid, units: [{ id: "u1", prompt: "x", role: "wizard" }] }, /unknown role 'wizard'/],
     [{ ...valid, units: [{ id: "u1", prompt: "x", unresolvedAssumptions: [1] }] }, /unresolvedAssumptions/],
+    [{ ...valid, units: [{ id: "u1", prompt: "x", acceptanceCriteria: [] }] }, /acceptanceCriteria/],
     [{ ...valid, units: [{ id: "u1", prompt: "x", requires: { minContexts: 1 } }] }, /unknown unit 'u1' requires key 'minContexts'/],
     [{ ...valid, units: [] }, /non-empty 'units' array/],
     [{ ...valid, resources: [{ id: "r1", endpoint: "https://api.test", model: "m", maxConcurrentUnits: 99 }] }, /resource 'r1'.maxConcurrentUnits must be an integer from 1 to 64/],

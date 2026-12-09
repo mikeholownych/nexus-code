@@ -36,6 +36,8 @@ export interface SlashHost {
   requestApproval?(tool: string, args: Record<string, any>, signal: AbortSignal): Promise<boolean>;
   /** Receipt sections for the last turn and the active validation receipt. */
   receipt(): ReceiptSection[];
+  /** Whether a turn is currently active (for live freshness tagging in /diff review). */
+  isBusy?(): boolean;
 }
 
 export interface SlashContext {
@@ -101,8 +103,9 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "shell", usage: "/shell [bash|zsh|sh]", summary: "Show or switch the command shell" },
   { name: "cd", usage: "/cd [path]", summary: "Show or change the workspace directory" },
   { name: "tokens", usage: "/tokens", summary: "Context window use and session token totals", aliases: ["cost"] },
-  { name: "context", usage: "/context inspect [--json] [--record] [--budget-ms <1..30000>] [--max-items <1..500>] | maturity [--json] [--budget-ms <1..30000>] [--max-items <1..500>]", summary: "Inspect bounded context sources or assess navigability, speed, freshness and memory separately" },
-  { name: "diff", usage: "/diff", summary: "Uncommitted changes as a diff" },
+  { name: "context", usage: "/context inspect [--json] [--record] [--budget-ms <1..30000>] [--max-items <1..500>] | maturity [--json] [--budget-ms <1..30000>] [--max-items <1..500>] | discover <query> [--json] [--max-tokens <n>] | map [--json] | refresh [--json]", summary: "Inspect context provenance/maturity or run repository-grounded context discovery and evidence maps" },
+  { name: "diff", usage: "/diff [session|turn|working|base|review <path>|revert <path>|--json]", summary: "Diff review (session, turn, working, base), mark reviewed, or revert session edits" },
+  { name: "review", usage: "/review [session|turn|working|base|files <path...>|status|show <finding-id>|mark <finding-id> <addressed|accepted_as_risk|unresolved> [reason]] [--model <m>] [--required] [--force] [--json]", summary: "Run or inspect a bounded, read-only independent engineering review", cancellable: true },
   { name: "git", usage: "/git", summary: "Short git status" },
   { name: "stage", usage: "/stage [reset]", summary: "Unstaged hunks, or unstage everything" },
   { name: "commit", usage: "/commit [message]", summary: "Commit; without a message, suggests one" },
@@ -127,7 +130,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "init", usage: "/init", summary: "Create a project rules file" },
   { name: "onboard", usage: "/onboard", summary: "Scan the workspace and write a tailored AGENTS.md" },
   { name: "plan", usage: "/plan [add <phase>|start <n>|done <n>|clear]", summary: "Show or edit the active plan" },
-  { name: "requirements", usage: "/requirements [accept <id>...|clear|obligate <attempt> <test>|minimise|retire|reference]", summary: "The objective's acceptance requirements; accept a scope reduction, or clear the objective to start a new one" },
+  { name: "requirements", usage: "/requirements [status [--json]|accept <id>...|check <list|add|run|poll|cancel|recover>|decision <add|resolve>|review <require|approve|changes>|clear|obligate <attempt> <test>|minimise|retire|reference]", summary: "Task acceptance contract, completion handoff status, bound checks, decisions, review and scope changes" },
   { name: "knowledge", usage: "/knowledge [set <key> <rule>|delete <key>|suggest <session-id|operation:id>|audit operation:<id>|suggestions|show-suggestion <id>|show-source <ref>|review <id>|promote <id>|reject <id>|delete-suggestion <id>|reconcile-suggestions]", summary: "Persistent knowledge and evidence-linked suggestions", cancellable: true },
   { name: "skills", usage: "/skills", summary: "Discovered agent skills" },
   { name: "skill", usage: "/skill <name> | init <name>", summary: "Show a skill or scaffold a new one" },

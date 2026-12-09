@@ -326,39 +326,42 @@ describe("WP-02: Authority Admission & Resource Confinement (INC-03)", () => {
     assert.strictEqual(confineRes.confined, true);
   });
 
-  test("RES-001: BrowserDriver local file URL and screenshot confinement", async () => {
+  test("RES-001: BrowserDriver rejects all file:// URLs and enforces screenshot confinement without fabrication (F-01)", async () => {
     const browser = new BrowserDriver(wsRoot);
 
-    // 1. In-workspace local file URL navigation succeeds
+    // 1. ALL file:// URLs (even in-workspace) are prohibited by F-01
     const inWsUrl = `file://${path.join(wsRoot, "package.json")}`;
     const navIn = await browser.navigate(inWsUrl);
-    assert.strictEqual(navIn.status, 200);
-    assert.match(navIn.contentSnippet, /test-pkg/);
+    assert.strictEqual(navIn.success, false);
+    assert.strictEqual(navIn.status, 403);
+    assert.strictEqual(navIn.outcomeState, "denied");
+    assert.match(navIn.error ?? "", /BLOCKED_PROTOCOL/);
 
-    // 2. Out-of-workspace local file URL navigation fails with 403 Security Violation
+    // 2. Out-of-workspace local file URL navigation fails with 403
     const extUrl = `file://${path.join(extRoot, "secret.txt")}`;
     const navExt = await browser.navigate(extUrl);
+    assert.strictEqual(navExt.success, false);
     assert.strictEqual(navExt.status, 403);
-    assert.match(navExt.title, /Security Violation/);
-    assert.match(navExt.contentSnippet, /escapes workspace jail/);
+    assert.strictEqual(navExt.outcomeState, "denied");
 
     // 3. Traversal file://../../etc/passwd rejected
     const traversalUrl = "file://../../etc/passwd";
     const navTrav = await browser.navigate(traversalUrl);
+    assert.strictEqual(navTrav.success, false);
     assert.strictEqual(navTrav.status, 403);
-    assert.match(navTrav.title, /Security Violation/);
+    assert.strictEqual(navTrav.outcomeState, "denied");
 
-    // 4. In-workspace screenshot succeeds
-    const ssOk = await browser.screenshot("test-ss.png");
-    assert.ok(fs.existsSync(ssOk.path));
+    // 4. In-workspace screenshot without CDP reports unsupported and writes nothing
+    const ssNoCdp = await browser.screenshot("test-ss.png");
+    assert.strictEqual(ssNoCdp.success, false);
+    assert.strictEqual(ssNoCdp.outcomeState, "unsupported");
+    assert.strictEqual(fs.existsSync(path.join(wsRoot, "test-ss.png")), false);
 
-    // 5. Escaping screenshot path throws Security Violation
-    await assert.rejects(
-      async () => {
-        await browser.screenshot("../../external/escaped.png");
-      },
-      /Security Violation: Screenshot output path escapes workspace jail/
-    );
+    // 5. Escaping screenshot path is denied with workspace jail violation
+    const ssEsc = await browser.screenshot("../../external/escaped.png");
+    assert.strictEqual(ssEsc.success, false);
+    assert.strictEqual(ssEsc.outcomeState, "denied");
+    assert.match(ssEsc.error ?? "", /Security Violation: Screenshot output path escapes workspace jail/);
   });
 
   test("ACT-004 & AUTH-001: Operator direct shell domain through ExecutionSpine", async () => {

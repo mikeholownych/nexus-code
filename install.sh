@@ -231,16 +231,40 @@ if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]
   exit 1
 fi
 
-case "$(uname -s):$(uname -m)" in
-  Linux:x86_64|Linux:amd64) ;;
-  *) fail "unsupported system $(uname -s)/$(uname -m); supported: Linux x86-64 (glibc)." ;;
+UNAME_S=${NEXUS_INSTALL_OS:-$(uname -s)}
+UNAME_M=${NEXUS_INSTALL_ARCH:-$(uname -m)}
+case "$UNAME_S:$UNAME_M" in
+  Linux:x86_64|Linux:amd64)
+    PLATFORM_KEY=linux-x86_64
+    PLATFORM_OS=linux
+    PLATFORM_ARCH=x86_64
+    ;;
+  Linux:aarch64|Linux:arm64)
+    PLATFORM_KEY=linux-arm64
+    PLATFORM_OS=linux
+    PLATFORM_ARCH=arm64
+    ;;
+  Darwin:arm64|Darwin:aarch64)
+    PLATFORM_KEY=macos-arm64
+    PLATFORM_OS=darwin
+    PLATFORM_ARCH=arm64
+    ;;
+  *)
+    fail "unsupported system $UNAME_S/$UNAME_M; supported: Linux x86_64, Linux arm64, macOS arm64."
+    ;;
 esac
 command -v node >/dev/null 2>&1 || fail "Node.js 22 or newer is required; install Node.js and retry."
 NODE_MAJOR=$(node -p 'Number(process.versions.node.split(".")[0])' 2>/dev/null || printf 0)
 [ "$NODE_MAJOR" -ge 22 ] || fail "Node.js 22 or newer is required (found $(node --version 2>/dev/null || echo unknown))."
 command -v curl >/dev/null 2>&1 || fail "curl is required."
 command -v tar >/dev/null 2>&1 || fail "tar is required."
-command -v sha256sum >/dev/null 2>&1 || fail "sha256sum is required."
+if command -v sha256sum >/dev/null 2>&1; then
+  SHA256_TOOL=sha256sum
+elif command -v shasum >/dev/null 2>&1; then
+  SHA256_TOOL=shasum
+else
+  fail "sha256sum or shasum is required."
+fi
 
 # INS-6: detect an existing package-manager install or a source checkout before
 # writing anything. Read-only; --force overrides with a loud warning.
@@ -307,6 +331,8 @@ if [ -x /usr/bin/gh ]; then
   TRUSTED_GH=/usr/bin/gh
 elif [ -x /usr/local/bin/gh ]; then
   TRUSTED_GH=/usr/local/bin/gh
+elif [ -x /opt/homebrew/bin/gh ]; then
+  TRUSTED_GH=/opt/homebrew/bin/gh
 fi
 if [ "$VERIFY_ATTESTATION" = "1" ] && [ -z "$TRUSTED_GH" ]; then
   fail "provenance attestation is required (NEXUS_VERIFY_ATTESTATION=1) but no trusted GitHub CLI was found at /usr/bin/gh or /usr/local/bin/gh; install gh or set NEXUS_VERIFY_ATTESTATION=0."
@@ -338,7 +364,11 @@ if [ -n "$BINARY_PATH" ]; then
   case "$ARCHIVE" in
     nexus-linux-x86_64-*.tar.gz) DERIVED=${ARCHIVE#nexus-linux-x86_64-}; DERIVED=${DERIVED%.tar.gz} ;;
     nexus-linux-x86_64-*.tgz) DERIVED=${ARCHIVE#nexus-linux-x86_64-}; DERIVED=${DERIVED%.tgz} ;;
-    *) fail "--binary archive must be named nexus-linux-x86_64-<version>.tar.gz (got: $ARCHIVE)" ;;
+    nexus-code-*-linux-arm64.tar.gz) DERIVED=${ARCHIVE#nexus-code-}; DERIVED=${DERIVED%-linux-arm64.tar.gz} ;;
+    nexus-code-*-linux-arm64.tgz) DERIVED=${ARCHIVE#nexus-code-}; DERIVED=${DERIVED%-linux-arm64.tgz} ;;
+    nexus-code-*-macos-arm64.tar.gz) DERIVED=${ARCHIVE#nexus-code-}; DERIVED=${DERIVED%-macos-arm64.tar.gz} ;;
+    nexus-code-*-macos-arm64.tgz) DERIVED=${ARCHIVE#nexus-code-}; DERIVED=${DERIVED%-macos-arm64.tgz} ;;
+    *) fail "--binary archive must be named nexus-linux-x86_64-<version>.tar.gz or nexus-code-<version>-<platform>.tar.gz (got: $ARCHIVE)" ;;
   esac
   if [ "$VERSION" != "latest" ] && [ "$VERSION" != "$DERIVED" ]; then
     fail "--version $VERSION does not match the archive version $DERIVED."
@@ -402,7 +432,13 @@ else
     trap - EXIT HUP INT TERM
     arm_signal_exits
   fi
-  ARCHIVE="nexus-linux-x86_64-$VERSION.tar.gz"
+  if [ "$PLATFORM_KEY" = "linux-x86_64" ]; then
+    ARCHIVE="nexus-linux-x86_64-$VERSION.tar.gz"
+    SUMS_ASSET="SHA256SUMS"
+  else
+    ARCHIVE="nexus-code-$VERSION-$PLATFORM_KEY.tar.gz"
+    SUMS_ASSET="$ARCHIVE.sha256"
+  fi
   NORMALIZED_VERSION=${VERSION#v}
 fi
 
@@ -415,7 +451,10 @@ arm_signal_exits
 if [ "$BINARY_MODE" = "1" ]; then
   LOCAL_ARCHIVE=$BINARY_PATH
   ADJACENT_SUMS=$(dirname "$BINARY_PATH")/SHA256SUMS
-  if [ -f "$ADJACENT_SUMS" ]; then
+  if [ -f "$BINARY_PATH.sha256" ]; then
+    SHA_PATH="$BINARY_PATH.sha256"
+    HAVE_SUM=1
+  elif [ -f "$ADJACENT_SUMS" ]; then
     SHA_PATH=$ADJACENT_SUMS
     HAVE_SUM=1
   else
@@ -425,21 +464,29 @@ if [ "$BINARY_MODE" = "1" ]; then
 else
   section "Downloading $ARCHIVE"
   download "$URL/$ARCHIVE" "$TMP/$ARCHIVE" || fail "download failed for $ARCHIVE."
-  download "$URL/SHA256SUMS" "$TMP/SHA256SUMS" || fail "could not download release checksums."
+  download "$URL/$SUMS_ASSET" "$TMP/$SUMS_ASSET" || fail "could not download release checksums."
   LOCAL_ARCHIVE="$TMP/$ARCHIVE"
-  SHA_PATH="$TMP/SHA256SUMS"
+  SHA_PATH="$TMP/$SUMS_ASSET"
   HAVE_SUM=1
 fi
 
 if [ "$HAVE_SUM" = "1" ]; then
-  EXPECTED_SHA=$(awk -v a="$ARCHIVE" '{ n=$2; sub(/^\*/,"",n); if (n==a) { print $1; exit } }' "$SHA_PATH")
+  EXPECTED_SHA=$(awk -v a="$ARCHIVE" 'NF == 1 { print $1; exit } { n=$2; sub(/^\*/,"",n); if (n==a) { print $1; exit } }' "$SHA_PATH")
   [ -n "$EXPECTED_SHA" ] || fail "checksum entry for $ARCHIVE is missing."
-  ACTUAL_SHA=$(sha256sum "$LOCAL_ARCHIVE" | awk '{print $1}')
+  if [ "$SHA256_TOOL" = "sha256sum" ]; then
+    ACTUAL_SHA=$(sha256sum "$LOCAL_ARCHIVE" | awk '{print $1}')
+  else
+    ACTUAL_SHA=$(shasum -a 256 "$LOCAL_ARCHIVE" | awk '{print $1}')
+  fi
   [ "$ACTUAL_SHA" = "$EXPECTED_SHA" ] || fail "SHA-256 verification failed; no installation was changed."
   ARCHIVE_SHA256=$ACTUAL_SHA
   good "Verified SHA-256 checksum"
 else
-  ARCHIVE_SHA256=$(sha256sum "$LOCAL_ARCHIVE" | awk '{print $1}')
+  if [ "$SHA256_TOOL" = "sha256sum" ]; then
+    ARCHIVE_SHA256=$(sha256sum "$LOCAL_ARCHIVE" | awk '{print $1}')
+  else
+    ARCHIVE_SHA256=$(shasum -a 256 "$LOCAL_ARCHIVE" | awk '{print $1}')
+  fi
   warn "no SHA256SUMS found next to $ARCHIVE; skipping checksum verification"
 fi
 
@@ -477,8 +524,14 @@ if [ -d "$VERSION_DIR" ] && [ "$FORCE" != "1" ]; then
      [ -x "$VERSION_DIR/lib/core/nexus-tui" ] && \
      [ "$(cat "$VERSION_DIR/VERSION" 2>/dev/null || true)" = "$VERSION" ]; then
     if [ -f "$VERSION_DIR/MANIFEST.sha256" ]; then
-      if (cd "$VERSION_DIR" && sha256sum --check --status MANIFEST.sha256 2>/dev/null); then
-        NEEDS_EXTRACT=0
+      if [ "$SHA256_TOOL" = "sha256sum" ]; then
+        if (cd "$VERSION_DIR" && sha256sum --check --status MANIFEST.sha256 2>/dev/null); then
+          NEEDS_EXTRACT=0
+        fi
+      else
+        if (cd "$VERSION_DIR" && shasum -a 256 --check --status MANIFEST.sha256 2>/dev/null); then
+          NEEDS_EXTRACT=0
+        fi
       fi
       if [ "$NEEDS_EXTRACT" = "0" ]; then
         if ! node - "$VERSION_DIR/.provenance.json" "$ARCHIVE_SHA256" <<'NODE'
@@ -503,22 +556,26 @@ if [ "$NEEDS_EXTRACT" = "1" ]; then
   PACKAGE="$TMP/unpack/nexus"
   [ -x "$PACKAGE/bin/nexus" ] && [ -x "$PACKAGE/lib/core/harness-core" ] && [ -x "$PACKAGE/lib/core/nexus-tui" ] && [ "$(cat "$PACKAGE/VERSION" 2>/dev/null || true)" = "$VERSION" ] || fail "release archive is incomplete or has a mismatched version."
   if [ -f "$PACKAGE/MANIFEST.sha256" ]; then
-    (cd "$PACKAGE" && sha256sum --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
+    if [ "$SHA256_TOOL" = "sha256sum" ]; then
+      (cd "$PACKAGE" && sha256sum --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
+    else
+      (cd "$PACKAGE" && shasum -a 256 --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
+    fi
   fi
   PACKAGE_VERSION_OUTPUT=$("$PACKAGE/bin/nexus" --version 2>&1) || fail "release binary failed its pre-install self-test."
   PACKAGE_VERSION_REPORTED=$(printf '%s\n' "$PACKAGE_VERSION_OUTPUT" | sed -n '1s/[[:space:]].*$//p')
   [ "$PACKAGE_VERSION_REPORTED" = "$NORMALIZED_VERSION" ] || fail "release binary reported version '$PACKAGE_VERSION_REPORTED' instead of '$NORMALIZED_VERSION' during self-test."
   if [ -f "$PACKAGE/compatibility.json" ]; then
-    node - "$PACKAGE/compatibility.json" "$VERSION" "$ARCHIVE" <<'NODE' || fail "release compatibility metadata is invalid or mismatched."
+    node - "$PACKAGE/compatibility.json" "$VERSION" "$ARCHIVE" "$PLATFORM_KEY" "$PLATFORM_OS" "$PLATFORM_ARCH" <<'NODE' || fail "release compatibility metadata is invalid or mismatched."
 const fs = require("node:fs");
-const [file, version, archive] = process.argv.slice(2);
+const [file, version, archive, platformKey, platformOs, platformArch] = process.argv.slice(2);
 const data = JSON.parse(fs.readFileSync(file, "utf8"));
-const asset = data.platforms?.["linux-x86_64"];
+const asset = data.platforms?.[platformKey];
 const compatible = data.schemaVersion === 1 && data.product === "nexus-code" &&
   data.version === version.replace(/^v/, "") &&
   typeof data.revision === "string" && /^[a-f0-9]{7,64}$/i.test(data.revision) &&
   typeof data.builtAt === "string" && !Number.isNaN(Date.parse(data.builtAt)) &&
-  asset?.archive === archive && asset.os === "linux" && asset.arch === "x86_64" &&
+  asset?.archive === archive && asset.os === platformOs && asset.arch === platformArch &&
   data.compatibility && Number.isSafeInteger(data.compatibility.configSchemaVersion) &&
   Number.isSafeInteger(data.compatibility.stateSchemaVersion) &&
   Number.isSafeInteger(data.compatibility.minSupportedConfigVersion) &&

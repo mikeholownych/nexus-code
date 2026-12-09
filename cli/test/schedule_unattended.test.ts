@@ -30,7 +30,7 @@ test("a scheduled worktree-write run: a fresh worktree from the HEAD of the day,
   );
   try {
     await trustRepo(world, repo);
-    await addSchedule(world, repo, "Write made.txt.", "--name", "writer", "--every", "5m", "--allow-worktree-write", "-e", gw.url, "-m", "m");
+    await addSchedule(world, repo, "Write made.txt.", "--name", "writer", "--every", "5m", "--allow-worktree-write", "--verifier", "node --test", "-e", gw.url, "-m", "m");
     const headAtAdd = git(repo, "rev-parse", "HEAD");
     // The operator moves on before the schedule fires: the run starts from the HEAD of that day, not the day it was added.
     fs.writeFileSync(path.join(repo, "later.txt"), "committed after the schedule was added\n");

@@ -13,8 +13,9 @@ use crate::composer::{ComposerLayout, PREFIX_WIDTH};
 use crate::diff_view::approval_safe_text;
 use crate::diff_view::{self, CardContext, Fit, Geometry, Palette};
 use crate::live_state::{
-    Approval, Detail, DiffReview, Entry, Focus, Link, LiveLayout, LiveState, Loaded, Overlay,
-    ReceiptPanel, ReviewScope, SteerState, Tone, ToolRecord, ToolRun, ToolStatus, Verdict,
+    Approval, Detail, DiffReview, DiffViewMode, Entry, Focus, Link, LiveLayout, LiveState, Loaded,
+    Overlay, ReceiptPanel, ReviewFocus, ReviewScope, SessionScope, SteerState, Tone, ToolRecord,
+    ToolRun, ToolStatus, Verdict,
 };
 use crate::markdown::{self, Prose};
 use crate::models::{Connect, Fetch, Picker, Row, Step};
@@ -316,6 +317,7 @@ pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
                 layout.overlay_rows,
                 layout.overlay_limit,
                 layout.overlay_hlimit,
+                layout.overlay_diff_width,
             ) = render_review(frame, rows[1], state, review);
         }
         None => {}
@@ -407,18 +409,52 @@ fn render_review(
     area: Rect,
     state: &LiveState,
     review: &DiffReview,
-) -> (usize, usize, usize) {
+) -> (usize, usize, usize, usize) {
     let pal = diff_view::palette(state.depth);
     let muted = Style::default().fg(MUTED);
     let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     // The whole transcript area: transcript rows never show beside the panel.
     let rect = area;
     let (title, between) = match &review.scope {
-        ReviewScope::Operation { .. } => (" Edit diff · this operation only ", "edit"),
+        ReviewScope::Operation { .. } => (" Edit diff · this operation only ".to_string(), "edit"),
         ReviewScope::Workspace { .. } => (
-            " Workspace diff · unstaged changes to tracked files (git diff) ",
+            " Workspace diff · unstaged changes to tracked files (git diff) ".to_string(),
             "file",
         ),
+        ReviewScope::Session { scope } => {
+            let compact_tabs = rect.width < 92;
+            let tabs = if compact_tabs {
+                [
+                    (SessionScope::Session, "1:Sess"),
+                    (SessionScope::Turn, "2:Turn"),
+                    (SessionScope::Working, "3:Work"),
+                    (SessionScope::Base, "4:Base"),
+                ]
+            } else {
+                [
+                    (SessionScope::Session, "1:Session"),
+                    (SessionScope::Turn, "2:Turn"),
+                    (SessionScope::Working, "3:Working"),
+                    (SessionScope::Base, "4:Base"),
+                ]
+            }
+            .into_iter()
+            .map(|(s, label)| {
+                if s == *scope {
+                    format!("[{label}]")
+                } else {
+                    label.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+            let prefix = if compact_tabs {
+                " Diff · "
+            } else {
+                " Session Diff Review · "
+            };
+            (format!("{prefix}{tabs} "), "file")
+        }
     };
     let mut keys = vec![
         Span::styled(" esc", key),
@@ -434,13 +470,51 @@ fn render_review(
         Span::raw(" hunk  "),
         Span::styled("[ ]", key),
         Span::raw(format!(" {between}  ")),
-    ]);
-    keys.extend([
+        Span::styled("v", key),
+        Span::raw(if review.view_mode == DiffViewMode::Split {
+            " unified  "
+        } else {
+            " split  "
+        }),
+        Span::styled("c", key),
+        Span::raw(if review.compact_context {
+            " full ctx  "
+        } else {
+            " compact  "
+        }),
         Span::styled("w", key),
-        Span::raw(if review.wrap { " no wrap " } else { " wrap " }),
+        Span::raw(if review.wrap { " no wrap  " } else { " wrap  " }),
     ]);
-    if matches!(review.scope, ReviewScope::Operation { .. }) {
-        keys.extend([Span::raw(" "), Span::styled("i", key), Span::raw(" call ")]);
+    match &review.scope {
+        ReviewScope::Operation { .. } => {
+            keys.extend([
+                Span::styled("s", key),
+                Span::raw(" session  "),
+                Span::styled("i", key),
+                Span::raw(" call "),
+            ]);
+        }
+        ReviewScope::Workspace { .. } => {
+            keys.extend([Span::styled("s", key), Span::raw(" session ")]);
+        }
+        ReviewScope::Session { .. } => {
+            keys.extend([
+                Span::styled("tab", key),
+                Span::raw(" pane  "),
+                Span::styled("m", key),
+                Span::raw(" reviewed  "),
+                Span::styled("s", key),
+                Span::raw(" scope  "),
+                Span::styled("f", key),
+                Span::raw(" tree  "),
+                Span::styled("r", key),
+                Span::raw(" refresh  "),
+                Span::styled("u", key),
+                Span::raw(" revert  "),
+                Span::styled("e", key),
+                Span::raw(" receipt "),
+            ]);
+        }
     }
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -451,7 +525,7 @@ fn render_review(
         ))
         .title_bottom(Line::from(keys));
     let inner_width = usize::from(rect.width.saturating_sub(2));
-    // The heading: what is shown, the operation's place among this session's edits, and any limit on it.
+    // The heading: what is shown, ownership/validation/freshness context, and any limit or error.
     let mut head: Vec<Line> = Vec::new();
     match &review.scope {
         ReviewScope::Operation { entry, path } => {
@@ -526,6 +600,179 @@ fn render_review(
                 ));
             }
         }
+        ReviewScope::Session { .. } => {
+            if let Some(session) = &review.session {
+                let snap = &session.snapshot;
+                let s = &snap.summary;
+                let freshness = if session.stale {
+                    ("STALE (press r to refresh)", Color::Yellow)
+                } else if state.session.busy || snap.freshness == "live" {
+                    ("LIVE", Color::Cyan)
+                } else if snap.freshness == "refreshed" {
+                    ("REFRESHED", Color::Green)
+                } else {
+                    ("FINAL", Color::Reset)
+                };
+                let mut line1 = vec![
+                    Span::styled(
+                        format!(
+                            "{} file{}  ",
+                            s.file_count,
+                            if s.file_count == 1 { "" } else { "s" }
+                        ),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("+{}", s.added), Style::default().fg(pal.add_fg)),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("{}{}", diff_view::MINUS, s.removed),
+                        Style::default().fg(pal.del_fg),
+                    ),
+                    Span::styled(
+                        format!("  ·  {}/{} reviewed", s.reviewed_count, s.file_count),
+                        muted,
+                    ),
+                    Span::styled(
+                        format!(
+                            "  ·  {} session/{} external",
+                            s.session_owned_count, s.external_count
+                        ),
+                        muted,
+                    ),
+                ];
+                if s.conflict_count > 0 {
+                    line1.push(Span::styled(
+                        format!("  ·  {} CONFLICT", s.conflict_count),
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                line1.push(Span::raw("  ·  "));
+                line1.push(Span::styled(
+                    freshness.0,
+                    Style::default()
+                        .fg(freshness.1)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                head.extend(wrap_line(Line::from(line1), inner_width));
+
+                // Validation verdict & objective requirements linkage
+                let val = &snap.validation;
+                let val_color = match val.verdict.as_str() {
+                    "VERIFIED" | "REGRESSION_FREE" => Color::Green,
+                    "BLOCKED" => Color::Red,
+                    "UNVERIFIED" => Color::Yellow,
+                    _ => MUTED,
+                };
+                let mut line2 = vec![
+                    Span::styled("Validation: ", muted),
+                    Span::styled(
+                        val.verdict.clone(),
+                        Style::default().fg(val_color).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if val.stale_after_edit {
+                    line2.push(Span::styled(
+                        " (STALE after edit)",
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+                if let Some(cmd) = &val.command {
+                    line2.push(Span::styled(
+                        format!(" · {}", diff_view::safe_text(cmd)),
+                        muted,
+                    ));
+                }
+                if !snap.requirements.is_empty() {
+                    let verified = snap
+                        .requirements
+                        .iter()
+                        .filter(|r| r.status == "verified")
+                        .count();
+                    line2.push(Span::styled(
+                        format!("  ·  Reqs: {verified}/{} verified", snap.requirements.len()),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ));
+                }
+                line2.push(Span::styled("  (e receipt)", muted));
+                head.extend(wrap_line(Line::from(line2), inner_width));
+
+                for err in &snap.errors {
+                    head.extend(wrap_line(
+                        Line::from(Span::styled(
+                            format!("Error: {}", diff_view::safe_text(err)),
+                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        )),
+                        inner_width,
+                    ));
+                }
+
+                if let Some((tone, msg)) = &session.banner {
+                    let tone_color = match tone {
+                        Tone::Good => Color::Green,
+                        Tone::Caution => Color::Yellow,
+                        Tone::Bad => Color::Red,
+                    };
+                    head.extend(wrap_line(
+                        Line::from(Span::styled(
+                            diff_view::safe_text(msg),
+                            Style::default().fg(tone_color).add_modifier(Modifier::BOLD),
+                        )),
+                        inner_width,
+                    ));
+                }
+
+                if let Some(file) = snap.files.get(session.selected_file) {
+                    let rev_tag = if file.reviewed { "[✓]" } else { "[ ]" };
+                    let st_tag = match file.status.as_str() {
+                        "added" => "[A]",
+                        "deleted" => "[D]",
+                        "renamed" => "[R]",
+                        _ => "[M]",
+                    };
+                    let (own_tag, own_color) = match file.ownership.as_str() {
+                        "session" => ("[session]", Color::Cyan),
+                        "session_with_user_edits" => ("[CONFLICT: session+user]", Color::Red),
+                        "unknown" => ("[unknown]", Color::Yellow),
+                        _ => ("[external]", Color::Yellow),
+                    };
+                    let mut fspans = vec![
+                        Span::styled(
+                            format!("{rev_tag} {st_tag} "),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            diff_view::safe_text(&file.path),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw("  "),
+                        Span::styled(format!("+{}", file.added), Style::default().fg(pal.add_fg)),
+                        Span::raw(" "),
+                        Span::styled(
+                            format!("{}{}", diff_view::MINUS, file.removed),
+                            Style::default().fg(pal.del_fg),
+                        ),
+                        Span::raw("  "),
+                        Span::styled(
+                            own_tag,
+                            Style::default().fg(own_color).add_modifier(Modifier::BOLD),
+                        ),
+                    ];
+                    if file.binary {
+                        fspans.push(Span::styled("  [BIN]", Style::default().fg(Color::Yellow)));
+                    }
+                    if file.oversized {
+                        fspans.push(Span::styled("  [>2MB]", Style::default().fg(Color::Yellow)));
+                    }
+                    if file.stale_review {
+                        fspans.push(Span::styled(
+                            "  [STALE REVIEW]",
+                            Style::default().fg(Color::Yellow),
+                        ));
+                    }
+                    head.extend(wrap_line(Line::from(fspans), inner_width));
+                }
+            }
+        }
     }
     if let Loaded::Ready(content) = &review.content
         && let Some(limit) = &content.limit
@@ -538,17 +785,74 @@ fn render_review(
             inner_width,
         ));
     }
+
     let inner = block.clone().inner(rect);
+    let pending_revert = review
+        .session
+        .as_ref()
+        .and_then(|s| s.pending_revert.clone());
+    let confirm_rows: u16 = if pending_revert.is_some() && inner.height > 2 {
+        1
+    } else {
+        0
+    };
     let head_rows = u16::try_from(head.len())
         .unwrap_or(u16::MAX)
-        .min(inner.height.saturating_sub(1));
-    let body = Rect {
+        .min(inner.height.saturating_sub(1 + confirm_rows));
+    let full_body = Rect {
         y: inner.y + head_rows,
-        height: inner.height - head_rows,
+        height: inner.height.saturating_sub(head_rows + confirm_rows),
         ..inner
     };
-    let height = usize::from(body.height);
-    let (lines, limit, hlimit) = match &review.content {
+
+    // Determine responsive sidebar vs full-width layout for Session review.
+    let has_session_files = review
+        .session
+        .as_ref()
+        .is_some_and(|s| !s.snapshot.files.is_empty());
+    let show_two_pane = matches!(review.scope, ReviewScope::Session { .. })
+        && has_session_files
+        && review.session.as_ref().is_some_and(|s| s.show_sidebar)
+        && full_body.width >= 96;
+    let show_narrow_file_picker = matches!(review.scope, ReviewScope::Session { .. })
+        && has_session_files
+        && !show_two_pane
+        && review
+            .session
+            .as_ref()
+            .is_some_and(|s| s.show_sidebar && s.focus == ReviewFocus::FileList);
+
+    let (sidebar_rect, diff_rect) = if show_two_pane {
+        let sw = 32u16.min(full_body.width / 3).max(24);
+        let left = Rect {
+            width: sw,
+            ..full_body
+        };
+        let right = Rect {
+            x: full_body.x + sw,
+            width: full_body.width.saturating_sub(sw),
+            ..full_body
+        };
+        (Some(left), right)
+    } else if show_narrow_file_picker {
+        (
+            Some(full_body),
+            Rect {
+                width: 0,
+                ..full_body
+            },
+        )
+    } else {
+        (None, full_body)
+    };
+
+    let height = usize::from(diff_rect.height.max(1));
+    let use_split = review.view_mode == DiffViewMode::Split
+        && usize::from(diff_rect.width) >= diff_view::MIN_SPLIT_WIDTH;
+    let split_fallback =
+        review.view_mode == DiffViewMode::Split && !use_split && diff_rect.width > 0;
+
+    let (mut lines, limit, hlimit) = match &review.content {
         Loaded::Waiting => (
             vec![Line::from(Span::styled(
                 "Loading the complete diff…",
@@ -572,56 +876,151 @@ fn render_review(
             0,
         ),
         Loaded::Ready(content) => {
-            let geo = Geometry {
-                width: usize::from(body.width),
-                indent: 1,
-                num_width: content.num_width,
-            };
-            let hlimit = content.max_width.saturating_sub(geo.content());
-            // Clamped here as well as after the frame: a pan past the end must never draw an empty row.
-            let fit = if review.wrap {
-                Fit::Wrap
-            } else {
-                Fit::Clip(review.left.min(hlimit))
-            };
-            let row_lines = |row| diff_view::panel_row_lines(&content.patch, row, geo, fit, &pal);
-            // The largest `top` that still fills the body: walk up from the last row.
-            let mut limit = content.rows.len();
-            let mut filled = 0;
-            while limit > 0 && filled < height {
-                limit -= 1;
-                filled += row_lines(content.rows[limit]).len();
-            }
-            if filled > height {
-                limit += 1;
-            }
-            let limit = limit.min(content.rows.len().saturating_sub(1));
-            let top = review.top.min(limit);
-            let mut lines = Vec::new();
-            for row in content.rows.iter().skip(top) {
-                if lines.len() >= height {
-                    break;
+            if let Some(session) = &review.session
+                && session.snapshot.files.is_empty()
+                && session.snapshot.errors.is_empty()
+            {
+                let empty_msg = match review.scope {
+                    ReviewScope::Session {
+                        scope: SessionScope::Session,
+                    } => {
+                        "No Nexus-owned file changes recorded in this session yet. Press 3 for Working tree or 4 for Base (HEAD)."
+                    }
+                    ReviewScope::Session {
+                        scope: SessionScope::Turn,
+                    } => "No Nexus-owned file changes recorded in the latest turn.",
+                    _ => "No changes found in this scope.",
+                };
+                (vec![Line::from(Span::styled(empty_msg, muted))], 0, 0)
+            } else if use_split {
+                let pane_w = usize::from(diff_rect.width);
+                let half_content = (pane_w.saturating_sub(4) / 2)
+                    .saturating_sub(content.num_width + 3)
+                    .max(1);
+                let hlimit = content.max_width.saturating_sub(half_content);
+                let fit = if review.wrap {
+                    Fit::Wrap
+                } else {
+                    Fit::Clip(review.left.min(hlimit))
+                };
+                let row_lines = |row| {
+                    diff_view::split_row_lines(
+                        &content.patch,
+                        row,
+                        pane_w,
+                        content.num_width,
+                        fit,
+                        &pal,
+                    )
+                };
+                let mut limit = content.split_rows.len();
+                let mut filled = 0;
+                while limit > 0 && filled < height {
+                    limit -= 1;
+                    filled += row_lines(content.split_rows[limit]).len();
                 }
-                lines.extend(row_lines(*row));
+                if filled > height {
+                    limit += 1;
+                }
+                let limit = limit.min(content.split_rows.len().saturating_sub(1));
+                let top = review.top.min(limit);
+                let mut lines = Vec::new();
+                for row in content.split_rows.iter().skip(top) {
+                    if lines.len() >= height {
+                        break;
+                    }
+                    lines.extend(row_lines(*row));
+                }
+                lines.truncate(height);
+                if content.split_rows.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "The diff has no line changes.",
+                        muted,
+                    )));
+                }
+                let shown_last = (top + lines.len()).min(content.split_rows.len());
+                block = block.title(
+                    Line::from(Span::styled(
+                        format!(
+                            " split · rows {}–{shown_last} of {} ",
+                            top + 1,
+                            content.split_rows.len()
+                        ),
+                        muted,
+                    ))
+                    .right_aligned(),
+                );
+                (lines, limit, hlimit)
+            } else {
+                let geo = Geometry {
+                    width: usize::from(diff_rect.width.max(1)),
+                    indent: 1,
+                    num_width: content.num_width,
+                };
+                let hlimit = content.max_width.saturating_sub(geo.content());
+                // Clamped here as well as after the frame: a pan past the end must never draw an empty row.
+                let fit = if review.wrap {
+                    Fit::Wrap
+                } else {
+                    Fit::Clip(review.left.min(hlimit))
+                };
+                let row_lines =
+                    |row| diff_view::panel_row_lines(&content.patch, row, geo, fit, &pal);
+                // The largest `top` that still fills the body: walk up from the last row.
+                // Reserve one row for the narrow-terminal split-fallback banner when active.
+                let row_height = if split_fallback {
+                    height.saturating_sub(1).max(1)
+                } else {
+                    height
+                };
+                let mut limit = content.rows.len();
+                let mut filled = 0;
+                while limit > 0 && filled < row_height {
+                    limit -= 1;
+                    filled += row_lines(content.rows[limit]).len();
+                }
+                if filled > row_height {
+                    limit += 1;
+                }
+                let limit = limit.min(content.rows.len().saturating_sub(1));
+                let top = review.top.min(limit);
+                let mut lines = Vec::new();
+                if split_fallback {
+                    lines.push(Line::from(Span::styled(
+                        "  Split view requires >=76 cols; showing unified (narrow terminal)",
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+                for row in content.rows.iter().skip(top) {
+                    if lines.len() >= height {
+                        break;
+                    }
+                    lines.extend(row_lines(*row));
+                }
+                lines.truncate(height);
+                if content.rows.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "The diff has no line changes.",
+                        muted,
+                    )));
+                }
+                let shown_rows = lines.len().saturating_sub(usize::from(split_fallback));
+                let shown_last = (top + shown_rows).min(content.rows.len());
+                block = block.title(
+                    Line::from(Span::styled(
+                        format!(" rows {}–{shown_last} of {} ", top + 1, content.rows.len()),
+                        muted,
+                    ))
+                    .right_aligned(),
+                );
+                (lines, limit, hlimit)
             }
-            lines.truncate(height);
-            if content.rows.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "The diff has no line changes.",
-                    muted,
-                )));
-            }
-            let shown_last = (top + lines.len()).min(content.rows.len());
-            block = block.title(
-                Line::from(Span::styled(
-                    format!(" rows {}–{shown_last} of {} ", top + 1, content.rows.len()),
-                    muted,
-                ))
-                .right_aligned(),
-            );
-            (lines, limit, hlimit)
         }
     };
+    if lines.len() > height {
+        lines.truncate(height);
+    }
+
     frame.render_widget(Clear, rect);
     frame.render_widget(block, rect);
     frame.render_widget(
@@ -631,8 +1030,126 @@ fn render_review(
             ..inner
         },
     );
-    frame.render_widget(Paragraph::new(lines), body);
-    (height, limit, hlimit)
+
+    // Render left file-tree sidebar when visible in Session Diff Review.
+    if let Some(srect) = sidebar_rect
+        && let Some(session) = &review.session
+    {
+        let sw = usize::from(srect.width);
+        let focused = session.focus == ReviewFocus::FileList;
+        let hdr_style = if focused {
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(MUTED).add_modifier(Modifier::BOLD)
+        };
+        let mut s_lines: Vec<Line<'static>> = vec![Line::from(vec![Span::styled(
+            if focused {
+                "▸ Files (active)"
+            } else {
+                "  Files (tab)"
+            },
+            hdr_style,
+        )])];
+        let max_items = usize::from(srect.height.saturating_sub(1));
+        let start = if session.selected_file >= max_items && max_items > 0 {
+            session.selected_file + 1 - max_items
+        } else {
+            0
+        };
+        for (idx, file) in session
+            .snapshot
+            .files
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(max_items)
+        {
+            let is_sel = idx == session.selected_file;
+            let rev = if file.reviewed { "✓" } else { " " };
+            let badge = match file.status.as_str() {
+                "added" => "A",
+                "deleted" => "D",
+                "renamed" => "R",
+                _ => "M",
+            };
+            let flag = if file.conflict {
+                " !"
+            } else if file.ownership == "external" {
+                " E"
+            } else if file.binary {
+                " B"
+            } else {
+                ""
+            };
+            let counts = format!(" +{} -{}", file.added, file.removed);
+            let reserved = 7 + flag.len() + counts.len(); // ">[✓]M " + flag + counts
+            let path_room = sw.saturating_sub(reserved + 1).max(6);
+            let (dir, base) = diff_view::fit_path(&file.path, path_room);
+            let display_path = format!("{dir}{base}");
+            let row_style = if is_sel && focused {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_sel {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            let prefix = if is_sel { "▸" } else { " " };
+            s_lines.push(Line::from(vec![
+                Span::styled(format!("{prefix}[{rev}]{badge} "), row_style),
+                Span::styled(diff_view::clip(&display_path, path_room), row_style),
+                Span::styled(
+                    flag.to_string(),
+                    if file.conflict && !is_sel {
+                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                    } else {
+                        row_style
+                    },
+                ),
+                Span::styled(counts, row_style),
+            ]));
+        }
+        let sidebar_block = if show_two_pane {
+            Block::default()
+                .borders(Borders::RIGHT)
+                .border_style(Style::default().fg(pal.bar))
+        } else {
+            Block::default()
+        };
+        frame.render_widget(Paragraph::new(s_lines).block(sidebar_block), srect);
+    }
+
+    if diff_rect.width > 0 && diff_rect.height > 0 {
+        frame.render_widget(Paragraph::new(lines), diff_rect);
+    }
+
+    if let Some(target_path) = pending_revert
+        && confirm_rows > 0
+    {
+        let bar = Rect {
+            y: inner.y + inner.height - 1,
+            height: 1,
+            ..inner
+        };
+        let confirm = Line::from(vec![
+            Span::styled(
+                format!(
+                    " Revert '{}' to pre-session baseline? ",
+                    diff_view::safe_text(&target_path)
+                ),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" [y] confirm ", key),
+            Span::raw(" "),
+            Span::styled(" [n/esc] cancel ", muted),
+        ]);
+        frame.render_widget(Paragraph::new(confirm), bar);
+    }
+    (height, limit, hlimit, usize::from(diff_rect.width))
 }
 
 /// Breaks a styled line into lines no wider than `width`, after a space or `/` where possible (paths and headings).
@@ -5871,6 +6388,9 @@ mod diff_tests {
             top: 0,
             left: 0,
             wrap: false,
+            view_mode: DiffViewMode::Unified,
+            compact_context: false,
+            session: None,
         }));
         state.transcript.push(Entry::Output {
             success: true,
@@ -7952,6 +8472,326 @@ mod surface_tests {
         assert!(
             rows.join("\n").contains("ZZTAILZZ"),
             "the end of a long line is shown: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn session_diff_review_renders_two_pane_split_validation_conflicts_and_narrow_fallback() {
+        let mut st = state(true);
+        let open_action = st.open_session_review(SessionScope::Session, false);
+        let req_id = match open_action {
+            Some(crate::live_state::Action::Send(crate::protocol::Command::Slash {
+                id,
+                command,
+                args,
+            })) => {
+                assert_eq!(command, "diff");
+                assert_eq!(args, "--review-json session");
+                id
+            }
+            other => panic!("expected slash diff --review-json session, got {other:?}"),
+        };
+
+        let payload = serde_json::json!({
+            "version": 1,
+            "scope": "session",
+            "sessionId": "session_20261205_demo",
+            "workspace": "/workspace/demo",
+            "freshness": "final",
+            "summary": {
+                "fileCount": 3,
+                "sessionOwnedCount": 3,
+                "externalCount": 0,
+                "reviewedCount": 1,
+                "conflictCount": 1,
+                "added": 6,
+                "removed": 2
+            },
+            "files": [
+                {
+                    "path": "src/auth.ts",
+                    "status": "modified",
+                    "ownership": "session",
+                    "added": 3,
+                    "removed": 1,
+                    "hunks": 1,
+                    "reviewed": false,
+                    "revertible": true,
+                    "diff": "--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -10,4 +10,6 @@ export function verifyToken(token: string)\n   if (!token) {\n-    return false;\n+    throw new Error(\"missing token\");\n   }\n+  // Enforce expiry check\n+  return isTokenFresh(token);\n }\n"
+                },
+                {
+                    "path": "src/router.ts",
+                    "status": "added",
+                    "ownership": "session",
+                    "added": 2,
+                    "removed": 0,
+                    "hunks": 1,
+                    "reviewed": true,
+                    "revertible": true,
+                    "diff": "--- /dev/null\n+++ b/src/router.ts\n@@ -0,0 +1,2 @@\n+export const routes = [\"/health\", \"/session\"];\n+export const version = 2;\n"
+                },
+                {
+                    "path": "src/config.ts",
+                    "status": "modified",
+                    "ownership": "session_with_user_edits",
+                    "added": 1,
+                    "removed": 1,
+                    "hunks": 1,
+                    "reviewed": false,
+                    "conflict": true,
+                    "stale": true,
+                    "revertible": false,
+                    "revertReason": "Modified externally after Nexus's last edit; revert disabled to protect user changes.",
+                    "note": "CONFLICT: file was modified externally after Nexus edited it.",
+                    "diff": "--- a/src/config.ts\n+++ b/src/config.ts\n@@ -1,2 +1,2 @@\n-export const timeoutMs = 5000;\n+export const timeoutMs = 10000;\n"
+                }
+            ],
+            "requirements": [
+                { "id": "R1", "status": "verified", "text": "Reject empty auth tokens" },
+                { "id": "R2", "status": "in_progress", "text": "Add router health endpoint" }
+            ],
+            "validation": {
+                "verdict": "UNVERIFIED",
+                "command": "npm test",
+                "staleAfterEdit": true
+            },
+            "errors": []
+        });
+
+        st.apply(crate::protocol::Event::SlashResult {
+            id: req_id,
+            command: "diff".into(),
+            success: true,
+            output: payload.to_string(),
+            format: None,
+            composer: None,
+            clipboard: None,
+            prompt: None,
+        });
+
+        // 1. Wide 140x28 Unified two-pane view
+        let (wide_unified, _) = screen(&mut st, 140, 28);
+        let wide_text = wide_unified.join("\n");
+        assert!(wide_text.contains("[1:Session]"), "{wide_text}");
+        assert!(wide_text.contains("3 files"), "{wide_text}");
+        assert!(wide_text.contains("1/3 reviewed"), "{wide_text}");
+        assert!(wide_text.contains("1 CONFLICT"), "{wide_text}");
+        assert!(
+            wide_text.contains("Validation: UNVERIFIED (STALE after edit)"),
+            "{wide_text}"
+        );
+        assert!(wide_text.contains("Reqs: 1/2 verified"), "{wide_text}");
+        assert!(wide_text.contains("src/auth.ts"), "{wide_text}");
+        assert!(wide_text.contains("src/router.ts"), "{wide_text}");
+        assert!(wide_text.contains("src/config.ts"), "{wide_text}");
+
+        // 2. Toggle to Side-by-Side Split (`v`) at 140x28
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('v'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let (wide_split, _) = screen(&mut st, 140, 28);
+        let split_text = wide_split.join("\n");
+        assert!(split_text.contains("split · rows"), "{split_text}");
+        assert!(
+            split_text.contains("−     return false;")
+                && split_text.contains("+     throw new Error(\"missing token\");"),
+            "{split_text}"
+        );
+
+        // 3. Narrow 72x24 auto-fallback from Split to Unified (move focus to diff pane first with Enter)
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let (narrow_rows, _) = screen(&mut st, 72, 24);
+        let narrow_text = narrow_rows.join("\n");
+        assert!(
+            narrow_text.contains("Split view requires >=76 cols; showing unified"),
+            "{narrow_text}"
+        );
+        // Also verify 80x24 fits compact title cleanly without clipping
+        let (cols80_rows, _) = screen(&mut st, 80, 24);
+        assert!(
+            cols80_rows[1].contains("[1:Sess]") && cols80_rows[1].contains("4:Base"),
+            "{}",
+            cols80_rows[1]
+        );
+
+        // 4. Monochrome depth preserves non-color markers & badges
+        st.depth = crate::theme::Depth::Mono;
+        let (mono_rows, _) = screen(&mut st, 140, 28);
+        let mono_text = mono_rows.join("\n");
+        assert!(
+            mono_text.contains("[✓]")
+                && mono_text.contains("[ ]")
+                && mono_text.contains("− ")
+                && mono_text.contains("+ "),
+            "{mono_text}"
+        );
+
+        // 5. Safe revert: inline confirmation on clean session file (`src/auth.ts`) once idle, cancel with `n`
+        feed(&mut st, &[IDLE]);
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('u'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let (confirm_rows, _) = screen(&mut st, 140, 28);
+        assert!(
+            confirm_rows
+                .join("\n")
+                .contains("Revert 'src/auth.ts' to pre-session baseline?")
+        );
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('n'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        assert!(
+            st.overlay.is_some(),
+            "cancelling revert keeps review overlay open"
+        );
+
+        // 6. Navigate to conflicted file (`src/config.ts`) with `]` twice and verify `u` refuses without confirmation bar
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char(']'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char(']'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('u'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let (conflict_rows, _) = screen(&mut st, 140, 28);
+        let conflict_text = conflict_rows.join("\n");
+        assert!(
+            conflict_text.contains("Modified externally after Nexus's last edit"),
+            "{conflict_text}"
+        );
+        assert!(
+            !conflict_text.contains("[y] confirm"),
+            "conflicted file must never offer revert confirmation"
+        );
+
+        // 7. Live edit arriving while review is open marks freshness STALE
+        st.apply(crate::protocol::Event::FileDiff {
+            call_id: "c99".into(),
+            evidence: "e99".into(),
+            path: "src/auth.ts".into(),
+            kind: "modified".into(),
+            added: 1,
+            removed: 0,
+            preview: "@@ -1 +1,2 @@\n a\n+b\n".into(),
+            truncated: false,
+            total_lines: 4,
+            diff_lines: Some(2),
+            hunks: Some(1),
+            full_path: None,
+            note: None,
+        });
+        let (stale_rows, _) = screen(&mut st, 140, 28);
+        assert!(stale_rows.join("\n").contains("STALE (press r to refresh)"));
+
+        if std::env::var_os("NEXUS_DUMP_DIFF_DEMO").is_some() {
+            println!("=== AFTER_WIDE_140_SPLIT ===\n{}", wide_split.join("\n"));
+            println!("=== AFTER_CONFIRM_REVERT ===\n{}", confirm_rows.join("\n"));
+            println!(
+                "=== AFTER_CONFLICT_REFUSAL ===\n{}",
+                conflict_rows.join("\n")
+            );
+            println!(
+                "=== AFTER_NARROW_72_FALLBACK ===\n{}",
+                narrow_rows.join("\n")
+            );
+            println!("=== AFTER_MONO_140 ===\n{}", mono_rows.join("\n"));
+        }
+    }
+
+    #[test]
+    fn narrow_split_fallback_scrolls_to_final_diff_row_and_records_diff_width() {
+        let mut st = state(true);
+        let Some(crate::live_state::Action::Send(crate::protocol::Command::Slash { id, .. })) =
+            st.open_session_review(SessionScope::Session, false)
+        else {
+            panic!("expected slash diff");
+        };
+        let mut diff =
+            String::from("--- a/src/long.ts\n+++ b/src/long.ts\n@@ -1,1 +1,20 @@\n-old\n");
+        for i in 1..=20 {
+            diff.push_str(&format!("+line_{i:02}_marker\n"));
+        }
+        let payload = serde_json::json!({
+            "version": 1,
+            "scope": "session",
+            "sessionId": "session_narrow_tail",
+            "workspace": "/workspace",
+            "freshness": "final",
+            "summary": {
+                "fileCount": 1,
+                "sessionOwnedCount": 1,
+                "externalCount": 0,
+                "reviewedCount": 0,
+                "conflictCount": 0,
+                "added": 20,
+                "removed": 1
+            },
+            "files": [{
+                "path": "src/long.ts",
+                "status": "modified",
+                "ownership": "session",
+                "added": 20,
+                "removed": 1,
+                "hunks": 1,
+                "reviewed": false,
+                "revertible": true,
+                "diff": diff
+            }],
+            "requirements": [],
+            "validation": { "verdict": "UNVERIFIED", "staleAfterEdit": false },
+            "errors": []
+        });
+        st.apply(crate::protocol::Event::SlashResult {
+            id,
+            command: "diff".into(),
+            success: true,
+            output: payload.to_string(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+
+        // Switch to split view, then scroll all the way to the bottom on a narrow 72x18 terminal.
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('v'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        st.on_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('G'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 18)).unwrap();
+        let mut layout = crate::live_state::LiveLayout::default();
+        term.draw(|f| {
+            layout = render_live(f, &st);
+        })
+        .unwrap();
+        let (rows, _) = screen(&mut st, 72, 18);
+        let text = rows.join("\n");
+        assert!(
+            layout.overlay_diff_width < crate::diff_view::MIN_SPLIT_WIDTH,
+            "narrow layout should report diff width < 76: {}",
+            layout.overlay_diff_width
+        );
+        assert!(
+            text.contains("Split view requires >=76 cols"),
+            "narrow split fallback banner should be shown:\n{text}"
+        );
+        assert!(
+            text.contains("line_20_marker"),
+            "final diff row must remain reachable with split fallback banner:\n{text}"
         );
     }
 }

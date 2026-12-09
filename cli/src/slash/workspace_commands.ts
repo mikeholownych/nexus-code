@@ -13,8 +13,15 @@ import { PolicyContext } from "../core/approval_policy.js";
 import { isLegacyWorktreeArgs, relocationAfter, runWorktreeCommandAsync, tokenizeWorktreeArgs } from "../worktrunk/command.js";
 import { providerCompleter } from "../worktrunk/provider.js";
 import { assessContextMaturity, buildContextInventory, compareWorkspaceState, inventorySourcesFromMessagesBounded, isContextInventorySnapshot, renderContextInventoryText, renderContextMaturityText, type BoundedContextSourceItems, type ContextSourceItemInput, type ContextSourceStatus, type ContextSourceOutcome } from "../core/context_inventory.js";
+import { formatContextEvidenceMap } from "../core/context_discovery.js";
 import { NOT_A_REPO, SlashContext, SlashHandler, SlashOutcome, errorText, reply } from "./catalog.js";
-import { MAX_PASTE } from "../protocol.js";
+import { MAX_PASTE, MAX_SLASH_OUTPUT } from "../protocol.js";
+import { formatSessionDiffText, type DiffReviewScope } from "../core/session_diff.js";
+import {
+  formatFindingInDiffView,
+  formatReviewReportText,
+  type ReviewFindingDispositionStatus,
+} from "../core/engineering_review.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", [...trustedGitArgs(cwd), ...args], { cwd, encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024 });
@@ -24,22 +31,194 @@ function workspace(ctx: SlashContext): string {
   return ctx.host.app.getConfig().workspace;
 }
 
+const REVIEW_MODE_TOKENS = new Set(["done", "true", "reviewed", "todo", "false", "clear", "unreviewed"]);
+
+function extractQuotedPathPrefix(rest: string): { path: string; tail: string } | null {
+  const trimmed = rest.trimStart();
+  if (!trimmed.startsWith('"') && !trimmed.startsWith("'")) return null;
+  const quote = trimmed[0];
+  let escaped = false;
+  for (let i = 1; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === '"' && ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (ch === quote) {
+      const literal = trimmed.slice(0, i + 1);
+      const tail = trimmed.slice(i + 1).trim();
+      if (quote === '"') {
+        try {
+          const parsed = JSON.parse(literal);
+          if (typeof parsed === "string") return { path: parsed, tail };
+        } catch {
+          return { path: trimmed.slice(1, i), tail };
+        }
+      }
+      return { path: trimmed.slice(1, i), tail };
+    }
+  }
+  return null;
+}
+
+function stripJsonFlagFromRest(rest: string): { text: string; jsonOut: boolean } {
+  let text = rest.trim();
+  let jsonOut = false;
+  if (text === "--json") return { text: "", jsonOut: true };
+  if (/^--json\s+/.test(text)) {
+    jsonOut = true;
+    text = text.replace(/^--json\s+/, "");
+  }
+  if (/\s+--json$/.test(text)) {
+    jsonOut = true;
+    text = text.replace(/\s+--json$/, "");
+  }
+  return { text, jsonOut };
+}
+
+function parseDiffScope(token: string | undefined): DiffReviewScope | undefined {
+  const lower = token?.toLowerCase();
+  if (lower === "session") return "session";
+  if (lower === "turn") return "turn";
+  if (lower === "working" || lower === "workspace") return "working";
+  if (lower === "base") return "base";
+  return undefined;
+}
+
 function diff(ctx: SlashContext): SlashOutcome {
   const cwd = workspace(ctx);
-  { const info = getGitInfo(cwd); if (!info.isRepo) return reply("diff", info.refusal ?? NOT_A_REPO, false); }
-  try {
-    const out = git(cwd, ["diff", "--no-color"]);
-    if (out.trim()) return reply("diff", out.trimEnd(), true, { format: "diff" });
-    // `git diff` shows unstaged edits to tracked files only; say what else is uncommitted rather than calling it clean.
-    const lines = workspaceStatus(cwd, "--porcelain").split("\n").filter(Boolean);
-    const untracked = lines.filter((l) => l.startsWith("??")).length;
-    const staged = lines.filter((l) => l[0] !== " " && l[0] !== "?").length;
-    if (!untracked && !staged) return reply("diff", "Working tree clean: no uncommitted changes.");
-    const parts = [untracked ? `${untracked} untracked` : "", staged ? `${staged} staged` : ""].filter(Boolean).join(", ");
-    return reply("diff", `No unstaged changes to tracked files; ${parts} (see /git).`);
-  } catch (err) {
-    return reply("diff", `git diff failed: ${errorText(err)}`, false);
+  const rawArgs = ctx.args.trim();
+
+  // Bare `/diff` keeps exact git-working-tree behavior for existing CLI/TUI workflows.
+  if (!rawArgs) {
+    { const info = getGitInfo(cwd); if (!info.isRepo) return reply("diff", info.refusal ?? NOT_A_REPO, false); }
+    try {
+      const out = git(cwd, ["diff", "--no-color"]);
+      if (out.trim()) return reply("diff", out.trimEnd(), true, { format: "diff" });
+      // `git diff` shows unstaged edits to tracked files only; say what else is uncommitted rather than calling it clean.
+      const lines = workspaceStatus(cwd, "--porcelain").split("\n").filter(Boolean);
+      const untracked = lines.filter((l) => l.startsWith("??")).length;
+      const staged = lines.filter((l) => l[0] !== " " && l[0] !== "?").length;
+      if (!untracked && !staged) return reply("diff", "Working tree clean: no uncommitted changes.");
+      const parts = [untracked ? `${untracked} untracked` : "", staged ? `${staged} staged` : ""].filter(Boolean).join(", ");
+      return reply("diff", `No unstaged changes to tracked files; ${parts} (see /git).`);
+    } catch (err) {
+      return reply("diff", `git diff failed: ${errorText(err)}`, false);
+    }
   }
+
+  const agent = ctx.host.app.getAgent();
+  const tracker = agent.getSessionDiffTracker();
+  const headMatch = rawArgs.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  const head = headMatch?.[1]?.toLowerCase();
+  const afterHead = headMatch?.[2] ?? "";
+
+  // `/diff review <path> [done|todo|clear]` — durable per-file reviewed toggle
+  if (head === "review") {
+    const stripped = stripJsonFlagFromRest(afterHead);
+    let jsonOut = stripped.jsonOut;
+    let target = "";
+    let modeToken: string | undefined;
+    const quoted = extractQuotedPathPrefix(stripped.text);
+    if (quoted) {
+      target = quoted.path;
+      const tailTokens = quoted.tail ? quoted.tail.split(/\s+/).filter(Boolean) : [];
+      if (tailTokens.includes("--json")) jsonOut = true;
+      modeToken = tailTokens.find((t) => t !== "--json")?.toLowerCase();
+    } else {
+      const modeMatch = stripped.text.match(/^(.*)\s+(\S+)$/);
+      if (modeMatch && REVIEW_MODE_TOKENS.has(modeMatch[2].toLowerCase())) {
+        target = modeMatch[1];
+        modeToken = modeMatch[2].toLowerCase();
+      } else {
+        target = stripped.text;
+      }
+    }
+    if (!target) {
+      return reply("diff", "Usage: /diff review <path> [done|todo]", false);
+    }
+    const explicit = modeToken === "done" || modeToken === "true" || modeToken === "reviewed"
+      ? true
+      : modeToken === "todo" || modeToken === "false" || modeToken === "clear" || modeToken === "unreviewed"
+        ? false
+        : undefined;
+    const res = tracker.setReviewed(target, explicit);
+    if (jsonOut) {
+      return reply("diff", JSON.stringify(res), res.ok);
+    }
+    if (!res.ok) return reply("diff", res.error || "Could not update reviewed state.", false);
+    return reply("diff", `${res.reviewed ? "[✓] Marked reviewed" : "[ ] Marked unreviewed"}: ${res.path}`);
+  }
+
+  // `/diff revert <path>` — conflict-checked, read-only-refused, workspace-confined per-file revert
+  if (head === "revert") {
+    const stripped = stripJsonFlagFromRest(afterHead);
+    let jsonOut = stripped.jsonOut;
+    let target = "";
+    const quoted = extractQuotedPathPrefix(stripped.text);
+    if (quoted) {
+      target = quoted.path;
+      if (quoted.tail.split(/\s+/).includes("--json")) jsonOut = true;
+    } else {
+      target = stripped.text;
+    }
+    if (!target) {
+      return reply("diff", "Usage: /diff revert <path>", false);
+    }
+    const readOnly = agent.getApprovalMode() === "read-only" || Boolean(ctx.host.app.getConfig().readOnly);
+    const sec = agent.getSecurityManager();
+    const res = tracker.revertFile(target, {
+      readOnly,
+      isPathProtected: (p) => sec.isPathProtected(p),
+    });
+    if (jsonOut) {
+      return reply("diff", JSON.stringify(res), res.success);
+    }
+    return reply("diff", res.message, res.success);
+  }
+
+  // Scoped review / structured JSON output: `/diff [session|turn|working|base] [--json|--review-json] [--refresh]`
+  const tokens = rawArgs.split(/\s+/).filter(Boolean);
+  const wantsReviewJson = tokens.includes("--review-json");
+  const wantsJson = wantsReviewJson || tokens.includes("--json");
+  const refreshed = tokens.includes("--refresh");
+  const positional = tokens.filter((t) => !t.startsWith("--"));
+  const requestedScope = positional.length > 0 ? parseDiffScope(positional[0]) : "session";
+  if (!requestedScope) {
+    return reply(
+      "diff",
+      `Unknown /diff subcommand '${positional[0]}'. Usage: /diff [session|turn|working|base|review <path> [done|todo]|revert <path>|--json]`,
+      false,
+    );
+  }
+
+  const snapshot = agent.buildAnnotatedDiffSnapshot(requestedScope, {
+    busy: ctx.host.isBusy?.() ?? false,
+    refreshed,
+    writeArtifact: wantsReviewJson,
+  });
+
+  if (wantsJson) {
+    const full = JSON.stringify(snapshot);
+    if (wantsReviewJson && full.length > MAX_SLASH_OUTPUT - 1024 && snapshot.snapshotPath) {
+      // Oversized structured review: send compact envelope pointing at the private snapshot file.
+      const envelope = {
+        ...snapshot,
+        files: [],
+        snapshot_truncated: true,
+      };
+      return reply("diff", JSON.stringify(envelope), true);
+    }
+    return reply("diff", wantsReviewJson ? full : JSON.stringify(snapshot, null, 2), snapshot.errors.length === 0 || wantsReviewJson);
+  }
+
+  const formatted = formatSessionDiffText(snapshot);
+  const ok = snapshot.errors.length === 0;
+  return reply("diff", formatted, ok, ok && snapshot.files.length > 0 ? { format: "diff" } : {});
 }
 
 function gitStatus(ctx: SlashContext): SlashOutcome {
@@ -80,16 +259,46 @@ function commit(ctx: SlashContext): SlashOutcome {
   const info = getGitInfo(cwd);
   if (!info.isRepo) return reply("commit", info.refusal ?? NOT_A_REPO, false);
   if (info.dirtyCount === 0) return reply("commit", "Working tree clean: nothing to commit.");
-  const message = ctx.args.trim();
+  const raw = ctx.args.trim();
+  const explicitAll = raw === "--all" || raw.startsWith("--all ");
+  const message = explicitAll ? raw.slice("--all".length).trim() : raw;
+
+  const tracker = ctx.host.app.getAgent().getSessionDiffTracker();
+  const hasSessionEdits = tracker.hasSessionEdits();
+
   if (!message) {
     const suggestion = generateConventionalCommit(cwd);
+    const scopeHint = hasSessionEdits
+      ? " (commits verified Nexus session files only; use /commit --all <message> to include external changes)"
+      : "";
     return reply(
       "commit",
-      `${suggestion.files.length} changed files. Suggested message:\n  ${suggestion.message}\n\nThe composer now holds /commit with this message: edit it and press enter to commit.`,
+      `${suggestion.files.length} changed files${scopeHint}. Suggested message:\n  ${suggestion.message}\n\nThe composer now holds /commit with this message: edit it and press enter to commit.`,
       true,
-      { composer: `/commit ${suggestion.message}` },
+      { composer: `/commit ${explicitAll ? "--all " : ""}${suggestion.message}` },
     );
   }
+
+  // V132-12: Never silently stage/commit unowned user/external changes when committing Nexus session work.
+  if (hasSessionEdits && !explicitAll) {
+    const snap = tracker.buildReviewSnapshot("session");
+    const conflicts = snap.files.filter((f) => f.conflict || f.ownership !== "session");
+    if (conflicts.length > 0) {
+      return reply(
+        "commit",
+        `Commit refused: session file(s) have concurrent external/user edits (${conflicts.map((f) => f.path).join(", ")}). Review with /diff session, or run /commit --all <message> to commit everything intentionally.`,
+        false,
+      );
+    }
+    const ownedPaths = snap.files.map((f) => f.path);
+    if (ownedPaths.length > 0) {
+      const result = commitChanges(cwd, message, { paths: ownedPaths, rejectUnownedStaged: true });
+      return result.success
+        ? reply("commit", `Committed ${result.hash ?? ""} (${ownedPaths.length} session-owned file(s)): ${message}`)
+        : reply("commit", `Commit failed: ${result.error}`, false);
+    }
+  }
+
   const result = commitChanges(cwd, message);
   return result.success ? reply("commit", `Committed ${result.hash ?? ""}: ${message}`) : reply("commit", `Commit failed: ${result.error}`, false);
 }
@@ -306,8 +515,49 @@ function fingerprintUnavailableDetail(reason: string | undefined): string {
 
 async function context({ host, args, signal }: SlashContext): Promise<SlashOutcome> {
   const [view, ...tokens] = args.trim().split(/\s+/).filter(Boolean);
-  const usage = "Usage: /context inspect [--json] [--record] [--budget-ms <1..30000>] [--max-items <1..500>] | /context maturity [--json] [--budget-ms <1..30000>] [--max-items <1..500>]";
-  if (!view || !["inspect", "maturity"].includes(view)) return reply("context", usage, false);
+  const usage = "Usage: /context inspect [--json] [--record] [--budget-ms <1..30000>] [--max-items <1..500>] | /context maturity [--json] [--budget-ms <1..30000>] [--max-items <1..500>] | /context discover <query> [--json] [--max-tokens <400..32000>] | /context map [--json] | /context refresh [--json]";
+  if (!view || !["inspect", "maturity", "discover", "map", "refresh"].includes(view)) return reply("context", usage, false);
+
+  if (view === "discover" || view === "map" || view === "refresh") {
+    if (signal.aborted) return reply("context", "Context discovery was cancelled.", false);
+    const agent = host.app.getAgent();
+    let wantsJson = false;
+    let maxTokens: number | undefined;
+    const queryParts: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok === "--json") { wantsJson = true; continue; }
+      if (tok === "--max-tokens" && view === "discover") {
+        const val = tokens[++i];
+        if (!val || !/^[1-9]\d*$/.test(val) || Number(val) < 400 || Number(val) > 32_000) {
+          return reply("context", `Invalid --max-tokens value. ${usage}`, false);
+        }
+        maxTokens = Number(val);
+        continue;
+      }
+      queryParts.push(tok);
+    }
+
+    if (view === "map") {
+      const map = agent.getContextEvidenceMap(true);
+      if (!map) return reply("context", "No repository context evidence has been discovered for the active task yet. Run /context discover <query>.", false);
+      return reply("context", wantsJson ? JSON.stringify(map, null, 2) : formatContextEvidenceMap(map));
+    }
+
+    if (view === "refresh") {
+      const existingQuery = agent.getObjective()?.context?.query || agent.getObjective()?.objective;
+      if (!existingQuery) return reply("context", "No active task or prior discovery query to refresh. Run /context discover <query>.", false);
+      const { map } = await agent.discoverContext(existingQuery, { maxTokens });
+      try { host.saveSession(); } catch {}
+      return reply("context", wantsJson ? JSON.stringify(map, null, 2) : formatContextEvidenceMap(map));
+    }
+
+    const query = queryParts.join(" ").trim() || agent.getObjective()?.objective;
+    if (!query) return reply("context", `Provide a task query for /context discover. ${usage}`, false);
+    const { map } = await agent.discoverContext(query, { maxTokens });
+    try { host.saveSession(); } catch {}
+    return reply("context", wantsJson ? JSON.stringify(map, null, 2) : formatContextEvidenceMap(map));
+  }
   let json = false;
   let record = false;
   let budgetMs = DEFAULT_CONTEXT_BUDGET_MS;
@@ -611,8 +861,124 @@ async function context({ host, args, signal }: SlashContext): Promise<SlashOutco
     : reply("context", renderContextMaturityText(assessment));
 }
 
+async function review(ctx: SlashContext): Promise<SlashOutcome> {
+  const agent = ctx.host.app.getAgent();
+  const store = agent.getEngineeringReviewStore();
+  const tokens = ctx.args.trim().split(/\s+/).filter(Boolean);
+  const wantsJson = tokens.includes("--json");
+  const required = tokens.includes("--required");
+  const force = tokens.includes("--force");
+
+  let modelOverride: string | undefined;
+  let endpointOverride: string | undefined;
+  const positional: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === "--json" || t === "--required" || t === "--force") continue;
+    if (t === "--model" && i + 1 < tokens.length) { modelOverride = tokens[++i]; continue; }
+    if (t.startsWith("--model=")) { modelOverride = t.slice("--model=".length); continue; }
+    if (t === "--endpoint" && i + 1 < tokens.length) { endpointOverride = tokens[++i]; continue; }
+    if (t.startsWith("--endpoint=")) { endpointOverride = t.slice("--endpoint=".length); continue; }
+    positional.push(t);
+  }
+
+  const head = positional[0]?.toLowerCase();
+
+  if (head === "status") {
+    const liveScope = parseDiffScope(positional[1]) ?? "session";
+    const snapshot = agent.buildAnnotatedDiffSnapshot(liveScope);
+    const latest = store.getLatestReport(snapshot);
+    if (!latest) {
+      return reply("review", wantsJson ? JSON.stringify({ present: false }) : "No engineering review has been recorded for this session yet.");
+    }
+    return reply("review", wantsJson ? JSON.stringify(latest, null, 2) : formatReviewReportText(latest));
+  }
+
+  if (head === "show") {
+    const findingId = positional[1];
+    if (!findingId) return reply("review", "Usage: /review show <finding-id> [session|turn|working|base]", false);
+    const liveScope = parseDiffScope(positional[2]) ?? "session";
+    const snapshot = agent.buildAnnotatedDiffSnapshot(liveScope);
+    const latest = store.getLatestReport(snapshot);
+    if (!latest) return reply("review", "No engineering review has been recorded for this session yet.", false);
+    const formatted = formatFindingInDiffView(latest, findingId, snapshot);
+    if (wantsJson) {
+      const finding = latest.findings.find((f) => f.id === findingId);
+      return reply("review", JSON.stringify(finding ?? { error: formatted.output }, null, 2), formatted.ok);
+    }
+    return reply("review", formatted.output, formatted.ok);
+  }
+
+  if (head === "mark") {
+    const findingId = positional[1];
+    const statusRaw = positional[2]?.toLowerCase() as ReviewFindingDispositionStatus | undefined;
+    const reason = positional.slice(3).join(" ").trim() || undefined;
+    if (!findingId || !statusRaw || !["addressed", "accepted_as_risk", "unresolved"].includes(statusRaw)) {
+      return reply(
+        "review",
+        "Usage: /review mark <finding-id> <addressed|accepted_as_risk|unresolved> [reason]",
+        false,
+      );
+    }
+    const res = store.markFindingDisposition(findingId, statusRaw, reason, "operator", agent.getObjective());
+    if (!res.ok) return reply("review", res.error || "Could not update finding disposition.", false);
+    if (agent.getObjective() && agent.durable) {
+      try {
+        agent.checkpointDurableState();
+        ctx.host.saveSession?.();
+      } catch {}
+    }
+    if (wantsJson) return reply("review", JSON.stringify(res.finding, null, 2));
+    return reply(
+      "review",
+      `Marked finding ${findingId} as '${statusRaw}'${res.finding?.disposition.reason ? ` (${res.finding.disposition.reason})` : ""}.`,
+    );
+  }
+
+  let scope: DiffReviewScope = "session";
+  let selectedFiles: string[] | undefined;
+  if (head === "files") {
+    selectedFiles = positional.slice(1);
+    if (!selectedFiles.length) {
+      return reply("review", "Usage: /review files <path...> [session|working|base]", false);
+    }
+    const maybeScope = parseDiffScope(selectedFiles[selectedFiles.length - 1]);
+    if (maybeScope && selectedFiles.length > 1) {
+      scope = maybeScope;
+      selectedFiles = selectedFiles.slice(0, -1);
+    } else {
+      scope = "working";
+    }
+  } else if (head) {
+    const parsedScope = parseDiffScope(head);
+    if (!parsedScope) {
+      return reply(
+        "review",
+        `Unknown /review subcommand '${positional[0]}'. Usage: /review [session|turn|working|base|files <path...>|status|show <finding-id>|mark <finding-id> <addressed|accepted_as_risk|unresolved> [reason]] [--model <m>] [--required] [--force] [--json]`,
+        false,
+      );
+    }
+    scope = parsedScope;
+  }
+
+  const report = await agent.runEngineeringReview({
+    scope,
+    selectedFiles,
+    required,
+    force,
+    signal: ctx.signal,
+    ...(modelOverride || endpointOverride ? { reviewerTarget: { ...(modelOverride ? { model: modelOverride } : {}), ...(endpointOverride ? { endpoint: endpointOverride } : {}) } } : {}),
+  });
+  return reply(
+    "review",
+    wantsJson ? JSON.stringify(report, null, 2) : formatReviewReportText(report),
+    report.verdict !== "unable_to_review",
+  );
+}
+
 export const WORKSPACE_HANDLERS: Record<string, SlashHandler> = {
   diff,
+  review,
   git: gitStatus,
   stage,
   commit,

@@ -1,0 +1,37 @@
+class NexusCode < Formula
+  desc "Local-first coding agent CLI and TUI"
+  homepage "https://github.com/mikeholownych/nexus-code"
+  version "{{VERSION}}"
+  license "MIT"
+
+  depends_on "node@22"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/mikeholownych/nexus-code/releases/download/v{{VERSION}}/nexus-code-v{{VERSION}}-macos-arm64.tar.gz"
+      sha256 "{{MACOS_ARM64_SHA256}}"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/mikeholownych/nexus-code/releases/download/v{{VERSION}}/nexus-linux-x86_64-v{{VERSION}}.tar.gz"
+      sha256 "{{LINUX_X86_64_SHA256}}"
+    end
+
+    on_arm do
+      url "https://github.com/mikeholownych/nexus-code/releases/download/v{{VERSION}}/nexus-code-v{{VERSION}}-linux-arm64.tar.gz"
+      sha256 "{{LINUX_ARM64_SHA256}}"
+    end
+  end
+
+  def install
+    libexec.install Dir["*"]
+    (bin/"nexus").write_env_script libexec/"bin/nexus",
+      PATH: "#{Formula["node@22"].opt_bin}:$PATH"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/nexus --version")
+  end
+end

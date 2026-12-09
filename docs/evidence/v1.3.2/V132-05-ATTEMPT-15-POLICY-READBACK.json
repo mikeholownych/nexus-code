@@ -1,0 +1,27 @@
+{
+  "evidenceType": "sanitized-attempt-policy-readback",
+  "attemptId": "v132-05-qual-20261207-attempt15",
+  "sourceCandidate": "4e87733160a748438eb349084fda1ccd65cc42fd",
+  "currentReleaseCandidateAtReview": "b9fc813bdd342c3562bac8cf6bca52de16e05aeb",
+  "sourceArtifactSha256": "37b7cb2f0ad0dacc74ed3d638d1ba5ffd744387bc251dd33ff30060bb2fece68",
+  "operation": {
+    "status": "COMPLETE",
+    "policy": {
+      "maxWaitMs": 43200000,
+      "unknownResumeBudget": 2,
+      "maxRunsPerUnit": 25,
+      "maxStallsPerFingerprint": 3,
+      "minWaitMs": 1000,
+      "maxTotalActiveMs": 259200000,
+      "maxInferenceCalls": 60
+    },
+    "tokenReservations": 0,
+    "pendingInferenceCalls": [],
+    "inferenceOutcomeUnknowns": 0
+  },
+  "fieldsNotPresentInPersistedPolicy": [
+    "maxTotalTokens",
+    "maxToolInvocationsPerUnit"
+  ],
+  "interpretation": "This is a successful historical task outcome on an ancestor candidate. The persisted limits do not match the complete limits described in the attempt narrative and do not establish current-candidate V132-05 qualification."
+}

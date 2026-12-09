@@ -690,6 +690,15 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
     import { AutonomousAgent } from "./src/agent.ts";
     const agent = new AutonomousAgent({ endpoint: process.env.TEST_GATEWAY, model: "m", maxSteps: 4, temperature: 0, workspace: process.env.TEST_WORKSPACE, shell: "bash", approvalMode: "auto", fullAccess: true }, 1, undefined, { durable: true });
     agent.ui = new Proxy({}, { get: () => () => {} });
+    if (process.env.TEST_FAKE_CDP === "1") {
+      const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
+      agent.getBrowserDriver().attachCdpBackend({
+        click: async (selector) => ({ found: true, message: "clicked " + selector }),
+        type: async (selector) => ({ found: true, message: "typed into " + selector }),
+        captureScreenshot: async () => ({ png }),
+        getConsoleLogs: () => [],
+      });
+    }
     const state = agent.getStateManager();
     state.recordOperationEnd = () => {
       fs.writeFileSync(process.env.TEST_END_JOURNAL_REACHED, "${input.toolName} already returned");
@@ -711,6 +720,7 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
       TEST_WORKSPACE: repo,
       TEST_TASK_ID_FILE: taskIdFile,
       TEST_END_JOURNAL_REACHED: endJournalReached,
+      TEST_FAKE_CDP: input.toolName === "browser_screenshot" ? "1" : "0",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -911,9 +921,20 @@ test("browser_screenshot write failures are surfaced and the capability is treat
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-screenshot-write-"));
   try {
     const driver = new BrowserDriver(workspace);
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC", "base64");
+    driver.attachCdpBackend({
+      click: async (selector) => ({ found: true, message: `clicked ${selector}` }),
+      type: async (selector) => ({ found: true, message: `typed into ${selector}` }),
+      captureScreenshot: async () => ({ png }),
+      getConsoleLogs: () => [],
+    });
     const first = await driver.screenshot();
+    assert.equal(first.success, true);
     assert.ok(fs.statSync(first.path).isFile());
-    await assert.rejects(() => driver.screenshot(".nexus"), "a directory cannot be reported as a saved screenshot");
+    const failed = await driver.screenshot(".nexus");
+    assert.equal(failed.success, false, "a directory cannot be reported as a saved screenshot");
+    assert.equal(failed.outcomeState, "failed");
+    assert.ok(failed.error);
 
     const capability = createDefaultRegistry().getByToolName("browser_screenshot");
     assert.equal(capability?.mutating, true);

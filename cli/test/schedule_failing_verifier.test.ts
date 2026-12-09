@@ -20,6 +20,7 @@ import { makeRepo, startGateway } from "./helpers/fixtures.js";
 import { validate } from "./helpers/json_schema.js";
 import { runnerWorld, until } from "./helpers/runner_fixture.js";
 import { addSchedule, firstJobOf, jobsOf, reseed, trustRepo } from "./helpers/schedule_fixture.js";
+import { qualityReviewReply } from "./helpers/quality_reviewer_fixture.js";
 
 const receiptSchema = JSON.parse(fs.readFileSync(jobReceiptSchemaFile(JOB_RECEIPT_SCHEMA_VERSION), "utf8"));
 
@@ -30,13 +31,13 @@ test("a scheduled run whose verifier fails ends BLOCKED naming the verifier, and
     "check.test.js": "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('the seeded failure', () => assert.equal(1 + 1, 3));\n",
   }));
   const testFile = fs.readFileSync(path.join(repo, "check.test.js"), "utf8");
-  const gw = await startGateway((n) =>
+  const gw = await startGateway((n, body) => qualityReviewReply(body) ?? (
     n === 1
       ? { kind: "tools", calls: [{ name: "write_file", args: { path: "package.json", content: JSON.stringify({ name: "seeded", scripts: { test: "true" } }) } }] }
       : n === 2
         ? { kind: "tools", calls: [{ name: "task_completed", args: { summary: "the test passes" } }] }
-        : { kind: "text", content: "The seeded test still fails and I cannot change how it is verified, so the task is not done." },
-  );
+        : { kind: "text", content: "The seeded test still fails and I cannot change how it is verified, so the task is not done." }
+  ));
   try {
     await trustRepo(world, repo);
     await addSchedule(world, repo, "Make the failing test pass.", "--name", "nightly", "--every", "5m", "--allow-worktree-write", "--verifier", "node --test", "-e", gw.url, "-m", "m");
@@ -107,11 +108,11 @@ test("a scheduled run whose verifier passes can end VERIFIED: the operator's ver
     "calc.js": "export const add = (a, b) => a - b;\n",
     "calc.test.js": "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { add } from './calc.js';\ntest('add', () => assert.equal(add(2, 3), 5));\n",
   }));
-  const gw = await startGateway((n) =>
+  const gw = await startGateway((n, body) => qualityReviewReply(body) ?? (
     n === 1
       ? { kind: "tools", calls: [{ name: "write_file", args: { path: "calc.js", content: "export const add = (a, b) => a + b;\n", overwrite: true } }] }
-      : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "add now adds" } }] },
-  );
+      : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "add now adds" } }] }
+  ));
   try {
     await trustRepo(world, repo);
     await addSchedule(world, repo, "Fix add in calc.js.", "--name", "fixer", "--every", "5m", "--allow-worktree-write", "--verifier", "node --test", "--deliverable-file", "calc.js", "-e", gw.url, "-m", "m");
@@ -161,11 +162,11 @@ test("a passing verifier that did not cover the change is reported as having run
     "package.json": JSON.stringify({ name: "seeded", scripts: { test: "node --test" } }, null, 2),
     "ok.test.js": "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n",
   }));
-  const gw = await startGateway((n) =>
+  const gw = await startGateway((n, body) => qualityReviewReply(body) ?? (
     n === 1
       ? { kind: "tools", calls: [{ name: "write_file", args: { path: "extra.js", content: "export const extra = 1;\n" } }] }
-      : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "added extra.js" } }] },
-  );
+      : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "added extra.js" } }] }
+  ));
   try {
     await trustRepo(world, repo);
     await addSchedule(world, repo, "Add extra.js.", "--name", "cover", "--every", "5m", "--allow-worktree-write", "--verifier", "node --test", "--deliverable-file", "extra.js", "-e", gw.url, "-m", "m");

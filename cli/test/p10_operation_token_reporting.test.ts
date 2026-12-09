@@ -6,8 +6,10 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { newOperation } from "../src/core/operation.js";
-import { collectOperationUsage } from "../src/core/operation_usage.js";
+import { collectOperationUsage, operationTaskWorkspace } from "../src/core/operation_usage.js";
 import { driveOperation, OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
+import { DurableStateManager, WorkspaceIdentityMismatchError } from "../src/core/state.js";
+import { WorkspacePath } from "../src/core/workspace_path.js";
 
 const cliDir = fileURLToPath(new URL("..", import.meta.url));
 const resource = {
@@ -132,6 +134,83 @@ test("one rollup reports reported, estimated, and unavailable operation token us
   const inFlight = collectOperationUsage(operation, () => ({ total: 60, requests: 2, reportedRequests: 2 }));
   assert.equal(inFlight.totalTokens, 60);
   assert.equal(inFlight.tokenAccountingComplete, false, "a running task's persisted total may not include its current turn");
+});
+
+test("operation token accounting reads numeric usage from an isolated child workspace", (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.root, { recursive: true, force: true }));
+
+  const operation = newOperation(
+    "op-isolated-token-reporting",
+    "Account for a unit task saved in its own worktree",
+    [{ id: "implement", prompt: "work" }],
+    [resource],
+    Date.now(),
+    { maxTotalTokens: 50 },
+  );
+  f.store.save(operation);
+  const taskId = "isolated-token-task";
+  const childWorkspace = path.join(f.root, "isolated-unit-worktree");
+  fs.mkdirSync(childWorkspace);
+  const childIdentity = WorkspacePath.fromSelectedWorkspace(childWorkspace);
+  const childManager = new DurableStateManager({
+    baseDir: f.store.manager.getBaseDir(),
+    workspacePaths: [childIdentity],
+  });
+  const child = structuredClone(f.store.manager.loadTaskState(operation.id, f.workspace));
+  child.taskId = taskId;
+  child.sessionId = taskId;
+  child.id = taskId;
+  child.workspacePath = childWorkspace;
+  child.workspace = childWorkspace;
+  child.status = "completed";
+  delete child.operation;
+  child.messages = [];
+  child.tokenStats = { prompt: 13, completion: 7, total: 20, requests: 2, reportedRequests: 1, estimatedRequests: 1 };
+  childManager.saveTaskState(child, [childIdentity]);
+
+  operation.units[0].agentTaskId = taskId;
+  operation.units[0].runs = 1;
+  operation.units[0].status = "COMPLETE";
+  operation.git = {
+    isolate: true,
+    qualityGateRequired: true,
+    repoRoot: f.workspace,
+    baseRef: "HEAD",
+    baseCommit: "0".repeat(40),
+    integrationBranch: "nexus/op-isolated-token-reporting/integration",
+    integrationWorktree: path.join(f.root, "integration"),
+    baseDir: path.join(f.root, "worktrees"),
+    units: {
+      implement: {
+        branch: "nexus/op-isolated-token-reporting/implement",
+        worktree: childWorkspace,
+        baseCommit: "0".repeat(40),
+      },
+    },
+  };
+
+  assert.throws(
+    () => f.store.manager.loadTaskState(taskId, f.workspace),
+    WorkspaceIdentityMismatchError,
+    "loading the full child conversation as though it belonged to the operation root must stay rejected",
+  );
+  assert.throws(
+    () => f.store.manager.loadTokenStats(taskId, f.workspace),
+    WorkspaceIdentityMismatchError,
+    "the narrow reader must still bind usage to the unit workspace",
+  );
+  const usage = collectOperationUsage(operation, (id, unitId) =>
+    f.store.manager.loadTokenStats(id, operationTaskWorkspace(operation, unitId, f.workspace)));
+  assert.deepEqual(usage, {
+    agentRuns: 1,
+    reportedTokens: 0,
+    estimatedTokens: 20,
+    inferenceRequests: 2,
+    totalTokens: 20,
+    tokenAccountingComplete: true,
+    maxTotalTokens: 50,
+  });
 });
 
 test("an over-cap final work unit pauses the operation instead of completing it", async (t) => {

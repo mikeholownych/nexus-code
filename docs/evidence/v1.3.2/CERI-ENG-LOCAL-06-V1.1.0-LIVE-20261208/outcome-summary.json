@@ -1,0 +1,64 @@
+{
+  "summaryId": "ENG-OUTCOME-1796764474654",
+  "generatedAt": "2026-12-08T21:14:34.654Z",
+  "evaluationVersion": "1.3.2-outcome-v1",
+  "populationDescription": "1 synthetic representative v1.3.2 engineering tasks (repo 4f1f55b1cd5a, dirty=false)",
+  "totalRuns": 1,
+  "executedRuns": 1,
+  "counts": {
+    "passedWithEvidence": 0,
+    "failedWithEvidence": 1,
+    "partialOrBlocked": 0,
+    "notRun": 0,
+    "inconclusiveOrUnavailable": 0
+  },
+  "passNumerator": 0,
+  "passDenominatorTotal": 1,
+  "passDenominatorExecuted": 1,
+  "perTaskDistribution": [
+    {
+      "taskId": "eng-local-06",
+      "taskCategory": "local_endpoint_limits",
+      "sampleSize": 1,
+      "passedWithEvidence": 0,
+      "failedWithEvidence": 1,
+      "partialOrBlocked": 0,
+      "notRun": 0,
+      "inconclusiveOrUnavailable": 0,
+      "ciOmittedReason": "Sample size n=1 is below minimum n=5 for Wilson 95% confidence interval"
+    }
+  ],
+  "nonPassingRuns": [
+    {
+      "runId": "run-eng-local-06-1796764089687-3fefe4",
+      "taskId": "eng-local-06",
+      "verdict": "FAILED_WITH_EVIDENCE",
+      "reasons": [
+        "Regression detected in existing behavior or tests",
+        "Required criterion 'AC-2' failed (Live local-provider operation ceri-eng06-f748b71e status=BLOCKED cliExit=2 verifyExit=1 integrations=0 reviews=3/3.)",
+        "Changes failed objective correctness verification",
+        "Changes were not relevant to the requested task",
+        "Changes were not reviewable"
+      ],
+      "provider": "nexus-local-gateway",
+      "modelId": "engineering/auto"
+    }
+  ],
+  "expensiveRuns": [
+    {
+      "runId": "run-eng-local-06-1796764089687-3fefe4",
+      "taskId": "eng-local-06",
+      "reasons": [
+        "Duration 384850ms exceeded expected bound 15000ms"
+      ],
+      "durationMs": 384850,
+      "inferenceCalls": 16
+    }
+  ],
+  "limitations": [
+    "Deterministic runs validate Nexus v1.3.2 task contract, context discovery, concurrency/diff provenance, schema sanitization, and read-only review parsing.",
+    "Task eng-local-06 remains NOT_RUN without a live local provider; deterministic or mocked runs never establish V132-05.",
+    "V132-09 3-reviewer runtime merge gate remains open; independentReview is reported as unavailable_v132_09_open rather than passed.",
+    "Retrospectives are non-mutating proposals (PENDING_REVIEW) requiring independent review and fresh post-fix verification."
+  ]
+}

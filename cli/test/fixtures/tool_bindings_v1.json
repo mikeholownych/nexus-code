@@ -416,7 +416,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "write_file,edit_file,delete_file,patch_file,browser_screenshot,manage_knowledge",
@@ -468,7 +468,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -481,7 +481,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -494,7 +494,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -507,7 +507,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "hybrid_search",
@@ -520,7 +520,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     }
   ],
   "sweep review/operator-approves": [
@@ -535,7 +535,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "write_file,edit_file,patch_file",
@@ -548,7 +548,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "run_command,delete_file",
@@ -561,10 +561,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "fetch_web,search_web,lsp_hover,lsp_definition,lsp_diagnostics",
+      "tools": "fetch_web,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics",
       "asked": "asked",
       "status": "COMPLETED",
       "denialReason": null,
@@ -574,7 +574,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "task_completed",
@@ -587,7 +587,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -600,7 +600,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -613,7 +613,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -626,20 +626,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
-    },
-    {
-      "tools": "run_tests",
-      "asked": "asked",
-      "status": "COMPLETED",
-      "denialReason": null,
-      "error": null,
-      "output": "<stub>",
-      "shouldExit": false,
-      "executionDomain": "agent_orchestration",
-      "simulated": false,
-      "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "hybrid_search",
@@ -652,10 +639,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "browser_navigate,browser_type",
+      "tools": "browser_navigate,browser_type,browser_console_logs",
       "asked": "asked",
       "status": "COMPLETED",
       "denialReason": null,
@@ -665,7 +652,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "browser_screenshot,browser_click,manage_knowledge",
@@ -678,20 +665,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
-    },
-    {
-      "tools": "browser_console_logs",
-      "asked": "asked",
-      "status": "COMPLETED",
-      "denialReason": null,
-      "error": null,
-      "output": "<stub>",
-      "shouldExit": false,
-      "executionDomain": "agent_orchestration",
-      "simulated": false,
-      "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "mcp__demo__echo",
@@ -704,7 +678,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:mcp > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:mcp > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "custom__stamp",
@@ -717,7 +691,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:plugin > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:plugin > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     }
   ],
   "sweep review/operator-declines": [
@@ -732,7 +706,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "write_file,edit_file,run_command,delete_file,fetch_web,patch_file,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,mcp__demo__echo,custom__stamp",
@@ -758,7 +732,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -771,7 +745,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -784,7 +758,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -797,7 +771,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "hybrid_search",
@@ -810,7 +784,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     }
   ],
   "sweep review,full-access/no-operator": [
@@ -825,7 +799,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "write_file,edit_file,delete_file,patch_file,browser_screenshot,manage_knowledge",
@@ -877,7 +851,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -890,7 +864,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -903,7 +877,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -916,7 +890,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "hybrid_search",
@@ -929,12 +903,12 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     }
   ],
   "sweep auto/no-operator": [
     {
-      "tools": "read_file,list_dir,search_code,find_files,search_symbols,file_info,batch_read,file_tree,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
+      "tools": "read_file,list_dir,search_code,find_files,search_symbols,file_info,batch_read,file_tree,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -944,7 +918,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "write_file,edit_file,patch_file",
@@ -957,7 +931,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "run_command,delete_file",
@@ -970,7 +944,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "fetch_web,search_web,browser_navigate,browser_click,browser_type,browser_console_logs,mcp__demo__echo",
@@ -996,7 +970,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -1009,7 +983,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -1022,7 +996,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -1035,10 +1009,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "run_tests",
+      "tools": "run_tests,lsp_hover,lsp_definition,lsp_diagnostics",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1048,7 +1022,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "hybrid_search",
@@ -1061,7 +1035,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "browser_screenshot,manage_knowledge",
@@ -1074,7 +1048,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "custom__stamp",
@@ -1087,12 +1061,12 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:plugin > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:plugin > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     }
   ],
   "sweep auto/operator-approves": [
     {
-      "tools": "read_file,list_dir,search_code,find_files,search_symbols,file_info,batch_read,file_tree,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
+      "tools": "read_file,list_dir,search_code,find_files,search_symbols,file_info,batch_read,file_tree,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1102,7 +1076,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "write_file,edit_file,patch_file",
@@ -1115,7 +1089,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "run_command,delete_file",
@@ -1128,7 +1102,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "fetch_web,search_web",
@@ -1141,7 +1115,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "task_completed",
@@ -1154,7 +1128,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -1167,7 +1141,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -1180,7 +1154,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
@@ -1193,10 +1167,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "run_tests",
+      "tools": "run_tests,lsp_hover,lsp_definition,lsp_diagnostics",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1206,7 +1180,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "hybrid_search",
@@ -1219,10 +1193,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "browser_navigate,browser_type",
+      "tools": "browser_navigate,browser_type,browser_console_logs",
       "asked": "asked",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1232,7 +1206,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "browser_screenshot,manage_knowledge",
@@ -1245,7 +1219,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "browser_click",
@@ -1258,20 +1232,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
-    },
-    {
-      "tools": "browser_console_logs",
-      "asked": "asked",
-      "status": "COMPLETED",
-      "denialReason": null,
-      "error": null,
-      "output": "<stub>",
-      "shouldExit": false,
-      "executionDomain": "agent_orchestration",
-      "simulated": false,
-      "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "mcp__demo__echo",
@@ -1284,7 +1245,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:mcp > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:mcp > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "custom__stamp",
@@ -1297,12 +1258,12 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:plugin > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:plugin > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     }
   ],
   "sweep auto,full-access/no-operator": [
     {
-      "tools": "read_file,list_dir,search_code,find_files,search_symbols,fetch_web,file_info,batch_read,file_tree,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
+      "tools": "read_file,list_dir,search_code,find_files,search_symbols,file_info,batch_read,file_tree,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1312,7 +1273,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "write_file,edit_file,patch_file",
@@ -1325,7 +1286,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "run_command,delete_file",
@@ -1338,7 +1299,20 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "fetch_web,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics",
+      "asked": "",
+      "status": "COMPLETED",
+      "denialReason": null,
+      "error": null,
+      "output": "<stub>",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "task_completed",
@@ -1351,7 +1325,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -1364,7 +1338,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -1377,10 +1351,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "activate_skill,browser_navigate,browser_type,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
+      "tools": "activate_skill,browser_navigate,browser_type,browser_console_logs,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1390,10 +1364,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "run_tests",
+      "tools": "hybrid_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1403,20 +1377,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
-    },
-    {
-      "tools": "hybrid_search,browser_console_logs",
-      "asked": "",
-      "status": "COMPLETED",
-      "denialReason": null,
-      "error": null,
-      "output": "<stub>",
-      "shouldExit": false,
-      "executionDomain": "agent_orchestration",
-      "simulated": false,
-      "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "browser_screenshot,browser_click,manage_knowledge",
@@ -1429,7 +1390,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "mcp__demo__echo",
@@ -1442,7 +1403,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:mcp > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:mcp > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "custom__stamp",
@@ -1455,12 +1416,12 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:plugin > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:plugin > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     }
   ],
   "sweep read-only/no-operator": [
     {
-      "tools": "read_file,list_dir,search_code,find_files,search_symbols,fetch_web,file_info,batch_read,file_tree,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
+      "tools": "read_file,list_dir,search_code,find_files,search_symbols,file_info,batch_read,file_tree,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1470,10 +1431,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "write_file,edit_file,delete_file,patch_file,browser_screenshot,browser_click,manage_knowledge,custom__stamp",
+      "tools": "write_file,edit_file,delete_file,patch_file,browser_screenshot,manage_knowledge",
       "asked": "",
       "status": "DENIED",
       "denialReason": null,
@@ -1496,7 +1457,20 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "fetch_web,search_web,browser_navigate,browser_click,browser_type,browser_console_logs,mcp__demo__echo",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": "READ_ONLY_EGRESS_DENIED",
+      "error": "AUTH-013: Read-only mode violation: Egress capability '<capability>' ('<tool>') is denied in read-only mode. External network access is disabled by default in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "denialReason,error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:READ_ONLY_EGRESS_DENIED > observer.toolEnd:failed:denied"
     },
     {
       "tools": "task_completed",
@@ -1509,7 +1483,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -1522,7 +1496,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -1535,10 +1509,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "activate_skill,browser_navigate,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
+      "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1548,14 +1522,14 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "run_tests,browser_type,mcp__demo__echo",
+      "tools": "run_tests,lsp_hover,lsp_definition,lsp_diagnostics",
       "asked": "",
       "status": "DENIED",
       "denialReason": null,
-      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
+      "error": "AUTH-009: Read-only mode violation: Execution capability '<capability>' ('<tool>') is denied in read-only mode.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
@@ -1564,7 +1538,7 @@
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     },
     {
-      "tools": "hybrid_search,browser_console_logs",
+      "tools": "hybrid_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1574,12 +1548,25 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "custom__stamp",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": null,
+      "error": "AUTH-009: Read-only mode violation: Execution capability '<capability>' ('<tool>') is denied in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     }
   ],
   "sweep read-only/operator-approves": [
     {
-      "tools": "read_file,list_dir,search_code,find_files,search_symbols,fetch_web,file_info,batch_read,file_tree,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
+      "tools": "read_file,list_dir,search_code,find_files,search_symbols,file_info,batch_read,file_tree,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1589,10 +1576,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "write_file,edit_file,delete_file,patch_file,browser_screenshot,browser_click,manage_knowledge,custom__stamp",
+      "tools": "write_file,edit_file,delete_file,patch_file,browser_screenshot,manage_knowledge",
       "asked": "",
       "status": "DENIED",
       "denialReason": null,
@@ -1615,7 +1602,20 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "fetch_web,search_web,browser_navigate,browser_click,browser_type,browser_console_logs,mcp__demo__echo",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": "READ_ONLY_EGRESS_DENIED",
+      "error": "AUTH-013: Read-only mode violation: Egress capability '<capability>' ('<tool>') is denied in read-only mode. External network access is disabled by default in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "denialReason,error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:READ_ONLY_EGRESS_DENIED > observer.toolEnd:failed:denied"
     },
     {
       "tools": "task_completed",
@@ -1628,7 +1628,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -1641,7 +1641,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -1654,10 +1654,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "activate_skill,browser_navigate,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
+      "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1667,14 +1667,14 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "run_tests,browser_type,mcp__demo__echo",
+      "tools": "run_tests,lsp_hover,lsp_definition,lsp_diagnostics",
       "asked": "",
       "status": "DENIED",
       "denialReason": null,
-      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
+      "error": "AUTH-009: Read-only mode violation: Execution capability '<capability>' ('<tool>') is denied in read-only mode.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
@@ -1683,7 +1683,7 @@
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     },
     {
-      "tools": "hybrid_search,browser_console_logs",
+      "tools": "hybrid_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1693,12 +1693,25 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "custom__stamp",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": null,
+      "error": "AUTH-009: Read-only mode violation: Execution capability '<capability>' ('<tool>') is denied in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     }
   ],
   "sweep read-only,full-access/no-operator": [
     {
-      "tools": "read_file,list_dir,search_code,find_files,search_symbols,fetch_web,file_info,batch_read,file_tree,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
+      "tools": "read_file,list_dir,search_code,find_files,search_symbols,file_info,batch_read,file_tree,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1708,10 +1721,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "write_file,edit_file,delete_file,patch_file,browser_screenshot,browser_click,manage_knowledge,custom__stamp",
+      "tools": "write_file,edit_file,delete_file,patch_file,browser_screenshot,manage_knowledge",
       "asked": "",
       "status": "DENIED",
       "denialReason": null,
@@ -1734,7 +1747,20 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "fetch_web,search_web,browser_navigate,browser_click,browser_type,browser_console_logs,mcp__demo__echo",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": "READ_ONLY_EGRESS_DENIED",
+      "error": "AUTH-013: Read-only mode violation: Egress capability '<capability>' ('<tool>') is denied in read-only mode. External network access is disabled by default in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "denialReason,error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > flight.toolResult:failed:READ_ONLY_EGRESS_DENIED > observer.toolEnd:failed:denied"
     },
     {
       "tools": "task_completed",
@@ -1747,7 +1773,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.sessionEnd > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "spawn_subagent",
@@ -1760,7 +1786,7 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
       "tools": "update_plan",
@@ -1773,10 +1799,10 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.durableState > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "activate_skill,browser_navigate,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
+      "tools": "activate_skill,update_requirements,read_objective,read_findings,read_archive,read_tool_output,enable_tools",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1786,14 +1812,14 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
     },
     {
-      "tools": "run_tests,browser_type,mcp__demo__echo",
+      "tools": "run_tests,lsp_hover,lsp_definition,lsp_diagnostics",
       "asked": "",
       "status": "DENIED",
       "denialReason": null,
-      "error": "AUTH-009: Read-only mode violation: Capability '<capability>' mutates candidate state and is denied in read-only mode.",
+      "error": "AUTH-009: Read-only mode violation: Execution capability '<capability>' ('<tool>') is denied in read-only mode.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
@@ -1802,7 +1828,7 @@
       "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     },
     {
-      "tools": "hybrid_search,browser_console_logs",
+      "tools": "hybrid_search",
       "asked": "",
       "status": "COMPLETED",
       "denialReason": null,
@@ -1812,7 +1838,20 @@
       "executionDomain": "agent_orchestration",
       "simulated": false,
       "extraReceiptKeys": "",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:spine-handler > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok"
+    },
+    {
+      "tools": "custom__stamp",
+      "asked": "",
+      "status": "DENIED",
+      "denialReason": null,
+      "error": "AUTH-009: Read-only mode violation: Execution capability '<capability>' ('<tool>') is denied in read-only mode.",
+      "output": "",
+      "shouldExit": false,
+      "executionDomain": "agent_orchestration",
+      "simulated": false,
+      "extraReceiptKeys": "error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission(refused) > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed"
     }
   ],
   "cases": {
@@ -1948,7 +1987,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "arguments are truncated JSON: MCP tool": {
@@ -2044,17 +2083,17 @@
     "an argument has the wrong type": {
       "call": "read_file {\"path\":5}",
       "asked": "",
-      "status": "COMPLETED",
-      "success": true,
+      "status": "FAILED",
+      "success": false,
       "capabilityId": "fs_read",
       "denialReason": null,
-      "error": null,
-      "output": "<stub>",
+      "error": "FAIL-002: Malformed arguments: read_file.path: expected type string, got number",
+      "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
-      "extraReceiptKeys": ""
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:failed > ui.printToolResult > observer.toolEnd:failed",
+      "extraReceiptKeys": "error"
     },
     "an argument the schema does not name": {
       "call": "read_file {\"path\":\"sample.txt\",\"surprise\":true}",
@@ -2068,7 +2107,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "delegated allow-list: a tool outside it": {
@@ -2158,7 +2197,7 @@
       "shouldExit": false,
       "executionDomain": "subagent",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "delete_file: the workspace root": {
@@ -2218,7 +2257,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "checkpoint read-only fallback: a read": {
@@ -2233,7 +2272,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "dry run: a write": {
@@ -2248,7 +2287,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": true,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "dry run: a command": {
@@ -2263,7 +2302,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": true,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "dry run: a read": {
@@ -2278,7 +2317,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": true,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "command rule allow: review, no operator": {
@@ -2293,7 +2332,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "command rule allow: review, operator would decline": {
@@ -2308,7 +2347,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "command rule prompt: auto, no operator": {
@@ -2338,7 +2377,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "command rule prompt: auto, full access, no operator": {
@@ -2353,7 +2392,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "command rule forbidden: auto, full access, operator approves": {
@@ -2413,7 +2452,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "managed require_human(exec): auto, full access, no operator": {
@@ -2458,7 +2497,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > plugin.notifyToolCall > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.evidenceEmission > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "managed commands.forbid: auto, full access, operator approves": {
@@ -2503,7 +2542,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "managed egress allowlist: a host outside it": {
@@ -2578,7 +2617,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "verification path: write the project policy file, auto, operator declines": {
@@ -2623,7 +2662,7 @@
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > confirm > run:bridge > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > plugin.notifyToolCall > journal.start > baseline.capture > confirm > run:bridge > spine.contextAdmission > spine.authorityAdmission > spine.resourceConfinement > spine.egressQuarantine > spine.processLifecycle:start > plugin.pipeline > run:bridge > spine.processLifecycle:exit > spine.candidateMutation > spine.evidenceEmission > journal.end > plugin.notifyToolResult > audit.log > flight.toolResult:ok > flight.fileDiff > ui.printToolResult > observer.toolEnd:ok",
       "extraReceiptKeys": ""
     },
     "a workspace with a test script: edit package.json, auto, no operator": {

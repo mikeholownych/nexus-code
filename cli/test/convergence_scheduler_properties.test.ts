@@ -96,7 +96,7 @@ test("operator decisions cannot rewrite an approved plan or override reviewer in
     { id: "reviewer", prompt: "Review the approved task", dependsOn: ["writer"], requires: { independentOf: ["writer"] } },
   ], [r], Date.now());
   op.git = {
-    isolate: true, repoRoot: "/fixture", baseRef: "HEAD", baseCommit: "a".repeat(40),
+    isolate: true, qualityGateRequired: true, repoRoot: "/fixture", baseRef: "HEAD", baseCommit: "a".repeat(40),
     integrationBranch: "fixture", integrationWorktree: "/fixture/integration", baseDir: "/fixture/worktrees",
     units: {}, acceptedPlanDigest: "a".repeat(64),
   };

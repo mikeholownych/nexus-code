@@ -27,8 +27,20 @@ import { DEFAULT_VERIFIER_TIMEOUT_SECS, foldVoluminousOutput, externalInputsFing
 import type { AutonomousAgent } from "../agent.js";
 import type { KnowledgeGraph } from "../knowledge.js";
 import { ROLE_PROFILES, isReadOnlyRole, roleToolAllowList, type AgentRole } from "./roles.js";
+import { extractQualityReviewerJsonObject, validateQualityReviewerReportForBinding } from "./operation_schema.js";
+import { redactForPersistence } from "./persistence_protection.js";
+import type { QualityReviewerRole } from "./operation.js";
 import { acquireTransientDelegationSlot, createDelegationOutcome, delegationRuntimeLimits, resolveDelegationContract } from "./delegation_contract.js";
 import { isSpecialistRole, missingSpecialistInputs, specialistInputsProblem } from "./specialist_profiles.js";
+import { evaluateCapabilityAvailability } from "./capability_availability.js";
+import { READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./authority.js";
+import {
+  buildEnvironmentProfile,
+  computeValidationFingerprint,
+  invalidateValidationChecks,
+  recordValidationCheck,
+  recordValidationFailureAndPlanCorrection,
+} from "./task_contract.js";
 
 function sha256Digest(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -58,8 +70,8 @@ export interface TestSnapshotDigest {
  * - even one restored to its base content before exit - cannot be judged on its post-run content. An incomplete
  * discovery or unreadable file fails closed with the reason why, not a claim that the files changed.
  */
-export function testSnapshotDigest(workspace: string): TestSnapshotDigest {
-  const snapshot = readWorkspaceTestSnapshot(workspace);
+export function testSnapshotDigest(workspace: string, verifierCommand?: string): TestSnapshotDigest {
+  const snapshot = readWorkspaceTestSnapshot(workspace, undefined, verifierCommand);
   if (!snapshot.files) return { digest: null, problem: snapshot.problem };
   const hash = createHash("sha256");
   const length = Buffer.alloc(4);
@@ -122,6 +134,28 @@ export function setupSpineHandlersImpl(this: any): void {
       };
     }
 
+    // V132-09: validate dedicated quality-reviewer reports in-turn so prose wrappers or missing schema fields
+    // get immediate actionable feedback within the same fresh invocation rather than aborting as MALFORMED.
+    const qualityRole: QualityReviewerRole | undefined =
+      this.role === "quality_ai_slop" ? "ai_slop"
+        : this.role === "quality_security" ? "security"
+          : this.role === "quality_code" ? "code"
+            : undefined;
+    if (qualityRole && this.config?.qualityReviewBinding) {
+      try {
+        const parsed = redactForPersistence(extractQualityReviewerJsonObject(args.summary));
+        validateQualityReviewerReportForBinding(parsed, qualityRole, this.config.qualityReviewBinding);
+      } catch (err: any) {
+        return {
+          success: false,
+          output: "",
+          error:
+            `Invalid quality review report in task_completed (${String(err?.message ?? err)}). ` +
+            `Call task_completed again with ONLY the raw valid JSON object matching the frozen binding schema (no prose wrapper).`,
+        };
+      }
+    }
+
     // The operator's acceptance requirements gate completion; a coarse completed plan does not.
     if (this.objective && (this.depth === 0 || this.role === "implementer" || this.role === "tester")) {
       const open = openRequirements(this.objective);
@@ -138,6 +172,32 @@ export function setupSpineHandlersImpl(this: any): void {
             `Finish the open ones and record evidence with update_requirements (implemented/verified). ` +
             `A requirement that cannot be done here must be marked blocked or descoped with the reason; ` +
             `a blocked task is not completed — end with a final message stating the blocker instead of calling task_completed.`,
+        };
+      }
+      // V132-13: block completion while required validation checks are still running or unknown,
+      // or while open task-level user decisions or required human review remain unresolved.
+      const activeOrUnknownChecks = (this.objective.validationChecks ?? []).filter(
+        (c: any) => c.outcome === "starting" || c.outcome === "running" || c.outcome === "unknown",
+      );
+      if (activeOrUnknownChecks.length > 0) {
+        const list = activeOrUnknownChecks.map((c: any) => `${c.checkId} [${c.outcome}] ${c.command}`).join("\n  ");
+        return {
+          success: false,
+          output: "",
+          error:
+            `Not complete: validation check(s) are still running or have an unknown outcome:\n  ${list}\n` +
+            `Poll running checks to completion or inspect/reconcile unknown checks before calling task_completed.`,
+        };
+      }
+      const openDecisions = (this.objective.contract?.decisions ?? []).filter((d: any) => d.status === "open");
+      if (openDecisions.length > 0) {
+        const list = openDecisions.map((d: any) => `${d.id}: ${d.question}`).join("\n  ");
+        return {
+          success: false,
+          output: "",
+          error:
+            `Not complete: open user decision(s) remain unresolved:\n  ${list}\n` +
+            `Do not invent requirements or claim completion while user decisions are open; state what is ready and ask only for the decision needed.`,
         };
       }
     }
@@ -157,6 +217,7 @@ export function setupSpineHandlersImpl(this: any): void {
       (this.hasPendingModifications || worktreeHasChanges || this.configuredVerifierGatesCompletion()) &&
       !this.config.dryRun &&
       !this.config.diagnosticRun &&
+      !this.config.operationVerificationOwned &&
       !this.isReadOnly()
     ) {
       try {
@@ -299,7 +360,7 @@ export function setupSpineHandlersImpl(this: any): void {
           if (!preVerify.admitted) return { success: false, output: "", error: `Verification Oracle: pre-verify hook denied execution: ${preVerify.reason ?? preVerify.denialReason ?? "denied"}` };
           this.activity("verifying", { tool: verifierCommand });
           verificationStateBefore = this.isRecordableWorktree() && !this.config.dryRun ? captureVerificationState(this.config.workspace) : undefined;
-          const testsBeforeVerifier = testSnapshotDigest(this.config.workspace);
+          const testsBeforeVerifier = testSnapshotDigest(this.config.workspace, verifierCommand);
           const verifierStartedAt = Date.now();
           const testRes = await runTestSuiteWithExecutor(
             this.config.workspace,
@@ -311,7 +372,7 @@ export function setupSpineHandlersImpl(this: any): void {
             output: testRes.rawOutput || "",
             error: testRes.success ? null : `verifier exited ${testRes.exitCode ?? "without success"}`,
           });
-          const testsAfterVerifier = testSnapshotDigest(this.config.workspace);
+          const testsAfterVerifier = testSnapshotDigest(this.config.workspace, verifierCommand);
           const snapshotProblem = testsBeforeVerifier.problem ?? testsAfterVerifier.problem;
           const testsMutatedDuringVerifier = testsBeforeVerifier.digest !== null && testsAfterVerifier.digest !== null && testsBeforeVerifier.digest !== testsAfterVerifier.digest;
           // A command that can outlive the call may write after the second digest too. Fail closed rather than
@@ -328,7 +389,7 @@ export function setupSpineHandlersImpl(this: any): void {
           // executed and cover the changed files.
           hasExecuted = hasExecutedTests(testRes.rawOutput || "");
           const baselineTests = this.changeBaseline?.tests;
-          const baselineTestsChanged = !baselineTests || testsChangedSince(this.config.workspace, baselineTests);
+          const baselineTestsChanged = !baselineTests || testsChangedSince(this.config.workspace, baselineTests, verifierCommand);
           // A generic current-invocation verifier cannot authenticate recovered scope or its
           // candidate-controlled tests. Only a verifier definition and test snapshot captured
           // before the current task's edits can bind workspace changes.
@@ -395,6 +456,63 @@ export function setupSpineHandlersImpl(this: any): void {
               filtered: isFilteredVerifierCommand(verifierCommand),
               ...(testRes.success ? {} : { failedCheck: failedCheckFrom(testRes.rawOutput || ""), ...attemptEvidence(testRes.rawOutput || "", testRes.exitCode, { timedOut: testRes.timedOut, executorFailed: testRes.executorFailed }) }),
             }, undefined, testRes.rawOutput || "");
+            try {
+              const endFp = computeValidationFingerprint(this.config.workspace, undefined, this.candidateTracker);
+              const startDiffFp = current?.inputs
+                ? createHash("sha256").update(JSON.stringify({ candidateId: current.inputs, externalFingerprint: current.external })).digest("hex")
+                : endFp.diffFingerprint;
+              const checkEv = testRes.success
+                ? undefined
+                : attemptEvidence(testRes.rawOutput || "", testRes.exitCode, { timedOut: testRes.timedOut, executorFailed: testRes.executorFailed });
+              const boundCheck = recordValidationCheck(this.objective, {
+                checkId: `chk-verify-${Date.now().toString(36)}-${(this.objective.validationChecks?.length ?? 0) + 1}`,
+                ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
+                command: verifierCommand,
+                cwd: this.config.workspace,
+                environmentProfile: buildEnvironmentProfile({
+                  shell: this.config.shell,
+                  sandbox: this.config.sandbox,
+                  externalFingerprint: endFp.externalFingerprint,
+                }),
+                startedAt: new Date(verifierStartedAt).toISOString(),
+                endedAt: new Date().toISOString(),
+                durationMs: Math.max(0, Date.now() - verifierStartedAt),
+                ...(typeof testRes.exitCode === "number" ? { exitCode: testRes.exitCode } : {}),
+                outcome: testsAndTypesPass ? "passed" : testRes.timedOut ? "timed_out" : "failed",
+                required: true,
+                repositoryId: endFp.repositoryId,
+                worktreePath: endFp.workspacePath,
+                ...(endFp.branch ? { branch: endFp.branch } : {}),
+                ...(endFp.headSha ? { headSha: endFp.headSha } : {}),
+                diffFingerprint: startDiffFp,
+                endDiffFingerprint: endFp.diffFingerprint,
+                mutatedDuringRun: Boolean(verifierInputUnbound || startDiffFp !== endFp.diffFingerprint),
+                stale: Boolean(verifierInputUnbound || startDiffFp !== endFp.diffFingerprint),
+                ...(verifierInputUnbound || startDiffFp !== endFp.diffFingerprint
+                  ? { staleReason: inputMutationDetail ?? "Workspace diff mutated during verifier execution.", invalidatedAt: new Date().toISOString() }
+                  : {}),
+                outputExcerpt: testRes.rawOutput || "",
+                outputSha256: evidence.outputSha256,
+                ...(testsAndTypesPass
+                  ? {}
+                  : {
+                      failureClassification: testRes.timedOut
+                        ? "timeout"
+                        : checkEv?.classification === "ENVIRONMENT"
+                          ? "environment"
+                          : "candidate_failed",
+                      failedCheck: failedCheckFrom(testRes.rawOutput || ""),
+                      ...(checkEv?.failingTests?.length ? { failingTests: checkEv.failingTests } : {}),
+                    }),
+                attemptNumber: (this.objective.validationChecks?.filter((c: any) => c.command === verifierCommand).length ?? 0) + 1,
+              });
+              if (!testsAndTypesPass) {
+                recordValidationFailureAndPlanCorrection(this.objective, boundCheck, {
+                  workspace: this.config.workspace,
+                  nexusModifiedFiles: Array.from(this.modifiedFiles),
+                });
+              }
+            } catch {}
           }
           if (testRes.timedOut) {
             const partial = foldVoluminousOutput(testRes.rawOutput || "(no output received)");
@@ -605,7 +723,9 @@ export function setupSpineHandlersImpl(this: any): void {
         status: "completed",
         summary: args.summary || "Task completed.",
         notes: args.notes || "",
-        verification: noApplicableVerifier ? "NO_APPLICABLE_VERIFIER" : verifierSucceeded ? "PASSED" : "NOT_REQUIRED",
+        verification: this.config.operationVerificationOwned
+          ? "DEFERRED_TO_OPERATION"
+          : noApplicableVerifier ? "NO_APPLICABLE_VERIFIER" : verifierSucceeded ? "PASSED" : "NOT_REQUIRED",
       }),
     };
   });
@@ -778,13 +898,31 @@ export function setupSpineHandlersImpl(this: any): void {
       if (subResult.needsInput?.length) this.acceptSubagentQuestions(subResult.needsInput);
       console.log(pc.cyan(`\n🤖 [Subagent Report Received]\n`));
       const stats = subagent.getTokenStats();
+      const subagentId = randomUUID();
+      // V132-12: Attribute delegated subagent file mutations back to the parent session diff tracker
+      // (clean attribution on completion; explicit unknown/partial provenance on cancel or failure).
+      const subagentTouchedFiles: string[] = typeof subagent.getSessionDiffTracker === "function" && this.sessionDiff
+        ? this.sessionDiff.mergeSubagentTracker(subagent.getSessionDiffTracker(), {
+            subagentId,
+            role: profile,
+            completed: subResult.completed,
+          })
+        : [];
       const outcome = createDelegationOutcome({
-        id: randomUUID(),
+        id: subagentId,
         parentId: this.currentTaskId || "interactive-turn",
         status: subResult.completed ? "COMPLETED" : timedOut ? "INTERRUPTED" : parentSignal?.aborted ? "CANCELLED" : subagent.turnMutations > 0 ? "UNKNOWN_EFFECT" : "FAILED",
         summary: (subResult.summary || subResult.reason || "Subagent returned no report.").slice(0, 8_000),
-        evidence: [],
-        uncertainty: subagent.turnMutations > 0 && !subResult.completed ? ["The child made workspace changes but did not complete; effect status requires reconciliation."] : [],
+        evidence: subagentTouchedFiles.map((f) => ({
+          kind: "subagent_file",
+          reference: f,
+          summary: subResult.completed ? "attributed_to_parent" : "unknown_partial_mutation",
+        })),
+        uncertainty: subagent.turnMutations > 0 && !subResult.completed
+          ? [
+              `The child made workspace changes (${subagentTouchedFiles.length ? subagentTouchedFiles.join(", ") : "untracked paths"}) before stopping; files marked unknown provenance and require reconciliation.`,
+            ]
+          : [],
         resourceUsage: { inferenceRequests: stats.requests, toolCalls: Object.values(subagent.turnToolCallSyntax || {}).reduce((sum: number, value: any) => sum + Number(value || 0), 0), elapsedMs: Date.now() - delegatedStartedAt,
           inputTokens: { value: stats.prompt, source: stats.reportedRequests === stats.requests ? "reported" : "estimated" },
           outputTokens: { value: stats.completion, source: stats.reportedRequests === stats.requests ? "reported" : "estimated" } },
@@ -829,6 +967,7 @@ export function setupSpineHandlersImpl(this: any): void {
           this.verificationEvidence = undefined;
           if (this.objective) {
             invalidateVerified(this.objective, `subagent changed workspace`);
+            invalidateValidationChecks(this.objective, `subagent changed workspace`);
           }
           this.setUnverifiedChanges(true);
         }
@@ -859,8 +998,19 @@ export function setupSpineHandlersImpl(this: any): void {
 
   this.spine.registerHandler("browser_navigate", async (args: any) => {
     try {
-      const nav = await this.browser.navigate(args.url || "");
-      return { success: true, output: JSON.stringify(nav, null, 2) };
+      const sec = this.bridge.getSecurityManager();
+      const nav = await this.browser.navigate(args.url || "", {
+        allowedDomains: sec.getPolicy().allowedDomains,
+        managedPolicy: sec.getEffectivePolicy(),
+        signal: this.getActiveTurnSignal?.(),
+      });
+      return {
+        success: nav.success,
+        output: JSON.stringify(nav, null, 2),
+        ...(nav.success ? {} : { error: nav.error || `browser_navigate failed (${nav.outcomeState})` }),
+        ...(nav.denialReason ? { denialReason: nav.denialReason } : {}),
+        ...(nav.timedOut ? { timedOut: true } : {}),
+      };
     } catch (err: any) {
       return {
         success: false,
@@ -872,14 +1022,15 @@ export function setupSpineHandlersImpl(this: any): void {
 
   this.spine.registerHandler("browser_screenshot", async (args: any) => {
     try {
-      const shot = await this.browser.screenshot(args.output_path);
+      const sec = this.bridge.getSecurityManager();
+      const shot = await this.browser.screenshot(args.output_path, {
+        isPathProtected: (p: string) => sec.isPathProtected(p),
+      });
       return {
-        success: true,
-        output: JSON.stringify(
-          { path: shot.path, width: shot.width, height: shot.height },
-          null,
-          2
-        ),
+        success: shot.success,
+        output: JSON.stringify(shot, null, 2),
+        ...(shot.success ? {} : { error: shot.error || `browser_screenshot failed (${shot.outcomeState})` }),
+        ...(shot.denialReason ? { denialReason: shot.denialReason } : {}),
       };
     } catch (err: any) {
       return {
@@ -896,7 +1047,7 @@ export function setupSpineHandlersImpl(this: any): void {
       return {
         success: clickRes.success,
         output: JSON.stringify(clickRes, null, 2),
-        error: clickRes.success ? undefined : clickRes.message,
+        error: clickRes.success ? undefined : (clickRes.error || clickRes.message),
       };
     } catch (err: any) {
       return {
@@ -909,11 +1060,11 @@ export function setupSpineHandlersImpl(this: any): void {
 
   this.spine.registerHandler("browser_type", async (args: any) => {
     try {
-      const typeRes = await this.browser.type(args.selector || "", args.text || "");
+      const typeRes = await this.browser.type(args.selector || "", args.text ?? "");
       return {
         success: typeRes.success,
         output: JSON.stringify(typeRes, null, 2),
-        error: typeRes.success ? undefined : typeRes.message,
+        error: typeRes.success ? undefined : (typeRes.error || typeRes.message),
       };
     } catch (err: any) {
       return {
@@ -926,10 +1077,11 @@ export function setupSpineHandlersImpl(this: any): void {
 
   this.spine.registerHandler("browser_console_logs", async (args: any) => {
     try {
-      const logs = this.browser.getConsoleLogs(args.limit ? parseInt(args.limit, 10) : 50);
+      const logsRes = this.browser.getConsoleLogs(args.limit ? parseInt(args.limit, 10) : 50);
       return {
-        success: true,
-        output: JSON.stringify({ totalLogs: logs.length, logs }, null, 2),
+        success: logsRes.success,
+        output: JSON.stringify({ totalLogs: logsRes.logs.length, outcomeState: logsRes.outcomeState, logs: logsRes.logs }, null, 2),
+        ...(logsRes.success ? {} : { error: logsRes.error || `browser_console_logs failed (${logsRes.outcomeState})` }),
       };
     } catch (err: any) {
       return {
@@ -1029,8 +1181,36 @@ export function setupSpineHandlersImpl(this: any): void {
     const asked: unknown[] = Array.isArray(args?.groups) ? args.groups : [];
     const known = asked.filter((g): g is string => typeof g === "string" && g in TOOL_GROUPS);
     if (!known.length) return { success: false, output: "", error: `enable_tools: name one or more of: ${Object.keys(TOOL_GROUPS).join(", ")}.` };
-    for (const group of known) this.enabledToolGroups.add(group);
-    return { success: true, output: `Enabled ${known.join(", ")}: ${known.flatMap((g) => TOOL_GROUPS[g].tools).join(", ")} available from your next step.` };
+    const posture = this.getCapabilityPosture();
+    const enabledTools: string[] = [];
+    const unavailableNotes: string[] = [];
+    for (const group of known) {
+      let anyAvailable = false;
+      for (const toolName of TOOL_GROUPS[group].tools) {
+        const cap = this.capabilityRegistry.getByToolName(toolName);
+        if (!cap) continue;
+        const avail = evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST);
+        if (avail.available) {
+          anyAvailable = true;
+          enabledTools.push(toolName);
+        } else {
+          unavailableNotes.push(`${toolName} (${avail.reason || "unavailable"})`);
+        }
+      }
+      if (anyAvailable) this.enabledToolGroups.add(group);
+    }
+    if (!enabledTools.length) {
+      return {
+        success: false,
+        output: "",
+        error: `enable_tools: no tools in [${known.join(", ")}] are available under the current posture: ${unavailableNotes.join("; ")}.`,
+      };
+    }
+    const suffix = unavailableNotes.length ? ` Unavailable under current posture: ${unavailableNotes.join("; ")}.` : "";
+    return {
+      success: true,
+      output: `Enabled ${known.join(", ")}: ${enabledTools.join(", ")} available from your next step.${suffix}`,
+    };
   });
 
   this.spine.registerHandler("read_archive", async (args: any) => {

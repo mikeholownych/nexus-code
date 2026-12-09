@@ -39,7 +39,7 @@ test("completed operations provide scoped provenance and classify only captured 
   unit.status = "COMPLETE";
   unit.result = { summary: "The candidate is complete and all tests pass.", completedAt: now, resourceId: "fixture", outcome: "VERIFIED" };
   op.status = "COMPLETE";
-  op.git = { isolate: true, repoRoot: workspace, baseRef: "HEAD", baseCommit: commit, integrationBranch: "fixture", integrationWorktree, baseDir: root, units: {}, integrationVerifiers: ["npm test"] };
+  op.git = { isolate: true, qualityGateRequired: true, repoRoot: workspace, baseRef: "HEAD", baseCommit: commit, integrationBranch: "fixture", integrationWorktree, baseDir: root, units: {}, integrationVerifiers: ["npm test"] };
   op.integrations = [{ unitId: "test", branch: "fixture", commit, integratedCommit: commit, mergedAt: now, files: [], outcome: "VERIFIED", summary: "passed", verification: "PASSED", mergedChecks: [check as any], verificationBinding: { commit, worktree: integrationWorktree, runs: [run] } }];
   const dir = path.join(root, "tasks");
   fs.mkdirSync(dir, { mode: 0o700 });

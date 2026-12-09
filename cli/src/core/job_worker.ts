@@ -85,7 +85,7 @@ function createOperation(job: JobRecord, spec: OperationSpec, config: HarnessCon
   // The base is the commit that was HEAD at submit; the operation id is new, so these worktrees did not exist before.
   const plan = planOperationGit(config.workspace, state.id, job.baseCommit);
   const git = newOperationGitState(plan);
-  ensureIntegrationWorktree(plan, git);
+  git.verificationChecks = spec.verificationChecks;
   state.git = git;
   state.origin = { kind: "job", jobId: job.id, ...(job.origin.kind === "schedule" ? { scheduleId: job.origin.scheduleId } : {}), unattended: true };
   return state;
@@ -163,12 +163,20 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
         ...(operatorResumingBlockedJob ? { resumeAfterDecision: true } : {}),
         // Automatic crash recovery must not clear a stale-driver pause (#807). Only a worker started after the
         // operator queued a previously BLOCKED job receives resumeAfterDecision above.
-        ...(existing ? { prepare: (fresh: DurableOperationState) => {
-          if (fresh.status === "PAUSED" && fresh.pauseReason?.startsWith(STALE_PAUSE_PREFIX)) return;
-          if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
-          else if (fresh.status === "PAUSED") fresh.status = fresh.wait ? "WAITING" : "RUNNING";
-          fresh.policy.maxWaitMs = Math.max(1, Math.min(fresh.policy.maxWaitMs, remainingMs));
-        } } : {}),
+        prepare: (fresh: DurableOperationState) => {
+          if (existing && fresh.status === "PAUSED" && fresh.pauseReason?.startsWith(STALE_PAUSE_PREFIX)) return;
+          // Operation admission is durably written by driveOperation before this callback runs. Reconcile Git setup
+          // from the persisted operation plan so a restart reuses the same worktree and effective policy.
+          if (fresh.git?.isolate) {
+            const plan = planOperationGit(config.workspace, fresh.id, fresh.git.baseCommit);
+            ensureIntegrationWorktree(plan, fresh.git, { hasHistory: (fresh.integrations?.length ?? 0) > 0 });
+          }
+          if (existing) {
+            if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
+            else if (fresh.status === "PAUSED") fresh.status = fresh.wait ? "WAITING" : "RUNNING";
+            fresh.policy.maxWaitMs = Math.max(1, Math.min(fresh.policy.maxWaitMs, remainingMs));
+          }
+        },
         workspace: config.workspace,
         executor: new AgentWorkUnitExecutor({
           baseConfig: config,
