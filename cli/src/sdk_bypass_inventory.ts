@@ -187,8 +187,14 @@ function isNexusInvocation(words: string[]): boolean {
     }
     if (words[packageIndex] === "nexus") return true;
   }
-  if (executable === "npm" && ["exec", "x"].includes(words[index + 1] ?? "")) {
-    let packageIndex = index + 2;
+  if (executable === "npm") {
+    let subcommandIndex = index + 1;
+    while (subcommandIndex < words.length && words[subcommandIndex].startsWith("-")) {
+      const option = words[subcommandIndex++];
+      if (["--prefix", "--userconfig", "--cache", "--loglevel", "--registry"].includes(option)) subcommandIndex++;
+    }
+    if (!["exec", "x"].includes(words[subcommandIndex] ?? "")) return false;
+    let packageIndex = subcommandIndex + 1;
     while (packageIndex < words.length && words[packageIndex].startsWith("-")) {
       if (words[packageIndex] === "--") { packageIndex++; break; }
       const option = words[packageIndex++];

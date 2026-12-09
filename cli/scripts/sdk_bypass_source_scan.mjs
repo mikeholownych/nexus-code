@@ -13,6 +13,11 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   const namespaceImports = new Set();
   const createRequireBindings = new Set();
   for (const statement of file.program.body) {
+    if (statement.type === "TSImportEqualsDeclaration" && statement.moduleReference?.type === "TSExternalModuleReference") {
+      const expression = statement.moduleReference.expression;
+      if (expression?.type === "StringLiteral") namespaceImports.add(statement.id.name);
+      continue;
+    }
     if (statement.type !== "ImportDeclaration" || statement.importKind === "type") continue;
     for (const element of statement.specifiers) {
       if (element.type === "ImportNamespaceSpecifier") {
@@ -43,8 +48,12 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   const unwrap = (node) => node?.type === "AwaitExpression" ? node.argument : node;
   const isDynamicImport = (node) => node?.type === "ImportExpression"
     || (node?.type === "CallExpression" && node.callee?.type === "Import");
-  const isRequireCall = (node) => node?.type === "CallExpression" && node.callee?.type === "Identifier"
-    && requireBindings.has(node.callee.name);
+  const isRequireCall = (node) => node?.type === "CallExpression" && (
+    node.callee?.type === "Identifier" && requireBindings.has(node.callee.name)
+    || node.callee?.type === "MemberExpression" && node.callee.object?.type === "Identifier"
+      && node.callee.object.name === "module" && (node.callee.computed
+        ? node.callee.property?.value === "require" : node.callee.property?.name === "require")
+  );
   const moduleSpecifier = (node) => {
     const expression = unwrap(node);
     if (expression?.type === "ImportExpression") return expression.source?.value;
@@ -130,6 +139,27 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
     }
     if (!changed) break;
   }
+  const resolveDynamicThenCallbacks = (node) => {
+    if (node.type === "CallExpression" && node.callee?.type === "MemberExpression"
+      && propertyName(node.callee) === "then") {
+      const source = node.callee.object;
+      const isDynamicPromise = isDynamicImport(unwrap(source))
+        || source?.type === "Identifier" && dynamicPromiseBindings.has(source.name);
+      const callback = node.arguments?.[0];
+      const parameter = callback?.type === "ArrowFunctionExpression" || callback?.type === "FunctionExpression"
+        ? callback.params?.[0] : undefined;
+      if (isDynamicPromise && parameter) {
+        if (parameter.type === "Identifier") moduleBindings.add(parameter.name);
+        else bindPattern(parameter, undefined);
+      }
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const child of value) if (child && typeof child.type === "string") resolveDynamicThenCallbacks(child);
+      } else if (value && typeof value.type === "string") resolveDynamicThenCallbacks(value);
+    }
+  };
+  resolveDynamicThenCallbacks(file.program);
   const resolveCandidate = (expression) => expression?.type === "Identifier"
     ? candidateBindings.get(expression.name)
     : memberCandidate(expression);
