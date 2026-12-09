@@ -246,10 +246,16 @@ test("initialize, receipt and cancel write their commands; an aborted signal can
   await fake.say({ type: "initialized", id: "lib-1", protocol: 1, capabilities: [], experimental: [] });
   assert.equal((await init).protocol, 1);
 
+  const rangedInit = (client.initialize as any)({ name: "embedder", version: "0.1" }, { protocol_min: 1, protocol_max: 1 });
+  await tick();
+  assert.deepEqual(fake.commands().at(-1), { v: 1, type: "initialize", id: "lib-2", client: { name: "embedder", version: "0.1" }, protocol_min: 1, protocol_max: 1 });
+  await fake.say({ type: "initialized", id: "lib-2", protocol: 1, capabilities: [], experimental: [] });
+  assert.equal((await rangedInit).protocol, 1);
+
   const receipt = client.receipt();
   await tick();
-  assert.deepEqual(fake.commands().at(-1), { v: 1, type: "receipt", id: "lib-2" });
-  await fake.say({ type: "receipt", id: "lib-2", sections: [] });
+  assert.deepEqual(fake.commands().at(-1), { v: 1, type: "receipt", id: "lib-3" });
+  await fake.say({ type: "receipt", id: "lib-3", sections: [] });
   assert.deepEqual((await receipt).sections, []);
 
   const abort = new AbortController();
@@ -258,8 +264,8 @@ test("initialize, receipt and cancel write their commands; an aborted signal can
   abort.abort();
   await tick();
   assert.deepEqual(fake.commands().at(-1), { v: 1, type: "cancel" });
-  await fake.say(turnResult("lib-3", "INTERRUPTED"));
-  assert.equal((await turn).turn_id, "lib-3");
+  await fake.say(turnResult("lib-4", "INTERRUPTED"));
+  assert.equal((await turn).turn_id, "lib-4");
 
   const already = AbortSignal.abort();
   await assert.rejects(client.prompt("never sent", { signal: already }), isClientError("ABORTED"));
@@ -337,14 +343,61 @@ test("spawnSidecar rejects, with the stderr tail, when the child exits before he
   const missing = await spawnSidecar({ workspace: "/nonexistent", node: "/nonexistent/node" }).catch((error) => error);
   assert.ok(isClientError("SPAWN_FAILED")(missing), String(missing));
 
-  const silent = makeRepo({ "silent.mjs": "setInterval(() => {}, 1000);\n" });
+  const silent = makeRepo({ "silent.mjs": "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);\n" });
   try {
+    const pidFile = `${silent}/pid.txt`;
+    fs.writeFileSync(
+      `${silent}/silent-pid.mjs`,
+      `import fs from "node:fs";\nprocess.on("SIGTERM", () => {});\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`,
+    );
     const started = Date.now();
-    const timedOut = await spawnSidecar({ workspace: silent, sidecarScript: `${silent}/silent.mjs`, readyTimeoutMs: 500 }).catch((error) => error);
+    const timedOut = await spawnSidecar({ workspace: silent, sidecarScript: `${silent}/silent-pid.mjs`, readyTimeoutMs: 400 }).catch((error) => error);
     assert.ok(isClientError("TIMEOUT")(timedOut), String(timedOut));
     assert.ok(Date.now() - started < 60_000);
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.equal(processGone(pid), true, "TIMEOUT wait ensures SIGKILL completes before rejection");
   } finally {
     fs.rmSync(silent, { recursive: true, force: true });
+  }
+});
+
+test("spawnSidecar aborts cleanly before spawn or while waiting for hello", { timeout: 120_000 }, async () => {
+  const alreadyAborted = await spawnSidecar({
+    workspace: "/nonexistent",
+    sidecarScript: "/nonexistent/sidecar.js",
+    signal: AbortSignal.abort(),
+  }).catch((error) => error);
+  assert.ok(isClientError("ABORTED")(alreadyAborted), String(alreadyAborted));
+
+  const repo = makeRepo({
+    "hold-hello.mjs": [
+      'import fs from "node:fs";',
+      "const pidFile = process.argv[process.argv.length - 1];",
+      "fs.writeFileSync(pidFile, String(process.pid));",
+      "setInterval(() => {}, 1000);",
+    ].join("\n"),
+  });
+  const pidFile = `${repo}/child.pid`;
+  try {
+    const abort = new AbortController();
+    const started = Date.now();
+    const pending = spawnSidecar({
+      workspace: repo,
+      sidecarScript: `${repo}/hold-hello.mjs`,
+      extraArgs: [pidFile],
+      readyTimeoutMs: 30_000,
+      signal: abort.signal,
+    }).catch((error) => error);
+    await waitUntil(() => fs.existsSync(pidFile), 10_000);
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    assert.equal(processGone(pid), false);
+    abort.abort();
+    const err = await pending;
+    assert.ok(isClientError("ABORTED")(err), String(err));
+    assert.ok(Date.now() - started < 5_000, `aborted hello wait took too long: ${Date.now() - started}ms`);
+    assert.equal(processGone(pid), true, "aborted child is already gone before rejection settles");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });
 
