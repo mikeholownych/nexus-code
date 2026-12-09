@@ -96,6 +96,42 @@ test("runTask is single-flight and cancel resolves with the sidecar interrupted 
   await f.client.close();
 });
 
+test("runTask and streamTurns reject each other with BUSY while one turn is active", async (t) => {
+  const cases = [
+    { name: "runTask then streamTurns", first: "runTask", second: "streamTurns" },
+    { name: "streamTurns then runTask", first: "streamTurns", second: "runTask" },
+    { name: "streamTurns then streamTurns", first: "streamTurns", second: "streamTurns" },
+  ] as const;
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      const f = fixture();
+      await f.client.connect();
+      const firstIterator = scenario.first === "streamTurns"
+        ? f.client.streamTurns("first")[Symbol.asyncIterator]()
+        : undefined;
+      const firstTask = scenario.first === "runTask" ? f.client.runTask("first") : undefined;
+      const firstRead = firstIterator?.next();
+      await tick();
+      const prompt = f.commands().find((command) => command.type === "prompt.submit");
+      assert.ok(prompt);
+
+      const second = scenario.second === "runTask"
+        ? f.client.runTask("second")
+        : f.client.streamTurns("second")[Symbol.asyncIterator]().next();
+      await assert.rejects(second, (error: unknown) => error instanceof NexusClientError && error.code === "BUSY");
+      assert.equal(f.commands().filter((command) => command.type === "prompt.submit").length, 1);
+
+      await f.say(resultEvent(prompt.id));
+      if (firstTask) await firstTask;
+      if (firstRead) {
+        assert.equal((await firstRead).value?.type, "turn.result");
+        assert.equal((await firstIterator?.next()).done, true);
+      }
+      await f.client.close();
+    });
+  }
+});
+
 test("an already-aborted turn rejects before writing a prompt", async () => {
   const f = fixture();
   await f.client.connect();
@@ -232,4 +268,19 @@ test("runTask propagates a sidecar exit as CHILD_EXITED", async () => {
   await tick();
   await f.exit();
   await rejected;
+});
+
+test("streamTurns propagates sidecar failure, removes its listener, and releases the turn slot", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const pending = iterator.next();
+  const rejected = assert.rejects(pending, (error: unknown) => error instanceof NexusClientError && error.code === "CHILD_EXITED");
+  await tick();
+  await f.exit();
+  await rejected;
+  assert.equal((f.sidecar as unknown as { emitter: EventEmitter }).emitter.listenerCount("event"), 0);
+  await tick();
+  await assert.rejects(f.client.runTask("after exit"),
+    (error: unknown) => error instanceof NexusClientError && error.code === "CHILD_EXITED");
 });
