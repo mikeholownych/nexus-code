@@ -38,7 +38,7 @@ The SDK is the v1.4.0 realization of PF-4 ("library entry point", landed in v1.3
 
 - The **embedder** (the program using the SDK) runs as the same OS user as Nexus. It is trusted to the extent that it can already run commands as that user. The SDK does not defend against a malicious embedder process; `docs/ACP.md` states the same limit. Where an embedder is not trusted to that degree, run Nexus as a separate user or verify in CI.
 - What the SDK **does** guarantee: nothing sent through it can widen authority. No allow-always, no auto mode, no raw protocol send, no way to turn a refusal into an approval, no way to raise or change a verdict, and no way to skip start-up checks (the sidecar enforces them; `ApplicationCore` is not exported).
-- What the embedder **can** do outside those guarantees, because it controls the child process: choose `node`, `sidecarScript`, `env`, and (in the low-level client) `extraArgs`, which could include `-y`. These are the embedder's own authority and must be documented as such. See Q4.
+- What the embedder **can** do outside those guarantees, because it controls the child process: choose `node`, `sidecarScript`, `env`, `extraArgs` (which could include `-y`), `authoritativeVerifier`, and sandbox selection including `none`. These are the embedder's own authority (Q4, decided 2026-12-09).
 - The SDK cannot tell whether a **human** answered an approval. `onApproval` is a function; it could return `"approve"` unconditionally. The contract is: the embedder supplies a human's yes or no for **one** action that Nexus already decided needs a person. Whether that is enforceable or only documented is Q5.
 
 ### 1.2 Terms [NEW]
@@ -193,7 +193,7 @@ A convenience wrapper that manages session lifecycle across turns. [FIX] The ori
 - `TaskResult` carries the sidecar's own `execution` and `outcome` values, copied from `turn.result.turn` (see §6). The SDK never computes them.
 - `TurnEvent` is the sidecar event union narrowed to turn-relevant events (`turn.result`, `tool.detail`, `approval.request`, `checkpoint.choice.request`, `error`).
 - Structured output: `runTask(prompt, { outputSchema })` asks the model for JSON matching a schema (mirrors Codex `outputSchema`). See Q3: this needs a sidecar protocol addition.
-- Working directory, endpoint, model, mode (`review`/`read-only`), sandbox, deliverable files, env — forwarded to `spawnSidecar`. [FIX] The original also listed "extra args"; whether to forward them is Q4.
+- Working directory, endpoint, model, mode (`review`/`read-only`), sandbox (`bwrap`/`docker`/`none`), deliverable files, env, `node`, `sidecarScript`, `authoritativeVerifier`, and `extraArgs` — forwarded to `spawnSidecar`. Q4 options select/configure the child process and are the embedder's authority; they do not grant approval or change Nexus policy. `sandbox: "none"` explicitly requests no enforcing sandbox and must not be described as sandboxed.
 
 **`streamTurns` semantics [NEW].** Yields events for exactly one turn, in the order the sidecar sent them; the last element is `turn.result`, then the iterator ends. Leaving the loop early (`break`, `return()`, a thrown error in the loop body) cancels the turn. A sidecar failure throws from the iterator. Approval requests are answered **only** through `onApproval`; the copy that appears in the stream is informational and answering it from the loop has no effect. If nobody consumes the stream, the turn is not allowed to wait forever on an approval (see timeout, Q5, and buffering, Q10).
 
@@ -227,18 +227,18 @@ export interface NexusClientOptions {
   endpoint?: string;            // inference base URL
   model?: string;
   mode?: "review" | "read-only"; // "auto" not offered to SDK embedders
-  sandbox?: "bwrap" | "docker" | "none";   // Q4: should "none" be reachable from the SDK?
-  authoritativeVerifier?: string;          // Q4: exists on SpawnSidecarOptions; without it verdicts can't be VERIFIED
+  sandbox?: "bwrap" | "docker" | "none";   // Q4: embedder selects sandbox posture
+  authoritativeVerifier?: string;          // embedder selects verifier configuration
   deliverableFiles?: readonly string[];
   env?: NodeJS.ProcessEnv;      // child env; SDK does not read HOME itself
   node?: string;                // node binary for the sidecar (embedder's own authority)
   sidecarScript?: string;       // sidecar script (embedder's own authority)
+  extraArgs?: readonly string[]; // embedder's process authority; may include permissive sidecar flags
   signal?: AbortSignal;         // closes the client
   readyTimeoutMs?: number;      // default 30s
   experimental?: boolean;       // unlocks experimental methods
 }
 // [FIX] outputSchema removed from NexusClientOptions: it is per turn (PromptOptions), not per client.
-// [FIX] extraArgs omitted on purpose (Q4).
 
 export interface TurnEvent {
   type: "turn.result" | "tool.detail" | "approval.request" |
@@ -308,7 +308,7 @@ export type NexusClientErrorCode =
 | `NOT_FOUND`, `BAD_REQUEST` | passed through from the sidecar | yes |
 > [DEC] Q3 (2026-12-09): v1.4.0 accepts string prompts only. `outputSchema`, `local_image`, and `TextBlock[]` are deferred to SDK-1a in v1.4.x.
 
-> OPEN QUESTION (Q4): which process-level options may an SDK embedder set? `sandbox: "none"` turns the sandbox off; `extraArgs` can pass `-y`; `node` and `sidecarScript` can point at a different program; `authoritativeVerifier` decides whether a verdict can ever be `VERIFIED`. The existing `SpawnSidecarOptions` documents `extraArgs` as "the embedder's own authority". Draft: `extraArgs` not forwarded; `sandbox: "none"`, `node`, `sidecarScript` and `authoritativeVerifier` shown above but unconfirmed. Do you want `sandbox: "none"` reachable at all, and should a `none` sandbox be recorded on the receipt?
+> Q4 — **DECIDED 2026-12-09: expose the complete process option set.** `sandbox: "none"`, `extraArgs`, `authoritativeVerifier`, `node`, and `sidecarScript` are forwarded to `spawnSidecar`; so are the already specified `env` and enforcing sandbox choices `bwrap`/`docker`. These values select/configure a child process and are the embedder's own authority. Nexus still controls approval, policy, and verification behavior in the selected sidecar; this decision does not give the embedder a protocol path to approve a Nexus refusal. `sandbox: "none"` means no enforcing sandbox was requested. Receipt recording is unchanged and follows the receipt provenance rules elsewhere in this spec.
 > [DEC] Q5 (2026-12-09): there is no SDK-side approval timer; an embedder `AbortSignal` is the timeout mechanism and abort denies/cancels. Any embedder or human provenance is untrusted metadata, never authority.
 > [DEC] Q10 (2026-12-09): `streamTurns` has a bounded buffer; overflow cancels the turn and throws.
 
@@ -614,7 +614,7 @@ Questions raised by the review. **Effect of Mike's clarification** ("prepare for
 - Q1 — `TaskResult` outcome model: real `execution` + `outcome`, or a flattened enum; is `REGRESSION_FREE` success? (§5.3)
 - Q2 — session id vs operation id; `resumeSession` signature. (§5.3)
 - Q3 — `outputSchema` and images need sidecar protocol additions; accept in 1.4.0 or defer; `string` only or also `TextBlock[]`; what happens when model output does not match the schema.
-- Q4 — Which options may the SDK expose: `sandbox: "none"`, `extraArgs`, `authoritativeVerifier`, `node`, `sidecarScript`? More pressing with third-party integrators. (§6)
+- Q4 — **Decided 2026-12-09:** expose and forward `sandbox: "none"`, `extraArgs`, `authoritativeVerifier`, `node`, and `sidecarScript`, alongside `env` and `bwrap`/`docker`; these are embedder-controlled child-process options. (§6)
 - Q5 — Approval timeout, and whether approval provenance (integrator vs human) is recorded in the receipt or only documented. Related to F-18.
 - Q7 — *Shifted [DEC].* Now two names: the protocol's name/version identity, and the client package names (TypeScript, Rust). Which is `@nexus-code-ai/nexus-sdk`? Layout (`cli/` vs nested `sdk/`). (§7)
 - Q10 — `streamTurns` buffering limit and what happens when it is exceeded (proposed: cancel the turn, fail closed).

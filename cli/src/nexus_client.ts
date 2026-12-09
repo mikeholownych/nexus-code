@@ -36,8 +36,8 @@ export class NexusClientError extends Error {
 }
 
 /**
- * Public SDK client options (non-Q4 surface only; `sandbox`, `env`, `extraArgs`, `node`,
- * `sidecarScript`, and `authoritativeVerifier` remain excluded pending Q4 decision).
+ * Public SDK client options. Process selection options are embedder authority (Q4),
+ * while protocol and Nexus gates remain enforced by the selected sidecar.
  */
 export interface NexusClientOptions {
   workspace: string;
@@ -45,7 +45,13 @@ export interface NexusClientOptions {
   model?: string;
   /** "auto" is never offered. The sidecar defaults to "review". */
   mode?: "review" | "read-only";
+  sandbox?: "bwrap" | "docker" | "none";
+  authoritativeVerifier?: string;
   deliverableFiles?: readonly string[];
+  env?: NodeJS.ProcessEnv;
+  node?: string;
+  sidecarScript?: string;
+  extraArgs?: readonly string[];
   signal?: AbortSignal;
   readyTimeoutMs?: number;
 }
@@ -248,20 +254,27 @@ export class NexusClient implements AsyncDisposable {
 
   private validateOptions(): SpawnSidecarOptions {
     const raw = this.options as NexusClientOptions & Record<string, unknown>;
-    for (const forbidden of ["extraArgs", "node", "sidecarScript", "authoritativeVerifier", "sandbox", "env"] as const) {
-      if (raw[forbidden] !== undefined) {
-        throw new NexusClientError("SPAWN_FAILED", `option ${forbidden} is not permitted on NexusClient`);
-      }
-    }
     if (raw.mode !== undefined && raw.mode !== "review" && raw.mode !== "read-only") {
       throw new NexusClientError("SPAWN_FAILED", "mode must be review or read-only");
+    }
+    if (raw.sandbox !== undefined && raw.sandbox !== "bwrap" && raw.sandbox !== "docker" && raw.sandbox !== "none") {
+      throw new NexusClientError("SPAWN_FAILED", "sandbox must be bwrap, docker, or none");
+    }
+    if (raw.extraArgs !== undefined && (!Array.isArray(raw.extraArgs) || raw.extraArgs.some((arg) => typeof arg !== "string"))) {
+      throw new NexusClientError("SPAWN_FAILED", "extraArgs must be an array of strings");
     }
     return {
       workspace: raw.workspace,
       endpoint: raw.endpoint,
       model: raw.model,
       mode: raw.mode,
+      sandbox: raw.sandbox,
+      authoritativeVerifier: raw.authoritativeVerifier,
       deliverableFiles: raw.deliverableFiles,
+      env: raw.env,
+      node: raw.node,
+      sidecarScript: raw.sidecarScript,
+      extraArgs: raw.extraArgs,
       readyTimeoutMs: raw.readyTimeoutMs,
     };
   }

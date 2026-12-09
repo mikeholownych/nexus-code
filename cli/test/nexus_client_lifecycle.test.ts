@@ -195,18 +195,12 @@ test("connect negotiates protocol 1..1, forwards allowlisted options, exposes he
   assert.equal(scripted.fake.commands().filter((c) => c.type === "shutdown").length, 1);
 });
 
-test("disallowed and pending-Q4 options are refused SPAWN_FAILED before spawn", async () => {
+test("invalid mode, sandbox, and extraArgs values are refused before spawn", async () => {
   let calls = 0;
   const badConfigs: Array<Record<string, unknown>> = [
-    { workspace: "/w", extraArgs: ["-y"] },
-    { workspace: "/w", node: "/usr/bin/node" },
-    { workspace: "/w", sidecarScript: "/tmp/evil.mjs" },
-    { workspace: "/w", authoritativeVerifier: "true" },
-    { workspace: "/w", sandbox: "none" },
-    { workspace: "/w", sandbox: "bwrap" },
-    { workspace: "/w", sandbox: "docker" },
-    { workspace: "/w", env: { HOME: "/tmp/other" } },
     { workspace: "/w", mode: "auto" },
+    { workspace: "/w", sandbox: "automatic" },
+    { workspace: "/w", extraArgs: [1] },
   ];
   for (const config of badConfigs) {
     const client = createNexusClientWithSpawner(config as any, async () => {
@@ -457,7 +451,7 @@ test("production new NexusClient without test seam spawns real sidecar, negotiat
   const oldXdgConfig = process.env.XDG_CONFIG_HOME;
   let pid: number | undefined;
   try {
-    // Isolate HOME for child inheritance without using removed Q4 `env` option.
+    // Isolate HOME for child inheritance without changing the explicit child env option.
     process.env.HOME = home;
     process.env.XDG_CONFIG_HOME = `${home}/.config`;
     const client = new NexusClient({ workspace: repo, mode: "read-only", readyTimeoutMs: 60_000 });
@@ -477,4 +471,45 @@ test("production new NexusClient without test seam spawns real sidecar, negotiat
     fs.rmSync(repo, { recursive: true, force: true });
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+
+test("NexusClient forwards the complete Q4 process option set to spawnSidecar", async () => {
+  const scripted = scriptedSpawn(async (id, fake) => {
+    await fake.say({ type: "initialized", id, protocol: 1, capabilities: [], experimental: [] });
+  });
+  const options = {
+    workspace: "/workspace",
+    endpoint: "https://inference.example/v1",
+    model: "model-x",
+    mode: "read-only",
+    sandbox: "none",
+    authoritativeVerifier: "/tools/verifier",
+    deliverableFiles: ["out.txt"],
+    env: { NEXUS_CHILD_SETTING: "set" },
+    node: "/opt/node",
+    sidecarScript: "/opt/sidecar.mjs",
+    extraArgs: ["--allow-experimental-option"],
+  } as unknown as ConstructorParameters<typeof NexusClient>[0];
+  const client = createNexusClientWithSpawner(options, async (spawnOptions) => {
+    assert.deepEqual(spawnOptions, {
+      ...options,
+      readyTimeoutMs: undefined,
+      signal: spawnOptions.signal,
+    });
+    return scripted.spawner(spawnOptions);
+  });
+  await client.connect();
+  await client.close();
+});
+
+test("NexusClient rejects malformed sandbox selection before spawning", async () => {
+  let spawnCalls = 0;
+  const options = { workspace: "/workspace", sandbox: "automatic" } as unknown as ConstructorParameters<typeof NexusClient>[0];
+  const client = createNexusClientWithSpawner(options, async () => {
+    spawnCalls += 1;
+    throw new Error("must not spawn");
+  });
+  await assert.rejects(client.connect(), (error: unknown) => error instanceof NexusClientError && error.code === "SPAWN_FAILED");
+  assert.equal(spawnCalls, 0);
 });
