@@ -2265,6 +2265,10 @@
                 }
               ]
             },
+            "receipt_id": {
+              "description": "Present only for a PASSED turn bound to its non-invalidated validation receipt.",
+              "type": "string"
+            },
             "saved": {
               "type": "boolean"
             },
@@ -2276,6 +2280,10 @@
             },
             "type": {
               "const": "turn.result"
+            },
+            "usage": {
+              "description": "Provider-reported usage for this turn's request window; omitted when incomplete.",
+              "$ref": "#/$defs/TurnUsage"
             },
             "v": {
               "const": 1
@@ -2956,6 +2964,22 @@
         "unverifiedChangesPending",
         "verification"
       ]
+    },
+    "TurnUsage": {
+      "description": "Provider-reported usage for requests recorded during one sidecar turn.",
+      "type": "object",
+      "properties": {
+        "costUsd": {
+          "description": "Present only when every provider receipt in the turn window reported a cost.",
+          "type": "number"
+        },
+        "inputTokens": {
+          "type": "number"
+        },
+        "outputTokens": {
+          "type": "number"
+        }
+      }
     },
     "TypecheckEvidence": {
       "type": "object",
