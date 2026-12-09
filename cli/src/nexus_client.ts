@@ -40,20 +40,17 @@ export interface NexusClientOptions {
   model?: string;
   /** "auto" is not offered. The sidecar's own default is "review". */
   mode?: "review" | "read-only";
-  authoritativeVerifier?: string;
   deliverableFiles?: readonly string[];
-  sandbox?: string;
+  /** "bwrap" or "docker" only. "none" stays closed until Q4. */
+  sandbox?: "bwrap" | "docker";
   env?: NodeJS.ProcessEnv;
-  node?: string;
-  sidecarScript?: string;
-  extraArgs?: readonly string[];
   /** How long connect waits for `hello` (default: the sidecar client's own 30 s). */
   readyTimeoutMs?: number;
   /** Test seam. Production connect uses spawnSidecar. */
   spawn?: (options: SpawnSidecarOptions) => Promise<SidecarClient>;
 }
 
-type Phase = "idle" | "connected" | "closed" | "exited";
+type Phase = "idle" | "connecting" | "connected" | "closed" | "exited";
 
 export class NexusClient {
   private phase: Phase = "idle";
@@ -68,31 +65,49 @@ export class NexusClient {
       throw new NexusClientError("CHILD_EXITED", "the sidecar exited; this client does not start another");
     }
     if (this.phase === "closed") throw new NexusClientError("CLOSED", "the client is closed");
-    if (this.phase === "connected") throw new NexusClientError("BUSY", "the client is already connected");
+    if (this.phase === "connecting" || this.phase === "connected") {
+      throw new NexusClientError("BUSY", "the client is already connected");
+    }
+    this.phase = "connecting";
     const spawn = this.options.spawn ?? spawnSidecar;
     let sidecar: SidecarClient;
     try {
       sidecar = await spawn(this.spawnOptions());
     } catch (error) {
+      if (this.phase === "connecting") this.phase = "idle";
       throw this.fromSpawn(error);
+    }
+    if (this.phase !== "connecting") {
+      this.sidecar = sidecar;
+      await this.shutdown();
+      throw new NexusClientError(this.phase === "exited" ? "CHILD_EXITED" : "CLOSED", "the client closed before the sidecar finished starting");
     }
     this.sidecar = sidecar;
     sidecar.on("exit", () => {
-      if (this.phase === "connected") this.phase = "exited";
+      if (this.phase === "connecting" || this.phase === "connected") this.phase = "exited";
     });
     try {
       const initialized = await sidecar.initialize(
         { name: "nexus-sdk", version: "1" },
         { protocol_min: NEXUS_PROTOCOL_MIN, protocol_max: NEXUS_PROTOCOL_MAX },
       );
+      if (this.phase !== "connecting") {
+        const code = this.phase === "exited" ? "CHILD_EXITED" : "CLOSED";
+        await this.shutdown();
+        throw new NexusClientError(code, "the client closed before initialization finished");
+      }
       if (initialized.protocol < NEXUS_PROTOCOL_MIN || initialized.protocol > NEXUS_PROTOCOL_MAX) {
         await this.shutdown();
         throw new NexusClientError("PROTOCOL_ERROR", `the sidecar negotiated protocol ${initialized.protocol}, which this client does not speak`);
       }
-      if (this.phase === "idle") this.phase = "connected";
+      this.phase = "connected";
     } catch (error) {
       if (error instanceof NexusClientError) throw error;
+      // The exit listener can move the phase during `initialize`; read it before shutdown overwrites it.
+      const phase = this.phase as Phase;
       await this.shutdown();
+      if (phase === "exited") throw new NexusClientError("CHILD_EXITED", "the sidecar stopped while initializing");
+      if (phase === "closed") throw new NexusClientError("CLOSED", "the client closed while initializing");
       throw this.fromNegotiation(error);
     }
   }
@@ -100,6 +115,10 @@ export class NexusClient {
   /** Shuts the sidecar down. Safe to call more than once, and before connect. */
   async close(): Promise<void> {
     if (this.phase === "idle") {
+      this.phase = "closed";
+      return;
+    }
+    if (this.phase === "connecting" && !this.sidecar) {
       this.phase = "closed";
       return;
     }
@@ -111,8 +130,33 @@ export class NexusClient {
   }
 
   private spawnOptions(): SpawnSidecarOptions {
-    const { spawn: _spawn, ...options } = this.options;
-    return options;
+    const options = this.options as NexusClientOptions & {
+      extraArgs?: readonly string[];
+      node?: string;
+      sidecarScript?: string;
+      authoritativeVerifier?: string;
+      sandbox?: string;
+      mode?: string;
+    };
+    if (options.extraArgs !== undefined || options.node !== undefined || options.sidecarScript !== undefined || options.authoritativeVerifier !== undefined) {
+      throw new NexusClientError("SPAWN_FAILED", "extraArgs, node, sidecarScript, and authoritativeVerifier are not SDK options");
+    }
+    if (options.mode !== undefined && options.mode !== "review" && options.mode !== "read-only") {
+      throw new NexusClientError("SPAWN_FAILED", "mode must be review or read-only");
+    }
+    if (options.sandbox !== undefined && options.sandbox !== "bwrap" && options.sandbox !== "docker") {
+      throw new NexusClientError("SPAWN_FAILED", "sandbox must be bwrap or docker");
+    }
+    return {
+      workspace: options.workspace,
+      endpoint: options.endpoint,
+      model: options.model,
+      mode: options.mode,
+      deliverableFiles: options.deliverableFiles,
+      sandbox: options.sandbox,
+      env: options.env,
+      readyTimeoutMs: options.readyTimeoutMs,
+    };
   }
 
   private async shutdown(): Promise<void> {
