@@ -551,7 +551,7 @@ Rule: nothing placed in v1.4.0 may depend on an item placed in v1.4.x or later.
 
 #### 11.1.6 Security and quality controls added 2026-12-09
 
-The following controls are part of the v1.4.0 cut line. The network allowlist defaults to `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `index.crates.io`, `static.crates.io`, `proxy.golang.org`, `sum.golang.org`, `github.com`, and `raw.githubusercontent.com`. Operators may add private registry or mirror hosts. `--sandbox-network` is an explicit unrestricted-network escape hatch. Allowlisted registry hosts can still receive data through authenticated upload or publish operations; this residual risk must be documented.
+The following controls are part of the v1.4.0 cut line. The network allowlist defaults to `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `index.crates.io`, `static.crates.io`, `proxy.golang.org`, `sum.golang.org`, `github.com`, and `raw.githubusercontent.com`. Operators may add private registry or mirror hosts. No wildcard grant is enabled by default; if an operator explicitly configures one, it matches complete DNS labels only (for example, `*.example.org` matches `a.example.org`, not `example.org` or `badexample.org`) and is covered by positive and negative tests. `--sandbox-network` is an explicit unrestricted-network escape hatch. Allowlisted registry hosts can still receive data through authenticated upload or publish operations; this residual risk must be documented.
 
 | Control | Required validation evidence |
 |---|---|
@@ -562,7 +562,7 @@ The following controls are part of the v1.4.0 cut line. The network allowlist de
 | Ecosystems | Lockfile installs pass for npm, pnpm, yarn, pip, uv, poetry, cargo and go with defaults, behind a corporate upstream proxy, and against operator-configured private registries. |
 | Regression and performance | Real-project smoke suite, evaluator suites and T4 fault-injection matrix pass with sandbox default. Measure and publish per-command and per-install overhead. |
 | Platforms | Run the matrix on Ubuntu 22.04/24.04, Debian 12, Fedora 40 and macOS. macOS CI includes `cargo test` and the unit tier; this does not itself promote macOS to supported status (D-SDK-2). |
-| Seccomp, keychain and fuzzing | Test the bwrap seccomp deny-list; OS keychain key storage with `config.env` fallback; Rust `cargo-fuzz` targets and TypeScript `fast-check` properties for diffs/`patch_file`, safe paths, sidecar/ACP JSON-RPC, registry JSON, TOML policy and webhook payloads. |
+| Seccomp, keychain and fuzzing | Test the bwrap seccomp deny-list; macOS Keychain and Linux libsecret key storage with `config.env` fallback; Rust `cargo-fuzz` targets and TypeScript `fast-check` properties for diffs/`patch_file`, safe paths, sidecar/ACP JSON-RPC, registry JSON, TOML policy and webhook payloads. |
 | Static quality and review | CI rejects new TypeScript `any` and enforces a changed-line coverage floor. Security-sensitive path changes require a second review; a manually triggered CodeRabbit review satisfies this gate. |
 
 #### 11.1.4 Rules for v1.4.x releases (proposal)
