@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "note": "Checked-in inventory of Nexus's own surfaces and whether each reaches the core through the sidecar-protocol contract (the SDK) or bypasses it. Mirrors docs/v1.4.0/SDK.md §16.1 (Dec 8, 2026 read-only inventory of main). A surface that bypasses the contract reaches ApplicationCore in-process, or reads the CLI's JSON output, without the sidecar protocol. The checked-in list may shrink but must never grow unless the lead records an exception (SDK-11, NF-11).",
+  "boundary": [
+    "cli/src/core/app.ts",
+    "cli/src/sidecar.ts"
+  ],
+  "bypasses": [
+    {
+      "component": "Node REPL / `nexus run`",
+      "paths": ["cli/src/index.ts", "cli/src/repl.ts"],
+      "how_it_talks": "imports createAdmittedApplicationCore and builds ApplicationCore in-process",
+      "bypasses_contract": true,
+      "reason": "Reaches the core without the sidecar protocol; also forces auto mode via `nexus run -y`.",
+      "target": "Same behaviour through the contract (protocol), or a documented exception (Q25).",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "ACP server `nexus acp`",
+      "paths": ["cli/src/acp_stdio.ts"],
+      "how_it_talks": "builds `new SidecarServer({ app: new ApplicationCore(config) })` in the same process",
+      "bypasses_contract": "partly",
+      "reason": "Uses SidecarServer and protocol events, but the ApplicationCore is in-process, not a separate sidecar process.",
+      "target": "Speak the contract as a client of a sidecar process, or document in-process use of SidecarServer as the contract (Q25).",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "GitHub Action, run",
+      "paths": ["action/action.yml"],
+      "how_it_talks": "Runs `nexus run -y -w … --json` and reads the JSON result and exit code",
+      "bypasses_contract": true,
+      "reason": "CLI JSON output, not the SDK; `-y` forces auto mode.",
+      "target": "Use the SDK (Q26: Node-based action vs shell calling `nexus`).",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "GitHub Action, verify",
+      "paths": ["action/verify/action.yml"],
+      "how_it_talks": "Runs `nexus verify --worktree=… --base=… --head=… --json --receipt=…`",
+      "bypasses_contract": true,
+      "reason": "CLI JSON output, not the SDK.",
+      "target": "Verification exposed through the SDK/contract (F-16 gate-status query or `_nexus/verify`).",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "stream-json",
+      "paths": ["cli/src/stream_json.ts"],
+      "how_it_talks": "In-process `AgentObserver`; own NDJSON format with `schemaVersion`",
+      "bypasses_contract": true,
+      "reason": "A second event format beside the sidecar protocol.",
+      "target": "One event contract; stream-json becomes a projection of it, or is documented as separate (Q27).",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "Batch and team",
+      "paths": ["cli/src/batch.ts", "cli/src/team.ts", "cli/src/batch_plan_execution.ts"],
+      "how_it_talks": "Use `core/operation_runner*.js` and `AutonomousAgent` in-process",
+      "bypasses_contract": true,
+      "reason": "Durable operations driven in-process, not through the contract.",
+      "target": "Drive durable operations through the contract (Q24, Q25).",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "Background runner / jobs",
+      "paths": ["cli/src/background_cli.ts", "cli/src/core/job_runner.ts", "cli/src/core/job_worker.ts"],
+      "how_it_talks": "Runner starts a worker process; worker uses `AutonomousAgent` in-process",
+      "bypasses_contract": true,
+      "reason": "Worker is an in-process agent; unattended rules stay stricter.",
+      "target": "Worker drives turns through the contract (Q24, Q25); unattended rules stay stricter.",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "Schedules and triggers",
+      "paths": ["cli/src/schedule_cli.ts", "cli/src/triggers_cli.ts", "cli/src/core/scheduler.ts", "cli/src/core/trigger_firer.ts"],
+      "how_it_talks": "Edit/read schedule and trust files; runner fires jobs",
+      "bypasses_contract": "indirect",
+      "reason": "Reaches the core only through the runner; inherits whatever the runner does.",
+      "target": "Inherit whatever the runner does; no separate change expected.",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "MCP server `serve-mcp` (`nexus_verify`)",
+      "paths": ["cli/src/mcp.ts"],
+      "how_it_talks": "In-process `VerifyService`; starts MCP server child processes",
+      "bypasses_contract": true,
+      "reason": "Verification in-process, not through the contract.",
+      "target": "Verification exposed through the contract (same as F-16).",
+      "effort": "?",
+      "order": "?"
+    }
+  ],
+  "uses_contract": [
+    {
+      "component": "Rust TUI",
+      "paths": ["core/src/bin/nexus_tui/sidecar.rs", "core/src/bin/nexus_tui/protocol.rs"],
+      "how_it_talks": "Spawns the sidecar; speaks the sidecar protocol (Rust client)",
+      "bypasses_contract": false,
+      "reason": "A client of the SDK protocol (not the TypeScript SDK).",
+      "target": "Keep; add to parity test, no migration.",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "Unix-socket attach",
+      "paths": ["cli/src/session_socket.ts", "examples/attach/attach.mjs"],
+      "how_it_talks": "Attaches extra clients to a running sidecar; token; one controller, observers watch only",
+      "bypasses_contract": false,
+      "reason": "Uses the contract.",
+      "target": "Keep; a candidate for multi-client desktop/IDE use.",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "Embedding example",
+      "paths": ["examples/embed/embed.mjs"],
+      "how_it_talks": "Uses `spawnSidecar` from the library entry point",
+      "bypasses_contract": false,
+      "reason": "Reference for the others.",
+      "target": "Reference for the others.",
+      "effort": "-",
+      "order": "-"
+    }
+  ],
+  "undetermined": [
+    {
+      "component": "Audit export",
+      "paths": ["cli/src/audit_cli.ts"],
+      "how_it_talks": "Reads records from the stores; not traced further",
+      "bypasses_contract": "not determined",
+      "reason": "Not traced in the inventory.",
+      "target": "Decide whether receipts are read through the SDK.",
+      "effort": "?",
+      "order": "?"
+    }
+  ]
+}
