@@ -403,14 +403,18 @@ function hasAlwaysTrueInCode(raw: string): boolean {
 
 function collectSdkSourceFiles(cliSrcDir: string): string[] {
   const root = path.resolve(cliSrcDir);
-  const seeds = ["lib.ts"];
+  const seeds = ["lib.ts", "acp_stdio.ts"];
 
   const walkSeeds = (dir: string): void => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) walkSeeds(full);
-      else if (entry.isFile() && /^(?:lib|sdk|sidecar_client|nexus_client).*\.ts$/i.test(entry.name)) {
-        seeds.push(path.relative(root, full).split(path.sep).join("/"));
+      if (entry.isDirectory()) {
+        walkSeeds(full);
+      } else if (entry.isFile()) {
+        const rel = path.relative(root, full).split(path.sep).join("/");
+        if (/^(?:lib|sdk|sidecar_client|nexus_client|acp_stdio).*\.ts$/i.test(entry.name) || /^acp\/.*\.ts$/i.test(rel)) {
+          seeds.push(rel);
+        }
       }
     }
   };
@@ -457,7 +461,7 @@ describe("SDK-7 / E-3: Static and runtime SDK boundary checks", () => {
   test("SDK source files contain no always:true path and expose no raw-send or ApplicationCore escape", () => {
     const cliSrcDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src");
     const sdkFiles = collectSdkSourceFiles(cliSrcDir);
-    for (const expected of ["lib.ts", "sidecar_client.ts", "acp/jsonrpc.ts", "protocol.ts"]) {
+    for (const expected of ["lib.ts", "sidecar_client.ts", "acp_stdio.ts", "acp/jsonrpc.ts", "acp/mapping.ts", "acp/types.ts", "acp/validate.ts", "protocol.ts"]) {
       assert.ok(sdkFiles.includes(expected), `expected ${expected} in traversed SDK graph: ${JSON.stringify(sdkFiles)}`);
     }
     for (const rel of sdkFiles) {
@@ -465,15 +469,18 @@ describe("SDK-7 / E-3: Static and runtime SDK boundary checks", () => {
       assert.equal(hasAlwaysTrueInCode(raw), false, `${rel} must never construct always: true`);
     }
 
-    // Self-test: a new transitive module or sibling SDK file containing always: true is caught, while comments are ignored.
+    // Self-test: a new transitive module, ACP server module, or sibling SDK file containing always: true is caught, while comments are ignored.
     const synthDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-scan-"));
     try {
       fs.writeFileSync(path.join(synthDir, "lib.ts"), 'export * from "./new_sdk_helper.js";\n');
       fs.writeFileSync(path.join(synthDir, "new_sdk_helper.ts"), 'const cmd = { type: "approve", always: true };\nexport { cmd };\n');
+      fs.writeFileSync(path.join(synthDir, "acp_stdio.ts"), 'import "./acp_helper.js";\n');
+      fs.writeFileSync(path.join(synthDir, "acp_helper.ts"), 'const req = { type: "approve", always: true };\nexport { req };\n');
       fs.writeFileSync(path.join(synthDir, "sdk_comment.ts"), "// documented invariant: never always: true\nexport const ok = 1;\n");
       const synthFiles = collectSdkSourceFiles(synthDir);
-      assert.deepEqual(synthFiles, ["lib.ts", "new_sdk_helper.ts", "sdk_comment.ts"]);
+      assert.deepEqual(synthFiles, ["acp_helper.ts", "acp_stdio.ts", "lib.ts", "new_sdk_helper.ts", "sdk_comment.ts"]);
       assert.equal(hasAlwaysTrueInCode(fs.readFileSync(path.join(synthDir, "new_sdk_helper.ts"), "utf8")), true);
+      assert.equal(hasAlwaysTrueInCode(fs.readFileSync(path.join(synthDir, "acp_helper.ts"), "utf8")), true);
       assert.equal(hasAlwaysTrueInCode(fs.readFileSync(path.join(synthDir, "sdk_comment.ts"), "utf8")), false);
     } finally {
       fs.rmSync(synthDir, { recursive: true, force: true });
