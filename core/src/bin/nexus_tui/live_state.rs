@@ -1447,6 +1447,7 @@ impl LiveState {
                 turn,
                 model_summary,
                 saved,
+                ..
             } => {
                 self.pending = None;
                 self.cancel_requested = false;

@@ -154,7 +154,7 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `tool.end` | `call_id`, `evidence`, `lines`, `success`, `summary`, `tool`, `turn_id` | The tool call ended: success, a one-line summary and the count of output lines. Optional: `preview`, `exit_code`, `duration_ms`, `timed_out`, `denied`. |
 | `approval.request` | `id`, `preview`, `review`, `subject`, `tool`, `turn_id` | A tool call waits for the operator's yes or no. Answer with `approve` or `deny` and this `id`. `review` describes what is being approved. |
 | `checkpoint.choice.request` | `id`, `message`, `turn_id` | The turn's checkpoint needs the operator's choice; `message` says what happened and what the choices are. Answer with `checkpoint.choice` and this `id`. |
-| `turn.result` | `heading`, `line`, `model_summary`, `saved`, `turn`, `turn_id` | The turn ended. `turn` is the full result record (execution, outcome, verification, ...); `heading` and `line` are its one-line forms; `saved` is false when the session record could not be written. |
+| `turn.result` | `heading`, `line`, `model_summary`, `saved`, `turn`, `turn_id` | The turn ended. `turn` is the full result record (execution, outcome, verification, ...); `heading` and `line` are its one-line forms; `saved` is false when the session record could not be written. Optional: `receipt_id`, `usage`. |
 | `slash.result` | `command`, `id`, `output`, `success` | Outcome of a `slash` command. Optional: `format`, `composer`, `clipboard`, `prompt` (the command started a turn whose events follow under the same id). |
 | `notice` | `text` | A message for the operator. A later notice with the same `key` replaces the earlier one. Optional: `key`, `detail`. |
 | `history` | `messages`, `session`, `total` | After a resume: the recent conversation, oldest first; `total` counts all of it. |
@@ -167,6 +167,8 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `model.result` | `id`, `message`, `success` | Outcome of `model.select`. |
 
 A turn started by `prompt.submit` with id `t1` looks like this on the wire: `session.state` with `busy: true`; then `activity`, `tool.start`, `tool.end`, `file.diff`, `assistant.delta` and `approval.request` events carrying `turn_id: "t1"` as the work proceeds; then one `turn.result`; then `session.state` with `busy: false`.
+
+`turn.result.receipt_id` is present only when that turn ended `VERIFIED`, its verification passed, and the active validation receipt is still `PASSED`, not invalidated, and bound to the same candidate. Otherwise the field is omitted. `turn.result.usage` contains provider-reported `inputTokens`, `outputTokens`, and `costUsd` summed over inference receipts added during that turn (including subagent and auxiliary requests). If any request in that window has non-provider usage confidence, usage is omitted rather than presented as an undercount. A numeric field is omitted unless every provider usage report in the window contains it; cost is included only when every receipt reports provider cost. Usage is omitted when no receipt was recorded, including when `NEXUS_RECEIPTS=0`; omission means unknown, not zero. Costs are never estimated.
 
 ## Error codes
 
