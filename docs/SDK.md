@@ -1,0 +1,22 @@
+# Nexus SDK — integrator note
+
+This page is the integrator-facing compatibility note. The specification is [`v1.4.0/SDK.md`](v1.4.0/SDK.md). This page does not restate that API.
+
+## Transport
+
+A client starts the sidecar as a child process and speaks newline-delimited JSON on its stdin and stdout. A sidecar started with `--listen` also accepts an opt-in unix socket. There is no TCP, HTTP, or WebSocket listener. The message reference is [`PROTOCOL.md`](PROTOCOL.md).
+
+The TypeScript entry point that does this today is `cli/src/lib.ts`.
+
+## Supported versions
+
+These two rows are the versions a client can rely on today. Which Nexus release each library API version supports, and whether an SDK version tracks a Nexus minor or bumps its own major on a breaking change, are not decided (Q6). The deprecation minimum and the rollback procedure before the first publish are not decided (Q15).
+
+| Ledger | Field | Value |
+|---|---|---|
+| docs/protocol/LIB_API_VERSIONS.json | newest api_version | 1 |
+| docs/protocol/VERSIONS.json | newest protocol | 1 |
+
+A client speaks an inclusive protocol range. A sidecar outside that range fails `connect()` with `PROTOCOL_ERROR`. There is no silent downgrade. The current protocol range is 1 to 1.
+
+Removing or changing an export needs a new ledger entry. How many releases an export stays deprecated before removal is not decided (Q15).
