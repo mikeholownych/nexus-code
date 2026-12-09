@@ -213,6 +213,9 @@ pub enum Event {
         #[serde(default)]
         experimental: Vec<String>,
     },
+    /// A protocol client explicitly resumed this saved session; the following history event carries its transcript.
+    #[serde(rename = "session.resumed")]
+    SessionResumed { id: String, session: String },
     #[serde(rename = "session.state")]
     SessionState {
         workspace_name: String,
@@ -1514,6 +1517,8 @@ mod tests {
     const COMMANDS_NOT_SENT: &[&str] = &[
         // The live view answers a blocked turn at its approval prompt (`approve` / `deny`), not with `answer`.
         "answer",
+        // Experimental resume is exposed to protocol clients, but the TUI does not send it.
+        "session.resume",
     ];
 
     /// One of every `Command` variant, with each optional field both absent and present.

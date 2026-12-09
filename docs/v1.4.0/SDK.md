@@ -702,6 +702,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `prompt.submit` | command | exposed | SidecarClient sends this command. |
 | `receipt` | command | exposed | SidecarClient sends this command. |
 | `shutdown` | command | exposed | SidecarClient sends this command. |
+| `session.resume` | command | not-exposed | SidecarClient does not send this experimental command; client resume is not part of its current surface. |
 | `answer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
 | `checkpoint.choice` | command | not-exposed | SidecarClient does not send it. A `checkpoint.choice.request` cancels the turn. An embedder cannot answer (Q20, decided 2026-12-09). |
 | `model.select` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
@@ -728,6 +729,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `provider.auth` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `provider.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `receipt` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `session.resumed` | event | observable | SidecarClient emits every parsed schema event on `event`, including this acknowledgement. |
 | `session.state` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `slash.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `steer.ack` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
