@@ -244,7 +244,33 @@ pub fn verify_descriptor_confinement<F: AsRawFd>(
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        // macOS PATH_MAX. F_GETPATH writes one NUL-terminated absolute path and does not keep the pointer.
+        let mut buf = vec![0u8; 1024];
+        // SAFETY: `buf` is writable for its whole length, and F_GETPATH writes at most PATH_MAX bytes including the NUL.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return Err(format!(
+                "Security Violation: Failed to verify descriptor confinement (F_GETPATH): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let opened = Path::new(OsStr::from_bytes(&buf[..end]));
+        let canon = opened.canonicalize().map_err(|e| {
+            format!("Security Violation: Failed to canonicalize descriptor path: {e}")
+        })?;
+        if !canon.starts_with(base_canon) {
+            return Err(format!(
+                "Security Violation: File descriptor points outside workspace jail: {}",
+                canon.display()
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = file;
         let _ = base_canon;
@@ -458,6 +484,19 @@ fn is_binary_file_descriptor(mut file: &File) -> io::Result<bool> {
     Ok(buffer[..bytes_read].contains(&0))
 }
 
+/// Reads at most `cap` bytes from the current position. More than `cap` bytes is an error:
+/// callers must not map or buffer an unbounded file.
+fn read_bounded(file: &File, cap: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read file: {e}"))?;
+    if buf.len() > cap {
+        return Err(format!("File exceeds the {cap} byte read limit"));
+    }
+    Ok(buf)
+}
+
 /// Helper to verify a file is not binary
 #[allow(dead_code)]
 fn is_binary_file(path: &Path) -> io::Result<bool> {
@@ -531,53 +570,27 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
     }
 
     let (total, start, end, numbered_content) = if file_size > 0 {
-        // High-performance Memory-Mapped I/O (Candidate #07)
-        if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-            let text = String::from_utf8_lossy(&mmap);
-            let lines: Vec<&str> = text.lines().collect();
-            let total = lines.len();
-            let start = args.start_line.unwrap_or(1).max(1);
-            let end = args.end_line.unwrap_or(total).min(total);
+        let bytes = read_bounded(&file, MAX_READ_BYTES)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        let start = args.start_line.unwrap_or(1).max(1);
+        let end = args.end_line.unwrap_or(total).min(total);
 
-            if start > total && total > 0 {
-                return Err(format!(
-                    "start_line ({start}) exceeds total lines ({total})"
-                ));
-            }
-
-            let mut numbered_content = String::new();
-            if total > 0 && start <= end {
-                for (idx, line) in lines[start - 1..end].iter().enumerate() {
-                    let line_num = start + idx;
-                    numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
-                }
-            }
-            (total, start, end, numbered_content)
-        } else {
-            let reader = BufReader::new(file);
-            let all_lines: Vec<String> = reader
-                .lines()
-                .collect::<Result<_, _>>()
-                .map_err(|e| format!("Failed to read lines: {e}"))?;
-            let total = all_lines.len();
-            let start = args.start_line.unwrap_or(1).max(1);
-            let end = args.end_line.unwrap_or(total).min(total);
-
-            if start > total && total > 0 {
-                return Err(format!(
-                    "start_line ({start}) exceeds total lines ({total})"
-                ));
-            }
-
-            let mut numbered_content = String::new();
-            if total > 0 && start <= end {
-                for (idx, line) in all_lines[start - 1..end].iter().enumerate() {
-                    let line_num = start + idx;
-                    numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
-                }
-            }
-            (total, start, end, numbered_content)
+        if start > total && total > 0 {
+            return Err(format!(
+                "start_line ({start}) exceeds total lines ({total})"
+            ));
         }
+
+        let mut numbered_content = String::new();
+        if total > 0 && start <= end {
+            for (idx, line) in lines[start - 1..end].iter().enumerate() {
+                let line_num = start + idx;
+                numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
+            }
+        }
+        (total, start, end, numbered_content)
     } else {
         (0, 1, 0, String::new())
     };
@@ -1561,13 +1574,10 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
                 // metadata read earlier: the file may have grown or been replaced since.
                 let opened_size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
                 if !is_bin && opened_size <= MAX_READ_BYTES as u64 {
-                    if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-                        let newlines = mmap.iter().filter(|&&b| b == b'\n').count();
-                        let has_trailing = mmap.last().map(|&b| b != b'\n').unwrap_or(false);
+                    if let Ok(bytes) = read_bounded(&file, MAX_READ_BYTES) {
+                        let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+                        let has_trailing = bytes.last().map(|&b| b != b'\n').unwrap_or(false);
                         line_count = Some(if has_trailing { newlines + 1 } else { newlines });
-                    } else {
-                        let reader = BufReader::new(file);
-                        line_count = Some(reader.lines().count());
                     }
                 }
             }
@@ -2824,12 +2834,16 @@ mod tests {
         let locked = base.join("locked.txt");
         fs::write(&locked, "keep").unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(
-            write_file_atomically(&locked, b"x", &base)
-                .unwrap_err()
-                .contains("read-only")
-        );
-        assert_eq!(fs::read_to_string(&locked).unwrap(), "keep");
+        // Root ignores the mode bit: a write still succeeds, so this assertion is not a confinement check there.
+        // SAFETY: geteuid takes no pointers and only reads this process's credential.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                write_file_atomically(&locked, b"x", &base)
+                    .unwrap_err()
+                    .contains("read-only")
+            );
+            assert_eq!(fs::read_to_string(&locked).unwrap(), "keep");
+        }
 
         let linked = base.join("a.txt");
         fs::write(&linked, "one").unwrap();

@@ -105,6 +105,7 @@ if [[ "$IS_PRIMARY_X86_64" = "1" ]]; then
   done
 fi
 cp "$ROOT/LICENSE" "$PKG/LICENSE"
+cp "$ROOT/core/LICENSE-APACHE" "$PKG/LICENSE-APACHE"
 printf '%s\n' "$VERSION" > "$PKG/VERSION"
 
 SOURCE_DATE_EPOCH=$(git -C "$ROOT" log -1 --format=%ct)

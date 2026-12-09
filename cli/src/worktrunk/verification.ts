@@ -6,14 +6,87 @@
  * work, as `git add -A` would commit it), so a later edit or commit no longer matches. Running a project verifier is
  * not done here: that stays under the approval model of WP-1313.
  */
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { operatorConfigHome } from "../config.js";
+import { mkdirVerified, openVerified, writeExclusiveVerified } from "../safe_fs.js";
 import { redactSecrets } from "../ui.js";
 import { statusOf } from "./core.js";
 import { git, gitOut, nestedRepositoryReason, parseSubmoduleStatus } from "./git.js";
-import { MAX_BRANCH_LENGTH, MAX_RECORDS, updateRegistry, type Registry } from "./registry.js";
+import { MAX_BRANCH_LENGTH, MAX_RECORDS, updateRegistry, type Registry, type VerificationRecord } from "./registry.js";
 import { currentEntry, openRepo } from "./repo.js";
+
+/** Version tag on the bytes the receipt MAC covers. A change here invalidates every existing receipt. */
+export const RECEIPT_MAC_VERSION = "nexus-worktree-receipt-v1";
+const RECEIPT_KEY_BYTES = 32;
+
+/** Length-prefixed fields, so a value cannot absorb the separator. `mac` is not an input. */
+export function receiptSigningInput(record: Omit<VerificationRecord, "mac">): Buffer {
+  const fields = [record.branch, record.head, record.tree, record.verifier, record.recordedAt];
+  const body = fields.map((field) => `${Buffer.byteLength(field, "utf8")}\n${field}`).join("\n");
+  return Buffer.from(`${RECEIPT_MAC_VERSION}\n${body}`, "utf8");
+}
+
+export function receiptMac(key: Buffer, record: Omit<VerificationRecord, "mac">): string {
+  return createHmac("sha256", key).update(receiptSigningInput(record)).digest("hex");
+}
+
+function receiptKeyFile(home: string): string {
+  return path.join(path.resolve(home), ".config", "nexus", "receipt.key");
+}
+
+/**
+ * The operator receipt key: 32 random bytes in `~/.config/nexus/receipt.key` (mode 0600), outside the worktree.
+ * Bubblewrap and Docker already refuse to bind `.config/nexus` into a sandbox (cli/src/sandbox.ts HOME_DENIED).
+ * A missing file is created. A symlink, a key another user owns, or a mode with group/other bits is refused.
+ */
+export function ensureReceiptKey(home: string): Buffer {
+  const root = path.resolve(home);
+  const file = receiptKeyFile(root);
+  mkdirVerified(root, path.dirname(file));
+  const existing = readReceiptKey(root);
+  if (existing) return existing;
+  const hex = randomBytes(RECEIPT_KEY_BYTES).toString("hex");
+  try {
+    writeExclusiveVerified(root, file, `${hex}\n`);
+  } catch (err: any) {
+    if (err?.code !== "EEXIST") throw err;
+  }
+  const created = readReceiptKey(root);
+  if (!created) throw new Error("receipt key could not be read after it was created");
+  return created;
+}
+
+/** The key, or undefined when the file is absent. Does not create one. Any other failure throws. */
+export function readReceiptKey(home: string): Buffer | undefined {
+  const root = path.resolve(home);
+  const file = receiptKeyFile(root);
+  let fd: number;
+  try {
+    fd = openVerified(root, file, "file");
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return undefined;
+    throw err;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if ((stat.mode & 0o077) !== 0) throw new Error("receipt key must be mode 0600");
+    const text = fs.readFileSync(fd, "utf8").trim();
+    if (!/^[0-9a-f]{64}$/.test(text)) throw new Error("receipt key must be 32 bytes, hex encoded");
+    return Buffer.from(text, "hex");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function macMatches(key: Buffer, record: VerificationRecord): boolean {
+  if (!record.mac || !/^[0-9a-f]{64}$/.test(record.mac)) return false;
+  const expected = Buffer.from(receiptMac(key, record), "hex");
+  const given = Buffer.from(record.mac, "hex");
+  return timingSafeEqual(expected, given);
+}
 
 /** Pathspec of `.nexus/` (sessions, knowledge, worktrees): unstaged after `add -A` so it never reaches a backup, a receipt or an automatic commit. */
 export const NEXUS_STATE_PATH = ":(top).nexus";
@@ -170,7 +243,7 @@ export function captureVerificationState(workspace: string): WorkingState | unde
  * (the state captured before the verifier started) nothing is recorded if the working state is no longer that state:
  * an edit made while the verifier ran was not tested. Never throws.
  */
-export function recordVerification(workspace: string, verifier: string, expected?: WorkingState): boolean {
+export function recordVerification(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome()): boolean {
   try {
     const repo = openRepo(workspace);
     const entry = currentEntry(repo);
@@ -179,9 +252,18 @@ export function recordVerification(workspace: string, verifier: string, expected
     if (!state) return false;
     if (expected && (expected.head !== state.head || expected.tree !== state.tree)) return false;
     const branch = entry.branch;
+    const key = ensureReceiptKey(home);
+    const body = {
+      branch,
+      head: state.head,
+      tree: state.tree,
+      verifier: redactSecrets(verifier).slice(0, 200) || "verifier",
+      recordedAt: new Date().toISOString(),
+    };
+    const mac = receiptMac(key, body);
     updateRegistry(repo.commonDir, (reg) => {
       const list = (reg.verifications ?? []).filter((item) => !(item.branch === branch && item.tree === state.tree && item.head === state.head));
-      list.push({ branch, head: state.head, tree: state.tree, verifier: redactSecrets(verifier).slice(0, 200) || "verifier", recordedAt: new Date().toISOString() });
+      list.push({ ...body, mac });
       reg.verifications = list.slice(-MAX_RECORDS);
     });
     return true;
@@ -201,16 +283,28 @@ export interface RecordRequest {
   verifier: string;
   /** The working state captured before the verifier ran. */
   before?: WorkingState;
+  /** Operator home that holds the receipt key. Defaults to the same home merge checks. */
+  home?: string;
 }
 
 /** The agent's recording step: a receipt only for a passing, deliverable-bound, configured-or-independent run on the state that was tested. */
 export function recordVerificationIfEligible(workspace: string, request: RecordRequest): boolean {
   if (request.unrecordableWorktree || request.dryRun || !request.verifierSucceeded || !request.hasExecuted || !request.deliverableBound || !request.verified) return false;
   if (!request.before) return false;
-  return recordVerification(workspace, request.verifier, request.before);
+  return recordVerification(workspace, request.verifier, request.before, request.home);
 }
 
-/** Whether the registry holds a verification matching this exact state (head when clean, tree when dirty). */
-export function hasVerification(registry: Registry, branch: string, state: WorkingState): boolean {
-  return (registry.verifications ?? []).some((item) => item.branch === branch && item.tree === state.tree && (state.dirty || item.head === state.head));
+/**
+ * Whether the registry holds a verification matching this exact state (head when clean, tree when dirty) whose MAC
+ * matches the operator receipt key in `home`. A missing key, a missing mac, or a bad mac is not a match.
+ */
+export function hasVerification(registry: Registry, branch: string, state: WorkingState, home: string = operatorConfigHome()): boolean {
+  let key: Buffer | undefined;
+  try {
+    key = readReceiptKey(home);
+  } catch {
+    return false;
+  }
+  if (!key) return false;
+  return (registry.verifications ?? []).some((item) => item.branch === branch && item.tree === state.tree && (state.dirty || item.head === state.head) && macMatches(key, item));
 }

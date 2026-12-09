@@ -61,6 +61,7 @@ rm -rf "$PKG/lib/cli/node_modules/.bin"
 cp "$RUST_CORE_TARGET/harness-core" "$RUST_CORE_TARGET/nexus-tui" "$PKG/lib/core/"
 node "$ROOT/scripts/stage_eval_runtime.mjs" "$ROOT" "$PKG"
 cp "$ROOT/LICENSE" "$PKG/LICENSE"
+cp "$ROOT/core/LICENSE-APACHE" "$PKG/LICENSE-APACHE"
 printf '%s\n' "$VERSION" > "$PKG/VERSION"
 
 SOURCE_DATE_EPOCH=$(git -C "$ROOT" log -1 --format=%ct)

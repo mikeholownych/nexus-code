@@ -31,6 +31,11 @@ export interface VerificationRecord {
   tree: string;
   verifier: string;
   recordedAt: string;
+  /**
+   * Hex HMAC-SHA256 of the other fields under the operator receipt key. Absent on a record written before the key
+   * existed; those records do not authorise a merge.
+   */
+  mac?: string;
 }
 
 /** An operator's explicit decision to merge without a verification record. */
@@ -55,14 +60,16 @@ export const MAX_RECORDS = 100;
 export const MAX_FIELD_LENGTH = 400;
 export const MAX_BRANCH_LENGTH = 1024;
 
-function parseRecords<T extends object>(value: unknown, keys: readonly string[], name: string): T[] | undefined {
+function parseRecords<T extends object>(value: unknown, keys: readonly string[], name: string, optional: readonly string[] = []): T[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length > MAX_RECORDS) throw new Error(`${name} must be an array of at most ${MAX_RECORDS} records`);
+  const allowed = new Set([...keys, ...optional]);
   return value.map((item) => {
     if (!item || typeof item !== "object" || Array.isArray(item)) throw new Error(`${name} record is not an object`);
     const record = item as Record<string, unknown>;
-    for (const key of Object.keys(record)) if (!keys.includes(key)) throw new Error(`unexpected ${name} field '${key}'`);
-    for (const key of keys) {
+    for (const key of Object.keys(record)) if (!allowed.has(key)) throw new Error(`unexpected ${name} field '${key}'`);
+    for (const key of [...keys, ...optional]) {
+      if (optional.includes(key) && record[key] === undefined) continue;
       const maxLen = key === "branch" ? MAX_BRANCH_LENGTH : MAX_FIELD_LENGTH;
       if (typeof record[key] !== "string" || !(record[key] as string) || (record[key] as string).length > maxLen) {
         throw new Error(`${name}.${key} must be a short non-empty string`);
@@ -103,7 +110,7 @@ function parseRegistry(text: string): Registry {
     }
     return entry as unknown as RegistryEntry;
   });
-  const verifications = parseRecords<VerificationRecord>(root.verifications, ["branch", "head", "tree", "verifier", "recordedAt"], "verifications");
+  const verifications = parseRecords<VerificationRecord>(root.verifications, ["branch", "head", "tree", "verifier", "recordedAt"], "verifications", ["mac"]);
   const waivers = parseRecords<WaiverRecord>(root.waivers, ["branch", "head", "reason", "recordedAt"], "waivers");
   return {
     version: 1, ...(root.previous !== undefined ? { previous: root.previous as string } : {}), worktrees,
