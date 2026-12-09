@@ -7,6 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { EXPERIMENTAL_FEATURES, parseCommand, ProtocolError } from "../src/protocol.js";
 import { SidecarServer } from "../src/sidecar.js";
+import { SessionManager } from "../src/session.js";
+import { TaskStateReadError } from "../src/core/state.js";
+import { WorkspacePath } from "../src/core/workspace_path.js";
 import { SessionSocketServer } from "../src/session_socket.js";
 import { trackResource } from "./helpers/leak_guard.js";
 
@@ -54,7 +57,7 @@ interface SessionRecord {
   lastTurn?: unknown;
 }
 
-function makeServer(records: Map<string, SessionRecord> = new Map()) {
+function makeServer(records: Map<string, SessionRecord> = new Map(), sessionManagerOverride?: any) {
   const events: any[] = [];
   const binds: string[] = [];
   const approvalModes: string[] = [];
@@ -81,7 +84,7 @@ function makeServer(records: Map<string, SessionRecord> = new Map()) {
   const app = {
     getConfig() { return config; },
     getAgent() { return agent; },
-    getSessionManager() { return manager; },
+    getSessionManager() { return sessionManagerOverride ?? manager; },
   };
   const server = new SidecarServer({
     app: app as any,
@@ -137,6 +140,34 @@ test("an unreadable saved record returns INTERNAL without changing live state", 
   assert.equal((rig.server as any).sessionId, originalSession);
   assert.deepEqual(rig.live.messages, [{ role: "user", content: "live conversation" }]);
   assert.equal(rig.live.restoreCalls, 0);
+});
+
+test("a persisted TaskStateReadError is INTERNAL and does not replace the live session", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sdk1b-resume-read-error-"));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace, { recursive: true });
+  const manager = new SessionManager(path.join(root, "sessions"), () => WorkspacePath.fromSelectedWorkspace(workspace));
+  manager.saveSession({ id: validId, workspace, messages: [{ role: "user", content: "persisted" }] });
+  const stateManager = manager.getStateManager();
+  const originalLoad = stateManager.loadTaskState.bind(stateManager);
+  (stateManager as any).loadTaskState = (id: string, ...args: unknown[]) => {
+    if (id === validId) throw new TaskStateReadError(id, "injected I/O failure");
+    return (originalLoad as any)(id, ...args);
+  };
+  const rig = makeServer(new Map(), manager);
+  const originalSession = (rig.server as any).sessionId;
+  const originalMessages = [...rig.live.messages];
+  try {
+    await initializeExperimental(rig.server);
+    await rig.server.handleLine(JSON.stringify({ v: 1, type: "session.resume", id: "resume-read-error", session: validId }));
+    assert.equal(rig.events.find((event) => event.id === "resume-read-error")?.code, "INTERNAL");
+    assert.equal((rig.server as any).sessionId, originalSession);
+    assert.deepEqual(rig.live.messages, originalMessages);
+    assert.equal(rig.live.restoreCalls, 0);
+    assert.equal(rig.binds.length, 1, "a failed resume must not rebind the live session");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a successful resume reports session.resumed, history, then current session state without restoring saved authority", async () => {
@@ -205,6 +236,13 @@ test("a restore failure returns INTERNAL and blocks turns until a later resume s
   assert.equal(rig.events.find((event) => event.id === "resume-failed")?.code, "INTERNAL");
   await rig.server.handleLine(JSON.stringify({ v: 1, type: "prompt.submit", id: "turn-blocked", text: "hello" }));
   assert.equal(rig.events.find((event) => event.id === "turn-blocked")?.code, "INTERNAL");
+  let slashCalls = 0;
+  (rig.server as any).slash = () => { slashCalls++; };
+  await rig.server.handleLine(JSON.stringify({ v: 1, type: "slash", id: "step-blocked", command: "step", args: "" }));
+  assert.equal(rig.events.find((event) => event.id === "step-blocked")?.code, "INTERNAL");
+  assert.equal(slashCalls, 0, "/step must not reach slash routing while restore recovery is required");
+  await rig.server.handleLine(JSON.stringify({ v: 1, type: "prompt.submit", id: "turn-still-blocked", text: "hello" }));
+  assert.equal(rig.events.find((event) => event.id === "turn-still-blocked")?.code, "INTERNAL");
   assert.equal(submits, 0);
   agent.restoreConversation = (session: SessionRecord) => { rig.live.messages = session.messages; };
   await rig.server.handleLine(JSON.stringify({ v: 1, type: "session.resume", id: "resume-recovered", session: validId }));

@@ -11,6 +11,7 @@ import {
   CURRENT_STATE_SCHEMA_VERSION,
   WORKTREE_BINDING_VERSION,
   CorruptStateError,
+  TaskStateReadError,
   UnsupportedSchemaVersionError,
 } from "./core/state.js";
 import { withStateStoreGuard } from "./core/state_store_guard.js";
@@ -325,6 +326,7 @@ export class SessionManager {
     } catch (err: any) {
       if (
         err instanceof CorruptStateError ||
+        err instanceof TaskStateReadError ||
         err instanceof UnsupportedSchemaVersionError ||
         err instanceof AmbiguousSessionResumeError
       ) {

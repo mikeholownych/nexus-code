@@ -339,6 +339,10 @@ export class SidecarServer {
         this.resolveCheckpointChoice(command.id, command.choice);
         return;
       case "slash":
+        if (this.resumeRecoveryRequired) {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
+          return;
+        }
         this.slash(command.id, command.command, command.args);
         return;
       case "tool.detail":
