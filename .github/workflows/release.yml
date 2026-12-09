@@ -152,7 +152,7 @@ jobs:
           path: ${{ runner.temp }}/dist-linux-arm64/*
 
   package-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     permissions:
       contents: read
     steps:
