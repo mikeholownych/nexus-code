@@ -1,6 +1,6 @@
 # Nexus Code SDK — v1.4.0 spec and requirements
 
-**Status:** v1.4.0 specification; cut line accepted 2026-12-09; five owner decisions remain pending (see §12)<br>
+**Status:** v1.4.0 specification; cut line accepted 2026-12-09; five R-5 owner confirmations remain pending (see §12)<br>
 **Owner:** platform track
 **Related:** `docs/v1.3.0/PLAN.md` (PF-4 library entry point, AC-1 ACP adapter, AC-2 ACP conformance, D13 publish decision), `docs/PROTOCOL.md`, `docs/ACP.md`, `docs/EMBEDDING.md`
 
@@ -445,7 +445,7 @@ Columns: **Release** is the provisional placement. **Decided by** names the open
 | 3 | SDK-2 ledger entry, schema-diff CI, exported-types parity | Work unit | **v1.4.0** | — | SDK-1 |
 | 4 | SDK-3 docs (`docs/SDK.md`, `docs/PROTOCOL.md`), runnable CI example | Work unit | **v1.4.0** | — | SDK-1 |
 | 5 | SDK-4 ACP conformance: fixture suite + two real ACP clients | Work unit | **v1.4.x** | Q14/D14 | AC-1 (done) |
-| 6 | SDK-5 publish guard (part of SDK-5 that makes `npm publish` fail) | Work unit, part | **v1.4.0** | — | SDK-2 |
+| 6 | SDK-5 publish guard (part of SDK-5 that makes `npm publish` fail) | Work unit, part | **v1.4.0** | — | — |
 | 7 | SDK-5 package name, licence, publishing (rest of SDK-5) | Work unit, part | **v1.4.x** | D13, Q7 | SDK-2 |
 | 8 | SDK-6 HOL Guard integration guide (docs, no code) | Work unit | **v1.4.x** | — | SDK-1 |
 | 9 | SDK-7 gate-bypass suite additions for the SDK | Work unit | **v1.4.0** | — | SDK-1 |
@@ -514,7 +514,8 @@ Rule: nothing placed in v1.4.0 may depend on an item placed in v1.4.x or later.
 | v1.4.0 item | Depends on | Where the dependency is placed | Result |
 |-------------|-----------|-------------------------------|--------|
 | SDK-2, SDK-3, SDK-7, SDK-9 | SDK-1 | v1.4.0 | OK |
-| SDK-5 (guard part), SDK-11 | SDK-2 | v1.4.0 | OK |
+| SDK-5 guard | — | — | OK |
+| SDK-11 | SDK-2 | v1.4.0 | OK |
 | F-5, NF-2, NF-5 | SDK-1, SDK-7 | v1.4.0 | OK |
 | NF-4, NF-8, NF-9 | SDK-2 (, SDK-3) | v1.4.0 | OK |
 | NF-11, rows 1 and 11 | SDK-9 (, SDK-11) | v1.4.0 | OK |
