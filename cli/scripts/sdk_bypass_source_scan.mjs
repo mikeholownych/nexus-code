@@ -10,22 +10,54 @@ const CANDIDATE_CALLS = new Set(["createAdmittedApplicationCore"]);
 export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   const file = parse(source, { sourceType: "unambiguous", sourceFilename: fileName, plugins: ["typescript"] });
   const imported = new Map();
+  const namespaceImports = new Set();
   for (const statement of file.program.body) {
     if (statement.type !== "ImportDeclaration" || statement.importKind === "type") continue;
     for (const element of statement.specifiers) {
+      if (element.type === "ImportNamespaceSpecifier") {
+        namespaceImports.add(element.local.name);
+        continue;
+      }
       if (element.type !== "ImportSpecifier" || element.importKind === "type") continue;
       const original = element.imported.name ?? element.imported.value;
       if (CANDIDATE_CONSTRUCTORS.has(original) || CANDIDATE_CALLS.has(original)) imported.set(element.local.name, original);
     }
   }
   const found = new Set();
+  const dynamicModuleBindings = new Set();
+  const isDynamicImport = (node) => node?.type === "ImportExpression"
+    || (node?.type === "CallExpression" && node.callee?.type === "Import");
+  const findDynamicModuleBindings = (node) => {
+    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier"
+      && node.init?.type === "AwaitExpression" && isDynamicImport(node.init.argument)) {
+      dynamicModuleBindings.add(node.id.name);
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const child of value) if (child && typeof child.type === "string") findDynamicModuleBindings(child);
+      } else if (value && typeof value.type === "string") findDynamicModuleBindings(value);
+    }
+  };
+  findDynamicModuleBindings(file.program);
+  const candidateMember = (node) => {
+    if (node?.type !== "MemberExpression" || node.object?.type !== "Identifier") return undefined;
+    const property = node.computed ? node.property?.value : node.property?.name;
+    if (typeof property !== "string" || !CANDIDATE_CONSTRUCTORS.has(property) && !CANDIDATE_CALLS.has(property)) return undefined;
+    return namespaceImports.has(node.object.name) || dynamicModuleBindings.has(node.object.name) ? property : undefined;
+  };
   const visit = (node) => {
     if (node.type === "NewExpression" && node.callee.type === "Identifier") {
       const symbol = imported.get(node.callee.name);
       if (symbol && CANDIDATE_CONSTRUCTORS.has(symbol)) found.add(symbol);
+    } else if (node.type === "NewExpression") {
+      const symbol = candidateMember(node.callee);
+      if (symbol && CANDIDATE_CONSTRUCTORS.has(symbol)) found.add(symbol);
     }
     if (node.type === "CallExpression" && node.callee.type === "Identifier") {
       const symbol = imported.get(node.callee.name);
+      if (symbol && CANDIDATE_CALLS.has(symbol)) found.add(symbol);
+    } else if (node.type === "CallExpression") {
+      const symbol = candidateMember(node.callee);
       if (symbol && CANDIDATE_CALLS.has(symbol)) found.add(symbol);
     }
     for (const value of Object.values(node)) {

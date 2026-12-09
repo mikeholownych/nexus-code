@@ -77,7 +77,7 @@ function extractWorkflowRunCommands(source: string): string[] {
     const pair = yamlPair(lines[i]);
     if (pair?.key !== "run") continue;
     const value = withoutYamlComment(pair.value).trim();
-    if (/^[|>](?:[+-]?[1-9]|[1-9][+-]?)?$/.test(value)) {
+    if (/^[|>](?:[+-]?[1-9]?|[1-9][+-]?)?$/.test(value)) {
       const block: string[] = [];
       let blockIndent = -1;
       for (let j = i + 1; j < lines.length; j++) {

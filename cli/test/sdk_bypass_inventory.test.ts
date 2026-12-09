@@ -48,15 +48,19 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   fs.writeFileSync(path.join(workflowDir, "backtick-substitution.yml"), `jobs:\n  s:\n    steps:\n      - run: |\n          version=\`nexus --version\`\n`);
   fs.writeFileSync(path.join(workflowDir, "npx-yes.yml"), `jobs:\n  s:\n    steps:\n      - run: npx --yes nexus verify --json\n`);
   fs.writeFileSync(path.join(workflowDir, "single-quoted-literal.yml"), `jobs:\n  s:\n    steps:\n      - run: echo '$(nexus run --json)'\n`);
+  fs.writeFileSync(path.join(workflowDir, "keep-chomp.yml"), `jobs:\n  s:\n    steps:\n      - run: |+\n          nexus run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "strip-chomp.yml"), `jobs:\n  s:\n    steps:\n      - run: |-\n          nexus run --json\n`);
 
   const { findWorkflowCandidates } = await scanner();
   assert.deepEqual(findWorkflowCandidates(root), [
     ".github/workflows/assignment-substitution.yml",
     ".github/workflows/backtick-substitution.yml",
+    ".github/workflows/keep-chomp.yml",
     ".github/workflows/multiline.yml",
     ".github/workflows/npx-yes.yml",
     ".github/workflows/quoted-substitution.yml",
     ".github/workflows/quoted.yml",
+    ".github/workflows/strip-chomp.yml",
     ".github/workflows/variable.yml",
   ]);
 });
@@ -67,6 +71,14 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
     { path: "cli/src/new_surface.ts", before: "", after: `import { AutonomousAgent } from "./agent.js";\nimport { createAdmittedApplicationCore, VerifyService } from "./core/app.js";\nnew AutonomousAgent();\ncreateAdmittedApplicationCore();\nnew VerifyService();` },
   ], []);
   assert.deepEqual(candidates, [{ path: "cli/src/new_surface.ts", symbols: ["AutonomousAgent", "VerifyService", "createAdmittedApplicationCore"] }]);
+  const importForms = findUnlistedNewSourceBypasses([
+    { path: "cli/src/namespace_surface.ts", before: "", after: `import * as app from "./core/app.js";\nnew app.ApplicationCore({});` },
+    { path: "cli/src/dynamic_surface.ts", before: "", after: `const app = await import("./core/app.js");\nnew app.ApplicationCore({});` },
+  ], []);
+  assert.deepEqual(importForms, [
+    { path: "cli/src/dynamic_surface.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/namespace_surface.ts", symbols: ["ApplicationCore"] },
+  ]);
 });
 
 test("an unlisted candidate workflow is rejected, while an explicitly inventoried path passes", async (t) => {
