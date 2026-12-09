@@ -6,6 +6,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Detailed per-release documentation is maintained in [`docs/releases/`](docs/releases/).
 
+## [v1.3.2] - 2026-12-09
+
+Stable v1.3.2 release. See [`docs/releases/v1.3.2.md`](docs/releases/v1.3.2.md) for qualification evidence and known limits.
+
+### Added
+- Durable operation limits and explicit interrupted or unknown outcomes, with recovery coverage for process interruption, provider stream failures, cancellation, and restart.
+- Session-aware change review and repository context discovery.
+
+### Qualification
+- One bounded local-provider coding task completed with a real diff, persisted pause and fresh-process resume, an independently run verifier, three submitted review roles, and integration. This is one observed task, not a completion-rate or universal-provider claim.
+- The separate CERI `eng-local-06` evaluation recorded blocked outcomes and is not reported as passed.
+
 ## [v1.3.1] - 2026-12-05
 
 Stable v1.3.1 release. Candidate and release scope: [`docs/releases/v1.3.1-rc.6.md`](docs/releases/v1.3.1-rc.6.md). Exact-artifact T4 fault injection passed 45/45 cases; held-out T2/T3 and external E5 provider checks remain deferred and unqualified. See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for evidence and limits. This release does not claim G6 completion, independent human review, or frontier-grade performance.
