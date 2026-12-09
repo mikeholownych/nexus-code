@@ -11,8 +11,8 @@ A client starts the sidecar as a child process and talks to it over the child's 
 Not part of this protocol today:
 
 - No network transport: no TCP, HTTP or WebSocket listener exists. The one other transport is the opt-in unix socket (see Socket transport).
-- No library entry point. The sidecar is a process, not an importable API (planned as PF-4).
-- No Agent Client Protocol (ACP). This is Nexus's own protocol (ACP is planned as AC-1).
+- The TypeScript library entry point is `cli/src/lib.ts` (`NEXUS_LIB_API_VERSION`). It spawns this sidecar and speaks this protocol. It is not a second protocol and not an in-process API. Its ledger is [`protocol/LIB_API_VERSIONS.json`](protocol/LIB_API_VERSIONS.json).
+- Agent Client Protocol (ACP) is a separate transport (`nexus acp`), not this protocol. It has existed since AC-1 (v1.3.0) and stays experimental until AC-2 passes. See [`ACP.md`](ACP.md).
 
 The sidecar projects the agent's state. It never asks the client to decide an outcome: whether a turn succeeded, whether a change is verified and whether a tool call is allowed are decided in the sidecar and reported. The one thing a client is asked for is a human's answer: yes or no to an `approval.request`, and a choice for a `checkpoint.choice.request`. An approval request is raised by the sidecar, when the agent's own approval policy wants a person to confirm a tool call. The client supplies the person's answer and nothing else: it cannot widen what the policy allows.
 
