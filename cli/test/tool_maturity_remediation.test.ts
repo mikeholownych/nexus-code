@@ -670,7 +670,10 @@ describe("F-05 & F-06: CS-8 Egress Inspector coverage, secret vault isolation & 
       });
       assert.equal(res.success, false);
       assert.match(res.error ?? "", /refusing to fall back to public DuckDuckGo/i);
-      assert.equal(calledUrls.some((u) => u.includes("duckduckgo.com")), false, "must NEVER call DuckDuckGo on SearXNG failure");
+      assert.equal(calledUrls.some((value) => {
+        const hostname = new URL(value).hostname;
+        return hostname === "duckduckgo.com" || hostname.endsWith(".duckduckgo.com");
+      }), false, "must NEVER call DuckDuckGo on SearXNG failure");
 
       // Even with explicit fallback opt-in, allowedDomains still blocks DuckDuckGo
       calledUrls.length = 0;
