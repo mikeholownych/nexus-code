@@ -17,6 +17,6 @@ These two rows are the versions a client can rely on today. Which Nexus release 
 | docs/protocol/LIB_API_VERSIONS.json | newest api_version | 1 |
 | docs/protocol/VERSIONS.json | newest protocol | 1 |
 
-A client speaks an inclusive protocol range. A sidecar outside that range fails `connect()` with `PROTOCOL_ERROR`. There is no silent downgrade. The current protocol range is 1 to 1.
+A client speaks an inclusive protocol range. A sidecar that shares no version with that range answers `initialize` with `UNSUPPORTED_PROTOCOL`, and `SidecarClient.initialize()` surfaces that code. There is no silent downgrade. `NexusClient.connect()` will map that mismatch to `PROTOCOL_ERROR` when SDK-1 lands; that client is not in this release. The current protocol range is 1 to 1.
 
 Removing or changing an export needs a new ledger entry. How many releases an export stays deprecated before removal is not decided (Q15).
