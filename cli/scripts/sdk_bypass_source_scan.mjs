@@ -28,6 +28,7 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   const found = new Set();
   const moduleBindings = new Set(namespaceImports);
   const requireBindings = new Set(["require"]);
+  const dynamicPromiseBindings = new Set();
   const candidateBindings = new Map(imported);
   const declarations = [];
   const collectDeclarations = (node) => {
@@ -52,14 +53,19 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   };
   const isNodeModuleLoad = (node) => isRequireCall(unwrap(node)) && ["module", "node:module"].includes(moduleSpecifier(node));
   const moduleLoad = (node) => isDynamicImport(unwrap(node)) || isRequireCall(unwrap(node));
+  const resolvedDynamicPromise = (node) => node?.type === "AwaitExpression"
+    && node.argument?.type === "Identifier" && dynamicPromiseBindings.has(node.argument.name);
+  const moduleValue = (node) => moduleLoad(node) || resolvedDynamicPromise(node);
   const propertyName = (node) => node?.type === "MemberExpression"
     ? node.computed ? node.property?.value : node.property?.name
     : undefined;
   const memberCandidate = (node) => {
-    if (node?.type !== "MemberExpression" || node.object?.type !== "Identifier") return undefined;
+    if (node?.type !== "MemberExpression") return undefined;
     const property = propertyName(node);
     if (!CANDIDATE_CONSTRUCTORS.has(property) && !CANDIDATE_CALLS.has(property)) return undefined;
-    return moduleBindings.has(node.object.name) ? property : undefined;
+    const object = node.object;
+    const isModuleObject = object?.type === "Identifier" && moduleBindings.has(object.name);
+    return isModuleObject || moduleValue(object) ? property : undefined;
   };
   const bindPattern = (pattern, symbol) => {
     if (pattern?.type === "Identifier") candidateBindings.set(pattern.name, symbol);
@@ -88,13 +94,19 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
         if (candidateBindings.has(value.name) && !candidateBindings.has(id.name)) {
           candidateBindings.set(id.name, candidateBindings.get(value.name)); changed = true;
         }
+        if (dynamicPromiseBindings.has(value.name) && !dynamicPromiseBindings.has(id.name)) {
+          dynamicPromiseBindings.add(id.name); changed = true;
+        }
       }
       if (id.type === "Identifier" && value?.type === "CallExpression" && value.callee?.type === "Identifier") {
         if (createRequireBindings.has(value.callee.name) && !requireBindings.has(id.name)) {
           requireBindings.add(id.name); changed = true;
         }
       }
-      if (moduleLoad(init)) {
+      if (id.type === "Identifier" && isDynamicImport(init) && !dynamicPromiseBindings.has(id.name)) {
+        dynamicPromiseBindings.add(id.name); changed = true;
+      }
+      if (moduleValue(init)) {
         if (id.type === "Identifier" && !moduleBindings.has(id.name)) { moduleBindings.add(id.name); changed = true; }
         else if (id.type === "ObjectPattern") {
           const before = candidateBindings.size;

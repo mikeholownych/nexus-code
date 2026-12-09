@@ -88,12 +88,18 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
     { path: "cli/src/commonjs_require.ts", before: "", after: `const { ApplicationCore: LocalCore } = require("./core/app.js");\nnew LocalCore({});` },
     { path: "cli/src/create_require.ts", before: "", after: `import { createRequire as makeRequire } from "node:module";\nconst req = makeRequire(import.meta.url);\nconst app = req("./core/app.js");\nnew app.ApplicationCore({});` },
     { path: "cli/src/commonjs_create_require.ts", before: "", after: `const { createRequire } = require("node:module");\nconst req = createRequire(import.meta.url);\nconst { ApplicationCore } = req("./core/app.js");\nnew ApplicationCore({});` },
+    { path: "cli/src/direct_dynamic_member.ts", before: "", after: `new (await import("./core/app.js")).ApplicationCore({});` },
+    { path: "cli/src/direct_require_member.ts", before: "", after: `new (require("./core/app.js").ApplicationCore)({});` },
+    { path: "cli/src/dynamic_promise_alias.ts", before: "", after: `const p = import("./core/app.js");\nconst { ApplicationCore } = await p;\nnew ApplicationCore({});` },
   ], []);
   assert.deepEqual(loaderForms, [
     { path: "cli/src/commonjs_create_require.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/commonjs_require.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/create_require.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/destructured_dynamic.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/direct_dynamic_member.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/direct_require_member.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/dynamic_promise_alias.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/local_alias.ts", symbols: ["ApplicationCore"] },
   ]);
 });
