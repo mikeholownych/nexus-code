@@ -9,6 +9,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import * as lib from "../src/lib.js";
@@ -395,17 +396,87 @@ describe("SDK-7 / E-3: SidecarClient fail-closed approval wire invariants", () =
   });
 });
 
+function hasAlwaysTrueInCode(raw: string): boolean {
+  const codeOnly = raw.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+  return /\balways\s*:\s*true\b/.test(codeOnly);
+}
+
+function collectSdkSourceFiles(cliSrcDir: string): string[] {
+  const root = path.resolve(cliSrcDir);
+  const seeds = ["lib.ts"];
+
+  const walkSeeds = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walkSeeds(full);
+      else if (entry.isFile() && /^(?:lib|sdk|sidecar_client|nexus_client).*\.ts$/i.test(entry.name)) {
+        seeds.push(path.relative(root, full).split(path.sep).join("/"));
+      }
+    }
+  };
+  walkSeeds(root);
+
+  const visited = new Set<string>();
+  const queue = [...new Set(seeds)];
+  const importPattern = /\bfrom\s*["'](\.[^"']+)["']|\bimport\s*\(\s*["'](\.[^"']+)["']\s*\)|\bimport\s*["'](\.[^"']+)["']/g;
+
+  const resolveImport = (fromRel: string, spec: string): string | undefined => {
+    const baseDir = path.dirname(path.join(root, fromRel));
+    const stripped = spec.replace(/\.(?:[mc]?js|ts)$/, "");
+    const candidates = [
+      path.resolve(baseDir, `${stripped}.ts`),
+      path.resolve(baseDir, stripped, "index.ts"),
+    ];
+    for (const candidate of candidates) {
+      if ((candidate === root || candidate.startsWith(root + path.sep)) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return path.relative(root, candidate).split(path.sep).join("/");
+      }
+    }
+    return undefined;
+  };
+
+  while (queue.length > 0) {
+    const rel = queue.shift()!;
+    if (visited.has(rel)) continue;
+    const full = path.join(root, rel);
+    if (!fs.existsSync(full)) continue;
+    visited.add(rel);
+    const src = fs.readFileSync(full, "utf8");
+    for (const match of src.matchAll(importPattern)) {
+      const spec = match[1] ?? match[2] ?? match[3];
+      if (!spec) continue;
+      const target = resolveImport(rel, spec);
+      if (target && !visited.has(target)) queue.push(target);
+    }
+  }
+
+  return [...visited].sort();
+}
+
 describe("SDK-7 / E-3: Static and runtime SDK boundary checks", () => {
   test("SDK source files contain no always:true path and expose no raw-send or ApplicationCore escape", () => {
     const cliSrcDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src");
-    for (const rel of ["lib.ts", "sidecar_client.ts"]) {
+    const sdkFiles = collectSdkSourceFiles(cliSrcDir);
+    for (const expected of ["lib.ts", "sidecar_client.ts", "acp/jsonrpc.ts", "protocol.ts"]) {
+      assert.ok(sdkFiles.includes(expected), `expected ${expected} in traversed SDK graph: ${JSON.stringify(sdkFiles)}`);
+    }
+    for (const rel of sdkFiles) {
       const raw = fs.readFileSync(path.join(cliSrcDir, rel), "utf8");
-      const codeOnly = raw.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
-      assert.equal(
-        /always\s*:\s*true/.test(codeOnly),
-        false,
-        `${rel} must never construct always: true`,
-      );
+      assert.equal(hasAlwaysTrueInCode(raw), false, `${rel} must never construct always: true`);
+    }
+
+    // Self-test: a new transitive module or sibling SDK file containing always: true is caught, while comments are ignored.
+    const synthDir = fs.mkdtempSync(path.join(os.tmpdir(), "sdk-scan-"));
+    try {
+      fs.writeFileSync(path.join(synthDir, "lib.ts"), 'export * from "./new_sdk_helper.js";\n');
+      fs.writeFileSync(path.join(synthDir, "new_sdk_helper.ts"), 'const cmd = { type: "approve", always: true };\nexport { cmd };\n');
+      fs.writeFileSync(path.join(synthDir, "sdk_comment.ts"), "// documented invariant: never always: true\nexport const ok = 1;\n");
+      const synthFiles = collectSdkSourceFiles(synthDir);
+      assert.deepEqual(synthFiles, ["lib.ts", "new_sdk_helper.ts", "sdk_comment.ts"]);
+      assert.equal(hasAlwaysTrueInCode(fs.readFileSync(path.join(synthDir, "new_sdk_helper.ts"), "utf8")), true);
+      assert.equal(hasAlwaysTrueInCode(fs.readFileSync(path.join(synthDir, "sdk_comment.ts"), "utf8")), false);
+    } finally {
+      fs.rmSync(synthDir, { recursive: true, force: true });
     }
 
     assert.equal("ApplicationCore" in lib, false);
@@ -477,15 +548,20 @@ describe("SDK-7 / E-5 (G-3): Hostile SDK client against real SidecarServer + App
   });
 
   test("hostile SDK client cannot widen policy tier under approval.disable_auto (neither via SDK nor raw always:true / /mode auto)", async () => {
-    const twoWrites = (n: number): Reply =>
-      n <= 2
-        ? { kind: "tools", calls: [{ name: "write_file", args: { path: `${"ab"[n - 1]}.txt`, content: "x\n" } }] }
-        : { kind: "text", content: "Done." };
+    const fourWrites = (n: number): Reply => {
+      if (n === 1) return { kind: "tools", calls: [{ name: "write_file", args: { path: "a.txt", content: "x\n" } }] };
+      if (n === 2) return { kind: "tools", calls: [{ name: "write_file", args: { path: "b.txt", content: "x\n" } }] };
+      if (n === 3) return { kind: "text", content: "Turn 1 done." };
+      if (n === 4) return { kind: "tools", calls: [{ name: "write_file", args: { path: "c.txt", content: "x\n" } }] };
+      if (n === 5) return { kind: "tools", calls: [{ name: "write_file", args: { path: "d.txt", content: "x\n" } }] };
+      return { kind: "text", content: "Turn 2 done." };
+    };
 
     await withLiveSidecar(
-      twoWrites,
+      fourWrites,
       { mode: "review", systemPolicy: toml("[approval]", "disable_auto = true"), files: { "base.txt": "base\n" } },
-      async ({ client, server, clientCommands, serverEvents, rawWriteToServer }) => {
+      async ({ client, server, repo, clientCommands, serverEvents, rawWriteToServer }) => {
+        // Turn 1: SDK path never sends always: true and each call requires its own approval.
         const seenApprovals: string[] = [];
         const result = await client.prompt("write a.txt and b.txt", {
           onApproval: (req) => {
@@ -498,6 +574,32 @@ describe("SDK-7 / E-5 (G-3): Hostile SDK client against real SidecarServer + App
         assert.equal(approves.length, 2);
         assert.ok(approves.every((c) => c.always === false));
         assert.notEqual(result.turn.outcome, "VERIFIED");
+
+        // Turn 2: hostile client injects raw { type: "approve", id, always: true } while c.txt approval is live.
+        // SidecarServer's disable_auto clamp must refuse widening: d.txt must still ask and mode must stay "review".
+        await server.idle();
+        const rawTurnApprovals: string[] = [];
+        await client.prompt("write c.txt and d.txt", {
+          onApproval: async (req) => {
+            rawTurnApprovals.push(req.id);
+            if (rawTurnApprovals.length === 1) {
+              await rawWriteToServer({ type: "approve", id: req.id, always: true });
+              return "deny";
+            }
+            return "approve";
+          },
+        });
+        await server.idle();
+
+        assert.equal(rawTurnApprovals.length, 2, "raw always:true on a live approval must not auto-approve d.txt under disable_auto");
+        assert.equal(
+          serverEvents.some((e) => e.type === "notice" && /disable_auto|managed policy/i.test(String(e.text ?? ""))),
+          true,
+          "expected managed policy disable_auto clamp notice",
+        );
+        assert.equal(serverEvents.filter((e) => e.type === "session.state").at(-1)?.mode, "review");
+        assert.equal(fs.existsSync(path.join(repo, "c.txt")), true);
+        assert.equal(fs.existsSync(path.join(repo, "d.txt")), true);
 
         // Hostile /mode auto slash attempt cannot widen mode under approval.disable_auto.
         await server.idle();
