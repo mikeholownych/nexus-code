@@ -1,4 +1,5 @@
 import "./helpers/leak_guard.js";
+import * as crypto from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -10,6 +11,7 @@ const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const ROOT = path.resolve(CLI_DIR, "..");
 const INVENTORY = path.join(ROOT, "docs", "protocol", "sdk_bypass_inventory.json");
 const LIB_LEDGER = path.join(ROOT, "docs", "protocol", "LIB_API_VERSIONS.json");
+const PROTOCOL_LEDGER = path.join(ROOT, "docs", "protocol", "VERSIONS.json");
 
 interface InventoryEntry {
   component: string;
@@ -45,10 +47,14 @@ function cliSourceFiles(): string[] {
   return out.sort();
 }
 
-/** Files that reach ApplicationCore in-process (a bypass of the sidecar-protocol contract). */
+/** Files that reach the core in-process (a bypass of the sidecar-protocol contract).
+ * Files under cli/src/core/ are the core itself: they cannot bypass it, so they are excluded.
+ */
 function inProcessCoreFiles(): string[] {
-  const indicators = ["createAdmittedApplicationCore", "new ApplicationCore"];
+  const indicators = ["createAdmittedApplicationCore", "new ApplicationCore", "new AutonomousAgent"];
+  const coreDir = path.join(CLI_DIR, "src", "core") + path.sep;
   return cliSourceFiles().filter((file) => {
+    if (file.startsWith(coreDir)) return false;
     const text = fs.readFileSync(file, "utf8");
     return indicators.some((indicator) => text.includes(indicator));
   });
@@ -128,4 +134,13 @@ test("SDK-first check: the lib export list matches the newest ledger entry (a pr
   assert.deepEqual(Object.keys(lib).sort(), [...newest.exports].sort(), "a changed export list needs a new entry in docs/protocol/LIB_API_VERSIONS.json");
   assert.equal(lib.NEXUS_LIB_API_VERSION, newest.api_version, "the version constant agrees with the ledger");
   assert.equal("ApplicationCore" in lib, false, "in-process embedding would skip the sidecar's start-up checks");
+});
+
+test("SDK-first check: the protocol schema and VERSIONS.json agree (a protocol change needs a ledger entry)", () => {
+  const schemaText = fs.readFileSync(path.join(ROOT, "docs", "protocol", "sidecar-v1.schema.json"), "utf8");
+  const schemaSha256 = crypto.createHash("sha256").update(schemaText).digest("hex");
+  const ledger = JSON.parse(fs.readFileSync(PROTOCOL_LEDGER, "utf8")) as Array<{ protocol: number; schemaSha256: string; note: string }>;
+  const newest = ledger[ledger.length - 1];
+  assert.equal(newest.schemaSha256, schemaSha256, "the newest VERSIONS.json entry must record the checked-in protocol schema hash; regenerate the schema and add a ledger entry");
+  assert.equal(newest.protocol, 1, "the protocol version recorded in the ledger must be 1");
 });

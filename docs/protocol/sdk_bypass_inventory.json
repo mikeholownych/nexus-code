@@ -3,7 +3,9 @@
   "note": "Checked-in inventory of Nexus's own surfaces and whether each reaches the core through the sidecar-protocol contract (the SDK) or bypasses it. Mirrors docs/v1.4.0/SDK.md §16.1 (Dec 8, 2026 read-only inventory of main). A surface that bypasses the contract reaches ApplicationCore in-process, or reads the CLI's JSON output, without the sidecar protocol. The checked-in list may shrink but must never grow unless the lead records an exception (SDK-11, NF-11).",
   "boundary": [
     "cli/src/core/app.ts",
-    "cli/src/sidecar.ts"
+    "cli/src/sidecar.ts",
+    "cli/src/agent.ts",
+    "cli/src/evaluator.ts"
   ],
   "bypasses": [
     {
