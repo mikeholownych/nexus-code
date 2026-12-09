@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { checkPublishGuard } from "../../scripts/check_npm_publish_guard.mjs";
 import { fileURLToPath } from "node:url";
 
 // The release job runs the same CLI suite as CI, including evaluator tests that need the
@@ -210,6 +212,93 @@ test("npm publication is manual and accepts stable tags only", () => {
   }
   assert.match(workflow, /git merge-base --is-ancestor "refs\/tags\/\$PUBLISH_TAG" origin\/main/, "publish target is already in main");
   assert.match(workflow, /node scripts\/sync-version\.mjs --tag "\$PUBLISH_TAG" --check/, "package versions must match the stable tag");
+});
+
+test("the release check rejects npm publish --ignore-scripts and publish-job script bypasses", () => {
+  assert.deepEqual(checkPublishGuard(root), []);
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-publish-guard-"));
+  try {
+    fs.mkdirSync(path.join(fixture, ".github", "workflows"), { recursive: true });
+    fs.mkdirSync(path.join(fixture, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(fixture, "cli"), { recursive: true });
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish --dry-run --ignore-scripts\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm --ignore-scripts publish --dry-run\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish --ignore-scripts=\${{ vars.SKIP_SCRIPTS }}\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/, "dynamic values after publish fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm --ignore-scripts=\${{ vars.SKIP_SCRIPTS }} publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/, "dynamic values before publish fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: eval \"npm publish --ignore-scripts\"\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /wrapper/, "opaque eval wrappers fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: bash -c \"npm --ignore-scripts publish\"\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /wrapper/, "opaque shell -c wrappers fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: bash -ec \"npm publish --ignore-scripts\"\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /wrapper/, "combined shell options do not hide opaque commands");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: node --input-type=module -e \"npm publish --ignore-scripts\"\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /wrapper/, "options before node eval do not hide opaque commands");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    env:\n      PUBLISH_FLAGS: --ignore-scripts\n    steps:\n      - run: npm publish $PUBLISH_FLAGS\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /variable|dynamic/, "unresolved publish arguments fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: |\n          npm config set ignore-scripts true\n          npm publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /config/, "runtime npm config mutation fails closed");
+
+    fs.writeFileSync(path.join(fixture, "scripts", "set-npm-config.sh"), "npm config set ignore-scripts true\n");
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: bash scripts/set-npm-config.sh\n      - run: npm publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /config/, "helper scripts cannot mutate npm publish configuration");
+    fs.rmSync(path.join(fixture, "scripts", "set-npm-config.sh"));
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: >-\n          npm publish\n          --ignore-scripts --dry-run\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: |\n          npm publish \\\n            --ignore-scripts --dry-run\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, "cli", "package.json"), JSON.stringify({ scripts: { publish: "npm --ignore-scripts publish" } }));
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, "cli", "package.json"), JSON.stringify({ scripts: {} }));
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: |\n          npm ci --ignore-scripts\n          npm publish\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "ignore-scripts on npm ci does not bypass the separate npm publish lifecycle");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish --ignore-scripts=false\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "an explicit false does not disable lifecycle scripts");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish --ignore-scripts=\"false\"\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "a quoted explicit false keeps lifecycle scripts enabled");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    env:\n      npm_config_ignore_scripts: true\n    steps:\n      - run: npm publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish\n  test:\n    env:\n      NPM_CONFIG_IGNORE_SCRIPTS: true\n    steps:\n      - run: npm test\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "an unrelated job's environment does not affect publication");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    env:\n      NPM_CONFIG_IGNORE_SCRIPTS: \${{ vars.SKIP_SCRIPTS }}\n    steps:\n      - run: npm publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /ignore-scripts/, "dynamic values fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    env:\n      NPM_CONFIG_IGNORE_SCRIPTS: false\n    steps:\n      - run: npm publish\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "an explicit false environment value keeps lifecycle scripts enabled");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish\n");
+    fs.writeFileSync(path.join(fixture, "cli", ".npmrc"), "ignore-scripts=true\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /\.npmrc/);
+
+    fs.writeFileSync(path.join(fixture, "cli", ".npmrc"), "ignore-scripts=${NPM_IGNORE_SCRIPTS}\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /\.npmrc/, "dynamic npmrc values fail closed");
+
+    fs.writeFileSync(path.join(fixture, "cli", ".npmrc"), "ignore-scripts=false\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "an explicit false in npmrc leaves lifecycle scripts enabled");
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test("the npm package exposes the documented nexus command and preserves the harness alias", () => {
