@@ -143,9 +143,67 @@ test("package.json: the lib is the only export, with types, and the CLI uses the
   assert.equal(pkg.types, "dist/types/lib.d.ts");
   assert.deepEqual(pkg.bin, { nexus: "./bin/nexus.js", harness: "./bin/nexus.js" });
   assert.equal(pkg.name, "@nexus-code-ai/nexus-code");
-  assert.equal(pkg.private, false, "the scoped package is intentionally publishable");
-  // The package's prepublish hook builds the public library artifacts.
+  assert.equal(pkg.private, true, "the package stays private until a publish decision is recorded");
+  // The hook must fail closed unless the owner explicitly authorizes publication.
+  assert.match(pkg.scripts.prepublishOnly, /check-publish-guard\.mjs/);
+  assert.ok(pkg.scripts.prepublishOnly.indexOf("check-publish-guard.mjs") < pkg.scripts.prepublishOnly.indexOf("npm run build"), "publication is authorized before build side effects");
   assert.match(pkg.scripts.prepublishOnly, /npm run build/);
+});
+
+test("the publish guard denies by default and requires an owner marker with private=false", async () => {
+  const script = path.join(CLI_DIR, "scripts", "check-publish-guard.mjs");
+  const at = sandbox();
+  fs.mkdirSync(at.home);
+  const fixtureCli = path.join(at.base, "cli");
+  const fixtureScripts = path.join(fixtureCli, "scripts");
+  fs.mkdirSync(fixtureScripts, { recursive: true });
+  fs.copyFileSync(script, path.join(fixtureScripts, "check-publish-guard.mjs"));
+  const fixturePackage = path.join(fixtureCli, "package.json");
+  const writePackage = (isPrivate: boolean) => fs.writeFileSync(fixturePackage, JSON.stringify({ private: isPrivate }));
+  try {
+    writePackage(true);
+    const fixtureScript = path.join(fixtureScripts, "check-publish-guard.mjs");
+    const denied = await runNode([fixtureScript], at);
+    assert.notEqual(denied.code, 0, "no marker cannot publish");
+    assert.match(`${denied.out}${denied.err}`, /publishing is disabled|private/);
+
+    const markerCannotOverridePrivate = await runNode([fixtureScript], at, { NEXUS_NPM_PUBLISH_AUTHORIZED: "1" });
+    assert.notEqual(markerCannotOverridePrivate.code, 0, "the marker alone cannot override private=true");
+    assert.match(`${markerCannotOverridePrivate.out}${markerCannotOverridePrivate.err}`, /private/);
+
+    writePackage(false);
+    const authorized = await runNode([fixtureScript], at, { NEXUS_NPM_PUBLISH_AUTHORIZED: "1" });
+    assert.equal(authorized.code, 0, `${authorized.out}${authorized.err}`);
+
+    const missingMarker = await runNode([fixtureScript], at);
+    assert.notEqual(missingMarker.code, 0, "private=false alone cannot publish");
+    assert.match(`${missingMarker.out}${missingMarker.err}`, /owner-set NEXUS_NPM_PUBLISH_AUTHORIZED/);
+  } finally {
+    fs.rmSync(at.base, { recursive: true, force: true });
+  }
+});
+
+test("npm publish --dry-run fails in the repository before packaging while the guard is closed", { timeout: 120_000 }, async () => {
+  const at = sandbox();
+  fs.mkdirSync(at.home);
+  const clean: NodeJS.ProcessEnv = { ...process.env, HOME: at.home, XDG_CONFIG_HOME: path.join(at.home, ".config") };
+  for (const key of Object.keys(clean)) if (/^NEXUS_NPM_PUBLISH_AUTHORIZED$/i.test(key)) delete clean[key];
+  const child = spawn("npm", ["publish", "--dry-run", "--json"], { cwd: CLI_DIR, env: clean, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  child.stderr.on("data", (chunk) => (err += chunk));
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    assert.notEqual(code, 0, `${out}${err}`);
+    assert.match(`${out}${err}`, /publishing is disabled|owner-set NEXUS_NPM_PUBLISH_AUTHORIZED/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    fs.rmSync(at.base, { recursive: true, force: true });
+  }
 });
 
 test("the CLI entry still works: --version, --help and a command", { timeout: 360_000 }, async () => {
