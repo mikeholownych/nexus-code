@@ -99,6 +99,8 @@ jobs:
           fi
           echo "changed-file base: ${base:-<none>}"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
+      - name: SDK-first protocol schema and ledger parity
+        run: node cli/scripts/check_sdk_first.mjs --base "${NEXUS_CHANGED_BASE:-HEAD^}"
       - name: Static gates (typecheck, clippy, changed-file rustfmt)
         run: NEXUS_FMT_BASE="$NEXUS_CHANGED_BASE" make lint
       - run: cargo test --locked --manifest-path core/Cargo.toml
