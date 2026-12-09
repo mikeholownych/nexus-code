@@ -687,7 +687,55 @@ Evidence from `main`: `docs/PROTOCOL.md` says "The Nexus terminal UI is one such
 Known places where the SDK client is currently **not** on par with the TUI (from `cli/src/sidecar_client.ts` and `docs/PROTOCOL.md`):
 - **Checkpoint choices:** when the sidecar sends `checkpoint.choice.request`, `SidecarClient` cancels the turn ("No choice is granted on the embedder's behalf") rather than letting the embedder answer. The TUI lets the operator choose. Q20 records this as the intended fail-closed behavior for embedders; checkpoint choices remain a deliberate capability difference between the SDK and TUI. The `TurnEvent` union includes the event, but an embedder cannot answer it.
 > [DEC] Q20 (2026-12-09): checkpoint choices auto-cancel; an embedder cannot answer `checkpoint.choice.request`.
-- **Other protocol commands** (for example `slash`, `answer`, provider or model changes): not exposed by the SDK client. Whether any of them should be exposed is a separate decision; list them in the "not exposed to the SDK" table with a reason.
+- **Other protocol commands** (for example `slash`, `answer`, provider or model changes): not exposed by the SDK client. Whether any of them should be exposed is a separate decision; the SidecarClient surface table below lists each one with a reason.
+
+#### SidecarClient surface
+
+This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1. A command is exposed only when `cli/src/sidecar_client.ts` sends it. Every schema event is observable because that client emits `event` for each parsed message. A row marked not-exposed records the current client; it does not add the command.
+
+| Message | Kind | Surface | Reason |
+|---|---|---|---|
+| `approve` | command | exposed | SidecarClient sends this command with `always: false`. |
+| `cancel` | command | exposed | SidecarClient sends this command. |
+| `deny` | command | exposed | SidecarClient sends this command. |
+| `initialize` | command | exposed | SidecarClient sends this command. |
+| `prompt.submit` | command | exposed | SidecarClient sends this command. |
+| `receipt` | command | exposed | SidecarClient sends this command. |
+| `shutdown` | command | exposed | SidecarClient sends this command. |
+| `answer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `checkpoint.choice` | command | not-exposed | SidecarClient does not send it. A `checkpoint.choice.request` cancels the turn. An embedder cannot answer (Q20, decided 2026-12-09). |
+| `model.select` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `models.list` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `provider.cancel` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `provider.connect` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `provider.disconnect` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `provider.local-cancel` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `slash` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `steer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `tool.detail` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `activity` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `approval.request` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `assistant.delta` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `checkpoint.choice.request` | event | observable | SidecarClient emits this event and cancels the turn. An embedder cannot answer it (Q20, decided 2026-12-09). |
+| `error` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `file.diff` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `hello` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `history` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `initialized` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `model.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `models.catalog` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `notice` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `provider.auth` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `provider.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `receipt` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `session.state` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `slash.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `steer.ack` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `stream.stall` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `tool.detail` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `tool.end` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `tool.start` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `turn.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 
 ### 15.4 Gaps to close to be "on par" (ranked)
 
