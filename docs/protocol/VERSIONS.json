@@ -68,5 +68,10 @@
     "protocol": 1,
     "schemaSha256": "d30f9115c2a78b484347271b1d255095c57b9a1d2fc3f684f2de7f2b3f7f78c6",
     "note": "Add VERIFICATION_DEFERRED_TO_OPERATION to turn results for recovered isolated units whose frozen candidate is verified by the parent operation gate; additive sidecar protocol v1 reason."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "a5cab7d679a14704631db9d3345efe885431381743de6ce12bf0fba34f68f8e0",
+    "note": "SDK-1b: turn.result gains optional receipt_id (the active validation receipt bound to this turn's candidate) and optional usage (provider-reported inference usage summed over the turn's window); additive sidecar protocol v1 fields preserve existing meanings."
   }
 ]

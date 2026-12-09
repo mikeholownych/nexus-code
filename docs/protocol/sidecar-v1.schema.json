@@ -2265,6 +2265,10 @@
                 }
               ]
             },
+            "receipt_id": {
+              "description": "The validation receipt for this turn, when the active receipt is bound to this turn's candidate; absent otherwise (never a receipt from an earlier turn).",
+              "type": "string"
+            },
             "saved": {
               "type": "boolean"
             },
@@ -2276,6 +2280,10 @@
             },
             "type": {
               "const": "turn.result"
+            },
+            "usage": {
+              "description": "Provider-reported inference usage summed over this turn's window; absent when nothing was reported (never an estimate or a zero).",
+              "$ref": "#/$defs/UsageReport"
             },
             "v": {
               "const": 1
@@ -3055,6 +3063,30 @@
         "at",
         "status"
       ]
+    },
+    "UsageReport": {
+      "type": "object",
+      "properties": {
+        "cacheWriteTokens": {
+          "type": "number"
+        },
+        "cachedInputTokens": {
+          "type": "number"
+        },
+        "costUsd": {
+          "description": "Provider-reported cost in USD.",
+          "type": "number"
+        },
+        "inputTokens": {
+          "type": "number"
+        },
+        "outputTokens": {
+          "type": "number"
+        },
+        "reasoningTokens": {
+          "type": "number"
+        }
+      }
     },
     "VerificationEvidence": {
       "type": "object",

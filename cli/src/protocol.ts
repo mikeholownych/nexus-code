@@ -9,6 +9,7 @@ import type { ApprovalReview } from "./approval_review.js";
 import type { SlashSpec } from "./slash/catalog.js";
 import type { EvidenceStatus, ReceiptSection } from "./evidence.js";
 import type { Catalog } from "./model_catalog.js";
+import type { UsageReport } from "./usage.js";
 
 export const PROTOCOL_VERSION = 1;
 /** Maximum ACP history pages emitted for one session/load replay. */
@@ -206,7 +207,19 @@ export type SidecarEvent =
     }
   | { type: "approval.request"; id: string; turn_id: string; tool: string; subject: string; preview: string; review: ApprovalReview }
   | { type: "checkpoint.choice.request"; id: string; turn_id: string; message: string }
-  | { type: "turn.result"; turn_id: string; heading: string; line: string; turn: TurnResult; model_summary: ModelSummary | null; saved: boolean }
+  | {
+      type: "turn.result";
+      turn_id: string;
+      heading: string;
+      line: string;
+      turn: TurnResult;
+      model_summary: ModelSummary | null;
+      saved: boolean;
+      /** The validation receipt for this turn, when the active receipt is bound to this turn's candidate; absent otherwise (never a receipt from an earlier turn). */
+      receipt_id?: string;
+      /** Provider-reported inference usage summed over this turn's window; absent when nothing was reported (never an estimate or a zero). */
+      usage?: UsageReport;
+    }
   | {
       type: "slash.result";
       id: string;

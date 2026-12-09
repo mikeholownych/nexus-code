@@ -349,6 +349,13 @@ pub enum Event {
         /// False when the sidecar could not write the session record for this turn. Older sidecars omit it.
         #[serde(default = "turn_saved_by_default")]
         saved: bool,
+        /// The validation receipt for this turn, when the active receipt is bound to this turn's candidate (SDK-1b).
+        #[serde(default)]
+        receipt_id: Option<String>,
+        /// Provider-reported inference usage summed over this turn's window (SDK-1b); absent when nothing was
+        /// reported, never an estimate or a zero.
+        #[serde(default)]
+        usage: Option<Value>,
     },
     #[serde(rename = "slash.result")]
     SlashResult {
@@ -814,6 +821,7 @@ mod tests {
             turn,
             model_summary,
             saved,
+            ..
         } = event
         else {
             panic!("expected turn.result");

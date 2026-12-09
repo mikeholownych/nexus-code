@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import type { AgentObserver } from "./agent.js";
 import type { StartupEndpointProblem } from "./core/provider_recovery.js";
+import { UsageLedger, type InferenceReceipt, type UsageReport } from "./usage.js";
 import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError } from "./config.js";
 import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
 import { auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX } from "./core/agent_support.js";
@@ -854,6 +855,9 @@ export class SidecarServer {
     this.sessionTitle = label;
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     agent.setProgressListener(() => this.saveSession(label));
+    // How many receipts the process-wide usage ledger already holds, so the usage reported for this turn only
+    // covers requests made while it ran (main agent, planner/coder, subagents and auxiliary calls all share it).
+    const usageLedgerBefore = UsageLedger.global().all().length;
     let turn: TurnResult;
     try {
       turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
@@ -874,6 +878,19 @@ export class SidecarServer {
     const projected = projectTurn(turn);
     this.lastTurn = { heading, turn: projected };
     const summary = turn.execution === "COMPLETED" ? agent.getCompletionSummary() : undefined;
+    // Fail-closed binding: the active receipt can belong to an earlier turn (getActiveValidationReceipt falls back
+    // to the last persisted one), so bind it only to this turn's candidate; otherwise report none.
+    const activeReceipt = this.app.getActiveValidationReceipt();
+    const receiptId =
+      activeReceipt !== null &&
+      turn.verification !== null &&
+      activeReceipt.candidateId === turn.verification.candidateId
+        ? activeReceipt.receiptId
+        : undefined;
+    // Usage summed over the receipts added while this turn ran; absent when nothing was reported, and absent
+    // rather than an undercount when any request in the window did not report straight from the provider.
+    const usageReceipts = UsageLedger.global().all().slice(usageLedgerBefore);
+    const usage = sumTurnUsage(usageReceipts);
     this.emit({
       type: "turn.result",
       turn_id: turnId,
@@ -884,6 +901,8 @@ export class SidecarServer {
         ? { summary: summary.summary, ...(summary.notes ? { notes: summary.notes } : {}) }
         : null,
       saved,
+      ...(receiptId !== undefined ? { receipt_id: receiptId } : {}),
+      ...(usage !== undefined ? { usage } : {}),
     });
   }
 
@@ -1729,6 +1748,24 @@ function isEntryPoint(argv1: string | undefined, moduleUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Sum provider-reported usage over the receipts added while one turn ran. Absent when nothing was reported, and
+ * absent rather than an undercount when any request in the window did not report straight from the provider
+ * (`usageConfidence` other than `"provider"`): a partial sum must not look exact. */
+export function sumTurnUsage(receipts: readonly InferenceReceipt[]): UsageReport | undefined {
+  let anyNonProvider = false;
+  const total: UsageReport = {};
+  for (const receipt of receipts) {
+    const report = receipt.usage;
+    if (!report) continue;
+    if (receipt.usageConfidence !== "provider") anyNonProvider = true;
+    if (report.inputTokens !== undefined) total.inputTokens = (total.inputTokens ?? 0) + report.inputTokens;
+    if (report.outputTokens !== undefined) total.outputTokens = (total.outputTokens ?? 0) + report.outputTokens;
+    if (report.costUsd !== undefined) total.costUsd = (total.costUsd ?? 0) + report.costUsd;
+  }
+  if (anyNonProvider) return undefined;
+  return Object.keys(total).length > 0 ? total : undefined;
 }
 
 if (isEntryPoint(process.argv[1], import.meta.url)) {
