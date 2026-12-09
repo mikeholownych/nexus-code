@@ -108,7 +108,13 @@ export class SidecarClient {
   private readonly stderrChunks: Buffer[] = [];
   private stderrBytes = 0;
   private seq = 0;
-  private activePrompt?: { id: string; onApproval?: ApprovalHandler };
+  private activePrompt?: {
+    id: string;
+    onApproval?: ApprovalHandler;
+    signal?: AbortSignal;
+    pendingApproval?: { id: string; settled: boolean };
+  };
+  private approvalTail: Promise<void> = Promise.resolve();
   private helloEvent?: EventOf<"hello">;
   private exited?: SidecarExit;
   private inputFailure?: SidecarClientError;
@@ -177,8 +183,15 @@ export class SidecarClient {
     if (this.activePrompt) throw new SidecarClientError("BUSY", "a prompt is already running on this client");
     if (options.signal?.aborted) throw new SidecarClientError("ABORTED", "the prompt was aborted before it was sent");
     const id = this.nextId();
-    this.activePrompt = { id, onApproval: options.onApproval };
-    const onAbort = (): void => this.cancel();
+    const active: NonNullable<SidecarClient["activePrompt"]> = { id, onApproval: options.onApproval, signal: options.signal };
+    this.activePrompt = active;
+    const onAbort = (): void => {
+      if (active.pendingApproval && !active.pendingApproval.settled) {
+        active.pendingApproval.settled = true;
+        this.write({ type: "deny", id: active.pendingApproval.id });
+      }
+      this.cancel();
+    };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       return await this.request({ type: "prompt.submit", id, text }, id, "turn.result");
@@ -287,7 +300,17 @@ export class SidecarClient {
     }
     const event = raw as SidecarEvent;
     if (event.type === "hello") this.helloEvent ??= event;
-    else if (event.type === "approval.request") void this.answerApproval(event);
+    else if (event.type === "approval.request") {
+      const prompt = this.activePrompt;
+      if (!prompt || event.turn_id !== prompt.id || prompt.signal?.aborted || this.exited || this.shutdownPromise) {
+        this.write({ type: "deny", id: event.id });
+      } else {
+        this.approvalTail = this.approvalTail.then(
+          () => this.answerApproval(event, prompt),
+          () => this.answerApproval(event, prompt),
+        );
+      }
+    }
     // No choice is granted on the embedder's behalf (the others drop the rollback checkpoint or persist sensitive
     // content): the turn is cancelled, which the sidecar takes as the choice "cancel", instead of waiting for ever.
     else if (event.type === "checkpoint.choice.request") this.cancel();
@@ -308,16 +331,55 @@ export class SidecarClient {
     }
   }
 
-  /** Approve once only on the handler's exact "approve"; no handler, any other value or a throw is a denial. */
-  private async answerApproval(request: ApprovalRequest): Promise<void> {
+  /** Approve once only on the handler's exact "approve"; no handler, out-of-scope turn, abort, any other value or a throw is a denial. */
+  private async answerApproval(
+    request: ApprovalRequest,
+    prompt?: NonNullable<SidecarClient["activePrompt"]>,
+  ): Promise<void> {
+    if (!prompt || this.activePrompt !== prompt || prompt.signal?.aborted || this.exited || this.shutdownPromise) {
+      this.write({ type: "deny", id: request.id });
+      return;
+    }
+    const handler = prompt.onApproval;
+    if (!handler) {
+      this.write({ type: "deny", id: request.id });
+      return;
+    }
+    const pending = { id: request.id, settled: false };
+    prompt.pendingApproval = pending;
+    let onAbort: (() => void) | undefined;
     let decision: unknown = "deny";
     try {
-      decision = await this.activePrompt?.onApproval?.(request);
+      const handlerPromise = Promise.resolve().then(() => handler(request));
+      if (prompt.signal) {
+        const signal = prompt.signal;
+        decision = await new Promise<unknown>((resolve) => {
+          onAbort = () => resolve("deny");
+          signal.addEventListener("abort", onAbort, { once: true });
+          handlerPromise.then(resolve, () => resolve("deny"));
+        });
+      } else {
+        decision = await handlerPromise;
+      }
     } catch {
       decision = "deny";
+    } finally {
+      if (onAbort) prompt.signal?.removeEventListener("abort", onAbort);
+      if (prompt.pendingApproval === pending) prompt.pendingApproval = undefined;
     }
-    if (decision === "approve") this.write({ type: "approve", id: request.id, always: false });
-    else this.write({ type: "deny", id: request.id });
+    if (pending.settled) return;
+    pending.settled = true;
+    if (
+      this.activePrompt === prompt &&
+      !prompt.signal?.aborted &&
+      !this.exited &&
+      !this.shutdownPromise &&
+      decision === "approve"
+    ) {
+      this.write({ type: "approve", id: request.id, always: false });
+    } else {
+      this.write({ type: "deny", id: request.id });
+    }
   }
 
   private keepStderr(chunk: Buffer): void {

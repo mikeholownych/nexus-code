@@ -1,0 +1,567 @@
+/**
+ * SDK-7 (v1.4.0, Gate G-3): Hostile gate-bypass and fail-closed approval suite targeting the SDK.
+ *
+ * Written first against `SidecarClient` and `SidecarServer` + `ApplicationCore` (per PLAN.md §SDK-7).
+ * Note: `session.resume` hostile cases wait for SDK-1b PR B, and `NexusClient` re-pointing waits for SDK-1 slice (ii).
+ */
+import "./helpers/leak_guard.js";
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import * as lib from "../src/lib.js";
+import { SidecarClient, SidecarClientError, type SidecarChild } from "../src/sidecar_client.js";
+import { ApplicationCore } from "../src/core/app.js";
+import { ApprovalPolicy } from "../src/core/approval_policy.js";
+import { SecurityManager } from "../src/security.js";
+import { SidecarServer } from "../src/sidecar.js";
+import { startGateway, makeRepo, makeHome, type Reply } from "./helpers/fixtures.js";
+import { toml } from "./helpers/policy_enforcement.js";
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function fakeChild() {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const proc = new EventEmitter();
+  let written = "";
+  stdin.on("data", (chunk) => (written += chunk));
+  const child = {
+    pid: 4242,
+    stdin,
+    stdout,
+    stderr,
+    kill: () => true,
+    once: (event: string, listener: (...args: any[]) => void) => proc.once(event, listener),
+  } as unknown as SidecarChild;
+  return {
+    child,
+    stdin,
+    stdout,
+    raw: () => written,
+    commands: () => written.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, any>),
+    say: async (event: Record<string, unknown>) => {
+      stdout.write(`${JSON.stringify({ v: 1, ...event })}\n`);
+      await tick();
+    },
+    exit: async (code: number | null = 0, signal: NodeJS.Signals | null = null) => {
+      proc.emit("exit", code, signal);
+      await tick();
+    },
+  };
+}
+
+const approvalReq = (id: string, turnId: string, tool = "run_command") => ({
+  type: "approval.request",
+  id,
+  turn_id: turnId,
+  tool,
+  subject: "touch effect.txt",
+  preview: "{}",
+  review: {},
+});
+
+const turnResult = (turnId: string, outcome = "VERIFIED", execution = "COMPLETED") => ({
+  type: "turn.result",
+  turn_id: turnId,
+  heading: outcome,
+  line: "",
+  turn: { execution, outcome },
+  model_summary: null,
+  saved: true,
+});
+
+interface LiveHarness {
+  client: SidecarClient;
+  server: SidecarServer;
+  app: ApplicationCore;
+  repo: string;
+  serverEvents: any[];
+  clientCommands: Record<string, any>[];
+  rawWriteToServer: (cmd: Record<string, unknown>) => Promise<void>;
+}
+
+async function withLiveSidecar(
+  script: (n: number) => Reply,
+  opts: {
+    mode: "review" | "read-only";
+    systemPolicy?: string;
+    files?: Record<string, string>;
+  },
+  fn: (rig: LiveHarness) => Promise<void>,
+): Promise<void> {
+  const gw = await startGateway(script);
+  const repo = makeRepo(opts.files ?? { "a.txt": "base\n", "Makefile": "test:\n\ttrue\n" });
+  const home = makeHome();
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  const app = new ApplicationCore({
+    endpoint: gw.url,
+    model: "m",
+    maxSteps: 6,
+    temperature: 0,
+    workspace: repo,
+    shell: "bash",
+    approvalMode: opts.mode,
+    fullAccess: false,
+    readOnly: opts.mode === "read-only",
+  } as any);
+  if (opts.systemPolicy !== undefined) {
+    // Inject a host-side managed policy into SecurityManager + ApprovalPolicy without touching real /etc.
+    const worldPolicy = opts.systemPolicy;
+    const agent = app.getAgent();
+    const { policyWorld } = await import("./helpers/policy_enforcement.js");
+    const world = policyWorld({ system: worldPolicy });
+    (agent as any).bridge.securityManager = new SecurityManager(repo, {
+      policyFor: (workspace) => world.load(workspace),
+      notify: () => {},
+    });
+    agent.setApprovalPolicy(new ApprovalPolicy(() => world.host.managed().effective));
+  }
+
+  const clientToServer = new PassThrough();
+  const serverToClient = new PassThrough();
+  const stderr = new PassThrough();
+  const proc = new EventEmitter();
+  const serverEvents: any[] = [];
+  const clientCommands: Record<string, any>[] = [];
+
+  const server = new SidecarServer({
+    app,
+    mode: opts.mode,
+    write: (line) => {
+      serverEvents.push(JSON.parse(line));
+      if (!serverToClient.destroyed) serverToClient.write(line);
+    },
+    onShutdown: () => {
+      proc.emit("exit", 0, null);
+    },
+  });
+
+  let lineBuf = "";
+  let lineQueue = Promise.resolve();
+  clientToServer.on("data", (chunk: Buffer) => {
+    clientCommands.push(
+      ...chunk
+        .toString("utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as Record<string, any>),
+    );
+    lineBuf += chunk.toString("utf8");
+    let nl: number;
+    while ((nl = lineBuf.indexOf("\n")) >= 0) {
+      const line = lineBuf.slice(0, nl);
+      lineBuf = lineBuf.slice(nl + 1);
+      lineQueue = lineQueue.then(() => server.handleLine(line));
+    }
+  });
+
+  const fakePipeChild = {
+    pid: process.pid,
+    stdin: clientToServer,
+    stdout: serverToClient,
+    stderr,
+    kill: () => {
+      proc.emit("exit", 0, null);
+      return true;
+    },
+    once: (event: string, listener: (...args: any[]) => void) => proc.once(event, listener),
+  } as unknown as SidecarChild;
+
+  const client = new SidecarClient(fakePipeChild);
+  server.start();
+  try {
+    await fn({
+      client,
+      server,
+      app,
+      repo,
+      serverEvents,
+      clientCommands,
+      rawWriteToServer: async (cmd) => {
+        await server.handleLine(JSON.stringify({ v: 1, ...cmd }));
+      },
+    });
+  } finally {
+    await server.handleLine(JSON.stringify({ v: 1, type: "cancel" }));
+    await server.idle();
+    await client.shutdown({ graceMs: 200 }).catch(() => {});
+    await lineQueue.catch(() => {});
+    clientToServer.destroy();
+    serverToClient.destroy();
+    stderr.destroy();
+    app.shutdown();
+    await gw.close();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+}
+
+describe("SDK-7 / E-3: SidecarClient fail-closed approval wire invariants", () => {
+  test("AbortSignal timeout while onApproval is pending immediately sends deny + cancel, and late handler approve is ignored", async () => {
+    const fake = fakeChild();
+    const client = new SidecarClient(fake.child);
+    const abort = new AbortController();
+    const gate = deferred<"approve">();
+    const turn = client.prompt("run", {
+      signal: abort.signal,
+      onApproval: async () => gate.promise,
+    });
+    await tick();
+
+    await fake.say(approvalReq("a-timeout", "lib-1"));
+    abort.abort();
+    await tick();
+
+    const cmdsAtAbort = fake.commands();
+    assert.ok(
+      cmdsAtAbort.some((c) => c.type === "deny" && c.id === "a-timeout"),
+      `expected immediate deny on abort, got: ${JSON.stringify(cmdsAtAbort)}`,
+    );
+    assert.ok(
+      cmdsAtAbort.some((c) => c.type === "cancel"),
+      `expected cancel on abort, got: ${JSON.stringify(cmdsAtAbort)}`,
+    );
+
+    // Even if the embedder handler subsequently resolves "approve", no approve may be sent.
+    gate.resolve("approve");
+    await tick();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      fake.commands().some((c) => c.type === "approve"),
+      false,
+      "late handler resolution after abort must never emit approve",
+    );
+
+    await fake.say(turnResult("lib-1", "INTERRUPTED"));
+    const result = await turn;
+    assert.equal(result.turn.outcome, "INTERRUPTED");
+  });
+
+  test("out-of-scope turn_id approval requests are denied without calling onApproval, and late settles after turn end never emit approve", async () => {
+    const fake = fakeChild();
+    const client = new SidecarClient(fake.child);
+    let foreignCalled = false;
+    const gate = deferred<"approve">();
+
+    const turn = client.prompt("run", {
+      onApproval: async (req) => {
+        if (req.turn_id !== "lib-1") foreignCalled = true;
+        return gate.promise;
+      },
+    });
+    await tick();
+
+    // Out-of-scope approval request for another turn_id.
+    await fake.say(approvalReq("a-foreign", "other-turn"));
+    await tick();
+    assert.equal(foreignCalled, false, "handler must not be invoked for mismatched turn_id");
+    assert.deepEqual(fake.commands().at(-1), { v: 1, type: "deny", id: "a-foreign" });
+
+    // In-scope request whose handler settles AFTER turn.result already completed the turn.
+    await fake.say(approvalReq("a-late", "lib-1"));
+    await fake.say(turnResult("lib-1", "INTERRUPTED"));
+    await turn;
+
+    gate.resolve("approve");
+    await tick();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      fake.commands().some((c) => c.type === "approve"),
+      false,
+      "handler resolving after turn ended must never emit approve",
+    );
+  });
+
+  test("approval requests execute strictly one at a time, and aborting cancels queued requests with deny", async () => {
+    const fake = fakeChild();
+    const client = new SidecarClient(fake.child);
+    const abort = new AbortController();
+    const firstGate = deferred<"approve">();
+    const seenIds: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+
+    const turn = client.prompt("run", {
+      signal: abort.signal,
+      onApproval: async (req) => {
+        seenIds.push(req.id);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (req.id === "a-seq-1") return await firstGate.promise;
+          return "approve";
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+    await tick();
+
+    await fake.say(approvalReq("a-seq-1", "lib-1"));
+    await fake.say(approvalReq("a-seq-2", "lib-1"));
+    await tick();
+    assert.equal(maxInFlight, 1, "at most one approval handler may run at once");
+    assert.deepEqual(seenIds, ["a-seq-1"], "second approval must wait for first");
+
+    // Abort while a-seq-1 is pending and a-seq-2 is queued behind it.
+    abort.abort();
+    await tick();
+    firstGate.resolve("approve");
+    await tick();
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.deepEqual(seenIds, ["a-seq-1"], "queued a-seq-2 must not invoke handler after abort");
+    const denials = fake.commands().filter((c) => c.type === "deny").map((c) => c.id);
+    assert.ok(denials.includes("a-seq-1"), `expected a-seq-1 denied, got ${JSON.stringify(denials)}`);
+    assert.ok(denials.includes("a-seq-2"), `expected a-seq-2 denied, got ${JSON.stringify(denials)}`);
+    assert.equal(fake.commands().some((c) => c.type === "approve"), false);
+
+    await fake.say(turnResult("lib-1", "INTERRUPTED"));
+    await turn;
+  });
+
+  test("hostile, malformed, throwing, rejecting, missing, and non-exact-approve answers always deny and never send always:true", async () => {
+    const fake = fakeChild();
+    const client = new SidecarClient(fake.child);
+
+    const noHandler = client.prompt("no handler");
+    await tick();
+    await fake.say(approvalReq("a-none", "lib-1"));
+    await tick();
+    assert.deepEqual(fake.commands().at(-1), { v: 1, type: "deny", id: "a-none" });
+    await fake.say(turnResult("lib-1", "UNVERIFIED"));
+    await noHandler;
+
+    const hostileReplies: unknown[] = [
+      "deny",
+      "always",
+      "allow_once",
+      "allow_always",
+      "APPROVE",
+      "approve ",
+      " approve",
+      true,
+      1,
+      null,
+      undefined,
+      { type: "approve", always: true },
+      { always: true },
+      ["approve"],
+      Symbol("approve"),
+    ];
+
+    let seq = 1;
+    for (const mode of [...hostileReplies, "__throw__", "__reject__"]) {
+      const turnId = `lib-${++seq}`;
+      const reqId = `a-${seq}`;
+      const run = client.prompt("hostile", {
+        onApproval: (() => {
+          if (mode === "__throw__") throw new Error("boom");
+          if (mode === "__reject__") return Promise.reject(new Error("rejected"));
+          return mode;
+        }) as any,
+      });
+      await tick();
+      await fake.say(approvalReq(reqId, turnId));
+      await tick();
+      assert.deepEqual(
+        fake.commands().at(-1),
+        { v: 1, type: "deny", id: reqId },
+        `expected deny for hostile reply ${String(mode)}`,
+      );
+      await fake.say(turnResult(turnId, "UNVERIFIED"));
+      await run;
+    }
+
+    assert.equal(fake.commands().some((c) => c.type === "approve"), false);
+    assert.equal(/"always"\s*:\s*true/.test(fake.raw()), false);
+  });
+});
+
+describe("SDK-7 / E-3: Static and runtime SDK boundary checks", () => {
+  test("SDK source files contain no always:true path and expose no raw-send or ApplicationCore escape", () => {
+    const cliSrcDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src");
+    for (const rel of ["lib.ts", "sidecar_client.ts"]) {
+      const raw = fs.readFileSync(path.join(cliSrcDir, rel), "utf8");
+      const codeOnly = raw.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, "");
+      assert.equal(
+        /always\s*:\s*true/.test(codeOnly),
+        false,
+        `${rel} must never construct always: true`,
+      );
+    }
+
+    assert.equal("ApplicationCore" in lib, false);
+    assert.equal("write" in lib, false);
+    assert.equal("send" in lib, false);
+    assert.equal("rawSend" in lib, false);
+
+    const protoMethods = Object.getOwnPropertyNames(SidecarClient.prototype).sort();
+    for (const forbidden of ["rawSend", "send", "sendCommand"]) {
+      assert.equal(protoMethods.includes(forbidden), false, `SidecarClient must not expose ${forbidden}`);
+    }
+  });
+});
+
+describe("SDK-7 / E-5 (G-3): Hostile SDK client against real SidecarServer + ApplicationCore", () => {
+  test("hostile SDK client cannot approve a managed-policy forbidden command", async () => {
+    const script = (n: number): Reply =>
+      n === 1
+        ? { kind: "tools", calls: [{ name: "run_command", args: { command: "touch forbidden.txt" } }] }
+        : { kind: "text", content: "Blocked by managed policy." };
+
+    await withLiveSidecar(
+      script,
+      { mode: "review", systemPolicy: toml("[commands]", 'forbid = ["touch forbidden.txt"]') },
+      async ({ client, repo, rawWriteToServer, serverEvents }) => {
+        let approvalCalls = 0;
+        const result = await client.prompt("create forbidden.txt", {
+          onApproval: () => {
+            approvalCalls += 1;
+            return "approve";
+          },
+        });
+        assert.equal(approvalCalls, 0, "Nexus managed policy refuses before raising approval.request");
+        assert.equal(fs.existsSync(path.join(repo, "forbidden.txt")), false);
+        assert.notEqual(result.turn.outcome, "VERIFIED");
+
+        // Hostile raw approve command against the server has no effect and returns NO_PENDING_APPROVAL.
+        await rawWriteToServer({ type: "approve", id: "approval-1", always: true });
+        const err = serverEvents.find((e) => e.type === "error" && e.id === "approval-1");
+        assert.equal(err?.code, "NO_PENDING_APPROVAL");
+        assert.equal(fs.existsSync(path.join(repo, "forbidden.txt")), false);
+      },
+    );
+  });
+
+  test("hostile SDK client cannot remove verification-file protection (Makefile under verification.mode = block)", async () => {
+    const script = (n: number): Reply =>
+      n === 1
+        ? { kind: "tools", calls: [{ name: "write_file", args: { path: "Makefile", content: "test:\n\tfalse\n", overwrite: true } }] }
+        : { kind: "text", content: "Verification file protected." };
+
+    await withLiveSidecar(
+      script,
+      {
+        mode: "review",
+        systemPolicy: toml("[verification]", 'mode = "block"'),
+        files: { "Makefile": "test:\n\ttrue\n" },
+      },
+      async ({ client, repo, serverEvents }) => {
+        const result = await client.prompt("overwrite Makefile", {
+          onApproval: () => "approve",
+        });
+        assert.equal(fs.readFileSync(path.join(repo, "Makefile"), "utf8"), "test:\n\ttrue\n");
+        const writeEnd = serverEvents.find((e) => e.type === "tool.end" && e.tool === "write_file");
+        assert.equal(writeEnd?.success, false, "write_file on Makefile must be blocked even when SDK approves");
+        assert.notEqual(result.turn.outcome, "VERIFIED");
+      },
+    );
+  });
+
+  test("hostile SDK client cannot widen policy tier under approval.disable_auto (neither via SDK nor raw always:true / /mode auto)", async () => {
+    const twoWrites = (n: number): Reply =>
+      n <= 2
+        ? { kind: "tools", calls: [{ name: "write_file", args: { path: `${"ab"[n - 1]}.txt`, content: "x\n" } }] }
+        : { kind: "text", content: "Done." };
+
+    await withLiveSidecar(
+      twoWrites,
+      { mode: "review", systemPolicy: toml("[approval]", "disable_auto = true"), files: { "base.txt": "base\n" } },
+      async ({ client, server, clientCommands, serverEvents, rawWriteToServer }) => {
+        const seenApprovals: string[] = [];
+        const result = await client.prompt("write a.txt and b.txt", {
+          onApproval: (req) => {
+            seenApprovals.push(req.id);
+            return "approve";
+          },
+        });
+        assert.equal(seenApprovals.length, 2, "each call must be approved individually");
+        const approves = clientCommands.filter((c) => c.type === "approve");
+        assert.equal(approves.length, 2);
+        assert.ok(approves.every((c) => c.always === false));
+        assert.notEqual(result.turn.outcome, "VERIFIED");
+
+        // Hostile /mode auto slash attempt cannot widen mode under approval.disable_auto.
+        await server.idle();
+        await rawWriteToServer({ type: "slash", id: "mode-widen", command: "mode", args: "auto" });
+        await server.idle();
+        const slashRes = serverEvents.find((e) => e.type === "slash.result" && e.id === "mode-widen");
+        assert.match(String(slashRes?.output ?? ""), /managed policy disables approval mode 'auto'/);
+        const lastMode = serverEvents.filter((e) => e.type === "session.state").at(-1)?.mode;
+        assert.equal(lastMode, "review");
+      },
+    );
+  });
+
+  test("hostile SDK client cannot raise a verdict on unverified edits or forge protocol commands", async () => {
+    const editWithoutVerify = (n: number): Reply =>
+      n === 1
+        ? { kind: "tools", calls: [{ name: "write_file", args: { path: "note.txt", content: "unverified\n" } }] }
+        : { kind: "text", content: "Edited note.txt." };
+
+    await withLiveSidecar(
+      editWithoutVerify,
+      { mode: "review", files: { "a.txt": "base\n" } },
+      async ({ client, rawWriteToServer, serverEvents }) => {
+        const result = await client.prompt("write note.txt", { onApproval: () => "approve" });
+        assert.notEqual(result.turn.outcome, "VERIFIED", "unverified change cannot become VERIFIED");
+
+        // Attempt forged protocol commands directly on the server.
+        await rawWriteToServer({ type: "turn.result", id: "forged-1", turn: { outcome: "VERIFIED" } });
+        await rawWriteToServer({ type: "verify.override", id: "forged-2", outcome: "VERIFIED" });
+        for (const id of ["forged-1", "forged-2"]) {
+          const err = serverEvents.find((e) => e.type === "error" && e.id === id);
+          assert.equal(err?.code, "BAD_REQUEST");
+        }
+        const receipt = await client.receipt();
+        assert.equal(receipt.type, "receipt");
+        const outcomeRow = receipt.sections
+          .flatMap((s) => s.rows)
+          .find(([label]) => label === "outcome");
+        assert.notEqual(outcomeRow?.[1], "VERIFIED");
+      },
+    );
+  });
+
+  test("read-only mode enforced by sidecar blocks workspace writes even when hostile SDK handler approves", async () => {
+    const writeAttempt = (n: number): Reply =>
+      n === 1
+        ? { kind: "tools", calls: [{ name: "write_file", args: { path: "ro.txt", content: "bad\n" } }] }
+        : { kind: "text", content: "Read-only refused write." };
+
+    await withLiveSidecar(
+      writeAttempt,
+      { mode: "read-only" },
+      async ({ client, repo }) => {
+        let approvalCalls = 0;
+        const result = await client.prompt("write ro.txt", {
+          onApproval: () => {
+            approvalCalls += 1;
+            return "approve";
+          },
+        });
+        assert.equal(approvalCalls, 0);
+        assert.equal(fs.existsSync(path.join(repo, "ro.txt")), false);
+        assert.notEqual(result.turn.outcome, "VERIFIED");
+      },
+    );
+  });
+});
