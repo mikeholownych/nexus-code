@@ -52,4 +52,6 @@ test("CI runs the SDK-first gate after resolving the changed-file base", () => {
   const gate = workflow.indexOf("node cli/scripts/check_sdk_first.mjs --base");
   const staticGates = workflow.indexOf("name: Static gates");
   assert.ok(base >= 0 && gate > base && staticGates > gate, "SDK-first must run with the resolved base before other static checks");
+  const checker = fs.readFileSync(path.resolve("../cli/scripts/check_sdk_first.mjs"), "utf8");
+  assert.match(checker, /sdk_bypass_source_scan\.mjs/);
 });

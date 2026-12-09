@@ -60,10 +60,17 @@ function runParityTests() {
   return result.status ?? 1;
 }
 
+function runSourceBypassScan(base) {
+  const result = spawnSync(process.execPath, [path.join(cliRoot, "scripts", "sdk_bypass_source_scan.mjs"), "--base", base], { cwd: repoRoot, stdio: "inherit" });
+  return result.status ?? 1;
+}
+
 export function main(args = process.argv.slice(2)) {
   try {
     const base = parseBase(args);
     const changed = changedPaths(base);
+    const sourceScanStatus = runSourceBypassScan(base);
+    if (sourceScanStatus !== 0) return sourceScanStatus;
     const result = sdkFirstRequirements(changed, allRepositoryPaths());
     if (!result.required) {
       console.log("SDK-first: no protocol surface or schema/ledger changes; skipped.");

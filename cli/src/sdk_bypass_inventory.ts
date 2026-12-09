@@ -95,7 +95,43 @@ function extractWorkflowRunCommands(source: string): string[] {
   return commands;
 }
 
-function shellCommandWords(source: string): string[][] {
+function shellCommandWords(source: string, depth = 0): string[][] {
+  const nested: string[][] = [];
+  if (depth < 8) {
+    let quote: "'" | '"' | null = null;
+    for (let i = 0; i < source.length; i++) {
+      const char = source[i];
+      if (char === "\\" && quote !== "'" && i + 1 < source.length) { i++; continue; }
+      if (quote === "'") { if (char === "'") quote = null; continue; }
+      if (quote === '"' && char === '"') { quote = null; continue; }
+      if (char === "'" && quote === null) { quote = "'"; continue; }
+      if (char === '"' && quote === null) { quote = '"'; continue; }
+      if (char === "`") {
+        let end = i + 1;
+        while (end < source.length && (source[end] !== "`" || source[end - 1] === "\\")) end++;
+        if (end < source.length) nested.push(...shellCommandWords(source.slice(i + 1, end), depth + 1));
+        i = end;
+        continue;
+      }
+      if (char === "$" && source[i + 1] === "(") {
+        let level = 1;
+        let innerQuote: "'" | '"' | null = null;
+        let end = i + 2;
+        for (; end < source.length && level > 0; end++) {
+          const current = source[end];
+          if (current === "\\" && innerQuote !== "'" && end + 1 < source.length) { end++; continue; }
+          if (innerQuote === "'") { if (current === "'") innerQuote = null; continue; }
+          if (innerQuote === '"') { if (current === '"') innerQuote = null; continue; }
+          if (current === "'") innerQuote = "'";
+          else if (current === '"') innerQuote = '"';
+          else if (current === "(") level++;
+          else if (current === ")") level--;
+        }
+        if (level === 0) nested.push(...shellCommandWords(source.slice(i + 2, end - 1), depth + 1));
+        i = end - 1;
+      }
+    }
+  }
   const commands: string[][] = [];
   let words: string[] = [];
   let word = "";
@@ -134,7 +170,7 @@ function shellCommandWords(source: string): string[][] {
     started = true;
   }
   finishCommand();
-  return commands;
+  return [...commands, ...nested];
 }
 
 function isNexusInvocation(words: string[]): boolean {
@@ -143,7 +179,14 @@ function isNexusInvocation(words: string[]): boolean {
   while (["env", "command", "exec", "sudo"].includes(words[index])) index++;
   const executable = words[index] ?? "";
   if (/(?:^|\/)nexus(?:\.exe)?$/.test(executable) || /^\$(?:NEXUS(?:_[A-Z0-9]+)?|\{NEXUS(?:_[A-Z0-9]+)?(?::[^}]*)?\})/.test(executable)) return true;
-  if (["npx", "bunx", "pnpm", "yarn"].includes(executable) && words[index + 1] === "nexus") return true;
+  if (["npx", "bunx", "pnpm", "yarn"].includes(executable)) {
+    let packageIndex = index + 1;
+    while (packageIndex < words.length && words[packageIndex].startsWith("-")) {
+      const option = words[packageIndex++];
+      if (["--package", "-p"].includes(option)) packageIndex++;
+    }
+    if (words[packageIndex] === "nexus") return true;
+  }
   return executable === "node" && /(?:^|\/)cli\/src\/index\.ts$/.test(words[index + 1] ?? "");
 }
 
@@ -187,4 +230,41 @@ export function assertWorkflowCandidatesInventoried(root: string, inventoriedPat
   const allowed = new Set(inventoriedPaths);
   const unknown = findWorkflowCandidates(root).filter((file) => !allowed.has(file));
   if (unknown.length) throw new Error(`unlisted Nexus workflow candidate(s): ${unknown.join(", ")}`);
+}
+
+/** Derive the 13 component records from the authoritative SDK.md §16.1 table. */
+export function parseSdkInventorySpec(markdown: string): Array<{ id: number; name: string; classification: string; source_paths: string[] }> {
+  const rows: Array<{ id: number; name: string; classification: string; source_paths: string[] }> = [];
+  const sectionStart = markdown.search(/^### 16\.1\b.*$/m);
+  if (sectionStart < 0) throw new Error("SDK.md is missing §16.1 inventory table");
+  const afterHeading = markdown.slice(sectionStart);
+  const nextSection = afterHeading.search(/^### 16\.2\b.*$/m);
+  const section = nextSection < 0 ? afterHeading : afterHeading.slice(0, nextSection);
+  const rootFor = (file: string) => {
+    if (file.startsWith("cli/src/")) return "cli/src/";
+    if (file.startsWith("core/src/")) return file.slice(0, file.lastIndexOf("/") + 1);
+    if (file.startsWith("action/")) return "action/";
+    if (file.startsWith("examples/")) return file.slice(0, file.lastIndexOf("/") + 1);
+    return "";
+  };
+  for (const line of section.split(/\r?\n/)) {
+    const cells = line.split("|").map((cell) => cell.trim());
+    if (cells.length < 8 || !/^\d+$/.test(cells[1] ?? "")) continue;
+    const id = Number(cells[1]);
+    const componentCell = cells[2] ?? "";
+    const plainName = componentCell.replace(/\([^)]*\)/g, "").replace(/`/g, "").replace(/\s+/g, " ").trim();
+    const sourcePaths = [...componentCell.matchAll(/`([^`]+)`/g)]
+      .map(([, value]) => value)
+      .filter((value) => /\.(?:ts|tsx|rs|mjs|js|yml|yaml)$/.test(value));
+    const fullPath = sourcePaths.find((value) => value.includes("/")) ?? "";
+    const root = rootFor(fullPath);
+    const resolved = sourcePaths.map((value) => /^(?:cli\/src|core\/src|action|examples)\//.test(value) ? value : `${root}${value}`);
+    const policyCell = cells[4] ?? "";
+    const classification = /\bNot determined\b/i.test(policyCell) ? "undetermined"
+      : /\bIndirect\b/i.test(policyCell) ? "indirect"
+        : /\bPartly\b/i.test(policyCell) ? "partial"
+          : /\bYes\b/i.test(policyCell) ? "bypass" : "contract";
+    rows.push({ id, name: plainName, classification, source_paths: resolved });
+  }
+  return rows;
 }

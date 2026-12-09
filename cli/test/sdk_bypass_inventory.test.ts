@@ -6,31 +6,17 @@ import test from "node:test";
 
 const INVENTORY = path.resolve("../docs/protocol/sdk_bypass_inventory.json");
 
-const AUTHORITATIVE_COMPONENTS = [
-  [1, "Rust TUI", "contract", ["core/src/bin/nexus_tui/sidecar.rs", "core/src/bin/nexus_tui/protocol.rs"]],
-  [2, "Node REPL / nexus run", "bypass", ["cli/src/repl.ts", "cli/src/index.ts"]],
-  [3, "ACP server nexus acp", "partial", ["cli/src/acp_stdio.ts"]],
-  [4, "GitHub Action, run", "bypass", ["action/action.yml"]],
-  [5, "GitHub Action, verify", "bypass", ["action/verify/action.yml"]],
-  [6, "nexus run --output stream-json", "bypass", ["cli/src/stream_json.ts"]],
-  [7, "Batch and team", "bypass", ["cli/src/batch.ts", "cli/src/batch_plan_execution.ts", "cli/src/team.ts"]],
-  [8, "Background runner / jobs", "bypass", ["cli/src/background_cli.ts", "cli/src/core/job_runner.ts", "cli/src/core/job_worker.ts"]],
-  [9, "Schedules and triggers", "indirect", ["cli/src/schedule_cli.ts", "cli/src/triggers_cli.ts", "cli/src/core/scheduler.ts", "cli/src/core/trigger_firer.ts"]],
-  [10, "MCP server serve-mcp", "bypass", ["cli/src/mcp.ts"]],
-  [11, "Unix-socket attach", "contract", ["cli/src/session_socket.ts", "examples/attach/attach.mjs"]],
-  [12, "Embedding example", "contract", ["examples/embed/embed.mjs"]],
-  [13, "Audit export", "undetermined", ["cli/src/audit_cli.ts"]],
-] as const;
-
 async function scanner() {
   return import("../src/sdk_bypass_inventory.js");
 }
 
-test("checked-in inventory maps every authoritative SDK.md §16.1 component exactly once", () => {
+test("checked-in inventory maps every authoritative SDK.md §16.1 component exactly once", async () => {
   const parsed = JSON.parse(fs.readFileSync(INVENTORY, "utf8"));
+  const { parseSdkInventorySpec } = await scanner();
+  const spec = fs.readFileSync(path.resolve("../docs/v1.4.0/SDK.md"), "utf8");
   assert.deepEqual(
     parsed.components.map((component: { id: number; name: string; classification: string; source_paths: string[] }) => [component.id, component.name, component.classification, component.source_paths]),
-    AUTHORITATIVE_COMPONENTS,
+    parseSdkInventorySpec(spec).map((component: { id: number; name: string; classification: string; source_paths: string[] }) => [component.id, component.name, component.classification, component.source_paths]),
   );
   const repo = path.resolve("..");
   for (const component of parsed.components as Array<{ name: string; source_paths: string[] }>) {
@@ -57,13 +43,30 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   fs.writeFileSync(path.join(workflowDir, "not-a-command.yml"), `jobs:\n  safe:\n    steps:\n      - run: echo "nexus run --json"\n`);
   fs.writeFileSync(path.join(workflowDir, "multiline.yml"), `jobs:\n  m:\n    steps:\n      - run: |\n          echo start\n          ./node_modules/.bin/nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "variable.yml"), `jobs:\n  v:\n    steps:\n      - run: "$NEXUS run --json"\n`);
+  fs.writeFileSync(path.join(workflowDir, "assignment-substitution.yml"), `jobs:\n  s:\n    steps:\n      - run: |\n          version=$(nexus --version)\n`);
+  fs.writeFileSync(path.join(workflowDir, "quoted-substitution.yml"), `jobs:\n  s:\n    steps:\n      - run: |\n          echo "$(nexus verify --json)"\n`);
+  fs.writeFileSync(path.join(workflowDir, "backtick-substitution.yml"), `jobs:\n  s:\n    steps:\n      - run: |\n          version=\`nexus --version\`\n`);
+  fs.writeFileSync(path.join(workflowDir, "npx-yes.yml"), `jobs:\n  s:\n    steps:\n      - run: npx --yes nexus verify --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "single-quoted-literal.yml"), `jobs:\n  s:\n    steps:\n      - run: echo '$(nexus run --json)'\n`);
 
   const { findWorkflowCandidates } = await scanner();
   assert.deepEqual(findWorkflowCandidates(root), [
+    ".github/workflows/assignment-substitution.yml",
+    ".github/workflows/backtick-substitution.yml",
     ".github/workflows/multiline.yml",
+    ".github/workflows/npx-yes.yml",
+    ".github/workflows/quoted-substitution.yml",
     ".github/workflows/quoted.yml",
     ".github/workflows/variable.yml",
   ]);
+});
+
+test("new in-process bypass candidates in unlisted source files are rejected", async () => {
+  const { findUnlistedNewSourceBypasses } = await import("../scripts/sdk_bypass_source_scan.mjs");
+  const candidates = findUnlistedNewSourceBypasses([
+    { path: "cli/src/new_surface.ts", before: "", after: `import { AutonomousAgent } from "./agent.js";\nimport { createAdmittedApplicationCore, VerifyService } from "./core/app.js";\nnew AutonomousAgent();\ncreateAdmittedApplicationCore();\nnew VerifyService();` },
+  ], []);
+  assert.deepEqual(candidates, [{ path: "cli/src/new_surface.ts", symbols: ["AutonomousAgent", "VerifyService", "createAdmittedApplicationCore"] }]);
 });
 
 test("an unlisted candidate workflow is rejected, while an explicitly inventoried path passes", async (t) => {
