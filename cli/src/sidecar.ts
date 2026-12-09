@@ -24,6 +24,48 @@ import { countDiffLines, previewDiff, visibleControls } from "./file_diff.js";
 import type { ChatMessage, ApprovalMode } from "./types.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { STEERING_PREFIX } from "./core/objective.js";
+import type { ValidationReceipt } from "./core/candidate.js";
+import { UsageLedger, type InferenceReceipt } from "./usage.js";
+import type { TurnUsage } from "./protocol.js";
+
+/** A receipt is attributable only to this turn's own passing verification and still-valid candidate. */
+export function bindTurnReceiptId(receipt: ValidationReceipt | null, turn: TurnResult): string | undefined {
+  if (
+    !receipt ||
+    receipt.status !== "PASSED" ||
+    typeof receipt.receiptId !== "string" ||
+    receipt.receiptId.length === 0 ||
+    receipt.invalidationReason !== undefined ||
+    receipt.invalidatedAt !== undefined ||
+    turn.outcome !== "VERIFIED" ||
+    turn.verification?.status !== "PASSED" ||
+    !turn.verification.candidateId ||
+    receipt.candidateId !== turn.verification.candidateId
+  ) return undefined;
+  return receipt.receiptId;
+}
+
+/** Sum complete provider-reported fields for one turn; ambiguous requests suppress the aggregate. */
+export function sumTurnUsage(receipts: readonly InferenceReceipt[]): TurnUsage | undefined {
+  if (receipts.length === 0 || receipts.some((receipt) => receipt.usageConfidence !== "provider" || receipt.usage === undefined)) {
+    return undefined;
+  }
+  const reports = receipts.map((receipt) => receipt.usage!);
+  const result: TurnUsage = {};
+  for (const field of ["inputTokens", "outputTokens"] as const) {
+    const values = reports.map((report) => report[field]);
+    if (values.every((value): value is number => typeof value === "number" && Number.isFinite(value))) {
+      result[field] = values.reduce((sum, value) => sum + value, 0);
+    }
+  }
+  if (receipts.every((receipt) => receipt.costConfidence === "provider-reported")) {
+    const values = reports.map((report) => report.costUsd);
+    if (values.every((value): value is number => typeof value === "number" && Number.isFinite(value))) {
+      result.costUsd = values.reduce((sum, value) => sum + value, 0);
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
 
 /** Bounded ACP history replay: pages stay small and complete transcripts never exceed this connection budget. */
 const HISTORY_PAGE_TARGET_BYTES = 32 * 1024;
@@ -854,6 +896,7 @@ export class SidecarServer {
     this.sessionTitle = label;
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     agent.setProgressListener(() => this.saveSession(label));
+    const usageStart = UsageLedger.global().all().length;
     let turn: TurnResult;
     try {
       turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
@@ -874,6 +917,13 @@ export class SidecarServer {
     const projected = projectTurn(turn);
     this.lastTurn = { heading, turn: projected };
     const summary = turn.execution === "COMPLETED" ? agent.getCompletionSummary() : undefined;
+    let receiptId: string | undefined;
+    try {
+      receiptId = bindTurnReceiptId(this.app.getActiveValidationReceipt(), turn);
+    } catch {
+      // A receipt lookup failure must not stop or mislabel a completed turn.
+    }
+    const usage = sumTurnUsage(UsageLedger.global().all().slice(usageStart));
     this.emit({
       type: "turn.result",
       turn_id: turnId,
@@ -884,6 +934,8 @@ export class SidecarServer {
         ? { summary: summary.summary, ...(summary.notes ? { notes: summary.notes } : {}) }
         : null,
       saved,
+      ...(receiptId !== undefined ? { receipt_id: receiptId } : {}),
+      ...(usage !== undefined ? { usage } : {}),
     });
   }
 
