@@ -448,6 +448,7 @@ test("CLI operation run enforces its persisted per-unit tool cap at dispatch", {
   const store = new OperationStore(workspace, path.join(stateDir, "tasks"));
   const observedPolicies: Array<number | undefined> = [];
   const requests: any[] = [];
+  let policyReadFailed = false;
   const server = http.createServer((request, response) => {
     if (request.method === "GET" && request.url?.endsWith("/models")) {
       response.writeHead(200, { "content-type": "application/json" });
@@ -466,9 +467,10 @@ test("CLI operation run enforces its persisted per-unit tool cap at dispatch", {
       requests.push(JSON.parse(body));
       try {
         observedPolicies.push(store.load(operationId).policy.maxToolInvocationsPerUnit);
-      } catch (error) {
+      } catch {
+        policyReadFailed = true;
         response.writeHead(500);
-        response.end(String(error));
+        response.end("fixture policy read failed");
         return;
       }
       response.writeHead(200, { "content-type": "text/event-stream" });
@@ -534,6 +536,7 @@ test("CLI operation run enforces its persisted per-unit tool cap at dispatch", {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 
   assert.equal(result.signal, null, stderr);
+  assert.equal(policyReadFailed, false, "the durable policy must be readable before the provider request");
   assert.equal(requests.length, 1, `the cap stops the turn before another provider request; exit=${result.code}; stdout=${stdout}; stderr=${stderr}`);
   assert.deepEqual(observedPolicies, [1], "the durable policy is readable before the first provider request");
   assert.equal(fs.readFileSync(path.join(workspace, "first.txt"), "utf8"), "first");
