@@ -76,6 +76,7 @@ type Event<T extends SidecarEvent["type"]> = Extract<SidecarEvent, { type: T }>;
 export const SIDECAR_EVENT_DISPOSITION: Record<SidecarEvent["type"], { disposition: "mapped" | "consumed" | "dropped"; why: string }> = {
   hello: { disposition: "consumed", why: "session start: the protocol version and the capabilities `receipt` and `tool.detail` are required" },
   initialized: { disposition: "consumed", why: "session start: the answer to the adapter's own initialize" },
+  "session.resumed": { disposition: "consumed", why: "experimental session resume acknowledgement is followed by history replay and current state" },
   "session.state": { disposition: "mapped", why: "sessionId and _meta posture of session/new and session/load (postureFromState)" },
   "assistant.delta": { disposition: "mapped", why: "agent_message_chunk (assistantDeltaToUpdate)" },
   "stream.stall": { disposition: "dropped", why: "a provider stall has no ACP update; the turn's result reports a failure" },

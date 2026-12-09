@@ -1136,6 +1136,8 @@ impl LiveState {
             },
             // Never requested (see above); a stray one changes nothing.
             Event::Initialized { .. } => {}
+            // Only an experimental protocol client requests resume; the TUI never sends it.
+            Event::SessionResumed { .. } => {}
             Event::SessionState {
                 workspace_name,
                 model,

@@ -59,7 +59,7 @@ export const SIDECAR_CAPABILITIES = [
  * `EXPERIMENTAL_DISABLED` unless the client sent `initialize` with `experimental: true`, until a conformance suite
  * has run against two real clients (docs/v1.3.0/PLAN.md, principle 8); then its name moves to SIDECAR_CAPABILITIES.
  */
-export const EXPERIMENTAL_FEATURES: readonly string[] = [];
+export const EXPERIMENTAL_FEATURES: readonly string[] = ["session.resume"];
 export const MAX_TEXT_FIELD = 8000;
 /**
  * Longest clipboard text `/paste` puts into the composer, and the limit of the `slash.result` composer field. It keeps
@@ -134,6 +134,7 @@ export type SidecarEvent =
    * features now enabled for this connection (empty unless the client asked for them).
    */
   | { type: "initialized"; id: string; protocol: number; capabilities: string[]; experimental: string[] }
+  | { type: "session.resumed"; id: string; session: string }
   | {
       type: "session.state";
       workspace: string;
@@ -286,6 +287,7 @@ export type SidecarCommand =
    * message's `v`. `experimental: true` enables the experimental features `hello` listed.
    */
   | { type: "initialize"; id: string; client: { name: string; version: string }; protocol_min?: number; protocol_max?: number; experimental?: boolean }
+  | { type: "session.resume"; id: string; session: string }
   | { type: "prompt.submit"; id: string; text: string }
   /** Operator guidance for the work in progress (see SteerStatus). */
   | { type: "steer"; id: string; text: string }
@@ -378,6 +380,15 @@ export function parseCommand(line: string): SidecarCommand {
       const text = msg.text;
       if (typeof text !== "string" || !text.trim()) throw new ProtocolError("prompt.submit requires non-empty text", requestId);
       return { type: "prompt.submit", id: requestId, text };
+    }
+    case "session.resume": {
+      const requestId = requireId("session.resume");
+      if (requestId.length > 160) throw new ProtocolError("session.resume id must be at most 160 characters");
+      const session = msg.session;
+      if (typeof session !== "string" || !/^[A-Za-z0-9._-]{1,160}$/.test(session) || session === "." || session === "..") {
+        throw new ProtocolError("session.resume requires a safe session id", requestId);
+      }
+      return { type: "session.resume", id: requestId, session };
     }
     case "steer": {
       const requestId = requireId("steer");
