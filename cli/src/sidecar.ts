@@ -135,6 +135,7 @@ import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
+import { AmbiguousSessionResumeError, type SessionData } from "./session.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
 import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
@@ -202,6 +203,8 @@ export class SidecarServer {
   private negotiated?: { protocol: number; experimental: readonly string[] };
   /** A valid initialize request found no common version; block commands until a compatible retry or shutdown. */
   private unsupportedProtocol?: string;
+  /** A protocol resume failed after restoration began; refuse new turns until a complete resume succeeds. */
+  private resumeRecoveryRequired = false;
 
   constructor(options: SidecarOptions) {
     this.app = options.app;
@@ -296,9 +299,25 @@ export class SidecarServer {
         this.initialize(command.id, command.protocol_min ?? PROTOCOL_VERSION, command.protocol_max ?? PROTOCOL_VERSION, command.experimental === true);
         return;
       case "prompt.submit":
+        if (this.resumeRecoveryRequired) {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
+          return;
+        }
         this.submit(command.id, command.text);
         return;
+      case "session.resume":
+        if (!this.requireExperimental("session.resume", command.id)) return;
+        if (this.activeTurn) {
+          this.emit({ type: "error", id: command.id, code: "BUSY", message: "A turn is active; session.resume is unavailable until it finishes." });
+          return;
+        }
+        this.resumeProtocolSession(command.id, command.session);
+        return;
       case "steer":
+        if (this.resumeRecoveryRequired) {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
+          return;
+        }
         this.steer(command.id, command.text);
         return;
       case "cancel":
@@ -1278,16 +1297,19 @@ export class SidecarServer {
     return true;
   }
 
-  private resumeSession(id?: string): { ok: boolean; message: string } {
+  private resumeSession(id?: string, protocolRequestId?: string, preloadedSession?: SessionData): { ok: boolean; message: string } {
     const manager = this.app.getSessionManager();
-    let session;
+    let session: SessionData | null;
     try {
-      session = !id || id === "latest" ? manager.getLatestSession() : manager.loadSession(id);
+      session = preloadedSession ?? (!id || id === "latest" ? manager.getLatestSession() : manager.loadSession(id));
     } catch (err: any) {
       return { ok: false, message: err.message };
     }
     if (!session) return { ok: false, message: `Session not found: ${id || "latest"}` };
     if (!Array.isArray(session.messages)) return { ok: false, message: `Session ${session.id} is unreadable: it has no message list.` };
+    if (protocolRequestId && session.workspace && path.resolve(session.workspace) !== path.resolve(this.app.getConfig().workspace ?? process.cwd())) {
+      return { ok: false, message: "The requested session belongs to a different workspace." };
+    }
     if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
     this.sessionId = session.id;
@@ -1319,16 +1341,54 @@ export class SidecarServer {
         ? expectedArchived !== archive.messages.length
         : archive.messages.length > 0;
       if (archive.unreadableLines || archive.missingCompactions.length || invalidCommitted || unboundArchive || archiveCountMismatch) {
+        if (protocolRequestId) this.emit({ type: "session.resumed", id: protocolRequestId, session: session.id });
         this.emit({ type: "history", session: session.id, total: 0, page: 0, pages: 0, messages: [], error: "Retained session history is incomplete or failed integrity checks." });
       } else {
         const transcript = fullTranscript(this.app.getAgent().getMessages(), audit.trustedArchive);
+        if (protocolRequestId) this.emit({ type: "session.resumed", id: protocolRequestId, session: session.id });
         this.emitHistory(session.id, withHarnessProvenance(transcript), session.lastTurn, true);
       }
     } else {
+      if (protocolRequestId) this.emit({ type: "session.resumed", id: protocolRequestId, session: session.id });
       this.emitHistory(session.id, withHarnessProvenance(session.messages), session.lastTurn);
     }
     // The count of the conversation is in the history header shown just before; this names the session.
     return { ok: true, message: `Resumed session ${session.id}.` };
+  }
+
+  private resumeProtocolSession(requestId: string, sessionId: string): void {
+    const manager = this.app.getSessionManager();
+    let session: SessionData | null;
+    try {
+      session = manager.loadSession(sessionId);
+    } catch (err) {
+      if (err instanceof AmbiguousSessionResumeError) {
+        this.emit({ type: "error", id: requestId, code: "NOT_FOUND", message: `Session id is ambiguous: ${sessionId}` });
+      } else {
+        this.emit({ type: "error", id: requestId, code: "INTERNAL", message: `Could not read session ${sessionId}: ${errorText(err)}` });
+      }
+      return;
+    }
+    if (!session) {
+      this.emit({ type: "error", id: requestId, code: "NOT_FOUND", message: `Session not found: ${sessionId}` });
+      return;
+    }
+    if (session.id !== sessionId || !Array.isArray(session.messages)) {
+      this.emit({ type: "error", id: requestId, code: session.id !== sessionId ? "NOT_FOUND" : "INTERNAL", message: "The requested session record is invalid or unreadable." });
+      return;
+    }
+    try {
+      const result = this.resumeSession(sessionId, requestId, session);
+      if (!result.ok) {
+        this.emit({ type: "error", id: requestId, code: /different workspace/.test(result.message) ? "NOT_PERMITTED" : "INTERNAL", message: result.message });
+        return;
+      }
+      this.resumeRecoveryRequired = false;
+      this.emitSessionState();
+    } catch (err) {
+      this.resumeRecoveryRequired = true;
+      this.emit({ type: "error", id: requestId, code: "INTERNAL", message: errorText(err) });
+    }
   }
 
   /**

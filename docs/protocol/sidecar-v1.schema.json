@@ -1181,6 +1181,30 @@
           ]
         },
         {
+          "title": "session.resume",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.resume"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "id",
+            "session",
+            "type",
+            "v"
+          ]
+        },
+        {
           "title": "shutdown",
           "type": "object",
           "properties": {
@@ -1853,6 +1877,30 @@
           "required": [
             "id",
             "sections",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "session.resumed",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.resumed"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "id",
+            "session",
             "type",
             "v"
           ]

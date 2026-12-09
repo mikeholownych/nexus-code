@@ -213,6 +213,9 @@ pub enum Event {
         #[serde(default)]
         experimental: Vec<String>,
     },
+    /// A protocol client explicitly resumed this saved session; the following history event carries its transcript.
+    #[serde(rename = "session.resumed")]
+    SessionResumed { id: String, session: String },
     #[serde(rename = "session.state")]
     SessionState {
         workspace_name: String,
