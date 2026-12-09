@@ -79,9 +79,12 @@ test("the worked example is the recorded session, line for line", () => {
 });
 
 test("the page states the limits of what exists and is linked from the schema README", () => {
-  for (const statement of ["No network transport: no TCP, HTTP or WebSocket listener exists", "No library entry point", "No Agent Client Protocol"]) {
-    assert.ok(doc.includes(statement), statement);
-  }
+  assert.ok(doc.includes("No network transport: no TCP, HTTP or WebSocket listener exists"));
+  // PF-4 and AC-1 shipped in v1.3.0. The page must not still say they are planned.
+  assert.equal(doc.includes("planned as PF-4"), false);
+  assert.equal(doc.includes("planned as AC-1"), false);
+  assert.ok(doc.includes("NEXUS_LIB_API_VERSION"), "the library entry point is named");
+  assert.ok(doc.includes("nexus acp"), "ACP is named as its own transport");
   const readme = fs.readFileSync(fileURLToPath(new URL("../../docs/protocol/README.md", import.meta.url)), "utf8");
   assert.ok(readme.includes("(../PROTOCOL.md)"));
   // Every relative link on the page resolves.
