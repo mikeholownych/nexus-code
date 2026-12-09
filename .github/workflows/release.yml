@@ -200,7 +200,7 @@ jobs:
       # RC tags (vX.Y.Z-rc.N) publish a prerelease: the workflow-produced RC is the qualification candidate
       # (ACCEPTANCE §1.1 stage 2). Stable tags only build an unpublished draft (stage 5); it is published by hand with
       # `gh release edit <tag> --draft=false` after the stable artifact checks and the signed acceptance disposition.
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           files: ${{ runner.temp }}/dist/*
           body_path: docs/releases/${{ github.ref_name }}.md
