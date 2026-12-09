@@ -584,31 +584,31 @@ Questions raised by the review. **Effect of Mike's clarification** ("prepare for
 
 **Narrowed by the clarification**
 - Q9 — *Narrowed.* Whether a gate-status query and pre-execution decision point belong in the SDK is settled: they are a stated requirement area (F-16 to F-18). Still open, specifics only: (a) command, SDK method or both; (b) how the decision point reaches the integrator; (c) timeout and what an unanswered check means (fail closed either way); (d) v1.4.0 or later (SDK-8). (§8, §9)
-- Q14 — *Raised to required.* Which ACP clients are the conformance targets (with D14). Not optional any more, since IDE integration is a purpose. Still open: which ones. (§2)
+- Q14/D14 — **Decided 2026-12-09:** AC-2 targets are Zed and JetBrains AI Assistant on Linux. (§2)
 - Q6 — *Raised to goal, not narrowed in content.* An integrator-facing compatibility/versioning policy must exist. Still open: same ledger as `NEXUS_LIB_API_VERSION` or a new one; the versioning scheme. (§7)
 - Q15 — *Raised to goal, not narrowed in content.* Deprecation and rollback are part of that same policy. Still open: the deprecation minimum and the rollback procedure before the first publish. (§7, §10)
 - Q8 — *Mostly deferred [DEC].* CLI expansion to other platforms is out of v1.4.0 (D-SDK-2). Still open in v1.4.0: the protocol must not preclude other platforms, and how a client learns whether an enforcing sandbox exists. (§7)
 
 **New because of the clarification**
-- Q17 — Which integration is first end to end, and what "proper integration" means as a v1.4.0 exit criterion. (§2.1)
-- Q18 — Is a Nexus-built desktop client still a non-goal, or does "desktop clients" mean a future Nexus client? (§2)
+- Q17 — **Decided 2026-12-09:** Guard conformance is v1.4.x criterion X-1, not a v1.4.0 gate. (§2.1)
+- Q18 — **Decided for v1.4.0 scope:** no Nexus-built desktop or mobile app in this release; future-release scope remains undecided. (§2)
 
 **New from the "SDK as Nexus's own integration layer" direction**
-- Q22 — Stability tiers (stable / experimental / internal)? Would an internal tier create a private path? (§16.2)
+- Q22 — **Decided 2026-12-09:** stable and experimental tiers only; no internal tier. (§16.2)
 - Q23 — **CLOSED 2026-12-08 (D-SDK-1):** the protocol is the SDK; clients are built on top of it. (§16.2)
-- Q24 — Which internal surfaces move onto the contract, and in what order? (§16.1)
+- Q24 — **Decided 2026-12-09:** internal bypass migrations start in v1.4.x, in this order: REPL/`nexus run`, `nexus acp`, GitHub Actions. (§16.1)
 - Q25 — Is in-process use of the core by a Nexus surface acceptable, or must it be a separate process on the protocol? (§16.2)
 - Q26 — GitHub Actions: call the SDK, or is a CLI `--json` call fine if the schema is part of the contract? (§16.2)
 - Q27 — Make `stream-json` a projection of the sidecar protocol? (§16.2)
-- Q28 — SDK-first rule from v1.4.0 or later? (§16.2)
+- Q28 — **Decided 2026-12-09:** SDK-first applies starting in v1.4.0; exceptions are recorded. (§16.2)
 
 **New from the first-class / parity-bar direction**
-- Q19 — Parity and test-coverage bar: which scenarios are in the NF-11 set, and is there a coverage threshold? (§15)
-- Q20 — Checkpoint choices: may an integrator answer one (one-time, fail-closed default), or keep the SDK's auto-cancel? (§15.3)
-- Q21 — Session listing or forking in the SDK, or is `resumeSession` enough? (§15.4)
+- Q19 — **Decided 2026-12-09:** NF-11 scenarios are approval, denial, sandbox denial, verdict, cancel and resume; no numeric coverage threshold. (§15)
+- Q20 — **Decided 2026-12-09:** checkpoint choices auto-cancel; the embedder cannot answer. (§15.3)
+- Q21 — **Decided 2026-12-09:** session listing/forking are SDK-12 in v1.4.x. (§15.4)
 
 **New from the decisions of 2026-12-08**
-- Q29 — Accept the proposed v1.4.0 cut line (§11.1), and which internal surface is the first migration slice?
+- Q29 — **Decided 2026-12-09:** accept the cut line and exit criteria; no internal migration slice in v1.4.0. (§11.1)
 
 **Unchanged**
 - Q1 — `TaskResult` outcome model: real `execution` + `outcome`, or a flattened enum; is `REGRESSION_FREE` success? (§5.3)
