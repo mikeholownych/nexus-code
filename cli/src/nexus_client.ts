@@ -3,11 +3,15 @@
  * Importing this module has no side effects. `connect()` is the only entry that spawns a sidecar,
  * negotiates protocol version 1..1, and refuses restart once closed or exited (F-14).
  */
-import type { SidecarEvent } from "./protocol.js";
+import type { EngineeringOutcome, ExecutionState } from "./core/turn.js";
+import type { ErrorCode, SidecarEvent } from "./protocol.js";
 import {
   SidecarClient,
   SidecarClientError,
   spawnSidecar,
+  type ApprovalHandler,
+  type ApprovalRequest,
+  type PromptOptions as SidecarPromptOptions,
   type SidecarExit,
   type SpawnSidecarOptions,
 } from "./sidecar_client.js";
@@ -17,6 +21,7 @@ export const NEXUS_PROTOCOL_MIN = 1;
 export const NEXUS_PROTOCOL_MAX = 1;
 
 export type NexusClientErrorCode =
+  | ErrorCode
   | "ABORTED"
   | "BUSY"
   | "CHILD_EXITED"
@@ -59,6 +64,21 @@ export interface NexusClientOptions {
 export type SidecarHello = Extract<SidecarEvent, { type: "hello" }>;
 export type SidecarSpawner = (options: SpawnSidecarOptions) => Promise<SidecarClient>;
 
+export type TurnEvent = Exclude<SidecarEvent, { type: "hello" | "initialized" | "receipt" | "session.state" | "slash.result" }>;
+export type { ApprovalHandler, ApprovalRequest };
+export interface PromptOptions extends SidecarPromptOptions {}
+
+export interface TaskResult {
+  execution: ExecutionState;
+  outcome: EngineeringOutcome;
+  finalResponse: string;
+  turnId: string;
+  deliverableFiles: string[];
+  // receiptId and usage are added by SDK-1 slice (iii) after SDK-1b.
+}
+
+const STREAM_BUFFER_LIMIT = 256;
+
 type Phase = "idle" | "connecting" | "connected" | "closing" | "closed" | "exited";
 
 export class NexusClient implements AsyncDisposable {
@@ -70,6 +90,7 @@ export class NexusClient implements AsyncDisposable {
   private sidecarShutdownPromise?: Promise<void>;
   private closePromise?: Promise<void>;
   private userAbortCleanup?: () => void;
+  private activeTurn = false;
   private readonly spawner: SidecarSpawner;
 
   constructor(private readonly options: NexusClientOptions, spawner: SidecarSpawner = spawnSidecar) {
@@ -79,6 +100,121 @@ export class NexusClient implements AsyncDisposable {
   /** Sidecar hello banner captured before connect() resolves. */
   get hello(): SidecarHello | undefined {
     return this.sidecar?.hello;
+  }
+
+  /** Runs one turn and returns Nexus's own outcome fields unchanged. */
+  async runTask(prompt: string, options: PromptOptions = {}): Promise<TaskResult> {
+    const sidecar = this.beginTurn(options.signal);
+    try {
+      const result = await sidecar.prompt(prompt, this.promptOptions(options));
+      return {
+        execution: result.turn.execution,
+        outcome: result.turn.outcome,
+        finalResponse: result.line,
+        turnId: result.turn_id,
+        deliverableFiles: [...(this.options.deliverableFiles ?? [])],
+      };
+    } catch (error) {
+      throw this.fromTurn(error);
+    } finally {
+      this.activeTurn = false;
+    }
+  }
+
+  /** Streams the ordered protocol events for one turn. Returning early cancels that turn. */
+  async *streamTurns(prompt: string, options: PromptOptions = {}): AsyncIterable<TurnEvent> {
+    const sidecar = this.beginTurn(options.signal);
+    const queue: TurnEvent[] = [];
+    let wake: (() => void) | undefined;
+    let failure: unknown;
+    let done = false;
+    let overflow = false;
+    let resultSeen = false;
+    const signal = (): void => { wake?.(); wake = undefined; };
+    const onEvent = (event: SidecarEvent): void => {
+      if (!isTurnEvent(event)) return;
+      if (resultSeen) return;
+      if (queue.length >= STREAM_BUFFER_LIMIT) {
+        overflow = true;
+        sidecar.cancel();
+        signal();
+        return;
+      }
+      queue.push(event);
+      if (event.type === "turn.result") resultSeen = true;
+      signal();
+    };
+    sidecar.on("event", onEvent);
+    const promptPromise = sidecar.prompt(prompt, this.promptOptions(options)).then(
+      () => { done = true; signal(); },
+      (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
+    );
+    // Prevent a rejected promise from becoming unhandled if the consumer exits before the sidecar answers.
+    void promptPromise;
+    try {
+      while (true) {
+        if (overflow) throw new NexusClientError("PROTOCOL_ERROR", "the turn event buffer exceeded its limit; the turn was cancelled");
+        if (queue.length) {
+          const event = queue.shift() as TurnEvent;
+          yield event;
+          if (event.type === "turn.result") break;
+          continue;
+        }
+        if (failure) throw failure;
+        if (done) break;
+        await new Promise<void>((resolve) => { wake = resolve; });
+      }
+    } finally {
+      sidecar.off("event", onEvent);
+      if (!resultSeen) sidecar.cancel();
+      // The prompt owns the single-turn slot until the sidecar settles it, even if the consumer stopped early.
+      void promptPromise.finally(() => { this.activeTurn = false; });
+    }
+  }
+
+  /** Cancels the currently running turn, if any. */
+  cancel(): void {
+    if (this.activeTurn) this.sidecar?.cancel();
+  }
+
+  private beginTurn(signal?: AbortSignal): SidecarClient {
+    if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
+    if (signal?.aborted) throw new NexusClientError("ABORTED", "the turn was aborted before it was sent");
+    if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    this.activeTurn = true;
+    return this.sidecar;
+  }
+
+  private promptOptions(options: PromptOptions): PromptOptions {
+    const handler = options.onApproval;
+    if (!handler) return options;
+    let pending = Promise.resolve<unknown>(undefined);
+    return {
+      ...options,
+      onApproval: (request) => {
+        const answer = pending.then(async () => {
+          if (options.signal?.aborted) return "deny";
+          const decision = await handler(request);
+          return options.signal?.aborted ? "deny" : decision;
+        });
+        pending = answer.then(() => undefined, () => undefined);
+        return answer as ReturnType<ApprovalHandler>;
+      },
+    };
+  }
+
+  private phaseError(): NexusClientError {
+    if (this.phase === "exited") return new NexusClientError("CHILD_EXITED", "the sidecar exited");
+    if (this.phase === "closing" || this.phase === "closed") {
+      return new NexusClientError(this.closeReason === "signal" ? "ABORTED" : "CLOSED", "the client is closed");
+    }
+    return new NexusClientError("CLOSED", "the client is not connected");
+  }
+
+  private fromTurn(error: unknown): NexusClientError {
+    if (error instanceof NexusClientError) return error;
+    if (error instanceof SidecarClientError) return new NexusClientError(error.code, error.message);
+    return new NexusClientError("PROTOCOL_ERROR", error instanceof Error ? error.message : String(error));
   }
 
   /** Spawns one sidecar, waits for `hello`, and negotiates protocol 1..1. */
@@ -306,4 +442,9 @@ export class NexusClient implements AsyncDisposable {
  */
 export function createNexusClientWithSpawner(options: NexusClientOptions, spawner: SidecarSpawner): NexusClient {
   return new NexusClient(options, spawner);
+}
+
+function isTurnEvent(event: SidecarEvent): event is TurnEvent {
+  return event.type !== "hello" && event.type !== "initialized" && event.type !== "receipt" &&
+    event.type !== "session.state" && event.type !== "slash.result";
 }
