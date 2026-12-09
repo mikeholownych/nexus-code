@@ -1,6 +1,6 @@
 # Nexus Code SDK — v1.4.0 spec and requirements
 
-**Status:** v1.4.0 specification; cut line accepted 2026-12-09; five R-5 owner confirmations remain pending (see §12)<br>
+**Status:** v1.4.0 specification; cut line accepted 2026-12-09; four R-5 owner confirmations remain pending (see §12)<br>
 **Owner:** platform track
 **Related:** `docs/v1.3.0/PLAN.md` (PF-4 library entry point, AC-1 ACP adapter, AC-2 ACP conformance, D13 publish decision), `docs/PROTOCOL.md`, `docs/ACP.md`, `docs/EMBEDDING.md`
 
@@ -220,7 +220,7 @@ The SDK may offer an `AcpClient` helper in a later slice; v1.4.0 specifies the p
 ```ts
 // @nexus-code-ai/nexus-sdk  (exports map: "." → types + import)
 
-export const NEXUS_SDK_API_VERSION: number;   // see Q6: how this relates to NEXUS_LIB_API_VERSION
+export const NEXUS_LIB_API_VERSION: number;   // existing entry point version; increment to 2 for these exports (Q6)
 
 export interface NexusClientOptions {
   workspace: string;            // git repo (required)
@@ -322,11 +322,11 @@ export type NexusClientErrorCode =
 - `cli/package.json` already has `private: false`, `exports`/`types`, `bin`, and a `prepublishOnly` → `npm run build` hook (PF-4, v1.3).
 - **Publish guard [NEW]:** D13's default is "no publish" and `docs/EMBEDDING.md` says "`npm publish` is made to fail". On `main` today, `prepublishOnly` only builds and `publishConfig` is `access: public`, so `npm publish` would succeed. Until D13 is authorised, `npm publish` must fail, and a CI test must prove it (for example, a `prepublishOnly` that exits non-zero unless an owner-set flag is present). Publishing is irreversible, so the default must fail closed.
 - API version ledger: add an entry to `docs/protocol/LIB_API_VERSIONS.json` for the SDK export and type list.
-  > OPEN QUESTION (Q6): the ledger and constant today are `NEXUS_LIB_API_VERSION = 1` (entry point exports `spawnSidecar`, `SidecarClient`, …). The original proposes a new `NEXUS_SDK_API_VERSION = 1` "for v1.4.0". Adding `NexusClient` to the same entry point is a change to the existing export list, which would be ledger version 2. Is the SDK the same entry point (bump to 2, one constant) or a second one (two constants, two ledgers)? Also: "SDK version tracks Nexus minor; breaking changes bump major" conflicts with itself, since a major bump breaks the tracking. Which scheme?
+  > [DEC] Q6 (2026-12-09, API-ledger identity): use the existing `NEXUS_LIB_API_VERSION` and `LIB_API_VERSIONS.json`; adding `NexusClient` increments the entry to version 2. Do not add a separate `NEXUS_SDK_API_VERSION` or second ledger. This is the decision recorded in PLAN.md §SDK-2. The integrator policy's supported-Nexus/protocol-version mapping remains open under Q6/NF-9.
 - Schema-diff CI: a change to exported types without a new ledger entry fails CI.
 - [NEW] Compatibility: the SDK declares the sidecar protocol versions it supports. A sidecar outside that range fails `connect()` with `PROTOCOL_ERROR`; there is no silent downgrade. The release notes list the supported Nexus versions per SDK version.
 - [NEW] Deprecation: removing or changing an export needs a ledger entry, a migration note, and at least one release marked deprecated first. (Confirm the "one release" minimum: Q15.)
-- [INT] **Integrator-facing policy (goal).** The compatibility, versioning and deprecation rules above are written for third-party integrators (HOL Guard, IDEs, desktop clients), published in one place (`docs/SDK.md` or a compatibility table), and CI-checked (NF-9). The SDK's version numbers may differ from Nexus's; which scheme applies is Q6.
+- [INT] **Integrator-facing policy (goal).** The compatibility, versioning and deprecation rules above are written for third-party integrators (HOL Guard, IDEs, desktop clients), published in one place (`docs/SDK.md` or a compatibility table), and CI-checked (NF-9). Q6's API-ledger identity is decided above; the policy must still state which Nexus and sidecar protocol versions each SDK API version supports.
 - Node ≥ 22 (matches `cli/`); ES module only.
 > [DEC] Q8 (2026-12-09): promoting macOS to supported and adding platforms are deferred. The protocol wire format, schema, and versioning must remain platform-neutral; Linux x86_64 and arm64 are supported, macOS arm64 is best effort.
 
@@ -567,10 +567,10 @@ A v1.4.x release may contain:
 
 **Decision reconciliation (2026-12-09, against `docs/v1.4.0/PLAN.md`):**
 
-- Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q3, Q5, Q8–Q10, Q13–Q14, Q17–Q24, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
+- Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q3, Q5, Q6 API-ledger identity, Q8–Q10, Q13–Q14, Q17–Q24, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
 - Open by plan: Q7 (D13 package/licence/publish decision), Q12 (event-trigger wording/target), Q15 (deprecation/rollback), Q26 (GitHub Actions contract and `-y`), Q27 (`stream-json` contract), plus Q9(a–c).
-- **R-5 still needs owner reconciliation:** the plan's header labels Q4 and Q6 closed, while this spec still asks them and the plan supplies no clear answer. Q11, Q16 and Q25 are also listed as closed in the plan but have no answer recorded there. They remain pending here rather than being guessed. Q18 is resolved only for v1.4.0 scope by the plan's explicit non-goal; no decision is made about later releases.
-- Until answered: Q4 blocks finalizing the SDK-1 option surface; Q6 blocks choosing SDK/API ledger versioning for SDK-2; Q11 blocks final ACP verification-event wording; Q16 blocks deciding whether audit export gains a chain-verification call; Q25 blocks the in-process `SidecarServer` classifications in the SDK-11 inventory. Independent package work can proceed only where it does not depend on those choices.
+- **R-5 reconciliation:** the plan's header labels Q4 and Q6 closed. The plan resolves Q6's API-ledger identity (one constant, version 2); Q4 still has no answer recorded. Q11, Q16 and Q25 are also listed as closed in the plan but have no answer recorded there. Keep those four questions pending rather than guessing. Q18 is resolved only for v1.4.0 scope by the plan's explicit non-goal; no decision is made about later releases. The NF-9 compatibility mapping and Q15 deprecation details also remain open as stated by the plan.
+- Until answered: Q4 blocks finalizing the SDK-1 option surface; the remaining Q6 policy details block finalizing the NF-9 compatibility table, but not SDK-2's single-ledger/version-2 choice; Q11 blocks final ACP verification-event wording; Q16 blocks deciding whether audit export gains a chain-verification call; Q25 blocks the in-process `SidecarServer` classifications in the SDK-11 inventory. Independent package work can proceed only where it does not depend on those choices.
 
 
 **Decided (2026-12-08) [DEC]**
@@ -585,7 +585,7 @@ Questions raised by the review. **Effect of Mike's clarification** ("prepare for
 **Narrowed by the clarification**
 - Q9 — *Narrowed.* Whether a gate-status query and pre-execution decision point belong in the SDK is settled: they are a stated requirement area (F-16 to F-18). Still open, specifics only: (a) command, SDK method or both; (b) how the decision point reaches the integrator; (c) timeout and what an unanswered check means (fail closed either way); (d) v1.4.0 or later (SDK-8). (§8, §9)
 - Q14/D14 — **Decided 2026-12-09:** AC-2 targets are Zed and JetBrains AI Assistant on Linux. (§2)
-- Q6 — *Raised to goal, not narrowed in content.* An integrator-facing compatibility/versioning policy must exist. Still open: same ledger as `NEXUS_LIB_API_VERSION` or a new one; the versioning scheme. (§7)
+- Q6 — *Partly decided.* The API-ledger identity is fixed above: one `NEXUS_LIB_API_VERSION` constant and `LIB_API_VERSIONS.json`, incremented to version 2 for the new exports, per PLAN.md §SDK-2. The integrator-facing NF-9 policy remains required; its supported Nexus/protocol-version mapping is still open. (§7)
 - Q15 — *Raised to goal, not narrowed in content.* Deprecation and rollback are part of that same policy. Still open: the deprecation minimum and the rollback procedure before the first publish. (§7, §10)
 - Q8 — *Mostly deferred [DEC].* CLI expansion to other platforms is out of v1.4.0 (D-SDK-2). Still open in v1.4.0: the protocol must not preclude other platforms, and how a client learns whether an enforcing sandbox exists. (§7)
 
