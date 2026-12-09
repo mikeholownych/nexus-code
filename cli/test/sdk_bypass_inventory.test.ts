@@ -3,6 +3,7 @@ import * as crypto from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as lib from "../src/lib.js";
@@ -50,24 +51,24 @@ function cliSourceFiles(): string[] {
   return out.sort();
 }
 
-/** Workflow and action YAML files that may run `nexus ... --json` (a CLI JSON bypass). */
-function workflowAndActionFiles(): string[] {
+/** Every `.yml` / `.yaml` file under `dir`, at any depth. Symlinks are not followed. */
+function yamlFilesUnder(dir: string): string[] {
   const out: string[] = [];
-  for (const dir of [WORKFLOWS_DIR, ACTIONS_DIR]) {
-    if (!fs.existsSync(dir)) continue;
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
-          const subFull = path.join(full, sub.name);
-          if (sub.isFile() && (subFull.endsWith(".yml") || subFull.endsWith(".yaml"))) out.push(subFull);
-        }
-      } else if (entry.isFile() && (full.endsWith(".yml") || full.endsWith(".yaml"))) {
-        out.push(full);
-      }
+  if (!fs.existsSync(dir)) return out;
+  function walk(current: string): void {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && (full.endsWith(".yml") || full.endsWith(".yaml"))) out.push(full);
     }
   }
-  return out.sort();
+  walk(dir);
+  return out;
+}
+
+/** Workflow and action YAML files that may run `nexus ... --json` (a CLI JSON bypass). */
+function workflowAndActionFiles(): string[] {
+  return [WORKFLOWS_DIR, ACTIONS_DIR].flatMap((dir) => yamlFilesUnder(dir)).sort();
 }
 
 /** Files that reach the core in-process (a bypass of the sidecar-protocol contract). */
@@ -146,7 +147,20 @@ test("sdk_bypass_inventory.json is well-formed and every listed path exists", ()
   }
 });
 
-test("no unrecorded bypass: every file that builds ApplicationCore/AutonomousAgent in-process is on the checked-in list", () => {
+test("workflow and action scan opens YAML nested more than one directory deep", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk11-yaml-"));
+  try {
+    const deep = path.join(root, "group", "nested", "bypass.yml");
+    fs.mkdirSync(path.dirname(deep), { recursive: true });
+    fs.writeFileSync(deep, "run: nexus verify --json\n");
+    const found = yamlFilesUnder(root).map((file) => path.relative(root, file));
+    assert.deepEqual(found, [path.join("group", "nested", "bypass.yml")]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("no unrecorded bypass: every file that builds ApplicationCore, AutonomousAgent, or VerifyService in-process is on the checked-in list", () => {
   const hits = inProcessCoreFiles();
   assert.ok(hits.length > 0, "the scan found in-process core construction (boundary + recorded bypasses)");
   for (const file of hits) {
@@ -156,7 +170,7 @@ test("no unrecorded bypass: every file that builds ApplicationCore/AutonomousAge
       inventory.bypasses.some((entry) => entry.paths.includes(rel));
     assert.equal(
       allowed, true,
-      `${rel}: reaches ApplicationCore/AutonomousAgent in-process (bypasses the sidecar protocol) but is not a recorded bypass in docs/protocol/sdk_bypass_inventory.json. Add it to the bypasses list, or route it through the contract.`,
+      `${rel}: reaches ApplicationCore, AutonomousAgent, or VerifyService in-process (bypasses the sidecar protocol) but is not a recorded bypass in docs/protocol/sdk_bypass_inventory.json. Add it to the bypasses list, or route it through the contract.`,
     );
   }
 });
