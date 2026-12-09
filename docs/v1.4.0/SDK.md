@@ -659,14 +659,14 @@ Status key. **Met:** the current spec or `main` covers it. **Gap:** the bar is h
 |---|----------|-----------|------------------|---------------------------|--------|
 | 1 | Typed API | TypeScript library | TypeScript and Python | Typed TypeScript over `SidecarClient`; exported types ledgered | **Met** for TS. Python/other languages are a non-goal (v1.4.0). |
 | 2 | Streaming events | `runStreamed()` async generator | `query()` returns an `AsyncGenerator` | `streamTurns()` async iterable; semantics defined in §5.3 | **Met** in the spec; **Gap** until SDK-1 exists |
-| 3 | Session resume | `resumeThread(id)` | sessions resume or fork; `listSessions()`, `forkSession()` | `resumeSession(sessionId)`, signature and id meaning open (Q2); no list/fork | **Open** (Q2). Listing/forking sessions is not specified. |
+| 3 | Session resume | `resumeThread(id)` | sessions resume or fork; `listSessions()`, `forkSession()` | `resumeSession(sessionId): Promise<void>` resumes the same connected client; operation ID is the session ID (Q2). Listing/forking is deferred to SDK-12 (Q21). | **Met** for resume in the spec; **Gap** until SDK-1 exists. |
 | 4 | Cancellation | `signal` in turn options | `abortController`; `interrupt()` | `cancel()`, `AbortSignal`; early exit of `streamTurns` cancels | **Met** (spec) |
 | 5 | Structured output | `outputSchema` | `outputFormat` (JSON schema) | `outputSchema` per turn, needs sidecar protocol work (SDK-1a, Q3) | **Gap** until SDK-1a |
-| 6 | Error taxonomy | events `turn.failed`, `error` | result subtypes such as `error_max_turns`, `error_during_execution` | `NexusClientError` codes in §6; result `execution`/`outcome` from the sidecar; two codes undefined (Q13) | **Gap** (Q13; no error-reference doc) |
-| 7 | Hooks / permission callbacks | app server recommended for clients handling approvals | `canUseTool`; hook events incl. `PreToolUse` | `onApproval` per turn; checkpoint-choice requests are auto-cancelled by `SidecarClient` (see 15.3); pre-execution point is F-17 (Q9) | **Gap** for checkpoint choices; **Open** for pre-execution (Q9) |
+| 6 | Error taxonomy | events `turn.failed`, `error` | result subtypes such as `error_max_turns`, `error_during_execution` | `NexusClientError` codes in §6; result `execution`/`outcome` from the sidecar; separate error-reference documentation remains missing (Q13) | **Gap** (error-reference documentation) |
+| 7 | Hooks / permission callbacks | app server recommended for clients handling approvals | `canUseTool`; hook events incl. `PreToolUse` | `onApproval` per turn; checkpoint-choice requests are auto-cancelled by `SidecarClient` (Q20); pre-execution point is F-17 (Q9) | **Deliberate limitation** for checkpoint choices; **Open** for pre-execution (Q9) |
 | 8 | Docs / examples | install + usage examples in docs | quickstart, examples, TypeScript reference | `docs/EMBEDDING.md` and `examples/embed/`; SDK docs unit SDK-3 | **Gap**: no SDK quickstart, no per-integrator examples |
 | 9 | Semver / changelog | (not assessed on the pages read) | overview links TypeScript/Python changelogs | `CHANGELOG.md` exists at repo level; ledger `LIB_API_VERSIONS.json`; integrator policy NF-9 (Q6, Q15) | **Gap**: no SDK-specific changelog or compatibility table |
-| 10 | Test coverage | (not assessed) | (not assessed) | `make test`, G-3 suite, `lib_entry.test.ts`; parity test NF-11 | **Open**: no coverage target stated (Q19) |
+| 10 | Test coverage | (not assessed) | (not assessed) | `make test`, G-3 suite, `lib_entry.test.ts`; NF-11 parity scenarios (Q19) | **Spec defined**: required scenarios are named; implementation evidence is required by SDK-9. No numeric coverage threshold is set. |
 | 11 | Packaging | `npm install @openai/codex-sdk` | npm package (page links changelog) | publish guard; D13 default no publish; three names in play (Q7) | **Gap**: not installable by integrators until D13 and Q7 are decided |
 
 Cells marked "not assessed" mean I did not find or check that item; they are not claims that the peer lacks it.
@@ -695,10 +695,10 @@ Known places where the SDK client is currently **not** on par with the TUI (from
 2. **Structured output not wired** (row 5, SDK-1a, Q3).
 3. **No SDK-specific changelog or compatibility table** (row 9, NF-9, Q6/Q15).
 4. **No SDK quickstart or per-integrator examples** (row 8; Guard, IDE, desktop).
-5. **Checkpoint-choice parity** (row 7, Q20).
+5. **Checkpoint-choice parity** (row 7, Q20): intentionally unavailable to embedders; requests auto-cancel.
 6. **Error taxonomy incomplete** (row 6, Q13): undefined `APPROVAL_DENIED` / `VERIFICATION_FAILED`, no error-reference page.
-7. **Session listing/forking not specified** (row 3): the Claude SDK documents it; whether Nexus wants it is Q21.
-8. **No coverage target** (row 10, Q19).
+7. **Session listing/forking deferred** (row 3): SDK-12 in v1.4.x (Q21); it is outside this release.
+8. **Parity scenario coverage** (row 10, Q19): the scenario set is specified; there is no numeric code-coverage threshold.
 > [DEC] Q19 (2026-12-09): NF-11 parity scenarios are approval, denial, sandbox denial, verdict, cancel, and resume. No numeric code-coverage threshold is set.
 > [DEC] Q21 (2026-12-09): session listing and forking are SDK-12 in v1.4.x; they are not v1.4.0 protocol methods.
 
@@ -713,7 +713,7 @@ Read-only inventory of `main` of `github.com/mikeholownych/nexus-code` (Dec 8, 2
 
 ### 16.1 Inventory and migration table
 
-"Bypasses contract" = reaches the core in-process, or through a CLI command's JSON output, without going through the sidecar protocol or the SDK. Effort is "?" unless evident from the code; order is "?" and is Q24.
+"Bypasses contract" = reaches the core in-process, or through a CLI command's JSON output, without going through the sidecar protocol or the SDK. Effort is "?" unless evident from the code; migration order is recorded in Q24 below.
 
 | # | Component (repo path) | How it talks to the core today | Bypasses contract? | Target (via SDK/contract) | Effort | Order |
 |---|-----------------------|-------------------------------|--------------------|---------------------------|--------|-------|
@@ -731,9 +731,9 @@ Read-only inventory of `main` of `github.com/mikeholownych/nexus-code` (Dec 8, 2
 | 12 | Embedding example (`examples/embed/embed.mjs`) | Uses `spawnSidecar` from the library entry point | No | Reference for the others | - | - |
 | 13 | Audit export (`cli/src/audit_cli.ts`) | Reads records from the stores; not traced further | Not determined | Decide whether receipts are read through the SDK | ? | ? |
 
-Summary: of the surfaces I traced, the ones that **use the contract** are the Rust TUI, the unix-socket attach and the embedding example. The ones that **bypass it** are the Node REPL/`nexus run`, the two GitHub Actions, stream-json, batch, team, the background runner and MCP. `nexus acp` is in between. Effort and order are not estimated here.
+Summary: of the surfaces I traced, the ones that **use the contract** are the Rust TUI, the unix-socket attach and the embedding example. The ones that **bypass it** are the Node REPL/`nexus run`, the two GitHub Actions, stream-json, batch, team, the background runner and MCP. `nexus acp` is in between. Q24 sets the migration order for the REPL/`nexus run`, ACP, and GitHub Actions; effort and the order of remaining rows are not estimated here.
 
-### 16.2 Stability tiers (open)
+### 16.2 Stability tiers
 > [DEC] Q22 (2026-12-09): the only stability tiers are stable and experimental; there is no internal tier or private protocol path.
 
 > **[DEC] Q23 — CLOSED 2026-12-08.** Mike: *"the protocol as the SDK, with the clients built on top of it."* The versioned protocol is the SDK; the TypeScript library, the Rust TUI client and later language clients are clients built on it. Consequence: a surface "uses the SDK" when it uses the protocol, whatever language its client is written in. The earlier text of this question is kept in §12 as history.
