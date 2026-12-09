@@ -162,10 +162,14 @@ export class SidecarClient {
     return this;
   }
 
-  /** Optional version negotiation; a client that skips it gets protocol 1. */
-  initialize(client: { name: string; version: string }): Promise<EventOf<"initialized">> {
+  /**
+   * Optional version negotiation; a client that skips it gets protocol 1. `range`, when given, is the inclusive
+   * protocol span this client can speak. Both ends are sent together; omitting the argument leaves the command as it
+   * was (no `protocol_min` / `protocol_max`).
+   */
+  initialize(client: { name: string; version: string }, range?: { protocol_min: number; protocol_max: number }): Promise<EventOf<"initialized">> {
     const id = this.nextId();
-    return this.request({ type: "initialize", id, client }, id, "initialized");
+    return this.request({ type: "initialize", id, client, ...(range ?? {}) }, id, "initialized");
   }
 
   /**
