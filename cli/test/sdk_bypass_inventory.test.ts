@@ -72,7 +72,7 @@ function workflowAndActionFiles(): string[] {
 
 /** Files that reach the core in-process (a bypass of the sidecar-protocol contract). */
 function inProcessCoreFiles(): string[] {
-  const indicators = ["createAdmittedApplicationCore", "new ApplicationCore", "new AutonomousAgent"];
+  const indicators = ["createAdmittedApplicationCore", "new ApplicationCore", "new AutonomousAgent", "new VerifyService"];
   return cliSourceFiles().filter((file) => {
     const text = fs.readFileSync(file, "utf8");
     return indicators.some((indicator) => text.includes(indicator));
