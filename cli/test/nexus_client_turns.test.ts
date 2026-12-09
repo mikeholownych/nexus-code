@@ -281,6 +281,7 @@ test("streamTurns propagates sidecar failure, removes its listener, and releases
   await rejected;
   assert.equal((f.sidecar as unknown as { emitter: EventEmitter }).emitter.listenerCount("event"), 0);
   await tick();
+  assert.equal((f.client as unknown as { activeTurn: boolean }).activeTurn, false);
   await assert.rejects(f.client.runTask("after exit"),
     (error: unknown) => error instanceof NexusClientError && error.code === "CHILD_EXITED");
 });
