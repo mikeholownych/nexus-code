@@ -6,12 +6,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as lib from "../src/lib.js";
+import { PROTOCOL_VERSION } from "../src/protocol.js";
 
 const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT = path.resolve(CLI_DIR, "..");
 const INVENTORY = path.join(ROOT, "docs", "protocol", "sdk_bypass_inventory.json");
 const LIB_LEDGER = path.join(ROOT, "docs", "protocol", "LIB_API_VERSIONS.json");
 const PROTOCOL_LEDGER = path.join(ROOT, "docs", "protocol", "VERSIONS.json");
+const WORKFLOWS_DIR = path.join(ROOT, ".github", "workflows");
+const ACTIONS_DIR = path.join(ROOT, "action");
 
 interface InventoryEntry {
   component: string;
@@ -47,16 +50,46 @@ function cliSourceFiles(): string[] {
   return out.sort();
 }
 
-/** Files that reach the core in-process (a bypass of the sidecar-protocol contract).
- * Files under cli/src/core/ are the core itself: they cannot bypass it, so they are excluded.
- */
+/** Workflow and action YAML files that may run `nexus ... --json` (a CLI JSON bypass). */
+function workflowAndActionFiles(): string[] {
+  const out: string[] = [];
+  for (const dir of [WORKFLOWS_DIR, ACTIONS_DIR]) {
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+          const subFull = path.join(full, sub.name);
+          if (sub.isFile() && (subFull.endsWith(".yml") || subFull.endsWith(".yaml"))) out.push(subFull);
+        }
+      } else if (entry.isFile() && (full.endsWith(".yml") || full.endsWith(".yaml"))) {
+        out.push(full);
+      }
+    }
+  }
+  return out.sort();
+}
+
+/** Files that reach the core in-process (a bypass of the sidecar-protocol contract). */
 function inProcessCoreFiles(): string[] {
   const indicators = ["createAdmittedApplicationCore", "new ApplicationCore", "new AutonomousAgent"];
-  const coreDir = path.join(CLI_DIR, "src", "core") + path.sep;
   return cliSourceFiles().filter((file) => {
-    if (file.startsWith(coreDir)) return false;
     const text = fs.readFileSync(file, "utf8");
     return indicators.some((indicator) => text.includes(indicator));
+  });
+}
+
+/** Workflow/action files that run `nexus ... --json` (CLI JSON output, not the SDK). */
+function cliJsonBypassFiles(): string[] {
+  return workflowAndActionFiles().filter((file) => {
+    const text = fs.readFileSync(file, "utf8");
+    // `nexus` as a CLI invocation (not part of `nexus-eval-ci` or `nexus-ci`):
+    // `${NEXUS:-nexus}`, `nexus ` with a following space, or `nexus"`/`nexus'`.
+    const hasNexusCli =
+      /\$\{NEXUS:-nexus\}/.test(text) || /nexus / .test(text) || /nexus"/.test(text) || /nexus'/.test(text);
+    const hasJson = /--json/.test(text);
+    const hasRunOrVerify = /\b(run|verify)\b/.test(text);
+    return hasNexusCli && hasJson && hasRunOrVerify;
   });
 }
 
@@ -113,7 +146,7 @@ test("sdk_bypass_inventory.json is well-formed and every listed path exists", ()
   }
 });
 
-test("no unrecorded bypass: every file that builds ApplicationCore in-process is on the checked-in list", () => {
+test("no unrecorded bypass: every file that builds ApplicationCore/AutonomousAgent in-process is on the checked-in list", () => {
   const hits = inProcessCoreFiles();
   assert.ok(hits.length > 0, "the scan found in-process core construction (boundary + recorded bypasses)");
   for (const file of hits) {
@@ -123,7 +156,20 @@ test("no unrecorded bypass: every file that builds ApplicationCore in-process is
       inventory.bypasses.some((entry) => entry.paths.includes(rel));
     assert.equal(
       allowed, true,
-      `${rel}: reaches ApplicationCore in-process (bypasses the sidecar protocol) but is not a recorded bypass in docs/protocol/sdk_bypass_inventory.json. Add it to the bypasses list, or route it through the contract.`,
+      `${rel}: reaches ApplicationCore/AutonomousAgent in-process (bypasses the sidecar protocol) but is not a recorded bypass in docs/protocol/sdk_bypass_inventory.json. Add it to the bypasses list, or route it through the contract.`,
+    );
+  }
+});
+
+test("no unrecorded CLI-JSON bypass: every workflow/action that runs `nexus ... --json` is on the checked-in list", () => {
+  const hits = cliJsonBypassFiles();
+  assert.ok(hits.length > 0, "the scan found workflow/action files that run `nexus ... --json`");
+  for (const file of hits) {
+    const rel = path.relative(ROOT, file);
+    const allowed = inventory.bypasses.some((entry) => entry.paths.includes(rel));
+    assert.equal(
+      allowed, true,
+      `${rel}: runs \`nexus ... --json\` (CLI JSON output, not the SDK) but is not a recorded bypass in docs/protocol/sdk_bypass_inventory.json. Add it to the bypasses list, or route it through the contract.`,
     );
   }
 });
@@ -132,15 +178,20 @@ test("SDK-first check: the lib export list matches the newest ledger entry (a pr
   const ledger = JSON.parse(fs.readFileSync(LIB_LEDGER, "utf8")) as Array<{ api_version: number; exports: string[]; type_exports: string[]; note: string }>;
   const newest = ledger[ledger.length - 1];
   assert.deepEqual(Object.keys(lib).sort(), [...newest.exports].sort(), "a changed export list needs a new entry in docs/protocol/LIB_API_VERSIONS.json");
+  const source = fs.readFileSync(path.join(CLI_DIR, "src", "lib.ts"), "utf8");
+  const typeExports = [...source.matchAll(/export type\s*\{([\s\S]*?)\}/g)]
+    .flatMap((match) => match[1].split(",").map((name) => name.trim()).filter(Boolean))
+    .sort();
+  assert.deepEqual(typeExports, [...newest.type_exports].sort(), "a changed TypeScript API needs a new entry in docs/protocol/LIB_API_VERSIONS.json");
   assert.equal(lib.NEXUS_LIB_API_VERSION, newest.api_version, "the version constant agrees with the ledger");
   assert.equal("ApplicationCore" in lib, false, "in-process embedding would skip the sidecar's start-up checks");
 });
 
-test("SDK-first check: the protocol schema and VERSIONS.json agree (a protocol change needs a ledger entry)", () => {
+test("SDK-first check: the protocol schema and VERSIONS.json agree using PROTOCOL_VERSION (a protocol change needs a ledger entry)", () => {
   const schemaText = fs.readFileSync(path.join(ROOT, "docs", "protocol", "sidecar-v1.schema.json"), "utf8");
   const schemaSha256 = crypto.createHash("sha256").update(schemaText).digest("hex");
   const ledger = JSON.parse(fs.readFileSync(PROTOCOL_LEDGER, "utf8")) as Array<{ protocol: number; schemaSha256: string; note: string }>;
   const newest = ledger[ledger.length - 1];
   assert.equal(newest.schemaSha256, schemaSha256, "the newest VERSIONS.json entry must record the checked-in protocol schema hash; regenerate the schema and add a ledger entry");
-  assert.equal(newest.protocol, 1, "the protocol version recorded in the ledger must be 1");
+  assert.equal(newest.protocol, PROTOCOL_VERSION, `the protocol version recorded in the ledger must equal PROTOCOL_VERSION (${PROTOCOL_VERSION})`);
 });

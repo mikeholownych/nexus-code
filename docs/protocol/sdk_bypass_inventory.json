@@ -3,9 +3,7 @@
   "note": "Checked-in inventory of Nexus's own surfaces and whether each reaches the core through the sidecar-protocol contract (the SDK) or bypasses it. Mirrors docs/v1.4.0/SDK.md §16.1 (Dec 8, 2026 read-only inventory of main). A surface that bypasses the contract reaches ApplicationCore in-process, or reads the CLI's JSON output, without the sidecar protocol. The checked-in list may shrink but must never grow unless the lead records an exception (SDK-11, NF-11).",
   "boundary": [
     "cli/src/core/app.ts",
-    "cli/src/sidecar.ts",
-    "cli/src/agent.ts",
-    "cli/src/evaluator.ts"
+    "cli/src/sidecar.ts"
   ],
   "bypasses": [
     {
@@ -15,6 +13,56 @@
       "bypasses_contract": true,
       "reason": "Reaches the core without the sidecar protocol; also forces auto mode via `nexus run -y`.",
       "target": "Same behaviour through the contract (protocol), or a documented exception (Q25).",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "AutonomousAgent construction in `agent.ts`",
+      "paths": ["cli/src/agent.ts"],
+      "how_it_talks": "constructs `new AutonomousAgent(...)` in-process",
+      "bypasses_contract": true,
+      "reason": "Builds the core agent in-process without the sidecar protocol; also exports ApplicationCore.",
+      "target": "Drive durable operations through the contract (Q24, Q25), or record as an allowed bypass.",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "AutonomousAgent construction in `evaluator.ts`",
+      "paths": ["cli/src/evaluator.ts"],
+      "how_it_talks": "constructs `new AutonomousAgent(...)` in-process",
+      "bypasses_contract": true,
+      "reason": "Eval harness builds the core agent in-process without the sidecar protocol.",
+      "target": "Drive eval tasks through the contract, or record as an allowed bypass.",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "AutonomousAgent probe adapter",
+      "paths": ["cli/src/core/harness/nexus_agent_probe_adapter.ts"],
+      "how_it_talks": "constructs `new AutonomousAgent(...)` in-process for the eval probe",
+      "bypasses_contract": true,
+      "reason": "Eval harness builds the core agent in-process without the sidecar protocol.",
+      "target": "Drive probe tasks through the contract, or record as an allowed bypass.",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "AutonomousAgent model proposal adapter",
+      "paths": ["cli/src/core/harness/nexus_model_proposal_adapter.ts"],
+      "how_it_talks": "constructs `new AutonomousAgent(...)` in-process for the model proposal probe",
+      "bypasses_contract": true,
+      "reason": "Eval harness builds the core agent in-process without the sidecar protocol.",
+      "target": "Drive probe tasks through the contract, or record as an allowed bypass.",
+      "effort": "?",
+      "order": "?"
+    },
+    {
+      "component": "Operation runner execution",
+      "paths": ["cli/src/core/operation_runner_execution.ts"],
+      "how_it_talks": "constructs `new AutonomousAgent(...)` in-process for operation execution",
+      "bypasses_contract": true,
+      "reason": "Operation runner builds the core agent in-process without the sidecar protocol.",
+      "target": "Drive operation execution through the contract, or record as an allowed bypass.",
       "effort": "?",
       "order": "?"
     },
