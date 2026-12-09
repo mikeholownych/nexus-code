@@ -187,6 +187,15 @@ function isNexusInvocation(words: string[]): boolean {
     }
     if (words[packageIndex] === "nexus") return true;
   }
+  if (executable === "npm" && ["exec", "x"].includes(words[index + 1] ?? "")) {
+    let packageIndex = index + 2;
+    while (packageIndex < words.length && words[packageIndex].startsWith("-")) {
+      if (words[packageIndex] === "--") { packageIndex++; break; }
+      const option = words[packageIndex++];
+      if (["--package", "--workspace", "--prefix", "-p", "-w"].includes(option)) packageIndex++;
+    }
+    if (words[packageIndex] === "nexus") return true;
+  }
   return executable === "node" && /(?:^|\/)cli\/src\/index\.ts$/.test(words[index + 1] ?? "");
 }
 

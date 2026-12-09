@@ -11,6 +11,7 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   const file = parse(source, { sourceType: "unambiguous", sourceFilename: fileName, plugins: ["typescript"] });
   const imported = new Map();
   const namespaceImports = new Set();
+  const createRequireBindings = new Set();
   for (const statement of file.program.body) {
     if (statement.type !== "ImportDeclaration" || statement.importKind === "type") continue;
     for (const element of statement.specifiers) {
@@ -21,43 +22,112 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
       if (element.type !== "ImportSpecifier" || element.importKind === "type") continue;
       const original = element.imported.name ?? element.imported.value;
       if (CANDIDATE_CONSTRUCTORS.has(original) || CANDIDATE_CALLS.has(original)) imported.set(element.local.name, original);
+      if (original === "createRequire") createRequireBindings.add(element.local.name);
     }
   }
   const found = new Set();
-  const dynamicModuleBindings = new Set();
-  const isDynamicImport = (node) => node?.type === "ImportExpression"
-    || (node?.type === "CallExpression" && node.callee?.type === "Import");
-  const findDynamicModuleBindings = (node) => {
-    if (node.type === "VariableDeclarator" && node.id?.type === "Identifier"
-      && node.init?.type === "AwaitExpression" && isDynamicImport(node.init.argument)) {
-      dynamicModuleBindings.add(node.id.name);
-    }
+  const moduleBindings = new Set(namespaceImports);
+  const requireBindings = new Set(["require"]);
+  const candidateBindings = new Map(imported);
+  const declarations = [];
+  const collectDeclarations = (node) => {
+    if (node.type === "VariableDeclarator") declarations.push(node);
     for (const value of Object.values(node)) {
       if (Array.isArray(value)) {
-        for (const child of value) if (child && typeof child.type === "string") findDynamicModuleBindings(child);
-      } else if (value && typeof value.type === "string") findDynamicModuleBindings(value);
+        for (const child of value) if (child && typeof child.type === "string") collectDeclarations(child);
+      } else if (value && typeof value.type === "string") collectDeclarations(value);
     }
   };
-  findDynamicModuleBindings(file.program);
-  const candidateMember = (node) => {
+  collectDeclarations(file.program);
+  const unwrap = (node) => node?.type === "AwaitExpression" ? node.argument : node;
+  const isDynamicImport = (node) => node?.type === "ImportExpression"
+    || (node?.type === "CallExpression" && node.callee?.type === "Import");
+  const isRequireCall = (node) => node?.type === "CallExpression" && node.callee?.type === "Identifier"
+    && requireBindings.has(node.callee.name);
+  const moduleSpecifier = (node) => {
+    const expression = unwrap(node);
+    if (expression?.type === "ImportExpression") return expression.source?.value;
+    if (expression?.type === "CallExpression" && expression.arguments?.[0]?.type === "StringLiteral") return expression.arguments[0].value;
+    return undefined;
+  };
+  const isNodeModuleLoad = (node) => isRequireCall(unwrap(node)) && ["module", "node:module"].includes(moduleSpecifier(node));
+  const moduleLoad = (node) => isDynamicImport(unwrap(node)) || isRequireCall(unwrap(node));
+  const propertyName = (node) => node?.type === "MemberExpression"
+    ? node.computed ? node.property?.value : node.property?.name
+    : undefined;
+  const memberCandidate = (node) => {
     if (node?.type !== "MemberExpression" || node.object?.type !== "Identifier") return undefined;
-    const property = node.computed ? node.property?.value : node.property?.name;
-    if (typeof property !== "string" || !CANDIDATE_CONSTRUCTORS.has(property) && !CANDIDATE_CALLS.has(property)) return undefined;
-    return namespaceImports.has(node.object.name) || dynamicModuleBindings.has(node.object.name) ? property : undefined;
+    const property = propertyName(node);
+    if (!CANDIDATE_CONSTRUCTORS.has(property) && !CANDIDATE_CALLS.has(property)) return undefined;
+    return moduleBindings.has(node.object.name) ? property : undefined;
   };
+  const bindPattern = (pattern, symbol) => {
+    if (pattern?.type === "Identifier") candidateBindings.set(pattern.name, symbol);
+    else if (pattern?.type === "ObjectPattern") {
+      for (const property of pattern.properties) {
+        if (property.type !== "ObjectProperty") continue;
+        const name = property.key.type === "Identifier" ? property.key.name : property.key.value;
+        if (CANDIDATE_CONSTRUCTORS.has(name) || CANDIDATE_CALLS.has(name)) bindPattern(property.value, name);
+      }
+    }
+  };
+  // Resolve module and local aliases to a fixed point so declaration order does not hide a candidate.
+  for (let pass = 0; pass <= declarations.length; pass++) {
+    let changed = false;
+    for (const declaration of declarations) {
+      const { id, init } = declaration;
+      if (id?.type !== "Identifier" && id?.type !== "ObjectPattern") continue;
+      const value = unwrap(init);
+      if (id.type === "Identifier" && value?.type === "Identifier") {
+        if (createRequireBindings.has(value.name) && !createRequireBindings.has(id.name)) {
+          createRequireBindings.add(id.name); changed = true;
+        }
+        if (requireBindings.has(value.name) && !requireBindings.has(id.name)) {
+          requireBindings.add(id.name); changed = true;
+        }
+        if (candidateBindings.has(value.name) && !candidateBindings.has(id.name)) {
+          candidateBindings.set(id.name, candidateBindings.get(value.name)); changed = true;
+        }
+      }
+      if (id.type === "Identifier" && value?.type === "CallExpression" && value.callee?.type === "Identifier") {
+        if (createRequireBindings.has(value.callee.name) && !requireBindings.has(id.name)) {
+          requireBindings.add(id.name); changed = true;
+        }
+      }
+      if (moduleLoad(init)) {
+        if (id.type === "Identifier" && !moduleBindings.has(id.name)) { moduleBindings.add(id.name); changed = true; }
+        else if (id.type === "ObjectPattern") {
+          const before = candidateBindings.size;
+          bindPattern(id, undefined);
+          if (candidateBindings.size !== before) changed = true;
+          if (isNodeModuleLoad(init)) {
+            for (const property of id.properties) {
+              if (property.type !== "ObjectProperty") continue;
+              const name = property.key.type === "Identifier" ? property.key.name : property.key.value;
+              if (name === "createRequire" && property.value.type === "Identifier" && !createRequireBindings.has(property.value.name)) {
+                createRequireBindings.add(property.value.name); changed = true;
+              }
+            }
+          }
+        }
+      }
+      if (id.type === "Identifier") {
+        const symbol = memberCandidate(init);
+        if (symbol && !candidateBindings.has(id.name)) { candidateBindings.set(id.name, symbol); changed = true; }
+      }
+    }
+    if (!changed) break;
+  }
+  const resolveCandidate = (expression) => expression?.type === "Identifier"
+    ? candidateBindings.get(expression.name)
+    : memberCandidate(expression);
   const visit = (node) => {
-    if (node.type === "NewExpression" && node.callee.type === "Identifier") {
-      const symbol = imported.get(node.callee.name);
-      if (symbol && CANDIDATE_CONSTRUCTORS.has(symbol)) found.add(symbol);
-    } else if (node.type === "NewExpression") {
-      const symbol = candidateMember(node.callee);
+    if (node.type === "NewExpression") {
+      const symbol = resolveCandidate(node.callee);
       if (symbol && CANDIDATE_CONSTRUCTORS.has(symbol)) found.add(symbol);
     }
-    if (node.type === "CallExpression" && node.callee.type === "Identifier") {
-      const symbol = imported.get(node.callee.name);
-      if (symbol && CANDIDATE_CALLS.has(symbol)) found.add(symbol);
-    } else if (node.type === "CallExpression") {
-      const symbol = candidateMember(node.callee);
+    if (node.type === "CallExpression") {
+      const symbol = resolveCandidate(node.callee);
       if (symbol && CANDIDATE_CALLS.has(symbol)) found.add(symbol);
     }
     for (const value of Object.values(node)) {

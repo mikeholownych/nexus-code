@@ -47,6 +47,8 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   fs.writeFileSync(path.join(workflowDir, "quoted-substitution.yml"), `jobs:\n  s:\n    steps:\n      - run: |\n          echo "$(nexus verify --json)"\n`);
   fs.writeFileSync(path.join(workflowDir, "backtick-substitution.yml"), `jobs:\n  s:\n    steps:\n      - run: |\n          version=\`nexus --version\`\n`);
   fs.writeFileSync(path.join(workflowDir, "npx-yes.yml"), `jobs:\n  s:\n    steps:\n      - run: npx --yes nexus verify --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "npm-exec.yml"), `jobs:\n  s:\n    steps:\n      - run: npm exec --yes -- nexus verify --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "npm-exec-other.yml"), `jobs:\n  s:\n    steps:\n      - run: npm exec --yes -- echo harmless\n`);
   fs.writeFileSync(path.join(workflowDir, "single-quoted-literal.yml"), `jobs:\n  s:\n    steps:\n      - run: echo '$(nexus run --json)'\n`);
   fs.writeFileSync(path.join(workflowDir, "keep-chomp.yml"), `jobs:\n  s:\n    steps:\n      - run: |+\n          nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "strip-chomp.yml"), `jobs:\n  s:\n    steps:\n      - run: |-\n          nexus run --json\n`);
@@ -57,6 +59,7 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
     ".github/workflows/backtick-substitution.yml",
     ".github/workflows/keep-chomp.yml",
     ".github/workflows/multiline.yml",
+    ".github/workflows/npm-exec.yml",
     ".github/workflows/npx-yes.yml",
     ".github/workflows/quoted-substitution.yml",
     ".github/workflows/quoted.yml",
@@ -78,6 +81,20 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
   assert.deepEqual(importForms, [
     { path: "cli/src/dynamic_surface.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/namespace_surface.ts", symbols: ["ApplicationCore"] },
+  ]);
+  const loaderForms = findUnlistedNewSourceBypasses([
+    { path: "cli/src/destructured_dynamic.ts", before: "", after: `const { ApplicationCore: Core } = await import("./core/app.js");\nnew Core({});` },
+    { path: "cli/src/local_alias.ts", before: "", after: `import * as app from "./core/app.js";\nconst Core = app.ApplicationCore;\nnew Core({});` },
+    { path: "cli/src/commonjs_require.ts", before: "", after: `const { ApplicationCore: LocalCore } = require("./core/app.js");\nnew LocalCore({});` },
+    { path: "cli/src/create_require.ts", before: "", after: `import { createRequire as makeRequire } from "node:module";\nconst req = makeRequire(import.meta.url);\nconst app = req("./core/app.js");\nnew app.ApplicationCore({});` },
+    { path: "cli/src/commonjs_create_require.ts", before: "", after: `const { createRequire } = require("node:module");\nconst req = createRequire(import.meta.url);\nconst { ApplicationCore } = req("./core/app.js");\nnew ApplicationCore({});` },
+  ], []);
+  assert.deepEqual(loaderForms, [
+    { path: "cli/src/commonjs_create_require.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/commonjs_require.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/create_require.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/destructured_dynamic.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/local_alias.ts", symbols: ["ApplicationCore"] },
   ]);
 });
 
