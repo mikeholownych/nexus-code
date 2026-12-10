@@ -188,6 +188,14 @@ token, `LOCAL_LLM_API_KEY`, or another provider's key, and the appliance never r
 refuse redirects so a key cannot follow a server to another origin. Keys are never persisted in sessions, task state
 or receipts; provider error bodies are bounded and redacted.
 
+When you save a provider API key, Nexus uses macOS Keychain or Linux libsecret when its OS service is available. If the
+service is unavailable (for example, libsecret has no user D-Bus session), Nexus stores the key in
+`~/.config/nexus/config.env` with owner-only directory and file permissions (`0700` and `0600`). Set
+`NEXUS_DISABLE_KEYCHAIN=1` to opt out of OS keychain use and use that protected-file fallback. A keychain write error
+while the service is available fails instead of silently storing the key in plaintext. Removing a key while the OS
+keychain is unavailable removes any Nexus file fallback and reports that a keychain copy could not be ruled out; retry
+the removal when the keychain service is available.
+
 ## Failures and recovery
 
 Provider failures are typed: `AUTH_FAILURE` (401/403), `QUOTA_EXHAUSTED` (402, `insufficient_quota`, billing),
