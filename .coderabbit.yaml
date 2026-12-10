@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Maintainer-owned. Mirrors REVIEW.md; change both together.
+# inheritance: true keeps the repository's CodeRabbit web-app settings for every key this file does not set.
+inheritance: true
+reviews:
+  path_instructions:
+    - path: "{cli/src/sandbox*.ts,cli/src/core/egress*.ts,cli/src/core/endpoint_identity.ts,cli/src/credentials.ts,cli/src/oauth*.ts,cli/src/protocols/aws_credentials.ts,cli/src/protocols/aws_sigv4.ts,cli/src/protocols/gcp_adc.ts,cli/src/provider_safety.ts,cli/src/redaction_patterns.json,cli/src/security.ts,cli/src/workspace_trust.ts,cli/src/startup_trust.ts,cli/src/core/checkout_trust.ts,cli/src/core/content_trust.ts,cli/src/core/trigger_trust.ts,cli/src/core/approval_policy.ts,cli/src/core/authority.ts,cli/src/core/command_rules.ts,cli/src/core/boundary_rules.ts,cli/src/core/managed_policy*.ts,cli/src/core/policy_runtime.ts,cli/src/core/roles.ts,cli/src/core/dispatch_tool_call.ts,cli/src/core/extension_capabilities.ts,cli/src/core/hook_runner.ts,cli/src/core/hooks.ts,cli/src/hooks_cli.ts,cli/src/core/git_hook_guard.ts,cli/src/core/workspace_git_safety.ts,cli/src/plugins*.ts,cli/src/core/plugin_*.ts,cli/src/core/workspace_plugins.ts,cli/src/skills.ts,cli/src/core/skill_activation.ts,cli/src/core/skills_*.ts,cli/src/path_within.ts,cli/src/safe_fs.ts,cli/src/tar_safety.ts,cli/src/trusted_system_tool.ts,cli/src/core/file_guard.ts,cli/src/core/persistence_protection.ts,cli/src/upgrade*.ts,cli/src/uninstall.ts,cli/src/core/injection_scanner.ts,cli/src/core/hash_chain.ts,cli/src/core/audit_bundle.ts,cli/src/worktrunk/**,cli/src/protocol.ts,cli/src/acp/**,cli/src/session_socket.ts,core/src/file_ops.rs}"
+      instructions: |
+        Security-boundary path (see REVIEW.md). Check that the change fails closed: a missing, malformed, oversized or hostile input, an unavailable dependency, a timeout and a crash each end in refusal, not permission. Check for tests of hostile and malformed inputs and of the fail-closed path. Check that path handling resolves symlinks and stays within its root, that process execution does not consult a caller-controlled PATH, and that no secret reaches a log, receipt, error message or persisted record. If the PR description does not link an accepted proposal, raise that as a question, not a blocker.
+    - path: "**/*.json"
+      instructions: |
+        Never flag the size or line count of a JSON file. Review its content for correctness, duplication, schema validity and trust-boundary mistakes.
+    - path: "cli/test/**"
+      instructions: |
+        A test expectation must not be weakened, skipped, deleted or special-cased to pass; an error must not be swallowed. Flag any such change. Test data uses invented names, never real paths, hosts or repositories. Tests must use a throwaway HOME, never the real one.
+    - path: "core/tests/**"
+      instructions: |
+        A test expectation must not be weakened, skipped, deleted or special-cased to pass. Flag any such change. Test data uses invented names.
+    - path: "cli/src/providers.catalog.json"
+      instructions: |
+        Each entry needs an HTTPS base URL (or none, for account- or region-specific endpoints), a credential environment variable and no key. Flag a host that is not covered by the provider's suffixes in cli/src/providers.pins.json, and a catalog id that is not added to the id list in cli/test/providers_catalog.test.ts.
+    - path: "{docs,examples}/**"
+      instructions: |
+        Check that commands and paths in the text exist in the repository, that links resolve, and that examples use a throwaway HOME and invented names. Flag support claims above the levels defined in CONTRIBUTING.md (Linux and WSL supported; macOS best-effort; Windows planned).
+    - path: "**"
+      instructions: |
+        Flag: hand edits to generated files (cli/src/providers.generated.json, docs/protocol schemas and samples, version fields written by scripts/sync-version.mjs); credentials, tokens, internal host names, real personal paths or real repository names in code, fixtures, docs or test data; support claims raised above their evidence; behavior changes without a regression test or a stated reason.

@@ -1,6 +1,18 @@
 # nexus-code agent guide
 
-TypeScript CLI (`cli/`), Rust core (`core/`), eval harness (`eval/`). Current plan: `docs/v1.3.2/PLAN.md`. Per-release records live in `docs/releases/` and `docs/evidence/`.
+TypeScript CLI (`cli/`), Rust core (`core/`), eval harness (`eval/`). Current release: v1.4.0 (`docs/v1.4.0/SDK.md`); the previous plan is `docs/v1.3.2/PLAN.md`. Per-release records live in `docs/releases/` and `docs/evidence/`.
+
+## External contributors and their agents
+This section is for anyone outside the maintainer's own workflow. Below it, "Build and test" and "Release branches" apply to you too; the rest of "Maintainer agents" (XERJ reference coding, claims, merging and releasing) is internal process you do not need.
+- Read `CONTRIBUTING.md` first. Find your lane there; the path list is `.github/contribution-lanes.json`. Edit only paths in your lane, never maintainer-owned or generated files, and get a proposal accepted first where the lane requires one.
+- Base your branch on the current release branch named under "Release branches" below, and open the PR against it.
+- Build and test as described under "Build and test". A throwaway `HOME` for every test and probe is mandatory. Never disable sandbox or isolation features to make a test pass; report the blocker and the exact command.
+- Use the PR template for your lane. Record exact commands, results and the commit they ran on. Sign off every commit (`git commit -s`).
+- Before posting any PR text, comment or issue, read the exact outgoing text and remove local paths, home directories, host names, IP addresses, user names, credentials, tokens and private context. Do not post transcripts, shell history, prompts or planning notes. Fixtures and examples use invented names.
+- Disclose material AI assistance in the PR. Never post `@coderabbitai` commands: the maintainer triggers the second review.
+
+# Maintainer agents
+The sections below are the maintainer's process. "Build and test" and "Release branches" also apply to external contributors.
 
 ## Build and test
 - Build: `make build` (core, then `tsc` in `cli/`). Everything: `make test`; the CI-equivalent run: `make test-ci`. Lint the core with `cargo clippy`; `cli/` has no lint script, `npm --prefix cli run build` type-checks it.
@@ -20,9 +32,9 @@ TypeScript CLI (`cli/`), Rust core (`core/`), eval harness (`eval/`). Current pl
 - Push, tag and publish only on an explicit owner instruction; release authority is the owner's.
 
 ## Release branches (from v1.3.0)
-- All development work lands on the release branch, `release/v<major>.<minor>.<patch>` (now `release/v1.3.2`). Branch each slice from `origin/release/v1.3.2` and open its PR against that branch.
+- All development work lands on the release branch, `release/v<major>.<minor>.<patch>` (now `release/v1.4.0`). Branch each slice from `origin/release/v1.4.0` and open its PR against that branch.
 - Nothing is merged into `main` until the release is ready to be tagged. `main` then receives the release branch through one merge-commit PR, because `release.yml` requires the tagged commit to be an ancestor of `main`.
-- When a PR targets `main` by mistake: retarget it (`gh pr edit <n> --base release/v1.3.2`), do not merge it.
+- When a PR targets `main` by mistake: retarget it (`gh pr edit <n> --base release/v1.4.0`), do not merge it.
 - When a slice needs newer release-branch content: merge the release branch into it. Never rebase or force-push a pushed branch.
 - The merge rules below apply to the release branch as they did to `main`: the same three required checks, one PR at a time per subsystem, then the CI run on the release branch.
 
@@ -33,3 +45,10 @@ Bias to correct: a green PR is not a green `main`, and a pushed tag cannot be ta
 - When cutting a stable release: make a version-only commit directly on the accepted RC (`node scripts/check-version-only-diff.mjs <rc-ref> <stable-ref>`), land it on `main` through a merge-commit PR, and only then tag, because `release.yml` requires the tagged commit to be an ancestor of `main`. Version tags are immutable: re-run a failed run, or move to the next RC or patch. Then follow `docs/RELEASE_PROCESS.md`.
 - When reporting a gate or a result: state it as measured ("ledger closed, qualification pending"), record failed runs unaltered, and make no frontier-grade claim without external qualification.
 - Before tagging or merging, check: required checks green at the exact head? CI on `main` green after the previous merge? Tagged commit an ancestor of `main`? Claims match the evidence?
+
+## Second review (CodeRabbit)
+- Every PR gets a manually triggered CodeRabbit review before merge (owner decision, December 2026, "for now"). Dependabot: major-version bumps and GitHub Actions updates only; patch and minor npm and cargo bumps merge on green CI.
+- When the PR is otherwise ready, post `@coderabbitai full review` alone on its own line. After any later push, post `@coderabbitai review` so the review covers the head being merged. An automatic review does not count; CodeRabbit reviews are disabled for release base branches.
+- Disposition every finding, including findings in the review body, with a fix commit or a written reply, then resolve the thread. Never use `@coderabbitai resolve` or `@coderabbitai approve`; if anyone does, re-run `@coderabbitai full review`.
+- Record the reviewed head, the review link and the dispositions in the PR's "Second review (maintainer)" section. CodeRabbit's review is not a GitHub approval and is never described as a human review.
+- Contributor PRs that need privileged CI follow `docs/releases/INTAKE.md`.

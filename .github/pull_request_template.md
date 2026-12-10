@@ -1,28 +1,33 @@
+<!--
+Pick the template for your lane (CONTRIBUTING.md, "Choose the contribution lane") and replace this text with it:
+  docs-example.md       docs and examples
+  fix-or-test.md        tests and product code
+  provider.md           provider catalog
+  security-boundary.md  security boundary (accepted proposal required)
+Templates are in .github/PULL_REQUEST_TEMPLATE/. To open a PR with one, add ?expand=1&template=<file>.md to the compare URL.
+Base: the current release branch named in AGENTS.md.
+-->
 ## Problem and resulting behavior
-
-Explain the user-visible problem and what this change does. Link issues and requirement IDs where applicable.
 
 ## Validation
 
-List commands, results, tested revision/environment, and material gaps. Distinguish existing evidence from checks run for this PR.
+Exact commands, results, and the commit they ran on.
 
-## Reference coding
+## Checklist
 
-Queries run (`xerj code ...`) and what was taken, borrowed or rejected; or "Not applicable" (trivial, docs-only or test-specified change); or "XERJ unavailable: <reason>".
+- [ ] I edited only paths in this PR's lane, and no maintainer-owned or generated file (see CONTRIBUTING.md).
+- [ ] Every commit is signed off (`git commit -s`).
+- [ ] I read the exact text of this PR and removed local paths, host names, user names, credentials, tokens and private context.
+- [ ] Fixtures, examples and test data use invented names.
 
-## Compatibility, security, and recovery
+## AI assistance
 
-Describe relevant permission, persistence/schema, configuration, installation, or release impacts. Use “not applicable” where appropriate.
+Tool or agent used and what it produced, or "None". Do not paste transcripts, shell history or prompts.
 
-## Documentation and coordination
+<!-- Maintainer only: do not edit below this line. -->
+## Second review (maintainer)
 
-- [ ] Scope and documentation match the final implementation.
-- [ ] Relevant checks pass, or blockers are explicitly identified.
-- [ ] No secrets, private task payloads, or unrelated changes are included.
-- [ ] Shared-file ownership and dependencies are coordinated where applicable.
-
-Record material AI assistance and independent review when used.
-
-## Needs from other slices
-
-List dependencies/handoffs, or write “None.”
+- Head commit reviewed:
+- CodeRabbit review:
+- Findings and disposition (fix commit or written reply for each, including findings in the review body):
+- `@coderabbitai resolve` / `approve` used: no
