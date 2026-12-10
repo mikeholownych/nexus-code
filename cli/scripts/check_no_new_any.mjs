@@ -161,10 +161,15 @@ function declaredName(node) {
   return null;
 }
 
-function slotOwnerIdentity(node, functionOwner) {
-  for (let current = node; current !== functionOwner; current = current.parent) {
+function slotOwnerIdentity(node, scopeOwner) {
+  for (let current = node; current !== scopeOwner; current = current.parent) {
     const parent = current.parent;
     if (!parent) return null;
+    if (["TSPropertySignature", "ClassProperty", "ClassPrivateProperty", "ObjectProperty"].includes(current.type)) {
+      const key = current.key?.type === "Identifier" ? current.key.name : current.key?.value;
+      if (typeof key === "string") return `${current.type}:${key}`;
+    }
+    if (current.type === "TSTypeParameter" && typeof current.name === "string") return `TSTypeParameter:${current.name}`;
     if (NAMED_OWNER_TYPES.has(parent.type) && parent.id?.type === "Identifier" && parent.id === current) {
       return `${parent.type}:${parent.id.name}`;
     }
@@ -175,7 +180,7 @@ function slotOwnerIdentity(node, functionOwner) {
       const key = current.type === "Identifier" ? current.name : current.value;
       if (typeof key === "string") return `${parent.type}:${key}`;
     }
-    if (parent === functionOwner && Array.isArray(parent.params)) {
+    if (parent === scopeOwner && FUNCTION_NODE_TYPES.has(parent.type) && Array.isArray(parent.params)) {
       const parameterIndex = parent.params.indexOf(current);
       if (parameterIndex !== -1) {
         const name = declaredName(current);
@@ -205,6 +210,14 @@ function contextSignature(node, functionKeys) {
   }
   const ownerName = namedOwner?.id?.name ?? namedOwner?.id?.value ?? (namedOwner?.id?.type === "Identifier" ? namedOwner.id.name : "");
   const key = `${kinds.join("/")}@${namedOwner?.type ?? ""}:${ownerName}`;
+  if (namedOwner) {
+    const paths = slotPath(namedOwner, node);
+    const owner = slotOwnerIdentity(node, namedOwner);
+    return {
+      exact: `${key}:${paths.exact}`,
+      stable: owner === null ? null : `${key}:${paths.stable}@${owner}`,
+    };
+  }
   return { exact: key, stable: null };
 }
 

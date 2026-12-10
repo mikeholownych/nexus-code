@@ -103,6 +103,26 @@ test("treats an any at the same AST slot as an identifier-only owner rename", ()
   assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/local-rename.ts"), []);
 });
 
+test("does not let an any in one type member mask a new any in another member", () => {
+  const cases = [
+    ["type Box = { legacy: any; other: string };\n", "type Box = { legacy: string; other: any };\n", "src/type-member.ts"],
+    ["interface Box { legacy: any; other: string }\n", "interface Box { legacy: string; other: any }\n", "src/interface-member.ts"],
+  ] as const;
+
+  for (const [base, head, file] of cases) {
+    assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), file).map(({ line }) => line), [1]);
+  }
+});
+
+test("preserves a type-member any across harmless property insertion and same-slot rename", () => {
+  const base = "type Box = { legacy: any; other: string };\n";
+  const inserted = "type Box = { added: number; legacy: any; other: string };\n";
+  const renamed = "type Box = { renamed: any; other: string };\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, inserted, new Set([1]), "src/member-insert.ts"), []);
+  assert.deepEqual(findIntroducedExplicitAny(base, renamed, new Set([1]), "src/member-rename.ts"), []);
+});
+
 test("does not treat an any moved between same-context type aliases as legacy", () => {
   const found = findIntroducedExplicitAny(
     "export type Legacy = any;\n",
