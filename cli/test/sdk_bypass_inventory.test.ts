@@ -139,10 +139,14 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, explicitFlowWorkflow), `jobs: { build: { steps: [{ ? run : "node cli/bin/nexus.js verify --json" }] } }\n`);
   const taggedFlowWorkflow = ".github/workflows/tagged-flow-run.yml";
   fs.writeFileSync(path.join(root, taggedFlowWorkflow), `jobs: { build: { steps: [{ !!str run: "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const anchoredTaggedSequenceWorkflow = ".github/workflows/anchored-tagged-sequence-run.yml";
+  fs.writeFileSync(path.join(root, anchoredTaggedSequenceWorkflow), `jobs:\n  build:\n    steps:\n      - &options !!str run: "node cli/bin/nexus.js verify --json"\n`);
   const anchoredFlowWorkflow = ".github/workflows/anchored-flow-run.yml";
   fs.writeFileSync(path.join(root, anchoredFlowWorkflow), `jobs: { build: { steps: [{ &options run: "node cli/bin/nexus.js verify --json" }] } }\n`);
   const benignExplicitFlowWorkflow = ".github/workflows/benign-explicit-flow-key.yml";
   fs.writeFileSync(path.join(root, benignExplicitFlowWorkflow), `jobs: { build: { steps: [{ ? name : "step label", uses: actions/checkout@v4 }] } }\n`);
+  const benignMultilinePreloadWorkflow = ".github/workflows/benign-multiline-node-options.yml";
+  fs.writeFileSync(path.join(root, benignMultilinePreloadWorkflow), `env: {\n  NODE_OPTIONS: --max-old-space-size=4096\n}\njobs:\n  build:\n    steps:\n      - run: echo setup\n`);
   const splitFlowWorkflow = ".github/workflows/split-flow-run.yml";
   fs.writeFileSync(path.join(root, splitFlowWorkflow), `jobs: { build: { steps: [{ run\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
   const explicitSplitFlowWorkflow = ".github/workflows/explicit-split-flow-run.yml";
@@ -173,7 +177,7 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, indentedBlockScalarWorkflow), `jobs:\n  build:\n    steps:\n      - run: |2\n          echo plain text\n          { run: text }\n`);
 
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
-  assert.deepEqual(findWorkflowCandidates(root), [anchoredFlowWorkflow, escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSplitFlowWorkflow, flowWorkflow, hexBlockWorkflow, hexFlowWorkflow, sequenceAnchorWorkflow, sequenceTaggedWorkflow, splitFlowWorkflow, taggedFlowWorkflow]);
+  assert.deepEqual(findWorkflowCandidates(root), [anchoredFlowWorkflow, anchoredTaggedSequenceWorkflow, escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSplitFlowWorkflow, flowWorkflow, hexBlockWorkflow, hexFlowWorkflow, sequenceAnchorWorkflow, sequenceTaggedWorkflow, splitFlowWorkflow, taggedFlowWorkflow]);
   assert.throws(() => assertWorkflowCandidatesInventoried(root, [flowWorkflow]), /flow-style workflow run/);
 });
 
