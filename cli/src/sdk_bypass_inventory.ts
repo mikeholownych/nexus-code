@@ -108,12 +108,23 @@ function extractWorkflowRunCommands(source: string): Array<{ script: string; wor
   return commands;
 }
 
+function nodeOptionsValueHasLoader(value: string): boolean {
+  const trimmed = value.trim();
+  if (/^\*[A-Za-z0-9_-]+$/.test(trimmed)) return true;
+  const decoded = decodeYamlScalar(value);
+  if (/\$\{\{|\$[A-Za-z_{]/.test(decoded)) return true;
+  const words = shellCommandWords(decoded).flat();
+  return words.some((word) => /^(?:-r|--require|--import|--loader|--experimental-loader)(?:=|$)/.test(word));
+}
+
 function hasWorkflowNodePreload(source: string): boolean {
   if (extractWorkflowRunCommands(source).some(({ script }) => /\bNODE_OPTIONS\s*=/.test(script))) return true;
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i++) {
+    const flowPair = lines[i].match(/[,{]\s*["']?NODE_OPTIONS["']?\s*:\s*([^,}]+)/);
+    if (flowPair && nodeOptionsValueHasLoader(flowPair[1])) return true;
     const pair = yamlPair(lines[i]);
-    if (pair?.key !== "NODE_OPTIONS") continue;
+    if (pair?.key.replace(/^["']|["']$/g, "") !== "NODE_OPTIONS") continue;
     let value = pair.value;
     if (/^\*[A-Za-z0-9_-]+$/.test(value.trim())) return true;
     if (/^[|>]/.test(value)) {
@@ -125,10 +136,7 @@ function hasWorkflowNodePreload(source: string): boolean {
       }
       value = block.join(" ");
     }
-    const decoded = decodeYamlScalar(value);
-    if (/\$\{\{|\$[A-Za-z_{]/.test(decoded)) return true;
-    const words = shellCommandWords(decoded).flat();
-    if (words.some((word) => /^(?:-r|--require|--import|--loader|--experimental-loader)(?:=|$)/.test(word))) return true;
+    if (nodeOptionsValueHasLoader(value)) return true;
   }
   return false;
 }
