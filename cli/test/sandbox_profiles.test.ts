@@ -16,7 +16,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
+import { hideDirectoryFromSandbox, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
 import { readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
@@ -135,6 +135,9 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
   assert.equal(argv[0], "/usr/bin/sandbox-exec");
   assert.equal(argv[1], "-p");
   assert.match(argv[2], /\(deny file-write\*\)/);
+  assert.doesNotMatch(argv[2], /\(allow file-read\*\)/, "read access is granted only to explicit roots");
+  assert.match(argv[2], /\(allow file-read\* \(subpath "\/tmp\/workspace"\)\)/);
+  assert.match(argv[2], /\(allow file-read\* \(subpath "\/usr\/bin"\)\)/);
   assert.match(argv[2], /\(allow file-write\* \(subpath "\/tmp\/workspace"\)\)/);
   assert.doesNotMatch(argv[2], /\(allow network\*/);
   assert.equal(argv[3], "/bin/sh");
@@ -158,6 +161,37 @@ test("Seatbelt read-only host mode allows reads only from the workspace and syst
   const allowedReadRoots = [...profile.matchAll(/\(allow file-read\* \(subpath "([^"]+)"\)\)/g)].map((match) => match[1]);
   assert.deepEqual(allowedReadRoots, ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/dev/fd/3"]);
   assert.equal(allowedReadRoots.includes(process.env.HOME || os.homedir()), false);
+});
+
+test("Seatbelt masks Nexus state, registered token directories, and credentials inside the workspace", () => {
+  const previousHome = process.env.HOME;
+  const previousState = process.env.NEXUS_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-mask-"));
+  const home = path.join(root, "home");
+  const state = path.join(home, ".nexus");
+  const socket = path.join(root, "runtime", "nexus-socket");
+  fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".config", "nexus"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".cargo"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".cargo", "credentials.toml"), "token = 'workspace-secret'");
+  fs.mkdirSync(state, { recursive: true });
+  fs.mkdirSync(socket, { recursive: true });
+  process.env.HOME = home;
+  process.env.NEXUS_STATE_DIR = state;
+  hideDirectoryFromSandbox(socket);
+  try {
+    const profile = seatbeltCommand("true", home, { network: true })[2];
+    for (const hiddenPath of [state, socket, path.join(home, ".ssh"), path.join(home, ".config", "nexus"), path.join(home, ".cargo", "credentials.toml")]) {
+      assert.ok(profile.includes(`(deny file-read* (subpath "${hiddenPath}"))`), `${hiddenPath} is unreadable`);
+      assert.ok(profile.includes(`(deny file-write* (subpath "${hiddenPath}"))`), `${hiddenPath} is unwritable`);
+      assert.ok(profile.indexOf(`(deny file-read* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace read grant`);
+      assert.ok(profile.indexOf(`(deny file-write* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-write* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace write grant`);
+    }
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("read-only command dispatch accepts Seatbelt as an enforcing engine", () => {

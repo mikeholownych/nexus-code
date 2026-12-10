@@ -373,9 +373,16 @@ export function isSeatbeltAvailable(): boolean {
   }
 }
 
-/** Build a Seatbelt invocation without running it; kept pure so the argv and policy can be tested off macOS. */
-export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd"> = {}): string[] {
+/** Build a Seatbelt invocation without launching it. */
+export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories"> = {}): string[] {
   const absWorkspace = path.resolve(workspace);
+  const state = stateRootPlan(absWorkspace);
+  if (state?.refusal) throw new Error(state.refusal);
+  return buildSeatbeltCommand(cmd, absWorkspace, options, state);
+}
+
+function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories">, state: StateRootPlan): string[] {
+  const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const allow = [
     "(version 1)",
@@ -384,6 +391,7 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
     "(allow sysctl-read)",
     "(deny file-write*)",
   ];
+  const deny: string[] = [];
   if (options.readOnlyHost) {
     if (!Number.isSafeInteger(options.workspaceFd) || options.workspaceFd! < 3) {
       throw new Error("Seatbelt read-only mode requires an inherited pinned workspace descriptor.");
@@ -398,7 +406,31 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
     }
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(sandboxWorkspace)}))`);
   } else {
-    allow.push("(allow file-read*)");
+    // Keep the host read surface bounded to the system runtime, the workspace, and the same reviewed toolchain mounts
+    // used by the Linux sandbox. A blanket host read would expose credentials outside the small deny list below.
+    for (const runtimePath of ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/private/etc", "/Library", "/Applications", "/opt/homebrew", "/usr/local", "/private/tmp", "/private/var/tmp", "/private/var/folders"]) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(runtimePath)}))`);
+    }
+    for (const mount of sandboxHomeMounts().mounts) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
+    }
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(absWorkspace)}))`);
+  }
+  // Seatbelt has no mount namespace for a tmpfs overlay. Explicit deny rules provide the equivalent visibility
+  // boundary for the state root, registered sidecar-token directories, and credential paths a workspace bind would
+  // otherwise make reachable again. Apply write denies too: a workspace that is HOME must not restore access.
+  for (const dir of new Set([...directoriesToHide(state.root, options.hideDirectories), ...overlays.dirs])) {
+    const quoted = quoteProfilePath(dir);
+    deny.push(`(deny file-read* (subpath ${quoted}))`);
+    deny.push(`(deny file-write* (subpath ${quoted}))`);
+  }
+  for (const file of overlays.files) {
+    const quoted = quoteProfilePath(file);
+    deny.push(`(deny file-read* (subpath ${quoted}))`);
+    deny.push(`(deny file-write* (subpath ${quoted}))`);
+  }
+  for (const dir of state.pins) {
+    deny.push(`(deny file-write* (subpath ${quoteProfilePath(dir)}))`);
   }
   if (!options.readOnlyHost) {
     allow.push(
@@ -409,10 +441,15 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
     );
   }
   const home = path.resolve(process.env.HOME || os.homedir());
-  for (const secret of [".ssh", ".gnupg", ".aws", ".config/nexus", ".config/gh", ".netrc", ".docker", ".kube", ".azure", ".npmrc", ".pypirc", ".git-credentials", ".config/gcloud"]) {
-    allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, secret))}))`);
+  const homeSecrets = [...HOME_DENIED.filter((entry) => !BROAD_DENIED.has(entry)), ...HOME_MASKED_FILES, ".config"];
+  for (const secret of homeSecrets) {
+    const secretPath = quoteProfilePath(path.join(home, secret));
+    deny.push(`(deny file-read* (subpath ${secretPath}))`);
+    deny.push(`(deny file-write* (subpath ${secretPath}))`);
   }
   if (!options.readOnlyHost && (options.network === true || (options.network !== false && sandboxNetworkEnabled()))) allow.push("(allow network*)");
+  // Keep every restrictive rule after every broad grant, including the workspace and network opt-ins.
+  allow.push(...deny);
   const script = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
   return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), options.shell || "/bin/sh", "-c", script];
 }
@@ -1057,16 +1094,16 @@ export function wrapSandboxedCommand(
       engine: "none",
     };
   }
+  const state = stateRootPlan(absWorkspace);
+  if (state.refusal) return refuseStateRoot(cmd, state.refusal);
   if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && isSeatbeltAvailable())) {
     if (!isSeatbeltAvailable()) {
       const reason = "macOS Seatbelt requires /usr/bin/sandbox-exec; no command was run. Install or restore the platform sandbox, or explicitly pass --sandbox none to run unconfined.";
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
     }
-    const argv = seatbeltCommand(cmd, absWorkspace, options);
+    const argv = buildSeatbeltCommand(cmd, absWorkspace, options, state);
     return { command: argv[0], argv, sandboxed: true, engine: "seatbelt" };
   }
-  const state = stateRootPlan(absWorkspace);
-  if (state.refusal) return refuseStateRoot(cmd, state.refusal);
 
   // 1. Try Bubblewrap (bwrap)
   if (mode === "bwrap" || (mode === "auto" && process.platform === "linux" && isBwrapAvailable())) {
