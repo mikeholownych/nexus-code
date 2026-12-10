@@ -1,0 +1,53 @@
+name: False denial
+description: Nexus refused, paused or blocked something you believe is safe.
+title: "[false denial] "
+labels:
+  - false-denial
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when a Nexus control stopped an action you believe is safe. If you think a control can be bypassed, that is a vulnerability: use SECURITY.md instead.
+        Do not paste secrets, private file contents, internal host names, or paths that identify you or your organization.
+  - type: dropdown
+    id: layer
+    attributes:
+      label: Which control stopped it?
+      options:
+        - Sandbox (filesystem or process)
+        - Sandbox network or egress policy
+        - Operator command rule
+        - Approval policy or permission mode
+        - Workspace or content trust
+        - Hook (pre-tool or permission-request)
+        - Managed policy
+        - Worktree merge or verification gate
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: decision
+    attributes:
+      label: What did Nexus say?
+      description: The refusal or denial message, redacted.
+    validations:
+      required: true
+  - type: textarea
+    id: why_safe
+    attributes:
+      label: Why is this safe?
+      description: What the action actually does, and how you checked.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Nexus version and platform
+      placeholder: Version output; Linux, WSL, macOS or Windows
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: Steps, command or configuration that reproduce the denial, with invented names.
