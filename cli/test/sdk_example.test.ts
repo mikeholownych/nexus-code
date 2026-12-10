@@ -11,7 +11,7 @@ import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startGateway, type Reply } from "./helpers/fixtures.js";
 import { trackResource } from "./helpers/leak_registry.js";
 
@@ -283,6 +283,50 @@ test("examples/sdk: NEXUS_EXPERIMENTAL=1 prints sidecar verifyReceiptChain verdi
   assert.equal(run.code, 0, `${run.out}\n${run.err}`.slice(-1500));
   assert.match(run.out, /^outcome: VERIFIED$/m);
   assert.match(run.out, /^chain: intact$/m);
+});
+
+test("examples/sdk: VERIFIED turn with mismatched receiptId fails with non-zero exit", { timeout: 60_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sdk-mismatch-"));
+  try {
+    for (const [label, receiptId] of [
+      ["different receipt id", '"rcpt-turn-1"'],
+      ["missing turn receipt id", "null"],
+    ] as const) {
+      const stubPath = path.join(dir, `stub-${label.replace(/\s+/g, "-")}.mjs`);
+      fs.writeFileSync(
+        stubPath,
+        `export class NexusClient {
+  async connect() {}
+  async runTask() {
+    return {
+      execution: "COMPLETED",
+      outcome: "VERIFIED",
+      finalResponse: "Done.",
+      turnId: "t1",
+      receiptId: ${receiptId},
+      deliverableFiles: ["add.js"],
+    };
+  }
+  async receipt() {
+    return {
+      type: "receipt",
+      id: "r1",
+      sections: [{ title: "Validation receipt", rows: [["receipt", "rcpt-other"]] }],
+    };
+  }
+  async close() {}
+}
+`,
+      );
+      const run = await runNode([EXAMPLE], ROOT, { NEXUS_LIB: pathToFileURL(stubPath).href });
+      assert.notEqual(run.code, 0, `${label}: VERIFIED with mismatched receipt must fail`);
+      assert.match(run.out, /^outcome: VERIFIED$/m, label);
+      assert.match(run.out, /^receipt_match: no$/m, label);
+      assert.match(run.err, /receipt mismatch/i, label);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("docs/SDK.md and examples/README.md document the runnable SDK example and residual network limits", () => {

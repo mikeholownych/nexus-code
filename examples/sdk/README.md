@@ -7,7 +7,7 @@
 3. Reads the sidecar evidence receipt (`client.receipt()`) and confirms `TaskResult.receiptId` matches the recorded validation receipt (`null` / `none` when unverified).
 4. Prints `usage` only when the provider reported usage on the turn.
 5. When `NEXUS_EXPERIMENTAL=1` is set, opts into experimental capabilities and prints the explicit `client.verifyReceiptChain()` verdict.
-6. Exits `0` only when `result.outcome === "VERIFIED"`.
+6. Exits `0` only when `result.outcome === "VERIFIED"` and `TaskResult.receiptId` matches the recorded validation receipt.
 
 ```bash
 # Against a checkout after `npm --prefix cli run build`

@@ -60,7 +60,8 @@ try {
   const receiptEvent = await client.receipt();
   const validationSection = receiptEvent.sections.find((section) => section.title === "Validation receipt");
   const recordedReceiptId = validationSection?.rows.find(([label]) => label === "receipt")?.[1] ?? null;
-  const receiptMatch = result.receiptId === recordedReceiptId ? "yes" : "no";
+  const receiptMatches = result.receiptId === recordedReceiptId;
+  const receiptMatch = receiptMatches ? "yes" : "no";
 
   console.log(`outcome: ${result.outcome}`);
   console.log(`execution: ${result.execution}`);
@@ -74,10 +75,13 @@ try {
     const chain = await client.verifyReceiptChain();
     console.log(`chain: ${chain.status}`);
   }
+  if (!receiptMatches) {
+    console.error(`receipt mismatch: turn receipt_id=${result.receiptId ?? "none"} recorded=${recordedReceiptId ?? "none"}`);
+  }
   if (result.outcome !== "VERIFIED") {
     console.error(`verification did not pass: outcome=${result.outcome}`);
   }
-  process.exitCode = result.outcome === "VERIFIED" ? 0 : 1;
+  process.exitCode = result.outcome === "VERIFIED" && receiptMatches ? 0 : 1;
 } finally {
   await client?.close();
   fs.rmSync(work, { recursive: true, force: true });
