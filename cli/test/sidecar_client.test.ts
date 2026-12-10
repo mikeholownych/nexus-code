@@ -48,7 +48,7 @@ function fakeChild() {
 }
 
 const turnResult = (id: string, outcome = "VERIFIED") => ({ type: "turn.result", turn_id: id, heading: outcome, line: "", turn: { outcome }, model_summary: null, saved: true });
-const approvalRequest = (id: string, turn: string, tool = "run_command") => ({ type: "approval.request", id, turn_id: turn, tool, subject: "x", preview: "{}", review: {} });
+const approvalRequest = (id: string, turn: string, tool = "run_command") => ({ type: "approval.request", id, turn_id: turn, tool, subject: "x", preview: "{}", review: { kind: "command", command: "echo x" } });
 const isClientError = (code: string) => (error: unknown) => error instanceof SidecarClientError && error.code === code;
 
 test("framing: split chunks and CRLF parse; a non-JSON, non-event or other-version line is a protocol-error and later lines still parse", async () => {
