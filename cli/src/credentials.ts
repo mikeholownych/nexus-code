@@ -75,6 +75,12 @@ interface StoreFile {
 }
 
 const LOCAL_ENDPOINT_CREDENTIAL_PREFIX = "nexus-local-endpoint:";
+let credentialStoreWriteHookForTests: (() => void) | undefined;
+
+/** Install a deterministic pre-write failure hook for credential transaction tests. */
+export function setCredentialStoreWriteForTests(hook: (() => void) | undefined): void {
+  credentialStoreWriteHookForTests = hook;
+}
 
 /** Stable credential-store key for one exact HTTP(S) origin; the credential never follows another endpoint. */
 function localEndpointCredentialId(endpoint: string): string | undefined {
@@ -100,7 +106,7 @@ function keychainOptions(): KeychainEnvironment {
   return override ? { ...override, home: override.home ?? credentialStorageHome() } : { home: credentialStorageHome() };
 }
 
-function isKeychainApiReference(record: unknown): record is KeychainApiReference {
+function isKeychainApiReference(record: unknown, providerId?: string): record is KeychainApiReference {
   if (!record || typeof record !== "object" || Array.isArray(record)) return false;
   const candidate = record as Record<string, unknown>;
   return (
@@ -109,12 +115,22 @@ function isKeychainApiReference(record: unknown): record is KeychainApiReference
     (candidate.backend === "macos-keychain" || candidate.backend === "linux-libsecret") &&
     typeof candidate.account === "string" &&
     candidate.account.length > 0 &&
-    typeof candidate.savedAt === "string"
+    !/[\r\n\0]/.test(candidate.account) &&
+    typeof candidate.savedAt === "string" &&
+    !Number.isNaN(Date.parse(candidate.savedAt)) &&
+    (!candidate.label || (typeof candidate.label === "string" && !/[\r\n\0]/.test(candidate.label))) &&
+    (providerId === undefined || candidate.account === keychainAccountFor(credentialStorageHome(), providerId))
   );
 }
 
-function hydrateRecord(record: StoredRecord): { credential: StoredCredential; storage: "keychain" | "file"; backend?: KeychainBackendKind } | undefined {
-  if (isKeychainApiReference(record)) {
+function isKeychainApiMarker(record: unknown): boolean {
+  return !!record && typeof record === "object" && !Array.isArray(record) &&
+    (record as Record<string, unknown>).storage === "keychain";
+}
+
+function hydrateRecord(record: unknown, providerId?: string): { credential: StoredCredential; storage: "keychain" | "file"; backend?: KeychainBackendKind } | undefined {
+  if (isKeychainApiMarker(record) && !isKeychainApiReference(record, providerId)) return undefined;
+  if (isKeychainApiReference(record, providerId)) {
     const secret = getKeychainSecret(record.account, keychainOptions());
     if (secret.status !== "found") return undefined;
     return {
@@ -128,7 +144,16 @@ function hydrateRecord(record: StoredRecord): { credential: StoredCredential; st
       backend: secret.backend,
     };
   }
-  return { credential: record, storage: "file" };
+  if (!record || typeof record !== "object" || Array.isArray(record)) return undefined;
+  const candidate = record as Record<string, unknown>;
+  if (candidate.type === "api") {
+    if (typeof candidate.key !== "string" || !candidate.key || /[\r\n\0]/.test(candidate.key) || typeof candidate.savedAt !== "string") return undefined;
+    return { credential: record as StoredCredential, storage: "file" };
+  }
+  if (candidate.type === "oauth" && typeof candidate.access === "string" && candidate.access && typeof candidate.savedAt === "string") {
+    return { credential: record as StoredCredential, storage: "file" };
+  }
+  return undefined;
 }
 
 /** Save a verified endpoint key and its selected model as one failure-atomic setup operation. */
@@ -139,7 +164,8 @@ export function commitLocalEndpointSetup(endpoint: string, key: string, commitSe
 
   return withCredentialStoreGuard(() => {
     const file = credentialsPath();
-    let previous: StoredCredential | undefined;
+    const originalStore = readStoreForWrite();
+    const originalRecord = originalStore.providers[id];
     try {
       const stat = fs.lstatSync(file);
       if (stat.isSymbolicLink() || !stat.isFile()) throw new Error("The Nexus credential store is not a regular file.");
@@ -149,17 +175,15 @@ export function commitLocalEndpointSetup(endpoint: string, key: string, commitSe
       }
       if (Object.hasOwn(parsed.providers, id)) {
         const entry = parsed.providers[id];
-        if (isKeychainApiReference(entry)) {
-          const hydrated = hydrateRecord(entry);
+        if (isKeychainApiReference(entry, id)) {
+          const hydrated = hydrateRecord(entry, id);
           if (!hydrated || hydrated.credential.type !== "api") {
             throw new Error("The local endpoint credential could not be read from the keychain.");
           }
-          previous = hydrated.credential;
         } else {
           if (!entry || typeof entry !== "object" || entry.type !== "api" || typeof entry.key !== "string" || !entry.key || typeof entry.savedAt !== "string") {
             throw new Error("The local endpoint credential has an unsupported format.");
           }
-          previous = entry;
         }
       }
     } catch (error: unknown) {
@@ -167,6 +191,13 @@ export function commitLocalEndpointSetup(endpoint: string, key: string, commitSe
       if (code !== "ENOENT") throw new Error("Nexus could not safely update its credential store.");
     }
     const hadStore = fs.existsSync(file);
+    const options = keychainOptions();
+    const accounts = new Set<string>([keychainAccountFor(credentialStorageHome(), id)]);
+    if (isKeychainApiReference(originalRecord, id)) accounts.add(originalRecord.account);
+    const previousSecrets = new Map([...accounts].map((account) => [account, getKeychainSecret(account, options)]));
+    for (const secret of previousSecrets.values()) {
+      if (secret.status === "error") throw new Error("The prior keychain state could not be read safely before endpoint setup.");
+    }
     try {
       saveCredentialUnlocked(id, { type: "api", key: value, savedAt: now() });
       const settingsResult = commitSettings();
@@ -174,15 +205,16 @@ export function commitLocalEndpointSetup(endpoint: string, key: string, commitSe
       return true;
     } catch (error) {
       try {
-        if (previous) {
-          saveCredentialUnlocked(id, previous);
+        const currentRecord = readStoreForWrite().providers[id];
+        if (isKeychainApiReference(currentRecord, id)) {
+          for (const [account, secret] of previousSecrets) restoreKeychainSecret(account, secret, options);
+        }
+        if (hadStore) {
+          writeStore(originalStore);
         } else {
-          removeCredentialUnlocked(id);
-          if (!hadStore && Object.keys(readStore().providers).length === 0) {
-            try { fs.unlinkSync(file); } catch (unlinkError: unknown) {
-              const code = unlinkError && typeof unlinkError === "object" && "code" in unlinkError ? (unlinkError as { code?: unknown }).code : undefined;
-              if (code !== "ENOENT") throw unlinkError;
-            }
+          try { fs.unlinkSync(file); } catch (unlinkError: unknown) {
+            const code = unlinkError && typeof unlinkError === "object" && "code" in unlinkError ? (unlinkError as { code?: unknown }).code : undefined;
+            if (code !== "ENOENT") throw unlinkError;
           }
         }
       } catch (rollbackError) {
@@ -198,7 +230,7 @@ export function localEndpointCredential(endpoint: string): { origin: string; key
   if (!id) return undefined;
   const record = readStore().providers[id];
   if (!record || record.type !== "api") return undefined;
-  const hydrated = hydrateRecord(record);
+  const hydrated = hydrateRecord(record, id);
   if (hydrated?.credential.type !== "api") return undefined;
   return { origin: id.slice(LOCAL_ENDPOINT_CREDENTIAL_PREFIX.length), key: hydrated.credential.key };
 }
@@ -211,10 +243,20 @@ export function localEndpointCredentials(): Array<{ origin: string; key: string 
     if (!id.startsWith(LOCAL_ENDPOINT_CREDENTIAL_PREFIX) || record.type !== "api") continue;
     const origin = id.slice(LOCAL_ENDPOINT_CREDENTIAL_PREFIX.length);
     if (localEndpointCredentialId(origin) !== id) continue;
-    const hydrated = hydrateRecord(record);
+    const hydrated = hydrateRecord(record, id);
     if (hydrated?.credential.type === "api") result.push({ origin, key: hydrated.credential.key });
   }
   return result;
+}
+
+/** Refuse caller-supplied keys for an endpoint whose saved credential exists but cannot be validated or read. */
+export function hasUnavailableLocalEndpointCredential(endpoint: string): boolean {
+  const id = localEndpointCredentialId(endpoint);
+  if (!id) return false;
+  const record = readStore().providers[id];
+  if (record === undefined) return false;
+  const hydrated = hydrateRecord(record, id);
+  return !hydrated || hydrated.credential.type !== "api";
 }
 
 export function credentialsPath(): string {
@@ -255,6 +297,7 @@ function readStoreForWrite(): StoreFile {
 /** Atomic, owner-only write: a credential file is never briefly world-readable or half-written. */
 function writeStore(store: StoreFile): void {
   const file = credentialsPath();
+  credentialStoreWriteHookForTests?.();
   writePrivateFile(file, JSON.stringify(store, null, 2) + "\n", { durable: true });
 }
 
@@ -293,15 +336,19 @@ function withCredentialStoreGuard<T>(callback: () => T): T {
 function saveCredentialUnlocked(providerId: string, credential: StoredCredential): void {
   const store = readStoreForWrite();
   const previousStore = cloneStore(store);
+  const existingRecord = store.providers[providerId];
+  if (isKeychainApiMarker(existingRecord) && !isKeychainApiReference(existingRecord, providerId)) {
+    throw new Error("The existing keychain credential reference is malformed; refusing to replace it.");
+  }
   if (credential.type === "api") {
-    const existingKeychainReference = isKeychainApiReference(store.providers[providerId]);
+    const existingKeychainReference = isKeychainApiReference(existingRecord, providerId);
     const account = keychainAccountFor(credentialStorageHome(), providerId);
     const options = keychainOptions();
     const previousSecret = getKeychainSecret(account, options);
     if (previousSecret.status === "error") {
       throw new Error(`Could not safely update the OS keychain credential: ${previousSecret.error ?? previousSecret.reason}.`);
     }
-    if (existingKeychainReference && previousSecret.status !== "found") {
+    if (existingKeychainReference && previousSecret.status !== "found" && previousSecret.status !== "not_found") {
       throw new Error("Could not replace a keychain-backed credential because its existing secret is unavailable.");
     }
     const written = setKeychainSecret(account, credential.key, {
@@ -333,6 +380,9 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
     if (existingKeychainReference) {
       throw new Error(`Could not update the existing keychain-backed credential: ${written.error ?? written.reason}.`);
     }
+    if (written.reason === "locked-or-error") {
+      throw new Error(`Could not store credential in the available OS keychain: ${written.error ?? written.reason}.`);
+    }
   }
   store.providers[providerId] = credential;
   writeStore(store);
@@ -342,7 +392,10 @@ function removeCredentialUnlocked(providerId: string): boolean {
   const store = readStoreForWrite();
   const previousStore = cloneStore(store);
   const existing = store.providers[providerId];
-  const isKeychainRef = isKeychainApiReference(existing);
+  if (isKeychainApiMarker(existing) && !isKeychainApiReference(existing, providerId)) {
+    throw new Error("The keychain credential reference is malformed; refusing to remove its unknown secret.");
+  }
+  const isKeychainRef = isKeychainApiReference(existing, providerId);
   const account = isKeychainRef
     ? existing.account
     : keychainAccountFor(credentialStorageHome(), providerId);
@@ -361,6 +414,12 @@ function removeCredentialUnlocked(providerId: string): boolean {
         ? `Could not remove credential from OS keychain: ${keychainDelete.error}`
         : "Could not remove keychain-backed credential because the OS keychain is unavailable.",
     );
+  }
+  if (isKeychainRef && previousSecret.status === "found" && !keychainDelete.deleted) {
+    const confirmation = getKeychainSecret(account, options);
+    if (confirmation.status !== "not_found") {
+      throw new Error("Could not confirm that the keychain-backed credential was removed; preserving its stored reference.");
+    }
   }
   const existedInStore = providerId in store.providers;
   if (existedInStore) {
@@ -544,7 +603,7 @@ export function resolveCredential(providerId: string, envVar?: string): Resolved
   if (env) return { source: `$${envVar}`, kind: "env", storage: "env", refreshable: false, credential: { type: "api", key: env, savedAt: now() } };
   const own = readStore().providers[providerId];
   if (own) {
-    const hydrated = hydrateRecord(own);
+    const hydrated = hydrateRecord(own, providerId);
     if (!hydrated) return undefined;
     return {
       source: own.label ?? "Nexus",

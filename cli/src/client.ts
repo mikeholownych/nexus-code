@@ -37,7 +37,7 @@ import { serializedOutputTokenLimit, wireProtocol } from "./protocols/index.js";
 import { GcpAuthError, gcpTokenSource, resolveVertexTarget, vertexPath } from "./protocols/gcp_adc.js";
 import { buildChatRequest, chatStreamParser, chatUsage, ChatErrorFrame, parseChatResponse, readChatStream } from "./protocols/openai_chat.js";
 import { UsageLedger, type UsageReport } from "./usage.js";
-import { localEndpointCredential, localEndpointCredentials, resolveCredential, type StoredCredential } from "./credentials.js";
+import { hasUnavailableLocalEndpointCredential, localEndpointCredential, localEndpointCredentials, resolveCredential, type StoredCredential } from "./credentials.js";
 import { COPILOT_HEADERS, copilotToken } from "./oauth.js";
 import { refreshStoredSignIn } from "./oauth_shared_refresh.js";
 import { providerDefinition } from "./providers.js";
@@ -197,9 +197,11 @@ function isStoredCredential(value: string): boolean {
  */
 export function mayBindCredential(key: string | undefined, endpoint: string): boolean {
   const value = key?.trim();
-  if (!value || !isStoredCredential(value)) return true;
+  if (!value) return true;
   const target = originOf(endpoint);
   if (!target) return false;
+  if (hasUnavailableLocalEndpointCredential(target)) return false;
+  if (!isStoredCredential(value)) return true;
   const homes = storedCredentialHomes();
   const endpointCredential = localEndpointCredentials().find((credential) => credential.key === value);
   return target === homes.gateway || homes.listed.has(target) || (target === homes.envKeyOrigin && value === homes.envKey) || endpointCredential?.origin === target;

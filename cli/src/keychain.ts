@@ -4,13 +4,12 @@
  * keyring is disabled, unsupported, missing its helper binary, or running without a D-Bus
  * user session (headless SSH/CI/containers).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parse as parseDotenv } from "dotenv";
-import { writePrivateFile } from "./core/durable_file.js";
 
 export type KeychainBackendKind = "macos-keychain" | "linux-libsecret";
 export type KeychainUnavailableReason =
@@ -60,7 +59,7 @@ export type KeychainReadResult =
   | { status: "error"; backend: KeychainBackendKind; reason: KeychainUnavailableReason; error: string };
 
 export type ApiKeyStoreResult =
-  | { storage: "keychain"; backend: KeychainBackendKind; account: string; service: string }
+  | { storage: "keychain"; backend: KeychainBackendKind; account: string; service: string; plaintextCleanupIncomplete?: true }
   | { storage: "config.env"; file: string; fallbackReason: KeychainUnavailableReason };
 
 export type ApiKeyReadResult =
@@ -69,10 +68,17 @@ export type ApiKeyReadResult =
 
 export const DEFAULT_KEYCHAIN_SERVICE = "nexus-code";
 const MACOS_SECURITY_PATH = "/usr/bin/security";
+const LINUX_SECRET_TOOL_CANDIDATES = ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"];
 const COMMAND_TIMEOUT_MS = 5000;
 const ENV_VAR_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 
 let testEnvironmentOverride: KeychainEnvironment | undefined;
+let configEnvWriteChunkLimitForTests: number | undefined;
+
+/** Limit each file write to exercise complete-write handling under deterministic short writes. */
+export function setConfigEnvWriteChunkLimitForTests(limit: number | undefined): void {
+  configEnvWriteChunkLimitForTests = limit;
+}
 
 /** Override platform/runner detection in unit tests; pass undefined to restore live defaults. */
 export function setKeychainEnvironmentForTests(override: KeychainEnvironment | undefined): void {
@@ -135,6 +141,22 @@ function defaultHasExecutable(executable: string, env: NodeJS.ProcessEnv): boole
   return dirs.some((dir) => isExecutableFile(path.join(dir, executable)));
 }
 
+function isTrustedSystemExecutable(candidate: string): boolean {
+  try {
+    const real = fs.realpathSync(candidate);
+    const directory = path.dirname(real);
+    const fileStat = fs.statSync(real);
+    const dirStat = fs.statSync(directory);
+    const trustedDirectories = new Set(["/usr/bin", "/usr/local/bin"].map((value) => {
+      try { return fs.realpathSync(value); } catch { return value; }
+    }));
+    return trustedDirectories.has(directory) && fileStat.uid === 0 && dirStat.uid === 0 &&
+      (fileStat.mode & 0o022) === 0 && (dirStat.mode & 0o022) === 0 && fileStat.isFile();
+  } catch {
+    return false;
+  }
+}
+
 function defaultRunner(input: KeychainCommandInput): KeychainCommandResult {
   const result = spawnSync(input.command, [...input.args], {
     input: input.stdin,
@@ -183,8 +205,11 @@ export function detectKeychainBackend(opts?: KeychainEnvironment): KeychainBacke
     if (!env.DBUS_SESSION_BUS_ADDRESS?.trim()) {
       return { available: false, reason: "no-session-bus" };
     }
-    return hasExecutable("secret-tool", env)
-      ? { available: true, backend: "linux-libsecret", executable: "secret-tool" }
+    const executable = LINUX_SECRET_TOOL_CANDIDATES.find((candidate) =>
+      hasExecutable(candidate, env) && (hasExecutable !== defaultHasExecutable || isTrustedSystemExecutable(candidate))
+    );
+    return executable
+      ? { available: true, backend: "linux-libsecret", executable }
       : { available: false, reason: "missing-tool" };
   }
   return { available: false, reason: "unsupported-platform" };
@@ -211,6 +236,9 @@ export function setKeychainSecret(
   if (status.backend === "macos-keychain") {
     // Use `security -i` so the secret rides over stdin and never appears in `ps` argv.
     const stdin = `add-generic-password -U -s ${quoteInteractiveArg(resolved.service)} -a ${quoteInteractiveArg(cleanAccount)} -w ${quoteInteractiveArg(cleanSecret)}\n`;
+    if (Buffer.byteLength(stdin, "utf8") > 1024) {
+      return { stored: false, reason: "locked-or-error", error: "API key is too large for a safe macOS Keychain command." };
+    }
     const result = resolved.runner({
       command: status.executable,
       args: ["-i"],
@@ -259,7 +287,10 @@ export function getKeychainSecret(account: string, opts?: KeychainEnvironment): 
       env: resolved.env,
     });
     if (result.status === 0) {
-      return { status: "found", value: result.stdout.replace(/\r?\n$/, ""), backend: status.backend };
+      const value = result.stdout.replace(/\r?\n$/, "");
+      return value
+        ? { status: "found", value, backend: status.backend }
+        : { status: "error", backend: status.backend, reason: "locked-or-error", error: "Keychain returned an empty secret." };
     }
     if (result.status === 44) {
       return { status: "not_found", backend: status.backend };
@@ -278,7 +309,10 @@ export function getKeychainSecret(account: string, opts?: KeychainEnvironment): 
     env: resolved.env,
   });
   if (result.status === 0) {
-    return { status: "found", value: result.stdout.replace(/\r?\n$/, ""), backend: status.backend };
+    const value = result.stdout.replace(/\r?\n$/, "");
+    return value
+      ? { status: "found", value, backend: status.backend }
+      : { status: "error", backend: status.backend, reason: "locked-or-error", error: "Keychain returned an empty secret." };
   }
   if (result.status === 1 && result.stdout === "" && result.stderr.trim() === "") {
     return { status: "not_found", backend: status.backend };
@@ -327,7 +361,35 @@ export function configEnvPath(home: string = defaultHome(process.env)): string {
   return path.join(path.resolve(home), ".config", "nexus", "config.env");
 }
 
-function readRegularConfigEnv(file: string): string | undefined {
+function assertConfigEnvDirectory(home: string): string {
+  const root = fs.realpathSync(path.resolve(home));
+  const rootStat = fs.statSync(root);
+  if (!rootStat.isDirectory()) throw new Error("Credential home must resolve to a directory.");
+  let parent = root;
+  for (const component of [".config", "nexus"]) {
+    parent = path.join(parent, component);
+    try {
+      const stat = fs.lstatSync(parent);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Credential configuration directories must not be symlinks.");
+      if ((stat.mode & 0o022) !== 0) throw new Error("Credential configuration directories must not be group- or world-writable.");
+      const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+      if (uid !== undefined && stat.uid !== uid) throw new Error("Credential configuration directories must belong to the current user.");
+    } catch (error: unknown) {
+      if (!(error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "ENOENT")) throw error;
+      fs.mkdirSync(parent, { mode: 0o700 });
+    }
+  }
+  const realRoot = fs.realpathSync(root);
+  const realParent = fs.realpathSync(parent);
+  if (realParent !== realRoot && !realParent.startsWith(`${realRoot}${path.sep}`)) {
+    throw new Error("Credential configuration path escapes the credential home.");
+  }
+  return parent;
+}
+
+function readRegularConfigEnv(file: string, home: string): string | undefined {
+  const directory = assertConfigEnvDirectory(home);
+  file = path.join(directory, "config.env");
   let stat: fs.Stats;
   try {
     stat = fs.lstatSync(file);
@@ -340,19 +402,85 @@ function readRegularConfigEnv(file: string): string | undefined {
   if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new Error(`Configuration file is not a regular file: ${file}`);
   }
+  if ((stat.mode & 0o077) !== 0) throw new Error("Configuration file permissions must be restricted to its owner.");
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (uid !== undefined && stat.uid !== uid) throw new Error("Configuration file must belong to the current user.");
   return fs.readFileSync(file, "utf8");
 }
 
-function isKeyAssignmentLine(line: string, envVar: string): boolean {
-  const match = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=/.exec(line);
-  return match?.[1] === envVar;
+function dotenvAssignment(line: string): { key: string; value: string } | undefined {
+  const match = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)(?:\s*=\s*?|:\s+)(.*)$/.exec(line);
+  return match ? { key: match[1], value: match[2] } : undefined;
+}
+
+function quoteEnd(value: string, quote: string): number {
+  for (let index = 1; index < value.length; index += 1) {
+    if (value[index] === quote && (quote === "'" || value[index - 1] !== "\\")) return index;
+  }
+  return -1;
+}
+
+function removeDotenvAssignment(raw: string, envVar: string): { content: string; removed: boolean } {
+  const lines = raw.split(/\r?\n/);
+  const kept: string[] = [];
+  let quote: string | undefined;
+  let removing = false;
+  let removed = false;
+  for (const line of lines) {
+    if (quote) {
+      if (!removing) kept.push(line);
+      const end = quoteEnd(line, quote);
+      if (end >= 0) { quote = undefined; removing = false; }
+      continue;
+    }
+    const assignment = dotenvAssignment(line);
+    const isTarget = assignment?.key === envVar;
+    if (isTarget) removed = true;
+    if (!isTarget) kept.push(line);
+    const value = assignment?.value.trimStart() ?? "";
+    if (["'", '"', "`"].includes(value[0] ?? "") && quoteEnd(value, value[0]) < 0) {
+      quote = value[0];
+      removing = isTarget;
+    }
+  }
+  return { content: kept.join("\n"), removed };
+}
+
+function writeCompleteConfigEnv(file: string, content: string, home: string): void {
+  const dir = assertConfigEnvDirectory(home);
+  const temporary = path.join(dir, `.config.env.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  const bytes = Buffer.from(content, "utf8");
+  const fd = fs.openSync(temporary, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+  let offset = 0;
+  let open = true;
+  try {
+    while (offset < bytes.length) {
+      const remaining = bytes.length - offset;
+      const requested = configEnvWriteChunkLimitForTests === undefined
+        ? remaining
+        : Math.min(remaining, Math.max(1, Math.floor(configEnvWriteChunkLimitForTests)));
+      const count = fs.writeSync(fd, bytes, offset, requested, offset);
+      if (count <= 0) throw new Error("Credential configuration write did not complete.");
+      offset += count;
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    open = false;
+    fs.renameSync(temporary, file);
+    const dirFd = fs.openSync(dir, fs.constants.O_RDONLY);
+    try { fs.fsyncSync(dirFd); } finally { fs.closeSync(dirFd); }
+  } catch (error) {
+    if (open) { try { fs.closeSync(fd); } catch { /* Preserve the original write error. */ } }
+    try { fs.unlinkSync(temporary); } catch { /* Preserve the original write error. */ }
+    throw error;
+  }
 }
 
 export function readConfigEnvSecret(envVar: string, home: string = defaultHome(process.env)): string | undefined {
   const key = validateEnvVarName(envVar);
-  const file = configEnvPath(home);
+  const file = path.join(assertConfigEnvDirectory(home), "config.env");
   try {
-    const raw = readRegularConfigEnv(file);
+    const raw = readRegularConfigEnv(file, home);
     if (raw === undefined) return undefined;
     const parsed = parseDotenv(raw);
     const value = parsed[key]?.trim();
@@ -369,14 +497,13 @@ export function writeConfigEnvSecret(
 ): string {
   const key = validateEnvVarName(envVar);
   const secret = validateSingleLine(value, "API key");
-  const file = configEnvPath(home);
-  const existing = readRegularConfigEnv(file) ?? "";
-  const retained = existing
+  const file = path.join(assertConfigEnvDirectory(home), "config.env");
+  const existing = readRegularConfigEnv(file, home) ?? "";
+  const retained = removeDotenvAssignment(existing, key).content
     .split(/\r?\n/)
-    .filter((line) => !isKeyAssignmentLine(line, key))
     .filter((line, index, lines) => line !== "" || index < lines.length - 1);
-  const nextLines = [...retained, `${key}=${secret}`];
-  writePrivateFile(file, `${nextLines.join("\n")}\n`, { mode: 0o600, durable: true });
+  const nextLines = [...retained, `${key}=${JSON.stringify(secret)}`];
+  writeCompleteConfigEnv(file, `${nextLines.join("\n")}\n`, home);
   return file;
 }
 
@@ -385,15 +512,15 @@ export function removeConfigEnvSecret(
   home: string = defaultHome(process.env),
 ): boolean {
   const key = validateEnvVarName(envVar);
-  const file = configEnvPath(home);
-  const existing = readRegularConfigEnv(file);
+  const file = path.join(assertConfigEnvDirectory(home), "config.env");
+  const existing = readRegularConfigEnv(file, home);
   if (existing === undefined) return false;
-  const lines = existing.split(/\r?\n/);
-  const kept = lines.filter((line) => !isKeyAssignmentLine(line, key));
-  if (kept.length === lines.length) return false;
+  const { content: afterRemoval, removed } = removeDotenvAssignment(existing, key);
+  if (!removed) return false;
+  const kept = afterRemoval.split(/\r?\n/);
   const trimmed = kept.filter((line, index, arr) => line !== "" || index < arr.length - 1);
   const content = trimmed.length > 0 ? `${trimmed.join("\n")}\n` : "";
-  writePrivateFile(file, content, { mode: 0o600, durable: true });
+  writeCompleteConfigEnv(file, content, home);
   return true;
 }
 
@@ -408,12 +535,20 @@ export function storeApiKey(
   const account = keychainAccountFor(resolved.home, key);
   const write = setKeychainSecret(account, secret, { ...resolved, label: `Nexus Code ${key}` });
   if (write.stored) {
+    let plaintextCleanupIncomplete = false;
     try {
       removeConfigEnvSecret(key, resolved.home);
+      plaintextCleanupIncomplete = readConfigEnvSecret(key, resolved.home) !== undefined;
     } catch {
-      // If config.env does not exist or cannot be edited cleanly, keep the keychain write authoritative.
+      plaintextCleanupIncomplete = true;
     }
-    return { storage: "keychain", backend: write.backend, account: write.account, service: write.service };
+    return {
+      storage: "keychain", backend: write.backend, account: write.account, service: write.service,
+      ...(plaintextCleanupIncomplete ? { plaintextCleanupIncomplete: true as const } : {}),
+    };
+  }
+  if (write.reason === "locked-or-error") {
+    throw new Error(`Could not store API key in the available OS keychain: ${write.error ?? write.reason}.`);
   }
   const file = writeConfigEnvSecret(key, secret, resolved.home);
   return { storage: "config.env", file, fallbackReason: write.reason };
