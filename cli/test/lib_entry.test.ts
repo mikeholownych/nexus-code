@@ -1,7 +1,7 @@
 /**
  * PF-4: the library entry point (src/lib.ts). Importing it does nothing (no command parsing, exit, output, HOME, listener
- * or timer), its runtime module graph is the sidecar client and the line reader only, and its export list is the one
- * recorded in docs/protocol/LIB_API_VERSIONS.json. The CLI entry (src/index.ts) is unchanged by it.
+ * or timer); its runtime graph is limited to the sidecar/Nexus clients and ACP protocol modules. Its export list is the
+ * one recorded in docs/protocol/LIB_API_VERSIONS.json. The CLI entry (src/index.ts) is unchanged by it.
  */
 import "./helpers/leak_guard.js";
 import { test } from "node:test";
@@ -112,12 +112,26 @@ export async function resolve(specifier, context, next) {
     const urls = [...new Set(fs.readFileSync(log, "utf8").split("\n").filter(Boolean))];
     const src = pathToFileURL(path.join(CLI_DIR, "src")).href + "/";
     const sources = urls.filter((url) => url.startsWith(src)).map((url) => url.slice(src.length)).sort();
-    assert.deepEqual(sources, ["acp/jsonrpc.ts", "acp/types.ts", "lib.ts", "sidecar_client.ts"]);
+    assert.deepEqual(sources, ["acp/jsonrpc.ts", "acp/types.ts", "lib.ts", "nexus_client.ts", "sidecar_client.ts"]);
     const others = urls.filter((url) => !url.startsWith(src) && !url.startsWith("node:"));
     assert.deepEqual(others, [], "nothing from node_modules (no commander, dotenv or ora) and nothing outside src");
   } finally {
     fs.rmSync(at.base, { recursive: true, force: true });
   }
+});
+
+test("the v1.4 NexusClient ships as API version 2 with the old ledger entry preserved", () => {
+  const ledger = JSON.parse(fs.readFileSync(path.join(ROOT, "docs", "protocol", "LIB_API_VERSIONS.json"), "utf8")) as Array<{ api_version: number; exports: string[]; type_exports: string[]; note: string }>;
+  assert.equal(lib.NEXUS_LIB_API_VERSION, 2);
+  assert.equal(typeof lib.NexusClient, "function");
+  assert.equal(typeof lib.NexusClientError, "function");
+  assert.deepEqual(ledger.map((entry) => entry.api_version), [1, 2], "public API changes add a new monotonically numbered ledger entry");
+  assert.deepEqual(ledger[0], {
+    api_version: 1,
+    exports: ["NEXUS_LIB_API_VERSION", "SidecarClient", "SidecarClientError", "spawnSidecar"],
+    type_exports: ["ApprovalDecision", "ApprovalHandler", "ApprovalRequest", "EngineeringOutcome", "ErrorCode", "ExecutionState", "PromptOptions", "SidecarChild", "SidecarClientErrorCode", "SidecarCommand", "SidecarEvent", "SidecarExit", "SpawnSidecarOptions", "TurnResult"],
+    note: "First library entry point (PF-4): cli/src/lib.ts, the only `exports` target of cli/package.json. Out of process only: it spawns the sidecar and speaks sidecar protocol 1. No export sends allow-always and ApplicationCore is not exported.",
+  }, "published API history is immutable");
 });
 
 test("runtime and type exports match the ledger's newest entry, and the version constants agree", () => {
