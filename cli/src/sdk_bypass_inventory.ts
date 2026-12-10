@@ -148,9 +148,9 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
       const endsInRunKey = /^\s*(?:"run"|'run'|run)\s*$/.test(line)
         || /[{,]\s*(?:"run"|'run'|run)\s*$/.test(line)
         || trailingQuotedKey !== undefined && decodeYamlScalar(trailingQuotedKey) === "run";
-      const endsInExplicitRunKey = /(?:^|[{,])\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|run)\s*$/.test(line)
+      const endsInExplicitRunKey = /(?:^|[{,]|-\s*)\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|run)\s*$/.test(line)
         && (() => {
-          const key = line.match(/(?:^|[{,])\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|run)\s*$/)?.[1];
+          const key = line.match(/(?:^|[{,]|-\s*)\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|run)\s*$/)?.[1];
           return key !== undefined && decodeYamlScalar(key) === "run";
         })();
       pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line)) || endsInExplicitRunKey;
@@ -205,7 +205,7 @@ function hasWorkflowNodePreload(source: string): boolean {
       if (value !== undefined && nodeOptionsValueHasLoader(value)) return true;
       pendingExplicitOptionsKey = false;
     }
-    const explicitBlockKey = lines[i].match(/^\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*$/);
+    const explicitBlockKey = lines[i].match(/^\s*(?:-\s+)?\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*$/);
     if (explicitBlockKey && decodeYamlScalar(explicitBlockKey[1]) === "NODE_OPTIONS") pendingExplicitOptionsKey = true;
     const explicitFlowKey = lines[i].match(/[,{]\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:\s*([^,}]+)/);
     if (explicitFlowKey && decodeYamlScalar(explicitFlowKey[1]) === "NODE_OPTIONS" && nodeOptionsValueHasLoader(explicitFlowKey[2])) return true;

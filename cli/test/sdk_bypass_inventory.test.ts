@@ -151,6 +151,8 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, splitFlowWorkflow), `jobs: { build: { steps: [{ run\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
   const explicitSplitFlowWorkflow = ".github/workflows/explicit-split-flow-run.yml";
   fs.writeFileSync(path.join(root, explicitSplitFlowWorkflow), `jobs: { build: { steps: [{ ? run\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const explicitSequenceWorkflow = ".github/workflows/explicit-sequence-run.yml";
+  fs.writeFileSync(path.join(root, explicitSequenceWorkflow), `jobs:\n  build:\n    steps:\n      - ? run\n        : "node cli/bin/nexus.js verify --json"\n`);
   const escapedSplitFlowWorkflow = ".github/workflows/escaped-split-flow-run.yml";
   fs.writeFileSync(path.join(root, escapedSplitFlowWorkflow), `jobs: { build: { steps: [{ "r\\u0075n"\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
   const hexFlowWorkflow = ".github/workflows/hex-flow-run.yml";
@@ -177,7 +179,7 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, indentedBlockScalarWorkflow), `jobs:\n  build:\n    steps:\n      - run: |2\n          echo plain text\n          { run: text }\n`);
 
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
-  assert.deepEqual(findWorkflowCandidates(root), [anchoredFlowWorkflow, anchoredTaggedSequenceWorkflow, escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSplitFlowWorkflow, flowWorkflow, hexBlockWorkflow, hexFlowWorkflow, sequenceAnchorWorkflow, sequenceTaggedWorkflow, splitFlowWorkflow, taggedFlowWorkflow]);
+  assert.deepEqual(findWorkflowCandidates(root), [anchoredFlowWorkflow, anchoredTaggedSequenceWorkflow, escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSequenceWorkflow, explicitSplitFlowWorkflow, flowWorkflow, hexBlockWorkflow, hexFlowWorkflow, sequenceAnchorWorkflow, sequenceTaggedWorkflow, splitFlowWorkflow, taggedFlowWorkflow]);
   assert.throws(() => assertWorkflowCandidatesInventoried(root, [flowWorkflow]), /flow-style workflow run/);
 });
 
