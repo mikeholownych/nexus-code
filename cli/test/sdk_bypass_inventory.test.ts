@@ -127,7 +127,7 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
 test("new in-process bypass candidates in unlisted source files are rejected", async () => {
   const { findUnlistedNewSourceBypasses } = await import("../scripts/sdk_bypass_source_scan.mjs");
   const candidates = findUnlistedNewSourceBypasses([
-    { path: "cli/src/new_surface.ts", before: "", after: `import { AutonomousAgent } from "./agent.js";\nimport { createAdmittedApplicationCore, VerifyService } from "./core/app.js";\nnew AutonomousAgent();\ncreateAdmittedApplicationCore();\nnew VerifyService();` },
+    { path: "cli/src/new_surface.ts", before: "", after: `import { AutonomousAgent } from "./agent.js";\nimport { createAdmittedApplicationCore } from "./core/app.js";\nimport { VerifyService } from "./core/verify_service.js";\nnew AutonomousAgent();\ncreateAdmittedApplicationCore();\nnew VerifyService();` },
   ], []);
   assert.deepEqual(candidates, [{ path: "cli/src/new_surface.ts", symbols: ["AutonomousAgent", "VerifyService", "createAdmittedApplicationCore"] }]);
   const importForms = findUnlistedNewSourceBypasses([
@@ -179,7 +179,7 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
     {
       path: "cli/src/acp_stdio.ts",
       before: `import { ApplicationCore } from "./core/app.js";\nnew ApplicationCore({});`,
-      after: `import { ApplicationCore, AutonomousAgent } from "./core/app.js";\nnew ApplicationCore({});\nnew ApplicationCore({});\nnew AutonomousAgent();`,
+      after: `import { ApplicationCore } from "./core/app.js";\nimport { AutonomousAgent } from "./agent.js";\nnew ApplicationCore({});\nnew ApplicationCore({});\nnew AutonomousAgent();`,
     },
   ], [{ classification: "contract", source_paths: ["cli/src/acp_stdio.ts"] }]);
   assert.deepEqual(contractPathCandidates, [
@@ -189,7 +189,7 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
     {
       path: "cli/src/acp_stdio.ts",
       before: "",
-      after: `import { ApplicationCore, AutonomousAgent } from "./core/app.js";\nnew ApplicationCore({});\nnew AutonomousAgent();`,
+      after: `import { ApplicationCore } from "./core/app.js";\nimport { AutonomousAgent } from "./agent.js";\nnew ApplicationCore({});\nnew AutonomousAgent();`,
     },
   ], ["cli/src/acp_stdio.ts"]);
   assert.deepEqual(pathOnlyContractAllowlist, [
@@ -199,10 +199,47 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
     {
       path: "cli/src/acp_stdio.ts",
       before: "",
-      after: `import { SidecarServer, VerifyService, createAdmittedApplicationCore } from "./core/app.js";\nnew SidecarServer({});\nnew VerifyService({});\ncreateAdmittedApplicationCore({});`,
+      after: `import { createAdmittedApplicationCore } from "./core/app.js";\nimport { SidecarServer } from "./sidecar.js";\nimport { VerifyService } from "./core/verify_service.js";\nnew SidecarServer({});\nnew VerifyService({});\ncreateAdmittedApplicationCore({});`,
     },
   ], [{ classification: "contract", source_paths: ["cli/src/acp_stdio.ts"] }]);
   assert.deepEqual(allowedProtocolDispatch, []);
+});
+
+test("unrelated imports with candidate names are not treated as Nexus bypasses", async () => {
+  const { findUnlistedNewSourceBypasses } = await import("../scripts/sdk_bypass_source_scan.mjs");
+  const candidates = findUnlistedNewSourceBypasses([
+    {
+      path: "cli/src/other_surface.ts",
+      before: "",
+      after: `import { ApplicationCore } from "./other.js";
+import * as other from "./other.js";
+const dynamic = await import("./other.js");
+const { VerifyService } = require("./other.js");
+new ApplicationCore();
+new other.ApplicationCore();
+new dynamic.ApplicationCore();
+new VerifyService();`,
+    },
+  ], []);
+  assert.deepEqual(candidates, []);
+});
+
+test("deleted source paths are read as empty current content instead of crashing the gate", async () => {
+  const { readCurrentSource, sourceDiffEntries } = await import("../scripts/sdk_bypass_source_scan.mjs");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk11-deleted-source-"));
+  try {
+    assert.equal(readCurrentSource(root, "cli/src/deleted.ts"), "");
+    assert.deepEqual(sourceDiffEntries([
+      ["D", "cli/src/deleted.ts"],
+      ["R100", "cli/src/old_name.ts", "cli/src/new_name.ts"],
+      ["R100", "cli/src/moved.ts", "docs/moved.md"],
+    ]), [
+      { path: "cli/src/deleted.ts", previousPath: "cli/src/deleted.ts" },
+      { path: "cli/src/new_name.ts", previousPath: "cli/src/old_name.ts" },
+    ]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an unlisted candidate workflow is rejected, while an explicitly inventoried path passes", async (t) => {
@@ -222,7 +259,7 @@ test("a contract source path cannot be exempted by path alone", async () => {
     {
       path: "cli/src/acp_stdio.ts",
       before: "",
-      after: `import { ApplicationCore, AutonomousAgent } from "./core/app.js";\nnew ApplicationCore({});\nnew AutonomousAgent();`,
+      after: `import { ApplicationCore } from "./core/app.js";\nimport { AutonomousAgent } from "./agent.js";\nnew ApplicationCore({});\nnew AutonomousAgent();`,
     },
   ], ["cli/src/acp_stdio.ts"]);
   assert.deepEqual(candidates, [

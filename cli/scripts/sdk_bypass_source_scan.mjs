@@ -6,35 +6,55 @@ import { parse } from "@babel/parser";
 
 const CANDIDATE_CONSTRUCTORS = new Set(["AutonomousAgent", "ApplicationCore", "SidecarServer", "VerifyService"]);
 const CANDIDATE_CALLS = new Set(["createAdmittedApplicationCore"]);
+const CANDIDATE_MODULES = new Map([
+  ["cli/src/agent.ts", new Set(["AutonomousAgent"])],
+  ["cli/src/core/app.ts", new Set(["ApplicationCore", "createAdmittedApplicationCore"])],
+  ["cli/src/core/verify_service.ts", new Set(["VerifyService"])],
+  ["cli/src/sidecar.ts", new Set(["SidecarServer"])],
+]);
 
-function sourceBypassOccurrences(source, fileName = "candidate.ts") {
+function sourceBypassOccurrences(source, fileName = "cli/src/candidate.ts") {
   const file = parse(source, { sourceType: "unambiguous", sourceFilename: fileName, plugins: ["typescript"] });
   const imported = new Map();
-  const namespaceImports = new Set();
+  const namespaceImports = new Map();
   const createRequireBindings = new Set();
+  const sourceModule = (specifier) => {
+    if (specifier === "module" || specifier === "node:module") return specifier;
+    if (typeof specifier !== "string" || !specifier.startsWith(".")) return undefined;
+    const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(fileName), specifier));
+    const candidates = [resolved];
+    if (resolved.endsWith(".js")) candidates.push(resolved.slice(0, -3) + ".ts");
+    else if (!path.posix.extname(resolved)) candidates.push(resolved + ".ts", path.posix.join(resolved, "index.ts"));
+    return candidates.find((candidate) => CANDIDATE_MODULES.has(candidate));
+  };
+  const exportsCandidate = (module, symbol) => CANDIDATE_MODULES.get(module)?.has(symbol) === true;
   for (const statement of file.program.body) {
     if (statement.type === "TSImportEqualsDeclaration" && statement.moduleReference?.type === "TSExternalModuleReference") {
       const expression = statement.moduleReference.expression;
-      if (expression?.type === "StringLiteral") namespaceImports.add(statement.id.name);
+      if (expression?.type === "StringLiteral") {
+        const module = sourceModule(expression.value);
+        if (module) namespaceImports.set(statement.id.name, module);
+      }
       continue;
     }
     if (statement.type !== "ImportDeclaration" || statement.importKind === "type") continue;
+    const module = sourceModule(statement.source.value);
     for (const element of statement.specifiers) {
       if (element.type === "ImportNamespaceSpecifier") {
-        namespaceImports.add(element.local.name);
+        if (module) namespaceImports.set(element.local.name, module);
         continue;
       }
       if (element.type !== "ImportSpecifier" || element.importKind === "type") continue;
       const original = element.imported.name ?? element.imported.value;
-      if (CANDIDATE_CONSTRUCTORS.has(original) || CANDIDATE_CALLS.has(original)) imported.set(element.local.name, original);
-      if (original === "createRequire") createRequireBindings.add(element.local.name);
+      if (exportsCandidate(module, original)) imported.set(element.local.name, original);
+      if ((module === "module" || module === "node:module") && original === "createRequire") createRequireBindings.add(element.local.name);
     }
   }
   const found = [];
-  const moduleBindings = new Set(namespaceImports);
+  const moduleBindings = new Map(namespaceImports);
   const moduleObjectBindings = new Set(["module"]);
   const requireBindings = new Set(["require"]);
-  const dynamicPromiseBindings = new Set();
+  const dynamicPromiseBindings = new Map();
   const candidateBindings = new Map(imported);
   const declarations = [];
   const collectDeclarations = (node) => {
@@ -61,12 +81,14 @@ function sourceBypassOccurrences(source, fileName = "candidate.ts") {
     if (expression?.type === "CallExpression" && expression.arguments?.[0]?.type === "StringLiteral") return expression.arguments[0].value;
     return undefined;
   };
-  const isNodeModuleLoad = (node) => ["module", "node:module"].includes(moduleSpecifier(node))
-    && (isRequireCall(unwrap(node)) || isDynamicImport(unwrap(node)));
-  const moduleLoad = (node) => isDynamicImport(unwrap(node)) || isRequireCall(unwrap(node));
+  const moduleLoad = (node) => {
+    if (!isDynamicImport(unwrap(node)) && !isRequireCall(unwrap(node))) return undefined;
+    return sourceModule(moduleSpecifier(node));
+  };
   const resolvedDynamicPromise = (node) => node?.type === "AwaitExpression"
     && node.argument?.type === "Identifier" && dynamicPromiseBindings.has(node.argument.name);
-  const moduleValue = (node) => moduleLoad(node) || resolvedDynamicPromise(node);
+  const moduleValue = (node) => moduleLoad(node) ?? (resolvedDynamicPromise(node)
+    ? dynamicPromiseBindings.get(node.argument.name) : undefined);
   const propertyName = (node) => node?.type === "MemberExpression"
     ? node.computed ? node.property?.value : node.property?.name
     : undefined;
@@ -75,16 +97,16 @@ function sourceBypassOccurrences(source, fileName = "candidate.ts") {
     const property = propertyName(node);
     if (!CANDIDATE_CONSTRUCTORS.has(property) && !CANDIDATE_CALLS.has(property)) return undefined;
     const object = node.object;
-    const isModuleObject = object?.type === "Identifier" && moduleBindings.has(object.name);
-    return isModuleObject || moduleValue(object) ? property : undefined;
+    const module = object?.type === "Identifier" ? moduleBindings.get(object.name) : moduleValue(object);
+    return exportsCandidate(module, property) ? property : undefined;
   };
-  const bindPattern = (pattern, symbol) => {
-    if (pattern?.type === "Identifier") candidateBindings.set(pattern.name, symbol);
+  const bindPattern = (pattern, module) => {
+    if (pattern?.type === "Identifier") return;
     else if (pattern?.type === "ObjectPattern") {
       for (const property of pattern.properties) {
         if (property.type !== "ObjectProperty") continue;
         const name = property.key.type === "Identifier" ? property.key.name : property.key.value;
-        if (CANDIDATE_CONSTRUCTORS.has(name) || CANDIDATE_CALLS.has(name)) bindPattern(property.value, name);
+        if (exportsCandidate(module, name) && property.value.type === "Identifier") candidateBindings.set(property.value.name, name);
       }
     }
   };
@@ -100,7 +122,7 @@ function sourceBypassOccurrences(source, fileName = "candidate.ts") {
           moduleObjectBindings.add(id.name); changed = true;
         }
         if (moduleBindings.has(value.name) && !moduleBindings.has(id.name)) {
-          moduleBindings.add(id.name); changed = true;
+          moduleBindings.set(id.name, moduleBindings.get(value.name)); changed = true;
         }
         if (createRequireBindings.has(value.name) && !createRequireBindings.has(id.name)) {
           createRequireBindings.add(id.name); changed = true;
@@ -112,7 +134,7 @@ function sourceBypassOccurrences(source, fileName = "candidate.ts") {
           candidateBindings.set(id.name, candidateBindings.get(value.name)); changed = true;
         }
         if (dynamicPromiseBindings.has(value.name) && !dynamicPromiseBindings.has(id.name)) {
-          dynamicPromiseBindings.add(id.name); changed = true;
+          dynamicPromiseBindings.set(id.name, dynamicPromiseBindings.get(value.name)); changed = true;
         }
       }
       if (id.type === "Identifier" && value?.type === "CallExpression" && value.callee?.type === "Identifier") {
@@ -121,16 +143,17 @@ function sourceBypassOccurrences(source, fileName = "candidate.ts") {
         }
       }
       if (id.type === "Identifier" && isDynamicImport(init) && !dynamicPromiseBindings.has(id.name)) {
-        dynamicPromiseBindings.add(id.name); changed = true;
+        dynamicPromiseBindings.set(id.name, sourceModule(moduleSpecifier(init))); changed = true;
       }
       const isNamespaceAlias = value?.type === "Identifier" && moduleBindings.has(value.name);
-      if (moduleValue(init) || isNamespaceAlias) {
-        if (id.type === "Identifier" && !moduleBindings.has(id.name)) { moduleBindings.add(id.name); changed = true; }
+      const loadedModule = moduleValue(init) ?? (isNamespaceAlias ? moduleBindings.get(value.name) : undefined);
+      if (loadedModule) {
+        if (id.type === "Identifier" && !moduleBindings.has(id.name)) { moduleBindings.set(id.name, loadedModule); changed = true; }
         else if (id.type === "ObjectPattern") {
           const before = candidateBindings.size;
-          bindPattern(id, undefined);
+          bindPattern(id, loadedModule);
           if (candidateBindings.size !== before) changed = true;
-          if (isNodeModuleLoad(init)) {
+          if (loadedModule === "module" || loadedModule === "node:module") {
             for (const property of id.properties) {
               if (property.type !== "ObjectProperty") continue;
               const name = property.key.type === "Identifier" ? property.key.name : property.key.value;
@@ -158,8 +181,9 @@ function sourceBypassOccurrences(source, fileName = "candidate.ts") {
       const parameter = callback?.type === "ArrowFunctionExpression" || callback?.type === "FunctionExpression"
         ? callback.params?.[0] : undefined;
       if (isDynamicPromise && parameter) {
-        if (parameter.type === "Identifier") moduleBindings.add(parameter.name);
-        else bindPattern(parameter, undefined);
+        const module = sourceModule(moduleSpecifier(source));
+        if (parameter.type === "Identifier" && module) moduleBindings.set(parameter.name, module);
+        else bindPattern(parameter, module);
       }
     }
     for (const value of Object.values(node)) {
@@ -191,8 +215,26 @@ function sourceBypassOccurrences(source, fileName = "candidate.ts") {
   return found.sort();
 }
 
-export function sourceBypassSymbols(source, fileName = "candidate.ts") {
+export function sourceBypassSymbols(source, fileName = "cli/src/candidate.ts") {
   return [...new Set(sourceBypassOccurrences(source, fileName))].sort();
+}
+
+export function readCurrentSource(root, filePath) {
+  try {
+    return fs.readFileSync(path.join(root, filePath), "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return "";
+    throw error;
+  }
+}
+
+export function sourceDiffEntries(statusLines) {
+  return statusLines.flatMap(([status, firstPath, renamedPath]) => {
+    const isRename = status.startsWith("R");
+    const filePath = isRename ? renamedPath : firstPath;
+    if (!/^cli\/src\/.*\.tsx?$/.test(filePath)) return [];
+    return [{ path: filePath, previousPath: isRename ? firstPath : status === "A" ? undefined : firstPath }];
+  });
 }
 
 const CONTRACT_SOURCE_SYMBOLS = new Map([
@@ -249,19 +291,21 @@ export function main(args = process.argv.slice(2)) {
   if (baseIndex < 0 || !args[baseIndex + 1]) throw new Error("usage: node cli/scripts/sdk_bypass_source_scan.mjs --base <git-ref>");
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const base = args[baseIndex + 1];
-  const paths = git(["diff", "--name-only", String(base) + "...HEAD"], root).split(/\r?\n/).filter(Boolean);
+  const changes = git(["diff", "--name-status", "--find-renames", String(base) + "...HEAD"], root)
+    .split(/\r?\n/).filter(Boolean).map((line) => line.split("\t"));
   const inventory = JSON.parse(fs.readFileSync(path.join(root, "docs/protocol/sdk_bypass_inventory.json"), "utf8"));
-  const sourcePaths = paths.filter((item) => /^cli\/src\/.*\.tsx?$/.test(item));
-  const changes = sourcePaths.map((filePath) => {
-    const old = spawnSync("git", ["show", base + ":" + filePath], { cwd: root, encoding: "utf8" });
-    return { path: filePath, before: old.status === 0 ? old.stdout : "", after: fs.readFileSync(path.join(root, filePath), "utf8") };
+  const sourceChanges = sourceDiffEntries(changes).map(({ path: filePath, previousPath }) => {
+    const old = previousPath
+      ? spawnSync("git", ["show", base + ":" + previousPath], { cwd: root, encoding: "utf8" })
+      : { status: 1, stdout: "" };
+    return { path: filePath, before: old.status === 0 ? old.stdout : "", after: readCurrentSource(root, filePath) };
   });
-  const unknown = findUnlistedNewSourceBypasses(changes, inventory.components);
+  const unknown = findUnlistedNewSourceBypasses(sourceChanges, inventory.components);
   if (unknown.length) {
     console.error("SDK bypass source scan: unlisted in-process candidate(s):\n" + unknown.map((entry) => "  - " + entry.path + ": " + entry.symbols.join(", ")).join("\n"));
     return 1;
   }
-  console.log("SDK bypass source scan: checked " + changes.length + " changed TypeScript source file(s); no new unlisted candidate.");
+  console.log("SDK bypass source scan: checked " + sourceChanges.length + " changed TypeScript source file(s); no new unlisted candidate.");
   return 0;
 }
 
