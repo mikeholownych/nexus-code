@@ -25,8 +25,10 @@ enforce what GitHub *can* check: required CI, no history rewriting, and immutabl
 **2026-12-09 change (owner decisions).** The live `v1-protected-branches` ruleset had allowed squash and rebase
 merges since 2026-11-05, while this record said merge commit only. The owner restored merge-commit-only and turned on
 conversation resolution; the API read-back after the change differed from the previous state in exactly those two
-fields. The file below matches the live ruleset as of that read-back in every field it records; the live ruleset also carries fields this file omits (`required_reviewers: []`, `require_extra_approval_for_unattributed_changes: true`, `do_not_enforce_on_create: false`). The `v1-release-branches` ruleset (29035150,
-`release/*`, merge commit only) is live but has no file here yet.
+fields. The file below matches the live ruleset as of that read-back in every field it records; the live ruleset also carries fields this file omits (`required_reviewers: []`, `require_extra_approval_for_unattributed_changes: true`, `do_not_enforce_on_create: false`). The same day the owner turned on conversation resolution
+in `v1-release-branches` (29035150, `release/*`), where pull requests actually merge; its read-back differed only in
+that field. `rulesets/release-branches.json` records that ruleset as read back (merge commit only, the same three
+required checks, conversation resolution on).
 
 `rulesets/protected-branches.json` covers `main` and `v1/integration`:
 - no deletion and no force-push;
