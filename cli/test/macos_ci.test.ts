@@ -24,8 +24,10 @@ test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required 
   assert.match(macos, /CARGO_TARGET_DIR=\$RUNNER_TEMP\/nexus-cargo-target/);
   assert.match(macos, /rustup toolchain install 1\.95\.0/);
   assert.match(macos, /cargo test --locked --manifest-path core\/Cargo\.toml/);
+  assert.match(macos, /cargo build --locked --release --manifest-path core\/Cargo\.toml --bin harness-core/);
   assert.match(macos, /npm --prefix cli run test:unit/);
   assert.match(macos, /node-version: 22/);
+  assert.doesNotMatch(macos, /Smoke-test the real Node sidecar hello event|node cli\/dist\/sidecar\.js/);
   assert.doesNotMatch(macos, /continue-on-error|^ {4}if:/m);
 
   const aggregate = jobSection("test-matrix");
@@ -33,7 +35,6 @@ test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required 
   assert.match(aggregate, /MACOS_RESULT: \$\{\{ needs\.macos-arm64\.result \}\}/);
   assert.match(aggregate, /^ {10}test "\$MACOS_RESULT" = success$/m);
 });
-
 test("workflow dispatch can test a selected same-repository ref without changing pull-request checkout", () => {
   assert.match(ci, /^  workflow_dispatch:\n    inputs:\n      macos_ref:\n        description: .+\n        required: false\n        type: string$/m);
   const macos = jobSection("macos-arm64");
@@ -43,15 +44,4 @@ test("workflow dispatch can test a selected same-repository ref without changing
   );
   assert.doesNotMatch(macos, /^          repository:/m, "the selected ref is checked out from this repository");
   assert.equal((ci.match(/^          ref:/gm) ?? []).length, 1, "only macOS dispatches can select a ref");
-});
-
-test("macOS CI reports the real Node sidecar startup failure before Rust integration tests", () => {
-  const macos = jobSection("macos-arm64");
-  assert.match(macos, /- name: Smoke-test the real Node sidecar hello event/);
-  assert.match(macos, /node cli\/dist\/sidecar\.js/);
-  assert.match(macos, /XDG_CONFIG_HOME=\$test_home\/\.config/);
-  assert.match(macos, /NEXUS_STATE_DIR=\$test_home\/\.nexus/);
-  assert.match(macos, /hello\.protocol !== 1/);
-  assert.match(macos, /cat "\$stderr" >&2/);
-  assert.match(macos, /cat "\$stdout" >&2/);
 });
