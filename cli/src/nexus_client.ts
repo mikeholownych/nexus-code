@@ -4,7 +4,8 @@
  * negotiates protocol version 1..1, and refuses restart once closed or exited (F-14).
  */
 import type { EngineeringOutcome, ExecutionState } from "./core/turn.js";
-import type { ErrorCode, SidecarEvent } from "./protocol.js";
+import type { ErrorCode, SidecarEvent, TurnUsage } from "./protocol.js";
+import type { ChainVerdict } from "./core/hash_chain.js";
 import {
   SidecarClient,
   SidecarClientError,
@@ -57,6 +58,8 @@ export interface NexusClientOptions {
   node?: string;
   sidecarScript?: string;
   extraArgs?: readonly string[];
+  /** Enables experimental protocol methods such as session resume and receipt-chain verification. */
+  experimental?: boolean;
   signal?: AbortSignal;
   readyTimeoutMs?: number;
 }
@@ -73,9 +76,13 @@ export interface TaskResult {
   outcome: EngineeringOutcome;
   finalResponse: string;
   turnId: string;
+  receiptId: string | null;
   deliverableFiles: string[];
-  // receiptId and usage are added by SDK-1 slice (iii) after SDK-1b.
+  usage?: TurnUsage;
 }
+
+/** Evidence receipt returned unchanged by the sidecar. */
+export type Receipt = Extract<SidecarEvent, { type: "receipt" }>;
 
 const STREAM_BUFFER_LIMIT = 256;
 
@@ -112,7 +119,9 @@ export class NexusClient implements AsyncDisposable {
         outcome: result.turn.outcome,
         finalResponse: result.line,
         turnId: result.turn_id,
+        receiptId: result.receipt_id ?? null,
         deliverableFiles: [...(this.options.deliverableFiles ?? [])],
+        ...(result.usage === undefined ? {} : { usage: result.usage }),
       };
     } catch (error) {
       throw this.fromTurn(error);
@@ -175,6 +184,45 @@ export class NexusClient implements AsyncDisposable {
   /** Cancels the currently running turn, if any. */
   cancel(): void {
     if (this.activeTurn) this.sidecar?.cancel();
+  }
+
+  /** Returns the sidecar's evidence receipt unchanged. */
+  async receipt(): Promise<Receipt> {
+    if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
+    if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    try {
+      return await this.sidecar.receipt();
+    } catch (error) {
+      throw this.fromTurn(error);
+    }
+  }
+
+  /** Resumes the requested session on this sidecar; it never starts a replacement session. */
+  async resumeSession(sessionId: string): Promise<void> {
+    if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
+    if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    if (this.options.experimental !== true) {
+      throw new NexusClientError("EXPERIMENTAL_DISABLED", "session.resume requires experimental: true at connect()");
+    }
+    try {
+      await this.sidecar.resumeSession(sessionId);
+    } catch (error) {
+      throw this.fromTurn(error);
+    }
+  }
+
+  /** Verifies the current sidecar session's flight-recorder log and returns its explicit verdict. */
+  async verifyReceiptChain(): Promise<ChainVerdict> {
+    if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
+    if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    if (this.options.experimental !== true) {
+      throw new NexusClientError("EXPERIMENTAL_DISABLED", "receipt.verify requires experimental: true at connect()");
+    }
+    try {
+      return (await this.sidecar.verifyReceiptChain()).verdict;
+    } catch (error) {
+      throw this.fromTurn(error);
+    }
   }
 
   private beginTurn(signal?: AbortSignal): SidecarClient {
@@ -288,7 +336,11 @@ export class NexusClient implements AsyncDisposable {
     try {
       const initialized = await sidecar.initialize(
         { name: "nexus-sdk", version: "1" },
-        { protocol_min: NEXUS_PROTOCOL_MIN, protocol_max: NEXUS_PROTOCOL_MAX },
+        {
+          protocol_min: NEXUS_PROTOCOL_MIN,
+          protocol_max: NEXUS_PROTOCOL_MAX,
+          ...(this.options.experimental === true ? { experimental: true } : {}),
+        },
       );
       if ((this.phase as Phase) !== "connecting") {
         const code = (this.phase as Phase) === "exited" ? "CHILD_EXITED" : this.closeReason === "signal" ? "ABORTED" : "CLOSED";
