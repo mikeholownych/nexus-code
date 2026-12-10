@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseCommand } from "../src/protocol.js";
-import { verifyFlightLog } from "../src/flight.js";
+import { HARD_MAX_FLIGHT_LOG_BYTES, verifyFlightLog } from "../src/flight.js";
 import { linkRecord } from "../src/core/hash_chain.js";
 
 test("receipt.verify parses and rejects malformed payloads", () => {
@@ -60,6 +60,22 @@ test("flight-log verification returns existing verdicts and errors for missing d
   }
 });
 
+test("flight-log verification rejects an oversized sparse log without reading it", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "receipt-chain-oversize-"));
+  try {
+    const log = path.join(home, "oversized.flightlog");
+    const fd = fs.openSync(log, "w");
+    try {
+      fs.ftruncateSync(fd, HARD_MAX_FLIGHT_LOG_BYTES + 1);
+    } finally {
+      fs.closeSync(fd);
+    }
+    assert.throws(() => verifyFlightLog(log), /exceeds the supported size limit/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("receipt.verify is experimental, BUSY during a turn, and returns the selected session log verdict", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "receipt-protocol-"));
   const priorHome = process.env.HOME;
@@ -92,6 +108,22 @@ test("receipt.verify is experimental, BUSY during a turn, and returns the select
     logPath = path.join(home, "missing.flightlog");
     await server.handleLine(JSON.stringify({ v: 1, type: "receipt.verify", id: "missing" }));
     assert.equal(events.at(-1)?.type, "error");
+    assert.equal(events.at(-1)?.code, "INTERNAL");
+    logPath = path.join(home, "oversized.flightlog");
+    const oversizedFd = fs.openSync(logPath, "w");
+    try {
+      fs.ftruncateSync(oversizedFd, HARD_MAX_FLIGHT_LOG_BYTES + 1);
+    } finally {
+      fs.closeSync(oversizedFd);
+    }
+    await server.handleLine(JSON.stringify({ v: 1, type: "receipt.verify", id: "oversized" }));
+    assert.equal(events.at(-1)?.type, "error");
+    assert.equal(events.at(-1)?.id, "oversized");
+    assert.equal(events.at(-1)?.code, "INTERNAL");
+    logPath = home;
+    await server.handleLine(JSON.stringify({ v: 1, type: "receipt.verify", id: "unreadable" }));
+    assert.equal(events.at(-1)?.type, "error");
+    assert.equal(events.at(-1)?.id, "unreadable");
     assert.equal(events.at(-1)?.code, "INTERNAL");
   } finally {
     if (priorHome === undefined) delete process.env.HOME;
