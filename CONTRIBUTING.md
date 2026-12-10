@@ -18,7 +18,7 @@ Search existing issues and pull requests first. Never upload credentials, privat
 
 ## Choose the contribution lane
 
-Every change falls into one lane. The lane decides what you may edit, whether a proposal must be accepted first, which pull request template to use, and what evidence review expects. The authoritative path list is [`.github/contribution-lanes.json`](.github/contribution-lanes.json); a pull request check labels each PR with its lanes.
+Every path falls into one lane. A lane decides who may edit the path, whether a proposal must be accepted first, which pull request template fits, and what evidence review expects. A PR may span lanes: a code fix normally brings its regression test and documentation, and each path follows its own lane's rules. Use the template of the lane with the strictest requirements. The authoritative path list is [`.github/contribution-lanes.json`](.github/contribution-lanes.json).
 
 To open a PR with a lane template, add `?expand=1&template=<file>.md` to the compare URL, for example `https://github.com/mikeholownych/nexus-code/compare/release/v1.4.0...<you>:<branch>?expand=1&template=fix-or-test.md`, or paste the template into the PR body.
 
@@ -32,7 +32,7 @@ To open a PR with a lane template, add `?expand=1&template=<file>.md` to the com
 | Security boundary | Sandbox, egress, credentials and sign-in, workspace and content trust, approvals, authority, command and boundary rules, managed policy, hooks, plugin and skill loading, path and file safety, upgrade and uninstall, worktree merge and verification, wire protocols | The paths listed under `security-boundary` in the lane file | An accepted proposal, always. The maintainer may re-implement it. | [security-boundary](.github/PULL_REQUEST_TEMPLATE/security-boundary.md) |
 | Integrators | Tools that connect to Nexus through its SDK or protocol | Nothing in this repository; integrators live in their own repositories | A discussion | none |
 
-**Maintainer-owned paths.** Contributors do not edit these, and the lane check fails a PR from anyone other than the maintainer that touches them: `.github/**`, `.coderabbit.yaml`, repository policy files (`AGENTS.md`, `CONTRIBUTING.md`, `GOVERNANCE.md`, `REVIEW.md`, `SECURITY.md`, and the others listed in the lane file), build and release tooling (`Makefile`, `install.sh`, `scripts/**`, `packaging/**`, `cli/scripts/**`), manifests and lockfiles, the evaluation harness (`eval/**`) and experiments, and the records under `docs/assurance/`, `docs/evidence/`, `docs/protocol/`, `docs/releases/`, `docs/reviews/`, `docs/security/` and `docs/v1.*/`.
+**Maintainer-owned paths.** Contributors do not edit these: `.github/**`, `.coderabbit.yaml`, repository policy files (`AGENTS.md`, `CONTRIBUTING.md`, `GOVERNANCE.md`, `REVIEW.md`, `SECURITY.md`, and the others listed in the lane file), build and release tooling (`Makefile`, `install.sh`, `scripts/**`, `packaging/**`, `cli/scripts/**`), manifests and lockfiles, the evaluation harness (`eval/**`) and experiments, and the records under `docs/assurance/`, `docs/evidence/`, `docs/protocol/`, `docs/releases/`, `docs/reviews/`, `docs/security/` and `docs/v1.*/`.
 
 Two of these deserve a reason:
 
@@ -103,7 +103,7 @@ Before you post a PR description, comment or issue, read the exact text and remo
 
 ## Licensing and sign-off
 
-Contributions are made under the repository's [MIT license](LICENSE); no CLA is required. Sign off every commit with the [Developer Certificate of Origin](https://developercertificate.org/) (`git commit -s`), certifying that you have the right to submit it. The lane check fails a PR whose commits lack a `Signed-off-by` line from a non-maintainer author. Third-party code or data must name its source and license in the PR; incompatible licenses are rejected.
+Contributions are made under the repository's [MIT license](LICENSE); no CLA is required. Sign off every commit with the [Developer Certificate of Origin](https://developercertificate.org/) (`git commit -s`), certifying that you have the right to submit it. Third-party code or data must name its source and license in the PR; incompatible licenses are rejected.
 
 ## Credit
 

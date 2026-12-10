@@ -11,7 +11,7 @@ What was wrong or missing, and what the page or example says or does now.
 
 ## Checklist
 
-- [ ] I edited only paths in this PR's lane, and no maintainer-owned or generated file (see CONTRIBUTING.md).
+- [ ] I edited no maintainer-owned or generated file, and every lane my paths fall into is satisfied (see CONTRIBUTING.md).
 - [ ] Every commit is signed off (`git commit -s`).
 - [ ] I read the exact text of this PR and removed local paths, host names, user names, credentials, tokens and private context.
 - [ ] Fixtures, examples and test data use invented names.
