@@ -300,8 +300,8 @@ export function recordVerificationIfEligible(workspace: string, request: RecordR
 }
 
 /**
- * Whether the registry holds a verification matching this exact state (head when clean, tree when dirty) whose MAC
- * matches the operator receipt key in `home`. A missing key, a missing mac, or a bad mac is not a match.
+ * Whether the registry holds a verification matching this exact branch, HEAD, and tree whose MAC matches the
+ * operator receipt key in `home`. A missing key, a missing mac, or a bad mac is not a match.
  */
 export function hasVerification(registry: Registry, branch: string, state: WorkingState, home: string = operatorConfigHome()): boolean {
   let key: Buffer | undefined;
