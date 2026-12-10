@@ -162,33 +162,34 @@ function declaredName(node) {
 }
 
 function slotOwnerIdentity(node, scopeOwner) {
+  const owners = [];
   for (let current = node; current !== scopeOwner; current = current.parent) {
     const parent = current.parent;
     if (!parent) return null;
     if (["TSPropertySignature", "ClassProperty", "ClassPrivateProperty", "ObjectProperty"].includes(current.type)) {
       const key = current.key?.type === "Identifier" ? current.key.name : current.key?.value;
-      if (typeof key === "string") return `${current.type}:${key}`;
+      if (typeof key === "string") owners.push(`${current.type}:${key}`);
     }
-    if (current.type === "TSTypeParameter" && typeof current.name === "string") return `TSTypeParameter:${current.name}`;
+    if (current.type === "TSTypeParameter" && typeof current.name === "string") owners.push(`TSTypeParameter:${current.name}`);
     if (NAMED_OWNER_TYPES.has(parent.type) && parent.id?.type === "Identifier" && parent.id === current) {
-      return `${parent.type}:${parent.id.name}`;
+      owners.push(`${parent.type}:${parent.id.name}`);
     }
     if (parent.type === "TSTypeParameter" && parent.name === current && current.type === "Identifier") {
-      return `TSTypeParameter:${current.name}`;
+      owners.push(`TSTypeParameter:${current.name}`);
     }
     if (["TSPropertySignature", "ClassProperty", "ClassPrivateProperty", "ObjectProperty"].includes(parent.type) && parent.key === current) {
       const key = current.type === "Identifier" ? current.name : current.value;
-      if (typeof key === "string") return `${parent.type}:${key}`;
+      if (typeof key === "string") owners.push(`${parent.type}:${key}`);
     }
     if (parent === scopeOwner && FUNCTION_NODE_TYPES.has(parent.type) && Array.isArray(parent.params)) {
       const parameterIndex = parent.params.indexOf(current);
       if (parameterIndex !== -1) {
         const name = declaredName(current);
-        return name === null ? null : `parameter:${name}`;
+        if (name !== null) owners.push(`parameter:${name}`);
       }
     }
   }
-  return null;
+  return owners.length ? owners.reverse().join("/") : null;
 }
 
 function contextSignature(node, functionKeys) {
