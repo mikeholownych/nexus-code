@@ -147,7 +147,7 @@ test("approval callback only permits exact approve and never sends always true",
   const running = f.client.runTask("do work", { onApproval: () => "approve" });
   await tick();
   const prompt = f.commands().find((command) => command.type === "prompt.submit");
-  await f.say({ type: "approval.request", id: "approval-1", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: {} });
+  await f.say({ type: "approval.request", id: "approval-1", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: { kind: "command", command: "echo x" } });
   await tick();
   assert.deepEqual(f.commands().find((command) => command.type === "approve"), { v: 1, type: "approve", id: "approval-1", always: false });
   await f.say(resultEvent(prompt.id));
@@ -164,7 +164,7 @@ test("missing, throwing, rejected and non-approve handlers deny", async (t) => {
       const running = f.client.runTask("do work", handler ? { onApproval: handler as any } : {});
       await tick();
       const prompt = f.commands().find((command) => command.type === "prompt.submit");
-      await f.say({ type: "approval.request", id: "approval-2", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: {} });
+      await f.say({ type: "approval.request", id: "approval-2", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: { kind: "command", command: "echo x" } });
       await tick();
       assert.ok(f.commands().some((command) => command.type === "deny" && command.id === "approval-2"));
       await f.say(resultEvent(prompt.id));
@@ -191,7 +191,7 @@ test("approval callbacks are serialized and an aborted callback denies before th
   });
   await tick();
   const prompt = f.commands().find((command) => command.type === "prompt.submit");
-  const approval = (id: string) => ({ type: "approval.request", id, turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: {} });
+  const approval = (id: string) => ({ type: "approval.request", id, turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: { kind: "command", command: "echo x" } });
   await f.say(approval("approval-1"));
   await f.say(approval("approval-2"));
   assert.deepEqual(called, ["approval-1"]);
