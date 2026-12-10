@@ -503,4 +503,52 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     );
     assert.deepEqual(localEndpointCredential(endpoint), { origin: "http://127.0.0.1:18765", key: "sk-local-v1" });
   });
+
+  test("removeCredential fails closed when deleting a keychain-backed secret fails or keychain is unavailable", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    const mac = createFakeMacKeyring();
+    const activeEnv: KeychainEnvironment = {
+      platform: "darwin",
+      env: {},
+      home,
+      service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security",
+      runner: mac.runner,
+    };
+    setKeychainEnvironmentForTests(activeEnv);
+
+    saveCredential("openai", { type: "api", key: "sk-openai-locked-remove", savedAt: "2026-12-10T00:00:00Z" });
+    assert.equal(mac.entries.size, 1);
+
+    // 1. Keychain locked/error during delete must keep reference in credentials.json and fail closed.
+    mac.setFailure("delete", { status: 36, stdout: "", stderr: "locked" });
+    assert.throws(() => removeCredential("openai"), /keychain/i);
+    assert.equal(mac.entries.size, 1);
+    const storeAfterErr = JSON.parse(fs.readFileSync(credentialsPath(), "utf8")) as { providers: Record<string, unknown> };
+    assert.ok("openai" in storeAfterErr.providers, "reference must remain when keychain delete errors");
+    mac.clearFailure("delete");
+
+    // 2. Keychain unavailable during delete must keep reference in credentials.json and fail closed.
+    setKeychainEnvironmentForTests({ ...activeEnv, env: { NEXUS_DISABLE_KEYCHAIN: "1" } });
+    assert.throws(() => removeCredential("openai"), /keychain.*unavailable/i);
+    assert.equal(mac.entries.size, 1);
+    const storeAfterUnavail = JSON.parse(fs.readFileSync(credentialsPath(), "utf8")) as { providers: Record<string, unknown> };
+    assert.ok("openai" in storeAfterUnavail.providers, "reference must remain when keychain is unavailable");
+
+    // 3. Once keychain is accessible again, removeCredential removes both keychain entry and reference.
+    setKeychainEnvironmentForTests(activeEnv);
+    assert.equal(removeCredential("openai"), true);
+    assert.equal(mac.entries.size, 0);
+    const storeAfterOk = JSON.parse(fs.readFileSync(credentialsPath(), "utf8")) as { providers: Record<string, unknown> };
+    assert.equal("openai" in storeAfterOk.providers, false);
+
+    // 4. Out-of-band keychain removal still allows cleaning up the stale reference cleanly.
+    saveCredential("anthropic", { type: "api", key: "sk-ant-stale-ref", savedAt: "2026-12-10T00:00:00Z" });
+    mac.entries.clear();
+    assert.equal(removeCredential("anthropic"), true);
+    const storeAfterStale = JSON.parse(fs.readFileSync(credentialsPath(), "utf8")) as { providers: Record<string, unknown> };
+    assert.equal("anthropic" in storeAfterStale.providers, false);
+  });
 });

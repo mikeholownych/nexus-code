@@ -300,16 +300,24 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
 function removeCredentialUnlocked(providerId: string): boolean {
   const store = readStoreForWrite();
   const existing = store.providers[providerId];
-  const account = isKeychainApiReference(existing)
+  const isKeychainRef = isKeychainApiReference(existing);
+  const account = isKeychainRef
     ? existing.account
     : keychainAccountFor(credentialStorageHome(), providerId);
-  const removedFromKeychain = deleteKeychainSecret(account, keychainOptions()).deleted;
+  const keychainDelete = deleteKeychainSecret(account, keychainOptions());
+  if (isKeychainRef && (!keychainDelete.available || keychainDelete.error)) {
+    throw new Error(
+      keychainDelete.error
+        ? `Could not remove credential from OS keychain: ${keychainDelete.error}`
+        : "Could not remove keychain-backed credential because the OS keychain is unavailable.",
+    );
+  }
   const existedInStore = providerId in store.providers;
   if (existedInStore) {
     delete store.providers[providerId];
     writeStore(store);
   }
-  return existedInStore || removedFromKeychain;
+  return existedInStore || keychainDelete.deleted;
 }
 
 export function saveCredential(providerId: string, credential: StoredCredential): void {
