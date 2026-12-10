@@ -84,13 +84,17 @@ diff <(gh api "$R/commits/$(git rev-parse origin/v1/integration)/check-runs" -q 
          docs/releases/rulesets/protected-branches.json)
 gh api -X POST "$R/rulesets" --input docs/releases/rulesets/protected-branches.json
 gh api -X POST "$R/rulesets" --input docs/releases/rulesets/release-tags.json
+gh api -X POST "$R/rulesets" --input docs/releases/rulesets/release-branches.json
 # verify
 gh api "$R/rules/branches/main" -q '[.[].type]'           # deletion, non_fast_forward, pull_request, required_status_checks
 gh api "$R/rules/branches/v1/integration" -q '[.[].type]'
+gh api "$R/rules/branches/release/v1.4.0" -q '[.[].type]' # any release/* branch: same four rule types
+gh api "$R/rules/branches/release/v1.4.0" -q '.[] | select(.type == "pull_request") | .parameters | {allowed_merge_methods, required_review_thread_resolution}'
 gh api "$R/rulesets" -q '.[] | "\(.id) \(.name) \(.enforcement)"'
 # roll back one ruleset
 gh api -X DELETE "$R/rulesets/<id>"
 ```
 
-After applying, `git push origin <sha>:main` should be rejected, and so should moving or deleting an existing `v*`
+These commands set up a repository from scratch. On this repository all three rulesets are already live; to change one, edit
+it in place rather than posting a duplicate. After applying, `git push origin <sha>:main` should be rejected, and so should moving or deleting an existing `v*`
 tag. A PR with green required checks should still merge.
