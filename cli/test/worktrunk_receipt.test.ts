@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
-import { recordVerification, captureVerificationState, recordVerificationIfEligible, hasVerification } from "../src/worktrunk/verification.js";
+import { recordVerification, captureVerificationState, recordVerificationIfEligible, hasVerification, readReceiptKey } from "../src/worktrunk/verification.js";
 import { readRegistry, writeRegistry } from "../src/worktrunk/registry.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -64,6 +64,41 @@ test("a recorded passing verification for the exact head lets the merge through"
     assert.equal(fs.statSync(key).mode & 0o077, 0, "the receipt key is not group- or world-readable");
     assert.equal(key.startsWith(f.repo), false);
   } finally { f.cleanup(); }
+});
+
+test("receipt key rejects a FIFO without blocking", { skip: process.platform === "win32" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtreceipt-fifo-"));
+  const home = path.join(root, "home");
+  const file = path.join(home, ".config", "nexus", "receipt.key");
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  execFileSync("mkfifo", [file]);
+  try {
+    const script = `import { readReceiptKey } from './src/worktrunk/verification.ts'; readReceiptKey(${JSON.stringify(home)});`;
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 5_000,
+      env: { ...process.env, HOME: home },
+    });
+    assert.notEqual(result.error?.code, "ETIMEDOUT", "opening an attacker-controlled FIFO must not block");
+    assert.notEqual(result.status, 0, "a FIFO is not a valid receipt key");
+    assert.match(result.stderr, /receipt key must be a regular file/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("receipt key rejects oversized files before reading their contents", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtreceipt-large-"));
+  const home = path.join(root, "home");
+  const file = path.join(home, ".config", "nexus", "receipt.key");
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, Buffer.alloc(1024 * 1024, 0x61), { mode: 0o600 });
+  try {
+    assert.throws(() => readReceiptKey(home), /receipt key file is too large/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("a registry row with no mac or the wrong mac does not authorise a merge", () => {

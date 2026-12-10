@@ -933,12 +933,14 @@ export class RustCoreBridge {
 
   public setReadOnly(enabled: boolean): void {
     this.readOnly = enabled;
+    warnIfCommandsAreUnsandboxed(this.sandbox, this.readOnly, this.requireSandbox);
     this.concurrency.setReadOnly(enabled);
   }
 
   public setSandbox(sandbox: boolean | string): void {
     const changed = this.sandbox !== sandbox;
     this.sandbox = sandbox;
+    warnIfCommandsAreUnsandboxed(this.sandbox, this.readOnly, this.requireSandbox);
     // A running worker was launched under the previous setting; the next request starts one under the new one.
     if (changed) this.cleanupRpc();
   }

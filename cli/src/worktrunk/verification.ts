@@ -21,6 +21,7 @@ import { currentEntry, openRepo } from "./repo.js";
 /** Version tag on the bytes the receipt MAC covers. A change here invalidates every existing receipt. */
 export const RECEIPT_MAC_VERSION = "nexus-worktree-receipt-v1";
 const RECEIPT_KEY_BYTES = 32;
+const MAX_RECEIPT_KEY_FILE_BYTES = 256;
 
 function errorCode(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
@@ -70,15 +71,20 @@ export function readReceiptKey(home: string): Buffer | undefined {
   const file = receiptKeyFile(root);
   let fd: number;
   try {
-    fd = openVerified(root, file, "file");
+    fd = openVerified(root, file, "file", undefined, { nonBlocking: true });
   } catch (err: unknown) {
     if (errorCode(err) === "ENOENT") return undefined;
     throw err;
   }
   try {
     const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error("receipt key must be a regular file");
     if ((stat.mode & 0o077) !== 0) throw new Error("receipt key must be mode 0600");
-    const text = fs.readFileSync(fd, "utf8").trim();
+    if (stat.size > MAX_RECEIPT_KEY_FILE_BYTES) throw new Error("receipt key file is too large");
+    const contents = Buffer.alloc(MAX_RECEIPT_KEY_FILE_BYTES + 1);
+    const bytesRead = fs.readSync(fd, contents, 0, contents.length, 0);
+    if (bytesRead > MAX_RECEIPT_KEY_FILE_BYTES) throw new Error("receipt key file is too large");
+    const text = contents.subarray(0, bytesRead).toString("utf8").trim();
     if (!/^[0-9a-f]{64}$/.test(text)) throw new Error("receipt key must be 32 bytes, hex encoded");
     return Buffer.from(text, "hex");
   } finally {
