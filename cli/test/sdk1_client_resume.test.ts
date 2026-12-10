@@ -8,7 +8,7 @@ import { createNexusClientWithSpawner, NexusClient, NexusClientError } from "../
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-function fixture(options: { experimental?: boolean } = {}) {
+function fixture(options: { experimental?: boolean; experimentalFeatures?: string[] } = {}) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -42,7 +42,7 @@ function fixture(options: { experimental?: boolean } = {}) {
           id: command.id,
           protocol: 1,
           capabilities: [],
-          experimental: command.experimental === true ? ["receipt.verify", "session.resume"] : [],
+          experimental: command.experimental === true ? (options.experimentalFeatures ?? ["receipt.verify", "session.resume"]) : [],
         });
       }
       if (command.type === "shutdown") setImmediate(() => process_.emit("exit", 0, null));
@@ -131,6 +131,19 @@ test("resumeSession without experimental negotiation fails closed without sendin
   await f.client.close();
 });
 
+test("resumeSession fails closed when the sidecar does not advertise it", async () => {
+  const f = fixture({ experimental: true, experimentalFeatures: ["receipt.verify"] });
+  await f.client.connect();
+  const pending = f.client.resumeSession("session-7");
+  const rejected = assert.rejects(pending, (error: unknown) => error instanceof NexusClientError && error.code === "EXPERIMENTAL_DISABLED");
+  await tick();
+  const request = f.sent.find((command) => command.type === "session.resume");
+  if (request) await f.say({ type: "error", id: request.id, code: "EXPERIMENTAL_DISABLED", message: "not advertised" });
+  await rejected;
+  assert.equal(request, undefined);
+  await f.client.close();
+});
+
 test("resumeSession propagates NOT_FOUND and refuses while a turn is active", async () => {
   const f = fixture({ experimental: true });
   await f.client.connect();
@@ -190,6 +203,19 @@ test("verifyReceiptChain is argumentless, experimental, and returns only the sid
   const verdict = { status: "intact", records: 0 } as const;
   await f.say({ type: "receipt.verify.result", id: command.id, verdict });
   assert.deepEqual(await pending, verdict);
+  await f.client.close();
+});
+
+test("verifyReceiptChain fails closed when the sidecar does not advertise it", async () => {
+  const f = fixture({ experimental: true, experimentalFeatures: ["session.resume"] });
+  await f.client.connect();
+  const pending = f.client.verifyReceiptChain();
+  const rejected = assert.rejects(pending, (error: unknown) => error instanceof NexusClientError && error.code === "EXPERIMENTAL_DISABLED");
+  await tick();
+  const request = f.sent.find((command) => command.type === "receipt.verify");
+  if (request) await f.say({ type: "error", id: request.id, code: "EXPERIMENTAL_DISABLED", message: "not advertised" });
+  await rejected;
+  assert.equal(request, undefined);
   await f.client.close();
 });
 

@@ -98,6 +98,7 @@ export class NexusClient implements AsyncDisposable {
   private closePromise?: Promise<void>;
   private userAbortCleanup?: () => void;
   private activeTurn = false;
+  private negotiatedExperimental = new Set<string>();
   private readonly spawner: SidecarSpawner;
 
   constructor(private readonly options: NexusClientOptions, spawner: SidecarSpawner = spawnSidecar) {
@@ -201,8 +202,8 @@ export class NexusClient implements AsyncDisposable {
   async resumeSession(sessionId: string): Promise<void> {
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
-    if (this.options.experimental !== true) {
-      throw new NexusClientError("EXPERIMENTAL_DISABLED", "session.resume requires experimental: true at connect()");
+    if (this.options.experimental !== true || !this.negotiatedExperimental.has("session.resume")) {
+      throw new NexusClientError("EXPERIMENTAL_DISABLED", "session.resume was not enabled by both client and sidecar");
     }
     try {
       await this.sidecar.resumeSession(sessionId);
@@ -215,8 +216,8 @@ export class NexusClient implements AsyncDisposable {
   async verifyReceiptChain(): Promise<ChainVerdict> {
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
-    if (this.options.experimental !== true) {
-      throw new NexusClientError("EXPERIMENTAL_DISABLED", "receipt.verify requires experimental: true at connect()");
+    if (this.options.experimental !== true || !this.negotiatedExperimental.has("receipt.verify")) {
+      throw new NexusClientError("EXPERIMENTAL_DISABLED", "receipt.verify was not enabled by both client and sidecar");
     }
     try {
       return (await this.sidecar.verifyReceiptChain()).verdict;
@@ -356,6 +357,7 @@ export class NexusClient implements AsyncDisposable {
           `the sidecar negotiated protocol ${initialized.protocol}, which this client does not speak`,
         );
       }
+      this.negotiatedExperimental = new Set(initialized.experimental ?? []);
       this.phase = "connected";
     } catch (error) {
       if (error instanceof NexusClientError) throw error;
