@@ -121,25 +121,46 @@ function matchFunctionOwners(baseOwners, headOwners) {
   return { baseKeys, headKeys };
 }
 
-// Node-kind ancestry and parameter position distinguish TS contexts. The nearest function's
+// Node-kind ancestry and AST slot position distinguish TS contexts. The nearest function's
 // identity distinguishes separate functions, including same-shaped functions, while unique
 // identifier-only renames retain their baseline match.
+function slotPath(owner, node) {
+  const slots = [];
+  for (let child = node; child !== owner;) {
+    const parent = child.parent;
+    if (!parent) return "";
+    let slot = null;
+    for (const [key, value] of Object.entries(parent)) {
+      if (key === "parent" || key === "loc" || key === "start" || key === "end" || key === "extra" || key === "comments" || key === "tokens") continue;
+      if (value === child) {
+        slot = key;
+        break;
+      }
+      if (Array.isArray(value)) {
+        const index = value.indexOf(child);
+        if (index !== -1) {
+          slot = `${key}[${index}]`;
+          break;
+        }
+      }
+    }
+    if (slot === null) return "";
+    slots.push(slot);
+    child = parent;
+  }
+  return slots.reverse().join("/");
+}
+
 function contextSignature(node, functionKeys) {
   const kinds = [];
   let functionOwner = null;
-  let parameterIndex = -1;
   let namedOwner = null;
-  let pathChild = null;
   for (let current = node; current; current = current.parent) {
     kinds.push(current.type);
-    if (!functionOwner && FUNCTION_NODE_TYPES.has(current.type)) {
-      functionOwner = current;
-      if (Array.isArray(current.params)) parameterIndex = current.params.indexOf(pathChild);
-    }
+    if (!functionOwner && FUNCTION_NODE_TYPES.has(current.type)) functionOwner = current;
     if (!namedOwner && NAMED_OWNER_TYPES.has(current.type)) namedOwner = current;
-    pathChild = current;
   }
-  if (functionOwner) return `${kinds.join("/")}@${functionKeys.get(functionOwner)}:param${parameterIndex}`;
+  if (functionOwner) return `${kinds.join("/")}@${functionKeys.get(functionOwner)}:${slotPath(functionOwner, node)}`;
   const ownerName = namedOwner?.id?.name ?? namedOwner?.id?.value ?? (namedOwner?.id?.type === "Identifier" ? namedOwner.id.name : "");
   return `${kinds.join("/")}@${namedOwner?.type ?? ""}:${ownerName}`;
 }

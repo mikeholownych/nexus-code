@@ -68,6 +68,13 @@ test("does not let a removed parameter any mask a new parameter any in the same 
   assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/parse.ts").map(({ line }) => line), [1]);
 });
 
+test("does not let a removed local any mask a new local any in the same function", () => {
+  const base = "function parseValue() { const legacy: any = null; return legacy; }\n";
+  const head = "function parseValue() { const legacy: string = \"\"; const injected: any = null; return legacy; }\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/local.ts").map(({ line }) => line), [1]);
+});
+
 test("does not treat an any moved between same-context type aliases as legacy", () => {
   const found = findIntroducedExplicitAny(
     "export type Legacy = any;\n",
