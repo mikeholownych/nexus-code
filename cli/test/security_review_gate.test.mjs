@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import { evaluateSecurityReviewGate, isSecuritySensitivePath, runSecurityReviewGate } from "../../scripts/check_security_review_gate.mjs";
 
 const headSha = "0123456789abcdef0123456789abcdef01234567";
+const baseSha = "a".repeat(40);
 const coderabbit = {
   name: "CodeRabbit",
   head_sha: headSha,
@@ -11,6 +16,36 @@ const coderabbit = {
   conclusion: "success",
   app: { id: 347564, slug: "coderabbitai" },
 };
+
+test("workflow selects the base checker when present and falls back to the PR checker during bootstrap", () => {
+  const workflow = readFileSync(new URL("../../.github/workflows/security-review-gate.yml", import.meta.url), "utf8");
+  const commandBlock = workflow.match(/^        run: \|\n((?:          .*\n)+)        env:/m)?.[1];
+  assert.ok(commandBlock, "workflow checker-selection shell block exists");
+  const command = commandBlock.split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
+  const fixture = mkdtempSync(path.join(os.tmpdir(), "nexus-security-review-selector-"));
+  const home = mkdtempSync(path.join(os.tmpdir(), "nexus-security-review-home-"));
+  const baseChecker = path.join(fixture, "scripts", "check_security_review_gate.mjs");
+  const prChecker = path.join(fixture, "pull-request", "scripts", "check_security_review_gate.mjs");
+  try {
+    mkdirSync(path.dirname(baseChecker), { recursive: true });
+    mkdirSync(path.dirname(prChecker), { recursive: true });
+    writeFileSync(baseChecker, 'process.stdout.write("base checker\\n");\n');
+    writeFileSync(prChecker, 'process.stdout.write("PR checker\\n");\n');
+    const run = () => spawnSync("bash", ["-e", "-c", command], { cwd: fixture, env: { ...process.env, HOME: home }, encoding: "utf8" });
+
+    const baseSelected = run();
+    assert.equal(baseSelected.status, 0, baseSelected.stderr);
+    assert.equal(baseSelected.stdout, "base checker\n");
+
+    rmSync(baseChecker);
+    const fallbackSelected = run();
+    assert.equal(fallbackSelected.status, 0, fallbackSelected.stderr);
+    assert.equal(fallbackSelected.stdout, "PR checker\n");
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test("marks the v1.4.0 security-sensitive paths", () => {
   for (const path of [
@@ -105,18 +140,79 @@ test("does not accept an older CodeRabbit status after a newer status from anoth
   }).passed, false);
 });
 
+test("does not accept a CodeRabbit status whose avatar path only starts with the app ID", () => {
+  const status = {
+    context: "CodeRabbit", state: "success", description: "Review completed",
+    avatar_url: "https://avatars.githubusercontent.com/in/347564999?v=4",
+  };
+  assert.equal(evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"], headSha, statuses: [status],
+  }).passed, false);
+});
+
 test("requires pull request event head to match the API head", async (t) => {
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
   globalThis.fetch = async (url) => {
     const value = String(url);
-    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha } });
+    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha }, base: { sha: baseSha }, changed_files: 1 });
     throw new Error(`unexpected request ${url}`);
   };
   await assert.rejects(() => runSecurityReviewGate({
     event: { pull_request: { number: 42, head: { sha: "f".repeat(40) } } },
     apiUrl: "https://api.test", repository: "owner/repo", token: "test-token",
   }), /head.*mismatch/i);
+});
+
+test("uses a base/head-pinned comparison and rejects a PR head change during reads", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let pullReads = 0;
+  const requests = [];
+  globalThis.fetch = async (url) => {
+    const value = String(url);
+    requests.push(value);
+    if (value.endsWith("/pulls/42")) {
+      pullReads += 1;
+      return Response.json({
+        head: { sha: pullReads === 1 ? headSha : "f".repeat(40) },
+        base: { sha: baseSha }, changed_files: 1, commits: 1,
+      });
+    }
+    if (value.includes(`/compare/${baseSha}...${headSha}?`)) {
+      return Response.json({ files: [{ filename: "core/src/file_ops.rs" }], commits: [{ sha: headSha }], total_commits: 1 });
+    }
+    if (value.includes(`/commits/${headSha}/statuses?`)) return Response.json([]);
+    if (value.includes(`/commits/${headSha}/check-runs?`)) return Response.json({ check_runs: [] });
+    if (value.includes("/pulls/42/reviews?")) return Response.json([]);
+    throw new Error(`unexpected request ${url}`);
+  };
+
+  await assert.rejects(() => runSecurityReviewGate({
+    event: { pull_request: { number: 42, head: { sha: headSha } } },
+    apiUrl: "https://api.test", repository: "owner/repo", token: "test-token",
+  }), /PR head changed while it was being read/i);
+  assert.ok(requests.some((url) => url.includes(`/compare/${baseSha}...${headSha}?`)));
+  assert.ok(!requests.some((url) => url.includes("/pulls/42/files")));
+  assert.equal(pullReads, 2);
+});
+
+test("fails closed when the changed-file count exceeds GitHub comparison coverage", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("/pulls/42")) return Response.json({
+      head: { sha: headSha }, base: { sha: "a".repeat(40) }, changed_files: 301, commits: 1,
+    });
+    if (String(url).includes(`/commits/${headSha}/statuses?`)) return Response.json([]);
+    if (String(url).includes(`/commits/${headSha}/check-runs?`)) return Response.json({ check_runs: [] });
+    if (String(url).includes("/pulls/42/reviews?")) return Response.json([]);
+    throw new Error(`unexpected request ${url}`);
+  };
+  await assert.rejects(() => runSecurityReviewGate({
+    event: { pull_request: { number: 42, head: { sha: headSha } } },
+    apiUrl: "https://api.test", repository: "owner/repo", token: "test-token",
+  }), /301 changed files exceeds the 300/i);
 });
 
 test("requires the workflow head binding to match the event head", async () => {
@@ -236,8 +332,8 @@ test("loads review evidence for the API-reported current head SHA", async (t) =>
   t.after(() => { globalThis.fetch = originalFetch; });
   globalThis.fetch = async (url, options) => {
     requests.push({ url: String(url), authorization: options.headers.authorization });
-    if (String(url).endsWith("/pulls/42")) return Response.json({ head: { sha: headSha } });
-    if (String(url).includes("/pulls/42/files?")) return Response.json([{ filename: "core/src/file_ops.rs" }]);
+    if (String(url).endsWith("/pulls/42")) return Response.json({ head: { sha: headSha }, base: { sha: baseSha }, changed_files: 1 });
+    if (String(url).includes(`/compare/${baseSha}...${headSha}?`)) return Response.json({ files: [{ filename: "core/src/file_ops.rs" }] });
     if (String(url).includes(`/commits/${headSha}/statuses?`)) {
       return Response.json([{
         context: "CodeRabbit",
@@ -272,8 +368,8 @@ test("paginates check runs and accepts a matching CodeRabbit review on a later p
   globalThis.fetch = async (url) => {
     const value = String(url);
     requests.push(value);
-    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha } });
-    if (value.includes("/pulls/42/files?")) return Response.json([{ filename: "core/src/file_ops.rs" }]);
+    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha }, base: { sha: baseSha }, changed_files: 1 });
+    if (value.includes(`/compare/${baseSha}...${headSha}?`)) return Response.json({ files: [{ filename: "core/src/file_ops.rs" }] });
     if (value.includes(`/commits/${headSha}/statuses?`)) return Response.json([]);
     if (value.includes(`/commits/${headSha}/check-runs?`) && value.includes("&page=1")) {
       return Response.json({ check_runs: firstPage });
@@ -302,8 +398,8 @@ test("keeps the pull request check open until manual CodeRabbit review is publis
   let sleeps = 0;
   globalThis.fetch = async (url) => {
     const value = String(url);
-    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha } });
-    if (value.includes("/pulls/42/files?")) return Response.json([{ filename: "core/src/file_ops.rs" }]);
+    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha }, base: { sha: baseSha }, changed_files: 1 });
+    if (value.includes(`/compare/${baseSha}...${headSha}?`)) return Response.json({ files: [{ filename: "core/src/file_ops.rs" }] });
     if (value.includes(`/commits/${headSha}/statuses?`)) return Response.json([]);
     if (value.includes(`/commits/${headSha}/check-runs?`)) return Response.json({ check_runs: [] });
     if (value.includes("/pulls/42/reviews?")) {

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
 export const CODERABBIT_APP_ID = 347564;
+export const MAX_COMPARE_FILES = 300;
 
 const skippedReview = /review\s+(?:skipped|paused|rate[- ]limited|not run|not started)|automatic reviews are disabled|reviews are disabled/i;
 const completedReview = /^review\s+(?:complete|completed|finished)\b/i;
@@ -48,11 +49,22 @@ function latest(items) {
   })[0];
 }
 
+function isCodeRabbitAvatarUrl(value) {
+  try {
+    const avatar = new URL(value);
+    return avatar.protocol === "https:"
+      && avatar.hostname === "avatars.githubusercontent.com"
+      && avatar.pathname === `/in/${CODERABBIT_APP_ID}`;
+  } catch {
+    return false;
+  }
+}
+
 function currentHeadCommitStatus(statuses) {
   // GitHub omits the SHA from each status object; runSecurityReviewGate fetched this list by the head SHA.
   const status = latest(statuses.filter((candidate) => candidate.context === "CodeRabbit"));
   return status?.state === "success"
-    && String(status.avatar_url ?? "").includes(`/in/${CODERABBIT_APP_ID}`)
+    && isCodeRabbitAvatarUrl(status.avatar_url)
     && completedReview.test(status.description ?? "")
     && !skippedReview.test(status.description ?? "");
 }
@@ -137,16 +149,31 @@ export async function runSecurityReviewGate({ event, apiUrl, repository, token, 
     const pull = await apiGet(`${root}/pulls/${pullNumber}`, token);
     const headSha = pull.head?.sha;
     if (!headSha) throw new Error("GitHub API did not return the pull request head SHA");
+    const baseSha = pull.base?.sha;
+    if (!baseSha) throw new Error("GitHub API did not return the pull request base SHA");
     if (headSha !== eventHeadSha) {
       throw new Error(`pull request head mismatch: event ${eventHeadSha}, API ${headSha}`);
     }
+    const changedFiles = pull.changed_files;
+    if (!Number.isInteger(changedFiles) || changedFiles < 0) throw new Error("GitHub API did not return a valid changed-file count");
+    if (changedFiles > MAX_COMPARE_FILES) {
+      throw new Error(`incomplete PR data: ${changedFiles} changed files exceeds the ${MAX_COMPARE_FILES} the comparison API can read; split the PR`);
+    }
 
-    const [files, statuses, checkRuns, reviews] = await Promise.all([
-      apiGetAll(`${root}/pulls/${pullNumber}/files`, token),
+    const [comparison, statuses, checkRuns, reviews] = await Promise.all([
+      apiGet(`${root}/compare/${baseSha}...${headSha}?per_page=100&page=1`, token),
       apiGetAll(`${root}/commits/${headSha}/statuses`, token),
       apiGetCheckRuns(`${root}/commits/${headSha}/check-runs?filter=latest`, token),
       apiGetAll(`${root}/pulls/${pullNumber}/reviews`, token),
     ]);
+    const files = comparison?.files;
+    if (!Array.isArray(files) || files.length !== changedFiles) {
+      throw new Error(`incomplete PR data: comparison returned ${Array.isArray(files) ? files.length : 0}/${changedFiles} changed files`);
+    }
+    const current = await apiGet(`${root}/pulls/${pullNumber}`, token);
+    if (current.head?.sha !== headSha || current.base?.sha !== baseSha) {
+      throw new Error("PR head changed while it was being read; the run for the new revision must report its status");
+    }
 
     const result = evaluateSecurityReviewGate({ changedFiles: files, headSha, checkRuns, statuses, reviews });
     if (result.passed || attempt >= pollAttempts) return { ...result, headSha, sensitiveFiles: result.sensitiveFiles };
