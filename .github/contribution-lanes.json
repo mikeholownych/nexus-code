@@ -97,6 +97,7 @@
         "cli/src/core/git_hook_guard.ts",
         "cli/src/core/workspace_git_safety.ts",
         "cli/src/plugins*.ts",
+        "cli/src/plugins/**",
         "cli/src/core/plugin_*.ts",
         "cli/src/core/workspace_plugins.ts",
         "cli/src/skills.ts",
@@ -125,7 +126,8 @@
       "label": "lane:provider",
       "needsProposal": false,
       "paths": [
-        "cli/src/providers.catalog.json"
+        "cli/src/providers.catalog.json",
+        "cli/test/providers_catalog.test.ts"
       ]
     },
     {

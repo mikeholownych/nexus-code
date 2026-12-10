@@ -4,7 +4,7 @@ TypeScript CLI (`cli/`), Rust core (`core/`), eval harness (`eval/`). Current re
 
 ## External contributors and their agents
 This section is for anyone outside the maintainer's own workflow. Below it, "Build and test" and "Release branches" apply to you too; the rest of "Maintainer agents" (XERJ reference coding, claims, merging and releasing) is internal process you do not need.
-- Read `CONTRIBUTING.md` first. Find your lane there; the path list is `.github/contribution-lanes.json`. Edit only paths in your lane, never maintainer-owned or generated files, and get a proposal accepted first where the lane requires one.
+- Read `CONTRIBUTING.md` first. Find the lanes of the paths you change there; the path list is `.github/contribution-lanes.json`. A fix may bring its test and documentation with it. Never edit maintainer-owned or generated files, and get a proposal accepted first where any of your paths' lanes requires one.
 - Base your branch on the current release branch named under "Release branches" below, and open the PR against it.
 - Build and test as described under "Build and test". A throwaway `HOME` for every test and probe is mandatory. Never disable sandbox or isolation features to make a test pass; report the blocker and the exact command.
 - Use the PR template for your lane. Record exact commands, results and the commit they ran on. Sign off every commit (`git commit -s`).
@@ -51,4 +51,3 @@ Bias to correct: a green PR is not a green `main`, and a pushed tag cannot be ta
 - When the PR is otherwise ready, post `@coderabbitai full review` alone on its own line. After any later push, post `@coderabbitai review` so the review covers the head being merged. An automatic review does not count; CodeRabbit reviews are disabled for release base branches.
 - Disposition every finding, including findings in the review body, with a fix commit or a written reply, then resolve the thread. Never use `@coderabbitai resolve` or `@coderabbitai approve`; if anyone does, re-run `@coderabbitai full review`.
 - Record the reviewed head, the review link and the dispositions in the PR's "Second review (maintainer)" section. CodeRabbit's review is not a GitHub approval and is never described as a human review.
-- Contributor PRs that need privileged CI follow `docs/releases/INTAKE.md`.
