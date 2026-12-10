@@ -190,6 +190,43 @@ const SHELLS = new Set(["bash", "sh", "dash", "zsh", "ksh", "ash"]);
 const SHELL_FLAGS_WITH_VALUES = new Set(["-o", "-O", "--rcfile", "--init-file"]);
 const SHELL_LONG_FLAGS = new Set(["--login", "--noprofile", "--norc", "--posix", "--restricted", "--verbose", "--version", "--help"]);
 const SHELL_SHORT_FLAGS = new Set("eEfhimnprstuvxBCPT".split(""));
+const NODE_VALUE_FLAGS = new Set([
+  "--conditions", "--cpu-prof-dir", "--diagnostic-dir", "--disable", "--disable-proto",
+  "--disable-warning", "--env-file",
+  "--experimental-loader", "--experimental-policy", "--import", "--inspect-port",
+  "--loader", "--max-http-header-size", "--openssl-config", "--redirect-warnings",
+  "--require", "--secure-heap", "--test-name-pattern", "--test-reporter",
+  "--title", "--trace-event-categories", "--trace-event-file-pattern", "--v8-pool-size",
+  "--unhandled-rejections", "--input-type",
+]);
+const NODE_BOOLEAN_FLAGS = new Set([
+  "--abort-on-uncaught-exception", "--completion-bash", "--enable-source-maps", "--experimental-strip-types",
+  "--force-fips", "--frozen-intrinsics", "--help", "--no-warnings", "--openssl-legacy-provider",
+  "--pending-deprecation", "--preserve-symlinks", "--preserve-symlinks-main", "--prof",
+  "--report-compact", "--report-on-fatalerror", "--report-on-signal", "--report-uncaught-exception",
+  "--throw-deprecation", "--trace-deprecation", "--trace-uncaught", "--trace-warnings",
+  "--use-bundled-ca", "--use-openssl-ca", "--version", "--watch",
+  "--watch-preserve-output", "--zero-fill-buffers", "--test", "--experimental-test-coverage",
+]);
+
+function nodeScriptArgument(words: string[], index: number): string | undefined | null {
+  for (let i = index + 1; i < words.length; i++) {
+    const arg = words[i];
+    if (arg === "--") return words[i + 1];
+    if (!arg.startsWith("-")) return arg;
+    if (arg === "-e" || arg === "-p") return null;
+    if (arg === "-r") { i++; if (i >= words.length) return null; continue; }
+    if (arg.startsWith("--")) {
+      const option = arg.split("=", 1)[0];
+      if (arg.includes("=")) continue;
+      if (NODE_VALUE_FLAGS.has(option)) { i++; if (i >= words.length) return null; continue; }
+      if (NODE_BOOLEAN_FLAGS.has(option)) continue;
+      return null;
+    }
+    return null;
+  }
+  return undefined;
+}
 
 function insideRoot(root: string, target: string): boolean {
   const relative = path.relative(root, target);
@@ -310,8 +347,10 @@ function isNexusInvocation(
     }
     if (words[packageIndex] === "nexus") return true;
   }
-  if (executable === "node" && /(?:^|\/)cli\/(?:src\/index\.ts|bin\/nexus\.js)$/.test(words[index + 1] ?? "")) return true;
-  if (executable === "node" && words[index + 1] === "dist/index.js"
+  const nodeScript = executable === "node" ? nodeScriptArgument(words, index) : undefined;
+  if (nodeScript === null) return true;
+  if (executable === "node" && /(?:^|\/)cli\/(?:src\/index\.ts|bin\/nexus\.js)$/.test(nodeScript ?? "")) return true;
+  if (executable === "node" && nodeScript === "dist/index.js"
     && (workingDirectory === "cli" || workingDirectory === "./cli")) return true;
   if (executable === "eval") return true;
   if (executable === "source" || executable === ".") {

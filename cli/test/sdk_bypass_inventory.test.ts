@@ -54,6 +54,8 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   fs.writeFileSync(path.join(workflowDir, "npm-workspace-exec.yml"), `jobs:\n  s:\n    steps:\n      - run: npm --workspace packages/cli exec --yes -- nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "npm-script-shell-exec.yml"), `jobs:\n  s:\n    steps:\n      - run: npm --script-shell /bin/bash exec --yes -- nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "node-cli-bin.yml"), `jobs:\n  s:\n    steps:\n      - run: node cli/bin/nexus.js run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "node-import-cli.yml"), `jobs:\n  s:\n    steps:\n      - run: node --import tsx cli/src/index.ts run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "node-require-cli.yml"), `jobs:\n  s:\n    steps:\n      - run: node --require ./loader.cjs cli/bin/nexus.js run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "direct-cli-bin.yml"), `jobs:\n  s:\n    steps:\n      - run: ./cli/bin/nexus.js run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "pnpm-exec.yml"), `jobs:\n  s:\n    steps:\n      - run: pnpm exec nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "pnpm-dlx.yml"), `jobs:\n  s:\n    steps:\n      - run: pnpm dlx nexus run --json\n`);
@@ -97,6 +99,8 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
     ".github/workflows/multiline.yml",
     ".github/workflows/node-cli-bin.yml",
     ".github/workflows/node-dist-cli.yml",
+    ".github/workflows/node-import-cli.yml",
+    ".github/workflows/node-require-cli.yml",
     ".github/workflows/npm-exec.yml",
     ".github/workflows/npm-prefix-exec.yml",
     ".github/workflows/npm-script-shell-exec.yml",

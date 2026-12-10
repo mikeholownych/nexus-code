@@ -16,5 +16,5 @@
     { "id": 12, "name": "Embedding example", "classification": "contract", "source_paths": ["examples/embed/embed.mjs"] },
     { "id": 13, "name": "Audit export", "classification": "undetermined", "source_paths": ["cli/src/audit_cli.ts"] }
   ],
-  "workflow_candidates": [".github/workflows/ci.yml", ".github/workflows/release.yml", ".github/workflows/repro.yml", "action/action.yml", "action/verify/action.yml"]
+  "workflow_candidates": [".github/workflows/ci.yml", ".github/workflows/npm-publish.yml", ".github/workflows/release.yml", ".github/workflows/repro.yml", "action/action.yml", "action/verify/action.yml"]
 }
