@@ -7,7 +7,7 @@ import { parse } from "@babel/parser";
 const CANDIDATE_CONSTRUCTORS = new Set(["AutonomousAgent", "ApplicationCore", "SidecarServer", "VerifyService"]);
 const CANDIDATE_CALLS = new Set(["createAdmittedApplicationCore"]);
 
-export function sourceBypassSymbols(source, fileName = "candidate.ts") {
+function sourceBypassOccurrences(source, fileName = "candidate.ts") {
   const file = parse(source, { sourceType: "unambiguous", sourceFilename: fileName, plugins: ["typescript"] });
   const imported = new Map();
   const namespaceImports = new Set();
@@ -30,7 +30,7 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
       if (original === "createRequire") createRequireBindings.add(element.local.name);
     }
   }
-  const found = new Set();
+  const found = [];
   const moduleBindings = new Set(namespaceImports);
   const moduleObjectBindings = new Set(["module"]);
   const requireBindings = new Set(["require"]);
@@ -175,11 +175,11 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   const visit = (node) => {
     if (node.type === "NewExpression") {
       const symbol = resolveCandidate(node.callee);
-      if (symbol && CANDIDATE_CONSTRUCTORS.has(symbol)) found.add(symbol);
+      if (symbol && CANDIDATE_CONSTRUCTORS.has(symbol)) found.push(symbol);
     }
     if (node.type === "CallExpression") {
       const symbol = resolveCandidate(node.callee);
-      if (symbol && CANDIDATE_CALLS.has(symbol)) found.add(symbol);
+      if (symbol && CANDIDATE_CALLS.has(symbol)) found.push(symbol);
     }
     for (const value of Object.values(node)) {
       if (Array.isArray(value)) {
@@ -188,16 +188,53 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
     }
   };
   visit(file.program);
-  return [...found].sort();
+  return found.sort();
 }
 
-export function findUnlistedNewSourceBypasses(changes, inventoriedPaths) {
-  const allowed = new Set(inventoriedPaths);
+export function sourceBypassSymbols(source, fileName = "candidate.ts") {
+  return [...new Set(sourceBypassOccurrences(source, fileName))].sort();
+}
+
+const CONTRACT_SOURCE_SYMBOLS = new Map([
+  ["cli/src/acp_stdio.ts", new Set(["SidecarServer", "VerifyService", "createAdmittedApplicationCore"])],
+  ["cli/src/session_socket.ts", new Set(["createAdmittedApplicationCore"])],
+]);
+
+function inventoryByPath(components) {
+  const paths = new Map();
+  for (const component of components) {
+    for (const sourcePath of component.source_paths ?? []) {
+      const symbols = component.classification === "bypass"
+        ? null
+        : CONTRACT_SOURCE_SYMBOLS.get(sourcePath) ?? new Set();
+      paths.set(sourcePath, symbols);
+    }
+  }
+  return paths;
+}
+
+function introducedOccurrences(before, after) {
+  const remaining = new Map();
+  for (const symbol of before) remaining.set(symbol, (remaining.get(symbol) ?? 0) + 1);
+  const introduced = [];
+  for (const symbol of after) {
+    const count = remaining.get(symbol) ?? 0;
+    if (count > 0) remaining.set(symbol, count - 1);
+    else introduced.push(symbol);
+  }
+  return introduced;
+}
+
+export function findUnlistedNewSourceBypasses(changes, inventoryComponents) {
+  const inventory = inventoryByPath(inventoryComponents);
   return changes.flatMap(({ path: filePath, before, after }) => {
     if (!/^cli\/src\/.*\.tsx?$/.test(filePath)) return [];
-    const prior = new Set(sourceBypassSymbols(before ?? "", filePath));
-    const introduced = sourceBypassSymbols(after ?? "", filePath).filter((symbol) => !prior.has(symbol));
-    return introduced.length && !allowed.has(filePath) ? [{ path: filePath, symbols: introduced }] : [];
+    const introduced = introducedOccurrences(sourceBypassOccurrences(before ?? "", filePath), sourceBypassOccurrences(after ?? "", filePath));
+    if (!introduced.length) return [];
+    const allowedSymbols = inventory.get(filePath);
+    if (allowedSymbols === null) return [];
+    const prohibited = introduced.filter((symbol) => !allowedSymbols?.has(symbol));
+    return prohibited.length ? [{ path: filePath, symbols: [...new Set(prohibited)].sort() }] : [];
   }).sort((a, b) => a.path.localeCompare(b.path));
 }
 
@@ -219,7 +256,7 @@ export function main(args = process.argv.slice(2)) {
     const old = spawnSync("git", ["show", base + ":" + filePath], { cwd: root, encoding: "utf8" });
     return { path: filePath, before: old.status === 0 ? old.stdout : "", after: fs.readFileSync(path.join(root, filePath), "utf8") };
   });
-  const unknown = findUnlistedNewSourceBypasses(changes, inventory.components.flatMap((component) => component.source_paths));
+  const unknown = findUnlistedNewSourceBypasses(changes, inventory.components);
   if (unknown.length) {
     console.error("SDK bypass source scan: unlisted in-process candidate(s):\n" + unknown.map((entry) => "  - " + entry.path + ": " + entry.symbols.join(", ")).join("\n"));
     return 1;

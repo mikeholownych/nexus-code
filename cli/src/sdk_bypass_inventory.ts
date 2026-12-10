@@ -186,13 +186,101 @@ function shellCommandWords(source: string, depth = 0): string[][] {
   return [...commands, ...nested];
 }
 
-function isNexusInvocation(words: string[], workingDirectory?: string): boolean {
+const SHELLS = new Set(["bash", "sh", "dash", "zsh", "ksh", "ash"]);
+const SHELL_FLAGS_WITH_VALUES = new Set(["-o", "-O", "--rcfile", "--init-file"]);
+const SHELL_LONG_FLAGS = new Set(["--login", "--noprofile", "--norc", "--posix", "--restricted", "--verbose", "--version", "--help"]);
+const SHELL_SHORT_FLAGS = new Set("eEfhimnprstuvxBCPT".split(""));
+
+function insideRoot(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative));
+}
+
+function scanShellScript(
+  scriptPath: string,
+  root: string,
+  workingDirectory: string | undefined,
+  visited: Set<string>,
+  depth: number,
+): boolean {
+  if (depth >= 8) return true;
+  if (!scriptPath || /[$`*?{}]/.test(scriptPath)) return true;
+  const cwd = path.resolve(root, workingDirectory ?? ".");
+  const target = path.resolve(cwd, scriptPath);
+  if (!insideRoot(root, target)) return true;
+  if (visited.has(target)) return true;
+  let source: string;
+  let realTarget: string;
+  try {
+    if (!fs.statSync(target).isFile()) return true;
+    realTarget = fs.realpathSync(target);
+    if (!insideRoot(fs.realpathSync(root), realTarget)) return true;
+    source = fs.readFileSync(realTarget, "utf8");
+  } catch {
+    return true;
+  }
+  const next = new Set(visited);
+  next.add(realTarget);
+  return shellCommandWords(source).some((command) => isNexusInvocation(command, workingDirectory, root, next, depth + 1));
+}
+
+function shellWrapperContainsNexus(
+  words: string[],
+  index: number,
+  workingDirectory: string | undefined,
+  root: string,
+  visited: Set<string>,
+  depth: number,
+): boolean {
+  const executable = path.basename(words[index] ?? "").toLowerCase();
+  if (!SHELLS.has(executable)) return false;
+  if (depth >= 8) return true;
+  const args = words.slice(index + 1);
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--command") {
+      const source = args[i + 1];
+      return source === undefined || shellCommandWords(source).some((command) => isNexusInvocation(command, workingDirectory, root, visited, depth + 1));
+    }
+    if (arg === "--") return args[i + 1] === undefined || scanShellScript(args[i + 1], root, workingDirectory, visited, depth + 1);
+    if (arg.startsWith("--")) {
+      if (SHELL_FLAGS_WITH_VALUES.has(arg)) i++;
+      else if (!SHELL_LONG_FLAGS.has(arg)) return true;
+      else continue;
+      continue;
+    }
+    if (/^-[^-]+$/.test(arg)) {
+      if (arg.slice(1).includes("c")) {
+        const source = args[i + 1];
+        return source === undefined || shellCommandWords(source).some((command) => isNexusInvocation(command, workingDirectory, root, visited, depth + 1));
+      }
+      if (SHELL_FLAGS_WITH_VALUES.has(arg)) { i++; continue; }
+      const flags = arg.slice(1).split("");
+      const valueFlag = flags.findIndex((flag) => flag === "o" || flag === "O");
+      if (valueFlag >= 0 && flags.slice(0, valueFlag).every((flag) => SHELL_SHORT_FLAGS.has(flag))) { i++; continue; }
+      if (flags.every((flag) => SHELL_SHORT_FLAGS.has(flag))) continue;
+      return true;
+    }
+    return scanShellScript(arg, root, workingDirectory, visited, depth + 1);
+  }
+  // Interactive/stdin or dynamically supplied shell source is outside the static scan boundary.
+  return true;
+}
+
+function isNexusInvocation(
+  words: string[],
+  workingDirectory?: string,
+  root = process.cwd(),
+  visited = new Set<string>(),
+  depth = 0,
+): boolean {
   let index = 0;
   while (index < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index]) || ["if", "then", "elif", "while", "until", "!"].includes(words[index]))) index++;
   while (["env", "command", "exec", "sudo"].includes(words[index])) index++;
   const executable = words[index] ?? "";
   if (/(?:^|\/)nexus(?:\.exe)?$/.test(executable) || /(?:^|\/)cli\/bin\/nexus\.js$/.test(executable)
     || /^\$(?:NEXUS(?:_[A-Z0-9]+)?|\{NEXUS(?:_[A-Z0-9]+)?(?::[^}]*)?\})/.test(executable)) return true;
+  if (/[$`]/.test(executable)) return true;
   if (executable === "pnpm" && ((words[index + 1] === "exec" && words[index + 2] === "nexus")
     || (words[index + 1] === "dlx" && words[index + 2] === "nexus"))) return true;
   if (executable === "yarn" && ((words[index + 1] === "run" && words[index + 2] === "nexus")
@@ -223,8 +311,17 @@ function isNexusInvocation(words: string[], workingDirectory?: string): boolean 
     if (words[packageIndex] === "nexus") return true;
   }
   if (executable === "node" && /(?:^|\/)cli\/(?:src\/index\.ts|bin\/nexus\.js)$/.test(words[index + 1] ?? "")) return true;
-  return executable === "node" && words[index + 1] === "dist/index.js"
-    && (workingDirectory === "cli" || workingDirectory === "./cli");
+  if (executable === "node" && words[index + 1] === "dist/index.js"
+    && (workingDirectory === "cli" || workingDirectory === "./cli")) return true;
+  if (executable === "eval") return true;
+  if (executable === "source" || executable === ".") {
+    return words[index + 1] === undefined || scanShellScript(words[index + 1], root, workingDirectory, visited, depth + 1);
+  }
+  if (path.basename(executable).toLowerCase() === "busybox" && SHELLS.has(path.basename(words[index + 1] ?? "").toLowerCase())) {
+    return shellWrapperContainsNexus(words, index + 1, workingDirectory, root, visited, depth);
+  }
+  return shellWrapperContainsNexus(words, index, workingDirectory, root, visited, depth)
+    || /\.sh$/i.test(executable) && scanShellScript(executable, root, workingDirectory, visited, depth + 1);
 }
 
 function workflowFiles(root: string): string[] {
@@ -259,7 +356,7 @@ function actionFiles(root: string): string[] {
 export function findWorkflowCandidates(root: string): string[] {
   return [...new Set([...workflowFiles(root), ...actionFiles(root)])]
     .filter((file) => extractWorkflowRunCommands(fs.readFileSync(file, "utf8"))
-      .some(({ script, workingDirectory }) => shellCommandWords(script).some((words) => isNexusInvocation(words, workingDirectory))))
+      .some(({ script, workingDirectory }) => shellCommandWords(script).some((words) => isNexusInvocation(words, workingDirectory, root))))
     .map((file) => path.relative(root, file).split(path.sep).join("/"))
     .sort();
 }

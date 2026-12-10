@@ -68,12 +68,31 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   fs.writeFileSync(path.join(workflowDir, "single-quoted-literal.yml"), `jobs:\n  s:\n    steps:\n      - run: echo '$(nexus run --json)'\n`);
   fs.writeFileSync(path.join(workflowDir, "keep-chomp.yml"), `jobs:\n  s:\n    steps:\n      - run: |+\n          nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "strip-chomp.yml"), `jobs:\n  s:\n    steps:\n      - run: |-\n          nexus run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "bash-c.yml"), `jobs:\n  s:\n    steps:\n      - run: bash -c 'nexus run --json'\n`);
+  fs.writeFileSync(path.join(workflowDir, "bash-c-flags.yml"), `jobs:\n  s:\n    steps:\n      - run: bash -euo pipefail -c 'nexus run --json'\n`);
+  fs.writeFileSync(path.join(workflowDir, "dynamic-shell-source.yml"), `jobs:\n  s:\n    steps:\n      - run: bash -c "$COMMAND"\n`);
+  fs.writeFileSync(path.join(workflowDir, "dynamic-eval.yml"), `jobs:\n  s:\n    steps:\n      - run: sh -c 'eval "$COMMAND"'\n`);
+  fs.writeFileSync(path.join(workflowDir, "busybox-shell.yml"), `jobs:\n  s:\n    steps:\n      - run: busybox sh -c 'nexus run --json'\n`);
+  fs.writeFileSync(path.join(workflowDir, "sh-c.yml"), `jobs:\n  s:\n    steps:\n      - run: sh -c 'nexus verify --json'\n`);
+  fs.writeFileSync(path.join(workflowDir, "shell-script.yml"), `jobs:\n  s:\n    steps:\n      - run: bash scripts/verify.sh\n`);
+  fs.writeFileSync(path.join(workflowDir, "sourced-shell-script.yml"), `jobs:\n  s:\n    steps:\n      - run: bash scripts/entry.sh\n`);
+  fs.writeFileSync(path.join(workflowDir, "unknown-shell-script.yml"), `jobs:\n  s:\n    steps:\n      - run: bash scripts/not-in-tree.sh\n`);
+  fs.mkdirSync(path.join(root, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(root, "scripts/verify.sh"), "#!/usr/bin/env bash\nnexus verify --json\n");
+  fs.writeFileSync(path.join(root, "scripts/entry.sh"), "#!/usr/bin/env bash\nsource scripts/verify.sh\n");
+  fs.writeFileSync(path.join(root, "scripts/harmless.sh"), "#!/usr/bin/env bash\necho harmless\n");
+  fs.writeFileSync(path.join(workflowDir, "harmless-shell-script.yml"), `jobs:\n  s:\n    steps:\n      - run: bash scripts/harmless.sh\n`);
 
   const { findWorkflowCandidates } = await scanner();
   assert.deepEqual(findWorkflowCandidates(root), [
     ".github/workflows/assignment-substitution.yml",
     ".github/workflows/backtick-substitution.yml",
+    ".github/workflows/bash-c-flags.yml",
+    ".github/workflows/bash-c.yml",
+    ".github/workflows/busybox-shell.yml",
     ".github/workflows/direct-cli-bin.yml",
+    ".github/workflows/dynamic-eval.yml",
+    ".github/workflows/dynamic-shell-source.yml",
     ".github/workflows/keep-chomp.yml",
     ".github/workflows/multiline.yml",
     ".github/workflows/node-cli-bin.yml",
@@ -89,7 +108,11 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
     ".github/workflows/pnpm-exec.yml",
     ".github/workflows/quoted-substitution.yml",
     ".github/workflows/quoted.yml",
+    ".github/workflows/sh-c.yml",
+    ".github/workflows/shell-script.yml",
+    ".github/workflows/sourced-shell-script.yml",
     ".github/workflows/strip-chomp.yml",
+    ".github/workflows/unknown-shell-script.yml",
     ".github/workflows/variable.yml",
     ".github/workflows/yarn-dlx.yml",
     ".github/workflows/yarn-run.yml",
@@ -147,6 +170,35 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
     { path: "cli/src/module_require.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/static_namespace_alias.ts", symbols: ["ApplicationCore"] },
   ]);
+
+  const contractPathCandidates = findUnlistedNewSourceBypasses([
+    {
+      path: "cli/src/acp_stdio.ts",
+      before: `import { ApplicationCore } from "./core/app.js";\nnew ApplicationCore({});`,
+      after: `import { ApplicationCore, AutonomousAgent } from "./core/app.js";\nnew ApplicationCore({});\nnew ApplicationCore({});\nnew AutonomousAgent();`,
+    },
+  ], [{ classification: "contract", source_paths: ["cli/src/acp_stdio.ts"] }]);
+  assert.deepEqual(contractPathCandidates, [
+    { path: "cli/src/acp_stdio.ts", symbols: ["ApplicationCore", "AutonomousAgent"] },
+  ]);
+  const pathOnlyContractAllowlist = findUnlistedNewSourceBypasses([
+    {
+      path: "cli/src/acp_stdio.ts",
+      before: "",
+      after: `import { ApplicationCore, AutonomousAgent } from "./core/app.js";\nnew ApplicationCore({});\nnew AutonomousAgent();`,
+    },
+  ], ["cli/src/acp_stdio.ts"]);
+  assert.deepEqual(pathOnlyContractAllowlist, [
+    { path: "cli/src/acp_stdio.ts", symbols: ["ApplicationCore", "AutonomousAgent"] },
+  ]);
+  const allowedProtocolDispatch = findUnlistedNewSourceBypasses([
+    {
+      path: "cli/src/acp_stdio.ts",
+      before: "",
+      after: `import { SidecarServer, VerifyService, createAdmittedApplicationCore } from "./core/app.js";\nnew SidecarServer({});\nnew VerifyService({});\ncreateAdmittedApplicationCore({});`,
+    },
+  ], [{ classification: "contract", source_paths: ["cli/src/acp_stdio.ts"] }]);
+  assert.deepEqual(allowedProtocolDispatch, []);
 });
 
 test("an unlisted candidate workflow is rejected, while an explicitly inventoried path passes", async (t) => {
@@ -158,6 +210,20 @@ test("an unlisted candidate workflow is rejected, while an explicitly inventorie
   const { assertWorkflowCandidatesInventoried } = await scanner();
   assert.throws(() => assertWorkflowCandidatesInventoried(root, []), /new-consumer\.yml/);
   assert.doesNotThrow(() => assertWorkflowCandidatesInventoried(root, [".github/workflows/new-consumer.yml"]));
+});
+
+test("a contract source path cannot be exempted by path alone", async () => {
+  const { findUnlistedNewSourceBypasses } = await import("../scripts/sdk_bypass_source_scan.mjs");
+  const candidates = findUnlistedNewSourceBypasses([
+    {
+      path: "cli/src/acp_stdio.ts",
+      before: "",
+      after: `import { ApplicationCore, AutonomousAgent } from "./core/app.js";\nnew ApplicationCore({});\nnew AutonomousAgent();`,
+    },
+  ], ["cli/src/acp_stdio.ts"]);
+  assert.deepEqual(candidates, [
+    { path: "cli/src/acp_stdio.ts", symbols: ["ApplicationCore", "AutonomousAgent"] },
+  ]);
 });
 
 test("repository workflow and action commands match the checked-in candidate list", async () => {
