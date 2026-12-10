@@ -420,8 +420,8 @@ function dotenvAssignment(line: string): { key: string; value: string } | undefi
   return match ? { key: match[1], value: match[2] } : undefined;
 }
 
-function quoteEnd(value: string, quote: string): number {
-  for (let index = 1; index < value.length; index += 1) {
+function quoteEnd(value: string, quote: string, startAt = 1): number {
+  for (let index = startAt; index < value.length; index += 1) {
     if (value[index] === quote && (quote === "'" || value[index - 1] !== "\\")) return index;
   }
   return -1;
@@ -436,7 +436,7 @@ function removeDotenvAssignment(raw: string, envVar: string): { content: string;
   for (const line of lines) {
     if (quote) {
       if (!removing) kept.push(line);
-      const end = quoteEnd(line, quote);
+      const end = quoteEnd(line, quote, 0);
       if (end >= 0) { quote = undefined; removing = false; }
       continue;
     }
@@ -619,10 +619,17 @@ export function deleteApiKey(
   const account = keychainAccountFor(resolved.home, key);
   const keychainResult = deleteKeychainSecret(account, resolved);
   let removedFromConfigEnv = false;
+  let configEnvError: unknown;
   try {
     removedFromConfigEnv = removeConfigEnvSecret(key, resolved.home);
-  } catch {
-    removedFromConfigEnv = false;
+  } catch (error) {
+    configEnvError = error;
+  }
+  const failures: Error[] = [];
+  if (keychainResult.error) failures.push(new Error(`OS keychain deletion failed: ${keychainResult.error}`));
+  if (configEnvError) failures.push(new Error("config.env cleanup failed.", { cause: configEnvError }));
+  if (failures.length > 0) {
+    throw new AggregateError(failures, `API-key deletion was incomplete: ${failures.map((failure) => failure.message).join("; ")}`);
   }
   return {
     removedFromKeychain: keychainResult.deleted,

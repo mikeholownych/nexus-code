@@ -349,6 +349,19 @@ describe("S-4 backend detection and opt-out", () => {
     assert.doesNotMatch(retained, /OPENAI_API_KEY: sk-colon-value/);
   });
 
+  test("removes a multiline key whose closing quote starts at column zero without dropping later settings", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const file = path.join(home, ".config", "nexus", "config.env");
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(file, 'OPENAI_API_KEY="first line\nsecond line\n"\nNEXUS_MODEL=keep-me\n', { mode: 0o600 });
+
+    assert.equal(removeConfigEnvSecret("OPENAI_API_KEY", home), true);
+    const retained = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(retained, /OPENAI_API_KEY|first line|second line/);
+    assert.match(retained, /NEXUS_MODEL=keep-me/);
+  });
+
   test("rejects an oversized macOS interactive key before invoking security", () => {
     const home = makeTempHome();
     CLEANUPS.push(home);
@@ -578,6 +591,27 @@ describe("S-4 API key store with config.env fallback", () => {
     assert.throws(() => writeConfigEnvSecret("bad-name", "sk-new", home), /invalid.*variable/i);
     assert.throws(() => writeConfigEnvSecret("OPENAI_API_KEY", "line1\nline2", home), /single-line/i);
   });
+
+  test("reports keychain deletion failures instead of returning a misleading result", () => {
+    const keychainHome = makeTempHome();
+    CLEANUPS.push(keychainHome);
+    const mac = createFakeMacKeyring();
+    const keychainEnv: KeychainEnvironment = {
+      platform: "darwin", env: {}, home: keychainHome, hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    storeApiKey("OPENAI_API_KEY", "sk-delete-error", keychainEnv);
+    mac.setFailure("delete", { status: 36, stdout: "", stderr: "keychain locked" });
+    assert.throws(() => deleteApiKey("OPENAI_API_KEY", keychainEnv), /OS keychain deletion failed/i);
+  });
+
+  test("reports config.env cleanup failures instead of returning a misleading result", () => {
+    const fileHome = makeTempHome();
+    CLEANUPS.push(fileHome);
+    const fileEnv: KeychainEnvironment = { platform: "linux", env: {}, home: fileHome, hasExecutable: () => false };
+    storeApiKey("ANTHROPIC_API_KEY", "sk-config-cleanup-error", fileEnv);
+    setConfigEnvRemoveFailureForTests(() => { throw new Error("injected config cleanup failure"); });
+    assert.throws(() => deleteApiKey("ANTHROPIC_API_KEY", fileEnv), /config\.env cleanup failed/i);
+  });
 });
 
 describe("S-4 credentials.ts keychain integration & fail-closed behavior", () => {
@@ -787,6 +821,41 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     assert.doesNotThrow(() => saveCredential("openai", { type: "api", key: "sk-reconnected", savedAt: "2026-12-10T00:01:00Z" }));
     const resolved = resolveCredential("openai", "OPENAI_API_KEY");
     assert.equal(resolved?.credential.type === "api" ? resolved.credential.key : undefined, "sk-reconnected");
+  });
+
+  test("local endpoint setup can replace a stale keychain reference only after confirmed absence", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    const mac = createFakeMacKeyring();
+    const active: KeychainEnvironment = {
+      platform: "darwin", env: {}, home, service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    setKeychainEnvironmentForTests(active);
+    const endpoint = "http://127.0.0.1:18765/v1";
+    assert.equal(saveLocalEndpointCredential(endpoint, "sk-stale-endpoint-key"), true);
+    mac.entries.clear(); // The keychain helper now returns confirmed not_found.
+
+    assert.equal(commitLocalEndpointSetup(endpoint, "sk-reconnected-endpoint-key", () => undefined), true);
+    assert.deepEqual(localEndpointCredential(endpoint), { origin: "http://127.0.0.1:18765", key: "sk-reconnected-endpoint-key" });
+    assert.equal(mac.entries.size, 1);
+
+    const beforeUnavailable = fs.readFileSync(credentialsPath(), "utf8");
+    setKeychainEnvironmentForTests({ ...active, env: { NEXUS_DISABLE_KEYCHAIN: "1" } });
+    assert.throws(
+      () => commitLocalEndpointSetup(endpoint, "sk-must-not-replace-unavailable-reference", () => undefined),
+      /could not safely update/i,
+    );
+    assert.equal(fs.readFileSync(credentialsPath(), "utf8"), beforeUnavailable);
+
+    setKeychainEnvironmentForTests(active);
+    mac.setFailure("get", { status: 1, stdout: "", stderr: "keychain locked" });
+    assert.throws(
+      () => commitLocalEndpointSetup(endpoint, "sk-must-not-replace-locked-reference", () => undefined),
+      /could not safely update/i,
+    );
+    assert.equal(fs.readFileSync(credentialsPath(), "utf8"), beforeUnavailable);
   });
 
   test("does not persist a new Nexus credential in plaintext after an operational keychain write error", () => {

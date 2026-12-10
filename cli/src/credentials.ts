@@ -176,9 +176,9 @@ export function commitLocalEndpointSetup(endpoint: string, key: string, commitSe
       if (Object.hasOwn(parsed.providers, id)) {
         const entry = parsed.providers[id];
         if (isKeychainApiReference(entry, id)) {
-          const hydrated = hydrateRecord(entry, id);
-          if (!hydrated || hydrated.credential.type !== "api") {
-            throw new Error("The local endpoint credential could not be read from the keychain.");
+          const secret = getKeychainSecret(entry.account, keychainOptions());
+          if (secret.status === "unavailable" || secret.status === "error") {
+            throw new Error("The local endpoint credential could not be read safely from the keychain.");
           }
         } else {
           if (!entry || typeof entry !== "object" || entry.type !== "api" || typeof entry.key !== "string" || !entry.key || typeof entry.savedAt !== "string") {
