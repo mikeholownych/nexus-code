@@ -290,12 +290,18 @@ pub fn verify_descriptor_confinement<F: AsRawFd>(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn descriptor_matches_path(file: &File, path: &Path) -> io::Result<bool> {
+fn descriptor_matches_path<F: AsRawFd>(file: &F, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
 
-    let opened = file.metadata()?;
+    let mut opened = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `opened` points to writable storage for a libc stat structure.
+    if unsafe { libc::fstat(file.as_raw_fd(), opened.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstat initialized the structure after returning success.
+    let opened = unsafe { opened.assume_init() };
     let named = fs::metadata(path)?;
-    Ok(opened.dev() == named.dev() && opened.ino() == named.ino())
+    Ok(opened.st_dev as u64 == named.dev() && opened.st_ino as u64 == named.ino())
 }
 
 static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
