@@ -82,7 +82,8 @@ test("worktree registry reader contains generated JSON and corrupt text", () => 
       path: fc.string({ minLength: 1, maxLength: 160 }),
       base: fc.string({ minLength: 1, maxLength: 80 }),
       createdAt: fc.string({ minLength: 1, maxLength: 80 }),
-    }), { maxLength: 20 }),
+      vars: fc.dictionary(fc.string({ maxLength: 80 }), fc.string({ maxLength: 256 }), { maxKeys: 10 }),
+    }).map(({ vars, ...entry }) => ({ ...entry, vars: { ...vars } })), { maxLength: 20 }),
   });
   try {
     fc.assert(fc.property(fc.oneof(generatedJsonText, registryText), (input) => {
@@ -96,7 +97,7 @@ test("worktree registry reader contains generated JSON and corrupt text", () => 
       fs.writeFileSync(file, JSON.stringify(registry), { mode: 0o600 });
       const result = readRegistry(commonDir);
       assert.equal(result.warning, undefined);
-      assert.equal(result.registry.worktrees.length, registry.worktrees.length);
+      assert.deepEqual(result.registry.worktrees, registry.worktrees);
     }), { seed: FUZZ_SEED + 5, numRuns: FUZZ_RUNS });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
