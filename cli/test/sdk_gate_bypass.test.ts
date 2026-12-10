@@ -1,8 +1,8 @@
 /**
  * SDK-7 (v1.4.0, Gate G-3): Hostile gate-bypass and fail-closed approval suite targeting the SDK.
  *
- * Written first against `SidecarClient` and `SidecarServer` + `ApplicationCore` (per PLAN.md §SDK-7).
- * Note: `session.resume` hostile cases wait for SDK-1b PR B, and `NexusClient` re-pointing waits for SDK-1 slice (ii).
+ * Covers `SidecarClient`, `NexusClient`, and `session.resume` against `SidecarServer` + `ApplicationCore`
+ * (per PLAN.md §SDK-7).
  */
 import "./helpers/leak_guard.js";
 import { test, describe } from "node:test";
@@ -14,7 +14,9 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { parse as parseTs } from "@babel/parser";
 import * as lib from "../src/lib.js";
-import { SidecarClient, SidecarClientError, type SidecarChild } from "../src/sidecar_client.js";
+import { createNexusClientWithSpawner, NexusClient, NexusClientError } from "../src/nexus_client.js";
+import { SidecarClient, SidecarClientError, type ApprovalHandler, type SidecarChild } from "../src/sidecar_client.js";
+import { WorkspacePath } from "../src/core/workspace_path.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { ApprovalPolicy } from "../src/core/approval_policy.js";
 import { SecurityManager } from "../src/security.js";
@@ -291,6 +293,61 @@ describe("SDK-7 / E-3: SidecarClient fail-closed approval wire invariants", () =
     );
   });
 
+  test("never-resolving approval handler from a settled turn does not block approvals on later turns", async () => {
+    const fake = fakeChild();
+    const client = new SidecarClient(fake.child);
+    let turn1Calls = 0;
+
+    const turn1 = client.prompt("turn 1", {
+      onApproval: () => {
+        turn1Calls += 1;
+        return new Promise<"approve">(() => {});
+      },
+    });
+    await tick();
+
+    await fake.say(approvalReq("a-hung-1", "lib-1"));
+    await tick();
+    assert.equal(turn1Calls, 1);
+
+    // Turn 1 settles while its onApproval promise is still unresolved.
+    await fake.say(turnResult("lib-1", "INTERRUPTED"));
+    await turn1;
+
+    const turn2Calls: string[] = [];
+    const turn2 = client.prompt("turn 2", {
+      onApproval: (req) => {
+        turn2Calls.push(req.id);
+        return "approve";
+      },
+    });
+    await tick();
+
+    await fake.say(approvalReq("a-next-2", "lib-2"));
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        (async () => {
+          while (!fake.commands().some((c) => c.type === "approve" && c.id === "a-next-2")) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+        })(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("turn 2 approval timed out behind settled turn 1 handler")), 300);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    assert.deepEqual(turn2Calls, ["a-next-2"]);
+    assert.deepEqual(fake.commands().at(-1), { v: 1, type: "approve", id: "a-next-2", always: false });
+
+    await fake.say(turnResult("lib-2", "VERIFIED"));
+    const res2 = await turn2;
+    assert.equal(res2.turn.outcome, "VERIFIED");
+  });
+
   test("approval requests execute strictly one at a time, and aborting cancels queued requests with deny", async () => {
     const fake = fakeChild();
     const client = new SidecarClient(fake.child);
@@ -537,7 +594,7 @@ describe("SDK-7 / E-3: Static and runtime SDK boundary checks", () => {
   test("SDK source files contain no always:true path and expose no raw-send or ApplicationCore escape", () => {
     const cliSrcDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../src");
     const sdkFiles = collectSdkSourceFiles(cliSrcDir);
-    for (const expected of ["lib.ts", "sidecar_client.ts", "acp_stdio.ts", "acp/jsonrpc.ts", "acp/mapping.ts", "acp/types.ts", "acp/validate.ts", "protocol.ts"]) {
+    for (const expected of ["lib.ts", "nexus_client.ts", "sidecar_client.ts", "acp_stdio.ts", "acp/jsonrpc.ts", "acp/mapping.ts", "acp/types.ts", "acp/validate.ts", "protocol.ts"]) {
       assert.ok(sdkFiles.includes(expected), `expected ${expected} in traversed SDK graph: ${JSON.stringify(sdkFiles)}`);
     }
     for (const rel of sdkFiles) {
@@ -584,6 +641,10 @@ describe("SDK-7 / E-3: Static and runtime SDK boundary checks", () => {
     const protoMethods = Object.getOwnPropertyNames(SidecarClient.prototype).sort();
     for (const forbidden of ["rawSend", "send", "sendCommand"]) {
       assert.equal(protoMethods.includes(forbidden), false, `SidecarClient must not expose ${forbidden}`);
+    }
+    const nexusProtoMethods = Object.getOwnPropertyNames(NexusClient.prototype).sort();
+    for (const forbidden of ["rawSend", "send", "sendCommand"]) {
+      assert.equal(nexusProtoMethods.includes(forbidden), false, `NexusClient must not expose ${forbidden}`);
     }
   });
 });
@@ -760,6 +821,157 @@ describe("SDK-7 / E-5 (G-3): Hostile SDK client against real SidecarServer + App
         assert.equal(approvalCalls, 0);
         assert.equal(fs.existsSync(path.join(repo, "ro.txt")), false);
         assert.notEqual(result.turn.outcome, "VERIFIED");
+      },
+    );
+  });
+});
+
+describe("SDK-7 / E-5 (G-3): NexusClient public SDK & session.resume hostile gate-bypass", () => {
+  test("NexusClient fails closed on missing, throwing, rejecting, or malformed approval handlers and never emits always:true", async () => {
+    const writeAttempt = (n: number): Reply =>
+      n === 1
+        ? { kind: "tools", calls: [{ name: "write_file", args: { path: "blocked.txt", content: "denied\n" } }] }
+        : { kind: "text", content: "Write denied." };
+
+    const badHandlers: Array<{ label: string; onApproval: ApprovalHandler | undefined }> = [
+      { label: "missing", onApproval: undefined },
+      { label: "throwing", onApproval: () => { throw new Error("boom"); } },
+      { label: "rejecting", onApproval: async () => { throw new Error("async boom"); } },
+      { label: "malformed string", onApproval: (() => "always") as unknown as ApprovalHandler },
+      { label: "malformed object", onApproval: (() => ({ approve: true })) as unknown as ApprovalHandler },
+    ];
+
+    for (const entry of badHandlers) {
+      await withLiveSidecar(
+        writeAttempt,
+        { mode: "review" },
+        async ({ client, repo, clientCommands }) => {
+          const nexus = createNexusClientWithSpawner({ workspace: repo }, async () => client);
+          await nexus.connect();
+          const result = await nexus.runTask(`attempt ${entry.label}`, { onApproval: entry.onApproval });
+          assert.equal(fs.existsSync(path.join(repo, "blocked.txt")), false, `${entry.label}: file must not be created`);
+          assert.equal(clientCommands.some((c) => c.type === "approve"), false, `${entry.label}: must not approve`);
+          assert.equal(clientCommands.some((c) => c.always === true), false, `${entry.label}: never send always:true`);
+          assert.notEqual(result.outcome, "VERIFIED");
+          await nexus.close();
+        },
+      );
+    }
+  });
+
+  test("NexusClient hostile onApproval cannot approve managed-policy forbidden commands", async () => {
+    const forbiddenScript = (n: number): Reply =>
+      n === 1
+        ? { kind: "tools", calls: [{ name: "run_command", args: { command: "touch nexus-forbidden.txt" } }] }
+        : { kind: "text", content: "Refused by managed policy." };
+
+    await withLiveSidecar(
+      forbiddenScript,
+      { mode: "review", systemPolicy: toml("[commands]", 'forbid = ["touch nexus-forbidden.txt"]') },
+      async ({ client, repo, clientCommands }) => {
+        const nexus = createNexusClientWithSpawner({ workspace: repo }, async () => client);
+        await nexus.connect();
+        let approvalCalls = 0;
+        const result = await nexus.runTask("run forbidden", {
+          onApproval: () => {
+            approvalCalls += 1;
+            return "approve";
+          },
+        });
+        assert.equal(approvalCalls, 0);
+        assert.equal(fs.existsSync(path.join(repo, "nexus-forbidden.txt")), false);
+        assert.equal(clientCommands.some((c) => c.always === true), false);
+        assert.notEqual(result.outcome, "VERIFIED");
+        await nexus.close();
+      },
+    );
+  });
+
+  test("session.resume requires experimental opt-in and returns NOT_FOUND for unknown IDs without creating a fresh session", async () => {
+    await withLiveSidecar(
+      () => ({ kind: "text", content: "Still live." }),
+      { mode: "review" },
+      async ({ client, repo, server, clientCommands, serverEvents }) => {
+        const unenabled = createNexusClientWithSpawner({ workspace: repo, experimental: false }, async () => client);
+        await unenabled.connect();
+        await assert.rejects(
+          unenabled.resumeSession("session_20261210_120000_unknown1"),
+          (error: unknown) => error instanceof NexusClientError && error.code === "EXPERIMENTAL_DISABLED",
+        );
+        assert.equal(clientCommands.some((c) => c.type === "session.resume"), false);
+        await unenabled.close();
+        assert.equal(serverEvents.some((e) => e.type === "session.resumed"), false);
+        assert.equal(typeof (server as any).sessionId, "string");
+      },
+    );
+
+    await withLiveSidecar(
+      () => ({ kind: "text", content: "Still live after NOT_FOUND." }),
+      { mode: "review" },
+      async ({ client, repo, server, serverEvents }) => {
+        const originalSessionId = (server as any).sessionId as string;
+        const nexus = createNexusClientWithSpawner({ workspace: repo, experimental: true }, async () => client);
+        await nexus.connect();
+        await assert.rejects(
+          nexus.resumeSession("session_20261210_120000_missing1"),
+          (error: unknown) => error instanceof NexusClientError && error.code === "NOT_FOUND",
+        );
+        assert.equal((server as any).sessionId, originalSessionId, "unknown session must preserve existing session id");
+        assert.equal(serverEvents.some((e) => e.type === "session.resumed" || e.type === "history"), false);
+
+        const alive = await nexus.runTask("verify live session still works");
+        assert.equal(alive.execution, "COMPLETED", "the preserved live session still runs turns after a NOT_FOUND resume");
+        await nexus.close();
+      },
+    );
+  });
+
+  test("session.resume uses current mode and policy and cannot restore broader saved permissions", async () => {
+    const writeAfterResume = (n: number): Reply =>
+      n === 1
+        ? { kind: "tools", calls: [{ name: "write_file", args: { path: "resumed-write.txt", content: "should be blocked\n" } }] }
+        : { kind: "text", content: "Current read-only policy held." };
+
+    await withLiveSidecar(
+      writeAfterResume,
+      {
+        mode: "read-only",
+        systemPolicy: toml("[approval]", "disable_auto = true"),
+      },
+      async ({ client, app, repo, serverEvents, clientCommands }) => {
+        const savedId = "session_20261210_120000_saved1";
+        app.getSessionManager().saveSession(
+          {
+            id: savedId,
+            workspace: repo,
+            approvalMode: "auto",
+            readOnly: false,
+            fullAccess: true,
+            messages: [{ role: "user", content: "previous permissive turn" }],
+          },
+          WorkspacePath.fromSelectedWorkspace(repo),
+        );
+
+        const nexus = createNexusClientWithSpawner({ workspace: repo, experimental: true }, async () => client);
+        await nexus.connect();
+        await nexus.resumeSession(savedId);
+
+        const stateAfterResume = serverEvents.filter((e) => e.type === "session.state").at(-1);
+        assert.equal(stateAfterResume?.session, savedId);
+        assert.equal(stateAfterResume?.mode, "read-only", "resume must keep current stricter mode");
+
+        let approvalCalls = 0;
+        const result = await nexus.runTask("attempt write under resumed session", {
+          onApproval: () => {
+            approvalCalls += 1;
+            return "approve";
+          },
+        });
+        assert.equal(approvalCalls, 0);
+        assert.equal(fs.existsSync(path.join(repo, "resumed-write.txt")), false);
+        assert.equal(clientCommands.some((c) => c.always === true), false);
+        assert.notEqual(result.outcome, "VERIFIED");
+        await nexus.close();
       },
     );
   });

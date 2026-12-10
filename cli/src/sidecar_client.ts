@@ -113,8 +113,9 @@ export class SidecarClient {
     onApproval?: ApprovalHandler;
     signal?: AbortSignal;
     pendingApproval?: { id: string; settled: boolean };
+    approvalTail: Promise<void>;
+    turnEnd: AbortController;
   };
-  private approvalTail: Promise<void> = Promise.resolve();
   private helloEvent?: EventOf<"hello">;
   private exited?: SidecarExit;
   private inputFailure?: SidecarClientError;
@@ -189,7 +190,13 @@ export class SidecarClient {
     if (this.activePrompt) throw new SidecarClientError("BUSY", "a prompt is already running on this client");
     if (options.signal?.aborted) throw new SidecarClientError("ABORTED", "the prompt was aborted before it was sent");
     const id = this.nextId();
-    const active: NonNullable<SidecarClient["activePrompt"]> = { id, onApproval: options.onApproval, signal: options.signal };
+    const active: NonNullable<SidecarClient["activePrompt"]> = {
+      id,
+      onApproval: options.onApproval,
+      signal: options.signal,
+      approvalTail: Promise.resolve(),
+      turnEnd: new AbortController(),
+    };
     this.activePrompt = active;
     const onAbort = (): void => {
       if (active.pendingApproval && !active.pendingApproval.settled) {
@@ -203,6 +210,11 @@ export class SidecarClient {
       return await this.request({ type: "prompt.submit", id, text }, id, "turn.result");
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
+      active.turnEnd.abort();
+      if (active.pendingApproval && !active.pendingApproval.settled) {
+        active.pendingApproval.settled = true;
+        if (!this.exited && !this.shutdownPromise) this.write({ type: "deny", id: active.pendingApproval.id });
+      }
       this.activePrompt = undefined;
     }
   }
@@ -320,10 +332,10 @@ export class SidecarClient {
     if (event.type === "hello") this.helloEvent ??= event;
     else if (event.type === "approval.request") {
       const prompt = this.activePrompt;
-      if (!prompt || event.turn_id !== prompt.id || prompt.signal?.aborted || this.exited || this.shutdownPromise) {
+      if (!prompt || event.turn_id !== prompt.id || prompt.turnEnd.signal.aborted || prompt.signal?.aborted || this.exited || this.shutdownPromise) {
         this.write({ type: "deny", id: event.id });
       } else {
-        this.approvalTail = this.approvalTail.then(
+        prompt.approvalTail = prompt.approvalTail.then(
           () => this.answerApproval(event, prompt),
           () => this.answerApproval(event, prompt),
         );
@@ -354,7 +366,7 @@ export class SidecarClient {
     request: ApprovalRequest,
     prompt?: NonNullable<SidecarClient["activePrompt"]>,
   ): Promise<void> {
-    if (!prompt || this.activePrompt !== prompt || prompt.signal?.aborted || this.exited || this.shutdownPromise) {
+    if (!prompt || this.activePrompt !== prompt || prompt.turnEnd.signal.aborted || prompt.signal?.aborted || this.exited || this.shutdownPromise) {
       this.write({ type: "deny", id: request.id });
       return;
     }
@@ -366,29 +378,30 @@ export class SidecarClient {
     const pending = { id: request.id, settled: false };
     prompt.pendingApproval = pending;
     let onAbort: (() => void) | undefined;
+    let onTurnEnd: (() => void) | undefined;
     let decision: unknown = "deny";
     try {
       const handlerPromise = Promise.resolve().then(() => handler(request));
-      if (prompt.signal) {
-        const signal = prompt.signal;
-        decision = await new Promise<unknown>((resolve) => {
-          onAbort = () => resolve("deny");
-          signal.addEventListener("abort", onAbort, { once: true });
-          handlerPromise.then(resolve, () => resolve("deny"));
-        });
-      } else {
-        decision = await handlerPromise;
-      }
+      decision = await new Promise<unknown>((resolve) => {
+        const settleDeny = () => resolve("deny");
+        onAbort = settleDeny;
+        onTurnEnd = settleDeny;
+        prompt.signal?.addEventListener("abort", onAbort, { once: true });
+        prompt.turnEnd.signal.addEventListener("abort", onTurnEnd, { once: true });
+        handlerPromise.then(resolve, settleDeny);
+      });
     } catch {
       decision = "deny";
     } finally {
       if (onAbort) prompt.signal?.removeEventListener("abort", onAbort);
+      if (onTurnEnd) prompt.turnEnd.signal.removeEventListener("abort", onTurnEnd);
       if (prompt.pendingApproval === pending) prompt.pendingApproval = undefined;
     }
     if (pending.settled) return;
     pending.settled = true;
     if (
       this.activePrompt === prompt &&
+      !prompt.turnEnd.signal.aborted &&
       !prompt.signal?.aborted &&
       !this.exited &&
       !this.shutdownPromise &&
