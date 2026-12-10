@@ -604,6 +604,21 @@ describe("S-4 API key store with config.env fallback", () => {
     assert.throws(() => deleteApiKey("OPENAI_API_KEY", keychainEnv), /OS keychain deletion failed/i);
   });
 
+  test("reports an unavailable keychain when no config.env fallback can confirm deletion", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const keychainEnv: KeychainEnvironment = {
+      platform: "darwin", env: {}, home, hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    storeApiKey("OPENAI_API_KEY", "sk-keychain-now-unavailable", keychainEnv);
+    const unavailable = { ...keychainEnv, env: { NEXUS_DISABLE_KEYCHAIN: "1" } };
+
+    assert.throws(() => deleteApiKey("OPENAI_API_KEY", unavailable), /OS keychain.*unavailable/i);
+    assert.equal(mac.entries.size, 1, "the inaccessible keychain item is not claimed to be deleted");
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined);
+  });
+
   test("reports config.env cleanup failures instead of returning a misleading result", () => {
     const fileHome = makeTempHome();
     CLEANUPS.push(fileHome);
