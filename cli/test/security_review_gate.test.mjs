@@ -82,6 +82,22 @@ test("does not accept a successful check run whose output says review skipped", 
   assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
+test("does not accept a rate-limited CodeRabbit check as review evidence", () => {
+  const result = evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"],
+    headSha,
+    checkRuns: [{ ...coderabbit, output: { title: "Review rate limited" } }],
+    statuses: [{
+      context: "CodeRabbit",
+      state: "success",
+      description: "Review rate limited",
+      avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+    }],
+  });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
 test("does not accept a CodeRabbit review from an earlier head", () => {
   const stale = { ...coderabbit, head_sha: "f".repeat(40) };
   const result = evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [stale] });
