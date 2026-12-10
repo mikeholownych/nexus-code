@@ -121,19 +121,25 @@ function matchFunctionOwners(baseOwners, headOwners) {
   return { baseKeys, headKeys };
 }
 
-// Node-kind ancestry distinguishes TS contexts. The nearest function's identifier-free
+// Node-kind ancestry and parameter position distinguish TS contexts. The nearest function's
 // identity distinguishes separate functions, including same-shaped functions, while unique
 // identifier-only renames retain their baseline match.
 function contextSignature(node, functionKeys) {
   const kinds = [];
   let functionOwner = null;
+  let parameterIndex = -1;
   let namedOwner = null;
+  let pathChild = null;
   for (let current = node; current; current = current.parent) {
     kinds.push(current.type);
-    if (!functionOwner && FUNCTION_NODE_TYPES.has(current.type)) functionOwner = current;
+    if (!functionOwner && FUNCTION_NODE_TYPES.has(current.type)) {
+      functionOwner = current;
+      if (Array.isArray(current.params)) parameterIndex = current.params.indexOf(pathChild);
+    }
     if (!namedOwner && NAMED_OWNER_TYPES.has(current.type)) namedOwner = current;
+    pathChild = current;
   }
-  if (functionOwner) return `${kinds.join("/")}@${functionKeys.get(functionOwner)}`;
+  if (functionOwner) return `${kinds.join("/")}@${functionKeys.get(functionOwner)}:param${parameterIndex}`;
   const ownerName = namedOwner?.id?.name ?? namedOwner?.id?.value ?? (namedOwner?.id?.type === "Identifier" ? namedOwner.id.name : "");
   return `${kinds.join("/")}@${namedOwner?.type ?? ""}:${ownerName}`;
 }

@@ -111,10 +111,16 @@ test("the CI shard legs and the gates job together run what `npm --prefix cli te
     "- run: node scripts/check_requirements.mjs --enforce",
     "- run: node scripts/check_invariants.mjs",
     'node scripts/check_deprecated_lock.mjs "$lockfile"',
-    'node cli/scripts/check_no_new_any.mjs --base "${NEXUS_CHANGED_BASE:-HEAD}"',
+    'node cli/scripts/check_no_new_any.mjs --base "$NEXUS_CHANGED_BASE"',
     "make lint",
     "- run: cargo test --locked --manifest-path core/Cargo.toml",
   ]) assert.ok(gates.includes(gate), `the gates job still runs: ${gate}`);
+  for (const [jobName, job] of [["test-gates", gates], ["diff coverage", jobSection(ci, "diff-coverage")]] as const) {
+    assert.match(job, /if \[ -z "\$base" \]; then[\s\S]*exit 1/m, `${jobName} fails closed when its changed-file base is unavailable`);
+    assert.doesNotMatch(job, /base="\$\(git rev-parse --verify HEAD\^\{commit\}\)"/, `${jobName} does not substitute HEAD when the event has no base`);
+    assert.match(job, /'HEAD\^2\^\{commit\}'/, `${jobName} quotes the merge-parent revision expression`);
+    assert.match(job, /'HEAD\^1\^\{commit\}'/, `${jobName} quotes the base-parent revision expression`);
+  }
   assert.ok(shard.includes("- run: cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core --bin nexus-tui"), "every leg builds the release core the suite drives");
 });
 
@@ -176,7 +182,8 @@ test("the required test-matrix checks fail unless every gate and every shard leg
   const coverage = jobSection(ci, "diff-coverage");
   assert.match(coverage, /^ {4}name: diff coverage$/m, "changed-line coverage is a named required job");
   assert.match(coverage, /diff_coverage\.mjs --lcov cli\/coverage\/unit-lcov\.info --base "\$NEXUS_CHANGED_BASE" --min 6\.37/);
-  assert.match(coverage, /if \[ -z "\$base" \]; then\n\s+base="\$\(git rev-parse --verify HEAD\^\{commit\}\)"/m, "manual runs resolve a valid no-change base");
+  assert.match(coverage, /Cannot resolve changed-file base for event \$GITHUB_EVENT_NAME/);
+  assert.doesNotMatch(coverage, /base="\$\(git rev-parse --verify HEAD/ , "manual runs cannot substitute HEAD for a missing event base");
   assert.match(ci, /^ {2}linux-x86_64:$/m, "the packaging check keeps its name");
 });
 

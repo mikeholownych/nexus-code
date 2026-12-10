@@ -98,12 +98,13 @@ jobs:
             base="$(git rev-parse --verify 'HEAD^1^{commit}')"
           fi
           if [ -z "$base" ]; then
-            base="$(git rev-parse --verify HEAD^{commit})"
+            echo "::error::Cannot resolve changed-file base for event $GITHUB_EVENT_NAME; refusing to pass changed-file gates without a base."
+            exit 1
           fi
-          echo "changed-file base: ${base:-<none>}"
+          echo "changed-file base: $base"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
       - name: Reject new explicit TypeScript any
-        run: node cli/scripts/check_no_new_any.mjs --base "${NEXUS_CHANGED_BASE:-HEAD}"
+        run: node cli/scripts/check_no_new_any.mjs --base "$NEXUS_CHANGED_BASE"
       - name: Static gates (typecheck, clippy, changed-file rustfmt)
         run: NEXUS_FMT_BASE="$NEXUS_CHANGED_BASE" make lint
       - run: cargo test --locked --manifest-path core/Cargo.toml
@@ -389,9 +390,10 @@ jobs:
             base="$(git rev-parse --verify 'HEAD^1^{commit}')"
           fi
           if [ -z "$base" ]; then
-            base="$(git rev-parse --verify HEAD^{commit})"
+            echo "::error::Cannot resolve changed-file base for event $GITHUB_EVENT_NAME; refusing to pass changed-file gates without a base."
+            exit 1
           fi
-          echo "changed-file base: ${base:-<none>}"
+          echo "changed-file base: $base"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
       - name: Diff coverage report
         run: node cli/scripts/diff_coverage.mjs --lcov cli/coverage/unit-lcov.info --base "$NEXUS_CHANGED_BASE" --min 6.37 --json diff-coverage.json
