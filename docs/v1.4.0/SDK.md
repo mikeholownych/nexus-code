@@ -434,7 +434,7 @@ Mike (2026-12-08): *"being very specific about what's included in the v1.4.0 vs 
 
 #### 11.1.1 Release assignment — one table
 
-Columns: **Release** is the provisional placement. **Decided by** names the open question that could move it. **Depends on** is copied from the work-unit table (units) or is the unit that delivers it (requirements, rows).
+Columns: **Release** is the provisional placement. **Decided by** names the open question that could move it; a dash means no open question remains. **Depends on** is copied from the work-unit table (units) or is the unit that delivers it (requirements, rows). `S-1` is not a dependency id: rows 60, 61 and 65 depend on row 59.
 
 | # | Item | Kind | Release (provisional) | Decided by | Depends on |
 |---|------|------|-----------------------|------------|------------|
@@ -481,28 +481,28 @@ Columns: **Release** is the provisional placement. **Decided by** names the open
 | 41 | NF-10 supported-platform list | Requirement | **later** | D-SDK-2 | — |
 | 42 | NF-11 parity: structural + test + bypass list + SDK-first check | Requirement | **v1.4.0** | Q19 (scenario set) | SDK-9, SDK-11 |
 | 43 | Migration row 1: Rust TUI | Internal consumer | **v1.4.0** (already uses the protocol; add to parity test, no migration) | — | SDK-9 |
-| 44 | Migration row 2: Node REPL / `nexus run` | Internal consumer | **v1.4.x** | Q24, Q25 | SDK-11 (list) |
-| 45 | Migration row 3: ACP server `nexus acp` (in-process `SidecarServer`) | Internal consumer | **v1.4.x** | Q24, Q25 | SDK-11 (list) |
+| 44 | Migration row 2: Node REPL / `nexus run` | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
+| 45 | Migration row 3: ACP server `nexus acp` (in-process `SidecarServer`) | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
 | 46 | Migration row 4: GitHub Action, run | Internal consumer | **v1.4.x** | Q26 | SDK-11 (list) |
 | 47 | Migration row 5: GitHub Action, verify | Internal consumer | **v1.4.x** | Q26, Q9 | SDK-11 (list) |
 | 48 | Migration row 6: `stream-json` | Internal consumer | **v1.4.x** | Q27 | SDK-11 (list) |
-| 49 | Migration row 7: batch and team | Internal consumer | **v1.4.x** | Q24, Q25 | SDK-11 (list) |
-| 50 | Migration row 8: background runner / jobs | Internal consumer | **v1.4.x** | Q24, Q25 | SDK-11 (list) |
-| 51 | Migration row 9: schedules and triggers | Internal consumer | **v1.4.x** (follows row 8) | Q24 | row 8 |
+| 49 | Migration row 7: batch and team | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
+| 50 | Migration row 8: background runner / jobs | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
+| 51 | Migration row 9: schedules and triggers | Internal consumer | **v1.4.x** (follows row 8) | — | row 8 |
 | 52 | Migration row 10: MCP `serve-mcp` (`nexus_verify`) | Internal consumer | **v1.4.x** | Q9 | SDK-11 (list) |
 | 53 | Migration row 11: unix-socket attach | Internal consumer | **v1.4.0** (already uses the protocol; add to parity test, no migration) | — | SDK-9 |
 | 54 | Migration row 12: embedding example | Internal consumer | **v1.4.0** (already uses the library entry point; keep as reference) | — | SDK-3 |
-| 55 | Migration row 13: audit export | Internal consumer | **v1.4.x** | Q16 | SDK-11 (list) |
+| 55 | Migration row 13: audit export | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
 | 56 | Promoting macOS to supported, and adding new platforms | Deferred work | **later** | D-SDK-2 | — |
 | 57 | SDK-1b protocol additions: `session.resume`, `session.resumed`, `turn.result.receipt_id`, `turn.result.usage` | Work unit | **v1.4.0** | — | PF-1 (done) |
 | 58 | SDK-12 session listing and forking (`session.list`, `session.fork`) | Work unit | **v1.4.x** | — | SDK-1b, SDK-1 |
 | 59 | Secure sandbox defaults: Linux bwrap, macOS Seatbelt, explicit opt-out when unavailable | Security control | **v1.4.0** | — | — |
-| 60 | Proxy-enforced registry host allowlist in the sandbox, with operator-configurable additions | Security control | **v1.4.0** | — | S-1 |
-| 61 | Baseline seccomp deny filter under bwrap | Security control | **v1.4.0** | — | S-1 |
+| 60 | Proxy-enforced registry host allowlist in the sandbox, with operator-configurable additions | Security control | **v1.4.0** | — | row 59 |
+| 61 | Baseline seccomp deny filter under bwrap | Security control | **v1.4.0** | — | row 59 |
 | 62 | OS keychain-backed API keys, with config.env fallback | Security control | **v1.4.0** | — | — |
 | 63 | Rust cargo-fuzz targets and TypeScript fast-check parser properties | Quality control | **v1.4.0** | — | — |
 | 64 | Block new TypeScript `any` and enforce measured changed-line coverage floor | Quality control | **v1.4.0** | — | — |
-| 65 | macOS CI cargo test and unit tier | Quality control | **v1.4.0** | — | S-1 |
+| 65 | macOS CI cargo test and unit tier | Quality control | **v1.4.0** | — | row 59 |
 | 66 | Supported-version and advisory process update in `SECURITY.md`; private reporting enabled | Security documentation | **v1.4.0** | — | — |
 | 67 | Second-review gate for security-sensitive paths, satisfied by manually triggered CodeRabbit review | Release control | **v1.4.0** | — | — |
 
@@ -528,6 +528,7 @@ Rule: nothing placed in v1.4.0 may depend on an item placed in v1.4.x or later.
 | NF-11, rows 1 and 11 | SDK-9 (, SDK-11) | v1.4.0 | OK |
 | Rows 2–10, 13 (v1.4.x) | SDK-11 list | v1.4.0 | OK (a later item may depend on an earlier one) |
 | SDK-1a, SDK-10 (v1.4.x) | PF-1, SDK-3 | earlier / v1.4.0 | OK |
+| Rows 60, 61, 65 | row 59 | v1.4.0 | OK |
 
 **Result: no dependency conflicts found** between releases. Two things to note, not conflicts:
 1. **SDK-2 depends on SDK-1** in the table, but the ledger and schema work is about the protocol. If SDK-1 slips, SDK-2 need not. Consider changing SDK-2's dependency to PF-1/PF-4 (both done). Not changed here.
@@ -590,7 +591,7 @@ A v1.4.x release may contain:
 
 **Decision reconciliation (2026-12-09, against `docs/v1.4.0/PLAN.md`):**
 
-- Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q6 (including Q4's process-option surface and Q6's API-ledger identity), Q8–Q10, Q13–Q14, Q17–Q24, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
+- Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q6 (including Q4's process-option surface and Q6's API-ledger identity), Q8–Q11, Q13–Q14, Q16–Q25, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
 - Open by plan: Q7 (D13 package/licence/publish decision), Q12 (event-trigger wording/target), Q15 (deprecation/rollback), Q26 (GitHub Actions contract and `-y`), Q27 (`stream-json` contract), plus Q9(a–c).
 - **R-5 reconciliation:** the plan's header labels Q4, Q6, Q11, Q16 and Q25 closed. Q6's API-ledger identity is one constant, version 2; the recorded owner decisions now resolve Q4 (complete process-option surface), Q11 (ACP verification update), Q16 (experimental chain-verification call) and Q25 (in-process `SidecarServer` dispatch is allowed). Q18 is resolved only for v1.4.0 scope by the plan's explicit non-goal; no decision is made about later releases. The NF-9 compatibility mapping and Q15 deprecation details remain open as stated by the plan.
 - Remaining gates: the NF-9 mapping depends on Q6 policy details. Q11, Q16 and Q25 no longer block their corresponding SDK slices. These decisions do not promote any v1.4.x surface into v1.4.0.
@@ -791,7 +792,7 @@ Read-only inventory of `main` of `github.com/mikeholownych/nexus-code` (Dec 8, 2
 | # | Component (repo path) | How it talks to the core today | Bypasses contract? | Target (via SDK/contract) | Effort | Order |
 |---|-----------------------|-------------------------------|--------------------|---------------------------|--------|-------|
 | 1 | Rust TUI (`core/src/bin/nexus_tui/sidecar.rs`, `protocol.rs`) | Spawns the sidecar; speaks sidecar protocol (Rust client) | No: uses the contract (not the TS SDK) | Keep; the Rust client is a client of the SDK protocol [DEC] | ? | ? |
-| 2 | Node REPL / `nexus run` (`cli/src/repl.ts`, `cli/src/index.ts`) | Imports `createAdmittedApplicationCore` in-process | **Yes** | Same behaviour through the contract (protocol), or a documented exception (Q25) | ? | ? |
+| 2 | Node REPL / `nexus run` (`cli/src/repl.ts`, `cli/src/index.ts`) | Imports `createAdmittedApplicationCore` in-process | **Yes** | Same behaviour through the contract (protocol). Direct core access remains a bypass (Q25) | ? | ? |
 | 3 | ACP server `nexus acp` (`cli/src/acp_stdio.ts`) | Creates `SidecarServer` with `new ApplicationCore(config)` in-process; translates ACP to sidecar events | **No** when all core operations pass through `SidecarServer` protocol dispatch (Q25) | Keep protocol dispatch; direct core/agent calls remain prohibited bypasses | ? | ? |
 | 4 | GitHub Action, run (`action/action.yml`) | Runs `nexus run -y -w … --json` and reads the JSON result and exit code. **Also:** `-y/--yes` is "Run non-interactively without approval prompts (forces auto mode)" (`cli/src/index.ts`), so this action runs with approvals forced to auto.| **Yes**: CLI JSON output, not the SDK | Use the SDK (Q26: Node-based action vs shell calling `nexus`) | ? | ? |
 | 5 | GitHub Action, verify (`action/verify/action.yml`) | Runs `nexus verify --worktree=… --base=… --head=… --json --receipt=…` | **Yes**: CLI JSON output | Verification through the SDK/contract (for example the same query as the gate-status requirement F-16, or `_nexus/verify`) | ? | ? |
