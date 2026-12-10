@@ -142,6 +142,8 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
     const quoteWasOpenAtLineStart = quote !== null;
     const anchoredSequenceKey = line.match(/^\s*-\s+&[A-Za-z0-9_-]+\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
     if (anchoredSequenceKey && decodeYamlScalar(anchoredSequenceKey[1]) === "run") return true;
+    const taggedSequenceKey = line.match(/^\s*-\s+(?:!![^\s]+|!<[^>]+>|![^\s]+)\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
+    if (taggedSequenceKey && decodeYamlScalar(taggedSequenceKey[1]) === "run") return true;
     if (!quoteWasOpenAtLineStart) {
       if (pendingFlowRunKey && /^\s*:/.test(line)) return true;
       const trailingQuotedKey = [...line.matchAll(/("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*$/g)].at(-1)?.[1];
