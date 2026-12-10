@@ -17,6 +17,7 @@ import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
 import { sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
+import { supportsReadOnlySandboxEngine } from "../src/tools.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
 import { clampSandbox, clampSandboxNetwork, mergePolicies, type EffectivePolicy } from "../src/core/managed_policy.js";
 import {
@@ -145,6 +146,22 @@ test("Seatbelt read-only host mode grants no filesystem writes", () => {
   assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath "\/private\/tmp"\)/);
   assert.doesNotMatch(argv[2], /\(allow network\*/);
   assert.match(argv[2], /\(deny file-write\*\)/);
+});
+
+test("Seatbelt read-only host mode allows reads only from the workspace and system runtime", () => {
+  const argv = seatbeltCommand("cat README.md", "/tmp/workspace with space", { readOnlyHost: true });
+  const profile = argv[2];
+  assert.deepEqual(argv.slice(4), ["-c", "cd '/tmp/workspace with space' && cat README.md"]);
+  assert.doesNotMatch(profile, /\(allow file-read\*\)/);
+  const allowedReadRoots = [...profile.matchAll(/\(allow file-read\* \(subpath "([^"]+)"\)\)/g)].map((match) => match[1]);
+  assert.deepEqual(allowedReadRoots, ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/tmp/workspace with space"]);
+  assert.equal(allowedReadRoots.includes(process.env.HOME || os.homedir()), false);
+});
+
+test("read-only command dispatch accepts Seatbelt as an enforcing engine", () => {
+  assert.equal(supportsReadOnlySandboxEngine("bwrap"), true);
+  assert.equal(supportsReadOnlySandboxEngine("seatbelt"), true);
+  assert.equal(supportsReadOnlySandboxEngine("none"), false);
 });
 
 test("session startup refuses a missing enforcing engine unless none was explicit", () => {

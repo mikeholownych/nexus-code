@@ -382,9 +382,18 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
     "(deny default)",
     "(allow process*)",
     "(allow sysctl-read)",
-    "(allow file-read*)",
     "(deny file-write*)",
   ];
+  if (options.readOnlyHost) {
+    // Keep the read-only shell inside the admitted workspace plus the OS runtime needed to start commands.
+    // The default-deny profile must not expose arbitrary host files or the operator's home directory.
+    for (const runtimePath of ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev"]) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(runtimePath)}))`);
+    }
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(absWorkspace)}))`);
+  } else {
+    allow.push("(allow file-read*)");
+  }
   if (!options.readOnlyHost) {
     allow.push(
       `(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`,
@@ -398,7 +407,8 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, secret))}))`);
   }
   if (!options.readOnlyHost && (options.network === true || (options.network !== false && sandboxNetworkEnabled()))) allow.push("(allow network*)");
-  return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), options.shell || "/bin/sh", "-c", cmd];
+  const script = options.readOnlyHost ? `cd ${quoteForShell(absWorkspace)} && ${cmd}` : cmd;
+  return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), options.shell || "/bin/sh", "-c", script];
 }
 
 export function sandboxModesForAuto(platform: NodeJS.Platform = process.platform): SandboxMode[] {

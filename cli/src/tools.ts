@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sandboxWorkerEngines, wrapSandboxedWorker } from "./sandbox.js";
+import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult } from "./sandbox.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -28,6 +28,10 @@ export { HARNESS_TOOLS, defaultRegistry };
 
 /** JSON-RPC protocol version spoken between the CLI and harness-core (REQ-REL-103). */
 export const CORE_PROTOCOL_VERSION = 1;
+
+export function supportsReadOnlySandboxEngine(engine: SandboxedCommandResult["engine"]): boolean {
+  return engine === "bwrap" || engine === "seatbelt";
+}
 
 /** Rust engine binaries the bridge looks for, in order (release before debug). */
 export function coreBinaryCandidates(): string[] {
@@ -935,10 +939,11 @@ export class RustCoreBridge {
 
   /**
    * CS-10: a configured enforcing sandbox requires the worker inside that sandbox and fails closed when it cannot be.
-   * Automatic selection uses Seatbelt on macOS and Bubblewrap then Docker on Linux. Only explicit `none` opts out.
+   * Automatic selection uses Seatbelt on macOS and Bubblewrap then Docker on Linux. An unconfigured low-level bridge
+   * retains its legacy mode; session configuration resolves its secure default before constructing the bridge.
    */
   private workerSandboxMode(): "required" | "off" {
-    return this.sandbox === "none" ? "off" : "required";
+    return !this.sandbox || this.sandbox === "none" ? "off" : "required";
   }
 
   private workerEngines(): ("bwrap" | "docker" | "seatbelt")[] {
@@ -2011,7 +2016,7 @@ export class RustCoreBridge {
               workspaceFd,
               network: false,
             });
-            if (!sandboxed.sandboxed || sandboxed.engine !== "bwrap" || !sandboxed.argv) {
+            if (!sandboxed.sandboxed || !supportsReadOnlySandboxEngine(sandboxed.engine) || !sandboxed.argv) {
               return {
                 success: false,
                 output: "",
