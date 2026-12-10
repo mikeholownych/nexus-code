@@ -585,6 +585,7 @@ export function storeApiKey(
     let cleanupError: unknown;
     try {
       removeConfigEnvSecret(key, resolved.home);
+      removeConfigEnvSecret(fallbackMarker, resolved.home);
       const remaining = readRegularConfigEnv(configFile, resolved.home);
       if (remaining !== undefined) {
         const parsed = parseDotenv(remaining);
@@ -592,7 +593,6 @@ export function storeApiKey(
           throw new Error("A plaintext API-key value or fallback marker remains in config.env after cleanup.");
         }
       }
-      removeConfigEnvSecret(fallbackMarker, resolved.home);
     } catch (error) {
       cleanupError = error;
     }

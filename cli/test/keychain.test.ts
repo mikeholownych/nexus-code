@@ -682,6 +682,21 @@ describe("S-4 API key store with config.env fallback", () => {
     assert.equal(readApiKey("OPENAI_API_KEY", available), undefined, "an orphan must not become readable after keychain recovery");
   });
 
+  test("allows a replacement keychain credential after an unconfirmed deletion", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const available: KeychainEnvironment = {
+      platform: "darwin", env: {}, home, hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    storeApiKey("OPENAI_API_KEY", "sk-before-delete", available);
+    const unavailable = { ...available, env: { NEXUS_DISABLE_KEYCHAIN: "1" } };
+    assert.throws(() => deleteApiKey("OPENAI_API_KEY", unavailable), /keychain.*unavailable/i);
+
+    assert.equal(storeApiKey("OPENAI_API_KEY", "sk-after-delete", available).storage, "keychain");
+    assert.equal(readApiKey("OPENAI_API_KEY", available)?.value, "sk-after-delete");
+  });
+
   test("reports an unavailable keychain when no config.env fallback can confirm deletion", () => {
     const home = makeTempHome();
     CLEANUPS.push(home);
