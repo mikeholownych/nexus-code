@@ -20,3 +20,12 @@ These two rows are the versions a client can rely on today. Which Nexus release 
 A client speaks an inclusive protocol range. A sidecar that shares no version with that range answers `initialize` with `UNSUPPORTED_PROTOCOL`, and `SidecarClient.initialize()` surfaces that code. There is no silent downgrade. `NexusClient.connect()` maps that mismatch to `PROTOCOL_ERROR`. The current protocol range is 1 to 1.
 
 Removing or changing an export needs a new ledger entry. How many releases an export stays deprecated before removal is not decided (Q15).
+
+## Runnable example
+
+[`examples/sdk/sdk.mjs`](../examples/sdk/sdk.mjs) drives a verified task end to end through `NexusClient` (`connect`, `runTask`, `receipt`, and optional experimental `verifyReceiptChain`) against `cli/dist/lib.js` and exits `0` only when the outcome is `VERIFIED`. `cli/test/sdk_example.test.ts` runs it in CI against a local scripted gateway. See [`examples/sdk/README.md`](../examples/sdk/README.md).
+
+## Sandbox and network residual limits
+
+- Default network allowlist hosts (`registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `index.crates.io`, `static.crates.io`, `proxy.golang.org`, `sum.golang.org`, `github.com`, `raw.githubusercontent.com`) and any operator-configured allowlisted registry hosts can still receive data through authenticated upload or publish operations; this residual risk remains with network access enabled.
+- `--sandbox-network` is an explicit unrestricted-network escape hatch for sandboxed commands and overrides domain allowlisting when enabled.
