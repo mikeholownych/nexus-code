@@ -44,3 +44,14 @@ test("workflow dispatch can test a selected same-repository ref without changing
   assert.doesNotMatch(macos, /^          repository:/m, "the selected ref is checked out from this repository");
   assert.equal((ci.match(/^          ref:/gm) ?? []).length, 1, "only macOS dispatches can select a ref");
 });
+
+test("macOS CI reports the real Node sidecar startup failure before Rust integration tests", () => {
+  const macos = jobSection("macos-arm64");
+  assert.match(macos, /- name: Smoke-test the real Node sidecar hello event/);
+  assert.match(macos, /node cli\/dist\/sidecar\.js/);
+  assert.match(macos, /XDG_CONFIG_HOME=\$test_home\/\.config/);
+  assert.match(macos, /NEXUS_STATE_DIR=\$test_home\/\.nexus/);
+  assert.match(macos, /hello\.protocol !== 1/);
+  assert.match(macos, /cat "\$stderr" >&2/);
+  assert.match(macos, /cat "\$stdout" >&2/);
+});

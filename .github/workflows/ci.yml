@@ -258,6 +258,50 @@ jobs:
         run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build
+      - name: Smoke-test the real Node sidecar hello event
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_home="$(mktemp -d)"
+          trap 'rm -rf "$test_home"' EXIT
+          mkdir -p "$test_home/.config"
+          stdout="$RUNNER_TEMP/sidecar-smoke.stdout"
+          stderr="$RUNNER_TEMP/sidecar-smoke.stderr"
+          if ! env \
+            "HOME=$test_home" \
+            "XDG_CONFIG_HOME=$test_home/.config" \
+            "NEXUS_STATE_DIR=$test_home/unexpected-state" \
+            "NEXUS_STATE_DIR=$test_home/.nexus" \
+            node cli/dist/sidecar.js \
+              -w "$GITHUB_WORKSPACE" \
+              -m m \
+              -e "http://127.0.0.1:9/v1" \
+              </dev/null >"$stdout" 2>"$stderr"; then
+            cat "$stderr" >&2
+            cat "$stdout" >&2
+            exit 1
+          fi
+          if ! node - "$stdout" <<'NODE'
+          const fs = require("node:fs");
+          const output = fs.readFileSync(process.argv[2], "utf8");
+          const firstLine = output.split(/\r?\n/, 1)[0];
+          let hello;
+          try {
+            hello = JSON.parse(firstLine);
+          } catch {
+            console.error(`first sidecar output line is not JSON: ${firstLine}`);
+            process.exit(1);
+          }
+          if (hello?.type !== "hello" || hello.protocol !== 1) {
+            console.error(`expected protocol hello as first output line; got ${JSON.stringify(hello)}`);
+            process.exit(1);
+          }
+          NODE
+          then
+            cat "$stderr" >&2
+            cat "$stdout" >&2
+            exit 1
+          fi
       - run: cargo test --locked --manifest-path core/Cargo.toml
       - run: npm --prefix cli run test:unit
 
