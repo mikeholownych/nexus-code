@@ -127,7 +127,7 @@ test("every announced capability is a published command type, and the list is so
   for (const capability of SIDECAR_CAPABILITIES) assert.ok(commands.includes(capability), `${capability} is a command type`);
   assert.deepEqual([...SIDECAR_CAPABILITIES], [...new Set<string>(SIDECAR_CAPABILITIES)].sort());
   assert.ok(PROTOCOL_MIN <= PROTOCOL_VERSION && PROTOCOL_VERSION <= PROTOCOL_MAX, "the default version lies in the announced range");
-  assert.deepEqual(EXPERIMENTAL_FEATURES, ["session.resume"]);
+  assert.deepEqual(EXPERIMENTAL_FEATURES, ["receipt.verify", "session.resume"]);
 });
 
 test("message variants are told apart by a constant type and carry the wire version", () => {

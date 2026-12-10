@@ -47,6 +47,40 @@ pub struct ModelSummary {
     pub notes: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ChainLink {
+    pub seq: u64,
+    pub prev: String,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainProblem {
+    Edited,
+    OutOfOrder,
+    Unlinked,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ChainVerdict {
+    Intact {
+        records: u64,
+        #[serde(default)]
+        head: Option<ChainLink>,
+    },
+    Unchained {
+        records: u64,
+    },
+    Broken {
+        records: u64,
+        at: u64,
+        problem: ChainProblem,
+        detail: String,
+    },
+}
+
 /// One entry of the slash-command catalogue the sidecar announces in `hello`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct SlashSpec {
@@ -216,6 +250,8 @@ pub enum Event {
     /// A protocol client explicitly resumed this saved session; the following history event carries its transcript.
     #[serde(rename = "session.resumed")]
     SessionResumed { id: String, session: String },
+    #[serde(rename = "receipt.verify.result")]
+    ReceiptVerifyResult { id: String, verdict: ChainVerdict },
     #[serde(rename = "session.state")]
     SessionState {
         workspace_name: String,
@@ -1517,6 +1553,8 @@ mod tests {
     const COMMANDS_NOT_SENT: &[&str] = &[
         // The live view answers a blocked turn at its approval prompt (`approve` / `deny`), not with `answer`.
         "answer",
+        // Experimental flight-recorder integrity verification is exposed to protocol clients, but the TUI does not send it.
+        "receipt.verify",
         // Experimental resume is exposed to protocol clients, but the TUI does not send it.
         "session.resume",
     ];
