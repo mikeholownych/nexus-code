@@ -4,7 +4,7 @@
   "components": [
     { "id": 1, "name": "Rust TUI", "classification": "contract", "source_paths": ["core/src/bin/nexus_tui/sidecar.rs", "core/src/bin/nexus_tui/protocol.rs"] },
     { "id": 2, "name": "Node REPL / nexus run", "classification": "bypass", "source_paths": ["cli/src/repl.ts", "cli/src/index.ts"] },
-    { "id": 3, "name": "ACP server nexus acp", "classification": "partial", "source_paths": ["cli/src/acp_stdio.ts"] },
+    { "id": 3, "name": "ACP server nexus acp", "classification": "contract", "source_paths": ["cli/src/acp_stdio.ts"] },
     { "id": 4, "name": "GitHub Action, run", "classification": "bypass", "source_paths": ["action/action.yml"] },
     { "id": 5, "name": "GitHub Action, verify", "classification": "bypass", "source_paths": ["action/verify/action.yml"] },
     { "id": 6, "name": "nexus run --output stream-json", "classification": "bypass", "source_paths": ["cli/src/stream_json.ts"] },

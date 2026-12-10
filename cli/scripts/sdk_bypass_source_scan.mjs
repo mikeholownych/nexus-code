@@ -123,7 +123,8 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
       if (id.type === "Identifier" && isDynamicImport(init) && !dynamicPromiseBindings.has(id.name)) {
         dynamicPromiseBindings.add(id.name); changed = true;
       }
-      if (moduleValue(init)) {
+      const isNamespaceAlias = value?.type === "Identifier" && moduleBindings.has(value.name);
+      if (moduleValue(init) || isNamespaceAlias) {
         if (id.type === "Identifier" && !moduleBindings.has(id.name)) { moduleBindings.add(id.name); changed = true; }
         else if (id.type === "ObjectPattern") {
           const before = candidateBindings.size;

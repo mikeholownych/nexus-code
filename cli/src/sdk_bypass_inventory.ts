@@ -193,8 +193,10 @@ function isNexusInvocation(words: string[], workingDirectory?: string): boolean 
   const executable = words[index] ?? "";
   if (/(?:^|\/)nexus(?:\.exe)?$/.test(executable) || /(?:^|\/)cli\/bin\/nexus\.js$/.test(executable)
     || /^\$(?:NEXUS(?:_[A-Z0-9]+)?|\{NEXUS(?:_[A-Z0-9]+)?(?::[^}]*)?\})/.test(executable)) return true;
-  if (executable === "pnpm" && words[index + 1] === "exec" && words[index + 2] === "nexus") return true;
-  if (executable === "yarn" && words[index + 1] === "run" && words[index + 2] === "nexus") return true;
+  if (executable === "pnpm" && ((words[index + 1] === "exec" && words[index + 2] === "nexus")
+    || (words[index + 1] === "dlx" && words[index + 2] === "nexus"))) return true;
+  if (executable === "yarn" && ((words[index + 1] === "run" && words[index + 2] === "nexus")
+    || (words[index + 1] === "dlx" && words[index + 2] === "nexus"))) return true;
   if (["npx", "bunx", "pnpm", "yarn"].includes(executable)) {
     let packageIndex = index + 1;
     while (packageIndex < words.length && words[packageIndex].startsWith("-")) {
@@ -247,7 +249,7 @@ function actionFiles(root: string): string[] {
       if (entry.name === ".git" || entry.name === "node_modules") continue;
       const absolute = path.join(directory, entry.name);
       if (entry.isDirectory()) visit(absolute);
-      else if (entry.isFile() && entry.name === "action.yml") found.push(absolute);
+      else if (entry.isFile() && /^(?:action\.yml|action\.yaml)$/i.test(entry.name)) found.push(absolute);
     }
   };
   visit(root);

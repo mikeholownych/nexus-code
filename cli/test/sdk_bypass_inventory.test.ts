@@ -1,3 +1,4 @@
+import "./helpers/leak_guard.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -55,6 +56,11 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   fs.writeFileSync(path.join(workflowDir, "node-cli-bin.yml"), `jobs:\n  s:\n    steps:\n      - run: node cli/bin/nexus.js run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "direct-cli-bin.yml"), `jobs:\n  s:\n    steps:\n      - run: ./cli/bin/nexus.js run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "pnpm-exec.yml"), `jobs:\n  s:\n    steps:\n      - run: pnpm exec nexus run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "pnpm-dlx.yml"), `jobs:\n  s:\n    steps:\n      - run: pnpm dlx nexus run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "yarn-dlx.yml"), `jobs:\n  s:\n    steps:\n      - run: yarn dlx nexus run --json\n`);
+  const actionDir = path.join(root, "custom-action");
+  fs.mkdirSync(actionDir, { recursive: true });
+  fs.writeFileSync(path.join(actionDir, "action.yaml"), `runs:\n  using: composite\n  steps:\n    - run: nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "yarn-run.yml"), `jobs:\n  s:\n    steps:\n      - run: yarn run nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "npm-start-cli.yml"), `jobs:\n  s:\n    steps:\n      - working-directory: cli\n        run: npm start -- run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "node-dist-cli.yml"), `jobs:\n  s:\n    steps:\n      - working-directory: cli\n        run: node dist/index.js run --json\n`);
@@ -79,12 +85,15 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
     ".github/workflows/npm-start-cli.yml",
     ".github/workflows/npm-workspace-exec.yml",
     ".github/workflows/npx-yes.yml",
+    ".github/workflows/pnpm-dlx.yml",
     ".github/workflows/pnpm-exec.yml",
     ".github/workflows/quoted-substitution.yml",
     ".github/workflows/quoted.yml",
     ".github/workflows/strip-chomp.yml",
     ".github/workflows/variable.yml",
+    ".github/workflows/yarn-dlx.yml",
     ".github/workflows/yarn-run.yml",
+    "custom-action/action.yaml",
   ]);
 });
 
@@ -96,10 +105,12 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
   assert.deepEqual(candidates, [{ path: "cli/src/new_surface.ts", symbols: ["AutonomousAgent", "VerifyService", "createAdmittedApplicationCore"] }]);
   const importForms = findUnlistedNewSourceBypasses([
     { path: "cli/src/namespace_surface.ts", before: "", after: `import * as app from "./core/app.js";\nnew app.ApplicationCore({});` },
+    { path: "cli/src/namespace_destructure.ts", before: "", after: `import * as app from "./core/app.js";\nconst { ApplicationCore: Core } = app;\nnew Core({});` },
     { path: "cli/src/dynamic_surface.ts", before: "", after: `const app = await import("./core/app.js");\nnew app.ApplicationCore({});` },
   ], []);
   assert.deepEqual(importForms, [
     { path: "cli/src/dynamic_surface.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/namespace_destructure.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/namespace_surface.ts", symbols: ["ApplicationCore"] },
   ]);
   const loaderForms = findUnlistedNewSourceBypasses([
