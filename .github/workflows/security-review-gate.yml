@@ -16,12 +16,26 @@ jobs:
   security-review:
     name: security-review-gate
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           ref: ${{ github.event.pull_request.head.sha }}
+          path: pull-request
           persist-credentials: false
       - name: Require actual CodeRabbit review for sensitive paths
-        run: node scripts/check_security_review_gate.mjs
+        shell: bash
+        run: |
+          if [ -f scripts/check_security_review_gate.mjs ]; then
+            node scripts/check_security_review_gate.mjs
+          else
+            node pull-request/scripts/check_security_review_gate.mjs
+          fi
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SECURITY_REVIEW_WAIT_SECONDS: "900"
+          SECURITY_REVIEW_POLL_SECONDS: "15"

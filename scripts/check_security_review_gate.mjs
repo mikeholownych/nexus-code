@@ -15,7 +15,7 @@ export function isSecuritySensitivePath(path) {
   if (segments.some((segment) => segment.toLowerCase() === "worktrunk")) return true;
   if (filename === "file_ops.rs") return true;
   if (normalized === ".github/CODEOWNERS") return true;
-  if (normalized.startsWith("scripts/check_security_review_gate.")) return true;
+  if (normalized.startsWith("scripts/check_security_review_gate.") || normalized === "cli/test/security_review_gate.test.mjs") return true;
 
   return segments.length === 3
     && segments[0] === ".github"
@@ -60,21 +60,27 @@ function currentHeadReviewObject(reviews, headSha) {
 }
 
 export function evaluateSecurityReviewGate({ changedFiles, headSha, checkRuns = [], statuses = [], reviews = [] }) {
-  const sensitiveFiles = changedFiles.filter(isSecuritySensitivePath);
+  const filePaths = changedFiles.map((file) => typeof file === "string"
+    ? [file]
+    : [file.filename, file.previous_filename].filter((value) => typeof value === "string"));
+  const sensitiveFiles = [...new Set(filePaths
+    .filter((paths) => paths.some(isSecuritySensitivePath))
+    .flat())];
   if (sensitiveFiles.length === 0) {
-    return { passed: true, reason: "no security-sensitive paths changed" };
+    return { passed: true, reason: "no security-sensitive paths changed", sensitiveFiles };
   }
 
   if (!headSha) return { passed: false, reason: "pull request head SHA is unavailable" };
   if (currentHeadReview(checkRuns, headSha)
     || currentHeadCommitStatus(statuses)
     || currentHeadReviewObject(reviews, headSha)) {
-    return { passed: true, reason: "CodeRabbit completed a review of the current head" };
+    return { passed: true, reason: "CodeRabbit completed a review of the current head", sensitiveFiles };
   }
 
   return {
     passed: false,
     reason: `an actual CodeRabbit review of ${headSha} is required for: ${sensitiveFiles.join(", ")}`,
+    sensitiveFiles,
   };
 }
 
@@ -100,29 +106,37 @@ async function apiGetAll(url, token) {
   }
 }
 
-export async function runSecurityReviewGate({ event, apiUrl, repository, token }) {
+async function apiGetCheckRuns(url, token) {
+  const checkRuns = [];
+  for (let page = 1; ; page += 1) {
+    const separator = url.includes("?") ? "&" : "?";
+    const response = await apiGet(`${url}${separator}per_page=100&page=${page}`, token);
+    const currentPage = response.check_runs ?? [];
+    checkRuns.push(...currentPage);
+    if (currentPage.length < 100) return checkRuns;
+  }
+}
+
+export async function runSecurityReviewGate({ event, apiUrl, repository, token, pollAttempts = 0, pollIntervalMs = 15_000, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
   const pullNumber = event.pull_request?.number;
   if (!Number.isInteger(pullNumber)) throw new Error("GitHub event does not identify a pull request");
   const root = `${apiUrl}/repos/${repository}`;
-  const pull = await apiGet(`${root}/pulls/${pullNumber}`, token);
-  const headSha = pull.head?.sha;
-  if (!headSha) throw new Error("GitHub API did not return the pull request head SHA");
+  for (let attempt = 0; ; attempt += 1) {
+    const pull = await apiGet(`${root}/pulls/${pullNumber}`, token);
+    const headSha = pull.head?.sha;
+    if (!headSha) throw new Error("GitHub API did not return the pull request head SHA");
 
-  const [files, statuses, checksResponse, reviews] = await Promise.all([
-    apiGetAll(`${root}/pulls/${pullNumber}/files`, token),
-    apiGetAll(`${root}/commits/${headSha}/statuses`, token),
-    apiGet(`${root}/commits/${headSha}/check-runs?filter=latest&per_page=100`, token),
-    apiGetAll(`${root}/pulls/${pullNumber}/reviews`, token),
-  ]);
+    const [files, statuses, checkRuns, reviews] = await Promise.all([
+      apiGetAll(`${root}/pulls/${pullNumber}/files`, token),
+      apiGetAll(`${root}/commits/${headSha}/statuses`, token),
+      apiGetCheckRuns(`${root}/commits/${headSha}/check-runs?filter=latest`, token),
+      apiGetAll(`${root}/pulls/${pullNumber}/reviews`, token),
+    ]);
 
-  const result = evaluateSecurityReviewGate({
-    changedFiles: files.map((file) => file.filename),
-    headSha,
-    checkRuns: checksResponse.check_runs ?? [],
-    statuses,
-    reviews,
-  });
-  return { ...result, headSha, sensitiveFiles: files.map((file) => file.filename).filter(isSecuritySensitivePath) };
+    const result = evaluateSecurityReviewGate({ changedFiles: files, headSha, checkRuns, statuses, reviews });
+    if (result.passed || attempt >= pollAttempts) return { ...result, headSha, sensitiveFiles: result.sensitiveFiles };
+    await sleep(pollIntervalMs);
+  }
 }
 
 async function main() {
@@ -133,7 +147,19 @@ async function main() {
   if (!token || !repository || !eventPath) throw new Error("GITHUB_TOKEN, GITHUB_REPOSITORY, and GITHUB_EVENT_PATH are required");
 
   const event = JSON.parse(await readFile(eventPath, "utf8"));
-  const result = await runSecurityReviewGate({ event, apiUrl, repository, token });
+  const waitSeconds = Number(process.env.SECURITY_REVIEW_WAIT_SECONDS ?? 0);
+  const pollSeconds = Number(process.env.SECURITY_REVIEW_POLL_SECONDS ?? 15);
+  const pollAttempts = Number.isFinite(waitSeconds) && waitSeconds > 0 && Number.isFinite(pollSeconds) && pollSeconds > 0
+    ? Math.ceil(waitSeconds / pollSeconds)
+    : 0;
+  const result = await runSecurityReviewGate({
+    event,
+    apiUrl,
+    repository,
+    token,
+    pollAttempts,
+    pollIntervalMs: pollSeconds * 1000,
+  });
   console.log(result.reason);
   if (!result.passed) process.exitCode = 1;
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { evaluateSecurityReviewGate, isSecuritySensitivePath, runSecurityReviewGate } from "./check_security_review_gate.mjs";
+import { evaluateSecurityReviewGate, isSecuritySensitivePath, runSecurityReviewGate } from "../../scripts/check_security_review_gate.mjs";
 
 const headSha = "0123456789abcdef0123456789abcdef01234567";
 const coderabbit = {
@@ -23,24 +23,39 @@ test("marks the v1.4.0 security-sensitive paths", () => {
     ".github/workflows/npm-publish.yml",
     ".github/workflows/security-review-gate.yml",
     "scripts/check_security_review_gate.mjs",
-    "scripts/check_security_review_gate.test.mjs",
+    "cli/test/security_review_gate.test.mjs",
   ]) assert.equal(isSecuritySensitivePath(path), true, path);
   for (const path of ["README.md", "cli/src/client.ts", ".github/workflows/ci.yml"]) {
     assert.equal(isSecuritySensitivePath(path), false, path);
   }
 });
 
+test("treats both the old and new paths of a rename as security-sensitive", () => {
+  const renamedOut = evaluateSecurityReviewGate({
+    changedFiles: [{ filename: "README.md", previous_filename: "core/src/file_ops.rs" }],
+    headSha,
+  });
+  assert.equal(renamedOut.passed, false);
+  assert.deepEqual(renamedOut.sensitiveFiles, ["README.md", "core/src/file_ops.rs"]);
+
+  const renamedIn = evaluateSecurityReviewGate({
+    changedFiles: [{ filename: "cli/src/sandbox.ts", previous_filename: "README.md" }],
+    headSha,
+  });
+  assert.deepEqual(renamedIn.sensitiveFiles, ["cli/src/sandbox.ts", "README.md"]);
+});
+
 test("lets non-sensitive changes pass without a CodeRabbit review", () => {
   assert.deepEqual(
     evaluateSecurityReviewGate({ changedFiles: ["README.md"], headSha }),
-    { passed: true, reason: "no security-sensitive paths changed" },
+    { passed: true, reason: "no security-sensitive paths changed", sensitiveFiles: [] },
   );
 });
 
 test("accepts a completed CodeRabbit check for the exact pull request head", () => {
   assert.deepEqual(
     evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [coderabbit] }),
-    { passed: true, reason: "CodeRabbit completed a review of the current head" },
+    { passed: true, reason: "CodeRabbit completed a review of the current head", sensitiveFiles: ["core/src/file_ops.rs"] },
   );
 });
 
@@ -149,4 +164,72 @@ test("loads review evidence for the API-reported current head SHA", async (t) =>
   assert.equal(result.passed, true);
   assert.ok(requests.some(({ url }) => url.includes(`/commits/${headSha}/statuses?`)));
   assert.ok(requests.every(({ authorization }) => authorization === "Bearer test-token"));
+});
+
+test("paginates check runs and accepts a matching CodeRabbit review on a later page", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const requests = [];
+  const firstPage = Array.from({ length: 100 }, (_, index) => ({ name: `other-${index}` }));
+  const matchingRun = { ...coderabbit };
+  globalThis.fetch = async (url) => {
+    const value = String(url);
+    requests.push(value);
+    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha } });
+    if (value.includes("/pulls/42/files?")) return Response.json([{ filename: "core/src/file_ops.rs" }]);
+    if (value.includes(`/commits/${headSha}/statuses?`)) return Response.json([]);
+    if (value.includes(`/commits/${headSha}/check-runs?`) && value.includes("&page=1")) {
+      return Response.json({ check_runs: firstPage });
+    }
+    if (value.includes(`/commits/${headSha}/check-runs?`) && value.includes("&page=2")) {
+      return Response.json({ check_runs: [matchingRun] });
+    }
+    if (value.includes("/pulls/42/reviews?")) return Response.json([]);
+    throw new Error(`unexpected request ${value}`);
+  };
+
+  const result = await runSecurityReviewGate({
+    event: { pull_request: { number: 42 } },
+    apiUrl: "https://api.test",
+    repository: "owner/repo",
+    token: "test-token",
+  });
+  assert.equal(result.passed, true);
+  assert.ok(requests.some((url) => url.includes("page=2")));
+});
+
+test("keeps the pull request check open until manual CodeRabbit review is published", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  let reviewRequests = 0;
+  let sleeps = 0;
+  globalThis.fetch = async (url) => {
+    const value = String(url);
+    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha } });
+    if (value.includes("/pulls/42/files?")) return Response.json([{ filename: "core/src/file_ops.rs" }]);
+    if (value.includes(`/commits/${headSha}/statuses?`)) return Response.json([]);
+    if (value.includes(`/commits/${headSha}/check-runs?`)) return Response.json({ check_runs: [] });
+    if (value.includes("/pulls/42/reviews?")) {
+      reviewRequests += 1;
+      return Response.json(reviewRequests === 1 ? [] : [{
+        commit_id: headSha,
+        user: { login: "coderabbitai[bot]" },
+        state: "COMMENTED",
+        body: "CodeRabbit reviewed the current head.",
+      }]);
+    }
+    throw new Error(`unexpected request ${value}`);
+  };
+
+  const result = await runSecurityReviewGate({
+    event: { pull_request: { number: 42 } },
+    apiUrl: "https://api.test",
+    repository: "owner/repo",
+    token: "test-token",
+    pollAttempts: 2,
+    sleep: async () => { sleeps += 1; },
+  });
+  assert.equal(result.passed, true);
+  assert.equal(reviewRequests, 2);
+  assert.equal(sleeps, 1);
 });
