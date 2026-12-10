@@ -1,6 +1,6 @@
 # Nexus Code SDK — v1.4.0 spec and requirements
 
-**Status:** v1.4.0 specification; cut line accepted 2026-12-09; four R-5 owner confirmations remain pending (see §12)<br>
+**Status:** v1.4.0 specification; cut line accepted 2026-12-09; R-5 owner decisions are resolved and recorded in §12; remaining open decisions are listed there.<br>
 **Owner:** platform track
 **Related:** `docs/v1.3.0/PLAN.md` (PF-4 library entry point, AC-1 ACP adapter, AC-2 ACP conformance, D13 publish decision), `docs/PROTOCOL.md`, `docs/ACP.md`, `docs/EMBEDDING.md`
 
