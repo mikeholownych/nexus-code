@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { evaluateSecurityReviewGate, isSecuritySensitivePath, runSecurityReviewGate } from "./check_security_review_gate.mjs";
+
+const headSha = "0123456789abcdef0123456789abcdef01234567";
+const coderabbit = {
+  name: "CodeRabbit",
+  head_sha: headSha,
+  status: "completed",
+  conclusion: "success",
+  app: { id: 347564, slug: "coderabbitai" },
+};
+
+test("marks the v1.4.0 security-sensitive paths", () => {
+  for (const path of [
+    "cli/src/sandbox.ts",
+    "cli/src/sandbox_profile.ts",
+    "cli/src/worktrunk/merge.ts",
+    "core/src/file_ops.rs",
+    ".github/CODEOWNERS",
+    ".github/workflows/release.yml",
+    ".github/workflows/npm-publish.yml",
+    ".github/workflows/security-review-gate.yml",
+    "scripts/check_security_review_gate.mjs",
+    "scripts/check_security_review_gate.test.mjs",
+  ]) assert.equal(isSecuritySensitivePath(path), true, path);
+  for (const path of ["README.md", "cli/src/client.ts", ".github/workflows/ci.yml"]) {
+    assert.equal(isSecuritySensitivePath(path), false, path);
+  }
+});
+
+test("lets non-sensitive changes pass without a CodeRabbit review", () => {
+  assert.deepEqual(
+    evaluateSecurityReviewGate({ changedFiles: ["README.md"], headSha }),
+    { passed: true, reason: "no security-sensitive paths changed" },
+  );
+});
+
+test("accepts a completed CodeRabbit check for the exact pull request head", () => {
+  assert.deepEqual(
+    evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [coderabbit] }),
+    { passed: true, reason: "CodeRabbit completed a review of the current head" },
+  );
+});
+
+test("does not accept a successful CodeRabbit check whose output says review skipped", () => {
+  const skipped = {
+    context: "CodeRabbit",
+    state: "success",
+    description: "Review skipped: reviews are disabled for this base branch",
+    avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+  };
+  const result = evaluateSecurityReviewGate({ changedFiles: ["cli/src/sandbox.ts"], headSha, statuses: [skipped] });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
+test("does not accept a successful check run whose output says review skipped", () => {
+  const skippedCheck = {
+    ...coderabbit,
+    conclusion: "success",
+    output: { title: "Review skipped", summary: "Review skipped: disabled on this base branch." },
+  };
+  const result = evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [skippedCheck] });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
+test("does not accept a CodeRabbit review from an earlier head", () => {
+  const stale = { ...coderabbit, head_sha: "f".repeat(40) };
+  const result = evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [stale] });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
+test("does not accept a same-name check from another GitHub app", () => {
+  const impostor = { ...coderabbit, app: { id: 1, slug: "github-actions" } };
+  const result = evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [impostor] });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
+test("accepts a positive CodeRabbit commit status for the exact head", () => {
+  const status = {
+    context: "CodeRabbit",
+    state: "success",
+    description: "Review finished.",
+    avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+  };
+  assert.equal(
+    evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, statuses: [status] }).passed,
+    true,
+  );
+});
+
+test("accepts a submitted CodeRabbit review on the exact head", () => {
+  const review = {
+    commit_id: headSha,
+    user: { login: "coderabbitai[bot]" },
+    state: "COMMENTED",
+    body: "CodeRabbit reviewed the changed files.",
+  };
+  assert.equal(
+    evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, reviews: [review] }).passed,
+    true,
+  );
+});
+
+test("does not accept an ambiguous successful CodeRabbit commit status", () => {
+  const status = {
+    context: "CodeRabbit",
+    state: "success",
+    description: "Review skipped: reviews are disabled for this base branch",
+    avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+    sha: headSha,
+  };
+  const result = evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, statuses: [status] });
+  assert.equal(result.passed, false);
+});
+
+test("loads review evidence for the API-reported current head SHA", async (t) => {
+  const requests = [];
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url: String(url), authorization: options.headers.authorization });
+    if (String(url).endsWith("/pulls/42")) return Response.json({ head: { sha: headSha } });
+    if (String(url).includes("/pulls/42/files?")) return Response.json([{ filename: "core/src/file_ops.rs" }]);
+    if (String(url).includes(`/commits/${headSha}/statuses?`)) {
+      return Response.json([{
+        context: "CodeRabbit",
+        state: "success",
+        description: "Review finished.",
+        avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+      }]);
+    }
+    if (String(url).includes(`/commits/${headSha}/check-runs?`)) return Response.json({ check_runs: [] });
+    if (String(url).includes("/pulls/42/reviews?")) return Response.json([]);
+    throw new Error(`unexpected request ${url}`);
+  };
+
+  const result = await runSecurityReviewGate({
+    event: { pull_request: { number: 42 } },
+    apiUrl: "https://api.test",
+    repository: "owner/repo",
+    token: "test-token",
+  });
+  assert.equal(result.passed, true);
+  assert.ok(requests.some(({ url }) => url.includes(`/commits/${headSha}/statuses?`)));
+  assert.ok(requests.every(({ authorization }) => authorization === "Bearer test-token"));
+});
