@@ -111,9 +111,16 @@ test("the CI shard legs and the gates job together run what `npm --prefix cli te
     "- run: node scripts/check_requirements.mjs --enforce",
     "- run: node scripts/check_invariants.mjs",
     'node scripts/check_deprecated_lock.mjs "$lockfile"',
+    'node cli/scripts/check_no_new_any.mjs --base "$NEXUS_CHANGED_BASE"',
     "make lint",
     "- run: cargo test --locked --manifest-path core/Cargo.toml",
   ]) assert.ok(gates.includes(gate), `the gates job still runs: ${gate}`);
+  for (const [jobName, job] of [["test-gates", gates], ["diff coverage", jobSection(ci, "diff-coverage")]] as const) {
+    assert.match(job, /if \[ -z "\$base" \]; then[\s\S]*exit 1/m, `${jobName} fails closed when its changed-file base is unavailable`);
+    assert.doesNotMatch(job, /base="\$\(git rev-parse --verify HEAD\^\{commit\}\)"/, `${jobName} does not substitute HEAD when the event has no base`);
+    assert.match(job, /'HEAD\^2\^\{commit\}'/, `${jobName} quotes the merge-parent revision expression`);
+    assert.match(job, /'HEAD\^1\^\{commit\}'/, `${jobName} quotes the base-parent revision expression`);
+  }
   assert.ok(shard.includes("- run: cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core --bin nexus-tui"), "every leg builds the release core the suite drives");
 });
 
@@ -162,14 +169,21 @@ test("the required test-matrix checks fail unless every gate and every shard leg
   // Check names `test-matrix (22)` and `test-matrix (24)` come from the job id and this matrix; a `name:` would change them.
   assert.match(aggregate, /^ {8}node: \[22, 24\]$/m);
   assert.doesNotMatch(aggregate, /^ {4}name:/m);
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage\]$/m);
   // A skipped required check counts as passing, so the job must run whatever happened to the jobs it needs.
   assert.match(aggregate, /^ {4}if: \$\{\{ always\(\) \}\}$/m);
   assert.doesNotMatch(aggregate, /continue-on-error/);
   assert.match(aggregate, /GATES_RESULT: \$\{\{ needs\.test-gates\.result \}\}/);
   assert.match(aggregate, /SHARDS_RESULT: \$\{\{ needs\.test-shard\.result \}\}/);
+  assert.match(aggregate, /COVERAGE_RESULT: \$\{\{ needs\.diff-coverage\.result \}\}/);
   assert.match(aggregate, /^ {10}test "\$GATES_RESULT" = success$/m);
   assert.match(aggregate, /^ {10}test "\$SHARDS_RESULT" = success$/m);
+  assert.match(aggregate, /^ {10}test "\$COVERAGE_RESULT" = success$/m);
+  const coverage = jobSection(ci, "diff-coverage");
+  assert.match(coverage, /^ {4}name: diff coverage$/m, "changed-line coverage is a named required job");
+  assert.match(coverage, /diff_coverage\.mjs --lcov cli\/coverage\/unit-lcov\.info --base "\$NEXUS_CHANGED_BASE" --min 6\.37/);
+  assert.match(coverage, /Cannot resolve changed-file base for event \$GITHUB_EVENT_NAME/);
+  assert.doesNotMatch(coverage, /base="\$\(git rev-parse --verify HEAD/ , "manual runs cannot substitute HEAD for a missing event base");
   assert.match(ci, /^ {2}linux-x86_64:$/m, "the packaging check keeps its name");
 });
 
@@ -181,6 +195,14 @@ test("superseded pull-request runs are cancelled, push runs never are, and every
   for (const name of names) assert.match(jobSection(ci, name), /^ {4}timeout-minutes: \d+$/m, `${name} has a job timeout`);
   const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*\n {10}persist-credentials: false/g) ?? [];
   assert.equal(checkouts.length, (ci.match(/uses: actions\/checkout@/g) ?? []).length, "no checkout leaves the token in the clone");
+});
+
+test("CI compiles each standalone Rust fuzz target", () => {
+  const ci = read("ci.yml");
+  const packaging = jobSection(ci, "linux-x86_64");
+  assert.match(packaging, /cargo \+nightly-2026-12-10 install cargo-fuzz[^\n]*--version 0\.13\.2/);
+  assert.ok(packaging.includes("for target in unified_diff safe_path patch_file; do"), "CI names every fuzz target");
+  assert.ok(packaging.includes('cargo +nightly-2026-12-10 fuzz build "$target"'), "CI compiles each fuzz target");
 });
 
 test("npm publish targets the CLI package directory rather than the repository root", () => {

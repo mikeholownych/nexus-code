@@ -166,7 +166,10 @@ export class SidecarClient {
    * Optional version negotiation; a client that skips it gets protocol 1. `range`, when given, is the inclusive
    * protocol span this client can speak.
    */
-  initialize(client: { name: string; version: string }, range?: { protocol_min: number; protocol_max: number }): Promise<EventOf<"initialized">> {
+  initialize(
+    client: { name: string; version: string },
+    range?: { protocol_min: number; protocol_max: number; experimental?: boolean },
+  ): Promise<EventOf<"initialized">> {
     const id = this.nextId();
     return this.request({ type: "initialize", id, client, ...(range ?? {}) }, id, "initialized");
   }
@@ -195,6 +198,18 @@ export class SidecarClient {
   receipt(): Promise<EventOf<"receipt">> {
     const id = this.nextId();
     return this.request({ type: "receipt", id }, id, "receipt");
+  }
+
+  /** Resumes one existing session on this sidecar; the server returns NOT_FOUND for an unknown id. */
+  resumeSession(session: string): Promise<EventOf<"session.resumed">> {
+    const id = this.nextId();
+    return this.request({ type: "session.resume", id, session }, id, "session.resumed");
+  }
+
+  /** Verifies the current sidecar session's flight-recorder log. */
+  verifyReceiptChain(): Promise<EventOf<"receipt.verify.result">> {
+    const id = this.nextId();
+    return this.request({ type: "receipt.verify", id }, id, "receipt.verify.result");
   }
 
   /** Cancels the running turn, if any; its `prompt` promise then resolves with the interrupted result. */

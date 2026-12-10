@@ -54,17 +54,17 @@ identity), so the API path returned `HTTP 200` and `stored: true` on 2026-11-21.
   written to `NEXUS_TEST_DURATIONS_OUT`. The throwaway `HOME` and 300 s per-file watchdog are unchanged.
   Timing starts at the file's first top-level `node:test` event, so process startup and module loading
   are not included in the measured duration.
-- `cli/scripts/test_tiers.mjs` + `npm run test:unit`: curated T0 unit tier (11 files, `--list` for reporting).
-- `cli/scripts/run_coverage.mjs` + `cli/scripts/diff_coverage.mjs`: Node's built-in lcov coverage and a
-  changed-lines gate; lines without a DA record are not coverable. Both resolve lcov paths against the
+- `cli/scripts/test_tiers.mjs` + `npm run test:unit`: curated T0 unit tier (12 files, `--list` for reporting).
+- `cli/scripts/run_coverage.mjs` + `cli/scripts/diff_coverage.mjs`: c8 source-complete lcov coverage and a
+  changed-lines gate; `c8 --all` includes unimported TypeScript source with zero-count records. Both resolve lcov paths against the
   CLI/repository root, and a missing `--out`/`--lcov` value falls back instead of consuming the next
   flag. `make lint` adds typecheck, clippy (`-D warnings`) and a **changed-Rust-file-only** rustfmt check
   (the core has legacy whole-tree drift). That check now fails closed when no formatting base can be
   resolved rather than silently falling back to `HEAD~1`.
 - `cli/test/fixtures/protocol_v1_golden.jsonl` with tests on both sides: TS checks its event encoder and
   command parser; Rust checks `parse_event` and `encode_command` against the same bytes.
-- `.github/workflows/ci.yml`: `make lint` in the two required test jobs; a new **advisory** `diff-coverage`
-  job that uploads lcov and a JSON report. Required check names and the 45-minute CLI timeout are unchanged.
+- `.github/workflows/ci.yml`: `make lint` in the two required test jobs; `diff-coverage` now feeds the
+  `test-matrix` required check and uploads lcov and a JSON report. Required check names and the 45-minute CLI timeout are unchanged.
   The jobs that run `make lint` fetch full history and pass the pull-request base SHA as
   `NEXUS_FMT_BASE`, so the rustfmt gate cannot become a no-op in a shallow checkout.
 
@@ -112,7 +112,7 @@ Queried the local XERJ node (`xerj v1.0.0-rc.104`) after indexing this project's
 | T0-3 | Rust suite | not recorded before this slice | `cargo test --locked`: 458 tests across six binaries, 0 failures (396 in `nexus-tui`, including the new golden corpus test); `tsc` build = 0 | measured locally |
 | T1-1 | duration-based sharding | file size only | measured duration preferred (startup excluded); 5 sharder tests pass, including root-cwd invocation | measured locally |
 | T1-2 | protocol golden corpus | mirrored types, no shared bytes | 8 records, typed `hello.commands`; TS 4/4 golden and 7/7 schema tests pass, Rust 1/1 | measured locally |
-| T2-1 | diff coverage | none | advisory CI job added; threshold held at 0 until measured. Reporter destination and lcov argument/path parsing fixed; CI rerun pending | wired, not calibrated |
+| T2-1 | diff coverage | none | complete cumulative v1.4.0 changed-line baseline against v1.3.2: Node 22 T0 measured 42/660 = 6.363636...%; CI floor is 6.37% (ceiling to 2 decimals); c8 --all emitted records for all six changed files, including zero-hit files | required, calibrated |
 | T3-1 | real-capability release evidence | absent | unchanged; no stable-tag claim made | open |
 
 Scale reference (unchanged): nexus ~264k source LOC / 435 test files; opencode ~1.47M / 1,927;
@@ -126,7 +126,7 @@ OpenHands Agent Canvas ~492k / 977. `~/OpenHands` is the Agent Canvas UI repo, n
 3. Security negative tests for flight-log sanitization/tamper evidence, and a quarantine list with a strict
    14-day expiry (the XERJ-borrowed table shape).
 4. Real-capability T3 gates for provider breadth, gateway conformance and LSP, measured on an RC.
-5. Raise the diff-coverage threshold from measured data rather than a guessed number.
+5. Re-measure diff-coverage baselines when the T0 file set or Node major changes; retain the no-missing-LCOV invariant.
 
 ## Reproduce
 
