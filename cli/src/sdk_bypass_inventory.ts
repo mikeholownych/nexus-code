@@ -131,6 +131,7 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
     const pair = yamlPair(line);
     if (pair && /^[|>][+-]?$/.test(pair.value)) blockScalarIndent = pair.indent;
     const quoteWasOpenAtLineStart = quote !== null;
+    if (/^\s*-\s+&[A-Za-z0-9_-]+\s+/.test(line)) return true;
     if (!quoteWasOpenAtLineStart) {
       if (pendingFlowRunKey && /^\s*:/.test(line)) return true;
       const trailingQuotedKey = [...line.matchAll(/("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*$/g)].at(-1)?.[1];
