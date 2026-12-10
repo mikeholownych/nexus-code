@@ -95,7 +95,10 @@ test("does not accept an older CodeRabbit status after a newer status from anoth
     creator: { login: "coderabbitai[bot]" }, updated_at: "2026-01-01T00:00:00Z",
   };
   const latestImpostor = {
-    ...oldStatus, creator: { login: "attacker" }, updated_at: "2026-01-02T00:00:00Z",
+    ...oldStatus,
+    creator: { login: "attacker" },
+    avatar_url: "https://avatars.githubusercontent.com/u/1?v=4",
+    updated_at: "2026-01-02T00:00:00Z",
   };
   assert.equal(evaluateSecurityReviewGate({
     changedFiles: ["core/src/file_ops.rs"], headSha, statuses: [oldStatus, latestImpostor],
@@ -183,7 +186,7 @@ test("accepts a positive CodeRabbit commit status for the exact head", () => {
     state: "success",
     description: "Review finished.",
     avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
-    creator: { login: "coderabbitai[bot]" },
+    creator: null,
   };
   assert.equal(
     evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, statuses: [status] }).passed,

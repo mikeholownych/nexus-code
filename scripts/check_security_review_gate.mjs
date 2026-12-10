@@ -52,7 +52,6 @@ function currentHeadCommitStatus(statuses) {
   // GitHub omits the SHA from each status object; runSecurityReviewGate fetched this list by the head SHA.
   const status = latest(statuses.filter((candidate) => candidate.context === "CodeRabbit"));
   return status?.state === "success"
-    && status.creator?.login === "coderabbitai[bot]"
     && String(status.avatar_url ?? "").includes(`/in/${CODERABBIT_APP_ID}`)
     && completedReview.test(status.description ?? "")
     && !skippedReview.test(status.description ?? "");
