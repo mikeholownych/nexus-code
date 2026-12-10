@@ -1,7 +1,7 @@
 /**
  * PF-4: the library entry point (src/lib.ts). Importing it does nothing (no command parsing, exit, output, HOME, listener
- * or timer), its runtime module graph is the sidecar client and the line reader only, and its export list is the one
- * recorded in docs/protocol/LIB_API_VERSIONS.json. The CLI entry (src/index.ts) is unchanged by it.
+ * or timer); its runtime graph is limited to the sidecar/Nexus clients and ACP protocol modules. Its export list is the
+ * one recorded in docs/protocol/LIB_API_VERSIONS.json. The CLI entry (src/index.ts) is unchanged by it.
  */
 import "./helpers/leak_guard.js";
 import { test } from "node:test";
