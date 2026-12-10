@@ -6,6 +6,7 @@
 import "./helpers/leak_guard.js";
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +35,7 @@ import {
   type SandboxProfileName,
 } from "../src/sandbox_profile.js";
 import { defaultSandboxEngineForPlatform } from "../src/sandbox_profile.js";
+import { buildCommandEnvironment } from "../src/command_env.js";
 import { FAKE_SYSTEM, policyWorld, toml } from "./helpers/policy_enforcement.js";
 
 const ENGINES = [undefined, "auto", "bwrap", "docker", "seatbelt"] as const;
@@ -187,6 +189,59 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
       assert.ok(profile.indexOf(`(deny file-read* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace read grant`);
       assert.ok(profile.indexOf(`(deny file-write* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-write* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace write grant`);
     }
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt enforces workspace access and denies receipt-key and state paths at runtime", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+}, () => {
+  const previousHome = process.env.HOME;
+  const previousState = process.env.NEXUS_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-runtime-"));
+  const home = path.join(root, "home");
+  const state = path.join(home, ".nexus");
+  const receiptKey = path.join(home, ".config", "nexus", "receipt.key");
+  fs.mkdirSync(home);
+  fs.mkdirSync(state);
+  fs.writeFileSync(path.join(state, "sentinel"), "state-secret");
+  process.env.HOME = home;
+  process.env.NEXUS_STATE_DIR = state;
+  const run = (command: string) => {
+    const argv = seatbeltCommand(command, home, { network: false });
+    return spawnSync(argv[0]!, argv.slice(1), {
+      cwd: home,
+      encoding: "utf8",
+      timeout: 10_000,
+      env: buildCommandEnvironment(),
+    });
+  };
+  try {
+    const createKey = run('if mkdir -p "$HOME/.config/nexus" 2>/dev/null && printf forged > "$HOME/.config/nexus/receipt.key" 2>/dev/null; then exit 42; else exit 0; fi');
+    assert.equal(createKey.status, 0, createKey.stderr);
+    assert.equal(fs.existsSync(receiptKey), false, "the sandbox cannot create the host receipt key");
+
+    const workspaceWrite = run('printf workspace-ok > allowed.txt && cat allowed.txt');
+    assert.equal(workspaceWrite.status, 0, workspaceWrite.stderr);
+    assert.equal(workspaceWrite.stdout.trim(), "workspace-ok");
+    assert.equal(fs.readFileSync(path.join(home, "allowed.txt"), "utf8"), "workspace-ok");
+
+    fs.mkdirSync(path.dirname(receiptKey), { recursive: true });
+    fs.writeFileSync(receiptKey, "receipt-secret");
+    const protectedRead = run([
+      'if cat "$HOME/.config/nexus/receipt.key" >/dev/null 2>&1; then echo KEY_READ; else echo KEY_DENIED; fi',
+      'if cat "$NEXUS_STATE_DIR/sentinel" >/dev/null 2>&1; then echo STATE_READ; else echo STATE_READ_DENIED; fi',
+      'if printf forged > "$NEXUS_STATE_DIR/sentinel" 2>/dev/null; then echo STATE_WRITE; else echo STATE_WRITE_DENIED; fi',
+    ].join("; "));
+    assert.equal(protectedRead.status, 0, protectedRead.stderr);
+    assert.match(protectedRead.stdout, /KEY_DENIED/);
+    assert.match(protectedRead.stdout, /STATE_READ_DENIED/);
+    assert.match(protectedRead.stdout, /STATE_WRITE_DENIED/);
+    assert.equal(fs.readFileSync(receiptKey, "utf8"), "receipt-secret");
+    assert.equal(fs.readFileSync(path.join(state, "sentinel"), "utf8"), "state-secret");
   } finally {
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
