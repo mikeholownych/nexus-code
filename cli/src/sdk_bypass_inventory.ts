@@ -191,8 +191,17 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
           return key !== undefined && decodeYamlScalar(key) === "run";
         })();
       pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line)) || endsInExplicitRunKey;
-      const explicitFlowRunKey = line.match(/[{,]\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
-      if (explicitFlowRunKey && decodeYamlScalar(explicitFlowRunKey[1]) === "run") return true;
+      const explicitDecoratedRunKey = line.match(/(?:^|[{,]|-\s+)\s*\?\s+(.+)$/)?.[1];
+      if (explicitDecoratedRunKey) {
+        const hasColon = /\s:/.test(explicitDecoratedRunKey) || /^(?:"(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/.test(explicitDecoratedRunKey);
+        const parsedExplicit = parseDecoratedMappingKey(hasColon ? explicitDecoratedRunKey : `${explicitDecoratedRunKey}:`);
+        const plainExplicitKey = explicitDecoratedRunKey.match(/^("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*(?::|$)/)?.[1];
+        const explicitKey = parsedExplicit?.key ?? plainExplicitKey;
+        if (explicitKey && decodeYamlScalar(explicitKey) === "run") {
+          if (hasColon) return true;
+          pendingFlowRunKey = true;
+        }
+      }
       for (const delimiter of line.matchAll(/[,{]/g)) {
         const decoratedFlowRunKey = parseDecoratedMappingKey(line.slice(delimiter.index! + 1));
         if (decoratedFlowRunKey && decodeYamlScalar(decoratedFlowRunKey.key) === "run") return true;
@@ -246,6 +255,21 @@ function hasWorkflowNodePreload(source: string): boolean {
     }
     const explicitBlockKey = lines[i].match(/^\s*(?:-\s+)?\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*$/);
     if (explicitBlockKey && decodeYamlScalar(explicitBlockKey[1]) === "NODE_OPTIONS") pendingExplicitOptionsKey = true;
+    const explicitDecoratedBlock = lines[i].match(/^\s*(?:-\s+)?\?\s+(.+)$/)?.[1];
+    if (explicitDecoratedBlock) {
+      const hasColon = /\s:/.test(explicitDecoratedBlock);
+      const parsed = parseDecoratedMappingKey(hasColon ? explicitDecoratedBlock : `${explicitDecoratedBlock}:`);
+      if (parsed && decodeYamlScalar(parsed.key) === "NODE_OPTIONS") {
+        if (hasColon && nodeOptionsValueHasLoader(parsed.value)) return true;
+        if (!hasColon) pendingExplicitOptionsKey = true;
+      }
+    }
+    for (const delimiter of lines[i].matchAll(/[,{]/g)) {
+      const explicitStart = lines[i].slice(delimiter.index! + 1).match(/^\s*\?\s+(.+)$/)?.[1];
+      if (!explicitStart) continue;
+      const parsed = parseDecoratedMappingKey(explicitStart);
+      if (parsed && decodeYamlScalar(parsed.key) === "NODE_OPTIONS" && nodeOptionsValueHasLoader(parsed.value)) return true;
+    }
     const explicitFlowKey = lines[i].match(/[,{]\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:\s*([^,}]+)/);
     if (explicitFlowKey && decodeYamlScalar(explicitFlowKey[1]) === "NODE_OPTIONS" && nodeOptionsValueHasLoader(explicitFlowKey[2])) return true;
     const decoratedOptionsKeys: Array<{ key: string; value: string }> = [];

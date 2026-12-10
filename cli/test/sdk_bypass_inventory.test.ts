@@ -159,6 +159,14 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, explicitSplitFlowWorkflow), `jobs: { build: { steps: [{ ? run\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
   const explicitSequenceWorkflow = ".github/workflows/explicit-sequence-run.yml";
   fs.writeFileSync(path.join(root, explicitSequenceWorkflow), `jobs:\n  build:\n    steps:\n      - ? run\n        : "node cli/bin/nexus.js verify --json"\n`);
+  const decoratedExplicitSequenceWorkflow = ".github/workflows/decorated-explicit-sequence-run.yml";
+  fs.writeFileSync(path.join(root, decoratedExplicitSequenceWorkflow), `jobs:\n  build:\n    steps:\n      - ? !!str run\n        : "node cli/bin/nexus.js verify --json"\n`);
+  const decoratedExplicitFlowWorkflow = ".github/workflows/decorated-explicit-flow-run.yml";
+  fs.writeFileSync(path.join(root, decoratedExplicitFlowWorkflow), `jobs: { build: { steps: [{ ? !!str run : "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const benignDecoratedExplicitBlockWorkflow = ".github/workflows/benign-decorated-explicit-block.yml";
+  fs.writeFileSync(path.join(root, benignDecoratedExplicitBlockWorkflow), `jobs:\n  build:\n    steps:\n      - ? !!str name\n        : "step label"\n`);
+  const benignDecoratedExplicitFlowWorkflow = ".github/workflows/benign-decorated-explicit-flow.yml";
+  fs.writeFileSync(path.join(root, benignDecoratedExplicitFlowWorkflow), `jobs: { build: { steps: [{ ? !!str name : "step label", uses: actions/checkout@v4 }] } }\n`);
   const escapedSplitFlowWorkflow = ".github/workflows/escaped-split-flow-run.yml";
   fs.writeFileSync(path.join(root, escapedSplitFlowWorkflow), `jobs: { build: { steps: [{ "r\\u0075n"\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
   const hexFlowWorkflow = ".github/workflows/hex-flow-run.yml";
@@ -185,7 +193,7 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, indentedBlockScalarWorkflow), `jobs:\n  build:\n    steps:\n      - run: |2\n          echo plain text\n          { run: text }\n`);
 
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
-  assert.deepEqual(findWorkflowCandidates(root), [anchoredFlowWorkflow, anchoredTaggedSequenceWorkflow, escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSequenceWorkflow, explicitSplitFlowWorkflow, flowWorkflow, hexBlockWorkflow, hexFlowWorkflow, sequenceAnchorWorkflow, sequenceTaggedWorkflow, splitFlowWorkflow, taggedFlowWorkflow]);
+  assert.deepEqual(findWorkflowCandidates(root), [anchoredFlowWorkflow, anchoredTaggedSequenceWorkflow, decoratedExplicitFlowWorkflow, decoratedExplicitSequenceWorkflow, escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSequenceWorkflow, explicitSplitFlowWorkflow, flowWorkflow, hexBlockWorkflow, hexFlowWorkflow, sequenceAnchorWorkflow, sequenceTaggedWorkflow, splitFlowWorkflow, taggedFlowWorkflow]);
   assert.throws(() => assertWorkflowCandidatesInventoried(root, [flowWorkflow]), /flow-style workflow run/);
 });
 
