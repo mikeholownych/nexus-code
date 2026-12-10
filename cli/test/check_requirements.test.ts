@@ -582,7 +582,8 @@ test("exact-RC qualification evidence rejects symlinked evidence files", () => {
 
 test("CI runs the requirements ledger gate in enforce mode before anything is built (DH-6)", () => {
   // Enforce mode needs a clean worktree, so it runs in test-gates (which the required test-matrix checks depend on)
-  // right after checkout. The later linux-x86_64 call follows a build and stays in report mode.
+  // right after checkout. The changed-line coverage job is required too. The later linux-x86_64 call follows a build
+  // and stays in report mode.
   const ci = fs.readFileSync(path.resolve(import.meta.dirname, "..", "..", ".github/workflows/ci.yml"), "utf8");
   const section = (name: string) => {
     const start = ci.indexOf(`\n  ${name}:`);
@@ -597,6 +598,6 @@ test("CI runs the requirements ledger gate in enforce mode before anything is bu
     assert.ok(at === -1 || enforce < at, `the enforce gate runs before ${build}`);
   }
   assert.match(matrix, /^ {8}node: \[22, 24\]$/m, "the gate runs for both Node versions");
-  assert.match(section("test-matrix"), /^ {4}needs: \[test-gates, test-shard\]$/m, "the required checks depend on the job that runs the gate");
+  assert.match(section("test-matrix"), /^ {4}needs: \[test-gates, test-shard, diff-coverage\]$/m, "the required checks depend on the job that runs the gate and changed-line coverage");
   assert.match(matrix, /^\s+- run: node scripts\/check_requirements\.mjs --enforce$/m);
 });

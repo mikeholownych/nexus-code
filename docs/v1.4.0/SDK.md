@@ -1,6 +1,6 @@
 # Nexus Code SDK — v1.4.0 spec and requirements
 
-**Status:** v1.4.0 specification; cut line accepted 2026-12-09; four R-5 owner confirmations remain pending (see §12)<br>
+**Status:** v1.4.0 specification; cut line accepted 2026-12-09; R-5 owner decisions are resolved and recorded in §12; remaining open decisions are listed there.<br>
 **Owner:** platform track
 **Related:** `docs/v1.3.0/PLAN.md` (PF-4 library entry point, AC-1 ACP adapter, AC-2 ACP conformance, D13 publish decision), `docs/PROTOCOL.md`, `docs/ACP.md`, `docs/EMBEDDING.md`
 
@@ -208,8 +208,7 @@ IDEs and security tooling (HOL Guard adapters) speak ACP, not the sidecar protoc
 - Streaming `tool_call` / `tool_call_update` with diff content.
 - `session/request_permission` with `allow_once` / `reject_once` only (no `allow_always`).
 - Nexus extensions `_nexus/receipt/get` (read a turn or verification receipt, by `sessionId` and `receiptId`) and `_nexus/verify` (verify a session's working tree; params are `{ sessionId }` only).
-- [FIX] Verification is returned as the `_nexus/verify` result (verdict and receipt id). The original said it is "carried in `session_info_update` with `_meta["nexus/verification"]`", but `docs/ACP.md` says a verification sends no `session/update`.
-  > OPEN QUESTION (Q11): do you want a `session_info_update` carrying verification added, or is the `_nexus/verify` result the only channel? If added, it is new work (and a new fixture), not a description of existing behaviour.
+- Verification is returned as the `_nexus/verify` result (verdict and receipt id) and also emits `session/update` with `update.sessionUpdate: "session_info_update"` and `_meta["nexus/verification"]` carrying the same verification result (Q11, decided 2026-12-09). The event is additive and has a fixture; it does not claim that a human answered an approval.
 - Limits already in `docs/ACP.md` (restated so the SDK spec and the code cannot drift): at most 4 sessions, 32 in-flight requests, one pending permission per session, bounded line length (three overlong lines close the connection); an unanswered permission request is denied after ten minutes; `nexus acp` refuses to start under auto approval; a running verification is stopped on SIGTERM/SIGINT with up to 15 s grace.
 - Deviations declared (no client-supplied MCP servers; batch refused; `allow_once`/`reject_once` only). [FIX] `docs/ACP.md` does not mention batch refusal; confirm it is implemented and documented.
 
@@ -357,8 +356,7 @@ Each requirement has a pass/fail check. IDs are unchanged where they existed; ne
 - F-4: `streamTurns()` yields `TurnEvent`s in sidecar order, ends after `turn.result`, and cancels the turn if the consumer stops early. *Check:* order test; `break` mid-turn results in a `cancel` on the wire and no sidecar still running the turn.
 - F-5: Approvals are answered only by the embedder's `onApproval`; one call at a time; `always` is never `true`; missing handler, thrown error, rejected promise, non-`"approve"` return, or timeout all deny. *Check:* wire-fixture test per case asserting the exact message sent; static check that no code path in the SDK writes `always: true`; no raw-send export.
 - F-6: `cancel()` aborts the running turn; `AbortSignal` aborts too. The in-flight turn resolves with an interrupted `execution`; aborted before send rejects `ABORTED`. *Check:* both paths.
-- F-7: `receipt()` returns the sidecar's evidence receipt unchanged and rejects `BUSY` during a turn. Receipt integrity is the audit hash chain's job (GV-2/GV-3), not the SDK's. *Check:* pass-through fixture.
-  > OPEN QUESTION (Q16): the original said "tampering is detected by the audit hash chain" under the SDK's `receipt()`. Is there to be an SDK call that verifies the chain (so a dashboard can show "intact")? If not, the sentence above stands and the docs must say what to run instead.
+- F-7: `receipt()` returns the sidecar's evidence receipt unchanged and rejects `BUSY` during a turn. `verifyReceiptChain()` is a separate experimental SDK call with no arguments. It sends `receipt.verify` (`{type, id}`) and receives `receipt.verify.result` (`{type, id, verdict}`), where `verdict` has the `ChainVerdict` shape (`intact`/`unchained`/`broken`, with the fields defined by the schema). It verifies only the **current sidecar session's flight-recorder log**; it does not search workspace or global logs. The feature is advertised as `receipt.verify` and remains disabled unless the client opts in through `initialize.experimental: true`; a call without opt-in receives `EXPERIMENTAL_DISABLED`. It rejects `BUSY` during a turn. `intact` means the recorded links are internally consistent, not signed or protected against a rewritten/truncated tail without an external head anchor. `broken`, `unchained`, missing, malformed, unreadable or ambiguous data never means intact; unreadable data returns an error and never an intact verdict. *Check:* pass-through and wire fixtures for each verdict, experimental opt-in/denial, BUSY, malformed data and fail-closed read error (Q16, decided 2026-12-09).
 - F-8: `close()` / `[Symbol.asyncDispose]()` shuts the sidecar down (graceful, then SIGTERM, then SIGKILL 5 s later), is safe to call twice, and leaves no child process behind even if the sidecar ignores SIGTERM. *Check:* a fake sidecar that ignores signals; assert the pid is gone.
 - F-9: A second `runTask`/`streamTurns` while one is active rejects `BUSY`. *Check:* both methods, plus `receipt()` and `resumeSession()` during a turn.
 - F-10: Structured output: `outputSchema` reaches the sidecar and the model request (Q3). *Check:* wire fixture shows the schema; behaviour for non-conforming model output defined in Q3.
@@ -436,7 +434,7 @@ Mike (2026-12-08): *"being very specific about what's included in the v1.4.0 vs 
 
 #### 11.1.1 Release assignment — one table
 
-Columns: **Release** is the provisional placement. **Decided by** names the open question that could move it. **Depends on** is copied from the work-unit table (units) or is the unit that delivers it (requirements, rows).
+Columns: **Release** is the provisional placement. **Decided by** names the open question that could move it; a dash means no open question remains. **Depends on** is copied from the work-unit table (units) or is the unit that delivers it (requirements, rows). `S-1` is not a dependency id: rows 60, 61 and 65 depend on row 59.
 
 | # | Item | Kind | Release (provisional) | Decided by | Depends on |
 |---|------|------|-----------------------|------------|------------|
@@ -483,23 +481,32 @@ Columns: **Release** is the provisional placement. **Decided by** names the open
 | 41 | NF-10 supported-platform list | Requirement | **later** | D-SDK-2 | — |
 | 42 | NF-11 parity: structural + test + bypass list + SDK-first check | Requirement | **v1.4.0** | Q19 (scenario set) | SDK-9, SDK-11 |
 | 43 | Migration row 1: Rust TUI | Internal consumer | **v1.4.0** (already uses the protocol; add to parity test, no migration) | — | SDK-9 |
-| 44 | Migration row 2: Node REPL / `nexus run` | Internal consumer | **v1.4.x** | Q24, Q25 | SDK-11 (list) |
-| 45 | Migration row 3: ACP server `nexus acp` (in-process `SidecarServer`) | Internal consumer | **v1.4.x** | Q24, Q25 | SDK-11 (list) |
+| 44 | Migration row 2: Node REPL / `nexus run` | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
+| 45 | Migration row 3: ACP server `nexus acp` (in-process `SidecarServer`) | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
 | 46 | Migration row 4: GitHub Action, run | Internal consumer | **v1.4.x** | Q26 | SDK-11 (list) |
 | 47 | Migration row 5: GitHub Action, verify | Internal consumer | **v1.4.x** | Q26, Q9 | SDK-11 (list) |
 | 48 | Migration row 6: `stream-json` | Internal consumer | **v1.4.x** | Q27 | SDK-11 (list) |
-| 49 | Migration row 7: batch and team | Internal consumer | **v1.4.x** | Q24, Q25 | SDK-11 (list) |
-| 50 | Migration row 8: background runner / jobs | Internal consumer | **v1.4.x** | Q24, Q25 | SDK-11 (list) |
-| 51 | Migration row 9: schedules and triggers | Internal consumer | **v1.4.x** (follows row 8) | Q24 | row 8 |
+| 49 | Migration row 7: batch and team | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
+| 50 | Migration row 8: background runner / jobs | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
+| 51 | Migration row 9: schedules and triggers | Internal consumer | **v1.4.x** (follows row 8) | — | row 8 |
 | 52 | Migration row 10: MCP `serve-mcp` (`nexus_verify`) | Internal consumer | **v1.4.x** | Q9 | SDK-11 (list) |
 | 53 | Migration row 11: unix-socket attach | Internal consumer | **v1.4.0** (already uses the protocol; add to parity test, no migration) | — | SDK-9 |
 | 54 | Migration row 12: embedding example | Internal consumer | **v1.4.0** (already uses the library entry point; keep as reference) | — | SDK-3 |
-| 55 | Migration row 13: audit export | Internal consumer | **v1.4.x** | Q16 | SDK-11 (list) |
+| 55 | Migration row 13: audit export | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
 | 56 | Promoting macOS to supported, and adding new platforms | Deferred work | **later** | D-SDK-2 | — |
 | 57 | SDK-1b protocol additions: `session.resume`, `session.resumed`, `turn.result.receipt_id`, `turn.result.usage` | Work unit | **v1.4.0** | — | PF-1 (done) |
 | 58 | SDK-12 session listing and forking (`session.list`, `session.fork`) | Work unit | **v1.4.x** | — | SDK-1b, SDK-1 |
+| 59 | Secure sandbox defaults: Linux bwrap, macOS Seatbelt, explicit opt-out when unavailable | Security control | **v1.4.0** | — | — |
+| 60 | Proxy-enforced registry host allowlist in the sandbox, with operator-configurable additions | Security control | **v1.4.0** | — | row 59 |
+| 61 | Baseline seccomp deny filter under bwrap | Security control | **v1.4.0** | — | row 59 |
+| 62 | OS keychain-backed API keys, with config.env fallback | Security control | **v1.4.0** | — | — |
+| 63 | Rust cargo-fuzz targets and TypeScript fast-check parser properties | Quality control | **v1.4.0** | — | — |
+| 64 | Block new TypeScript `any` and enforce measured changed-line coverage floor | Quality control | **v1.4.0** | — | — |
+| 65 | macOS CI cargo test and unit tier | Quality control | **v1.4.0** | — | row 59 |
+| 66 | Supported-version and advisory process update in `SECURITY.md`; private reporting enabled | Security documentation | **v1.4.0** | — | — |
+| 67 | Second-review gate for security-sensitive paths, satisfied by manually triggered CodeRabbit review | Release control | **v1.4.0** | — | — |
 
-**Accepted counts:** v1.4.0 = 33 items; v1.4.x = 22 items; later = 3 items. Total 58.
+**Accepted counts:** v1.4.0 = 42 items; v1.4.x = 22 items; later = 3 items. Total 67. On 2026-12-09 the owner added nine security/quality controls in rows 59–67. macOS CI testing is in scope but does not promote macOS to a supported platform (D-SDK-2).
 
 Notes on placements:
 - **SDK-5 is split** into two lines by the accepted plan: the fail-closed publish guard is v1.4.0; package naming, licence and publishing remain v1.4.x under D13.
@@ -521,6 +528,7 @@ Rule: nothing placed in v1.4.0 may depend on an item placed in v1.4.x or later.
 | NF-11, rows 1 and 11 | SDK-9 (, SDK-11) | v1.4.0 | OK |
 | Rows 2–10, 13 (v1.4.x) | SDK-11 list | v1.4.0 | OK (a later item may depend on an earlier one) |
 | SDK-1a, SDK-10 (v1.4.x) | PF-1, SDK-3 | earlier / v1.4.0 | OK |
+| Rows 60, 61, 65 | row 59 | v1.4.0 | OK |
 
 **Result: no dependency conflicts found** between releases. Two things to note, not conflicts:
 1. **SDK-2 depends on SDK-1** in the table, but the ledger and schema work is about the protocol. If SDK-1 slips, SDK-2 need not. Consider changing SDK-2's dependency to PF-1/PF-4 (both done). Not changed here.
@@ -530,17 +538,33 @@ Rule: nothing placed in v1.4.0 may depend on an item placed in v1.4.x or later.
 
 | # | Criterion | Pass when |
 |---|-----------|-----------|
-| E-1 | Protocol schema and ledger agree | Published protocol schema, TypeScript types and Rust TUI types match on shared fixtures, including `session.resume`, `session.resumed`, `turn.result.receipt_id` and `turn.result.usage` (SDK-1b); `VERSIONS.json` and `LIB_API_VERSIONS.json` list their changes; the ledger lists every exported client symbol. |
-| E-2 | TypeScript client works end to end | Runnable example starts the sidecar through the client, runs a task with trusted verifier, and exits 0 only if outcome is `VERIFIED`; `TaskResult.receiptId` matches the receipt for that turn (`null` if none); `usage` appears only when the provider reported it. |
+| E-1 | Protocol schema and ledger agree | Published protocol schema, TypeScript types and Rust TUI types match on shared fixtures, including `session.resume`, `session.resumed`, `turn.result.receipt_id`, `turn.result.usage`, and experimental `receipt.verify` (Q16); ACP verification update fixtures match the documented `session_info_update` metadata (Q11); `VERSIONS.json` and `LIB_API_VERSIONS.json` list their changes; the ledger lists every exported client symbol. |
+| E-2 | TypeScript client works end to end | Runnable example starts the sidecar through the client, runs a task with trusted verifier, and exits 0 only if outcome is `VERIFIED`; `TaskResult.receiptId` matches the receipt for that turn (`null` if none); `usage` appears only when the provider reported it; `verifyReceiptChain()` returns only the sidecar's explicit chain verdict. |
 | E-3 | Fail-closed approvals | No handler, throw, rejection, non-`"approve"` result, or embedder `AbortSignal` timeout produces anything but denial on wire; no code path writes `always: true`; no raw-send export. |
-| E-4 | Fail-closed lifecycle | Child exit, unsupported protocol version, and missing `hello` fail as specified; unknown resume ID returns `NOT_FOUND` without a fresh session or conversation change; active turn returns `BUSY`; missing experimental flag returns `EXPERIMENTAL_DISABLED`; unix-socket resume returns `NOT_PERMITTED`. |
+| E-4 | Fail-closed lifecycle and sandbox default | Child exit, unsupported protocol version, and missing `hello` fail as specified; unknown resume ID returns `NOT_FOUND` without a fresh session or conversation change; active turn returns `BUSY`; missing experimental flag returns `EXPERIMENTAL_DISABLED`; unix-socket resume returns `NOT_PERMITTED`. Linux defaults to bwrap; macOS defaults to Seatbelt; unavailable enforcing engines refuse unless `--sandbox none` is explicit. |
 | E-5 | Gate bypass | G-3 hostile suite passes against SDK and protocol. |
-| E-6 | Parity | NF-11 passes: no surface outside the checked-in bypass list reaches core without protocol; SDK-first check is green; scenario parity between TypeScript client and Rust TUI covers approval, denial, sandbox denial, verdict, cancel and resume. |
+| E-6 | Parity and security test coverage | NF-11 passes: no surface outside the checked-in bypass list reaches core without protocol; in-process `SidecarServer` handling is allowed only where the surface goes through protocol dispatch (Q25); SDK-first check is green; scenario parity between TypeScript client and Rust TUI covers approval, denial, sandbox denial, verdict, cancel and resume. Fuzz targets, new-`any` gate, changed-line coverage floor, macOS CI unit/cargo tests and the security-controls validation matrix in §11.1.6 pass. |
 | E-7 | Publish guards | `private: true`; dry-run publish fails through `prepublishOnly` without the owner-set marker; release check rejects `npm publish --ignore-scripts`; `lib_entry.test.ts` asserts the package remains private. |
-| E-8 | Compatibility policy | Integrator compatibility/deprecation policy is published and its supported-version table matches the ledger. |
-| E-9 | Docs | `docs/PROTOCOL.md` no longer says ACP or the library entry point is planned; `docs/SDK.md` and this spec exist; example runs in CI. |
-| E-10 | Release-line integrity | Every v1.4.0 item in §11.1.1 is done; none depends on v1.4.x; CHANGELOG lists what moved to v1.4.x. |
+| E-8 | Compatibility and security policy | Integrator compatibility/deprecation policy is published and its supported-version table matches the ledger; `SECURITY.md` lists supported versions and the advisory process, and private vulnerability reporting is enabled. |
+| E-9 | Docs | `docs/PROTOCOL.md` no longer says ACP or the library entry point is planned; `docs/SDK.md` and this spec exist; example runs in CI; sandbox/network residual limits are documented. |
+| E-10 | Release-line integrity | Every v1.4.0 item in §11.1.1 and §11.1.6 is done; none depends on v1.4.x; CHANGELOG lists what moved to v1.4.x. |
 | E-11 | No partial surface | No v1.4.x protocol command, event or client method (including `outputSchema`, images, gate status, session listing or forking) is exposed, half-implemented or documented as available in v1.4.0. |
+
+#### 11.1.6 Security and quality controls added 2026-12-09
+
+The following controls are part of the v1.4.0 cut line. The network allowlist defaults to `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `index.crates.io`, `static.crates.io`, `proxy.golang.org`, `sum.golang.org`, `github.com`, and `raw.githubusercontent.com`. Operators may add private registry or mirror hosts. No wildcard grant is enabled by default; if an operator explicitly configures one, it matches complete DNS labels only (for example, `*.example.org` matches `a.example.org`, not `example.org` or `badexample.org`) and is covered by positive and negative tests. `--sandbox-network` is an explicit unrestricted-network escape hatch. Allowlisted registry hosts can still receive data through authenticated upload or publish operations; this residual risk must be documented.
+
+| Control | Required validation evidence |
+|---|---|
+| Sandbox default | Linux uses bwrap and macOS uses Seatbelt by default. If no enforcing engine is available, startup refuses and names explicit `--sandbox none` opt-out. Docker profile matches bwrap. Read-only, worktree and files-only worker behavior is preserved; SDK `sandbox: "none"` is explicit. |
+| Network bypass resistance | Inside the sandbox, off-list domains, raw IPv4/IPv6 literals, UDP/QUIC, direct TCP that bypasses the proxy (including to an allowlisted host), and tools ignoring `HTTP_PROXY` fail. The network namespace has no route except to the proxy. |
+| DNS | In-box DNS queries fail; the proxy resolves names. Rebinding to private addresses after host validation is refused. |
+| Host matching | Filter CONNECT host and TLS SNI; reject mismatch/domain fronting and redirects to off-list hosts. Wildcard behavior is explicit and tested. No TLS interception or custom CA. |
+| Ecosystems | Lockfile installs pass for npm, pnpm, yarn, pip, uv, poetry, cargo and go with defaults, behind a corporate upstream proxy, and against operator-configured private registries. |
+| Regression and performance | Real-project smoke suite, evaluator suites and T4 fault-injection matrix pass with sandbox default. Measure and publish per-command and per-install overhead. |
+| Platforms | Run the matrix on Ubuntu 22.04/24.04, Debian 12, Fedora 40 and macOS. macOS CI includes `cargo test` and the unit tier; this does not itself promote macOS to supported status (D-SDK-2). |
+| Seccomp, keychain and fuzzing | Test the bwrap seccomp deny-list; macOS Keychain and Linux libsecret key storage with `config.env` fallback; Rust `cargo-fuzz` targets and TypeScript `fast-check` properties for diffs/`patch_file`, safe paths, sidecar/ACP JSON-RPC, registry JSON, TOML policy and webhook payloads. |
+| Static quality and review | CI rejects new TypeScript `any` and enforces a changed-line coverage floor. Security-sensitive path changes require a second review; a manually triggered CodeRabbit review satisfies this gate. |
 
 #### 11.1.4 Rules for v1.4.x releases (proposal)
 
@@ -567,10 +591,10 @@ A v1.4.x release may contain:
 
 **Decision reconciliation (2026-12-09, against `docs/v1.4.0/PLAN.md`):**
 
-- Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q6 (including Q4's process-option surface and Q6's API-ledger identity), Q8–Q10, Q13–Q14, Q17–Q24, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
+- Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q6 (including Q4's process-option surface and Q6's API-ledger identity), Q8–Q11, Q13–Q14, Q16–Q25, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
 - Open by plan: Q7 (D13 package/licence/publish decision), Q12 (event-trigger wording/target), Q15 (deprecation/rollback), Q26 (GitHub Actions contract and `-y`), Q27 (`stream-json` contract), plus Q9(a–c).
-- **R-5 reconciliation:** the plan's header labels Q4 and Q6 closed. The plan resolves Q6's API-ledger identity (one constant, version 2); the owner decision recorded here answers Q4 by exposing the complete process-option surface. Q11, Q16 and Q25 are also listed as closed in the plan but have no answer recorded here; keep those three pending rather than guessing. Q18 is resolved only for v1.4.0 scope by the plan's explicit non-goal; no decision is made about later releases. The NF-9 compatibility mapping and Q15 deprecation details also remain open as stated by the plan.
-- Remaining gates: the NF-9 mapping depends on Q6 policy details; Q11 blocks final ACP verification-event wording; Q16 blocks deciding whether audit export gains a chain-verification call; Q25 blocks the in-process `SidecarServer` classification in the SDK-11 inventory. These do not block the Q4 SDK-1 option surface.
+- **R-5 reconciliation:** the plan's header labels Q4, Q6, Q11, Q16 and Q25 closed. Q6's API-ledger identity is one constant, version 2; the recorded owner decisions now resolve Q4 (complete process-option surface), Q11 (ACP verification update), Q16 (experimental chain-verification call) and Q25 (in-process `SidecarServer` dispatch is allowed). Q18 is resolved only for v1.4.0 scope by the plan's explicit non-goal; no decision is made about later releases. The NF-9 compatibility mapping and Q15 deprecation details remain open as stated by the plan.
+- Remaining gates: the NF-9 mapping depends on Q6 policy details. Q11, Q16 and Q25 no longer block their corresponding SDK slices. These decisions do not promote any v1.4.x surface into v1.4.0.
 
 
 **Decided (2026-12-08) [DEC]**
@@ -597,7 +621,7 @@ Questions raised by the review. **Effect of Mike's clarification** ("prepare for
 - Q22 — **Decided 2026-12-09:** stable and experimental tiers only; no internal tier. (§16.2)
 - Q23 — **CLOSED 2026-12-08 (D-SDK-1):** the protocol is the SDK; clients are built on top of it. (§16.2)
 - Q24 — **Decided 2026-12-09:** internal bypass migrations start in v1.4.x, in this order: REPL/`nexus run`, `nexus acp`, GitHub Actions. (§16.1)
-- Q25 — Is in-process use of the core by a Nexus surface acceptable, or must it be a separate process on the protocol? (§16.2)
+- Q25 — **Decided 2026-12-09:** in-process use is allowed only through `SidecarServer` protocol dispatch; direct core/agent access remains a bypass. (§16.2)
 - Q26 — GitHub Actions: call the SDK, or is a CLI `--json` call fine if the schema is part of the contract? (§16.2)
 - Q27 — Make `stream-json` a projection of the sidecar protocol? (§16.2)
 - Q28 — **Decided 2026-12-09:** SDK-first applies starting in v1.4.0; exceptions are recorded. (§16.2)
@@ -618,10 +642,10 @@ Questions raised by the review. **Effect of Mike's clarification** ("prepare for
 - Q5 — Approval timeout, and whether approval provenance (integrator vs human) is recorded in the receipt or only documented. Related to F-18.
 - Q7 — *Shifted [DEC].* Now two names: the protocol's name/version identity, and the client package names (TypeScript, Rust). Which is `@nexus-code-ai/nexus-sdk`? Layout (`cli/` vs nested `sdk/`). (§7)
 - Q10 — `streamTurns` buffering limit and what happens when it is exceeded (proposed: cancel the turn, fail closed).
-- Q11 — Verification in ACP: `_nexus/verify` result only, or also `session_info_update`. (§5.4)
+- Q11 — **Decided 2026-12-09:** return verification from `_nexus/verify` and also emit `session_info_update` with matching verification metadata. (§5.4)
 - Q12 — Event triggers non-goal wording vs BG-3 "in scope". (§2)
 - Q13 — `APPROVAL_DENIED` / `VERIFICATION_FAILED` and error class relationship. (§6)
-- Q16 — Should the SDK expose a receipt-chain verification call? (§9, F-7)
+- Q16 — **Decided 2026-12-09; scope clarified 2026-12-10:** add the experimental SDK chain-verification call `verifyReceiptChain()`, with no arguments, to verify the current sidecar session's flight-recorder log. It does not select an arbitrary workspace/global log. (§9, F-7)
 
 ## 13. Reference coding record
 
@@ -701,6 +725,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `initialize` | command | exposed | SidecarClient sends this command. |
 | `prompt.submit` | command | exposed | SidecarClient sends this command. |
 | `receipt` | command | exposed | SidecarClient sends this command. |
+| `receipt.verify` | command | not-exposed | SidecarClient does not send this experimental protocol-only command; the high-level wrapper belongs to SDK-1(iii) after this protocol addition lands. |
 | `shutdown` | command | exposed | SidecarClient sends this command. |
 | `session.resume` | command | not-exposed | SidecarClient does not send this experimental command; client resume is not part of its current surface. |
 | `answer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
@@ -729,6 +754,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `provider.auth` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `provider.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `receipt` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `receipt.verify.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this protocol-only verification result. |
 | `session.resumed` | event | observable | SidecarClient emits every parsed schema event on `event`, including this acknowledgement. |
 | `session.state` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `slash.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
@@ -768,8 +794,8 @@ Read-only inventory of `main` of `github.com/mikeholownych/nexus-code` (Dec 8, 2
 | # | Component (repo path) | How it talks to the core today | Bypasses contract? | Target (via SDK/contract) | Effort | Order |
 |---|-----------------------|-------------------------------|--------------------|---------------------------|--------|-------|
 | 1 | Rust TUI (`core/src/bin/nexus_tui/sidecar.rs`, `protocol.rs`) | Spawns the sidecar; speaks sidecar protocol (Rust client) | No: uses the contract (not the TS SDK) | Keep; the Rust client is a client of the SDK protocol [DEC] | ? | ? |
-| 2 | Node REPL / `nexus run` (`cli/src/repl.ts`, `cli/src/index.ts`) | Imports `createAdmittedApplicationCore` in-process | **Yes** | Same behaviour through the contract (protocol), or a documented exception (Q25) | ? | ? |
-| 3 | ACP server `nexus acp` (`cli/src/acp_stdio.ts`) | Creates `SidecarServer` with `new ApplicationCore(config)` in-process; translates ACP to sidecar events | **Partly**: uses `SidecarServer` and protocol events, but in the same process | Speak the contract as a client of a sidecar process, or document in-process use of `SidecarServer` as the contract (Q25) | ? | ? |
+| 2 | Node REPL / `nexus run` (`cli/src/repl.ts`, `cli/src/index.ts`) | Imports `createAdmittedApplicationCore` in-process | **Yes** | Same behaviour through the contract (protocol). Direct core access remains a bypass (Q25) | ? | ? |
+| 3 | ACP server `nexus acp` (`cli/src/acp_stdio.ts`) | Creates `SidecarServer` with `new ApplicationCore(config)` in-process; translates ACP to sidecar events | **No** when all core operations pass through `SidecarServer` protocol dispatch (Q25) | Keep protocol dispatch; direct core/agent calls remain prohibited bypasses | ? | ? |
 | 4 | GitHub Action, run (`action/action.yml`) | Runs `nexus run -y -w … --json` and reads the JSON result and exit code. **Also:** `-y/--yes` is "Run non-interactively without approval prompts (forces auto mode)" (`cli/src/index.ts`), so this action runs with approvals forced to auto.| **Yes**: CLI JSON output, not the SDK | Use the SDK (Q26: Node-based action vs shell calling `nexus`) | ? | ? |
 | 5 | GitHub Action, verify (`action/verify/action.yml`) | Runs `nexus verify --worktree=… --base=… --head=… --json --receipt=…` | **Yes**: CLI JSON output | Verification through the SDK/contract (for example the same query as the gate-status requirement F-16, or `_nexus/verify`) | ? | ? |
 | 6 | `nexus run --output stream-json` (`cli/src/stream_json.ts`) | In-process `AgentObserver`; own NDJSON format with `schemaVersion` | **Yes**: a second event format beside the sidecar protocol | One event contract; stream-json becomes a projection of it, or is documented as separate (Q27) | ? | ? |
@@ -781,7 +807,7 @@ Read-only inventory of `main` of `github.com/mikeholownych/nexus-code` (Dec 8, 2
 | 12 | Embedding example (`examples/embed/embed.mjs`) | Uses `spawnSidecar` from the library entry point | No | Reference for the others | - | - |
 | 13 | Audit export (`cli/src/audit_cli.ts`) | Reads records from the stores; not traced further | Not determined | Decide whether receipts are read through the SDK | ? | ? |
 
-Summary: of the surfaces I traced, the ones that **use the contract** are the Rust TUI, the unix-socket attach and the embedding example. The ones that **bypass it** are the Node REPL/`nexus run`, the two GitHub Actions, stream-json, batch, team, the background runner and MCP. `nexus acp` is in between. Q24 sets the migration order for the REPL/`nexus run`, ACP, and GitHub Actions; effort and the order of remaining rows are not estimated here.
+Summary: of the surfaces I traced, the ones that **use the contract** are the Rust TUI, ACP when it routes operations through `SidecarServer`, the unix-socket attach and the embedding example. The ones that **bypass it** are the Node REPL/`nexus run`, the two GitHub Actions, stream-json, batch, team, the background runner and MCP. Q24 sets the migration order for the REPL/`nexus run`, ACP and GitHub Actions; effort and the order of remaining rows are not estimated here.
 
 ### 16.2 Stability tiers
 > [DEC] Q22 (2026-12-09): the only stability tiers are stable and experimental; there is no internal tier or private protocol path.
@@ -789,7 +815,7 @@ Summary: of the surfaces I traced, the ones that **use the contract** are the Ru
 > **[DEC] Q23 — CLOSED 2026-12-08.** Mike: *"the protocol as the SDK, with the clients built on top of it."* The versioned protocol is the SDK; the TypeScript library, the Rust TUI client and later language clients are clients built on it. Consequence: a surface "uses the SDK" when it uses the protocol, whatever language its client is written in. The earlier text of this question is kept in §12 as history.
 > [DEC] Q24 (2026-12-09): existing internal bypass migrations start in v1.4.x; the planned order is REPL/`nexus run`, then `nexus acp`, then GitHub Actions.
 
-> OPEN QUESTION (Q25, hinged on D-SDK-1 [DEC]): with the protocol as the SDK, is in-process use of `ApplicationCore`/`SidecarServer` by a Nexus surface (Node REPL, `nexus acp`) "using the SDK"? `SidecarServer` already speaks protocol commands and events, but in the same process. Options: (a) accept in-process use when the surface goes through `SidecarServer`'s protocol handling, and record it on the allowed list; (b) require a separate process talking the protocol over stdio or the unix socket. Not decided. This affects the earlier non-goal "in-process embedding", which was written about *embedders*, not about Nexus's own surfaces.
+> [DEC] Q25 (2026-12-09): in-process protocol handling is allowed when the Nexus surface goes through `SidecarServer` protocol dispatch. Direct `ApplicationCore`/agent access is still a bypass. This applies to Nexus surfaces and does not authorize in-process embedding by external SDK consumers.
 
 > OPEN QUESTION (Q26, hinged on D-SDK-1 [DEC]): the GitHub Actions are shell scripts calling the `nexus` CLI and reading `--json`. With the protocol as the SDK, is a CLI call acceptable as "using the SDK" if the `--json`/`--output stream-json` result schema is part of the protocol contract, or should the actions use a protocol client? Separately, the run action passes `-y` (forces auto mode); whether that is intended is not decided here.
 
