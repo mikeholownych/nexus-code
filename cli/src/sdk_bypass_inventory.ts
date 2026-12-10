@@ -120,7 +120,11 @@ function nodeOptionsValueHasLoader(value: string): boolean {
 function hasFlowStyleWorkflowRun(source: string): boolean {
   let flowDepth = 0;
   let quote: "'" | '"' | null = null;
+  let pendingFlowRunKey = false;
   for (const line of source.replace(/\r\n?/g, "\n").split("\n")) {
+    if (pendingFlowRunKey && /^\s*:/.test(line)) return true;
+    pendingFlowRunKey = /^\s*(?:"run"|'run'|run)\s*$/.test(line) || /[{,]\s*(?:"run"|'run'|run)\s*$/.test(line);
+    if (/[{,]\s*\?\s+(?:"run"|'run'|run)\s*:/.test(line)) return true;
     const quotedKeys = line.matchAll(/(?:^|[,{]\s*|\s+)("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:/g);
     if ([...quotedKeys].some((match) => decodeYamlScalar(match[1]) === "run")) return true;
     if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)

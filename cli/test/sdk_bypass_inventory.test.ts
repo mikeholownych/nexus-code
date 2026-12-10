@@ -135,9 +135,13 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, escapedFlowWorkflow), `jobs: { build: { steps: [{ "r\\u0075n": "node cli/bin/nexus.js verify --json" }] } }\n`);
   const escapedBlockWorkflow = ".github/workflows/escaped-block-run.yml";
   fs.writeFileSync(path.join(root, escapedBlockWorkflow), `jobs:\n  build:\n    steps:\n      - "r\\u0075n": "node cli/bin/nexus.js verify --json"\n`);
+  const explicitFlowWorkflow = ".github/workflows/explicit-flow-run.yml";
+  fs.writeFileSync(path.join(root, explicitFlowWorkflow), `jobs: { build: { steps: [{ ? run : "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const splitFlowWorkflow = ".github/workflows/split-flow-run.yml";
+  fs.writeFileSync(path.join(root, splitFlowWorkflow), `jobs: { build: { steps: [{ run\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
 
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
-  assert.deepEqual(findWorkflowCandidates(root), [escapedBlockWorkflow, escapedFlowWorkflow, flowWorkflow]);
+  assert.deepEqual(findWorkflowCandidates(root), [escapedBlockWorkflow, escapedFlowWorkflow, explicitFlowWorkflow, flowWorkflow, splitFlowWorkflow]);
   assert.throws(() => assertWorkflowCandidatesInventoried(root, [flowWorkflow]), /flow-style workflow run/);
 });
 
