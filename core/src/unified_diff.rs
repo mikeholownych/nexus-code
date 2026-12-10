@@ -29,15 +29,13 @@ pub struct Hunk {
 
 impl Hunk {
     /// First old-file line the hunk covers, and the first line after it.
-    pub fn old_span(&self) -> (u32, u32) {
+    pub fn old_span(&self) -> (u64, u64) {
         if self.old_count == 0 {
-            let start = self.old_start.saturating_add(1);
+            let start = u64::from(self.old_start) + 1;
             (start, start)
         } else {
-            (
-                self.old_start,
-                self.old_start.saturating_add(self.old_count),
-            )
+            let start = u64::from(self.old_start);
+            (start, start + u64::from(self.old_count))
         }
     }
 }

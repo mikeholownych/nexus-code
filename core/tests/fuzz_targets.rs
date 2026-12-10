@@ -63,6 +63,11 @@ fn fuzz_unified_diff_handles_u32_max_and_adversarial_corpus() {
         });
     let (start, end) = hunk.old_span();
     assert!(start <= end);
+    assert_eq!(
+        (start, end),
+        (u64::from(u32::MAX), u64::from(u32::MAX) + 5),
+        "old_span must preserve the first line after a hunk beyond u32::MAX"
+    );
 
     let mut rng = Xorshift64(0x9E37_79B9_7F4A_7C15);
     let mut buf = Vec::with_capacity(512);
