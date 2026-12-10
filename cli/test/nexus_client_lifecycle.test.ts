@@ -478,7 +478,7 @@ test("NexusClient forwards the complete Q4 process option set to spawnSidecar", 
   const scripted = scriptedSpawn(async (id, fake) => {
     await fake.say({ type: "initialized", id, protocol: 1, capabilities: [], experimental: [] });
   });
-  const options = {
+  const options: ConstructorParameters<typeof NexusClient>[0] = {
     workspace: "/workspace",
     endpoint: "https://inference.example/v1",
     model: "model-x",
@@ -490,7 +490,7 @@ test("NexusClient forwards the complete Q4 process option set to spawnSidecar", 
     node: "/opt/node",
     sidecarScript: "/opt/sidecar.mjs",
     extraArgs: ["--allow-experimental-option"],
-  } as unknown as ConstructorParameters<typeof NexusClient>[0];
+  };
   const client = createNexusClientWithSpawner(options, async (spawnOptions) => {
     assert.deepEqual(spawnOptions, {
       ...options,
