@@ -49,6 +49,14 @@ required checks, conversation resolution on).
 `rulesets/release-tags.json` covers `refs/tags/v*`:
 - tags can be created, but never moved or deleted.
 
+**`lane-check / ownership` (not yet required).** The `enforce` job of `.github/workflows/lane-check.yml` sets this
+commit status. GitHub runs `pull_request_target` workflows from the default branch's copy of the file whatever the
+PR's base branch, so the status exists only once the workflow is on `main`, and an edit to the workflow governs the
+status only after it reaches `main`. The job checks out the PR's base commit, so the script and
+`.github/contribution-lanes.json` still come from the release branch. Before adding the status to either ruleset,
+confirm it appears on the head of a PR against the current release branch, set its source to GitHub Actions, and push
+to or edit each open PR so it reports the status.
+
 No bypass actors are defined. To repair a mistaken tag, the owner disables the ruleset, records why, and enables it again.
 
 ## Lifecycle check (ACCEPTANCE §1.1)
