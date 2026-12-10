@@ -59,7 +59,7 @@ export type KeychainReadResult =
   | { status: "error"; backend: KeychainBackendKind; reason: KeychainUnavailableReason; error: string };
 
 export type ApiKeyStoreResult =
-  | { storage: "keychain"; backend: KeychainBackendKind; account: string; service: string; plaintextCleanupIncomplete?: true }
+  | { storage: "keychain"; backend: KeychainBackendKind; account: string; service: string }
   | { storage: "config.env"; file: string; fallbackReason: KeychainUnavailableReason };
 
 export type ApiKeyReadResult =
@@ -69,15 +69,22 @@ export type ApiKeyReadResult =
 export const DEFAULT_KEYCHAIN_SERVICE = "nexus-code";
 const MACOS_SECURITY_PATH = "/usr/bin/security";
 const LINUX_SECRET_TOOL_CANDIDATES = ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"];
+const MAX_MACOS_INTERACTIVE_COMMAND_BYTES = 1024;
 const COMMAND_TIMEOUT_MS = 5000;
 const ENV_VAR_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 
 let testEnvironmentOverride: KeychainEnvironment | undefined;
 let configEnvWriteChunkLimitForTests: number | undefined;
+let configEnvRemoveFailureForTests: (() => void) | undefined;
 
 /** Limit each file write to exercise complete-write handling under deterministic short writes. */
 export function setConfigEnvWriteChunkLimitForTests(limit: number | undefined): void {
   configEnvWriteChunkLimitForTests = limit;
+}
+
+/** Inject a deterministic fallback cleanup error after a keychain write. */
+export function setConfigEnvRemoveFailureForTests(hook: (() => void) | undefined): void {
+  configEnvRemoveFailureForTests = hook;
 }
 
 /** Override platform/runner detection in unit tests; pass undefined to restore live defaults. */
@@ -236,7 +243,7 @@ export function setKeychainSecret(
   if (status.backend === "macos-keychain") {
     // Use `security -i` so the secret rides over stdin and never appears in `ps` argv.
     const stdin = `add-generic-password -U -s ${quoteInteractiveArg(resolved.service)} -a ${quoteInteractiveArg(cleanAccount)} -w ${quoteInteractiveArg(cleanSecret)}\n`;
-    if (Buffer.byteLength(stdin, "utf8") > 1024) {
+    if (Buffer.byteLength(stdin, "utf8") > MAX_MACOS_INTERACTIVE_COMMAND_BYTES) {
       return { stored: false, reason: "locked-or-error", error: "API key is too large for a safe macOS Keychain command." };
     }
     const result = resolved.runner({
@@ -515,6 +522,7 @@ export function removeConfigEnvSecret(
   const file = path.join(assertConfigEnvDirectory(home), "config.env");
   const existing = readRegularConfigEnv(file, home);
   if (existing === undefined) return false;
+  configEnvRemoveFailureForTests?.();
   const { content: afterRemoval, removed } = removeDotenvAssignment(existing, key);
   if (!removed) return false;
   const kept = afterRemoval.split(/\r?\n/);
@@ -533,25 +541,57 @@ export function storeApiKey(
   const secret = validateSingleLine(value, "API key");
   const resolved = resolveOptions(opts);
   const account = keychainAccountFor(resolved.home, key);
+  const configFile = path.join(assertConfigEnvDirectory(resolved.home), "config.env");
+  const previousConfig = readRegularConfigEnv(configFile, resolved.home);
+  const previousKeychain = getKeychainSecret(account, resolved);
+  if (previousKeychain.status === "error") {
+    throw new Error(`Could not safely update the OS keychain credential: ${previousKeychain.error ?? previousKeychain.reason}.`);
+  }
   const write = setKeychainSecret(account, secret, { ...resolved, label: `Nexus Code ${key}` });
   if (write.stored) {
-    let plaintextCleanupIncomplete = false;
+    let cleanupError: unknown;
     try {
       removeConfigEnvSecret(key, resolved.home);
-      plaintextCleanupIncomplete = readConfigEnvSecret(key, resolved.home) !== undefined;
-    } catch {
-      plaintextCleanupIncomplete = true;
+      const remaining = readRegularConfigEnv(configFile, resolved.home);
+      if (remaining !== undefined && parseDotenv(remaining)[key]?.trim()) {
+        throw new Error("A plaintext API-key value remains in config.env after cleanup.");
+      }
+    } catch (error) {
+      cleanupError = error;
     }
-    return {
-      storage: "keychain", backend: write.backend, account: write.account, service: write.service,
-      ...(plaintextCleanupIncomplete ? { plaintextCleanupIncomplete: true as const } : {}),
-    };
+    if (cleanupError !== undefined) {
+      try {
+        restoreApiKeyKeychain(account, previousKeychain, resolved);
+        if (previousConfig !== undefined) writeCompleteConfigEnv(configFile, previousConfig, resolved.home);
+      } catch (rollbackError) {
+        throw new AggregateError([cleanupError, rollbackError], "Plaintext cleanup failed and the prior API-key state could not be restored.");
+      }
+      throw new Error("Could not remove the old plaintext fallback; the keychain update was rolled back.");
+    }
+    return { storage: "keychain", backend: write.backend, account: write.account, service: write.service };
   }
   if (write.reason === "locked-or-error") {
     throw new Error(`Could not store API key in the available OS keychain: ${write.error ?? write.reason}.`);
   }
   const file = writeConfigEnvSecret(key, secret, resolved.home);
   return { storage: "config.env", file, fallbackReason: write.reason };
+}
+
+function restoreApiKeyKeychain(account: string, previous: KeychainReadResult, options: KeychainEnvironment): void {
+  if (previous.status === "found") {
+    const result = setKeychainSecret(account, previous.value, options);
+    if (!result.stored) throw new Error(`Could not restore the previous OS keychain credential: ${result.error ?? result.reason}.`);
+    return;
+  }
+  if (previous.status === "not_found") {
+    const result = deleteKeychainSecret(account, options);
+    if (!result.available || result.error) throw new Error(`Could not remove the uncommitted OS keychain credential: ${result.error ?? "keychain unavailable"}.`);
+    if (!result.deleted && getKeychainSecret(account, options).status !== "not_found") {
+      throw new Error("Could not confirm removal of the uncommitted OS keychain credential.");
+    }
+    return;
+  }
+  throw new Error("The previous OS keychain state could not be restored safely.");
 }
 
 export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyReadResult | undefined {

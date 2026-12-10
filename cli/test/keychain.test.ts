@@ -17,6 +17,7 @@ import {
   removeConfigEnvSecret,
   setKeychainEnvironmentForTests,
   setConfigEnvWriteChunkLimitForTests,
+  setConfigEnvRemoveFailureForTests,
   setKeychainSecret,
   storeApiKey,
   writeConfigEnvSecret,
@@ -192,6 +193,7 @@ beforeEach(() => {
 afterEach(() => {
   setKeychainEnvironmentForTests(undefined);
   setConfigEnvWriteChunkLimitForTests(undefined);
+  setConfigEnvRemoveFailureForTests(undefined);
   setCredentialStoreWriteForTests(undefined);
   for (const name of API_KEY_ENV) {
     const value = priorApiKeyEnv[name];
@@ -287,6 +289,22 @@ describe("S-4 backend detection and opt-out", () => {
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined);
   });
 
+  test("reports a failed keychain replacement without hiding the prior key as a successful update", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const options: KeychainEnvironment = {
+      platform: "darwin", env: {}, home, hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    setKeychainEnvironmentForTests(options);
+    storeApiKey("OPENAI_API_KEY", "sk-existing-keychain", options);
+    mac.setFailure("set", { status: 1, stdout: "", stderr: "keychain locked" });
+    assert.throws(() => storeApiKey("OPENAI_API_KEY", "sk-replacement", options), /available OS keychain/i);
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined);
+    mac.clearFailure("set");
+    assert.equal(readApiKey("OPENAI_API_KEY", options)?.value, "sk-existing-keychain");
+  });
+
   test("treats an empty keychain item as an error and never uses plaintext fallback", () => {
     const home = makeTempHome();
     CLEANUPS.push(home);
@@ -365,23 +383,19 @@ describe("S-4 backend detection and opt-out", () => {
     assert.equal(fs.existsSync(path.join(realHome, ".config", "nexus", "config.env")), true);
   });
 
-  test("reports when keychain migration cannot remove the old plaintext fallback", () => {
+  test("rolls back a keychain save when stale plaintext cleanup fails", () => {
     const home = makeTempHome();
-    const outside = makeTempHome();
-    CLEANUPS.push(home, outside);
-    const configDir = path.join(home, ".config");
-    fs.mkdirSync(configDir, { mode: 0o700 });
-    fs.symlinkSync(outside, path.join(configDir, "nexus"));
-    fs.writeFileSync(path.join(outside, "config.env"), "OPENAI_API_KEY=sk-old-plaintext\n", { mode: 0o600 });
+    CLEANUPS.push(home);
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-old-plaintext", home);
     const mac = createFakeMacKeyring();
     const options: KeychainEnvironment = {
       platform: "darwin", env: {}, home, hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
     };
     setKeychainEnvironmentForTests(options);
-    const stored = storeApiKey("OPENAI_API_KEY", "sk-new-keychain", options);
-    assert.equal(stored.storage, "keychain");
-    assert.equal(stored.storage === "keychain" && stored.plaintextCleanupIncomplete, true);
-    assert.equal(fs.readFileSync(path.join(outside, "config.env"), "utf8"), "OPENAI_API_KEY=sk-old-plaintext\n");
+    setConfigEnvRemoveFailureForTests(() => { throw new Error("injected fallback cleanup failure"); });
+    assert.throws(() => storeApiKey("OPENAI_API_KEY", "sk-new-keychain", options), /old plaintext fallback/i);
+    assert.equal(mac.entries.size, 0, "the keychain write must be rolled back when the fallback cannot be removed");
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-old-plaintext");
   });
 
   test("derives deterministic home-scoped account identifiers", () => {
