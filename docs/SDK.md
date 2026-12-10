@@ -27,5 +27,5 @@ Removing or changing an export needs a new ledger entry. How many releases an ex
 
 ## Sandbox and network residual limits
 
-- Default network allowlist hosts (`registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org`, `index.crates.io`, `static.crates.io`, `proxy.golang.org`, `sum.golang.org`, `github.com`, `raw.githubusercontent.com`) and any operator-configured allowlisted registry hosts can still receive data through authenticated upload or publish operations; this residual risk remains with network access enabled.
-- `--sandbox-network` is an explicit unrestricted-network escape hatch for sandboxed commands and overrides domain allowlisting when enabled.
+- Sandboxed commands have no network by default. The current `--sandbox-network` and `NEXUS_SANDBOX_NETWORK` options enable unrestricted network access; the runtime does not yet enforce a registry-host allowlist. When unrestricted network is enabled, approved commands can send any data they can read to arbitrary destinations, including through authenticated upload or publish operations.
+- The v1.4.0 plan requires a default registry allowlist with an explicit unrestricted-network escape hatch. Do not treat that allowlist as implemented until the proxy and bypass-resistance validation in `docs/v1.4.0/SDK.md` has passed.

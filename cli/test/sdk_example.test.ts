@@ -334,6 +334,7 @@ test("docs/SDK.md and examples/README.md document the runnable SDK example and r
   const examplesReadme = fs.readFileSync(path.join(ROOT, "examples", "README.md"), "utf8");
   assert.match(sdkDoc, /examples\/sdk\/sdk\.mjs/);
   assert.match(sdkDoc, /--sandbox-network/);
-  assert.match(sdkDoc, /allowlisted registry/i);
+  assert.match(sdkDoc, /runtime does not yet enforce a registry-host allowlist/i);
+  assert.match(sdkDoc, /can send any data they can read to arbitrary destinations/i);
   assert.match(examplesReadme, /\[`sdk\/`\]\(sdk\/\)/);
 });
