@@ -82,10 +82,20 @@ test("a positive changed-line threshold requires an LCOV record for every change
 });
 
 test("a positive coverage threshold fails closed when the measurement is incomplete", () => {
-  assert.equal(passesCoverageThreshold(100, 80, false), false);
-  assert.equal(passesCoverageThreshold(80, 80, true), true);
-  assert.equal(passesCoverageThreshold(null, 80, true), false, "a positive floor cannot pass when no lines are coverable");
-  assert.equal(passesCoverageThreshold(null, 0, false), true, "zero remains a report-only threshold while policy is undecided");
+  assert.equal(passesCoverageThreshold(100, 80, false, true), false);
+  assert.equal(passesCoverageThreshold(80, 80, true, true), true);
+  assert.equal(passesCoverageThreshold(null, 80, false, true), false, "missing changed-file records cannot pass as not applicable");
+  assert.equal(passesCoverageThreshold(null, 80, true, true), true, "a complete measurement with no coverable added lines is not applicable");
+  assert.equal(passesCoverageThreshold(null, 80, true, false), false, "an unresolved diff base cannot pass as not applicable");
+  assert.equal(passesCoverageThreshold(null, 0, false, false), true, "zero remains a report-only threshold while policy is undecided");
+});
+
+test("coverage runner emits zero-count records for unimported CLI source files", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const runner = fs.readFileSync(path.join(repoRoot, "cli/scripts/run_coverage.mjs"), "utf8");
+  assert.match(runner, /"--all"/, "the coverage collector must enumerate unimported source files");
+  assert.match(runner, /"--src", "src"/);
+  assert.match(runner, /"--include", "src\/\*\*\/\*\.\{ts,tsx,mts,cts\}"/);
 });
 
 test("CI coverage runner writes the lcov file consumed by the changed-line gate", () => {

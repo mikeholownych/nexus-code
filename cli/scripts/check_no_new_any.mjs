@@ -20,6 +20,7 @@ function explicitAnyNodes(source, file = "candidate.ts") {
   if (file.endsWith(".tsx")) plugins.push("jsx");
   const ast = parse(source, { sourceType: "unambiguous", plugins });
   const nodes = [];
+  const functionOwners = [];
   const visit = (node, parent = null) => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
@@ -27,34 +28,128 @@ function explicitAnyNodes(source, file = "candidate.ts") {
       return;
     }
     if (typeof node.type !== "string") return;
-    if (node.type === "TSAnyKeyword") nodes.push({ ...node, parent });
+    node.parent = parent;
+    if (node.type === "TSAnyKeyword") nodes.push(node);
+    if (FUNCTION_NODE_TYPES.has(node.type)) functionOwners.push(node);
     for (const [key, value] of Object.entries(node)) {
-      if (key !== "loc" && key !== "start" && key !== "end" && key !== "extra" && key !== "comments" && key !== "tokens") visit(value, node);
+      if (key !== "parent" && key !== "loc" && key !== "start" && key !== "end" && key !== "extra" && key !== "comments" && key !== "tokens") visit(value, node);
     }
   };
   visit(ast);
-  return { nodes };
+  return { nodes, functionOwners };
 }
 
-// Node-kind ancestry ignores identifier spelling while distinguishing type annotations,
-// assertions, generic arguments, and other syntactic contexts.
-function contextSignature(node) {
+const FUNCTION_NODE_TYPES = new Set([
+  "FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression", "ObjectMethod",
+  "ClassMethod", "ClassPrivateMethod", "TSDeclareFunction", "TSDeclareMethod", "TSFunctionType",
+  "TSConstructorType", "TSCallSignatureDeclaration", "TSConstructSignatureDeclaration", "TSMethodSignature",
+]);
+const NAMED_OWNER_TYPES = new Set([
+  "TSTypeAliasDeclaration", "TSInterfaceDeclaration", "ClassDeclaration", "ClassExpression",
+  "TSEnumDeclaration", "TSModuleDeclaration", "VariableDeclarator",
+]);
+
+function syntaxShape(node) {
+  if (Array.isArray(node)) return node.map(syntaxShape);
+  if (!node || typeof node !== "object" || typeof node.type !== "string") return null;
+  if (node.type === "Identifier") return "Identifier";
+  const fields = Object.entries(node)
+    .filter(([key]) => !["parent", "loc", "start", "end", "extra", "comments", "tokens"].includes(key))
+    .map(([key, value]) => [key, syntaxShape(value)])
+    .filter(([, value]) => value !== null);
+  return [node.type, fields];
+}
+
+function functionName(owner) {
+  if (owner.id?.type === "Identifier") return owner.id.name;
+  if (owner.parent?.type === "VariableDeclarator" && owner.parent.init === owner && owner.parent.id?.type === "Identifier") return owner.parent.id.name;
+  if (owner.key?.type === "Identifier" || owner.key?.type === "StringLiteral") return owner.key.name ?? owner.key.value;
+  return null;
+}
+
+function matchFunctionOwners(baseOwners, headOwners) {
+  const baseKeys = new Map();
+  const headKeys = new Map();
+  const usedBase = new Set();
+  const usedHead = new Set();
+
+  const baseNames = new Map();
+  const headNames = new Map();
+  for (const owner of baseOwners) {
+    const name = functionName(owner);
+    if (name !== null) baseNames.set(name, [...(baseNames.get(name) ?? []), owner]);
+  }
+  for (const owner of headOwners) {
+    const name = functionName(owner);
+    if (name !== null) headNames.set(name, [...(headNames.get(name) ?? []), owner]);
+  }
+  for (const [name, oldOwners] of baseNames) {
+    const newOwners = headNames.get(name);
+    if (!newOwners) continue;
+    for (let i = 0; i < Math.min(oldOwners.length, newOwners.length); i++) {
+      const key = `named:${name}:${i}`;
+      baseKeys.set(oldOwners[i], key);
+      headKeys.set(newOwners[i], key);
+      usedBase.add(oldOwners[i]);
+      usedHead.add(newOwners[i]);
+    }
+  }
+
+  const groupByShape = (owners, used) => {
+    const groups = new Map();
+    for (const owner of owners) {
+      if (used.has(owner)) continue;
+      const shape = JSON.stringify(syntaxShape(owner));
+      groups.set(shape, [...(groups.get(shape) ?? []), owner]);
+    }
+    return groups;
+  };
+  const oldShapes = groupByShape(baseOwners, usedBase);
+  const newShapes = groupByShape(headOwners, usedHead);
+  for (const [shape, oldOwners] of oldShapes) {
+    const newOwners = newShapes.get(shape);
+    if (oldOwners.length !== 1 || newOwners?.length !== 1) continue;
+    const key = `renamed:${shape}`;
+    baseKeys.set(oldOwners[0], key);
+    headKeys.set(newOwners[0], key);
+    usedBase.add(oldOwners[0]);
+    usedHead.add(newOwners[0]);
+  }
+
+  baseOwners.forEach((owner, index) => { if (!baseKeys.has(owner)) baseKeys.set(owner, `base-only:${index}`); });
+  headOwners.forEach((owner, index) => { if (!headKeys.has(owner)) headKeys.set(owner, `head-only:${index}`); });
+  return { baseKeys, headKeys };
+}
+
+// Node-kind ancestry distinguishes TS contexts. The nearest function's identifier-free
+// identity distinguishes separate functions, including same-shaped functions, while unique
+// identifier-only renames retain their baseline match.
+function contextSignature(node, functionKeys) {
   const kinds = [];
-  for (let current = node; current; current = current.parent) kinds.push(current.type);
-  return kinds.join("/");
+  let functionOwner = null;
+  let namedOwner = null;
+  for (let current = node; current; current = current.parent) {
+    kinds.push(current.type);
+    if (!functionOwner && FUNCTION_NODE_TYPES.has(current.type)) functionOwner = current;
+    if (!namedOwner && NAMED_OWNER_TYPES.has(current.type)) namedOwner = current;
+  }
+  if (functionOwner) return `${kinds.join("/")}@${functionKeys.get(functionOwner)}`;
+  const ownerName = namedOwner?.id?.name ?? namedOwner?.id?.value ?? (namedOwner?.id?.type === "Identifier" ? namedOwner.id.name : "");
+  return `${kinds.join("/")}@${namedOwner?.type ?? ""}:${ownerName}`;
 }
 
 export function findIntroducedExplicitAny(baseSource, headSource, addedLineNumbers, file = "candidate.ts") {
   const base = explicitAnyNodes(baseSource, file);
   const head = explicitAnyNodes(headSource, file);
+  const functionKeys = matchFunctionOwners(base.functionOwners, head.functionOwners);
   const remaining = new Map();
   for (const node of base.nodes) {
-    const key = contextSignature(node);
+    const key = contextSignature(node, functionKeys.baseKeys);
     remaining.set(key, (remaining.get(key) ?? 0) + 1);
   }
   const introduced = [];
   for (const node of head.nodes) {
-    const key = contextSignature(node);
+    const key = contextSignature(node, functionKeys.headKeys);
     const count = remaining.get(key) ?? 0;
     if (count > 0) {
       remaining.set(key, count - 1);

@@ -41,7 +41,7 @@ function changedFiles() {
     sets.push(git(["diff", "--cached", "--name-only", "--diff-filter=ACMRTUXB"]));
   }
   return [...new Set(sets.flatMap((text) => text.split(/\r?\n/).filter(Boolean)))]
-    .filter((file) => /^cli\/src\/.*\.ts$/.test(file) && !file.endsWith(".d.ts"))
+    .filter((file) => /^cli\/src\/.*\.(?:[cm]?tsx?)$/.test(file) && !file.endsWith(".d.ts"))
     .sort();
 }
 
@@ -94,8 +94,8 @@ export function coverageMeasurementComplete(rows) {
   return rows.every((row) => row.added === 0 || row.measured);
 }
 
-export function passesCoverageThreshold(percent, threshold, complete) {
-  return threshold === 0 || (complete && percent !== null && percent >= threshold);
+export function passesCoverageThreshold(percent, threshold, complete, baseAvailable) {
+  return threshold === 0 || (baseAvailable && complete && (percent === null || percent >= threshold));
 }
 
 function readLcov(file) {
@@ -128,6 +128,7 @@ if (isMain) {
     baseUnavailableReason: resolved.reason,
     lcov: path.relative(root, lcovPath),
     threshold: min,
+    baseAvailable: Boolean(resolved.base),
     complete,
     unmeasuredFiles,
     eligible,
@@ -147,7 +148,8 @@ if (isMain) {
     else console.log(`Diff coverage: ${percent.toFixed(2)}% (${covered}/${eligible}), threshold ${min}%`);
   }
   if (arg("json", "")) fs.writeFileSync(path.resolve(root, arg("json")), `${JSON.stringify(report, null, 2)}\n`);
-  const passed = passesCoverageThreshold(percent, min, complete);
+  const passed = passesCoverageThreshold(percent, min, complete, Boolean(resolved.base));
+  if (min > 0 && !resolved.base) console.error("Diff coverage cannot meet a positive threshold without a resolved base revision.");
   if (min > 0 && !complete) console.error("Diff coverage cannot meet a positive threshold while changed files are unmeasured.");
   if (!passed) {
     if (percent === null) console.error(`Diff coverage is not applicable and cannot meet the ${min}% gate.`);

@@ -48,6 +48,30 @@ test("detects a new any use even if another any use was removed in the same file
   assert.deepEqual(found.map((item) => item.line), [1]);
 });
 
+test("does not treat a same-context any moved to a different function as legacy", () => {
+  const base = [
+    "function parseValue(value: any): string { return String(value); }",
+    "function normalize(value: string): string { return value.trim(); }",
+  ].join("\n");
+  const head = [
+    "function parseValue(value: string): string { return String(value); }",
+    "function normalize(value: any): string { return value.trim(); }",
+  ].join("\n");
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([2]), "src/moved.ts").map(({ line }) => line), [2]);
+});
+
+test("does not treat an any moved between same-context type aliases as legacy", () => {
+  const found = findIntroducedExplicitAny(
+    "export type Legacy = any;\n",
+    "export type NewType = any;\n",
+    new Set([1]),
+    "src/aliases.ts",
+  );
+
+  assert.deepEqual(found.map(({ line }) => line), [1]);
+});
+
 test("does not report the same any use when unrelated identifiers change", () => {
   const base = "export function read(value: any): string { return String(value); }\n";
   const head = "export function inspect(input: any): string { return String(input); }\n";

@@ -17,7 +17,7 @@ concurrency:
 
 # The required checks are `test-matrix (22)`, `test-matrix (24)` and `linux-x86_64`. `test-matrix` only aggregates:
 # the gates that are not the CLI suite run in `test-gates`, the CLI suite runs in four `test-shard` legs per Node
-# version, and all of them run side by side. cli/test/release_workflow_parity.test.ts pins this structure.
+# version, and source-complete changed-line coverage runs in `diff-coverage`. cli/test/release_workflow_parity.test.ts pins this structure.
 jobs:
   test-gates:
     runs-on: ubuntu-22.04
@@ -96,6 +96,9 @@ jobs:
           base="$EVENT_BASE"
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null; then
             base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+          fi
+          if [ -z "$base" ]; then
+            base="$(git rev-parse --verify HEAD^{commit})"
           fi
           echo "changed-file base: ${base:-<none>}"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
@@ -230,7 +233,7 @@ jobs:
   # a skipped required check would count as passing. The result of a matrix job is `success` only when every one of its
   # legs succeeded, so each of the two checks also fails when a leg of the other Node version fails.
   test-matrix:
-    needs: [test-gates, test-shard]
+    needs: [test-gates, test-shard, diff-coverage]
     if: ${{ always() }}
     runs-on: ubuntu-22.04
     timeout-minutes: 5
@@ -239,15 +242,18 @@ jobs:
       matrix:
         node: [22, 24]
     steps:
-      - name: Require every gate and every CLI suite shard to have succeeded
+      - name: Require every gate, CLI shard, and changed-line coverage job to have succeeded
         env:
           GATES_RESULT: ${{ needs.test-gates.result }}
           SHARDS_RESULT: ${{ needs.test-shard.result }}
+          COVERAGE_RESULT: ${{ needs.diff-coverage.result }}
         run: |
           echo "test-gates: $GATES_RESULT"
           echo "test-shard: $SHARDS_RESULT"
+          echo "diff-coverage: $COVERAGE_RESULT"
           test "$GATES_RESULT" = success
           test "$SHARDS_RESULT" = success
+          test "$COVERAGE_RESULT" = success
 
   linux-x86_64:
     runs-on: ubuntu-22.04
@@ -349,10 +355,10 @@ jobs:
           path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
 
-  # Advisory: reports coverage of changed cli/src lines from the T0 tier. It is not a required check yet;
-  # the threshold is raised from measured data in docs/evidence/TEST_MATURITY_01.md rather than picked by guesswork.
+  # Required changed-line coverage gate. The 6.37% floor is the ceiling-rounded complete Node 22 T0 baseline
+  # for the cumulative v1.4.0 source diff against v1.3.2; see docs/evidence/Q1_STATIC_QUALITY_BASELINE.md.
   diff-coverage:
-    name: diff coverage (advisory)
+    name: diff coverage
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -382,10 +388,13 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = pull_request ] && git rev-parse --verify --quiet 'HEAD^2^{commit}' >/dev/null; then
             base="$(git rev-parse --verify 'HEAD^1^{commit}')"
           fi
+          if [ -z "$base" ]; then
+            base="$(git rev-parse --verify HEAD^{commit})"
+          fi
           echo "changed-file base: ${base:-<none>}"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
       - name: Diff coverage report
-        run: node cli/scripts/diff_coverage.mjs --lcov cli/coverage/unit-lcov.info --base "$NEXUS_CHANGED_BASE" --min 0 --json diff-coverage.json
+        run: node cli/scripts/diff_coverage.mjs --lcov cli/coverage/unit-lcov.info --base "$NEXUS_CHANGED_BASE" --min 6.37 --json diff-coverage.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

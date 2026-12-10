@@ -163,14 +163,20 @@ test("the required test-matrix checks fail unless every gate and every shard leg
   // Check names `test-matrix (22)` and `test-matrix (24)` come from the job id and this matrix; a `name:` would change them.
   assert.match(aggregate, /^ {8}node: \[22, 24\]$/m);
   assert.doesNotMatch(aggregate, /^ {4}name:/m);
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage\]$/m);
   // A skipped required check counts as passing, so the job must run whatever happened to the jobs it needs.
   assert.match(aggregate, /^ {4}if: \$\{\{ always\(\) \}\}$/m);
   assert.doesNotMatch(aggregate, /continue-on-error/);
   assert.match(aggregate, /GATES_RESULT: \$\{\{ needs\.test-gates\.result \}\}/);
   assert.match(aggregate, /SHARDS_RESULT: \$\{\{ needs\.test-shard\.result \}\}/);
+  assert.match(aggregate, /COVERAGE_RESULT: \$\{\{ needs\.diff-coverage\.result \}\}/);
   assert.match(aggregate, /^ {10}test "\$GATES_RESULT" = success$/m);
   assert.match(aggregate, /^ {10}test "\$SHARDS_RESULT" = success$/m);
+  assert.match(aggregate, /^ {10}test "\$COVERAGE_RESULT" = success$/m);
+  const coverage = jobSection(ci, "diff-coverage");
+  assert.match(coverage, /^ {4}name: diff coverage$/m, "changed-line coverage is a named required job");
+  assert.match(coverage, /diff_coverage\.mjs --lcov cli\/coverage\/unit-lcov\.info --base "\$NEXUS_CHANGED_BASE" --min 6\.37/);
+  assert.match(coverage, /if \[ -z "\$base" \]; then\n\s+base="\$\(git rev-parse --verify HEAD\^\{commit\}\)"/m, "manual runs resolve a valid no-change base");
   assert.match(ci, /^ {2}linux-x86_64:$/m, "the packaging check keeps its name");
 });
 
