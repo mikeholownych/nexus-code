@@ -301,7 +301,11 @@ fn descriptor_matches_path<F: AsRawFd>(file: &F, path: &Path) -> io::Result<bool
     // SAFETY: fstat initialized the structure after returning success.
     let opened = unsafe { opened.assume_init() };
     let named = fs::metadata(path)?;
-    Ok(opened.st_dev as u64 == named.dev() && opened.st_ino as u64 == named.ino())
+    #[cfg(target_os = "macos")]
+    let identity_matches = opened.st_dev as u64 == named.dev() && opened.st_ino == named.ino();
+    #[cfg(target_os = "linux")]
+    let identity_matches = opened.st_dev == named.dev() && opened.st_ino == named.ino();
+    Ok(identity_matches)
 }
 
 static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
