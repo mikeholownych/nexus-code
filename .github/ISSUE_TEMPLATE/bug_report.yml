@@ -11,11 +11,24 @@ body:
       placeholder: Version output, release tag or source commit, and installer/package/source method
     validations:
       required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: "Support levels are in CONTRIBUTING.md: Linux and WSL are supported; macOS is best-effort; Windows is planned."
+      options:
+        - Linux (supported)
+        - WSL (supported through the Linux client)
+        - macOS (best-effort)
+        - Windows (planned, not supported)
+        - Other
+    validations:
+      required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: OS, architecture, Node.js version, terminal, provider/model if relevant. No credentials.
+      description: OS version, architecture, Node.js version, terminal, provider/model if relevant. No credentials.
     validations:
       required: true
   - type: textarea
