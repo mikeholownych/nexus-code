@@ -2613,7 +2613,8 @@ mod tests {
         fs::rename(&replacement_path, &opened_path).unwrap();
         assert!(
             !descriptor_matches_path(&opened, &opened_path).unwrap(),
-            "a replacement at F_GETPATH's returned path must not be trusted for the open descriptor");
+            "a replacement at F_GETPATH's returned path must not be trusted for the open descriptor"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
