@@ -121,6 +121,8 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
   let flowDepth = 0;
   let quote: "'" | '"' | null = null;
   for (const line of source.replace(/\r\n?/g, "\n").split("\n")) {
+    const quotedKeys = line.matchAll(/(?:^|[,{]\s*|\s+)("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:/g);
+    if ([...quotedKeys].some((match) => decodeYamlScalar(match[1]) === "run")) return true;
     if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)
       || flowDepth > 0 && /^\s*(?:"run"|'run'|run)\s*:/.test(line)) return true;
     quote = null;

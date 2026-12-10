@@ -124,17 +124,21 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   ]);
 });
 
-test("flow-style workflow run commands fail closed and cannot bypass inventory discovery", async (t) => {
+test("flow-style workflow run commands and escaped run keys fail closed", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk11-flow-workflow-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const workflowDir = path.join(root, ".github/workflows");
   fs.mkdirSync(workflowDir, { recursive: true });
-  const workflow = ".github/workflows/flow-run.yml";
-  fs.writeFileSync(path.join(root, workflow), `jobs: { build: { runs-on: ubuntu-latest, steps: [{ run: "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const flowWorkflow = ".github/workflows/flow-run.yml";
+  fs.writeFileSync(path.join(root, flowWorkflow), `jobs: { build: { runs-on: ubuntu-latest, steps: [{ run: "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const escapedFlowWorkflow = ".github/workflows/escaped-flow-run.yml";
+  fs.writeFileSync(path.join(root, escapedFlowWorkflow), `jobs: { build: { steps: [{ "r\\u0075n": "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const escapedBlockWorkflow = ".github/workflows/escaped-block-run.yml";
+  fs.writeFileSync(path.join(root, escapedBlockWorkflow), `jobs:\n  build:\n    steps:\n      - "r\\u0075n": "node cli/bin/nexus.js verify --json"\n`);
 
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
-  assert.deepEqual(findWorkflowCandidates(root), [workflow]);
-  assert.throws(() => assertWorkflowCandidatesInventoried(root, [workflow]), /flow-style workflow run/);
+  assert.deepEqual(findWorkflowCandidates(root), [escapedBlockWorkflow, escapedFlowWorkflow, flowWorkflow]);
+  assert.throws(() => assertWorkflowCandidatesInventoried(root, [flowWorkflow]), /flow-style workflow run/);
 });
 
 test("new in-process bypass candidates in unlisted source files are rejected", async () => {
