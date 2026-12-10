@@ -13,19 +13,24 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { credentialStorageHome } from "./client.js";
+import { credentialStorageHome, shellCredentialSetting } from "./client.js";
 import { acquireFileGuard, releaseFileGuard } from "./core/file_guard.js";
 import { writePrivateFile } from "./core/durable_file.js";
 import {
   activeKeychainEnvironment,
+  deleteApiKey,
   deleteKeychainSecret,
   getKeychainSecret,
   keychainAccountFor,
+  readConfigEnvSecret,
   readApiKey,
+  removeConfigEnvSecret,
   setKeychainSecret,
+  writeConfigEnvSecret,
   type KeychainBackendKind,
   type KeychainEnvironment,
 } from "./keychain.js";
+import { providerDefinition } from "./providers.js";
 
 export type StoredCredential =
   | { type: "api"; key: string; label?: string; savedAt: string }
@@ -253,7 +258,12 @@ export function localEndpointCredentials(): Array<{ origin: string; key: string 
 export function hasUnavailableLocalEndpointCredential(endpoint: string): boolean {
   const id = localEndpointCredentialId(endpoint);
   if (!id) return false;
-  const record = readStore().providers[id];
+  let record: unknown;
+  try {
+    record = readStore().providers[id];
+  } catch {
+    return true;
+  }
   if (record === undefined) return false;
   const hydrated = hydrateRecord(record, id);
   return !hydrated || hydrated.credential.type !== "api";
@@ -272,13 +282,21 @@ function readJson(file: string): any {
 }
 
 function readStore(): StoreFile {
-  const raw = readJson(credentialsPath());
-  if (Array.isArray(raw) || (raw && typeof raw === "object" && Array.isArray(raw.providers))) {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(fs.readFileSync(credentialsPath(), "utf8")) as unknown;
+  } catch (error: unknown) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return { version: 1, providers: {} };
+    throw new Error("The Nexus credential store is unreadable or has an unsupported format.");
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("The Nexus credential store has an unsupported format.");
   }
-  return raw && typeof raw === "object" && raw.providers && typeof raw.providers === "object"
-    ? { version: 1, providers: raw.providers }
-    : { version: 1, providers: {} };
+  const candidate = raw as { version?: unknown; providers?: unknown };
+  if (candidate.version !== 1 || !candidate.providers || typeof candidate.providers !== "object" || Array.isArray(candidate.providers)) {
+    throw new Error("The Nexus credential store has an unsupported format.");
+  }
+  return { version: 1, providers: candidate.providers as Record<string, StoredRecord> };
 }
 
 function readStoreForWrite(): StoreFile {
@@ -314,9 +332,36 @@ function restoreKeychainSecret(account: string, previous: ReturnType<typeof getK
   if (previous.status === "not_found") {
     const removed = deleteKeychainSecret(account, options);
     if (!removed.available || removed.error) throw new Error(`Could not remove the uncommitted OS keychain credential: ${removed.error ?? "keychain unavailable"}.`);
+    if (!removed.deleted && getKeychainSecret(account, options).status !== "not_found") {
+      throw new Error("Could not confirm removal of the uncommitted OS keychain credential.");
+    }
     return;
   }
   throw new Error("The previous OS keychain credential state could not be restored safely.");
+}
+
+function saveProviderApiFallback(
+  store: StoreFile,
+  providerId: string,
+  envVar: string,
+  credential: Extract<StoredCredential, { type: "api" }>,
+): void {
+  const home = credentialStorageHome();
+  const previousFallback = readConfigEnvSecret(envVar, home);
+  writeConfigEnvSecret(envVar, credential.key, home);
+  if (!(providerId in store.providers)) return;
+  delete store.providers[providerId];
+  try {
+    writeStore(store);
+  } catch (writeError) {
+    try {
+      if (previousFallback === undefined) removeConfigEnvSecret(envVar, home);
+      else writeConfigEnvSecret(envVar, previousFallback, home);
+    } catch (rollbackError) {
+      throw new AggregateError([writeError, rollbackError], "Credential fallback update failed and its previous config.env value could not be restored.");
+    }
+    throw writeError;
+  }
 }
 
 function withCredentialStoreGuard<T>(callback: () => T): T {
@@ -383,6 +428,17 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
     if (written.reason === "locked-or-error") {
       throw new Error(`Could not store credential in the available OS keychain: ${written.error ?? written.reason}.`);
     }
+    const envVar = providerDefinition(providerId)?.credentialEnv;
+    if (!envVar) {
+      if (providerId.startsWith(LOCAL_ENDPOINT_CREDENTIAL_PREFIX)) {
+        store.providers[providerId] = credential;
+        writeStore(store);
+        return;
+      }
+      throw new Error("The OS keychain is unavailable and this provider has no config.env fallback variable.");
+    }
+    saveProviderApiFallback(store, providerId, envVar, credential);
+    return;
   }
   store.providers[providerId] = credential;
   writeStore(store);
@@ -394,6 +450,11 @@ function removeCredentialUnlocked(providerId: string): boolean {
   const existing = store.providers[providerId];
   if (isKeychainApiMarker(existing) && !isKeychainApiReference(existing, providerId)) {
     throw new Error("The keychain credential reference is malformed; refusing to remove its unknown secret.");
+  }
+  const providerEnvVar = providerDefinition(providerId)?.credentialEnv;
+  if (existing === undefined && providerEnvVar) {
+    const removed = deleteApiKey(providerEnvVar, keychainOptions());
+    return removed.removedFromKeychain || removed.removedFromConfigEnv;
   }
   const isKeychainRef = isKeychainApiReference(existing, providerId);
   const account = isKeychainRef
@@ -599,7 +660,7 @@ export function providerApiKey(providerId: string, envVar?: string): string | un
 }
 
 export function resolveCredential(providerId: string, envVar?: string): ResolvedCredential | undefined {
-  const env = envVar ? process.env[envVar]?.trim() : undefined;
+  const env = envVar ? shellCredentialSetting(envVar) : undefined;
   if (env) return { source: `$${envVar}`, kind: "env", storage: "env", refreshable: false, credential: { type: "api", key: env, savedAt: now() } };
   const own = readStore().providers[providerId];
   if (own) {

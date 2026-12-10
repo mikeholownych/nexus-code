@@ -29,6 +29,7 @@ import {
 import {
   commitLocalEndpointSetup,
   credentialsPath,
+  hasUnavailableLocalEndpointCredential,
   localEndpointCredential,
   localEndpointCredentials,
   removeCredential,
@@ -600,8 +601,16 @@ describe("S-4 API key store with config.env fallback", () => {
       platform: "darwin", env: {}, home: keychainHome, hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
     };
     storeApiKey("OPENAI_API_KEY", "sk-delete-error", keychainEnv);
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-fallback-for-partial-delete", keychainHome);
     mac.setFailure("delete", { status: 36, stdout: "", stderr: "keychain locked" });
-    assert.throws(() => deleteApiKey("OPENAI_API_KEY", keychainEnv), /OS keychain deletion failed/i);
+    assert.throws(() => deleteApiKey("OPENAI_API_KEY", keychainEnv), (error: unknown) => {
+      assert.ok(error instanceof AggregateError);
+      assert.match(error.message, /OS keychain deletion failed/i);
+      assert.deepEqual((error as AggregateError & { result?: unknown }).result, { removedFromKeychain: false, removedFromConfigEnv: true });
+      return true;
+    });
+    assert.equal(mac.entries.size, 1, "failed keychain deletion leaves the OS credential available for retry");
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", keychainHome), undefined, "the removed fallback is reported");
   });
 
   test("reports an unavailable keychain when no config.env fallback can confirm deletion", () => {
@@ -927,9 +936,13 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     CLEANUPS.push(home);
     setCredentialAuthority({}, home);
     setKeychainEnvironmentForTests({ platform: "darwin", env: { NEXUS_DISABLE_KEYCHAIN: "1" }, home });
-    saveCredential("openai", { type: "api", key: "sk-original-file", savedAt: "2026-12-10T00:00:00Z" });
-    const stored = JSON.parse(fs.readFileSync(credentialsPath(), "utf8")) as { providers: Record<string, unknown> };
-    stored.providers.openai = { type: "api", storage: "keychain", backend: "macos-keychain", account: "other-account", savedAt: "2026-12-10T00:00:00Z" };
+    const stored = {
+      version: 1,
+      providers: {
+        openai: { type: "api", storage: "keychain", backend: "macos-keychain", account: "other-account", savedAt: "2026-12-10T00:00:00Z" },
+      },
+    } as { version: number; providers: Record<string, unknown> };
+    fs.mkdirSync(path.dirname(credentialsPath()), { recursive: true, mode: 0o700 });
     fs.writeFileSync(credentialsPath(), `${JSON.stringify(stored)}\n`, { mode: 0o600 });
     assert.throws(() => saveCredential("openai", { type: "api", key: "sk-new", savedAt: "2026-12-10T00:01:00Z" }), /reference is malformed/i);
     assert.throws(() => removeCredential("openai"), /reference is malformed/i);
@@ -1008,5 +1021,100 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     assert.equal(fs.readFileSync(credentialsPath(), "utf8"), previousStore);
     const resolved = resolveCredential("openai", "OPENAI_API_KEY");
     assert.equal(resolved?.credential.type === "api" ? resolved.credential.key : undefined, "sk-before-failed-remove");
+  });
+
+  test("stores a provider API key in config.env when the OS keychain is unavailable", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    setKeychainEnvironmentForTests({ platform: "darwin", env: { NEXUS_DISABLE_KEYCHAIN: "1" }, home });
+    const secret = "sk-config-env-fallback-only";
+
+    saveCredential("openai", { type: "api", key: secret, savedAt: "2026-12-10T00:00:00Z" });
+
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), secret);
+    assert.equal(fs.existsSync(credentialsPath()), false, "provider API keys must not fall back to credentials.json");
+    const resolved = resolveCredential("openai", "OPENAI_API_KEY");
+    assert.equal(resolved?.storage, "config.env");
+    assert.equal(resolved?.credential.type === "api" ? resolved.credential.key : undefined, secret);
+    assert.equal(removeCredential("openai"), true);
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined);
+  });
+
+  test("prefers the keychain over a config.env value already loaded into process.env", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({ OPENAI_API_KEY: "sk-stale-config-env" }, home, {});
+    const mac = createFakeMacKeyring();
+    setKeychainEnvironmentForTests({
+      platform: "darwin", env: {}, home, service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    });
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-stale-config-env", home);
+    process.env.OPENAI_API_KEY = "sk-stale-config-env";
+    saveCredential("openai", { type: "api", key: "sk-keychain-wins", savedAt: "2026-12-10T00:00:00Z" });
+
+    const resolved = resolveCredential("openai", "OPENAI_API_KEY");
+
+    assert.equal(resolved?.storage, "keychain");
+    assert.equal(resolved?.credential.type === "api" ? resolved.credential.key : undefined, "sk-keychain-wins");
+  });
+
+  test("ignores an unreadable or symlinked config.env during credential discovery", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const directory = path.join(home, ".config", "nexus");
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const target = path.join(home, "outside-config.env");
+    fs.writeFileSync(target, "OPENAI_API_KEY=sk-outside\n", { mode: 0o600 });
+    fs.symlinkSync(target, path.join(directory, "config.env"));
+    const options: KeychainEnvironment = { platform: "darwin", env: { NEXUS_DISABLE_KEYCHAIN: "1" }, home };
+
+    assert.equal(readApiKey("OPENAI_API_KEY", options), undefined);
+  });
+
+  test("fails closed on a malformed credential store when checking endpoint credential binding", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    const endpoint = "http://127.0.0.1:18765/v1";
+    fs.mkdirSync(path.dirname(credentialsPath()), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(credentialsPath(), "{ malformed", { mode: 0o600 });
+
+    assert.equal(hasUnavailableLocalEndpointCredential(endpoint), true);
+    assert.equal(mayBindCredential("sk-caller-supplied", endpoint), false);
+  });
+
+  test("reports a keychain rollback when deletion returns not-found but the uncommitted secret remains", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    const mac = createFakeMacKeyring();
+    const activeEnv: KeychainEnvironment = {
+      platform: "darwin", env: {}, home, service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    setKeychainEnvironmentForTests(activeEnv);
+    let writes = 0;
+    setCredentialStoreWriteForTests(() => {
+      writes += 1;
+      if (writes === 1) throw new Error("injected credential store write failure");
+    });
+    setKeychainEnvironmentForTests({
+      ...activeEnv,
+      runner(input) {
+        if (input.args[0] === "delete-generic-password") {
+          return { status: 44, stdout: "", stderr: "item not found" };
+        }
+        return mac.runner(input);
+      },
+    });
+
+    assert.throws(
+      () => saveCredential("openai", { type: "api", key: "sk-uncommitted", savedAt: "2026-12-10T00:00:00Z" }),
+      (error: unknown) => error instanceof AggregateError && /previous keychain state could not be restored/i.test(error.message),
+    );
+    assert.equal(mac.entries.get(`${DEFAULT_KEYCHAIN_SERVICE}\0${keychainAccountFor(home, "openai")}`), "sk-uncommitted");
+    assert.equal(fs.existsSync(credentialsPath()), false);
   });
 });

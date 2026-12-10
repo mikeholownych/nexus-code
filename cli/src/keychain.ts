@@ -66,6 +66,17 @@ export type ApiKeyReadResult =
   | { value: string; storage: "keychain"; backend: KeychainBackendKind }
   | { value: string; storage: "config.env"; file: string };
 
+export class ApiKeyDeletionError extends AggregateError {
+  constructor(
+    errors: Iterable<unknown>,
+    readonly result: { removedFromKeychain: boolean; removedFromConfigEnv: boolean },
+  ) {
+    const failures = [...errors];
+    super(failures, `API-key deletion was incomplete: ${failures.map((failure) => failure instanceof Error ? failure.message : String(failure)).join("; ")}`);
+    this.name = "ApiKeyDeletionError";
+  }
+}
+
 export const DEFAULT_KEYCHAIN_SERVICE = "nexus-code";
 const MACOS_SECURITY_PATH = "/usr/bin/security";
 const LINUX_SECRET_TOOL_CANDIDATES = ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"];
@@ -640,7 +651,10 @@ export function deleteApiKey(
   if (configEnvReadError) failures.push(new Error("config.env could not be checked before deletion.", { cause: configEnvReadError }));
   if (configEnvError) failures.push(new Error("config.env cleanup failed.", { cause: configEnvError }));
   if (failures.length > 0) {
-    throw new AggregateError(failures, `API-key deletion was incomplete: ${failures.map((failure) => failure.message).join("; ")}`);
+    throw new ApiKeyDeletionError(failures, {
+      removedFromKeychain: keychainResult.deleted,
+      removedFromConfigEnv,
+    });
   }
   return {
     removedFromKeychain: keychainResult.deleted,

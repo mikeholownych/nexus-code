@@ -113,14 +113,20 @@ function readGatewayTokenFile(): string | undefined {
  * Undefined until loadEnvironment() records it; until then nothing but the operator has written process.env.
  */
 let credentialAuthority: Readonly<Record<string, string | undefined>> | undefined;
+let credentialShellEnvironment: Readonly<Record<string, string | undefined>> | undefined;
 /**
  * The operator's home directory as resolved when the authority was recorded: the stored credentials (config.env, the
  * gateway token file) are read from there, never from a HOME that an env file set later.
  */
 let credentialHome: string | undefined;
 
-export function setCredentialAuthority(settings: Record<string, string | undefined>, operatorHome: string = os.homedir()): void {
+export function setCredentialAuthority(
+  settings: Record<string, string | undefined>,
+  operatorHome: string = os.homedir(),
+  shellSettings: Record<string, string | undefined> = settings,
+): void {
   credentialAuthority = Object.freeze({ ...settings });
+  credentialShellEnvironment = Object.freeze({ ...shellSettings });
   credentialHome = operatorHome;
 }
 
@@ -136,6 +142,15 @@ function authoritySetting(key: string): string | undefined {
 /** A setting as the operator configured it (operator environment + config.env; never a project or install .env). */
 export function operatorSetting(key: string): string | undefined {
   return authoritySetting(key);
+}
+
+/**
+ * A process credential supplied by the operator's shell before dotenv files were loaded.
+ * Stored config.env values are resolved through the keychain-backed credential store instead.
+ */
+export function shellCredentialSetting(key: string): string | undefined {
+  const value = (credentialShellEnvironment ? credentialShellEnvironment[key] : process.env[key])?.trim();
+  return value || undefined;
 }
 
 setLocalityAuthorityResolver(operatorSetting);

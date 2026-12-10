@@ -93,7 +93,7 @@ const operator = (settings: Record<string, string>) => {
 };
 const write = (rel: string, data: unknown) => {
   const file = path.join(home, rel);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   fs.writeFileSync(file, typeof data === "string" ? data : JSON.stringify(data), { mode: 0o600 });
   return file;
 };
@@ -102,16 +102,18 @@ const cfg = (o: Partial<HarnessConfig> = {}): HarnessConfig => ({ endpoint: "htt
 // ---------------------------------------------------------------- credentials
 
 describe("credentials: precedence and other clients' sign-ins", () => {
-  test("Nexus's store is owner-only; env outranks it; removing it leaves other clients' connections", () => {
+  test("API credentials use private config.env fallback; shell env outranks it; removing it leaves other clients' connections", () => {
     write(".local/share/opencode/auth.json", { openrouter: { type: "api", key: "sk-or-OPENCODE" } });
     assert.equal(resolveCredential("openrouter", "OPENROUTER_API_KEY")?.source, "opencode");
     saveCredential("openrouter", { type: "api", key: "sk-or-NEXUS", savedAt: "t" });
-    assert.equal(fs.statSync(credentialsPath()).mode & 0o777, 0o600);
-    assert.equal(fs.statSync(path.dirname(credentialsPath())).mode & 0o777, 0o700);
-    assert.equal(resolveCredential("openrouter", "OPENROUTER_API_KEY")?.source, "Nexus");
-    process.env.OPENROUTER_API_KEY = "sk-or-ENV";
+    const configEnv = path.join(home, ".config", "nexus", "config.env");
+    assert.equal(fs.statSync(configEnv).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.dirname(configEnv)).mode & 0o777, 0o700);
+    assert.equal(fs.existsSync(credentialsPath()), false);
+    assert.equal(resolveCredential("openrouter", "OPENROUTER_API_KEY")?.storage, "config.env");
+    operator({ OPENROUTER_API_KEY: "sk-or-ENV" });
     assert.equal(resolveCredential("openrouter", "OPENROUTER_API_KEY")?.source, "$OPENROUTER_API_KEY");
-    delete process.env.OPENROUTER_API_KEY;
+    operator({});
     assert.equal(removeCredential("openrouter"), true);
     assert.equal(resolveCredential("openrouter", "OPENROUTER_API_KEY")?.source, "opencode");
   });
@@ -162,7 +164,7 @@ describe("credentials: precedence and other clients' sign-ins", () => {
       import { saveCredential } from "${path.resolve(process.cwd(), "src/credentials.ts")}";
       while (!fs.existsSync(process.env.RELEASE_FILE)) {}
       for (let index = 0; index < 100; index++) {
-        saveCredential(process.env.PROVIDER_PREFIX + index, { type: "api", key: "synthetic-key", savedAt: "now" });
+        saveCredential(process.env.PROVIDER_PREFIX + index, { type: "oauth", access: "synthetic-token", savedAt: "now" });
       }
     `;
     const save = (providerPrefix: string) => spawn(process.execPath, ["--import", path.resolve(process.cwd(), "node_modules/tsx/dist/esm/index.mjs"), "--input-type=module", "--eval", script], {
@@ -183,7 +185,7 @@ describe("credentials: precedence and other clients' sign-ins", () => {
       const store = JSON.parse(fs.readFileSync(credentialsPath(), "utf8"));
       assert.equal(Object.keys(store.providers).length, 400, "every concurrent save remains durable");
       for (const prefix of ["a", "b", "c", "d"]) {
-        for (let index = 0; index < 100; index++) assert.equal(store.providers[`${prefix}${index}`].key, "synthetic-key");
+        for (let index = 0; index < 100; index++) assert.equal(store.providers[`${prefix}${index}`].access, "synthetic-token");
       }
     } finally {
       fs.rmSync(release, { force: true });
@@ -477,7 +479,7 @@ describe("connecting from the picker", () => {
   test("CLI local setup catches persistence failure and leaves prior config and credentials unchanged", async () => {
     const local = await mock((s, res) => json(res, s.headers.authorization === "Bearer cli-pending-key" ? 200 : 401, { data: [{ id: "safe-model" }] }));
     const configDir = path.join(home, ".config/nexus");
-    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
     const target = path.join(home, "prior-config.env");
     const previous = 'LOCAL_LLM_ENDPOINT="http://127.0.0.1:9/v1"\nLOCAL_LLM_MODEL="prior-model"\n';
     fs.writeFileSync(target, previous, { mode: 0o600 });
@@ -717,9 +719,11 @@ describe("connecting from the picker", () => {
       const good = await connectWithKey(cfg(), "anthropic", "  sk-ant-GOOD\n");
       assert.equal(good.ok, true);
       assert.match(good.message, /2 models/);
-      assert.equal(fs.statSync(credentialsPath()).mode & 0o777, 0o600);
-      assert.equal(resolveCredential("anthropic", "ANTHROPIC_API_KEY")?.source, "Nexus");
-      process.env.ANTHROPIC_API_KEY = "sk-env";
+      const configEnv = path.join(home, ".config", "nexus", "config.env");
+      assert.equal(fs.statSync(configEnv).mode & 0o777, 0o600);
+      assert.equal(fs.existsSync(credentialsPath()), false);
+      assert.equal(resolveCredential("anthropic", "ANTHROPIC_API_KEY")?.storage, "config.env");
+      operator({ ANTHROPIC_API_KEY: "sk-env" });
       assert.match(disconnect("anthropic").message, /still connected via \$ANTHROPIC_API_KEY/);
     } finally { await m.close(); }
   });
@@ -943,7 +947,7 @@ describe("connecting from the picker", () => {
     const prior = await mock((s, res) => json(res, s.headers.authorization === "Bearer pending-with-prior" ? 200 : 401, { data: [{ id: "model-b" }] }));
     const repo = makeRepo();
     const configDir = path.join(home, ".config/nexus");
-    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
     const configTarget = path.join(home, "previous-config.env");
     const previousConfig = 'LOCAL_LLM_ENDPOINT="http://127.0.0.1:9/v1"\nLOCAL_LLM_MODEL="previous-model"\n';
     fs.writeFileSync(configTarget, previousConfig, { mode: 0o600 });
@@ -962,7 +966,7 @@ describe("connecting from the picker", () => {
         if (found) return found;
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      assert.fail("event not seen");
+      assert.fail(`event not seen: ${JSON.stringify(events())}`);
     };
     const choosePendingModel = async (endpoint: string, key: string, model: string) => {
       const n = ++sequence;
@@ -1086,16 +1090,12 @@ describe("connecting from the picker", () => {
     const local = await mock((s, res) => json(res, s.headers.authorization === "Bearer pending-secret" ? 200 : 401, { data: [{ id: "pending-model" }] }));
     const repo = makeRepo();
     const configDir = path.join(home, ".config/nexus");
-    fs.mkdirSync(configDir, { recursive: true });
+    fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
     const configTarget = path.join(home, "previous-config.env");
     const previousConfig = 'LOCAL_LLM_ENDPOINT="http://127.0.0.1:9/v1"\nLOCAL_LLM_MODEL="previous-model"\n';
     fs.writeFileSync(configTarget, previousConfig, { mode: 0o600 });
     const configFile = path.join(configDir, "config.env");
     fs.symlinkSync(configTarget, configFile);
-    const malformedStore = '{"version":1,"providers": [malformed';
-    fs.writeFileSync(credentialsPath(), malformedStore, { mode: 0o640 });
-    fs.chmodSync(credentialsPath(), 0o640);
-    const credentialMode = fs.statSync(credentialsPath()).mode & 0o777;
     const app = new ApplicationCore({ endpoint: "http://127.0.0.1:9/v1", model: "previous-model", maxSteps: 3, temperature: 0, workspace: repo, shell: "bash" } as any);
     const lines: string[] = [];
     const server = new SidecarServer({ app, mode: "auto", write: (line) => lines.push(line) });
@@ -1116,6 +1116,10 @@ describe("connecting from the picker", () => {
       await send({ type: "models.list", id: "malformed-models" });
       const catalog = await waitFor((event) => event.type === "models.catalog" && event.id === "malformed-models");
       assert.ok(catalog.models.some((entry: any) => entry.provider === "appliance" && entry.id === "pending-model"));
+      const malformedStore = '{"version":1,"providers": [malformed';
+      fs.writeFileSync(credentialsPath(), malformedStore, { mode: 0o640 });
+      fs.chmodSync(credentialsPath(), 0o640);
+      const credentialMode = fs.statSync(credentialsPath()).mode & 0o777;
       await send({ type: "model.select", id: "malformed-select", provider: "appliance", model: "pending-model" });
       const selected = await waitFor((event) => event.type === "model.result" && event.id === "malformed-select");
       assert.equal(selected.success, false, "the credential store must fail closed before either file is changed");
@@ -1123,7 +1127,7 @@ describe("connecting from the picker", () => {
       assert.equal(fs.statSync(credentialsPath()).mode & 0o777, credentialMode);
       assert.equal(fs.readlinkSync(configFile), configTarget);
       assert.equal(fs.readFileSync(configTarget, "utf8"), previousConfig);
-      assert.equal(localEndpointCredential(`${local.url}/v1`), undefined);
+      assert.throws(() => localEndpointCredential(`${local.url}/v1`), /credential store is unreadable/i);
     } finally {
       await server.shutdown();
       await local.close();
@@ -1136,7 +1140,7 @@ describe("connecting from the picker", () => {
     const repo = makeRepo();
     operator({ LOCAL_LLM_ENDPOINT: `${oldEndpoint.url}/v1` });
     const configFile = path.join(home, ".config/nexus/config.env");
-    fs.mkdirSync(path.dirname(configFile), { recursive: true });
+    fs.mkdirSync(path.dirname(configFile), { recursive: true, mode: 0o700 });
     const previous = `LOCAL_LLM_ENDPOINT=${JSON.stringify(`${oldEndpoint.url}/v1`)}\nLOCAL_LLM_MODEL="old-model"\n`;
     fs.writeFileSync(configFile, previous, { mode: 0o600 });
     const app = new ApplicationCore({ endpoint: `${oldEndpoint.url}/v1`, model: "old-model", maxSteps: 3, temperature: 0, workspace: repo, shell: "bash" } as any);
