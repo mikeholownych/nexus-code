@@ -267,7 +267,12 @@ test("workflow NODE_OPTIONS preloads fail closed even when their workflow path i
   fs.writeFileSync(path.join(workflowDir, "github-env-preload.yml"), `jobs:\n  check:\n    steps:\n      - run: echo "NODE_OPTIONS=--require ./scripts/require-preload.cjs" >> "$GITHUB_ENV"\n`);
   fs.writeFileSync(path.join(workflowDir, "alias-preload.yml"), `env:\n  PRELOAD: &loader --require ./scripts/require-preload.cjs\n  NODE_OPTIONS: *loader\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "quoted-key-preload.yml"), `env:\n  "NODE_OPTIONS": --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "escaped-key-preload.yml"), `env:\n  "\\u004EODE_OPTIONS": --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "hex-escaped-key-preload.yml"), `env:\n  "\\x4EODE_OPTIONS": --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "flow-map-preload.yml"), `env: { NODE_OPTIONS: --import ./scripts/import-preload.mjs }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "flow-escaped-key-preload.yml"), `env: { "\\u004EODE_OPTIONS": --import ./scripts/import-preload.mjs }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "flow-hex-escaped-key-preload.yml"), `env: { "\\x4EODE_OPTIONS": --import ./scripts/import-preload.mjs }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "anchor-block-preload.yml"), `env:\n  NODE_OPTIONS: &loader >-\n    --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "benign-node-options.yml"), `env: { NODE_OPTIONS: --max-old-space-size=4096 }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(scriptDir, "require-preload.cjs"), `const { ApplicationCore } = require("../cli/src/core/app.js");\nnew ApplicationCore({});\n`);
   fs.writeFileSync(path.join(scriptDir, "import-preload.mjs"), `import { createAdmittedApplicationCore } from "../cli/src/core/app.js";\ncreateAdmittedApplicationCore({});\n`);
@@ -275,8 +280,13 @@ test("workflow NODE_OPTIONS preloads fail closed even when their workflow path i
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
   const preloadWorkflows = [
     ".github/workflows/alias-preload.yml",
+    ".github/workflows/anchor-block-preload.yml",
+    ".github/workflows/escaped-key-preload.yml",
+    ".github/workflows/flow-escaped-key-preload.yml",
+    ".github/workflows/flow-hex-escaped-key-preload.yml",
     ".github/workflows/flow-map-preload.yml",
     ".github/workflows/github-env-preload.yml",
+    ".github/workflows/hex-escaped-key-preload.yml",
     ".github/workflows/import-preload.yml",
     ".github/workflows/quoted-key-preload.yml",
     ".github/workflows/require-preload.yml",
