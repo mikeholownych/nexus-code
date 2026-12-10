@@ -126,8 +126,7 @@
       "label": "lane:provider",
       "needsProposal": false,
       "paths": [
-        "cli/src/providers.catalog.json",
-        "cli/test/providers_catalog.test.ts"
+        "cli/src/providers.catalog.json"
       ]
     },
     {
