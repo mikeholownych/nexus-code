@@ -311,5 +311,5 @@ export function hasVerification(registry: Registry, branch: string, state: Worki
     return false;
   }
   if (!key) return false;
-  return (registry.verifications ?? []).some((item) => item.branch === branch && item.tree === state.tree && (state.dirty || item.head === state.head) && macMatches(key, item));
+  return (registry.verifications ?? []).some((item) => item.branch === branch && item.head === state.head && item.tree === state.tree && macMatches(key, item));
 }

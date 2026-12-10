@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
-import { recordVerification, captureVerificationState, recordVerificationIfEligible } from "../src/worktrunk/verification.js";
+import { recordVerification, captureVerificationState, recordVerificationIfEligible, hasVerification } from "../src/worktrunk/verification.js";
 import { readRegistry, writeRegistry } from "../src/worktrunk/registry.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -81,6 +81,20 @@ test("a registry row with no mac or the wrong mac does not authorise a merge", (
     assert.equal(f.wt(f.dir, ["merge"]).success, false, "a forged mac is not a receipt");
     writeRegistry(common, reg);
     assert.equal(f.wt(f.dir, ["merge"]).success, true, "the recorded mac still matches");
+  } finally { f.cleanup(); }
+});
+
+test("a dirty verification receipt is still bound to the exact HEAD", () => {
+  const f = fixture();
+  try {
+    fs.writeFileSync(path.join(f.dir, "uncommitted.txt"), "verified work\n");
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
+    const reg = readRegistry(path.join(f.repo, ".git")).registry;
+    const verified = captureVerificationState(f.dir);
+    assert.ok(verified?.dirty);
+    assert.ok(reg.verifications?.[0]);
+    assert.equal(hasVerification(reg, "feat/r", { ...verified, head: "0".repeat(40) }, f.home), false,
+      "a matching working tree must not authorize a different HEAD");
   } finally { f.cleanup(); }
 });
 
