@@ -258,7 +258,9 @@ pub fn verify_descriptor_confinement<F: AsRawFd>(
                 std::io::Error::last_os_error()
             ));
         }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let end = buf.iter().position(|&b| b == 0).ok_or_else(|| {
+            "Security Violation: F_GETPATH returned an unterminated descriptor path".to_owned()
+        })?;
         let opened = Path::new(OsStr::from_bytes(&buf[..end]));
         let canon = opened.canonicalize().map_err(|e| {
             format!("Security Violation: Failed to canonicalize descriptor path: {e}")
@@ -269,6 +271,15 @@ pub fn verify_descriptor_confinement<F: AsRawFd>(
                 canon.display()
             ));
         }
+        let same_object = descriptor_matches_path(file, &canon).map_err(|e| {
+            format!("Security Violation: Failed to verify descriptor path identity: {e}")
+        })?;
+        if !same_object {
+            return Err(format!(
+                "Security Violation: Descriptor path changed while verifying confinement: {}",
+                canon.display()
+            ));
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -276,6 +287,15 @@ pub fn verify_descriptor_confinement<F: AsRawFd>(
         let _ = base_canon;
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn descriptor_matches_path(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let opened = file.metadata()?;
+    let named = fs::metadata(path)?;
+    Ok(opened.dev() == named.dev() && opened.ino() == named.ino())
 }
 
 static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2561,6 +2581,29 @@ mod tests {
         assert!(write_res.is_err());
         // Verify external file was NOT overwritten
         assert_eq!(fs::read_to_string(&ext_file).unwrap(), "external secret");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_descriptor_path_identity_rejects_replaced_file() {
+        let root =
+            std::env::temp_dir().join(format!("test_descriptor_identity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let opened_path = root.join("opened.txt");
+        let replacement_path = root.join("replacement.txt");
+        fs::write(&opened_path, "opened object").unwrap();
+        fs::write(&replacement_path, "replacement object").unwrap();
+        let opened = File::open(&opened_path).unwrap();
+
+        assert!(descriptor_matches_path(&opened, &opened_path).unwrap());
+        fs::rename(&opened_path, root.join("moved.txt")).unwrap();
+        fs::rename(&replacement_path, &opened_path).unwrap();
+        assert!(
+            !descriptor_matches_path(&opened, &opened_path).unwrap(),
+            "a replacement at F_GETPATH's returned path must not be trusted for the open descriptor");
 
         let _ = fs::remove_dir_all(&root);
     }
