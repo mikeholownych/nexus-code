@@ -139,6 +139,7 @@ import { AmbiguousSessionResumeError, type SessionData } from "./session.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
 import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
+import { verifyFlightLog } from "./flight.js";
 
 export interface SidecarOptions {
   app: ApplicationCore;
@@ -312,6 +313,20 @@ export class SidecarServer {
           return;
         }
         this.resumeProtocolSession(command.id, command.session);
+        return;
+      case "receipt.verify":
+        if (!this.requireExperimental("receipt.verify", command.id)) return;
+        if (this.activeTurn) {
+          this.emit({ type: "error", id: command.id, code: "BUSY", message: "A turn is active; receipt.verify is unavailable until it finishes." });
+          return;
+        }
+        try {
+          const recorder = this.app.getAgent().getFlightRecorder();
+          if (!recorder) throw new Error("current session has no flight recorder");
+          this.emit({ type: "receipt.verify.result", id: command.id, verdict: verifyFlightLog(recorder.getLogPath()) });
+        } catch {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "The current session flight log is missing or unreadable; its integrity was not verified." });
+        }
         return;
       case "steer":
         if (this.resumeRecoveryRequired) {
