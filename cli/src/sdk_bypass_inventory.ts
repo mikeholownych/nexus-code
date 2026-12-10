@@ -150,8 +150,16 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
       const endsInRunKey = /^\s*(?:"run"|'run'|run)\s*$/.test(line)
         || /[{,]\s*(?:"run"|'run'|run)\s*$/.test(line)
         || trailingQuotedKey !== undefined && decodeYamlScalar(trailingQuotedKey) === "run";
-      pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line));
-      if (/[{,]\s*\?\s+/.test(line)) return true;
+      const endsInExplicitRunKey = /(?:^|[{,])\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|run)\s*$/.test(line)
+        && (() => {
+          const key = line.match(/(?:^|[{,])\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|run)\s*$/)?.[1];
+          return key !== undefined && decodeYamlScalar(key) === "run";
+        })();
+      pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line)) || endsInExplicitRunKey;
+      const explicitFlowRunKey = line.match(/[{,]\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
+      if (explicitFlowRunKey && decodeYamlScalar(explicitFlowRunKey[1]) === "run") return true;
+      const decoratedFlowRunKey = line.match(/[{,]\s*(?:(?:!![^\s]+|!<[^>]+>|![^\s]+|&[A-Za-z0-9_-]+)\s+)+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
+      if (decoratedFlowRunKey && decodeYamlScalar(decoratedFlowRunKey[1]) === "run") return true;
       const quotedKeys = line.matchAll(/(?:^|[,{]\s*|\s+)("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:/g);
       if ([...quotedKeys].some((match) => decodeYamlScalar(match[1]) === "run")) return true;
       if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)
@@ -189,8 +197,17 @@ function hasWorkflowNodePreload(source: string): boolean {
   const multilineFlow = source.match(/\{[^}]*\bNODE_OPTIONS\b[^}]*\}/s)?.[0];
   if (multilineFlow?.includes("\n")) return true;
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  let pendingExplicitOptionsKey = false;
   for (let i = 0; i < lines.length; i++) {
-    if (/^\s*\?\s+|[,{]\s*\?\s+/.test(lines[i])) return true;
+    if (pendingExplicitOptionsKey) {
+      const value = lines[i].match(/^\s*:\s*(.*)$/)?.[1];
+      if (value !== undefined && nodeOptionsValueHasLoader(value)) return true;
+      pendingExplicitOptionsKey = false;
+    }
+    const explicitBlockKey = lines[i].match(/^\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*$/);
+    if (explicitBlockKey && decodeYamlScalar(explicitBlockKey[1]) === "NODE_OPTIONS") pendingExplicitOptionsKey = true;
+    const explicitFlowKey = lines[i].match(/[,{]\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:\s*([^,}]+)/);
+    if (explicitFlowKey && decodeYamlScalar(explicitFlowKey[1]) === "NODE_OPTIONS" && nodeOptionsValueHasLoader(explicitFlowKey[2])) return true;
     const taggedKey = lines[i].match(/(?:^|[,{])\s*(?:!![^\s]+|![^\s]+)\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:/);
     if (taggedKey && decodeYamlScalar(taggedKey[1]) === "NODE_OPTIONS") return true;
     const anchoredKey = lines[i].match(/(?:^|[,{])\s*&[A-Za-z0-9_-]+\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:/);
