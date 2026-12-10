@@ -121,6 +121,8 @@ function hasWorkflowNodePreload(source: string): boolean {
   if (extractWorkflowRunCommands(source).some(({ script }) => /\bNODE_OPTIONS\s*=/.test(script))) return true;
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i++) {
+    if (/^\s*\?\s+/.test(lines[i])) return true;
+    if (/(?:^|[,{])\s*(?:!![^\s]+|![^\s]+)\s+[^,:{}]+\s*:/.test(lines[i])) return true;
     const flowPairs = lines[i].matchAll(/[,{]\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:\s*([^,}]+)/g);
     for (const flowPair of flowPairs) {
       if (flowPair[1].startsWith('"') && flowPair[1].includes("\\")) return true;
