@@ -491,20 +491,26 @@ describe("SDK-7 / E-3: SidecarClient fail-closed approval wire invariants", () =
       );
     }
 
-    const noId = fakeChild();
-    const noIdClient = new SidecarClient(noId.child);
-    let noIdHandlerCalls = 0;
-    const noIdTurn = noIdClient.prompt("run", { onApproval: () => { noIdHandlerCalls += 1; return "approve"; } });
-    await tick();
-    await noId.say({ ...approvalReq("ignored", "lib-1"), id: undefined });
-    const observedNoIdHandlerCalls = noIdHandlerCalls;
-    const noIdCommands = noId.commands();
-    await noId.say(turnResult("lib-1", "INTERRUPTED"));
-    await noIdTurn;
-    noId.stdin.destroy();
-    noId.stdout.destroy();
-    assert.equal(observedNoIdHandlerCalls, 0, "approval without an id must never reach the handler");
-    assert.ok(noIdCommands.some((command) => command.type === "cancel"), "unaddressable approval must cancel the active turn");
+    for (const malformed of [
+      { ...approvalReq("ignored", "lib-1"), id: undefined },
+      { ...approvalReq("ignored", "lib-1"), id: undefined, turn_id: undefined },
+      { ...approvalReq("ignored", "lib-1"), id: undefined, turn_id: "foreign-turn" },
+    ]) {
+      const fake = fakeChild();
+      const client = new SidecarClient(fake.child);
+      let handlerCalls = 0;
+      const turn = client.prompt("run", { onApproval: () => { handlerCalls += 1; return "approve"; } });
+      await tick();
+      await fake.say(malformed);
+      const observedHandlerCalls = handlerCalls;
+      const observedCommands = fake.commands();
+      await fake.say(turnResult("lib-1", "INTERRUPTED"));
+      await turn;
+      fake.stdin.destroy();
+      fake.stdout.destroy();
+      assert.equal(observedHandlerCalls, 0, "approval without an id must never reach the handler");
+      assert.ok(observedCommands.some((command) => command.type === "cancel"), "unaddressable approval must cancel the active turn");
+    }
   });
 });
 

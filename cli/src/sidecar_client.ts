@@ -366,7 +366,7 @@ export class SidecarClient {
       const malformed = raw as Record<string, unknown>;
       this.emitter.emit("protocol-error", "a malformed approval.request event was dropped");
       if (typeof malformed.id === "string" && malformed.id.length > 0) this.write({ type: "deny", id: malformed.id });
-      else if (typeof malformed.turn_id === "string" && malformed.turn_id === this.activePrompt?.id) this.cancel();
+      else if (this.activePrompt) this.cancel();
       return;
     }
     const event = raw as SidecarEvent;
