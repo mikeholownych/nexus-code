@@ -108,6 +108,29 @@ function extractWorkflowRunCommands(source: string): Array<{ script: string; wor
   return commands;
 }
 
+function hasWorkflowNodePreload(source: string): boolean {
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const pair = yamlPair(lines[i]);
+    if (pair?.key !== "NODE_OPTIONS") continue;
+    let value = pair.value;
+    if (/^[|>]/.test(value)) {
+      const block: string[] = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j].trim() && indentation(lines[j]) <= pair.indent) break;
+        if (lines[j].trim()) block.push(lines[j].trim());
+        i = j;
+      }
+      value = block.join(" ");
+    }
+    const decoded = decodeYamlScalar(value);
+    if (/\$\{\{|\$[A-Za-z_{]/.test(decoded)) return true;
+    const words = shellCommandWords(decoded).flat();
+    if (words.some((word) => /^(?:-r|--require|--import|--loader|--experimental-loader)(?:=|$)/.test(word))) return true;
+  }
+  return false;
+}
+
 function shellCommandWords(source: string, depth = 0): string[][] {
   const nested: string[][] = [];
   if (depth < 8) {
@@ -394,13 +417,21 @@ function actionFiles(root: string): string[] {
 
 export function findWorkflowCandidates(root: string): string[] {
   return [...new Set([...workflowFiles(root), ...actionFiles(root)])]
-    .filter((file) => extractWorkflowRunCommands(fs.readFileSync(file, "utf8"))
-      .some(({ script, workingDirectory }) => shellCommandWords(script).some((words) => isNexusInvocation(words, workingDirectory, root))))
+    .filter((file) => {
+      const source = fs.readFileSync(file, "utf8");
+      return hasWorkflowNodePreload(source) || extractWorkflowRunCommands(source)
+        .some(({ script, workingDirectory }) => shellCommandWords(script).some((words) => isNexusInvocation(words, workingDirectory, root)));
+    })
     .map((file) => path.relative(root, file).split(path.sep).join("/"))
     .sort();
 }
 
 export function assertWorkflowCandidatesInventoried(root: string, inventoriedPaths: readonly string[]): void {
+  const unreviewedLoaders = [...new Set([...workflowFiles(root), ...actionFiles(root)])]
+    .filter((file) => hasWorkflowNodePreload(fs.readFileSync(file, "utf8")))
+    .map((file) => path.relative(root, file).split(path.sep).join("/"))
+    .sort();
+  if (unreviewedLoaders.length) throw new Error(`unreviewed workflow NODE_OPTIONS loader(s): ${unreviewedLoaders.join(", ")}`);
   const allowed = new Set(inventoriedPaths);
   const unknown = findWorkflowCandidates(root).filter((file) => !allowed.has(file));
   if (unknown.length) throw new Error(`unlisted Nexus workflow candidate(s): ${unknown.join(", ")}`);

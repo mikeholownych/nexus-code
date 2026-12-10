@@ -253,6 +253,24 @@ test("an unlisted candidate workflow is rejected, while an explicitly inventorie
   assert.doesNotThrow(() => assertWorkflowCandidatesInventoried(root, [".github/workflows/new-consumer.yml"]));
 });
 
+test("workflow NODE_OPTIONS preloads fail closed even when their workflow path is inventoried", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk11-node-options-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workflowDir = path.join(root, ".github/workflows");
+  const scriptDir = path.join(root, "scripts");
+  fs.mkdirSync(workflowDir, { recursive: true });
+  fs.mkdirSync(scriptDir, { recursive: true });
+  fs.writeFileSync(path.join(workflowDir, "require-preload.yml"), `env:\n  NODE_OPTIONS: --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "import-preload.yml"), `env:\n  NODE_OPTIONS: --import ./scripts/import-preload.mjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(scriptDir, "require-preload.cjs"), `const { ApplicationCore } = require("../cli/src/core/app.js");\nnew ApplicationCore({});\n`);
+  fs.writeFileSync(path.join(scriptDir, "import-preload.mjs"), `import { createAdmittedApplicationCore } from "../cli/src/core/app.js";\ncreateAdmittedApplicationCore({});\n`);
+
+  const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
+  const preloadWorkflows = [".github/workflows/import-preload.yml", ".github/workflows/require-preload.yml"];
+  assert.deepEqual(findWorkflowCandidates(root), preloadWorkflows);
+  assert.throws(() => assertWorkflowCandidatesInventoried(root, preloadWorkflows), /NODE_OPTIONS/);
+});
+
 test("a contract source path cannot be exempted by path alone", async () => {
   const { findUnlistedNewSourceBypasses } = await import("../scripts/sdk_bypass_source_scan.mjs");
   const candidates = findUnlistedNewSourceBypasses([
