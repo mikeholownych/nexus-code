@@ -197,6 +197,14 @@ test("superseded pull-request runs are cancelled, push runs never are, and every
   assert.equal(checkouts.length, (ci.match(/uses: actions\/checkout@/g) ?? []).length, "no checkout leaves the token in the clone");
 });
 
+test("CI compiles each standalone Rust fuzz target", () => {
+  const ci = read("ci.yml");
+  const packaging = jobSection(ci, "linux-x86_64");
+  assert.match(packaging, /cargo \+nightly-2026-12-10 install cargo-fuzz[^\n]*--version 0\.13\.2/);
+  assert.ok(packaging.includes("for target in unified_diff safe_path patch_file; do"), "CI names every fuzz target");
+  assert.ok(packaging.includes('cargo +nightly-2026-12-10 fuzz build "$target"'), "CI compiles each fuzz target");
+});
+
 test("npm publish targets the CLI package directory rather than the repository root", () => {
   const workflow = read("npm-publish.yml");
   const publishSteps = workflow

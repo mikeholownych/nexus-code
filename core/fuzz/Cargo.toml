@@ -1,0 +1,37 @@
+[package]
+name = "harness-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.harness-core]
+path = ".."
+
+[[bin]]
+name = "unified_diff"
+path = "fuzz_targets/unified_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "safe_path"
+path = "fuzz_targets/safe_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "patch_file"
+path = "fuzz_targets/patch_file.rs"
+test = false
+doc = false
+bench = false
