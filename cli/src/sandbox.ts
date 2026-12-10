@@ -374,7 +374,7 @@ export function isSeatbeltAvailable(): boolean {
 }
 
 /** Build a Seatbelt invocation without running it; kept pure so the argv and policy can be tested off macOS. */
-export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost"> = {}): string[] {
+export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd"> = {}): string[] {
   const absWorkspace = path.resolve(workspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const allow = [
@@ -385,12 +385,18 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
     "(deny file-write*)",
   ];
   if (options.readOnlyHost) {
+    if (!Number.isSafeInteger(options.workspaceFd) || options.workspaceFd! < 3) {
+      throw new Error("Seatbelt read-only mode requires an inherited pinned workspace descriptor.");
+    }
+    // runReadOnlySandbox maps the opened host descriptor to child fd 3. Use that inherited descriptor for both the
+    // profile's admitted subtree and cwd so replacing the original workspace pathname cannot redirect the command.
+    const sandboxWorkspace = "/dev/fd/3";
     // Keep the read-only shell inside the admitted workspace plus the OS runtime needed to start commands.
     // The default-deny profile must not expose arbitrary host files or the operator's home directory.
     for (const runtimePath of ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev"]) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(runtimePath)}))`);
     }
-    allow.push(`(allow file-read* (subpath ${quoteProfilePath(absWorkspace)}))`);
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(sandboxWorkspace)}))`);
   } else {
     allow.push("(allow file-read*)");
   }
@@ -407,14 +413,14 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, secret))}))`);
   }
   if (!options.readOnlyHost && (options.network === true || (options.network !== false && sandboxNetworkEnabled()))) allow.push("(allow network*)");
-  const script = options.readOnlyHost ? `cd ${quoteForShell(absWorkspace)} && ${cmd}` : cmd;
+  const script = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
   return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), options.shell || "/bin/sh", "-c", script];
 }
 
 export function sandboxModesForAuto(platform: NodeJS.Platform = process.platform): SandboxMode[] {
   if (platform === "darwin") return ["seatbelt"];
   if (platform === "linux") return ["bwrap", "docker"];
-  return ["docker"];
+  return [];
 }
 
 export function sandboxWorkerEngines(requested: SandboxMode | boolean | string, platform: NodeJS.Platform = process.platform): Array<"bwrap" | "docker" | "seatbelt"> {
@@ -1226,7 +1232,7 @@ export function wrapSandboxedCommand(
   }
 
   // 2. Try Docker container isolation
-  if (mode === "docker" || (mode === "auto" && isDockerAvailable())) {
+  if (mode === "docker" || (mode === "auto" && sandboxModesForAuto().includes("docker") && isDockerAvailable())) {
     if (options.readOnlyHost) {
       return {
         command: cmd,
@@ -1304,7 +1310,7 @@ export function wrapSandboxedCommand(
     command: cmd,
     sandboxed: false,
     engine: "none",
-    warning: "No sandboxing engine (bwrap or docker) available. Running directly on host.",
-    denial: { kind: "unavailable", category: "engine", reason: "No sandboxing engine (bwrap or docker) available. Running directly on host." },
+    warning: "No enforcing sandbox engine is available. Install a supported platform engine or explicitly pass --sandbox none to run unconfined.",
+    denial: { kind: "unavailable", category: "engine", reason: "No enforcing sandbox engine is available. Install a supported platform engine or explicitly pass --sandbox none to run unconfined." },
   };
 }

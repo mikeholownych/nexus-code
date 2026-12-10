@@ -142,7 +142,7 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
 });
 
 test("Seatbelt read-only host mode grants no filesystem writes", () => {
-  const argv = seatbeltCommand("touch marker", "/tmp/workspace", { network: true, readOnlyHost: true });
+  const argv = seatbeltCommand("touch marker", "/tmp/workspace", { network: true, readOnlyHost: true, workspaceFd: 9 });
   assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath/);
   assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath "\/private\/tmp"\)/);
   assert.doesNotMatch(argv[2], /\(allow network\*/);
@@ -150,12 +150,13 @@ test("Seatbelt read-only host mode grants no filesystem writes", () => {
 });
 
 test("Seatbelt read-only host mode allows reads only from the workspace and system runtime", () => {
-  const argv = seatbeltCommand("cat README.md", "/tmp/workspace with space", { readOnlyHost: true });
+  assert.throws(() => seatbeltCommand("cat README.md", "/tmp/workspace", { readOnlyHost: true }), /inherited pinned workspace descriptor/);
+  const argv = seatbeltCommand("cat README.md", "/tmp/workspace with space", { readOnlyHost: true, workspaceFd: 9 });
   const profile = argv[2];
-  assert.deepEqual(argv.slice(4), ["-c", "cd '/tmp/workspace with space' && cat README.md"]);
+  assert.deepEqual(argv.slice(4), ["-c", "cd /dev/fd/3 && cat README.md"]);
   assert.doesNotMatch(profile, /\(allow file-read\*\)/);
   const allowedReadRoots = [...profile.matchAll(/\(allow file-read\* \(subpath "([^"]+)"\)\)/g)].map((match) => match[1]);
-  assert.deepEqual(allowedReadRoots, ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/tmp/workspace with space"]);
+  assert.deepEqual(allowedReadRoots, ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/dev/fd/3"]);
   assert.equal(allowedReadRoots.includes(process.env.HOME || os.homedir()), false);
 });
 
@@ -186,6 +187,32 @@ test("read-only workspace pin uses a macOS descriptor path and preserves symlink
   }
 });
 
+test("Seatbelt read-only command stays bound to the opened workspace after its pathname is replaced", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-fd-race-"));
+  const workspace = path.join(root, "workspace");
+  const moved = path.join(root, "workspace-opened");
+  const replacement = path.join(root, "replacement");
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(replacement);
+  fs.writeFileSync(path.join(workspace, "inside.txt"), "original\n");
+  fs.writeFileSync(path.join(replacement, "inside.txt"), "replacement\n");
+  const fd = fs.openSync(workspace, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
+  try {
+    fs.renameSync(workspace, moved);
+    fs.symlinkSync(replacement, workspace);
+    const argv = seatbeltCommand("cat inside.txt", workspace, { readOnlyHost: true, workspaceFd: fd });
+    const profile = argv[2];
+    const command = argv.slice(4).join(" ");
+    assert.match(profile, /\(allow file-read\* \(subpath "\/dev\/fd\/3"\)\)/);
+    assert.match(command, /cd \/dev\/fd\/3 && cat inside\.txt/);
+    assert.doesNotMatch(profile, new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.doesNotMatch(command, new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  } finally {
+    fs.closeSync(fd);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("session startup refuses a missing enforcing engine unless none was explicit", () => {
   assert.match(sandboxStartupRefusal("bwrap", false) ?? "", /--sandbox none/);
   assert.equal(sandboxStartupRefusal("none", false), undefined);
@@ -195,11 +222,13 @@ test("session startup refuses a missing enforcing engine unless none was explici
 test("automatic sandbox selection uses Seatbelt on macOS and bwrap on Linux", () => {
   assert.deepEqual(sandboxModesForAuto("darwin"), ["seatbelt"]);
   assert.deepEqual(sandboxModesForAuto("linux"), ["bwrap", "docker"]);
+  assert.deepEqual(sandboxModesForAuto("win32"), []);
 });
 
 test("worker sandbox defaults use Seatbelt on macOS and never prefer an unconfined worker", () => {
   assert.deepEqual(sandboxWorkerEngines("auto", "darwin"), ["seatbelt"]);
   assert.deepEqual(sandboxWorkerEngines("auto", "linux"), ["bwrap", "docker"]);
+  assert.deepEqual(sandboxWorkerEngines("auto", "win32"), []);
   assert.deepEqual(sandboxWorkerEngines("none", "darwin"), []);
 });
 
