@@ -1,0 +1,80 @@
+name: lane-check
+
+# CONTRIBUTING.md, "Choose the contribution lane". Fails a PR from anyone other than the maintainer or Dependabot that
+# edits a maintainer-owned or unclassified path, or whose commits lack a DCO sign-off, and applies lane labels.
+# Neither job checks out or runs code from the pull request: both run scripts/lane_check.mjs and
+# .github/contribution-lanes.json from the base commit and read the PR only through the GitHub API.
+#
+# The `check` job (pull_request) shows annotations on the PR, but a PR can edit this workflow file and so change what
+# that job runs. The `enforce` job (pull_request_target) sets the commit status "lane-check / ownership" on the PR
+# head. Require that status, not the `check` job, in a ruleset.
+#
+# GitHub runs pull_request_target from the default branch's copy of this file whatever the PR's base branch, so the
+# `enforce` job exists only once this file is on the default branch, and edits to it take effect only when they reach
+# that branch. The script and lane config still come from the PR's base commit (the checkout below pins base.sha).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  pull_request_target:
+    # edited covers a retarget: the diff against the new base must be classified again.
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: lane-check-${{ github.event_name }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the base branch, never the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Classify changed paths and check sign-off
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ ! -f scripts/lane_check.mjs ] || [ ! -f .github/contribution-lanes.json ]; then
+            echo "::notice::The base branch has no lane check yet; nothing to enforce until it merges."
+            exit 0
+          fi
+          node scripts/lane_check.mjs --repo "$REPO" --pr "$PR"
+
+  enforce:
+    if: github.event_name == 'pull_request_target'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      statuses: write
+    steps:
+      - name: Check out the base branch, never the pull request
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Apply lane labels and set the ownership status
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ ! -f scripts/lane_check.mjs ] || [ ! -f .github/contribution-lanes.json ]; then
+            echo "::notice::The base branch has no lane check yet; no labels or status applied."
+            exit 0
+          fi
+          node scripts/lane_check.mjs --repo "$REPO" --pr "$PR" --apply-labels --report-status
