@@ -5,6 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { MAX_SHARDS, allShardsPassed, durationKey, listCliTestFiles, loadTestDurations, mergeDurationMaps, parseShardSpec, partitionTestFiles, runShards, selectShardFiles } from "../scripts/test_shards.mjs";
+import { UNIT_FILES } from "../scripts/test_tiers.mjs";
+
+test("sandbox network policy tests run in the unit coverage tier", () => {
+  assert.ok(UNIT_FILES.includes("test/sandbox_network_allowlist.test.ts"));
+});
 
 test("CLI test sharding assigns every file once and keeps shared evaluator mount tests together", () => {
   const files = [

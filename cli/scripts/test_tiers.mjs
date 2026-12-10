@@ -25,6 +25,7 @@ export const UNIT_FILES = [
   "test/test_shards.test.ts",
   "test/capabilities.test.ts",
   "test/keychain.test.ts",
+  "test/sandbox_network_allowlist.test.ts",
 ];
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
