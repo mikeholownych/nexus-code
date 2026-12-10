@@ -125,12 +125,15 @@ function hasWorkflowNodePreload(source: string): boolean {
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*\?\s+|[,{]\s*\?\s+/.test(lines[i])) return true;
     if (/(?:^|[,{])\s*(?:!![^\s]+|![^\s]+)\s+[^,:{}]+\s*:/.test(lines[i])) return true;
+    if (/(?:^|[,{])\s*&[A-Za-z0-9_-]+\s+[^,:{}]+\s*:/.test(lines[i])) return true;
+    if (/(?:^|[,{])\s*\*[A-Za-z0-9_-]+\s*:/.test(lines[i])) return true;
     const flowPairs = lines[i].matchAll(/[,{]\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:\s*([^,}]+)/g);
     for (const flowPair of flowPairs) {
       if (flowPair[1].startsWith('"') && flowPair[1].includes("\\")) return true;
       if (decodeYamlScalar(flowPair[1]) === "NODE_OPTIONS" && nodeOptionsValueHasLoader(flowPair[2])) return true;
     }
     const pair = yamlPair(lines[i]);
+    if (pair?.key.startsWith("*")) return true;
     if (pair?.key.startsWith('"') && pair.key.includes("\\")) return true;
     if (!pair || decodeYamlScalar(pair.key) !== "NODE_OPTIONS") continue;
     let value = pair.value;

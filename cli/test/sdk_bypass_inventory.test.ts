@@ -277,16 +277,22 @@ test("workflow NODE_OPTIONS preloads fail closed even when their workflow path i
   fs.writeFileSync(path.join(workflowDir, "anchor-block-preload.yml"), `env:\n  NODE_OPTIONS: &loader >-\n    --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "explicit-key-preload.yml"), `env:\n  ? NODE_OPTIONS\n  : --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "tagged-key-preload.yml"), `env:\n  !!str NODE_OPTIONS: --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "anchored-key-preload.yml"), `env:\n  &options NODE_OPTIONS: --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "flow-anchored-key-preload.yml"), `env: { &options NODE_OPTIONS: --import ./scripts/import-preload.mjs }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "alias-key-preload.yml"), `env:\n  KEY: &options NODE_OPTIONS\n  *options: --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "benign-node-options.yml"), `env: { NODE_OPTIONS: --max-old-space-size=4096 }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(scriptDir, "require-preload.cjs"), `const { ApplicationCore } = require("../cli/src/core/app.js");\nnew ApplicationCore({});\n`);
   fs.writeFileSync(path.join(scriptDir, "import-preload.mjs"), `import { createAdmittedApplicationCore } from "../cli/src/core/app.js";\ncreateAdmittedApplicationCore({});\n`);
 
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
   const preloadWorkflows = [
+    ".github/workflows/alias-key-preload.yml",
     ".github/workflows/alias-preload.yml",
     ".github/workflows/anchor-block-preload.yml",
+    ".github/workflows/anchored-key-preload.yml",
     ".github/workflows/escaped-key-preload.yml",
     ".github/workflows/explicit-key-preload.yml",
+    ".github/workflows/flow-anchored-key-preload.yml",
     ".github/workflows/flow-escaped-key-preload.yml",
     ".github/workflows/flow-explicit-key-preload.yml",
     ".github/workflows/flow-hex-escaped-key-preload.yml",
