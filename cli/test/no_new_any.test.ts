@@ -75,6 +75,34 @@ test("does not let a removed local any mask a new local any in the same function
   assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/local.ts").map(({ line }) => line), [1]);
 });
 
+test("does not report a retained parameter any when a parameter is inserted before it", () => {
+  const base = "function parse(legacy: any) { return legacy; }\n";
+  const head = "function parse(extra: string, legacy: any) { return legacy; }\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/parameter-insert.ts"), []);
+});
+
+test("does not report a retained local any when a statement is inserted before it", () => {
+  const base = "function parse() { const legacy: any = null; return legacy; }\n";
+  const head = "function parse() { const extra: string = \"\"; const legacy: any = null; return legacy; }\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/statement-insert.ts"), []);
+});
+
+test("does not let insertion matching carry an any to a different local declaration owner", () => {
+  const base = "function parse() { const legacy: any = null; return legacy; }\n";
+  const head = "function parse() { const extra: string = \"\"; const injected: any = null; return legacy; }\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/local-owner.ts").map(({ line }) => line), [1]);
+});
+
+test("treats an any at the same AST slot as an identifier-only owner rename", () => {
+  const base = "function parse() { const legacy: any = null; return legacy; }\n";
+  const head = "function parse() { const injected: any = null; return injected; }\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/local-rename.ts"), []);
+});
+
 test("does not treat an any moved between same-context type aliases as legacy", () => {
   const found = findIntroducedExplicitAny(
     "export type Legacy = any;\n",

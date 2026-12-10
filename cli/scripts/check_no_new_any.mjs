@@ -126,6 +126,7 @@ function matchFunctionOwners(baseOwners, headOwners) {
 // identifier-only renames retain their baseline match.
 function slotPath(owner, node) {
   const slots = [];
+  const stableSlots = [];
   for (let child = node; child !== owner;) {
     const parent = child.parent;
     if (!parent) return "";
@@ -146,9 +147,43 @@ function slotPath(owner, node) {
     }
     if (slot === null) return "";
     slots.push(slot);
+    stableSlots.push(slot.replace(/\[\d+\]$/, ""));
     child = parent;
   }
-  return slots.reverse().join("/");
+  return { exact: slots.reverse().join("/"), stable: stableSlots.reverse().join("/") };
+}
+
+function declaredName(node) {
+  if (node?.type === "Identifier") return node.name;
+  if (node?.type === "AssignmentPattern") return declaredName(node.left);
+  if (node?.type === "RestElement") return declaredName(node.argument);
+  if (node?.type === "TSParameterProperty") return declaredName(node.parameter);
+  return null;
+}
+
+function slotOwnerIdentity(node, functionOwner) {
+  for (let current = node; current !== functionOwner; current = current.parent) {
+    const parent = current.parent;
+    if (!parent) return null;
+    if (NAMED_OWNER_TYPES.has(parent.type) && parent.id?.type === "Identifier" && parent.id === current) {
+      return `${parent.type}:${parent.id.name}`;
+    }
+    if (parent.type === "TSTypeParameter" && parent.name === current && current.type === "Identifier") {
+      return `TSTypeParameter:${current.name}`;
+    }
+    if (["TSPropertySignature", "ClassProperty", "ClassPrivateProperty", "ObjectProperty"].includes(parent.type) && parent.key === current) {
+      const key = current.type === "Identifier" ? current.name : current.value;
+      if (typeof key === "string") return `${parent.type}:${key}`;
+    }
+    if (parent === functionOwner && Array.isArray(parent.params)) {
+      const parameterIndex = parent.params.indexOf(current);
+      if (parameterIndex !== -1) {
+        const name = declaredName(current);
+        return name === null ? null : `parameter:${name}`;
+      }
+    }
+  }
+  return null;
 }
 
 function contextSignature(node, functionKeys) {
@@ -160,29 +195,51 @@ function contextSignature(node, functionKeys) {
     if (!functionOwner && FUNCTION_NODE_TYPES.has(current.type)) functionOwner = current;
     if (!namedOwner && NAMED_OWNER_TYPES.has(current.type)) namedOwner = current;
   }
-  if (functionOwner) return `${kinds.join("/")}@${functionKeys.get(functionOwner)}:${slotPath(functionOwner, node)}`;
+  if (functionOwner) {
+    const paths = slotPath(functionOwner, node);
+    const owner = slotOwnerIdentity(node, functionOwner);
+    return {
+      exact: `${kinds.join("/")}@${functionKeys.get(functionOwner)}:${paths.exact}`,
+      stable: owner === null ? null : `${kinds.join("/")}@${functionKeys.get(functionOwner)}:${paths.stable}@${owner}`,
+    };
+  }
   const ownerName = namedOwner?.id?.name ?? namedOwner?.id?.value ?? (namedOwner?.id?.type === "Identifier" ? namedOwner.id.name : "");
-  return `${kinds.join("/")}@${namedOwner?.type ?? ""}:${ownerName}`;
+  const key = `${kinds.join("/")}@${namedOwner?.type ?? ""}:${ownerName}`;
+  return { exact: key, stable: null };
 }
 
 export function findIntroducedExplicitAny(baseSource, headSource, addedLineNumbers, file = "candidate.ts") {
   const base = explicitAnyNodes(baseSource, file);
   const head = explicitAnyNodes(headSource, file);
   const functionKeys = matchFunctionOwners(base.functionOwners, head.functionOwners);
+  const baseContexts = base.nodes.map((node) => ({ node, context: contextSignature(node, functionKeys.baseKeys), used: false }));
+  const headContexts = head.nodes.map((node) => ({ node, context: contextSignature(node, functionKeys.headKeys), used: false }));
+  const stableCounts = (contexts) => {
+    const counts = new Map();
+    for (const { context } of contexts) {
+      if (context.stable !== null) counts.set(context.stable, (counts.get(context.stable) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const baseStableCounts = stableCounts(baseContexts);
+  const headStableCounts = stableCounts(headContexts);
   const remaining = new Map();
-  for (const node of base.nodes) {
-    const key = contextSignature(node, functionKeys.baseKeys);
-    remaining.set(key, (remaining.get(key) ?? 0) + 1);
+  for (const entry of baseContexts) {
+    const key = entry.context.exact;
+    remaining.set(key, [...(remaining.get(key) ?? []), entry]);
   }
   const introduced = [];
-  for (const node of head.nodes) {
-    const key = contextSignature(node, functionKeys.headKeys);
-    const count = remaining.get(key) ?? 0;
-    if (count > 0) {
-      remaining.set(key, count - 1);
+  for (const entry of headContexts) {
+    const exact = remaining.get(entry.context.exact) ?? [];
+    let match = exact.find((candidate) => !candidate.used);
+    if (!match && entry.context.stable !== null && baseStableCounts.get(entry.context.stable) === 1 && headStableCounts.get(entry.context.stable) === 1) {
+      match = baseContexts.find((candidate) => !candidate.used && candidate.context.stable === entry.context.stable);
+    }
+    if (match) {
+      match.used = true;
       continue;
     }
-    const line = node.loc.start.line;
+    const line = entry.node.loc.start.line;
     if (addedLineNumbers.has(line)) introduced.push({ file, line });
   }
   return introduced;
