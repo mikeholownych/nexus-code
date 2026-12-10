@@ -5,6 +5,11 @@ on:
     branches: [main, 'release/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_ref:
+        description: Optional same-repository ref for macOS validation; defaults to the workflow SHA.
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -240,6 +245,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_ref != '' && inputs.macos_ref || github.sha }}
           persist-credentials: false
       - name: Isolate Rust build output under the runner temp directory
         run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/nexus-cargo-target" >> "$GITHUB_ENV"

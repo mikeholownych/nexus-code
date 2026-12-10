@@ -21,7 +21,6 @@ test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required 
   const macos = jobSection("macos-arm64");
   assert.match(macos, /^ {4}runs-on: macos-15$/m);
   assert.match(macos, /^ {4}timeout-minutes: \d+$/m);
-  assert.match(macos, /cargo test --locked --manifest-path core\/Cargo\.toml/);
   assert.match(macos, /CARGO_TARGET_DIR=\$RUNNER_TEMP\/nexus-cargo-target/);
   assert.match(macos, /rustup toolchain install 1\.95\.0/);
   assert.match(macos, /cargo test --locked --manifest-path core\/Cargo\.toml/);
@@ -33,4 +32,15 @@ test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required 
   assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64\]$/m);
   assert.match(aggregate, /MACOS_RESULT: \$\{\{ needs\.macos-arm64\.result \}\}/);
   assert.match(aggregate, /^ {10}test "\$MACOS_RESULT" = success$/m);
+});
+
+test("workflow dispatch can test a selected same-repository ref without changing pull-request checkout", () => {
+  assert.match(ci, /^  workflow_dispatch:\n    inputs:\n      macos_ref:\n        description: .+\n        required: false\n        type: string$/m);
+  const macos = jobSection("macos-arm64");
+  assert.match(
+    macos,
+    /^          ref: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.macos_ref != '' && inputs\.macos_ref \|\| github\.sha \}\}$/m,
+  );
+  assert.doesNotMatch(macos, /^          repository:/m, "the selected ref is checked out from this repository");
+  assert.equal((ci.match(/^          ref:/gm) ?? []).length, 1, "only macOS dispatches can select a ref");
 });
