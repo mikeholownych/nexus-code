@@ -264,6 +264,7 @@ test("workflow NODE_OPTIONS preloads fail closed even when their workflow path i
   fs.writeFileSync(path.join(workflowDir, "import-preload.yml"), `env:\n  NODE_OPTIONS: --import ./scripts/import-preload.mjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "run-assign-preload.yml"), `jobs:\n  check:\n    steps:\n      - run: NODE_OPTIONS='--require ./scripts/require-preload.cjs' node scripts/runner.js\n`);
   fs.writeFileSync(path.join(workflowDir, "run-export-preload.yml"), `jobs:\n  check:\n    steps:\n      - run: |\n          export NODE_OPTIONS='--import ./scripts/import-preload.mjs'\n          node scripts/runner.js\n`);
+  fs.writeFileSync(path.join(workflowDir, "github-env-preload.yml"), `jobs:\n  check:\n    steps:\n      - run: echo "NODE_OPTIONS=--require ./scripts/require-preload.cjs" >> "$GITHUB_ENV"\n`);
   fs.writeFileSync(path.join(workflowDir, "alias-preload.yml"), `env:\n  PRELOAD: &loader --require ./scripts/require-preload.cjs\n  NODE_OPTIONS: *loader\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(scriptDir, "require-preload.cjs"), `const { ApplicationCore } = require("../cli/src/core/app.js");\nnew ApplicationCore({});\n`);
   fs.writeFileSync(path.join(scriptDir, "import-preload.mjs"), `import { createAdmittedApplicationCore } from "../cli/src/core/app.js";\ncreateAdmittedApplicationCore({});\n`);
@@ -271,6 +272,7 @@ test("workflow NODE_OPTIONS preloads fail closed even when their workflow path i
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
   const preloadWorkflows = [
     ".github/workflows/alias-preload.yml",
+    ".github/workflows/github-env-preload.yml",
     ".github/workflows/import-preload.yml",
     ".github/workflows/require-preload.yml",
     ".github/workflows/run-assign-preload.yml",

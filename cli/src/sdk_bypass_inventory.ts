@@ -109,7 +109,7 @@ function extractWorkflowRunCommands(source: string): Array<{ script: string; wor
 }
 
 function hasWorkflowNodePreload(source: string): boolean {
-  if (extractWorkflowRunCommands(source).some(({ script }) => /(?:^|[\s;&|])(?:export\s+)?NODE_OPTIONS\s*=/.test(script))) return true;
+  if (extractWorkflowRunCommands(source).some(({ script }) => /\bNODE_OPTIONS\s*=/.test(script))) return true;
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i++) {
     const pair = yamlPair(lines[i]);
