@@ -220,7 +220,7 @@ test("examples/sandbox-profiles: the doctor shows each named profile and the ref
     assert.match(run.stdout, /--- nexus --sandbox :workspace doctor\nprofile: :workspace \(--sandbox :workspace\)\nsandbox: :workspace \(auto, network off, --sandbox :workspace\)/);
     assert.match(run.stdout, /--- nexus --sandbox :read-only doctor\nprofile: :read-only \(--sandbox :read-only\)\nsandbox: :read-only \(bwrap, network off, --sandbox :read-only\)/);
     assert.match(run.stdout, /--- nexus --sandbox :network doctor\nprofile: :network \(--sandbox :network\)\nsandbox: :network \(auto, network on, --sandbox :network\)/);
-    assert.match(run.stdout, /--- no profile named[^\n]*\nprofile: unconfined \(default \(no sandbox requested\)\)\nsandbox: off/);
+    assert.match(run.stdout, /--- no profile named[^\n]*\nprofile: :workspace \(configured setting\)\nsandbox: (bwrap|seatbelt)/);
     assert.match(run.stdout, /refused: --sandbox-network conflicts with --sandbox :workspace: this profile has no network\. Use --sandbox :network\./);
     assert.deepEqual(fs.readdirSync(scratch), ["nexus"], "the script wrote nothing into the HOME it was started with");
   } finally {

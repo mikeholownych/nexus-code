@@ -442,13 +442,16 @@ describe("what happens when the box cannot be built", () => {
     fs.rmSync(empty, { recursive: true, force: true });
   });
 
-  test("`--sandbox` (auto) without Bubblewrap keeps today's behaviour: the worker starts as before", async () => {
+  test("`--sandbox` (auto) without an enforcing engine refuses before starting a worker", async () => {
     const empty = fs.mkdtempSync(path.join(root || "/var/tmp", "empty-path-"));
     process.env.PATH = empty;
     const b = new RustCoreBridge(workspace, "bash", core, false, false, true);
     bridges.push(b);
     const res = await b.executeTool("read_file", { path: "a.txt" });
-    assert.equal(res.success, true, JSON.stringify(res).slice(0, 200));
+    assert.equal(res.success, false, JSON.stringify(res).slice(0, 300));
+    assert.match(String(res.error), /Worker isolation violation: .*--sandbox none/);
+    assert.equal((b as any).channels.primary.process, null, "no worker starts outside a sandbox");
+    assert.equal((b as any).channels.files.process, null, "no files worker starts outside a sandbox");
     fs.rmSync(empty, { recursive: true, force: true });
   });
 
@@ -467,7 +470,7 @@ describe("what happens when the box cannot be built", () => {
     fs.rmSync(empty, { recursive: true, force: true });
   });
 
-  test("Docker installed but its daemon down: `--sandbox` (auto) falls back to the worker as before; `--sandbox docker` refuses and says why", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {
+  test("Docker installed but its daemon down: `--sandbox` (auto) and `--sandbox docker` refuse", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {
     // A stand-in docker CLI that exists (`--version`) but cannot reach a daemon; no bwrap on this PATH.
     const fakeBin = fs.mkdtempSync(path.join(root || "/var/tmp", "docker-down-"));
     fs.writeFileSync(path.join(fakeBin, "docker"), `#!/bin/sh\n[ "$1" = "--version" ] && { echo "Docker version 0 (stand-in)"; exit 0; }\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n`, { mode: 0o755 });
@@ -475,8 +478,10 @@ describe("what happens when the box cannot be built", () => {
     const auto = new RustCoreBridge(workspace, "bash", core, false, false, true);
     bridges.push(auto);
     const read = await auto.executeTool("read_file", { path: "a.txt" });
-    assert.equal(read.success, true, JSON.stringify(read).slice(0, 200));
-    assert.equal((auto as any).workerEngine(), "none");
+    assert.equal(read.success, false, JSON.stringify(read).slice(0, 300));
+    assert.match(String(read.error), /Worker isolation violation: .*Docker daemon is not reachable/);
+    assert.equal((auto as any).channels.primary.process, null, "auto never starts an unconfined worker");
+    assert.equal((auto as any).channels.files.process, null, "auto never starts an unconfined files worker");
     const required = new RustCoreBridge(workspace, "bash", core, false, false, "docker");
     bridges.push(required);
     const refused = await required.executeTool("read_file", { path: "a.txt" });
@@ -512,8 +517,8 @@ describe("what happens when the box cannot be built", () => {
     assert.deepEqual((bridge("bwrap") as any).workerEngines(), ["bwrap"]);
     assert.deepEqual((bridge(true) as any).workerEngines(), ["bwrap", "docker"], "auto prefers Bubblewrap, then Docker");
     assert.equal((bridge("bwrap") as any).workerSandboxMode(), "required");
-    assert.equal((bridge(true) as any).workerSandboxMode(), "preferred");
-    assert.equal((bridge("auto") as any).workerSandboxMode(), "preferred");
+    assert.equal((bridge(true) as any).workerSandboxMode(), "required");
+    assert.equal((bridge("auto") as any).workerSandboxMode(), "required");
   });
 
   test("coreBinaryCandidates includes NEXUS_CORE_BIN and common install/home locations", () => {

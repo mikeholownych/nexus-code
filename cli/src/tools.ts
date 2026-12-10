@@ -1470,7 +1470,7 @@ export class RustCoreBridge {
 
     const launch = this.workerLaunch(["call", "--tool", toolName, "--args", argsJson], this.roleOf(this.channelFor(toolName)));
     if ("refused" in launch) {
-      return { success: false, output: "", error: `Worker isolation violation: ${launch.refused} The core worker was not started outside the sandbox.` };
+      return { success: false, output: "", error: `Worker isolation violation: ${launch.refused} The core worker was not started outside the sandbox. Install a supported sandbox engine or explicitly pass --sandbox none to run unconfined.` };
     }
     const command = launch.command;
     const spawnArgs = launch.args;
