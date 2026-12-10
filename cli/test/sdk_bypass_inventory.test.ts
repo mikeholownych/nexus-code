@@ -270,6 +270,7 @@ test("workflow NODE_OPTIONS preloads fail closed even when their workflow path i
   fs.writeFileSync(path.join(workflowDir, "escaped-key-preload.yml"), `env:\n  "\\u004EODE_OPTIONS": --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "hex-escaped-key-preload.yml"), `env:\n  "\\x4EODE_OPTIONS": --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "flow-map-preload.yml"), `env: { NODE_OPTIONS: --import ./scripts/import-preload.mjs }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
+  fs.writeFileSync(path.join(workflowDir, "flow-explicit-key-preload.yml"), `env: { ? NODE_OPTIONS : --require ./scripts/require-preload.cjs }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "flow-escaped-key-preload.yml"), `env: { "\\u004EODE_OPTIONS": --import ./scripts/import-preload.mjs }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "flow-hex-escaped-key-preload.yml"), `env: { "\\x4EODE_OPTIONS": --import ./scripts/import-preload.mjs }\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
   fs.writeFileSync(path.join(workflowDir, "anchor-block-preload.yml"), `env:\n  NODE_OPTIONS: &loader >-\n    --require ./scripts/require-preload.cjs\njobs:\n  check:\n    steps:\n      - run: echo setup\n`);
@@ -286,6 +287,7 @@ test("workflow NODE_OPTIONS preloads fail closed even when their workflow path i
     ".github/workflows/escaped-key-preload.yml",
     ".github/workflows/explicit-key-preload.yml",
     ".github/workflows/flow-escaped-key-preload.yml",
+    ".github/workflows/flow-explicit-key-preload.yml",
     ".github/workflows/flow-hex-escaped-key-preload.yml",
     ".github/workflows/flow-map-preload.yml",
     ".github/workflows/github-env-preload.yml",
