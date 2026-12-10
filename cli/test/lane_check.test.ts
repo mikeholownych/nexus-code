@@ -42,6 +42,8 @@ test("first match wins: maintainer-owned paths beat any lane", () => {
   assert.equal(laneOf("cli/src/sandbox.ts", compiled).id, "security-boundary");
   assert.equal(laneOf("cli/src/worktrunk/merge.ts", compiled).id, "security-boundary");
   assert.equal(laneOf("cli/src/tui.ts", compiled).id, "code");
+  assert.equal(laneOf("cli/src/plugins/plugin_worker.ts", compiled).id, "security-boundary");
+  assert.equal(laneOf("cli/test/providers_catalog.test.ts", compiled).id, "provider");
   assert.equal(laneOf("./README.zh-CN.md", compiled).id, "docs");
 });
 
