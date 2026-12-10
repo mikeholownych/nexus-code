@@ -148,3 +148,61 @@ test("does not report the same any use when unrelated identifiers change", () =>
 
   assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/rename.ts"), []);
 });
+
+test("matches same-name overloads by signature when declaration order changes", () => {
+  const base = "declare function parse(value: any): string;\ndeclare function parse(value: string): string;\n";
+  const head = "declare function parse(value: string): string;\ndeclare function parse(value: any): string;\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1, 2]), "src/overloads.ts"), []);
+});
+
+test("reports a new any overload with a changed signature", () => {
+  const base = "declare function parse(value: any): string;\n";
+  const head = "declare function parse(value: string): string;\ndeclare function parse(value: any): number;\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1, 2]), "src/overload-addition.ts").map(({ line }) => line), [2]);
+});
+
+test("preserves a type-parameter any when another parameter is inserted before it", () => {
+  const base = "type T<X = any> = X;\n";
+  const head = "type T<Y = string, X = any> = X;\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/type-parameter-insert.ts"), []);
+});
+
+test("preserves a tuple any when an element is inserted before it", () => {
+  const base = "type T = [any, string];\n";
+  const head = "type T = [number, any, string];\n";
+  const baseAfter = "type T = [string, any];\n";
+  const headAfter = "type T = [string, number, any];\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/tuple-insert.ts"), []);
+  assert.deepEqual(findIntroducedExplicitAny(baseAfter, headAfter, new Set([1]), "src/tuple-insert-after.ts"), []);
+});
+
+test("reports an any moved to a different tuple slot instead of inserted around it", () => {
+  const base = "type T = [any, string];\n";
+  const head = "type T = [string, any];\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/tuple-move.ts").map(({ line }) => line), [1]);
+});
+
+test("preserves a generic-argument any when an argument is inserted before it", () => {
+  const base = "type T = Foo<any>;\n";
+  const head = "type T = Foo<string, any>;\n";
+  const baseAfter = "type T = Foo<any>;\n";
+  const headAfter = "type T = Foo<any, string>;\n";
+  const baseBetween = "type T = Foo<string, any>;\n";
+  const headBetween = "type T = Foo<string, number, any>;\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/generic-argument-insert.ts"), []);
+  assert.deepEqual(findIntroducedExplicitAny(baseAfter, headAfter, new Set([1]), "src/generic-argument-insert-after.ts"), []);
+  assert.deepEqual(findIntroducedExplicitAny(baseBetween, headBetween, new Set([1]), "src/generic-argument-insert-between.ts"), []);
+});
+
+test("reports an any moved between generic argument slots", () => {
+  const base = "type T = Foo<any, string>;\n";
+  const head = "type T = Foo<string, any>;\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/generic-argument-move.ts").map(({ line }) => line), [1]);
+});

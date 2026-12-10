@@ -52,7 +52,13 @@ const NAMED_OWNER_TYPES = new Set([
 function syntaxShape(node) {
   if (Array.isArray(node)) return node.map(syntaxShape);
   if (!node || typeof node !== "object" || typeof node.type !== "string") return null;
-  if (node.type === "Identifier") return "Identifier";
+  if (node.type === "Identifier") {
+    const details = Object.entries(node)
+      .filter(([key]) => !["name", "parent", "loc", "start", "end", "extra", "comments", "tokens"].includes(key))
+      .map(([key, value]) => [key, syntaxShape(value)])
+      .filter(([, value]) => value !== null);
+    return ["Identifier", details];
+  }
   const fields = Object.entries(node)
     .filter(([key]) => !["parent", "loc", "start", "end", "extra", "comments", "tokens"].includes(key))
     .map(([key, value]) => [key, syntaxShape(value)])
@@ -65,6 +71,18 @@ function functionName(owner) {
   if (owner.parent?.type === "VariableDeclarator" && owner.parent.init === owner && owner.parent.id?.type === "Identifier") return owner.parent.id.name;
   if (owner.key?.type === "Identifier" || owner.key?.type === "StringLiteral") return owner.key.name ?? owner.key.value;
   return null;
+}
+
+function functionSignature(owner) {
+  return JSON.stringify([
+    owner.type,
+    syntaxShape(owner.typeParameters),
+    syntaxShape(owner.params),
+    syntaxShape(owner.returnType),
+    owner.async === true,
+    owner.generator === true,
+    owner.kind ?? null,
+  ]);
 }
 
 function matchFunctionOwners(baseOwners, headOwners) {
@@ -86,12 +104,34 @@ function matchFunctionOwners(baseOwners, headOwners) {
   for (const [name, oldOwners] of baseNames) {
     const newOwners = headNames.get(name);
     if (!newOwners) continue;
-    for (let i = 0; i < Math.min(oldOwners.length, newOwners.length); i++) {
-      const key = `named:${name}:${i}`;
-      baseKeys.set(oldOwners[i], key);
-      headKeys.set(newOwners[i], key);
-      usedBase.add(oldOwners[i]);
-      usedHead.add(newOwners[i]);
+    if (oldOwners.length === 1 && newOwners.length === 1) {
+      const key = `named:${name}`;
+      baseKeys.set(oldOwners[0], key);
+      headKeys.set(newOwners[0], key);
+      usedBase.add(oldOwners[0]);
+      usedHead.add(newOwners[0]);
+      continue;
+    }
+    const oldSignatures = new Map();
+    const newSignatures = new Map();
+    for (const owner of oldOwners) {
+      const signature = functionSignature(owner);
+      oldSignatures.set(signature, [...(oldSignatures.get(signature) ?? []), owner]);
+    }
+    for (const owner of newOwners) {
+      const signature = functionSignature(owner);
+      newSignatures.set(signature, [...(newSignatures.get(signature) ?? []), owner]);
+    }
+    for (const [signature, matchingOld] of oldSignatures) {
+      const matchingNew = newSignatures.get(signature);
+      if (!matchingNew) continue;
+      for (let index = 0; index < Math.min(matchingOld.length, matchingNew.length); index++) {
+        const key = `overload:${name}:${signature}:${index}`;
+        baseKeys.set(matchingOld[index], key);
+        headKeys.set(matchingNew[index], key);
+        usedBase.add(matchingOld[index]);
+        usedHead.add(matchingNew[index]);
+      }
     }
   }
 
@@ -161,6 +201,50 @@ function declaredName(node) {
   return null;
 }
 
+function containsAnyKeyword(node) {
+  if (Array.isArray(node)) return node.some(containsAnyKeyword);
+  if (!node || typeof node !== "object" || typeof node.type !== "string") return false;
+  if (node.type === "TSAnyKeyword") return true;
+  return Object.entries(node)
+    .filter(([key]) => !["parent", "loc", "start", "end", "extra", "comments", "tokens"].includes(key))
+    .some(([, value]) => containsAnyKeyword(value));
+}
+
+function typeNameIdentity(node) {
+  if (node?.type === "Identifier") return node.name;
+  if (node?.type === "TSQualifiedName") return `${typeNameIdentity(node.left)}.${typeNameIdentity(node.right)}`;
+  return null;
+}
+
+function listAnchor(node, scopeOwner) {
+  for (let current = node; current !== scopeOwner; current = current.parent) {
+    const parent = current.parent;
+    if (!parent) return null;
+    for (const [key, value] of Object.entries(parent)) {
+      if (!Array.isArray(value)) continue;
+      const index = value.indexOf(current);
+      if (index === -1) continue;
+      if (!["TSTupleType", "TSTypeParameterInstantiation", "TSTypeParameterDeclaration"].includes(parent.type)) continue;
+      const stableShape = (sibling) => !containsAnyKeyword(sibling) ? JSON.stringify(syntaxShape(sibling)) : null;
+      return {
+        list: `${parent.type}:${key}`,
+        left: value.slice(0, index).map(stableShape).filter((shape) => shape !== null),
+        right: value.slice(index + 1).map(stableShape).filter((shape) => shape !== null),
+      };
+    }
+  }
+  return null;
+}
+
+function anchorsCompatible(base, head) {
+  if (base === null || head === null) return true;
+  if (base.list !== head.list) return false;
+  const overlaps = (left, right) => left.some((shape) => right.includes(shape));
+  const sharedSide = overlaps(base.left, head.left) || overlaps(base.right, head.right);
+  const hasAnchorsOnBoth = (base.left.length > 0 || base.right.length > 0) && (head.left.length > 0 || head.right.length > 0);
+  return !hasAnchorsOnBoth || sharedSide;
+}
+
 function slotOwnerIdentity(node, scopeOwner) {
   const owners = [];
   for (let current = node; current !== scopeOwner; current = current.parent) {
@@ -170,7 +254,14 @@ function slotOwnerIdentity(node, scopeOwner) {
       const key = current.key?.type === "Identifier" ? current.key.name : current.key?.value;
       if (typeof key === "string") owners.push(`${current.type}:${key}`);
     }
-    if (current.type === "TSTypeParameter" && typeof current.name === "string") owners.push(`TSTypeParameter:${current.name}`);
+    if (current.type === "TSTypeParameter") {
+      const name = typeof current.name === "string" ? current.name : current.name?.name;
+      if (typeof name === "string") owners.push(`TSTypeParameter:${name}`);
+    }
+    if (current.type === "TSTypeReference") {
+      const name = typeNameIdentity(current.typeName);
+      if (name !== null) owners.push(`TSTypeReference:${name}`);
+    }
     if (NAMED_OWNER_TYPES.has(parent.type) && parent.id?.type === "Identifier" && parent.id === current) {
       owners.push(`${parent.type}:${parent.id.name}`);
     }
@@ -204,9 +295,13 @@ function contextSignature(node, functionKeys) {
   if (functionOwner) {
     const paths = slotPath(functionOwner, node);
     const owner = slotOwnerIdentity(node, functionOwner);
+    const anchor = listAnchor(node, functionOwner);
     return {
       exact: `${kinds.join("/")}@${functionKeys.get(functionOwner)}:${paths.exact}`,
-      stable: owner === null ? null : `${kinds.join("/")}@${functionKeys.get(functionOwner)}:${paths.stable}@${owner}`,
+      stable: owner === null
+        ? (anchor === null ? null : `${kinds.join("/")}@${functionKeys.get(functionOwner)}:${paths.stable}@${anchor.list}`)
+        : `${kinds.join("/")}@${functionKeys.get(functionOwner)}:${paths.stable}@${owner}`,
+      anchor,
     };
   }
   const ownerName = namedOwner?.id?.name ?? namedOwner?.id?.value ?? (namedOwner?.id?.type === "Identifier" ? namedOwner.id.name : "");
@@ -214,12 +309,16 @@ function contextSignature(node, functionKeys) {
   if (namedOwner) {
     const paths = slotPath(namedOwner, node);
     const owner = slotOwnerIdentity(node, namedOwner);
+    const anchor = listAnchor(node, namedOwner);
     return {
       exact: `${key}:${paths.exact}`,
-      stable: owner === null ? null : `${key}:${paths.stable}@${owner}`,
+      stable: owner === null
+        ? (anchor === null ? null : `${key}:${paths.stable}@${anchor.list}`)
+        : `${key}:${paths.stable}@${owner}`,
+      anchor,
     };
   }
-  return { exact: key, stable: null };
+  return { exact: key, stable: null, anchor: null };
 }
 
 export function findIntroducedExplicitAny(baseSource, headSource, addedLineNumbers, file = "candidate.ts") {
@@ -247,7 +346,9 @@ export function findIntroducedExplicitAny(baseSource, headSource, addedLineNumbe
     const exact = remaining.get(entry.context.exact) ?? [];
     let match = exact.find((candidate) => !candidate.used);
     if (!match && entry.context.stable !== null && baseStableCounts.get(entry.context.stable) === 1 && headStableCounts.get(entry.context.stable) === 1) {
-      match = baseContexts.find((candidate) => !candidate.used && candidate.context.stable === entry.context.stable);
+      const candidate = baseContexts.find((item) => !item.used && item.context.stable === entry.context.stable);
+      const anchorsAgree = candidate && anchorsCompatible(candidate.context.anchor, entry.context.anchor);
+      if (anchorsAgree) match = candidate;
     }
     if (match) {
       match.used = true;
