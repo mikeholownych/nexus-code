@@ -32,6 +32,7 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   }
   const found = new Set();
   const moduleBindings = new Set(namespaceImports);
+  const moduleObjectBindings = new Set(["module"]);
   const requireBindings = new Set(["require"]);
   const dynamicPromiseBindings = new Set();
   const candidateBindings = new Map(imported);
@@ -51,7 +52,7 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
   const isRequireCall = (node) => node?.type === "CallExpression" && (
     node.callee?.type === "Identifier" && requireBindings.has(node.callee.name)
     || node.callee?.type === "MemberExpression" && node.callee.object?.type === "Identifier"
-      && node.callee.object.name === "module" && (node.callee.computed
+      && moduleObjectBindings.has(node.callee.object.name) && (node.callee.computed
         ? node.callee.property?.value === "require" : node.callee.property?.name === "require")
   );
   const moduleSpecifier = (node) => {
@@ -95,6 +96,9 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
       if (id?.type !== "Identifier" && id?.type !== "ObjectPattern") continue;
       const value = unwrap(init);
       if (id.type === "Identifier" && value?.type === "Identifier") {
+        if (moduleObjectBindings.has(value.name) && !moduleObjectBindings.has(id.name)) {
+          moduleObjectBindings.add(id.name); changed = true;
+        }
         if (moduleBindings.has(value.name) && !moduleBindings.has(id.name)) {
           moduleBindings.add(id.name); changed = true;
         }

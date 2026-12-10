@@ -70,11 +70,24 @@ function decodeYamlScalar(value: string): string {
 }
 
 /** Read only GitHub Actions `run` scalars; indentation and quoting are parsed before shell inspection. */
-function extractWorkflowRunCommands(source: string): string[] {
+function extractWorkflowRunCommands(source: string): Array<{ script: string; workingDirectory?: string }> {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
-  const commands: string[] = [];
+  const commands: Array<{ script: string; workingDirectory?: string; stepIndent: number }> = [];
+  let stepIndent = -1;
+  let workingDirectory: string | undefined;
   for (let i = 0; i < lines.length; i++) {
+    if (/^\s*-\s+/.test(lines[i])) {
+      const nextStepIndent = indentation(lines[i]);
+      if (stepIndent < 0 || nextStepIndent <= stepIndent) workingDirectory = undefined;
+      stepIndent = nextStepIndent;
+    }
     const pair = yamlPair(lines[i]);
+    if (pair?.key === "working-directory" && stepIndent >= 0 && pair.indent >= stepIndent) {
+      workingDirectory = decodeYamlScalar(pair.value);
+      const priorRun = commands.at(-1);
+      if (priorRun?.stepIndent === stepIndent) priorRun.workingDirectory = workingDirectory;
+      continue;
+    }
     if (pair?.key !== "run") continue;
     const value = withoutYamlComment(pair.value).trim();
     if (/^[|>](?:[+-]?[1-9]?|[1-9][+-]?)?$/.test(value)) {
@@ -89,8 +102,8 @@ function extractWorkflowRunCommands(source: string): string[] {
         } else block.push("");
         i = j;
       }
-      commands.push(block.join("\n"));
-    } else commands.push(decodeYamlScalar(value));
+      commands.push({ script: block.join("\n"), workingDirectory, stepIndent });
+    } else commands.push({ script: decodeYamlScalar(value), workingDirectory, stepIndent });
   }
   return commands;
 }
@@ -173,13 +186,15 @@ function shellCommandWords(source: string, depth = 0): string[][] {
   return [...commands, ...nested];
 }
 
-function isNexusInvocation(words: string[]): boolean {
+function isNexusInvocation(words: string[], workingDirectory?: string): boolean {
   let index = 0;
   while (index < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index]) || ["if", "then", "elif", "while", "until", "!"].includes(words[index]))) index++;
   while (["env", "command", "exec", "sudo"].includes(words[index])) index++;
   const executable = words[index] ?? "";
   if (/(?:^|\/)nexus(?:\.exe)?$/.test(executable) || /(?:^|\/)cli\/bin\/nexus\.js$/.test(executable)
     || /^\$(?:NEXUS(?:_[A-Z0-9]+)?|\{NEXUS(?:_[A-Z0-9]+)?(?::[^}]*)?\})/.test(executable)) return true;
+  if (executable === "pnpm" && words[index + 1] === "exec" && words[index + 2] === "nexus") return true;
+  if (executable === "yarn" && words[index + 1] === "run" && words[index + 2] === "nexus") return true;
   if (["npx", "bunx", "pnpm", "yarn"].includes(executable)) {
     let packageIndex = index + 1;
     while (packageIndex < words.length && words[packageIndex].startsWith("-")) {
@@ -194,6 +209,8 @@ function isNexusInvocation(words: string[]): boolean {
       const option = words[subcommandIndex++];
       if (["--prefix", "--userconfig", "--cache", "--loglevel", "--registry", "--workspace", "-w", "--script-shell"].includes(option)) subcommandIndex++;
     }
+    if (words[subcommandIndex] === "start"
+      && (workingDirectory === "cli" || workingDirectory === "./cli")) return true;
     if (!["exec", "x"].includes(words[subcommandIndex] ?? "")) return false;
     let packageIndex = subcommandIndex + 1;
     while (packageIndex < words.length && words[packageIndex].startsWith("-")) {
@@ -203,7 +220,9 @@ function isNexusInvocation(words: string[]): boolean {
     }
     if (words[packageIndex] === "nexus") return true;
   }
-  return executable === "node" && /(?:^|\/)cli\/(?:src\/index\.ts|bin\/nexus\.js)$/.test(words[index + 1] ?? "");
+  if (executable === "node" && /(?:^|\/)cli\/(?:src\/index\.ts|bin\/nexus\.js)$/.test(words[index + 1] ?? "")) return true;
+  return executable === "node" && words[index + 1] === "dist/index.js"
+    && (workingDirectory === "cli" || workingDirectory === "./cli");
 }
 
 function workflowFiles(root: string): string[] {
@@ -237,7 +256,8 @@ function actionFiles(root: string): string[] {
 
 export function findWorkflowCandidates(root: string): string[] {
   return [...new Set([...workflowFiles(root), ...actionFiles(root)])]
-    .filter((file) => extractWorkflowRunCommands(fs.readFileSync(file, "utf8")).some((script) => shellCommandWords(script).some(isNexusInvocation)))
+    .filter((file) => extractWorkflowRunCommands(fs.readFileSync(file, "utf8"))
+      .some(({ script, workingDirectory }) => shellCommandWords(script).some((words) => isNexusInvocation(words, workingDirectory))))
     .map((file) => path.relative(root, file).split(path.sep).join("/"))
     .sort();
 }

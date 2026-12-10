@@ -54,6 +54,10 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   fs.writeFileSync(path.join(workflowDir, "npm-script-shell-exec.yml"), `jobs:\n  s:\n    steps:\n      - run: npm --script-shell /bin/bash exec --yes -- nexus run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "node-cli-bin.yml"), `jobs:\n  s:\n    steps:\n      - run: node cli/bin/nexus.js run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "direct-cli-bin.yml"), `jobs:\n  s:\n    steps:\n      - run: ./cli/bin/nexus.js run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "pnpm-exec.yml"), `jobs:\n  s:\n    steps:\n      - run: pnpm exec nexus run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "yarn-run.yml"), `jobs:\n  s:\n    steps:\n      - run: yarn run nexus run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "npm-start-cli.yml"), `jobs:\n  s:\n    steps:\n      - working-directory: cli\n        run: npm start -- run --json\n`);
+  fs.writeFileSync(path.join(workflowDir, "node-dist-cli.yml"), `jobs:\n  s:\n    steps:\n      - working-directory: cli\n        run: node dist/index.js run --json\n`);
   fs.writeFileSync(path.join(workflowDir, "npm-exec-other.yml"), `jobs:\n  s:\n    steps:\n      - run: npm exec --yes -- echo harmless\n`);
   fs.writeFileSync(path.join(workflowDir, "single-quoted-literal.yml"), `jobs:\n  s:\n    steps:\n      - run: echo '$(nexus run --json)'\n`);
   fs.writeFileSync(path.join(workflowDir, "keep-chomp.yml"), `jobs:\n  s:\n    steps:\n      - run: |+\n          nexus run --json\n`);
@@ -67,16 +71,20 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
     ".github/workflows/keep-chomp.yml",
     ".github/workflows/multiline.yml",
     ".github/workflows/node-cli-bin.yml",
+    ".github/workflows/node-dist-cli.yml",
     ".github/workflows/npm-exec.yml",
     ".github/workflows/npm-prefix-exec.yml",
     ".github/workflows/npm-script-shell-exec.yml",
     ".github/workflows/npm-silent-exec.yml",
+    ".github/workflows/npm-start-cli.yml",
     ".github/workflows/npm-workspace-exec.yml",
     ".github/workflows/npx-yes.yml",
+    ".github/workflows/pnpm-exec.yml",
     ".github/workflows/quoted-substitution.yml",
     ".github/workflows/quoted.yml",
     ".github/workflows/strip-chomp.yml",
     ".github/workflows/variable.yml",
+    ".github/workflows/yarn-run.yml",
   ]);
 });
 
@@ -107,6 +115,7 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
     { path: "cli/src/import_equals.ts", before: "", after: `import app = require("./core/app.js");\nnew app.ApplicationCore({});` },
     { path: "cli/src/module_require.ts", before: "", after: `new (module.require("./core/app.js").ApplicationCore)({});` },
     { path: "cli/src/static_namespace_alias.ts", before: "", after: `import * as app from "./core/app.js";\nconst alias = app;\nnew alias.ApplicationCore({});` },
+    { path: "cli/src/module_require_alias.ts", before: "", after: `const mod = module;\nnew (mod.require("./core/app.js").ApplicationCore)({});` },
     { path: "cli/src/dynamic_namespace_alias.ts", before: "", after: `const app = await import("./core/app.js");\nconst alias = app;\nnew alias.ApplicationCore({});` },
     { path: "cli/src/dynamic_create_require.ts", before: "", after: `const { createRequire } = await import("node:module");\nconst req = createRequire(import.meta.url);\nconst app = req("./core/app.js");\nnew app.ApplicationCore({});` },
   ], []);
@@ -123,6 +132,7 @@ test("new in-process bypass candidates in unlisted source files are rejected", a
     { path: "cli/src/dynamic_then_destructure.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/import_equals.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/local_alias.ts", symbols: ["ApplicationCore"] },
+    { path: "cli/src/module_require_alias.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/module_require.ts", symbols: ["ApplicationCore"] },
     { path: "cli/src/static_namespace_alias.ts", symbols: ["ApplicationCore"] },
   ]);
