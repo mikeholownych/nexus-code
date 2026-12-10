@@ -15,48 +15,56 @@ export function isSecuritySensitivePath(path) {
   if (segments.some((segment) => segment.toLowerCase() === "worktrunk")) return true;
   if (filename === "file_ops.rs") return true;
   if (normalized === ".github/CODEOWNERS") return true;
+  if (normalized === ".github/workflows/ci.yml" || normalized === "cli/package.json") return true;
+  if (normalized === "scripts/check_npm_publish_guard.mjs"
+    || normalized === "cli/scripts/check-publish-guard.mjs"
+    || normalized === "cli/test/lib_entry.test.ts") return true;
   if (normalized.startsWith("scripts/check_security_review_gate.") || normalized === "cli/test/security_review_gate.test.mjs") return true;
 
   return segments.length === 3
     && segments[0] === ".github"
     && segments[1] === "workflows"
-    && /(?:^|[-_])(?:release|publish|security-review)(?:[-_.]|$)/i.test(filename);
+    && /\.ya?ml$/i.test(filename);
 }
 
 function currentHeadReview(checkRuns, headSha) {
-  return checkRuns.some((check) => {
-    if (check.name !== "CodeRabbit" || check.head_sha !== headSha) return false;
-    if (check.app?.id !== CODERABBIT_APP_ID || check.app?.slug !== "coderabbitai") return false;
-    if (check.status !== "completed" || check.conclusion !== "success") return false;
-    const output = `${check.output?.title ?? ""}\n${check.output?.summary ?? ""}`;
-    return !skippedReview.test(output);
-  });
+  const check = latest(checkRuns.filter((candidate) => candidate.name === "CodeRabbit"));
+  if (!check || check.head_sha !== headSha) return false;
+  if (check.app?.id !== CODERABBIT_APP_ID || check.app?.slug !== "coderabbitai") return false;
+  if (check.status !== "completed" || check.conclusion !== "success") return false;
+  const output = [check.output?.title, check.output?.summary, check.output?.text]
+    .filter((value) => typeof value === "string")
+    .join("\n");
+  return output.trim().length > 0 && !skippedReview.test(output);
 }
 
 function latest(items) {
-  return [...items].sort((left, right) => Date.parse(right.updated_at ?? right.created_at ?? "") - Date.parse(left.updated_at ?? left.created_at ?? ""))[0];
+  return [...items].sort((left, right) => {
+    const timestamp = (item) => {
+      const parsed = Date.parse(item.started_at ?? item.updated_at ?? item.submitted_at ?? item.completed_at ?? item.created_at ?? "");
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    return timestamp(right) - timestamp(left);
+  })[0];
 }
 
 function currentHeadCommitStatus(statuses) {
   // GitHub omits the SHA from each status object; runSecurityReviewGate fetched this list by the head SHA.
-  const status = latest(statuses.filter((candidate) =>
-    candidate.context === "CodeRabbit"
-      && candidate.state === "success"
-      && String(candidate.avatar_url ?? "").includes(`/in/${CODERABBIT_APP_ID}`)
-      && completedReview.test(candidate.description ?? "")
-      && !skippedReview.test(candidate.description ?? ""),
-  ));
-  return status !== undefined;
+  const status = latest(statuses.filter((candidate) => candidate.context === "CodeRabbit"));
+  return status?.state === "success"
+    && status.creator?.login === "coderabbitai[bot]"
+    && String(status.avatar_url ?? "").includes(`/in/${CODERABBIT_APP_ID}`)
+    && completedReview.test(status.description ?? "")
+    && !skippedReview.test(status.description ?? "");
 }
 
 function currentHeadReviewObject(reviews, headSha) {
-  return reviews.some((review) =>
-    review.commit_id === headSha
-      && review.user?.login === "coderabbitai[bot]"
-      && ["APPROVED", "COMMENTED"].includes(review.state)
-      && Boolean(review.body?.trim())
-      && !skippedReview.test(review.body),
-  );
+  const review = latest(reviews.filter((candidate) =>
+    candidate.commit_id === headSha && candidate.user?.login === "coderabbitai[bot]",
+  ));
+  return ["APPROVED", "COMMENTED"].includes(review?.state)
+    && Boolean(review.body?.trim())
+    && !skippedReview.test(review.body);
 }
 
 export function evaluateSecurityReviewGate({ changedFiles, headSha, checkRuns = [], statuses = [], reviews = [] }) {
@@ -117,14 +125,22 @@ async function apiGetCheckRuns(url, token) {
   }
 }
 
-export async function runSecurityReviewGate({ event, apiUrl, repository, token, pollAttempts = 0, pollIntervalMs = 15_000, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
+export async function runSecurityReviewGate({ event, apiUrl, repository, token, expectedHeadSha, pollAttempts = 0, pollIntervalMs = 15_000, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
   const pullNumber = event.pull_request?.number;
   if (!Number.isInteger(pullNumber)) throw new Error("GitHub event does not identify a pull request");
   const root = `${apiUrl}/repos/${repository}`;
+  const eventHeadSha = event.pull_request.head?.sha;
+  if (!eventHeadSha) throw new Error("GitHub event does not include the pull request head SHA");
+  if (expectedHeadSha !== undefined && expectedHeadSha !== eventHeadSha) {
+    throw new Error(`workflow head mismatch: expected ${expectedHeadSha}, event ${eventHeadSha}`);
+  }
   for (let attempt = 0; ; attempt += 1) {
     const pull = await apiGet(`${root}/pulls/${pullNumber}`, token);
     const headSha = pull.head?.sha;
     if (!headSha) throw new Error("GitHub API did not return the pull request head SHA");
+    if (headSha !== eventHeadSha) {
+      throw new Error(`pull request head mismatch: event ${eventHeadSha}, API ${headSha}`);
+    }
 
     const [files, statuses, checkRuns, reviews] = await Promise.all([
       apiGetAll(`${root}/pulls/${pullNumber}/files`, token),
@@ -147,6 +163,8 @@ async function main() {
   if (!token || !repository || !eventPath) throw new Error("GITHUB_TOKEN, GITHUB_REPOSITORY, and GITHUB_EVENT_PATH are required");
 
   const event = JSON.parse(await readFile(eventPath, "utf8"));
+  const expectedHeadSha = process.env.SECURITY_REVIEW_HEAD_SHA;
+  if (!expectedHeadSha) throw new Error("SECURITY_REVIEW_HEAD_SHA is required");
   const waitSeconds = Number(process.env.SECURITY_REVIEW_WAIT_SECONDS ?? 0);
   const pollSeconds = Number(process.env.SECURITY_REVIEW_POLL_SECONDS ?? 15);
   const pollAttempts = Number.isFinite(waitSeconds) && waitSeconds > 0 && Number.isFinite(pollSeconds) && pollSeconds > 0
@@ -157,6 +175,7 @@ async function main() {
     apiUrl,
     repository,
     token,
+    expectedHeadSha,
     pollAttempts,
     pollIntervalMs: pollSeconds * 1000,
   });

@@ -37,5 +37,6 @@ jobs:
           fi
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SECURITY_REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SECURITY_REVIEW_WAIT_SECONDS: "900"
           SECURITY_REVIEW_POLL_SECONDS: "15"

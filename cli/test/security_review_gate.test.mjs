@@ -22,10 +22,14 @@ test("marks the v1.4.0 security-sensitive paths", () => {
     ".github/workflows/release.yml",
     ".github/workflows/npm-publish.yml",
     ".github/workflows/security-review-gate.yml",
+    ".github/workflows/lane-check.yml",
     "scripts/check_security_review_gate.mjs",
     "cli/test/security_review_gate.test.mjs",
+    ".github/workflows/ci.yml",
+    "scripts/check_npm_publish_guard.mjs",
+    "cli/scripts/check-publish-guard.mjs",
   ]) assert.equal(isSecuritySensitivePath(path), true, path);
-  for (const path of ["README.md", "cli/src/client.ts", ".github/workflows/ci.yml"]) {
+  for (const path of ["README.md", "cli/src/client.ts", "cli/test/security_review_gate unrelated.mjs"]) {
     assert.equal(isSecuritySensitivePath(path), false, path);
   }
 });
@@ -53,10 +57,71 @@ test("lets non-sensitive changes pass without a CodeRabbit review", () => {
 });
 
 test("accepts a completed CodeRabbit check for the exact pull request head", () => {
+  const withEvidence = { ...coderabbit, output: { title: "Review completed", summary: "Reviewed changed files." } };
   assert.deepEqual(
-    evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [coderabbit] }),
+    evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [withEvidence] }),
     { passed: true, reason: "CodeRabbit completed a review of the current head", sensitiveFiles: ["core/src/file_ops.rs"] },
   );
+});
+
+test("does not accept a successful check with no review output", () => {
+  const result = evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [coderabbit] });
+  assert.equal(result.passed, false);
+});
+
+test("accepts nonempty CodeRabbit review text when title and summary are blank", () => {
+  const withTextEvidence = { ...coderabbit, output: { title: "", summary: "", text: "Reviewed the current changes." } };
+  assert.equal(evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [withTextEvidence],
+  }).passed, true);
+});
+
+test("uses the latest CodeRabbit check even when an older check succeeded", () => {
+  const olderSuccess = { ...coderabbit, output: { title: "Review completed", summary: "Reviewed." }, completed_at: "2026-01-01T00:00:00Z" };
+  const latestFailure = { ...coderabbit, conclusion: "failure", output: { title: "Review failed" }, completed_at: "2026-01-02T00:00:00Z" };
+  assert.equal(evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [olderSuccess, latestFailure] }).passed, false);
+});
+
+test("uses the latest CodeRabbit status before validating success", () => {
+  const olderSuccess = { context: "CodeRabbit", state: "success", description: "Review completed", avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4", updated_at: "2026-01-01T00:00:00Z" };
+  const latestFailure = { ...olderSuccess, state: "failure", description: "Review failed", updated_at: "2026-01-02T00:00:00Z" };
+  assert.equal(evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, statuses: [olderSuccess, latestFailure] }).passed, false);
+});
+
+test("does not accept an older CodeRabbit status after a newer status from another identity", () => {
+  const oldStatus = {
+    context: "CodeRabbit", state: "success", description: "Review completed",
+    avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+    creator: { login: "coderabbitai[bot]" }, updated_at: "2026-01-01T00:00:00Z",
+  };
+  const latestImpostor = {
+    ...oldStatus, creator: { login: "attacker" }, updated_at: "2026-01-02T00:00:00Z",
+  };
+  assert.equal(evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"], headSha, statuses: [oldStatus, latestImpostor],
+  }).passed, false);
+});
+
+test("requires pull request event head to match the API head", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (url) => {
+    const value = String(url);
+    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha } });
+    throw new Error(`unexpected request ${url}`);
+  };
+  await assert.rejects(() => runSecurityReviewGate({
+    event: { pull_request: { number: 42, head: { sha: "f".repeat(40) } } },
+    apiUrl: "https://api.test", repository: "owner/repo", token: "test-token",
+  }), /head.*mismatch/i);
+});
+
+test("requires the workflow head binding to match the event head", async () => {
+  await assert.rejects(() => runSecurityReviewGate({
+    event: { pull_request: { number: 42, head: { sha: headSha } } },
+    expectedHeadSha: "f".repeat(40),
+    apiUrl: "https://api.test", repository: "owner/repo", token: "test-token",
+  }), /workflow head mismatch/i);
 });
 
 test("does not accept a successful CodeRabbit check whose output says review skipped", () => {
@@ -118,6 +183,7 @@ test("accepts a positive CodeRabbit commit status for the exact head", () => {
     state: "success",
     description: "Review finished.",
     avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+    creator: { login: "coderabbitai[bot]" },
   };
   assert.equal(
     evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, statuses: [status] }).passed,
@@ -136,6 +202,17 @@ test("accepts a submitted CodeRabbit review on the exact head", () => {
     evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, reviews: [review] }).passed,
     true,
   );
+});
+
+test("does not accept an older CodeRabbit review after the latest one was dismissed", () => {
+  const olderReview = {
+    commit_id: headSha, user: { login: "coderabbitai[bot]" }, state: "COMMENTED",
+    body: "Reviewed the changed files.", submitted_at: "2026-01-01T00:00:00Z",
+  };
+  const latestDismissed = { ...olderReview, state: "DISMISSED", body: "", submitted_at: "2026-01-02T00:00:00Z" };
+  assert.equal(evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"], headSha, reviews: [olderReview, latestDismissed],
+  }).passed, false);
 });
 
 test("does not accept an ambiguous successful CodeRabbit commit status", () => {
@@ -164,6 +241,7 @@ test("loads review evidence for the API-reported current head SHA", async (t) =>
         state: "success",
         description: "Review finished.",
         avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+        creator: { login: "coderabbitai[bot]" },
       }]);
     }
     if (String(url).includes(`/commits/${headSha}/check-runs?`)) return Response.json({ check_runs: [] });
@@ -172,7 +250,7 @@ test("loads review evidence for the API-reported current head SHA", async (t) =>
   };
 
   const result = await runSecurityReviewGate({
-    event: { pull_request: { number: 42 } },
+    event: { pull_request: { number: 42, head: { sha: headSha } } },
     apiUrl: "https://api.test",
     repository: "owner/repo",
     token: "test-token",
@@ -187,7 +265,7 @@ test("paginates check runs and accepts a matching CodeRabbit review on a later p
   t.after(() => { globalThis.fetch = originalFetch; });
   const requests = [];
   const firstPage = Array.from({ length: 100 }, (_, index) => ({ name: `other-${index}` }));
-  const matchingRun = { ...coderabbit };
+  const matchingRun = { ...coderabbit, output: { title: "Review completed", text: "Reviewed changed files." } };
   globalThis.fetch = async (url) => {
     const value = String(url);
     requests.push(value);
@@ -205,7 +283,7 @@ test("paginates check runs and accepts a matching CodeRabbit review on a later p
   };
 
   const result = await runSecurityReviewGate({
-    event: { pull_request: { number: 42 } },
+    event: { pull_request: { number: 42, head: { sha: headSha } } },
     apiUrl: "https://api.test",
     repository: "owner/repo",
     token: "test-token",
@@ -238,7 +316,7 @@ test("keeps the pull request check open until manual CodeRabbit review is publis
   };
 
   const result = await runSecurityReviewGate({
-    event: { pull_request: { number: 42 } },
+    event: { pull_request: { number: 42, head: { sha: headSha } } },
     apiUrl: "https://api.test",
     repository: "owner/repo",
     token: "test-token",
