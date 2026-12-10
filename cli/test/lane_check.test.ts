@@ -100,8 +100,11 @@ test("the maintainer and Dependabot are exempt from ownership and DCO, but still
 });
 
 type Call = { method: string; path: string; body?: unknown };
+type RawCommit = { sha: string; commit: { message: string }; parents: unknown[] };
 
-function fakeGitHub(opts: { files: Array<{ filename: string }>; author: string; commits?: Array<{ sha: string; commit: { message: string }; parents: unknown[] }>; labels?: string[]; changedFiles?: number; commitCount?: number; headAfter?: string }) {
+const signedMessage = "x\n\nSigned-off-by: Example Person <person@example.test>";
+
+function fakeGitHub(opts: { files: Array<{ filename: string }>; author: string; commits?: RawCommit[]; labels?: string[]; changedFiles?: number; commitCount?: number; headAfter?: string }) {
   const head = "f".repeat(40);
   const commits = opts.commits ?? [{ sha: head, commit: { message: "x" }, parents: [{}] }];
   const calls: Call[] = [];
@@ -112,14 +115,18 @@ function fakeGitHub(opts: { files: Array<{ filename: string }>; author: string; 
     const method = init.method ?? "GET";
     calls.push({ method, path: u.pathname + u.search, body: init.body ? JSON.parse(init.body) : undefined });
     const page = Number(u.searchParams.get("page"));
+    const perPage = Number(u.searchParams.get("per_page") || 100);
     if (u.pathname.endsWith("/pulls/7")) {
       prReads++;
       const sha = prReads > 1 && opts.headAfter ? opts.headAfter : head;
       return json({ user: { login: opts.author }, head: { sha }, base: { sha: "b".repeat(40) }, changed_files: opts.changedFiles ?? opts.files.length, commits: opts.commitCount ?? commits.length });
     }
-    if (u.pathname.includes("/compare/")) return json({ files: opts.files });
+    if (u.pathname.includes("/compare/")) {
+      return json({ files: opts.files, total_commits: commits.length, commits: commits.slice((page - 1) * perPage, page * perPage) });
+    }
+    // The branch-following PR lists stand for a different head (H2): signed, docs-only. They must never be used.
     if (u.pathname.endsWith("/pulls/7/files")) return json([{ filename: "docs/branch-moved.md" }]);
-    if (u.pathname.endsWith("/pulls/7/commits")) return json(commits.slice((page - 1) * 100, page * 100));
+    if (u.pathname.endsWith("/pulls/7/commits")) return json(page === 1 ? [{ sha: "2".repeat(40), commit: { message: signedMessage }, parents: [{}] }] : []);
     if (u.pathname.endsWith("/issues/7/labels") && method === "GET") return json(page === 1 ? (opts.labels ?? []).map((name) => ({ name })) : []);
     if (method === "DELETE") return new Response(null, { status: 200 });
     return json({});
@@ -136,8 +143,8 @@ test("runCli reads files at the head SHA, sets the ownership status on the head,
   const errors: string[] = [];
   const code = await runCli(["--repo", "example/repo", "--pr", "7", "--apply-labels", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, log: () => {}, error: (m: string) => errors.push(m) });
   assert.equal(code, 1);
-  assert.ok(gh.calls.some((c) => c.path === `/repos/example/repo/compare/${"b".repeat(40)}...${gh.head}?per_page=1`), "files read from a comparison pinned to the head SHA");
-  assert.ok(!gh.calls.some((c) => c.path.includes("/pulls/7/files")), "the PR file list, which follows the branch, is not used");
+  assert.ok(gh.calls.some((c) => c.path === `/repos/example/repo/compare/${"b".repeat(40)}...${gh.head}?per_page=100&page=1`), "files and commits read from a comparison pinned to the head SHA");
+  assert.ok(!gh.calls.some((c) => c.path.includes("/pulls/7/files") || c.path.includes("/pulls/7/commits")), "the branch-following PR lists are not used");
   const writes = gh.calls.filter((c) => c.method !== "GET");
   assert.equal(writes[0].path, `/repos/example/repo/statuses/${gh.head}`);
   assert.deepEqual({ state: (writes[0].body as { state: string }).state, context: (writes[0].body as { context: string }).context }, { state: "failure", context: STATUS_CONTEXT });
@@ -154,7 +161,7 @@ test("labelChanges touches only managed labels, including when none are wanted",
 });
 
 test("runCli fails closed and reports an error status when GitHub truncates the file or commit list", async () => {
-  for (const extra of [{ changedFiles: 301 }, { changedFiles: 2 }, { commitCount: 251 }]) {
+  for (const extra of [{ changedFiles: 301 }, { changedFiles: 2 }, { commitCount: 2 }]) {
     const gh = fakeGitHub({ files: [{ filename: "docs/a.md" }], author: "example-contributor", ...extra });
     await assert.rejects(runCli(["--repo", "example/repo", "--pr", "7", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, ...quiet }), /incomplete PR data/);
     const status = gh.calls.find((c) => c.path.includes("/statuses/"));
@@ -166,11 +173,25 @@ test("runCli classifies the head's own files after a force-push away and back (H
   // H1 touches a protected path. While the run reads, the branch briefly points at a docs-only H2, so the PR file
   // list (which follows the branch) would return H2's files, then the branch returns to H1. The comparison pinned to
   // H1 must decide.
-  const gh = fakeGitHub({ files: [{ filename: ".github/workflows/ci.yml" }], author: "example-contributor", commits: [{ sha: "f".repeat(40), commit: { message: "x\n\nSigned-off-by: Example Person <person@example.test>" }, parents: [{}] }] });
+  const gh = fakeGitHub({ files: [{ filename: ".github/workflows/ci.yml" }], author: "example-contributor", commits: [{ sha: "f".repeat(40), commit: { message: signedMessage }, parents: [{}] }] });
   const code = await runCli(["--repo", "example/repo", "--pr", "7", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, ...quiet });
   assert.equal(code, 1);
   const status = gh.calls.find((c) => c.path.includes("/statuses/"));
   assert.equal((status?.body as { state: string }).state, "failure");
+});
+
+test("runCli reads every commit page at the head SHA (H1 -> H2 -> H1 across 150 commits)", async () => {
+  // H1 has 150 commits; the third is unsigned. A branch-following commit list could return H2's pages, which are all
+  // signed. Every page must come from the comparison pinned to H1.
+  const head = "f".repeat(40);
+  const commits: RawCommit[] = Array.from({ length: 150 }, (_, i) => ({ sha: i === 149 ? head : String(i).padStart(40, "c"), commit: { message: i === 2 ? "unsigned" : signedMessage }, parents: [{}] }));
+  const gh = fakeGitHub({ files: [{ filename: "docs/a.md" }], author: "example-contributor", commits });
+  const code = await runCli(["--repo", "example/repo", "--pr", "7", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, ...quiet });
+  assert.equal(code, 1);
+  assert.equal((gh.calls.find((c) => c.path.includes("/statuses/"))?.body as { state: string }).state, "failure");
+  const pages = gh.calls.filter((c) => c.path.includes(`...${head}?per_page=100&page=`)).map((c) => c.path.split("page=").at(-1));
+  assert.deepEqual(pages, ["1", "2"]);
+  assert.ok(!gh.calls.some((c) => c.path.includes("/pulls/7/commits")));
 });
 
 test("runCli posts no status when the head moves while it reads the PR", async () => {

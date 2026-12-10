@@ -165,7 +165,7 @@ function parseArgs(argv) {
 /**
  * Runs the check against the GitHub API. Returns the exit code: 0 ok, 1 violations. Throws when it cannot run.
  * It never reports success for data it could not fully read or that no longer matches the PR head: GitHub caps the
- * commit list at 250 and a comparison's file list at 300, and a push between requests changes what the PR number returns.
+ * comparison's file list at 300, and a push between requests changes what the PR number returns.
  */
 export async function runCli(argv, { token, fetchImpl = fetch, log = console.log, error = console.error } = {}) {
   const args = parseArgs(argv);
@@ -183,15 +183,22 @@ export async function runCli(argv, { token, fetchImpl = fetch, log = console.log
     });
   let result;
   try {
-    // Files come from a comparison pinned to the head SHA, not from the PR, whose file list follows the branch:
-    // a force-push away and back during the reads could otherwise pair one head's files with another's SHA.
-    // The comparison lists at most 300 files, so a larger PR fails closed.
+    // Files and commits come from a comparison pinned to the PR's base and head SHAs, never from the PR's own file
+    // and commit lists, which follow the branch: a force-push away and back during the reads (H1 -> H2 -> H1) could
+    // otherwise mix H2's files or commit pages into a status for H1. Every page names both SHAs. A comparison lists
+    // at most 300 files, so a larger PR fails closed.
     if (!(pr.changed_files <= MAX_COMPARE_FILES)) throw new Error(`incomplete PR data: ${pr.changed_files} changed files exceeds the ${MAX_COMPARE_FILES} the check can read; split the PR`);
-    const comparison = await call(`${base}/compare/${pr.base?.sha}...${headSha}?per_page=1`);
-    const files = Array.isArray(comparison?.files) ? comparison.files : [];
-    const rawCommits = await paged(token, `${base}/pulls/${args.pr}/commits`, fetchImpl);
-    if (files.length !== pr.changed_files || rawCommits.length !== pr.commits) {
-      throw new Error(`incomplete PR data: ${files.length}/${pr.changed_files} files, ${rawCommits.length}/${pr.commits} commits (GitHub lists at most 250 commits)`);
+    const compareUrl = `${base}/compare/${pr.base?.sha}...${headSha}`;
+    const first = await call(`${compareUrl}?per_page=100&page=1`);
+    const files = Array.isArray(first?.files) ? first.files : [];
+    const rawCommits = [...(first?.commits ?? [])];
+    for (let page = 2; rawCommits.length < (first?.total_commits ?? 0) && page <= 100; page++) {
+      const next = await call(`${compareUrl}?per_page=100&page=${page}`);
+      if (!Array.isArray(next?.commits) || next.commits.length === 0) break;
+      rawCommits.push(...next.commits);
+    }
+    if (files.length !== pr.changed_files || rawCommits.length !== pr.commits || first?.total_commits !== pr.commits) {
+      throw new Error(`incomplete PR data: ${files.length}/${pr.changed_files} files, ${rawCommits.length}/${pr.commits} commits`);
     }
     const current = await call(`${base}/pulls/${args.pr}`);
     if (current.head?.sha !== headSha || rawCommits.at(-1)?.sha !== headSha) {
