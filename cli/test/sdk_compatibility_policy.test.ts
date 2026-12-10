@@ -24,5 +24,6 @@ test("the compatibility table matches the newest ledger entries and leaves Q6 an
   assert.equal(doc.includes("NEXUS_SDK_API_VERSION"), false);
   assert.match(doc, /answers `initialize` with `UNSUPPORTED_PROTOCOL`/);
   assert.equal(doc.includes("fails `connect()` with `PROTOCOL_ERROR`"), false);
-  assert.match(doc, /`NexusClient.connect\(\)` will map that mismatch to `PROTOCOL_ERROR` when SDK-1 lands/);
+  assert.match(doc, /`NexusClient.connect\(\)` maps that mismatch to `PROTOCOL_ERROR`/);
+  assert.equal(doc.includes("that client is not in this release"), false);
 });
