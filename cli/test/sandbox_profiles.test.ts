@@ -16,7 +16,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { hideDirectoryFromSandbox, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
+import { hideDirectoryFromSandbox, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
 import { readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
@@ -171,7 +171,7 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
   const state = path.join(home, ".nexus");
   const socket = path.join(root, "runtime", "nexus-socket");
   fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
-  fs.mkdirSync(path.join(home, ".config", "nexus"), { recursive: true });
+  const nexusConfig = path.join(home, ".config", "nexus");
   fs.mkdirSync(path.join(home, ".cargo"), { recursive: true });
   fs.writeFileSync(path.join(home, ".cargo", "credentials.toml"), "token = 'workspace-secret'");
   fs.mkdirSync(state, { recursive: true });
@@ -181,7 +181,7 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
   hideDirectoryFromSandbox(socket);
   try {
     const profile = seatbeltCommand("true", home, { network: true })[2];
-    for (const hiddenPath of [state, socket, path.join(home, ".ssh"), path.join(home, ".config", "nexus"), path.join(home, ".cargo", "credentials.toml")]) {
+    for (const hiddenPath of [state, socket, path.join(home, ".ssh"), nexusConfig, path.join(home, ".cargo", "credentials.toml")]) {
       assert.ok(profile.includes(`(deny file-read* (subpath "${hiddenPath}"))`), `${hiddenPath} is unreadable`);
       assert.ok(profile.includes(`(deny file-write* (subpath "${hiddenPath}"))`), `${hiddenPath} is unwritable`);
       assert.ok(profile.indexOf(`(deny file-read* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace read grant`);
@@ -190,6 +190,22 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
   } finally {
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("workspace overlays protect credential paths that do not exist yet", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-absent-credential-overlay-"));
+  const home = path.join(root, "home");
+  fs.mkdirSync(home);
+  try {
+    const config = path.join(home, ".config");
+    const nexusConfig = path.join(config, "nexus");
+    const overlays = sandboxWorkspaceOverlays(home, { HOME: home });
+    assert.equal(fs.existsSync(nexusConfig), false, "the receipt-key directory remains absent on the host");
+    assert.ok(overlays.dirs.includes(config), "the absent parent credential directory is overlaid");
+    assert.ok(overlays.dirs.includes(nexusConfig), "the absent Nexus credential directory is overlaid");
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

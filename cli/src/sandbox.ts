@@ -146,6 +146,7 @@ const HOME_DENIED = [
   ".config/BraveSoftware", ".config/microsoft-edge", ".mozilla", ".config/mozilla",
   ".config", ".local/share", ".local", ".cache",
 ];
+const HOME_DENIED_FILES = new Set([".netrc", ".npmrc", ".pypirc", ".gitconfig", ".git-credentials"]);
 /** Allowed roots may contain these files (cargo keeps its registry token in ~/.cargo); they are masked. */
 const HOME_MASKED_FILES = [".cargo/credentials", ".cargo/credentials.toml"];
 /** Broad directories: refused as a whole (or as a parent), while a specific safe child such as ~/.cache/pip is allowed. */
@@ -273,23 +274,37 @@ export function sandboxWorkspaceOverlays(workspace: string, env: NodeJS.ProcessE
   const root = path.resolve(workspace);
   const out: SandboxWorkspaceOverlays = { dirs: [], files: [] };
   if (home === "/") return out;
-  const candidates = [...HOME_DENIED.filter((entry) => !BROAD_DENIED.has(entry)), ...HOME_MASKED_FILES].map((rel) => path.join(home, rel));
-  for (const candidate of candidates) {
+  const directories = [...HOME_DENIED.filter((entry) => !HOME_DENIED_FILES.has(entry) && !BROAD_DENIED.has(entry)), ".config"];
+  const files = [...HOME_DENIED_FILES, ...HOME_MASKED_FILES];
+  for (const [entries, defaultKind] of [[directories, "dirs"], [files, "files"]] as const) for (const entry of entries) {
+    const candidate = path.join(home, entry);
     if (!isPathWithin(candidate, root)) continue;
     // A symlink is overlaid at its target when that lies inside the workspace; the link then reads the overlay.
     let target = candidate;
+    let exists = true;
     try {
       if (fs.lstatSync(candidate).isSymbolicLink()) target = fs.realpathSync(candidate);
-    } catch {
-      continue;
+    } catch (error: unknown) {
+      if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "ENOENT") continue;
+      // Missing files have no host credential to expose and a placeholder bind can break tools that inspect HOME.
+      // Missing protected directories must still be masked so the sandbox cannot create a host-side key or profile.
+      if (defaultKind === "files") continue;
+      exists = false;
     }
     if (!isPathWithin(target, root)) continue;
+    let list: string[] | undefined = defaultKind === "dirs" ? out.dirs : out.files;
     try {
-      const stat = fs.statSync(target);
-      const list = stat.isDirectory() ? out.dirs : stat.isFile() ? out.files : undefined;
+      if (exists) {
+        const stat = fs.statSync(target);
+        list = stat.isDirectory() ? out.dirs : stat.isFile() ? out.files : undefined;
+      }
       if (list && !list.includes(target)) list.push(target);
-    } catch {
-      // Dangling link or vanished path: nothing to hide.
+    } catch (error: unknown) {
+      // If a protected path vanished, still overlay its lexical mount point: the workspace bind could otherwise let
+      // the sandbox create a receipt key or credential there after this check. Dangling symlinks remain refused.
+      if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "ENOENT") continue;
+      const missing = defaultKind === "dirs" ? out.dirs : out.files;
+      if (!missing.includes(target)) missing.push(target);
     }
   }
   return out;
