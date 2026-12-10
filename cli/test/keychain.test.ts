@@ -1076,6 +1076,11 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     saveLocalEndpointCredential(endpoint, "sk-original");
     mac.setFailure("get", { status: 1, stdout: "", stderr: "keychain locked" });
     assert.equal(mayBindCredential("sk-caller-supplied", endpoint), false);
+    assert.equal(
+      mayBindCredential("sk-original", "http://127.0.0.1:18766/v1"),
+      false,
+      "an unreadable saved key must not be mistaken for an unrelated key at another origin",
+    );
   });
 
   test("preserves a keychain reference when deletion was not confirmed", () => {
@@ -1130,6 +1135,25 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     assert.equal(fs.readFileSync(credentialsPath(), "utf8"), previousStore);
     const resolved = resolveCredential("openai", "OPENAI_API_KEY");
     assert.equal(resolved?.credential.type === "api" ? resolved.credential.key : undefined, "sk-before-failed-remove");
+  });
+
+  test("keeps a file fallback authoritative if an orphan keychain item becomes readable later", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const available: KeychainEnvironment = {
+      platform: "darwin", env: {}, home, service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    setKeychainEnvironmentForTests(available);
+    assert.equal(storeApiKey("OPENAI_API_KEY", "sk-orphaned-old-key", available).storage, "keychain");
+
+    const unavailable = { ...available, env: { NEXUS_DISABLE_KEYCHAIN: "1" } };
+    setKeychainEnvironmentForTests(unavailable);
+    assert.equal(storeApiKey("OPENAI_API_KEY", "sk-new-file-fallback", unavailable).storage, "config.env");
+
+    setKeychainEnvironmentForTests(available);
+    assert.equal(readApiKey("OPENAI_API_KEY", available)?.value, "sk-new-file-fallback");
   });
 
   test("stores a provider API key in config.env when the OS keychain is unavailable", () => {

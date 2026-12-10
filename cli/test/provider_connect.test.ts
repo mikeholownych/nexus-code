@@ -137,7 +137,7 @@ describe("credentials: precedence and other clients' sign-ins", () => {
       let settingsCommitted = false;
       assert.throws(
         () => commitLocalEndpointSetup(endpoint, "new-secret", () => { settingsCommitted = true; throw new Error("settings write failed"); }),
-        /credential store/i,
+        /safely update its credential store/,
         label,
       );
       assert.equal(settingsCommitted, false, `${label}: settings callback must not run`);

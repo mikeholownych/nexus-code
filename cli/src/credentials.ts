@@ -169,7 +169,12 @@ export function commitLocalEndpointSetup(endpoint: string, key: string, commitSe
 
   return withCredentialStoreGuard(() => {
     const file = credentialsPath();
-    const originalStore = readStoreForWrite();
+    let originalStore: StoreFile;
+    try {
+      originalStore = readStoreForWrite();
+    } catch {
+      throw new Error("Nexus could not safely update its credential store.");
+    }
     const originalRecord = originalStore.providers[id];
     try {
       const stat = fs.lstatSync(file);
@@ -238,6 +243,24 @@ export function localEndpointCredential(endpoint: string): { origin: string; key
   const hydrated = hydrateRecord(record, id);
   if (hydrated?.credential.type !== "api") return undefined;
   return { origin: id.slice(LOCAL_ENDPOINT_CREDENTIAL_PREFIX.length), key: hydrated.credential.key };
+}
+
+/** Refuse binding when any saved local endpoint key cannot be identified and origin-checked. */
+export function hasAnyUnavailableLocalEndpointCredential(): boolean {
+  let store: StoreFile;
+  try {
+    store = readStore();
+  } catch {
+    return true;
+  }
+  for (const [id, record] of Object.entries(store.providers)) {
+    if (!id.startsWith(LOCAL_ENDPOINT_CREDENTIAL_PREFIX)) continue;
+    const origin = id.slice(LOCAL_ENDPOINT_CREDENTIAL_PREFIX.length);
+    if (localEndpointCredentialId(origin) !== id || !record || record.type !== "api") return true;
+    const hydrated = hydrateRecord(record, id);
+    if (hydrated?.credential.type !== "api") return true;
+  }
+  return false;
 }
 
 /** Used only to prevent a project or caller-supplied key from escaping its saved endpoint origin. */

@@ -517,14 +517,24 @@ export function writeConfigEnvSecret(
   value: string,
   home: string = defaultHome(process.env),
 ): string {
-  const key = validateEnvVarName(envVar);
-  const secret = validateSingleLine(value, "API key");
+  return writeConfigEnvSecrets({ [envVar]: value }, home);
+}
+
+function writeConfigEnvSecrets(
+  entries: Record<string, string>,
+  home: string,
+): string {
+  const values = Object.entries(entries).map(([name, value]) => ({
+    key: validateEnvVarName(name),
+    value: validateSingleLine(value, name.endsWith("_API_KEY") ? "API key" : "Credential setting"),
+  }));
   const file = path.join(assertConfigEnvDirectory(home), "config.env");
   const existing = readRegularConfigEnv(file, home) ?? "";
-  const retained = removeDotenvAssignment(existing, key).content
-    .split(/\r?\n/)
+  let content = existing;
+  for (const { key } of values) content = removeDotenvAssignment(content, key).content;
+  const retained = content.split(/\r?\n/)
     .filter((line, index, lines) => line !== "" || index < lines.length - 1);
-  const nextLines = [...retained, `${key}=${serializeDotenvValue(secret)}`];
+  const nextLines = [...retained, ...values.map(({ key, value }) => `${key}=${serializeDotenvValue(value)}`)];
   writeCompleteConfigEnv(file, `${nextLines.join("\n")}\n`, home);
   return file;
 }
@@ -564,6 +574,7 @@ export function storeApiKey(
   const resolved = resolveOptions(opts);
   const account = keychainAccountFor(resolved.home, key);
   const configFile = path.join(assertConfigEnvDirectory(resolved.home), "config.env");
+  const fallbackMarker = keychainFallbackMarker(key);
   const previousConfig = readRegularConfigEnv(configFile, resolved.home);
   const previousKeychain = getKeychainSecret(account, resolved);
   if (previousKeychain.status === "error") {
@@ -575,9 +586,13 @@ export function storeApiKey(
     try {
       removeConfigEnvSecret(key, resolved.home);
       const remaining = readRegularConfigEnv(configFile, resolved.home);
-      if (remaining !== undefined && parseDotenv(remaining)[key]?.trim()) {
-        throw new Error("A plaintext API-key value remains in config.env after cleanup.");
+      if (remaining !== undefined) {
+        const parsed = parseDotenv(remaining);
+        if (parsed[key]?.trim() || parsed[fallbackMarker] !== undefined) {
+          throw new Error("A plaintext API-key value or fallback marker remains in config.env after cleanup.");
+        }
       }
+      removeConfigEnvSecret(fallbackMarker, resolved.home);
     } catch (error) {
       cleanupError = error;
     }
@@ -595,8 +610,12 @@ export function storeApiKey(
   if (write.reason === "locked-or-error") {
     throw new Error(`Could not store API key in the available OS keychain: ${write.error ?? write.reason}.`);
   }
-  const file = writeConfigEnvSecret(key, secret, resolved.home);
+  const file = writeConfigEnvSecrets({ [key]: secret, [fallbackMarker]: "1" }, resolved.home);
   return { storage: "config.env", file, fallbackReason: write.reason };
+}
+
+function keychainFallbackMarker(envVar: string): string {
+  return `NEXUS_KEYCHAIN_FALLBACK_${validateEnvVarName(envVar)}`;
 }
 
 function restoreApiKeyKeychain(account: string, previous: KeychainReadResult, options: KeychainEnvironment): void {
@@ -619,15 +638,28 @@ function restoreApiKeyKeychain(account: string, previous: KeychainReadResult, op
 export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyReadResult | undefined {
   const key = validateEnvVarName(envVar);
   const resolved = resolveOptions(opts);
+  const file = configEnvPath(resolved.home);
+  const marker = keychainFallbackMarker(key);
+  let fileValues: Record<string, string>;
+  try {
+    fileValues = parseDotenv(readRegularConfigEnv(file, resolved.home) ?? "");
+  } catch {
+    return undefined;
+  }
+  if (Object.hasOwn(fileValues, marker)) {
+    if (fileValues[marker] !== "1") return undefined;
+    const fallback = fileValues[key]?.trim();
+    return fallback ? { value: fallback, storage: "config.env", file } : undefined;
+  }
   const account = keychainAccountFor(resolved.home, key);
   const read = getKeychainSecret(account, resolved);
   if (read.status === "found" && read.value) {
     return { value: read.value, storage: "keychain", backend: read.backend };
   }
   if (read.status === "error") return undefined;
-  const fallback = readConfigEnvSecret(key, resolved.home);
+  const fallback = fileValues[key]?.trim();
   if (fallback) {
-    return { value: fallback, storage: "config.env", file: configEnvPath(resolved.home) };
+    return { value: fallback, storage: "config.env", file };
   }
   return undefined;
 }
@@ -651,6 +683,7 @@ export function deleteApiKey(
   let configEnvError: unknown;
   try {
     removedFromConfigEnv = removeConfigEnvSecret(key, resolved.home);
+    removeConfigEnvSecret(keychainFallbackMarker(key), resolved.home);
   } catch (error) {
     configEnvError = error;
   }
