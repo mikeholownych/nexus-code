@@ -143,9 +143,17 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, explicitSplitFlowWorkflow), `jobs: { build: { steps: [{ ? run\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
   const escapedSplitFlowWorkflow = ".github/workflows/escaped-split-flow-run.yml";
   fs.writeFileSync(path.join(root, escapedSplitFlowWorkflow), `jobs: { build: { steps: [{ "r\\u0075n"\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const hexFlowWorkflow = ".github/workflows/hex-flow-run.yml";
+  fs.writeFileSync(path.join(root, hexFlowWorkflow), `jobs: { build: { steps: [{ "\\x72un": "node cli/bin/nexus.js verify --json" }] } }\n`);
+  const hexBlockWorkflow = ".github/workflows/hex-block-run.yml";
+  fs.writeFileSync(path.join(root, hexBlockWorkflow), `jobs:\n  build:\n    steps:\n      - "\\x72un": "node cli/bin/nexus.js verify --json"\n`);
+  const benignQuotedWorkflow = ".github/workflows/benign-multiline-quote.yml";
+  fs.writeFileSync(path.join(root, benignQuotedWorkflow), `jobs: { build: { name: "quoted\n  { run: text }", steps: [] } }\n`);
+  const benignBlockScalarWorkflow = ".github/workflows/benign-block-scalar.yml";
+  fs.writeFileSync(path.join(root, benignBlockScalarWorkflow), `jobs:\n  build:\n    steps:\n      - run: |\n          echo "quoted\n          { run: text }\n`);
 
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
-  assert.deepEqual(findWorkflowCandidates(root), [escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSplitFlowWorkflow, flowWorkflow, splitFlowWorkflow]);
+  assert.deepEqual(findWorkflowCandidates(root), [escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSplitFlowWorkflow, flowWorkflow, hexBlockWorkflow, hexFlowWorkflow, splitFlowWorkflow]);
   assert.throws(() => assertWorkflowCandidatesInventoried(root, [flowWorkflow]), /flow-style workflow run/);
 });
 

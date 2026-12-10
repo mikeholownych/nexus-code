@@ -120,34 +120,50 @@ function nodeOptionsValueHasLoader(value: string): boolean {
 function hasFlowStyleWorkflowRun(source: string): boolean {
   let flowDepth = 0;
   let quote: "'" | '"' | null = null;
+  let quoteValue = "";
   let pendingFlowRunKey = false;
+  let blockScalarIndent: number | null = null;
   for (const line of source.replace(/\r\n?/g, "\n").split("\n")) {
-    if (pendingFlowRunKey && /^\s*:/.test(line)) return true;
-    const trailingQuotedKey = [...line.matchAll(/("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*$/g)].at(-1)?.[1];
-    const endsInRunKey = /^\s*(?:"run"|'run'|run)\s*$/.test(line)
-      || /[{,]\s*(?:"run"|'run'|run)\s*$/.test(line)
-      || trailingQuotedKey !== undefined && decodeYamlScalar(trailingQuotedKey) === "run";
-    pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line));
-    if (/[{,]\s*\?\s+/.test(line)) return true;
-    const quotedKeys = line.matchAll(/(?:^|[,{]\s*|\s+)("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:/g);
-    if ([...quotedKeys].some((match) => decodeYamlScalar(match[1]) === "run")) return true;
-    if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)
-      || flowDepth > 0 && /^\s*(?:"run"|'run'|run)\s*:/.test(line)) return true;
-    quote = null;
+    if (blockScalarIndent !== null) {
+      if (!line.trim() || indentation(line) > blockScalarIndent) continue;
+      blockScalarIndent = null;
+    }
+    const pair = yamlPair(line);
+    if (pair && /^[|>][+-]?$/.test(pair.value)) blockScalarIndent = pair.indent;
+    const quoteWasOpenAtLineStart = quote !== null;
+    if (!quoteWasOpenAtLineStart) {
+      if (pendingFlowRunKey && /^\s*:/.test(line)) return true;
+      const trailingQuotedKey = [...line.matchAll(/("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*$/g)].at(-1)?.[1];
+      const endsInRunKey = /^\s*(?:"run"|'run'|run)\s*$/.test(line)
+        || /[{,]\s*(?:"run"|'run'|run)\s*$/.test(line)
+        || trailingQuotedKey !== undefined && (trailingQuotedKey.includes("\\") || decodeYamlScalar(trailingQuotedKey) === "run");
+      pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line));
+      if (/[{,]\s*\?\s+/.test(line)) return true;
+      const quotedKeys = line.matchAll(/(?:^|[,{]\s*|\s+)("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:/g);
+      if ([...quotedKeys].some((match) => match[1].includes("\\") || decodeYamlScalar(match[1]) === "run")) return true;
+      if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)
+        || flowDepth > 0 && /^\s*(?:"run"|'run'|run)\s*:/.test(line)) return true;
+    }
     for (let i = 0; i < line.length; i++) {
       const char = line[i];
       if (quote === "'") {
-        if (char === "'" && line[i + 1] === "'") i++;
-        else if (char === "'") quote = null;
+        if (char === "'" && line[i + 1] === "'") { quoteValue += "''"; i++; }
+        else if (char === "'") {
+          if (/^\s*:/.test(line.slice(i + 1)) && (quoteValue.includes("\\") || quoteValue === "run")) return true;
+          quote = null;
+        } else quoteValue += char;
         continue;
       }
       if (quote === '"') {
-        if (char === "\\") i++;
-        else if (char === '"') quote = null;
+        if (char === "\\") { quoteValue += char + (line[i + 1] ?? ""); i++; }
+        else if (char === '"') {
+          if (/^\s*:/.test(line.slice(i + 1)) && (quoteValue.includes("\\") || quoteValue === "run")) return true;
+          quote = null;
+        } else quoteValue += char;
         continue;
       }
       if (char === "#") break;
-      if (char === "'" || char === '"') quote = char;
+      if (char === "'" || char === '"') { quote = char; quoteValue = ""; }
       else if (char === "{" || char === "[") flowDepth++;
       else if (char === "}" || char === "]") flowDepth = Math.max(0, flowDepth - 1);
     }
