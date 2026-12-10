@@ -119,6 +119,8 @@ function nodeOptionsValueHasLoader(value: string): boolean {
 
 function hasWorkflowNodePreload(source: string): boolean {
   if (extractWorkflowRunCommands(source).some(({ script }) => /\bNODE_OPTIONS\s*=/.test(script))) return true;
+  const multilineFlow = source.match(/\{[^}]*\bNODE_OPTIONS\b[^}]*\}/s)?.[0];
+  if (multilineFlow?.includes("\n")) return true;
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*\?\s+|[,{]\s*\?\s+/.test(lines[i])) return true;
