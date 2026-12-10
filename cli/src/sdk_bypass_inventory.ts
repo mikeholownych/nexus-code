@@ -109,11 +109,13 @@ function extractWorkflowRunCommands(source: string): Array<{ script: string; wor
 }
 
 function hasWorkflowNodePreload(source: string): boolean {
+  if (extractWorkflowRunCommands(source).some(({ script }) => /(?:^|[\s;&|])(?:export\s+)?NODE_OPTIONS\s*=/.test(script))) return true;
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i++) {
     const pair = yamlPair(lines[i]);
     if (pair?.key !== "NODE_OPTIONS") continue;
     let value = pair.value;
+    if (/^\*[A-Za-z0-9_-]+$/.test(value.trim())) return true;
     if (/^[|>]/.test(value)) {
       const block: string[] = [];
       for (let j = i + 1; j < lines.length; j++) {
