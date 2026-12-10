@@ -22,11 +22,21 @@ enforce what GitHub *can* check: required CI, no history rewriting, and immutabl
 
 ## Rules
 
+**2026-12-09 change (owner decisions).** The live `v1-protected-branches` ruleset had allowed squash and rebase
+merges since 2026-11-05, while this record said merge commit only. The owner restored merge-commit-only and turned on
+conversation resolution; the API read-back after the change differed from the previous state in exactly those two
+fields. The file below matches the live ruleset as of that read-back in every field it records; the live ruleset also carries fields this file omits (`required_reviewers: []`, `require_extra_approval_for_unattributed_changes: true`, `do_not_enforce_on_create: false`). The `v1-release-branches` ruleset (29035150,
+`release/*`, merge commit only) is live but has no file here yet.
+
 `rulesets/protected-branches.json` covers `main` and `v1/integration`:
 - no deletion and no force-push;
 - changes only through a pull request (0 required approvals, for the reason above), merged with a **merge commit
   only** (`allowed_merge_methods: ["merge"]`). A squash or rebase merge would create new commits, leaving the RC tag
   commit or the stable commit `S` off `main`;
+- every review conversation resolved before merge (`required_review_thread_resolution: true`). This backs the
+  maintainer-triggered CodeRabbit second review (GOVERNANCE.md, "Contributions and second review"): each finding is
+  answered with a fix or a written reply, then resolved. It is a backstop, not proof of disposition, because
+  `@coderabbitai resolve` can resolve threads without an answer;
 - required checks: `test-matrix (22)`, `test-matrix (24)` and `linux-x86_64`, all from GitHub Actions. These are
   exactly the contexts the workflow produces (`.github/workflows/ci.yml`, matrix `node: [22, 24]`), and they match
   `rulesets/protected-branches.json`. The retired contest-contract check is not required. An earlier revision of this
