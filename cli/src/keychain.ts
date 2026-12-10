@@ -427,6 +427,7 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
   if (read.status === "found" && read.value) {
     return { value: read.value, storage: "keychain", backend: read.backend };
   }
+  if (read.status === "error") return undefined;
   const fallback = readConfigEnvSecret(key, resolved.home);
   if (fallback) {
     return { value: fallback, storage: "config.env", file: configEnvPath(resolved.home) };

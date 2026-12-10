@@ -340,6 +340,23 @@ describe("S-4 platform drivers avoid argv secret leakage", () => {
 });
 
 describe("S-4 API key store with config.env fallback", () => {
+  test("does not fall back to a stale config.env key when an available keychain returns an error", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const env: KeychainEnvironment = {
+      platform: "darwin",
+      env: {},
+      home,
+      hasExecutable: () => true,
+      runner: mac.runner,
+    };
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-stale-fallback", home);
+    mac.setFailure("get", { status: 36, stdout: "", stderr: "The keychain is locked." });
+
+    assert.equal(readApiKey("OPENAI_API_KEY", env), undefined);
+  });
+
   test("prefers keychain and removes stale config.env secret; falls back to private 0600 config.env when unavailable", () => {
     for (const [label, platform, harness, extraEnv] of [
       ["darwin", "darwin", createFakeMacKeyring(), {}],
