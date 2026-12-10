@@ -1432,6 +1432,9 @@ pub fn delete_file(args: DeleteFileArgs, base_dir: &Path) -> Result<DeleteFileRe
 }
 
 pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::PathBuf, String> {
+    if rel_path.contains('\0') {
+        return Err("Security Violation: Path contains NUL byte".to_string());
+    }
     // Cross-platform path normalization (Candidate #50)
     let clean_rel = rel_path.trim().replace('\\', "/");
     let base_canon = base_dir

@@ -330,6 +330,16 @@ jobs:
           curl -fsSL https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.33.1/cyclonedx-linux-x64 -o "$CARGO_HOME/bin/cyclonedx"
           chmod +x "$CARGO_HOME/bin/cyclonedx"
       - run: cargo deny --manifest-path core/Cargo.toml --config deny.toml check licenses advisories
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly-2026-12-10 --profile minimal
+          cargo +nightly-2026-12-10 install cargo-fuzz --locked --version 0.13.2
+      - name: Compile every Rust fuzz target
+        working-directory: core
+        run: |
+          for target in unified_diff safe_path patch_file; do
+            cargo +nightly-2026-12-10 fuzz build "$target"
+          done
       - run: node scripts/sync-version.mjs --check
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build
