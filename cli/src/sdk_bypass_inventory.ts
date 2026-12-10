@@ -117,6 +117,34 @@ function nodeOptionsValueHasLoader(value: string): boolean {
   return words.some((word) => /^(?:-r|--require|--import|--loader|--experimental-loader)(?:=|$)/.test(word));
 }
 
+function hasFlowStyleWorkflowRun(source: string): boolean {
+  let flowDepth = 0;
+  let quote: "'" | '"' | null = null;
+  for (const line of source.replace(/\r\n?/g, "\n").split("\n")) {
+    if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)
+      || flowDepth > 0 && /^\s*(?:"run"|'run'|run)\s*:/.test(line)) return true;
+    quote = null;
+    for (let i = 0; i < line.length; i++) {
+      const char = line[i];
+      if (quote === "'") {
+        if (char === "'" && line[i + 1] === "'") i++;
+        else if (char === "'") quote = null;
+        continue;
+      }
+      if (quote === '"') {
+        if (char === "\\") i++;
+        else if (char === '"') quote = null;
+        continue;
+      }
+      if (char === "#") break;
+      if (char === "'" || char === '"') quote = char;
+      else if (char === "{" || char === "[") flowDepth++;
+      else if (char === "}" || char === "]") flowDepth = Math.max(0, flowDepth - 1);
+    }
+  }
+  return false;
+}
+
 function hasWorkflowNodePreload(source: string): boolean {
   if (extractWorkflowRunCommands(source).some(({ script }) => /\bNODE_OPTIONS\s*=/.test(script))) return true;
   const multilineFlow = source.match(/\{[^}]*\bNODE_OPTIONS\b[^}]*\}/s)?.[0];
@@ -440,7 +468,7 @@ export function findWorkflowCandidates(root: string): string[] {
   return [...new Set([...workflowFiles(root), ...actionFiles(root)])]
     .filter((file) => {
       const source = fs.readFileSync(file, "utf8");
-      return hasWorkflowNodePreload(source) || extractWorkflowRunCommands(source)
+      return hasFlowStyleWorkflowRun(source) || hasWorkflowNodePreload(source) || extractWorkflowRunCommands(source)
         .some(({ script, workingDirectory }) => shellCommandWords(script).some((words) => isNexusInvocation(words, workingDirectory, root)));
     })
     .map((file) => path.relative(root, file).split(path.sep).join("/"))
@@ -448,6 +476,11 @@ export function findWorkflowCandidates(root: string): string[] {
 }
 
 export function assertWorkflowCandidatesInventoried(root: string, inventoriedPaths: readonly string[]): void {
+  const unreviewedFlowRuns = [...new Set([...workflowFiles(root), ...actionFiles(root)])]
+    .filter((file) => hasFlowStyleWorkflowRun(fs.readFileSync(file, "utf8")))
+    .map((file) => path.relative(root, file).split(path.sep).join("/"))
+    .sort();
+  if (unreviewedFlowRuns.length) throw new Error(`unreviewed flow-style workflow run(s): ${unreviewedFlowRuns.join(", ")}`);
   const unreviewedLoaders = [...new Set([...workflowFiles(root), ...actionFiles(root)])]
     .filter((file) => hasWorkflowNodePreload(fs.readFileSync(file, "utf8")))
     .map((file) => path.relative(root, file).split(path.sep).join("/"))

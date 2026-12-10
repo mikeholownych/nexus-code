@@ -124,6 +124,19 @@ test("workflow command parsing catches quoted, multiline, variable, and workspac
   ]);
 });
 
+test("flow-style workflow run commands fail closed and cannot bypass inventory discovery", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sdk11-flow-workflow-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workflowDir = path.join(root, ".github/workflows");
+  fs.mkdirSync(workflowDir, { recursive: true });
+  const workflow = ".github/workflows/flow-run.yml";
+  fs.writeFileSync(path.join(root, workflow), `jobs: { build: { runs-on: ubuntu-latest, steps: [{ run: "node cli/bin/nexus.js verify --json" }] } }\n`);
+
+  const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
+  assert.deepEqual(findWorkflowCandidates(root), [workflow]);
+  assert.throws(() => assertWorkflowCandidatesInventoried(root, [workflow]), /flow-style workflow run/);
+});
+
 test("new in-process bypass candidates in unlisted source files are rejected", async () => {
   const { findUnlistedNewSourceBypasses } = await import("../scripts/sdk_bypass_source_scan.mjs");
   const candidates = findUnlistedNewSourceBypasses([
