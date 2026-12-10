@@ -84,6 +84,7 @@ test("a positive changed-line threshold requires an LCOV record for every change
 test("a positive coverage threshold fails closed when the measurement is incomplete", () => {
   assert.equal(passesCoverageThreshold(100, 80, false), false);
   assert.equal(passesCoverageThreshold(80, 80, true), true);
+  assert.equal(passesCoverageThreshold(null, 80, true), false, "a positive floor cannot pass when no lines are coverable");
   assert.equal(passesCoverageThreshold(null, 0, false), true, "zero remains a report-only threshold while policy is undecided");
 });
 

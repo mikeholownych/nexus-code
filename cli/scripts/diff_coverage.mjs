@@ -149,6 +149,9 @@ if (isMain) {
   if (arg("json", "")) fs.writeFileSync(path.resolve(root, arg("json")), `${JSON.stringify(report, null, 2)}\n`);
   const passed = passesCoverageThreshold(percent, min, complete);
   if (min > 0 && !complete) console.error("Diff coverage cannot meet a positive threshold while changed files are unmeasured.");
-  if (!passed) console.error(`Diff coverage ${percent.toFixed(2)}% is below the ${min}% gate.`);
+  if (!passed) {
+    if (percent === null) console.error(`Diff coverage is not applicable and cannot meet the ${min}% gate.`);
+    else console.error(`Diff coverage ${percent.toFixed(2)}% is below the ${min}% gate.`);
+  }
   process.exit(passed ? 0 : 1);
 }
