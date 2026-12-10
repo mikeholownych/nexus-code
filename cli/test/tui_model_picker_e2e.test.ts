@@ -161,7 +161,9 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
       assert.equal(fs.statSync(stored).mode & 0o777, 0o600);
       const store = fs.readFileSync(stored, "utf8");
       assert.ok(!store.includes(KEY), "the API key was written to the credential index");
-      assert.match(store, /\"storage\":\"keychain\"/, "credential index does not point to the OS keychain");
+      const parsed = JSON.parse(store) as { providers?: Record<string, { storage?: string; backend?: string }> };
+      assert.ok(Object.values(parsed.providers ?? {}).some((record) => record.storage === "keychain" && (record.backend === "macos-keychain" || record.backend === "linux-libsecret")), "credential index does not point to the OS keychain");
+      assert.ok(!read(configEnv).includes(KEY), "the keychain-backed key remained in config.env");
     } else {
       assert.ok(fs.existsSync(configEnv), "neither keychain reference nor config.env fallback was saved");
       assert.equal(fs.statSync(configEnv).mode & 0o777, 0o600);
