@@ -123,8 +123,12 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
   let pendingFlowRunKey = false;
   for (const line of source.replace(/\r\n?/g, "\n").split("\n")) {
     if (pendingFlowRunKey && /^\s*:/.test(line)) return true;
-    pendingFlowRunKey = /^\s*(?:"run"|'run'|run)\s*$/.test(line) || /[{,]\s*(?:"run"|'run'|run)\s*$/.test(line);
-    if (/[{,]\s*\?\s+(?:"run"|'run'|run)\s*:/.test(line)) return true;
+    const trailingQuotedKey = [...line.matchAll(/("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*$/g)].at(-1)?.[1];
+    const endsInRunKey = /^\s*(?:"run"|'run'|run)\s*$/.test(line)
+      || /[{,]\s*(?:"run"|'run'|run)\s*$/.test(line)
+      || trailingQuotedKey !== undefined && decodeYamlScalar(trailingQuotedKey) === "run";
+    pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line));
+    if (/[{,]\s*\?\s+/.test(line)) return true;
     const quotedKeys = line.matchAll(/(?:^|[,{]\s*|\s+)("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:/g);
     if ([...quotedKeys].some((match) => decodeYamlScalar(match[1]) === "run")) return true;
     if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)
