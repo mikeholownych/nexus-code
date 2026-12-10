@@ -1138,6 +1138,8 @@ impl LiveState {
             Event::Initialized { .. } => {}
             // Only an experimental protocol client requests resume; the TUI never sends it.
             Event::SessionResumed { .. } => {}
+            // The sidecar's experimental receipt verification is not requested by the TUI.
+            Event::ReceiptVerifyResult { .. } => {}
             Event::SessionState {
                 workspace_name,
                 model,
