@@ -25,7 +25,7 @@ To open a PR with a lane template, add `?expand=1&template=<file>.md` to the com
 | Lane | What it covers | You may edit | Before you start | PR template |
 | --- | --- | --- | --- | --- |
 | Reports | Bugs, false denials, documentation errors | nothing | Use an issue form | none |
-| Docs and examples | Corrections, new examples, translations | `docs/**` (except the maintainer-owned folders below), `examples/**`, `README.md`, `README.*.md`, `quickstart.md` | Nothing; open a PR | [docs-example](.github/PULL_REQUEST_TEMPLATE/docs-example.md) |
+| Docs and examples | Corrections, new examples, translations | `docs/**` (except the maintainer-owned folders below), `examples/**`, `README.md`, `README.*.md`, `cli/README.md`, `quickstart.md` | Nothing; open a PR | [docs-example](.github/PULL_REQUEST_TEMPLATE/docs-example.md) |
 | Tests | Regression tests for reported defects | `cli/test/**` (except `cli/test/fixtures/ceri/**`), `core/tests/**` | Link the issue the test reproduces | [fix-or-test](.github/PULL_REQUEST_TEMPLATE/fix-or-test.md) |
 | Provider catalog | New or corrected provider entries | `cli/src/providers.catalog.json`, and the catalog id list in `cli/test/providers_catalog.test.ts` | Provider issue | [provider](.github/PULL_REQUEST_TEMPLATE/provider.md) |
 | Product code | Features and fixes in the agent, sidecar, TUI and Rust tools | `cli/src/**`, `core/src/**`, `action/**`, except security-boundary paths | An accepted proposal for anything non-trivial (see below) | [fix-or-test](.github/PULL_REQUEST_TEMPLATE/fix-or-test.md) |

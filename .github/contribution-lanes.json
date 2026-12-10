@@ -1,8 +1,12 @@
 {
   "schema": "nexus.contribution-lanes.v1",
   "description": "Single source for CONTRIBUTING.md lanes. Paths use glob syntax: * matches within one path segment, ** matches any number of segments. maintainerOwned is checked first, then lanes in order; the first match wins.",
-  "maintainers": ["mikeholownych"],
-  "exemptBots": ["dependabot[bot]"],
+  "maintainers": [
+    "mikeholownych"
+  ],
+  "exemptBots": [
+    "dependabot[bot]"
+  ],
   "maintainerOwned": [
     ".github/**",
     ".coderabbit.yaml",
@@ -27,13 +31,17 @@
     "install.sh",
     "mkdocs.yml",
     "package.json",
-    "package-lock.json",
     "rust-toolchain.toml",
     "scripts/**",
     "packaging/**",
     "eval/**",
     "experiments/**",
     "tasks/**",
+    "cli/.env",
+    "cli/.env.example",
+    "cli/LICENSE",
+    "cli/bin/**",
+    "cli/critical-complexity-baseline.json",
     "cli/package.json",
     "cli/package-lock.json",
     "cli/tsconfig*.json",
@@ -41,6 +49,7 @@
     "cli/src/providers.generated.json",
     "cli/src/providers.pins.json",
     "cli/test/fixtures/ceri/**",
+    "core/.gitignore",
     "core/Cargo.toml",
     "core/Cargo.lock",
     "docs/assurance/**",
@@ -115,25 +124,41 @@
       "id": "provider",
       "label": "lane:provider",
       "needsProposal": false,
-      "paths": ["cli/src/providers.catalog.json"]
+      "paths": [
+        "cli/src/providers.catalog.json"
+      ]
     },
     {
       "id": "tests",
       "label": "lane:tests",
       "needsProposal": false,
-      "paths": ["cli/test/**", "core/tests/**"]
+      "paths": [
+        "cli/test/**",
+        "core/tests/**"
+      ]
     },
     {
       "id": "docs",
       "label": "lane:docs",
       "needsProposal": false,
-      "paths": ["docs/**", "examples/**", "README.md", "README.*.md", "quickstart.md"]
+      "paths": [
+        "docs/**",
+        "examples/**",
+        "README.md",
+        "README.*.md",
+        "quickstart.md",
+        "cli/README.md"
+      ]
     },
     {
       "id": "code",
       "label": "lane:code",
       "needsProposal": false,
-      "paths": ["cli/src/**", "core/src/**", "action/**"]
+      "paths": [
+        "cli/src/**",
+        "core/src/**",
+        "action/**"
+      ]
     }
   ]
 }
