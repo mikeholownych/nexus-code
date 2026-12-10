@@ -19,6 +19,7 @@ export const UNIT_FILES = [
   "test/approval_policy.test.ts",
   "test/client_tool_grammar.test.ts",
   "test/sdk1_client_resume.test.ts",
+  "test/sdk2_library_api.test.ts",
   "test/flight_sanitization.test.ts",
   "test/flight_exclude.test.ts",
   "test/test_shards.test.ts",
