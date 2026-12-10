@@ -78,6 +78,42 @@ function decodeYamlScalar(value: string): string {
   return clean;
 }
 
+
+function parseDecoratedMappingKey(source: string): { key: string; value: string } | null {
+  let rest = source.trimStart();
+  let decorated = false;
+  while (true) {
+    const match = /^(?:&[A-Za-z0-9_-]+|!![^\s]+|!<[^>]+>|!(?![!<])[^\s]+)/.exec(rest);
+    if (!match) break;
+    const tail = rest.slice(match[0].length);
+    if (!/^\s/.test(tail)) return null;
+    decorated = true;
+    rest = tail.trimStart();
+  }
+  if (!decorated) return null;
+  let key: string;
+  let tail: string;
+  if (rest.startsWith('"') || rest.startsWith("'")) {
+    const quote = rest[0];
+    let close = -1;
+    for (let i = 1; i < rest.length; i++) {
+      if (quote === '"' && rest[i] === "\\") { i++; continue; }
+      if (quote === "'" && rest[i] === "'" && rest[i + 1] === "'") { i++; continue; }
+      if (rest[i] === quote) { close = i; break; }
+    }
+    if (close < 0) return null;
+    key = rest.slice(0, close + 1);
+    tail = rest.slice(close + 1).trimStart();
+  } else {
+    const colon = rest.indexOf(":");
+    if (colon < 0) return null;
+    key = rest.slice(0, colon).trim();
+    tail = rest.slice(colon).trimStart();
+  }
+  if (!tail.startsWith(":")) return null;
+  return { key, value: tail.slice(1).trimStart() };
+}
+
 /** Read only GitHub Actions `run` scalars; indentation and quoting are parsed before shell inspection. */
 function extractWorkflowRunCommands(source: string): Array<{ script: string; workingDirectory?: string }> {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
@@ -140,8 +176,9 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
     const pair = yamlPair(line);
     if (pair && /^[|>](?:[+-]?[1-9]?|[1-9][+-]?)$/.test(pair.value)) blockScalarIndent = pair.indent;
     const quoteWasOpenAtLineStart = quote !== null;
-    const decoratedSequenceKey = line.match(/^\s*-\s+(?:(?:&[A-Za-z0-9_-]+|!![^\s]+|!<[^>]+>|![^\s]+)\s+)+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
-    if (decoratedSequenceKey && decodeYamlScalar(decoratedSequenceKey[1]) === "run") return true;
+    const sequenceItem = line.match(/^\s*-\s+(.+)$/)?.[1];
+    const decoratedSequenceKey = sequenceItem ? parseDecoratedMappingKey(sequenceItem) : null;
+    if (decoratedSequenceKey && decodeYamlScalar(decoratedSequenceKey.key) === "run") return true;
     if (!quoteWasOpenAtLineStart) {
       if (pendingFlowRunKey && /^\s*:/.test(line)) return true;
       const trailingQuotedKey = [...line.matchAll(/("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*$/g)].at(-1)?.[1];
@@ -156,8 +193,10 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
       pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line)) || endsInExplicitRunKey;
       const explicitFlowRunKey = line.match(/[{,]\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
       if (explicitFlowRunKey && decodeYamlScalar(explicitFlowRunKey[1]) === "run") return true;
-      const decoratedFlowRunKey = line.match(/[{,]\s*(?:(?:!![^\s]+|!<[^>]+>|![^\s]+|&[A-Za-z0-9_-]+)\s+)+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
-      if (decoratedFlowRunKey && decodeYamlScalar(decoratedFlowRunKey[1]) === "run") return true;
+      for (const delimiter of line.matchAll(/[,{]/g)) {
+        const decoratedFlowRunKey = parseDecoratedMappingKey(line.slice(delimiter.index! + 1));
+        if (decoratedFlowRunKey && decodeYamlScalar(decoratedFlowRunKey.key) === "run") return true;
+      }
       const quotedKeys = line.matchAll(/(?:^|[,{]\s*|\s+)("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:/g);
       if ([...quotedKeys].some((match) => decodeYamlScalar(match[1]) === "run")) return true;
       if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)
@@ -209,9 +248,19 @@ function hasWorkflowNodePreload(source: string): boolean {
     if (explicitBlockKey && decodeYamlScalar(explicitBlockKey[1]) === "NODE_OPTIONS") pendingExplicitOptionsKey = true;
     const explicitFlowKey = lines[i].match(/[,{]\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:\s*([^,}]+)/);
     if (explicitFlowKey && decodeYamlScalar(explicitFlowKey[1]) === "NODE_OPTIONS" && nodeOptionsValueHasLoader(explicitFlowKey[2])) return true;
-    const decoratedOptionsKey = lines[i].match(/(?:^\s*|[,{]|-\s+)\s*(?:(?:&[A-Za-z0-9_-]+|!![^\s]+|!<[^>]+>|![^\s]+)\s+)+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/);
-    if (decoratedOptionsKey && decodeYamlScalar(decoratedOptionsKey[1]) === "NODE_OPTIONS") {
-      let value = decoratedOptionsKey[2];
+    const decoratedOptionsKeys: Array<{ key: string; value: string }> = [];
+    const sequenceOptionsItem = lines[i].match(/^\s*-\s+(.+)$/)?.[1];
+    const sequenceOptionsKey = sequenceOptionsItem ? parseDecoratedMappingKey(sequenceOptionsItem) : null;
+    if (sequenceOptionsKey) decoratedOptionsKeys.push(sequenceOptionsKey);
+    const blockOptionsKey = parseDecoratedMappingKey(lines[i]);
+    if (blockOptionsKey) decoratedOptionsKeys.push(blockOptionsKey);
+    for (const delimiter of lines[i].matchAll(/[,{]/g)) {
+      const flowOptionsKey = parseDecoratedMappingKey(lines[i].slice(delimiter.index! + 1));
+      if (flowOptionsKey) decoratedOptionsKeys.push(flowOptionsKey);
+    }
+    for (const decoratedOptionsKey of decoratedOptionsKeys) {
+      if (decodeYamlScalar(decoratedOptionsKey.key) !== "NODE_OPTIONS") continue;
+      let value = decoratedOptionsKey.value;
       if (/^\*[A-Za-z0-9_-]+$/.test(value.trim())) return true;
       if (/^[|>]/.test(value)) {
         const block: string[] = [];
