@@ -21,6 +21,7 @@ export const UNIT_FILES = [
   "test/flight_exclude.test.ts",
   "test/test_shards.test.ts",
   "test/capabilities.test.ts",
+  "test/keychain.test.ts",
 ];
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
