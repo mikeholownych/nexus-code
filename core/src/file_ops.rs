@@ -2559,7 +2559,45 @@ mod tests {
         // 2. Direct descriptor verification on escaping symlink descriptor
         let sym_f = File::open(&sym_file).unwrap();
         let res = verify_descriptor_confinement(&sym_f, &ws_canon);
-        assert!(res.is_err());
+        #[cfg(target_os = "macos")]
+        let descriptor_diagnostic = |file: &File| {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            let mut path_buf = vec![0u8; 1024];
+            // SAFETY: F_GETPATH writes a NUL-terminated path into the writable buffer.
+            let rc =
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path_buf.as_mut_ptr()) };
+            let raw = if rc == -1 {
+                format!("F_GETPATH failed: {}", std::io::Error::last_os_error())
+            } else {
+                let end = path_buf
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(path_buf.len());
+                let raw = Path::new(std::ffi::OsStr::from_bytes(&path_buf[..end]));
+                let canonical = raw.canonicalize().map(|path| path.display().to_string());
+                let fd = file.metadata().map(|meta| (meta.dev(), meta.ino()));
+                let path_identity = fs::metadata(raw).map(|meta| (meta.dev(), meta.ino()));
+                format!(
+                    "raw={raw:?} canonical={canonical:?} workspace={ws_canon:?} fd={fd:?} path={path_identity:?}"
+                )
+            };
+            raw
+        };
+        assert!(
+            res.is_err(),
+            "external symlink descriptor was accepted: {}",
+            {
+                #[cfg(target_os = "macos")]
+                {
+                    descriptor_diagnostic(&sym_f)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    String::new()
+                }
+            }
+        );
         assert!(
             res.unwrap_err()
                 .contains("File descriptor points outside workspace jail")
