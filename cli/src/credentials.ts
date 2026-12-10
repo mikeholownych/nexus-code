@@ -258,6 +258,24 @@ function writeStore(store: StoreFile): void {
   writePrivateFile(file, JSON.stringify(store, null, 2) + "\n", { durable: true });
 }
 
+function cloneStore(store: StoreFile): StoreFile {
+  return { version: 1, providers: { ...store.providers } };
+}
+
+function restoreKeychainSecret(account: string, previous: ReturnType<typeof getKeychainSecret>, options: KeychainEnvironment): void {
+  if (previous.status === "found") {
+    const restored = setKeychainSecret(account, previous.value, options);
+    if (!restored.stored) throw new Error(`Could not restore the previous OS keychain credential: ${restored.error ?? restored.reason}.`);
+    return;
+  }
+  if (previous.status === "not_found") {
+    const removed = deleteKeychainSecret(account, options);
+    if (!removed.available || removed.error) throw new Error(`Could not remove the uncommitted OS keychain credential: ${removed.error ?? "keychain unavailable"}.`);
+    return;
+  }
+  throw new Error("The previous OS keychain credential state could not be restored safely.");
+}
+
 function withCredentialStoreGuard<T>(callback: () => T): T {
   const file = credentialsPath();
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -274,10 +292,20 @@ function withCredentialStoreGuard<T>(callback: () => T): T {
 
 function saveCredentialUnlocked(providerId: string, credential: StoredCredential): void {
   const store = readStoreForWrite();
+  const previousStore = cloneStore(store);
   if (credential.type === "api") {
+    const existingKeychainReference = isKeychainApiReference(store.providers[providerId]);
     const account = keychainAccountFor(credentialStorageHome(), providerId);
+    const options = keychainOptions();
+    const previousSecret = getKeychainSecret(account, options);
+    if (previousSecret.status === "error") {
+      throw new Error(`Could not safely update the OS keychain credential: ${previousSecret.error ?? previousSecret.reason}.`);
+    }
+    if (existingKeychainReference && previousSecret.status !== "found") {
+      throw new Error("Could not replace a keychain-backed credential because its existing secret is unavailable.");
+    }
     const written = setKeychainSecret(account, credential.key, {
-      ...keychainOptions(),
+      ...options,
       label: credential.label ? `Nexus Code (${credential.label})` : `Nexus Code (${providerId})`,
     });
     if (written.stored) {
@@ -289,8 +317,21 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
         ...(credential.label ? { label: credential.label } : {}),
         savedAt: credential.savedAt,
       };
-      writeStore(store);
+      try {
+        writeStore(store);
+      } catch (writeError) {
+        try {
+          restoreKeychainSecret(account, previousSecret, options);
+          writeStore(previousStore);
+        } catch (rollbackError) {
+          throw new AggregateError([writeError, rollbackError], "Credential update failed and its previous keychain state could not be restored.");
+        }
+        throw writeError;
+      }
       return;
+    }
+    if (existingKeychainReference) {
+      throw new Error(`Could not update the existing keychain-backed credential: ${written.error ?? written.reason}.`);
     }
   }
   store.providers[providerId] = credential;
@@ -299,12 +340,21 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
 
 function removeCredentialUnlocked(providerId: string): boolean {
   const store = readStoreForWrite();
+  const previousStore = cloneStore(store);
   const existing = store.providers[providerId];
   const isKeychainRef = isKeychainApiReference(existing);
   const account = isKeychainRef
     ? existing.account
     : keychainAccountFor(credentialStorageHome(), providerId);
-  const keychainDelete = deleteKeychainSecret(account, keychainOptions());
+  const options = keychainOptions();
+  const previousSecret = getKeychainSecret(account, options);
+  if (isKeychainRef && previousSecret.status === "error") {
+    throw new Error(`Could not remove credential from OS keychain: ${previousSecret.error ?? previousSecret.reason}.`);
+  }
+  if (isKeychainRef && previousSecret.status === "unavailable") {
+    throw new Error("Could not remove keychain-backed credential because the OS keychain is unavailable.");
+  }
+  const keychainDelete = deleteKeychainSecret(account, options);
   if (isKeychainRef && (!keychainDelete.available || keychainDelete.error)) {
     throw new Error(
       keychainDelete.error
@@ -315,7 +365,17 @@ function removeCredentialUnlocked(providerId: string): boolean {
   const existedInStore = providerId in store.providers;
   if (existedInStore) {
     delete store.providers[providerId];
-    writeStore(store);
+    try {
+      writeStore(store);
+    } catch (writeError) {
+      try {
+        if (keychainDelete.deleted) restoreKeychainSecret(account, previousSecret, options);
+        writeStore(previousStore);
+      } catch (rollbackError) {
+        throw new AggregateError([writeError, rollbackError], "Credential removal failed and its previous keychain state could not be restored.");
+      }
+      throw writeError;
+    }
   }
   return existedInStore || keychainDelete.deleted;
 }

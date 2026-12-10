@@ -568,4 +568,120 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     const storeAfterStale = JSON.parse(fs.readFileSync(credentialsPath(), "utf8")) as { providers: Record<string, unknown> };
     assert.equal("anthropic" in storeAfterStale.providers, false);
   });
+
+  test("restores the previous keychain secret when saving its store reference fails", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    const mac = createFakeMacKeyring();
+    const dir = path.dirname(credentialsPath());
+    const activeEnv: KeychainEnvironment = {
+      platform: "darwin",
+      env: {},
+      home,
+      service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security",
+      runner: mac.runner,
+    };
+    setKeychainEnvironmentForTests(activeEnv);
+    saveCredential("openai", { type: "api", key: "sk-before-failed-update", savedAt: "2026-12-10T00:00:00Z" });
+    const previousStore = fs.readFileSync(credentialsPath(), "utf8");
+    const previousAccount = keychainAccountFor(home, "openai");
+    let sabotage = true;
+    setKeychainEnvironmentForTests({
+      ...activeEnv,
+      runner(input) {
+        if (input.args[0] === "-i" && !sabotage) fs.chmodSync(dir, 0o700);
+        const result = mac.runner(input);
+        if (input.args[0] === "-i" && sabotage) {
+          sabotage = false;
+          fs.chmodSync(dir, 0o500);
+        }
+        return result;
+      },
+    });
+
+    try {
+      assert.throws(
+        () => saveCredential("openai", { type: "api", key: "sk-after-failed-update", savedAt: "2026-12-10T00:01:00Z" }),
+        /permission|read.only|EACCES|EPERM/i,
+      );
+      assert.equal(mac.entries.get(`${DEFAULT_KEYCHAIN_SERVICE}\0${previousAccount}`), "sk-before-failed-update");
+      assert.equal(fs.readFileSync(credentialsPath(), "utf8"), previousStore);
+      assert.equal(resolveCredential("openai", "OPENAI_API_KEY")?.credential.type, "api");
+      const resolved = resolveCredential("openai", "OPENAI_API_KEY");
+      assert.equal(resolved?.credential.type === "api" ? resolved.credential.key : undefined, "sk-before-failed-update");
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+  });
+
+  test("does not replace an existing keychain reference with plaintext when the keychain becomes unavailable", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    const mac = createFakeMacKeyring();
+    const activeEnv: KeychainEnvironment = {
+      platform: "darwin",
+      env: {},
+      home,
+      service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security",
+      runner: mac.runner,
+    };
+    setKeychainEnvironmentForTests(activeEnv);
+    saveCredential("openai", { type: "api", key: "sk-before-keychain-lock", savedAt: "2026-12-10T00:00:00Z" });
+    const previousStore = fs.readFileSync(credentialsPath(), "utf8");
+    setKeychainEnvironmentForTests({ ...activeEnv, env: { NEXUS_DISABLE_KEYCHAIN: "1" } });
+
+    assert.throws(
+      () => saveCredential("openai", { type: "api", key: "sk-must-not-be-written-plaintext", savedAt: "2026-12-10T00:01:00Z" }),
+      /keychain.*unavailable|could not.*keychain/i,
+    );
+    assert.equal(fs.readFileSync(credentialsPath(), "utf8"), previousStore);
+    assert.equal(mac.entries.get(`${DEFAULT_KEYCHAIN_SERVICE}\0${keychainAccountFor(home, "openai")}`), "sk-before-keychain-lock");
+  });
+
+  test("restores a deleted keychain secret when removing its store reference fails", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    const mac = createFakeMacKeyring();
+    const dir = path.dirname(credentialsPath());
+    const activeEnv: KeychainEnvironment = {
+      platform: "darwin",
+      env: {},
+      home,
+      service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security",
+      runner: mac.runner,
+    };
+    setKeychainEnvironmentForTests(activeEnv);
+    saveCredential("openai", { type: "api", key: "sk-before-failed-remove", savedAt: "2026-12-10T00:00:00Z" });
+    const previousStore = fs.readFileSync(credentialsPath(), "utf8");
+    const previousAccount = keychainAccountFor(home, "openai");
+    let sabotage = true;
+    setKeychainEnvironmentForTests({
+      ...activeEnv,
+      runner(input) {
+        if (input.args[0] === "-i" && !sabotage) fs.chmodSync(dir, 0o700);
+        const result = mac.runner(input);
+        if (input.args[0] === "delete-generic-password" && sabotage) {
+          sabotage = false;
+          fs.chmodSync(dir, 0o500);
+        }
+        return result;
+      },
+    });
+
+    try {
+      assert.throws(() => removeCredential("openai"), /permission|read.only|EACCES|EPERM/i);
+      assert.equal(mac.entries.get(`${DEFAULT_KEYCHAIN_SERVICE}\0${previousAccount}`), "sk-before-failed-remove");
+      assert.equal(fs.readFileSync(credentialsPath(), "utf8"), previousStore);
+      const resolved = resolveCredential("openai", "OPENAI_API_KEY");
+      assert.equal(resolved?.credential.type === "api" ? resolved.credential.key : undefined, "sk-before-failed-remove");
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+  });
 });
