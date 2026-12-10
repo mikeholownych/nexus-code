@@ -941,13 +941,15 @@ export class RustCoreBridge {
    */
   private workerSandboxMode(): "required" | "preferred" | "off" {
     if (!this.sandbox || this.sandbox === "none") return "off";
+    if (this.sandbox === "seatbelt") return "required";
     if (this.sandbox === "docker") return process.platform === "linux" ? "required" : "off";
     return this.sandbox === "bwrap" ? "required" : "preferred";
   }
 
-  private workerEngines(): ("bwrap" | "docker")[] {
+  private workerEngines(): ("bwrap" | "docker" | "seatbelt")[] {
     if (this.sandbox === "bwrap") return ["bwrap"];
     if (this.sandbox === "docker") return ["docker"];
+    if (this.sandbox === "seatbelt") return ["seatbelt"];
     return ["bwrap", "docker"];
   }
 
@@ -958,7 +960,7 @@ export class RustCoreBridge {
    *
    * A `files` worker is started with `--files-only` and is never given a network, whatever the operator allowed commands.
    */
-  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "none" } | { refused: string } {
+  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none" } | { refused: string } {
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
     const coreArgs = ["--workspace", this.workspace, ...(role === "files" ? ["--files-only"] : []), ...workerArgs];
@@ -990,13 +992,13 @@ export class RustCoreBridge {
     };
   }
 
-  private workerBoxCache?: { key: string; engine: "bwrap" | "docker" | "none" };
+  private workerBoxCache?: { key: string; engine: "bwrap" | "docker" | "seatbelt" | "none" };
 
   /**
    * The sandbox engine this bridge's worker runs inside, or "none". Decided once per sandbox setting and core binary
    * (probing an engine is not free).
    */
-  private workerEngine(): "bwrap" | "docker" | "none" {
+  private workerEngine(): "bwrap" | "docker" | "seatbelt" | "none" {
     if (this.workerSandboxMode() === "off") return "none";
     const key = `${String(this.sandbox)}|${this.coreBinaryPath ?? ""}`;
     if (this.workerBoxCache?.key !== key) {

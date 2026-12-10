@@ -8,12 +8,19 @@
 export const SANDBOX_PROFILE_NAMES = [":workspace", ":read-only", ":network"] as const;
 export type SandboxProfileName = (typeof SANDBOX_PROFILE_NAMES)[number];
 export type ProfileLabel = SandboxProfileName | "unconfined";
-export type SandboxProfileEngine = "auto" | "bwrap" | "docker" | "none";
+export type SandboxProfileEngine = "auto" | "bwrap" | "docker" | "seatbelt" | "none";
 
 export class SandboxProfileError extends Error {}
 
-const VALID_VALUES = "auto, bwrap, docker, none, or [auto|bwrap|docker]:workspace, [auto|bwrap]:read-only, [auto|bwrap|docker]:network";
-const GRAMMAR = /^(auto|bwrap|docker)?(:workspace|:read-only|:network)?$/;
+const VALID_VALUES = "auto, bwrap, docker, seatbelt, none, or [auto|bwrap|docker|seatbelt]:workspace, [auto|bwrap|seatbelt]:read-only, [auto|bwrap|docker|seatbelt]:network";
+const GRAMMAR = /^(auto|bwrap|docker|seatbelt)?(:workspace|:read-only|:network)?$/;
+
+/** Select only the native enforcing backend for a platform; unsupported hosts have no implicit fallback. */
+export function defaultSandboxEngineForPlatform(platform: string): "bwrap" | "seatbelt" | undefined {
+  if (platform === "linux") return "bwrap";
+  if (platform === "darwin") return "seatbelt";
+  return undefined;
+}
 
 function shown(raw: string): string {
   // The value is echoed in an error: keep it short and printable.
@@ -32,7 +39,7 @@ export function parseSandboxValue(raw: string | true | undefined): { engine?: Sa
   // The anchored grammar bounds the length; the empty string matches it and is refused here.
   const match = raw.length > 0 ? GRAMMAR.exec(raw) : null;
   if (!match) throw new SandboxProfileError(`--sandbox ${shown(raw)} is not a sandbox setting. Valid values: ${VALID_VALUES}.`);
-  const engine = match[1] as "auto" | "bwrap" | "docker" | undefined;
+  const engine = match[1] as "auto" | "bwrap" | "docker" | "seatbelt" | undefined;
   const profile = match[2] as SandboxProfileName | undefined;
   if (engine === "docker" && profile === ":read-only") {
     throw new SandboxProfileError("--sandbox docker:read-only is refused: read-only confinement needs Bubblewrap (use :read-only or bwrap:read-only).");
@@ -98,7 +105,7 @@ export interface SandboxPosture {
 }
 
 function engineOf(sandbox: boolean | string | undefined): SandboxProfileEngine {
-  if (sandbox === "bwrap" || sandbox === "docker" || sandbox === "none") return sandbox;
+  if (sandbox === "bwrap" || sandbox === "docker" || sandbox === "seatbelt" || sandbox === "none") return sandbox;
   return sandbox ? "auto" : "none";
 }
 
@@ -146,8 +153,8 @@ export function sandboxPostureText(i: Parameters<typeof describeSandboxPosture>[
   return `${posture.profile} (${posture.engine}, network ${posture.network ? "on" : "off"}, ${posture.source})`;
 }
 
-// Spellings of the engine names that were accepted before profiles existed (` NONE `): they keep their old handling.
-const LEGACY_ENGINE_WORD = /^\s*(auto|bwrap|docker|none)\s*$/i;
+// Bare engine words keep their old handling (` NONE `, and Seatbelt the same way): no profile expansion.
+const LEGACY_ENGINE_WORD = /^\s*(auto|bwrap|docker|seatbelt|none)\s*$/i;
 
 /**
  * Rewrites command-line options that name a profile into the flags the profile stands for, so the existing precedence

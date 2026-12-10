@@ -7,6 +7,7 @@ import "./helpers/leak_guard.js";
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { buildConfigWithPolicy, isProjectEnvKey } from "../src/config.js";
 import { ApplicationCore } from "../src/core/app.js";
@@ -15,7 +16,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { sandboxNetworkEnabled, sandboxPostureInputFromConfig, setSandboxNetworkFlag } from "../src/sandbox.js";
+import { sandboxNetworkEnabled, sandboxPostureInputFromConfig, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
 import { clampSandbox, clampSandboxNetwork, mergePolicies, type EffectivePolicy } from "../src/core/managed_policy.js";
 import {
@@ -30,9 +31,10 @@ import {
   type ProfileLabel,
   type SandboxProfileName,
 } from "../src/sandbox_profile.js";
+import { defaultSandboxEngineForPlatform } from "../src/sandbox_profile.js";
 import { FAKE_SYSTEM, policyWorld, toml } from "./helpers/policy_enforcement.js";
 
-const ENGINES = [undefined, "auto", "bwrap", "docker"] as const;
+const ENGINES = [undefined, "auto", "bwrap", "docker", "seatbelt"] as const;
 const TAG = (key: string): string => `[policy: system ${FAKE_SYSTEM} ${key}]`;
 const systemPolicy = (...lines: string[]): EffectivePolicy => policyWorld({ system: toml("[sandbox]", ...lines) }).host.managed().effective;
 const POLICIES: Array<{ name: string; policy: EffectivePolicy; required: boolean; forbidNetwork: boolean }> = [
@@ -43,14 +45,20 @@ const POLICIES: Array<{ name: string; policy: EffectivePolicy; required: boolean
 ];
 
 describe("grammar of --sandbox [engine]:profile", () => {
+  test("sandbox defaults to the native enforcing engine and has no implicit unconfined platform", () => {
+    assert.equal(defaultSandboxEngineForPlatform("linux"), "bwrap");
+    assert.equal(defaultSandboxEngineForPlatform("darwin"), "seatbelt");
+    assert.equal(defaultSandboxEngineForPlatform("win32"), undefined);
+  });
+
   test("every valid form parses to its engine and profile; legacy values set no profile", () => {
     assert.deepEqual(parseSandboxValue(undefined), {});
     assert.deepEqual(parseSandboxValue(true), { engine: "auto" });
     assert.deepEqual(parseSandboxValue("none"), { engine: "none" });
-    for (const engine of ["auto", "bwrap", "docker"] as const) assert.deepEqual(parseSandboxValue(engine), { engine });
+    for (const engine of ["auto", "bwrap", "docker", "seatbelt"] as const) assert.deepEqual(parseSandboxValue(engine), { engine });
     for (const profile of SANDBOX_PROFILE_NAMES) {
       assert.deepEqual(parseSandboxValue(profile), { profile });
-      for (const engine of ["auto", "bwrap", "docker"] as const) {
+      for (const engine of ["auto", "bwrap", "docker", "seatbelt"] as const) {
         if (engine === "docker" && profile === ":read-only") continue;
         assert.deepEqual(parseSandboxValue(`${engine}${profile}`), { engine, profile });
       }
@@ -72,7 +80,7 @@ describe("grammar of --sandbox [engine]:profile", () => {
     }
     // The refusal lists what is valid and never echoes an oversized value in full.
     const message = (() => { try { parseSandboxValue(`:${"a".repeat(4096)}`); return ""; } catch (error) { return (error as Error).message; } })();
-    assert.match(message, /Valid values: auto, bwrap, docker, none, or /);
+    assert.match(message, /Valid values: auto, bwrap, docker, seatbelt, none, or /);
     assert.ok(message.length < 400, `message is ${message.length} chars`);
     assert.match((() => { try { parseSandboxValue("docker:read-only"); return ""; } catch (error) { return (error as Error).message; } })(), /read-only confinement needs Bubblewrap/);
   });
@@ -110,6 +118,44 @@ test("sandbox posture input is derived once from resolved config and doctor over
   } finally {
     setSandboxNetworkFlag(previousFlag);
     setSandboxNetworkProfile(previousProfile);
+  }
+});
+
+test("resolved configuration enables its native sandbox by default and preserves explicit opt-out", () => {
+  const base = { endpoint: "http://127.0.0.1:1/v1", model: "fixture" };
+  const config = buildConfigWithPolicy(base, mergePolicies());
+  assert.equal(config.sandbox, defaultSandboxEngineForPlatform(process.platform));
+  assert.equal(buildConfigWithPolicy({ ...base, sandbox: "none" }, mergePolicies()).sandbox, "none");
+});
+
+test("Seatbelt builds a bounded platform invocation and defaults to no network", () => {
+  const argv = seatbeltCommand("echo ok", "/tmp/workspace", { network: false });
+  assert.equal(argv[0], "/usr/bin/sandbox-exec");
+  assert.equal(argv[1], "-p");
+  assert.match(argv[2], /\(deny file-write\*\)/);
+  assert.match(argv[2], /\(allow file-write\* \(subpath "\/tmp\/workspace"\)\)/);
+  assert.doesNotMatch(argv[2], /\(allow network\*/);
+  assert.equal(argv[3], "/bin/sh");
+  assert.deepEqual(argv.slice(4), ["-c", "echo ok"]);
+});
+
+test("an unavailable requested default engine refuses and never launches the host shell", { skip: process.platform !== "linux" }, () => {
+  const oldPath = process.env.PATH;
+  const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-empty-path-"));
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-workspace-"));
+  try {
+    process.env.PATH = emptyPath;
+    const result = wrapSandboxedCommand("touch should-not-run", workspace);
+    assert.equal(result.sandboxed, false);
+    assert.equal(result.engine, "none");
+    assert.equal(result.denial?.kind, "unavailable");
+    assert.match(result.warning ?? "", /--sandbox none/);
+    assert.equal(fs.existsSync(path.join(workspace, "should-not-run")), false);
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH;
+    else process.env.PATH = oldPath;
+    fs.rmSync(emptyPath, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
 
@@ -172,7 +218,7 @@ describe("named profile network enforcement", () => {
 
 describe("a profile expands to flags that already exist", () => {
   test("no profile: the options object is returned untouched, for every legacy value", () => {
-    for (const sandbox of [undefined, false, true, null, "auto", "bwrap", "docker", "none", " NONE ", "Auto"]) {
+    for (const sandbox of [undefined, false, true, null, "auto", "bwrap", "docker", "seatbelt", "none", " seatbelt ", "Seatbelt", " NONE ", "Auto"]) {
       for (const extra of [{}, { readOnly: true }, { sandboxNetwork: true }, { yes: true, mode: "auto" }]) {
         const options = { sandbox, ...extra };
         const result = expandSandboxProfile(options, true);
@@ -285,7 +331,7 @@ describe("profile × engine × managed policy: the stricter of the two applies",
         }
       }
     }
-    assert.equal(cases, 4 * 11);
+    assert.equal(cases, 4 * 14);
   });
 
   test("with no profile the policy floor still applies, and no legacy value composes into something looser", () => {
@@ -326,6 +372,8 @@ describe("the posture describer", () => {
       [true, false, false, ":workspace", "auto", false],
       ["auto", false, false, ":workspace", "auto", false],
       ["bwrap", false, false, ":workspace", "bwrap", false],
+      ["seatbelt", false, false, ":workspace", "seatbelt", false],
+      ["seatbelt", false, true, ":network", "seatbelt", true],
       ["docker", false, false, ":workspace", "docker", false],
       [true, false, true, ":network", "auto", true],
       ["bwrap", false, true, ":network", "bwrap", true],

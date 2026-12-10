@@ -8,7 +8,7 @@ import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFla
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
 
-export type SandboxMode = "auto" | "bwrap" | "docker" | "none";
+export type SandboxMode = "auto" | "bwrap" | "docker" | "seatbelt" | "none";
 
 export interface SandboxOptions {
   mode?: SandboxMode;
@@ -126,7 +126,7 @@ export interface SandboxedCommandResult {
   command: string;
   argv?: string[];
   sandboxed: boolean;
-  engine: "bwrap" | "docker" | "none";
+  engine: "bwrap" | "docker" | "seatbelt" | "none";
   warning?: string;
   /** Set when sandboxed is false because confinement was refused or unavailable. */
   denial?: SandboxDenialReason;
@@ -361,9 +361,46 @@ export function isDockerAvailable(): boolean {
   }
 }
 
-export function isSandboxAvailable(mode: SandboxMode = "auto"): boolean {
+const SEATBELT_EXECUTABLE = "/usr/bin/sandbox-exec";
+
+export function isSeatbeltAvailable(): boolean {
+  if (process.platform !== "darwin") return false;
+  try {
+    execFileSync(SEATBELT_EXECUTABLE, ["-p", "(version 1) (allow default)", "/usr/bin/true"], { stdio: "ignore", timeout: 2000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Build a Seatbelt invocation without running it; kept pure so the argv and policy can be tested off macOS. */
+export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell"> = {}): string[] {
+  const absWorkspace = path.resolve(workspace);
+  const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
+  const allow = [
+    "(version 1)",
+    "(deny default)",
+    "(allow process*)",
+    "(allow sysctl-read)",
+    "(allow file-read*)",
+    "(deny file-write*)",
+    `(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`,
+    "(allow file-write* (subpath \"/private/tmp\"))",
+    "(allow file-write* (subpath \"/private/var/tmp\"))",
+    "(allow file-write* (subpath \"/private/var/folders\"))",
+  ];
+  const home = path.resolve(process.env.HOME || os.homedir());
+  for (const secret of [".ssh", ".gnupg", ".aws", ".config/nexus", ".config/gh", ".netrc", ".docker", ".kube", ".azure", ".npmrc", ".pypirc", ".git-credentials", ".config/gcloud"]) {
+    allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, secret))}))`);
+  }
+  if (options.network === true || (options.network !== false && sandboxNetworkEnabled())) allow.push("(allow network*)");
+  return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), options.shell || "/bin/sh", "-c", cmd];
+}
+
+export function isSandboxAvailable(mode: SandboxMode = (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto")): boolean {
   if (mode === "bwrap") return probeBwrapSandbox();
   if (mode === "docker") return probeDockerSandbox();
+  if (mode === "seatbelt") return isSeatbeltAvailable();
   if (mode === "none") return false;
   return probeBwrapSandbox() || probeDockerSandbox();
 }
@@ -675,7 +712,7 @@ export interface SandboxedWorkerLaunch {
 
 export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network"> {
   /** Engines to try, in order. Default: Bubblewrap only. */
-  engines?: readonly ("bwrap" | "docker")[];
+  engines?: readonly ("bwrap" | "docker" | "seatbelt")[];
 }
 
 /**
@@ -697,12 +734,28 @@ export function wrapSandboxedWorker(
   for (const engine of options.engines ?? ["bwrap"]) {
     const launch = engine === "bwrap"
       ? wrapBwrapWorker(workerPath, workerArgs, workspace, options)
-      : wrapDockerWorker(workerPath, workerArgs, workspace, options);
+      : engine === "docker"
+        ? wrapDockerWorker(workerPath, workerArgs, workspace, options)
+        : wrapSeatbeltWorker(workerPath, workerArgs, workspace, options);
     if (launch.sandboxed) return launch;
     if (launch.warning) warnings.push(launch.warning);
   }
   const warning = warnings.join(" ") || "No sandbox engine was requested for the worker.";
   return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
+}
+
+function wrapSeatbeltWorker(workerPath: string, workerArgs: readonly string[], workspace: string, options: SandboxedWorkerOptions): SandboxedWorkerLaunch {
+  if (!isSeatbeltAvailable()) {
+    const warning = "macOS Seatbelt (/usr/bin/sandbox-exec) is not available, so the worker cannot be isolated.";
+    return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
+  }
+  const exec = `exec ${[workerPath, ...workerArgs].map(quoteForShell).join(" ")}`;
+  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network });
+  if (!wrapped.sandboxed || wrapped.engine !== "seatbelt" || !wrapped.argv?.length) {
+    const warning = wrapped.warning ?? "The Seatbelt profile could not be built for the worker.";
+    return { sandboxed: false, engine: "none", warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
+  }
+  return { command: wrapped.argv[0], args: wrapped.argv.slice(1), sandboxed: true, engine: "seatbelt" };
 }
 
 /** The worker's own directory is bound read-only because it may live under the masked $HOME (a checkout or a per-user install). */
@@ -949,7 +1002,7 @@ export function wrapSandboxedCommand(
   workspace: string,
   options: SandboxOptions = {}
 ): SandboxedCommandResult {
-  const mode = options.mode || "auto";
+  const mode = options.mode || (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto");
   const absWorkspace = path.resolve(workspace);
   const shell = options.shell || "bash";
 
@@ -960,18 +1013,27 @@ export function wrapSandboxedCommand(
       engine: "none",
     };
   }
+  if (mode === "seatbelt") {
+    if (!isSeatbeltAvailable()) {
+      const reason = "macOS Seatbelt requires /usr/bin/sandbox-exec; no command was run. Install or restore the platform sandbox, or explicitly pass --sandbox none to run unconfined.";
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
+    }
+    const argv = seatbeltCommand(cmd, absWorkspace, options);
+    return { command: argv[0], argv, sandboxed: true, engine: "seatbelt" };
+  }
   const state = stateRootPlan(absWorkspace);
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
 
   // 1. Try Bubblewrap (bwrap)
   if (mode === "bwrap" || (mode === "auto" && isBwrapAvailable())) {
     if (!isBwrapAvailable() && mode === "bwrap") {
+      const reason = "Bubblewrap (bwrap) is requested but not found in PATH; no command was run. Install it or explicitly pass --sandbox none to run unconfined.";
       return {
         command: cmd,
         sandboxed: false,
         engine: "none",
-        warning: "Bubblewrap (bwrap) is requested but not found in PATH.",
-        denial: { kind: "unavailable", category: "engine", reason: "Bubblewrap (bwrap) is requested but not found in PATH." },
+        warning: reason,
+        denial: { kind: "unavailable", category: "engine", reason },
       };
     }
 

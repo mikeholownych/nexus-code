@@ -18,7 +18,7 @@ import { clampApprovalRequest, clampSandbox, clampSandboxNetwork, type Effective
 import { managedPolicy } from "./core/policy_runtime.js";
 import { readSmallFile } from "./core/checkout_trust.js";
 import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
-import { expandSandboxProfile } from "./sandbox_profile.js";
+import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
 import { ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, DEFAULT_MAX_INFERENCE_SUBMISSIONS, DEFAULT_MAX_TOOL_INVOCATIONS, MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode } from "./types.js";
 
 /** A project `.env` larger than this is ignored (it is repository-controlled). */
@@ -533,15 +533,19 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     approvalMode = "read-only";
     fullAccess = false;
   }
-  let sandbox = expanded.options.sandbox ? (typeof expanded.options.sandbox === "string" ? expanded.options.sandbox : true) : undefined;
-  // GV-1: under `sandbox.required` an explicit opt-out is refused and an unset sandbox becomes `auto`, which the tool
-  // executor treats as a configured sandbox: a command is refused when no sandbox engine can run it.
+  let sandbox = expanded.options.sandbox
+    ? (typeof expanded.options.sandbox === "string" ? expanded.options.sandbox : true)
+    : defaultSandboxEngineForPlatform(process.platform);
+  if (sandbox === undefined) {
+    throw new Error("No enforcing sandbox engine is supported on this platform. Install a supported engine or explicitly pass --sandbox none to run without sandboxing.");
+  }
+  // GV-1: `sandbox.required` refuses an explicit `none`. The platform engine above is already set, so the policy
+  // does not rewrite an unset sandbox to `auto`.
   const sandboxAsked = typeof sandbox === "string" ? (sandbox.trim().toLowerCase() === "none" ? "none" : sandbox) : sandbox ? "auto" : undefined;
   const sandboxOrigin = expanded.profile ? `--sandbox ${String(options.sandbox)}` : `--sandbox ${String(sandbox)}`;
   const sandboxDecision = clampSandbox(policy, { mode: sandboxAsked, origin: sandboxOrigin });
   if (!sandboxDecision.allowed) throw new Error(sandboxDecision.message);
   if (sandboxDecision.notice) warnOnce(sandboxDecision.notice);
-  if (sandbox === undefined && sandboxDecision.value.mode !== undefined) sandbox = sandboxDecision.value.mode;
   // A named profile is an explicit effective setting: :network asks for network, while :workspace and :read-only
   // override an environment opt-in. Without a profile preserve the legacy flag/environment behavior.
   const profileNetwork = expanded.profile === undefined ? undefined : expanded.profile === ":network";
