@@ -60,7 +60,8 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
     if (expression?.type === "CallExpression" && expression.arguments?.[0]?.type === "StringLiteral") return expression.arguments[0].value;
     return undefined;
   };
-  const isNodeModuleLoad = (node) => isRequireCall(unwrap(node)) && ["module", "node:module"].includes(moduleSpecifier(node));
+  const isNodeModuleLoad = (node) => ["module", "node:module"].includes(moduleSpecifier(node))
+    && (isRequireCall(unwrap(node)) || isDynamicImport(unwrap(node)));
   const moduleLoad = (node) => isDynamicImport(unwrap(node)) || isRequireCall(unwrap(node));
   const resolvedDynamicPromise = (node) => node?.type === "AwaitExpression"
     && node.argument?.type === "Identifier" && dynamicPromiseBindings.has(node.argument.name);
@@ -94,6 +95,9 @@ export function sourceBypassSymbols(source, fileName = "candidate.ts") {
       if (id?.type !== "Identifier" && id?.type !== "ObjectPattern") continue;
       const value = unwrap(init);
       if (id.type === "Identifier" && value?.type === "Identifier") {
+        if (moduleBindings.has(value.name) && !moduleBindings.has(id.name)) {
+          moduleBindings.add(id.name); changed = true;
+        }
         if (createRequireBindings.has(value.name) && !createRequireBindings.has(id.name)) {
           createRequireBindings.add(id.name); changed = true;
         }

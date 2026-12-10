@@ -178,7 +178,8 @@ function isNexusInvocation(words: string[]): boolean {
   while (index < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index]) || ["if", "then", "elif", "while", "until", "!"].includes(words[index]))) index++;
   while (["env", "command", "exec", "sudo"].includes(words[index])) index++;
   const executable = words[index] ?? "";
-  if (/(?:^|\/)nexus(?:\.exe)?$/.test(executable) || /^\$(?:NEXUS(?:_[A-Z0-9]+)?|\{NEXUS(?:_[A-Z0-9]+)?(?::[^}]*)?\})/.test(executable)) return true;
+  if (/(?:^|\/)nexus(?:\.exe)?$/.test(executable) || /(?:^|\/)cli\/bin\/nexus\.js$/.test(executable)
+    || /^\$(?:NEXUS(?:_[A-Z0-9]+)?|\{NEXUS(?:_[A-Z0-9]+)?(?::[^}]*)?\})/.test(executable)) return true;
   if (["npx", "bunx", "pnpm", "yarn"].includes(executable)) {
     let packageIndex = index + 1;
     while (packageIndex < words.length && words[packageIndex].startsWith("-")) {
@@ -191,7 +192,7 @@ function isNexusInvocation(words: string[]): boolean {
     let subcommandIndex = index + 1;
     while (subcommandIndex < words.length && words[subcommandIndex].startsWith("-")) {
       const option = words[subcommandIndex++];
-      if (["--prefix", "--userconfig", "--cache", "--loglevel", "--registry"].includes(option)) subcommandIndex++;
+      if (["--prefix", "--userconfig", "--cache", "--loglevel", "--registry", "--workspace", "-w", "--script-shell"].includes(option)) subcommandIndex++;
     }
     if (!["exec", "x"].includes(words[subcommandIndex] ?? "")) return false;
     let packageIndex = subcommandIndex + 1;
@@ -202,7 +203,7 @@ function isNexusInvocation(words: string[]): boolean {
     }
     if (words[packageIndex] === "nexus") return true;
   }
-  return executable === "node" && /(?:^|\/)cli\/src\/index\.ts$/.test(words[index + 1] ?? "");
+  return executable === "node" && /(?:^|\/)cli\/(?:src\/index\.ts|bin\/nexus\.js)$/.test(words[index + 1] ?? "");
 }
 
 function workflowFiles(root: string): string[] {
