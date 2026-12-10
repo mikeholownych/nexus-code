@@ -134,7 +134,7 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
     }
     // A job that may write runs its commands confined or not at all; found out before any inference is paid for.
     if (job.policy === "worktree-write" && !isSandboxAvailable("auto")) {
-      throw new WorkerFailure("SANDBOX_UNAVAILABLE", "worktree-write needs a sandbox engine (bubblewrap or docker) and none is usable here", 2);
+      throw new WorkerFailure("SANDBOX_UNAVAILABLE", "worktree-write needs an enforcing platform sandbox engine and none is usable here; explicitly pass --sandbox none only for an interactive session", 2);
     }
 
     const remainingMs = Date.parse(job.deadlineAt) - Date.now();

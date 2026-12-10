@@ -16,7 +16,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { sandboxNetworkEnabled, sandboxPostureInputFromConfig, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
+import { sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
 import { clampSandbox, clampSandboxNetwork, mergePolicies, type EffectivePolicy } from "../src/core/managed_policy.js";
 import {
@@ -137,6 +137,31 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
   assert.doesNotMatch(argv[2], /\(allow network\*/);
   assert.equal(argv[3], "/bin/sh");
   assert.deepEqual(argv.slice(4), ["-c", "echo ok"]);
+});
+
+test("Seatbelt read-only host mode grants no filesystem writes", () => {
+  const argv = seatbeltCommand("touch marker", "/tmp/workspace", { network: true, readOnlyHost: true });
+  assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath/);
+  assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath "\/private\/tmp"\)/);
+  assert.doesNotMatch(argv[2], /\(allow network\*/);
+  assert.match(argv[2], /\(deny file-write\*\)/);
+});
+
+test("session startup refuses a missing enforcing engine unless none was explicit", () => {
+  assert.match(sandboxStartupRefusal("bwrap", false) ?? "", /--sandbox none/);
+  assert.equal(sandboxStartupRefusal("none", false), undefined);
+  assert.equal(sandboxStartupRefusal("seatbelt", true), undefined);
+});
+
+test("automatic sandbox selection uses Seatbelt on macOS and bwrap on Linux", () => {
+  assert.deepEqual(sandboxModesForAuto("darwin"), ["seatbelt"]);
+  assert.deepEqual(sandboxModesForAuto("linux"), ["bwrap", "docker"]);
+});
+
+test("worker sandbox defaults use Seatbelt on macOS and never prefer an unconfined worker", () => {
+  assert.deepEqual(sandboxWorkerEngines("auto", "darwin"), ["seatbelt"]);
+  assert.deepEqual(sandboxWorkerEngines("auto", "linux"), ["bwrap", "docker"]);
+  assert.deepEqual(sandboxWorkerEngines("none", "darwin"), []);
 });
 
 test("an unavailable requested default engine refuses and never launches the host shell", { skip: process.platform !== "linux" }, () => {

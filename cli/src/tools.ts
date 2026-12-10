@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { wrapSandboxedWorker } from "./sandbox.js";
+import { sandboxWorkerEngines, wrapSandboxedWorker } from "./sandbox.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -934,23 +934,15 @@ export class RustCoreBridge {
   }
 
   /**
-   * CS-10: what `--sandbox` asks of the worker, and with which engines. An explicit `bwrap` or `docker` requires the
-   * worker inside that sandbox and fails closed when it cannot be. `auto` (or a bare `--sandbox`) uses Bubblewrap, else
-   * Docker, and otherwise leaves the worker as it was. A Docker container can only run the worker on a Linux host, so
-   * elsewhere `docker` keeps confining commands only.
+   * CS-10: a configured enforcing sandbox requires the worker inside that sandbox and fails closed when it cannot be.
+   * Automatic selection uses Seatbelt on macOS and Bubblewrap then Docker on Linux. Only explicit `none` opts out.
    */
-  private workerSandboxMode(): "required" | "preferred" | "off" {
-    if (!this.sandbox || this.sandbox === "none") return "off";
-    if (this.sandbox === "seatbelt") return "required";
-    if (this.sandbox === "docker") return process.platform === "linux" ? "required" : "off";
-    return this.sandbox === "bwrap" ? "required" : "preferred";
+  private workerSandboxMode(): "required" | "off" {
+    return this.sandbox === "none" ? "off" : "required";
   }
 
   private workerEngines(): ("bwrap" | "docker" | "seatbelt")[] {
-    if (this.sandbox === "bwrap") return ["bwrap"];
-    if (this.sandbox === "docker") return ["docker"];
-    if (this.sandbox === "seatbelt") return ["seatbelt"];
-    return ["bwrap", "docker"];
+    return sandboxWorkerEngines(this.sandbox ?? "auto");
   }
 
   /**

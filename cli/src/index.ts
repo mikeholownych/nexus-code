@@ -47,6 +47,7 @@ import { RUN_RESULT_SCHEMA_VERSION, resolveRunTask, runExitCode, runJsonResult }
 import { VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, type VerifyJsonError } from "./verify_contract.js";
 import { VerifyInterrupted, VerifyUsageError, renderVerifyText, verifyChange, type VerifySandboxRequest } from "./core/verify.js";
 import { parseSandboxValue, SandboxProfileError } from "./sandbox_profile.js";
+import { sandboxStartupRefusal } from "./sandbox.js";
 import { acpStartupRefusal, runAcpStdio } from "./acp_stdio.js";
 
 function collectAnswer(value: string, previous: string[] = []): string[] {
@@ -286,8 +287,14 @@ async function startRepl(options: any): Promise<void> {
   await maybeRunFirstRunOnboarding(options);
   const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
   if (trustDecision === "exit") return;
-  triggerBackgroundGc();
   const config = buildConfig(options);
+  const sandboxRefusal = sandboxStartupRefusal(config.sandbox ?? "auto");
+  if (sandboxRefusal) {
+    console.error(sandboxRefusal);
+    exitAfterFlush(2);
+    return;
+  }
+  triggerBackgroundGc();
   // A resumed or forked start takes the model from the session record (or detects it after the resumed wait): no request now.
   if (config.model === "local-model" && !options.resume && options.forkSession === undefined) {
     try {
@@ -346,6 +353,12 @@ async function runDefault(options: any): Promise<void> {
     await maybeRunFirstRunOnboarding(options);
     const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
     if (trustDecision === "exit") return;
+    const sandboxRefusal = sandboxStartupRefusal(buildConfig(options).sandbox ?? "auto");
+    if (sandboxRefusal) {
+      console.error(sandboxRefusal);
+      exitAfterFlush(2);
+      return;
+    }
     triggerBackgroundGc();
     spawnTui(tuiBin, sidecarScript);
     return;
@@ -356,6 +369,12 @@ async function runDefault(options: any): Promise<void> {
     await maybeRunFirstRunOnboarding(options);
     const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
     if (trustDecision === "exit") return;
+    const sandboxRefusal = sandboxStartupRefusal(buildConfig(options).sandbox ?? "auto");
+    if (sandboxRefusal) {
+      console.error(sandboxRefusal);
+      exitAfterFlush(2);
+      return;
+    }
     triggerBackgroundGc();
     spawnTui(tuiBin, sidecarScript);
     return;
@@ -549,6 +568,12 @@ program
     const options = commandOptions(cmd);
     let prompt = promptParts.join(" ").trim();
     const config = buildConfig(options);
+    const sandboxRefusal = sandboxStartupRefusal(config.sandbox ?? "auto");
+    if (sandboxRefusal) {
+      console.error(sandboxRefusal);
+      exitAfterFlush(2);
+      return;
+    }
     config.surface = "headless";
     let answers: ReturnType<typeof parseOperatorAnswers> | undefined;
     if ((options.answer ?? []).length) {
@@ -1684,6 +1709,11 @@ program
   .description("Serve the Agent Client Protocol over stdio")
   .action(() => {
     const config = buildConfig(program.opts());
+    const sandboxRefusal = sandboxStartupRefusal(config.sandbox ?? "auto");
+    if (sandboxRefusal) {
+      console.error(sandboxRefusal);
+      process.exit(2);
+    }
     // D-AC-3: an ACP client is untrusted, and under auto approval no tool call would ask it or anyone else. Whatever
     // selected auto (--yes, --mode auto, NEXUS_APPROVAL_MODE), the adapter does not start.
     const refusal = acpStartupRefusal(config);

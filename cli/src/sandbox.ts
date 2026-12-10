@@ -374,7 +374,7 @@ export function isSeatbeltAvailable(): boolean {
 }
 
 /** Build a Seatbelt invocation without running it; kept pure so the argv and policy can be tested off macOS. */
-export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell"> = {}): string[] {
+export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost"> = {}): string[] {
   const absWorkspace = path.resolve(workspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const allow = [
@@ -384,17 +384,35 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
     "(allow sysctl-read)",
     "(allow file-read*)",
     "(deny file-write*)",
-    `(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`,
-    "(allow file-write* (subpath \"/private/tmp\"))",
-    "(allow file-write* (subpath \"/private/var/tmp\"))",
-    "(allow file-write* (subpath \"/private/var/folders\"))",
   ];
+  if (!options.readOnlyHost) {
+    allow.push(
+      `(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`,
+      "(allow file-write* (subpath \"/private/tmp\"))",
+      "(allow file-write* (subpath \"/private/var/tmp\"))",
+      "(allow file-write* (subpath \"/private/var/folders\"))",
+    );
+  }
   const home = path.resolve(process.env.HOME || os.homedir());
   for (const secret of [".ssh", ".gnupg", ".aws", ".config/nexus", ".config/gh", ".netrc", ".docker", ".kube", ".azure", ".npmrc", ".pypirc", ".git-credentials", ".config/gcloud"]) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, secret))}))`);
   }
-  if (options.network === true || (options.network !== false && sandboxNetworkEnabled())) allow.push("(allow network*)");
+  if (!options.readOnlyHost && (options.network === true || (options.network !== false && sandboxNetworkEnabled()))) allow.push("(allow network*)");
   return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), options.shell || "/bin/sh", "-c", cmd];
+}
+
+export function sandboxModesForAuto(platform: NodeJS.Platform = process.platform): SandboxMode[] {
+  if (platform === "darwin") return ["seatbelt"];
+  if (platform === "linux") return ["bwrap", "docker"];
+  return ["docker"];
+}
+
+export function sandboxWorkerEngines(requested: SandboxMode | boolean | string, platform: NodeJS.Platform = process.platform): Array<"bwrap" | "docker" | "seatbelt"> {
+  if (requested === "none") return [];
+  if (requested === "bwrap" || requested === "docker" || requested === "seatbelt") return [requested];
+  if (platform === "darwin") return ["seatbelt"];
+  if (platform === "linux") return ["bwrap", "docker"];
+  return [];
 }
 
 export function isSandboxAvailable(mode: SandboxMode = (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto")): boolean {
@@ -402,7 +420,17 @@ export function isSandboxAvailable(mode: SandboxMode = (process.platform === "da
   if (mode === "docker") return probeDockerSandbox();
   if (mode === "seatbelt") return isSeatbeltAvailable();
   if (mode === "none") return false;
-  return probeBwrapSandbox() || probeDockerSandbox();
+  return sandboxModesForAuto().some((engine) => isSandboxAvailable(engine));
+}
+
+/** A session cannot start without an enforcing engine unless the operator explicitly opted out. */
+export function sandboxStartupRefusal(requested: SandboxMode | boolean | string, available?: boolean): string | undefined {
+  if (requested === "none") return undefined;
+  const mode: SandboxMode = typeof requested === "string" && ["auto", "bwrap", "docker", "seatbelt"].includes(requested)
+    ? requested as SandboxMode
+    : "auto";
+  if (available ?? isSandboxAvailable(mode)) return undefined;
+  return `Cannot start a Nexus session: no enforcing sandbox engine is available for ${mode}. Install the platform sandbox or explicitly pass --sandbox none to run unconfined.`;
 }
 
 /** `candidate` is `root` or below it. A first segment that merely starts with two dots (`..hid`) is inside. */
@@ -1013,7 +1041,7 @@ export function wrapSandboxedCommand(
       engine: "none",
     };
   }
-  if (mode === "seatbelt") {
+  if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && isSeatbeltAvailable())) {
     if (!isSeatbeltAvailable()) {
       const reason = "macOS Seatbelt requires /usr/bin/sandbox-exec; no command was run. Install or restore the platform sandbox, or explicitly pass --sandbox none to run unconfined.";
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
@@ -1025,7 +1053,7 @@ export function wrapSandboxedCommand(
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
 
   // 1. Try Bubblewrap (bwrap)
-  if (mode === "bwrap" || (mode === "auto" && isBwrapAvailable())) {
+  if (mode === "bwrap" || (mode === "auto" && process.platform === "linux" && isBwrapAvailable())) {
     if (!isBwrapAvailable() && mode === "bwrap") {
       const reason = "Bubblewrap (bwrap) is requested but not found in PATH; no command was run. Install it or explicitly pass --sandbox none to run unconfined.";
       return {
