@@ -356,7 +356,7 @@ Each requirement has a pass/fail check. IDs are unchanged where they existed; ne
 - F-4: `streamTurns()` yields `TurnEvent`s in sidecar order, ends after `turn.result`, and cancels the turn if the consumer stops early. *Check:* order test; `break` mid-turn results in a `cancel` on the wire and no sidecar still running the turn.
 - F-5: Approvals are answered only by the embedder's `onApproval`; one call at a time; `always` is never `true`; missing handler, thrown error, rejected promise, non-`"approve"` return, or timeout all deny. *Check:* wire-fixture test per case asserting the exact message sent; static check that no code path in the SDK writes `always: true`; no raw-send export.
 - F-6: `cancel()` aborts the running turn; `AbortSignal` aborts too. The in-flight turn resolves with an interrupted `execution`; aborted before send rejects `ABORTED`. *Check:* both paths.
-- F-7: `receipt()` returns the sidecar's evidence receipt unchanged and rejects `BUSY` during a turn. `verifyReceiptChain()` is a separate experimental SDK call with no arguments. It sends `receipt.verify` (`{type, id}`) and receives `receipt.verify.result` (`{type, id, verdict}`), where `verdict` has the `ChainVerdict` shape (`intact`/`unchained`/`broken`, with the fields defined by the schema). The feature is advertised as `receipt.verify` and remains disabled unless the client opts in through `initialize.experimental: true`; a call without opt-in receives `EXPERIMENTAL_DISABLED`. It rejects `BUSY` during a turn. `intact` means the recorded links are internally consistent, not signed or protected against a rewritten/truncated tail without an external head anchor. `broken`, `unchained`, missing, malformed, unreadable or ambiguous data never means intact; unreadable data returns an error and never an intact verdict. *Check:* pass-through and wire fixtures for each verdict, experimental opt-in/denial, BUSY, malformed data and fail-closed read error (Q16, decided 2026-12-09).
+- F-7: `receipt()` returns the sidecar's evidence receipt unchanged and rejects `BUSY` during a turn. `verifyReceiptChain()` is a separate experimental SDK call with no arguments. It sends `receipt.verify` (`{type, id}`) and receives `receipt.verify.result` (`{type, id, verdict}`), where `verdict` has the `ChainVerdict` shape (`intact`/`unchained`/`broken`, with the fields defined by the schema). It verifies only the **current sidecar session's flight-recorder log**; it does not search workspace or global logs. The feature is advertised as `receipt.verify` and remains disabled unless the client opts in through `initialize.experimental: true`; a call without opt-in receives `EXPERIMENTAL_DISABLED`. It rejects `BUSY` during a turn. `intact` means the recorded links are internally consistent, not signed or protected against a rewritten/truncated tail without an external head anchor. `broken`, `unchained`, missing, malformed, unreadable or ambiguous data never means intact; unreadable data returns an error and never an intact verdict. *Check:* pass-through and wire fixtures for each verdict, experimental opt-in/denial, BUSY, malformed data and fail-closed read error (Q16, decided 2026-12-09).
 - F-8: `close()` / `[Symbol.asyncDispose]()` shuts the sidecar down (graceful, then SIGTERM, then SIGKILL 5 s later), is safe to call twice, and leaves no child process behind even if the sidecar ignores SIGTERM. *Check:* a fake sidecar that ignores signals; assert the pid is gone.
 - F-9: A second `runTask`/`streamTurns` while one is active rejects `BUSY`. *Check:* both methods, plus `receipt()` and `resumeSession()` during a turn.
 - F-10: Structured output: `outputSchema` reaches the sidecar and the model request (Q3). *Check:* wire fixture shows the schema; behaviour for non-conforming model output defined in Q3.
@@ -645,7 +645,7 @@ Questions raised by the review. **Effect of Mike's clarification** ("prepare for
 - Q11 — **Decided 2026-12-09:** return verification from `_nexus/verify` and also emit `session_info_update` with matching verification metadata. (§5.4)
 - Q12 — Event triggers non-goal wording vs BG-3 "in scope". (§2)
 - Q13 — `APPROVAL_DENIED` / `VERIFICATION_FAILED` and error class relationship. (§6)
-- Q16 — **Decided 2026-12-09:** add the experimental SDK chain-verification call `verifyReceiptChain()`. (§9, F-7)
+- Q16 — **Decided 2026-12-09; scope clarified 2026-12-10:** add the experimental SDK chain-verification call `verifyReceiptChain()`, with no arguments, to verify the current sidecar session's flight-recorder log. It does not select an arbitrary workspace/global log. (§9, F-7)
 
 ## 13. Reference coding record
 
@@ -725,6 +725,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `initialize` | command | exposed | SidecarClient sends this command. |
 | `prompt.submit` | command | exposed | SidecarClient sends this command. |
 | `receipt` | command | exposed | SidecarClient sends this command. |
+| `receipt.verify` | command | not-exposed | SidecarClient does not send this experimental protocol-only command; the high-level wrapper belongs to SDK-1(iii) after this protocol addition lands. |
 | `shutdown` | command | exposed | SidecarClient sends this command. |
 | `session.resume` | command | not-exposed | SidecarClient does not send this experimental command; client resume is not part of its current surface. |
 | `answer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
@@ -753,6 +754,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `provider.auth` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `provider.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `receipt` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `receipt.verify.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this protocol-only verification result. |
 | `session.resumed` | event | observable | SidecarClient emits every parsed schema event on `event`, including this acknowledgement. |
 | `session.state` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `slash.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |

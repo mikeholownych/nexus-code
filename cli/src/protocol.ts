@@ -9,6 +9,7 @@ import type { ApprovalReview } from "./approval_review.js";
 import type { SlashSpec } from "./slash/catalog.js";
 import type { EvidenceStatus, ReceiptSection } from "./evidence.js";
 import type { Catalog } from "./model_catalog.js";
+import type { ChainVerdict } from "./core/hash_chain.js";
 
 export const PROTOCOL_VERSION = 1;
 /** Maximum ACP history pages emitted for one session/load replay. */
@@ -55,11 +56,11 @@ export const SIDECAR_CAPABILITIES = [
 ] as const;
 
 /**
- * Experimental features this sidecar offers (none today). A new method sits here, refused with
+ * Experimental features this sidecar offers. A new method sits here, refused with
  * `EXPERIMENTAL_DISABLED` unless the client sent `initialize` with `experimental: true`, until a conformance suite
  * has run against two real clients (docs/v1.3.0/PLAN.md, principle 8); then its name moves to SIDECAR_CAPABILITIES.
  */
-export const EXPERIMENTAL_FEATURES: readonly string[] = ["session.resume"];
+export const EXPERIMENTAL_FEATURES: readonly string[] = ["receipt.verify", "session.resume"];
 export const MAX_TEXT_FIELD = 8000;
 /**
  * Longest clipboard text `/paste` puts into the composer, and the limit of the `slash.result` composer field. It keeps
@@ -135,6 +136,7 @@ export type SidecarEvent =
    */
   | { type: "initialized"; id: string; protocol: number; capabilities: string[]; experimental: string[] }
   | { type: "session.resumed"; id: string; session: string }
+  | { type: "receipt.verify.result"; id: string; verdict: ChainVerdict }
   | {
       type: "session.state";
       workspace: string;
@@ -288,6 +290,7 @@ export type SidecarCommand =
    */
   | { type: "initialize"; id: string; client: { name: string; version: string }; protocol_min?: number; protocol_max?: number; experimental?: boolean }
   | { type: "session.resume"; id: string; session: string }
+  | { type: "receipt.verify"; id: string }
   | { type: "prompt.submit"; id: string; text: string }
   /** Operator guidance for the work in progress (see SteerStatus). */
   | { type: "steer"; id: string; text: string }
@@ -389,6 +392,11 @@ export function parseCommand(line: string): SidecarCommand {
         throw new ProtocolError("session.resume requires a safe session id", requestId);
       }
       return { type: "session.resume", id: requestId, session };
+    }
+    case "receipt.verify": {
+      const requestId = requireId("receipt.verify");
+      if (Object.keys(msg).some((key) => !["v", "type", "id"].includes(key))) throw new ProtocolError("receipt.verify does not accept additional fields", requestId);
+      return { type: "receipt.verify", id: requestId };
     }
     case "steer": {
       const requestId = requireId("steer");

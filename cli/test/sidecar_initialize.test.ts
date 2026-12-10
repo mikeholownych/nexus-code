@@ -49,11 +49,11 @@ describe("SidecarServer: capability negotiation", () => {
     await withSidecar(async ({ events }) => {
       assert.deepEqual(events[0], {
         v: 1, type: "hello", protocol: PROTOCOL_VERSION, pid: process.pid, commands: slashCatalog(),
-        protocol_min: PROTOCOL_MIN, protocol_max: PROTOCOL_MAX, capabilities: [...SIDECAR_CAPABILITIES], experimental: ["session.resume"],
+        protocol_min: PROTOCOL_MIN, protocol_max: PROTOCOL_MAX, capabilities: [...SIDECAR_CAPABILITIES], experimental: ["receipt.verify", "session.resume"],
       });
       assert.deepEqual(events[0].capabilities, [...events[0].capabilities].sort(), "capabilities are sorted");
       assert.deepEqual([PROTOCOL_MIN, PROTOCOL_MAX], [1, 1]);
-      assert.deepEqual(EXPERIMENTAL_FEATURES, ["session.resume"]);
+      assert.deepEqual(EXPERIMENTAL_FEATURES, ["receipt.verify", "session.resume"]);
     });
     await withSidecar(async ({ events }) => {
       assert.deepEqual(events[0].experimental, ["a.test", "x.test"], "an injected list is announced sorted, without duplicates");
