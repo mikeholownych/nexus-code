@@ -168,10 +168,16 @@ export class SidecarClient {
     return this;
   }
 
-  /** Optional version negotiation; a client that skips it gets protocol 1. */
-  initialize(client: { name: string; version: string }): Promise<EventOf<"initialized">> {
+  /**
+   * Optional version negotiation; a client that skips it gets protocol 1. `range`, when given, is the inclusive
+   * protocol span this client can speak.
+   */
+  initialize(
+    client: { name: string; version: string },
+    range?: { protocol_min: number; protocol_max: number; experimental?: boolean },
+  ): Promise<EventOf<"initialized">> {
     const id = this.nextId();
-    return this.request({ type: "initialize", id, client }, id, "initialized");
+    return this.request({ type: "initialize", id, client, ...(range ?? {}) }, id, "initialized");
   }
 
   /**
@@ -205,6 +211,18 @@ export class SidecarClient {
   receipt(): Promise<EventOf<"receipt">> {
     const id = this.nextId();
     return this.request({ type: "receipt", id }, id, "receipt");
+  }
+
+  /** Resumes one existing session on this sidecar; the server returns NOT_FOUND for an unknown id. */
+  resumeSession(session: string): Promise<EventOf<"session.resumed">> {
+    const id = this.nextId();
+    return this.request({ type: "session.resume", id, session }, id, "session.resumed");
+  }
+
+  /** Verifies the current sidecar session's flight-recorder log. */
+  verifyReceiptChain(): Promise<EventOf<"receipt.verify.result">> {
+    const id = this.nextId();
+    return this.request({ type: "receipt.verify", id }, id, "receipt.verify.result");
   }
 
   /** Cancels the running turn, if any; its `prompt` promise then resolves with the interrupted result. */
@@ -425,26 +443,63 @@ function sidecarCommand(options: SpawnSidecarOptions): { node: string; args: str
  * piped stdio; stop it with `client.shutdown()`. Every failure, an invalid option included, is a rejection.
  */
 export async function spawnSidecar(options: SpawnSidecarOptions): Promise<SidecarClient> {
+  if (options.signal?.aborted) {
+    throw Object.assign(new SidecarClientError("ABORTED", "the sidecar start was aborted"), { stderrTail: "" });
+  }
   const { node, args } = sidecarCommand(options);
-  const child = spawn(node, args, { stdio: ["pipe", "pipe", "pipe"], env: options.env, signal: options.signal });
+  const child = spawn(node, args, { stdio: ["pipe", "pipe", "pipe"], env: options.env });
   const client = new SidecarClient(child);
   return new Promise<SidecarClient>((resolve, reject) => {
-    const onEvent = (event: SidecarEvent): void => {
-      if (event.type === "hello") done();
+    let settled = false;
+    let failure: SidecarClientError | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
+    const stopWaitingTimers = (): void => {
+      clearTimeout(readyTimer);
+      if (killTimer) clearTimeout(killTimer);
+      killTimer = undefined;
     };
-    const onExit = (exit: SidecarExit): void => {
-      done(new SidecarClientError(child.pid === undefined ? "SPAWN_FAILED" : "CHILD_EXITED", `the sidecar did not start (${exit.signal ?? `code ${exit.code}`}); see the error's stderrTail`));
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      done(new SidecarClientError("TIMEOUT", "the sidecar did not say hello in time"));
-    }, options.readyTimeoutMs ?? 30_000);
-    const done = (error?: SidecarClientError): void => {
-      clearTimeout(timer);
+    const finish = (error?: SidecarClientError): void => {
+      if (settled) return;
+      settled = true;
+      stopWaitingTimers();
+      options.signal?.removeEventListener("abort", onAbortDuringStart);
       client.off("event", onEvent).off("exit", onExit);
       if (error) reject(Object.assign(error, { stderrTail: client.stderrTail }));
       else resolve(client);
     };
+    const onEvent = (event: SidecarEvent): void => {
+      if (event.type !== "hello" || failure) return;
+      if (options.signal) {
+        const onAbortAfterStart = (): void => {
+          child.kill("SIGTERM");
+        };
+        options.signal.addEventListener("abort", onAbortAfterStart, { once: true });
+        client.on("exit", () => options.signal?.removeEventListener("abort", onAbortAfterStart));
+      }
+      finish();
+    };
+    const onExit = (exit: SidecarExit): void => {
+      finish(
+        failure ??
+          new SidecarClientError(
+            child.pid === undefined ? "SPAWN_FAILED" : "CHILD_EXITED",
+            `the sidecar did not start (${exit.signal ?? `code ${exit.code}`}); see the error's stderrTail`,
+          ),
+      );
+    };
+    const onAbortDuringStart = (): void => {
+      if (failure || settled) return;
+      clearTimeout(readyTimer);
+      failure = new SidecarClientError("ABORTED", "the sidecar start was aborted");
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), KILL_AFTER_TERM_MS);
+    };
+    const readyTimer = setTimeout(() => {
+      if (failure || settled) return;
+      failure = new SidecarClientError("TIMEOUT", "the sidecar did not say hello in time");
+      child.kill("SIGKILL");
+    }, options.readyTimeoutMs ?? 30_000);
+    options.signal?.addEventListener("abort", onAbortDuringStart, { once: true });
     client.on("event", onEvent).on("exit", onExit);
   });
 }

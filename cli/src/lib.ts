@@ -5,8 +5,9 @@
  *
  * The export list is recorded in docs/protocol/LIB_API_VERSIONS.json; changing it needs a new entry there.
  */
-export const NEXUS_LIB_API_VERSION = 1;
+export const NEXUS_LIB_API_VERSION = 2;
 export { spawnSidecar, SidecarClient, SidecarClientError } from "./sidecar_client.js";
+export { NEXUS_PROTOCOL_MAX, NEXUS_PROTOCOL_MIN, NexusClient, NexusClientError } from "./nexus_client.js";
 export type {
   ApprovalDecision,
   ApprovalHandler,
@@ -18,4 +19,14 @@ export type {
   SpawnSidecarOptions,
 } from "./sidecar_client.js";
 export type { ErrorCode, SidecarCommand, SidecarEvent } from "./protocol.js";
+export type { TurnUsage } from "./protocol.js";
 export type { EngineeringOutcome, ExecutionState, TurnResult } from "./core/turn.js";
+export type { ChainLink, ChainProblem, ChainVerdict } from "./core/hash_chain.js";
+export type {
+  NexusClientErrorCode,
+  NexusClientOptions,
+  Receipt,
+  SidecarHello,
+  TaskResult,
+  TurnEvent,
+} from "./nexus_client.js";

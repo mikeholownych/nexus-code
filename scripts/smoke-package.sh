@@ -84,7 +84,7 @@ EOF
 
 # PF-4: the packaged library entry imports with no output, reports its API version, and ships its declarations
 # beside the sidecar it spawns.
-LIB_OUT=$(node --input-type=module -e 'const lib = await import(process.argv[1]); if (lib.NEXUS_LIB_API_VERSION !== 1 || typeof lib.spawnSidecar !== "function") process.exit(1);' "$TMP/nexus/lib/cli/dist/lib.js" 2>&1) \
+LIB_OUT=$(node --input-type=module -e 'const lib = await import(process.argv[1]); if (lib.NEXUS_LIB_API_VERSION !== 2 || typeof lib.NexusClient !== "function" || typeof lib.spawnSidecar !== "function") process.exit(1);' "$TMP/nexus/lib/cli/dist/lib.js" 2>&1) \
   || { printf '%s\n' "$LIB_OUT" >&2; echo "packaged library entry failed to import" >&2; exit 1; }
 [ -z "$LIB_OUT" ] || { printf '%s\n' "$LIB_OUT" >&2; echo "packaged library entry wrote output on import" >&2; exit 1; }
 test -s "$TMP/nexus/lib/cli/dist/types/lib.d.ts"

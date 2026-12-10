@@ -73,5 +73,15 @@
     "protocol": 1,
     "schemaSha256": "6cfbb719a301d48fe7abdeb8eb5b1308e2c15f0c2860407ad247b70044fc0d9b",
     "note": "Add optional receipt_id and provider-reported usage to turn.result; additive sidecar protocol v1 fields."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "4d040b8471181d7b9d5c4ef2a8234912dfc78ca690ff7e0ab2a5163c49c05144",
+    "note": "Add experimental session.resume command and session.resumed event; additive sidecar protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "e573f395c3703c21c29f341d5e3fd7090324ab77e13676d0f3eef0675afb8e14",
+    "note": "Add experimental receipt.verify and receipt.verify.result for current-session flight-recorder chain integrity; additive protocol v1 change."
   }
 ]

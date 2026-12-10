@@ -1,0 +1,287 @@
+import "./helpers/leak_guard.js";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
+import { SidecarClient, type SidecarChild, type SpawnSidecarOptions } from "../src/sidecar_client.js";
+import { createNexusClientWithSpawner, NexusClient, NexusClientError } from "../src/nexus_client.js";
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function fixture() {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const process_ = new EventEmitter();
+  let written = "";
+  stdin.on("data", (chunk) => { written += chunk; });
+  const child = {
+    pid: 4000,
+    stdin,
+    stdout,
+    stderr,
+    kill: () => true,
+    once: (name: string, listener: (...args: any[]) => void) => process_.once(name, listener),
+  } as unknown as SidecarChild;
+  const commands = () => written.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const say = async (event: Record<string, unknown>) => {
+    stdout.write(`${JSON.stringify({ v: 1, ...event })}\n`);
+    await tick();
+  };
+  const sidecar = new SidecarClient(child);
+  let commandText = "";
+  stdin.on("data", (chunk) => {
+    commandText += chunk.toString();
+    for (const line of commandText.split("\n").slice(0, -1)) {
+      const command = JSON.parse(line);
+      if (command.type === "initialize") void say({ type: "initialized", id: command.id, protocol: 1, capabilities: [], experimental: [] });
+      if (command.type === "shutdown") setImmediate(() => process_.emit("exit", 0, null));
+    }
+    commandText = commandText.slice(commandText.lastIndexOf("\n") + 1);
+  });
+  const client: NexusClient = createNexusClientWithSpawner({ workspace: "/w" }, async (_opts: SpawnSidecarOptions) => {
+    await say({ type: "hello", protocol: 1, pid: 4000, commands: [] });
+    return sidecar;
+  });
+  return {
+    client,
+    commands,
+    say,
+    sidecar,
+    exit: async () => { process_.emit("exit", 1, null); await tick(); },
+  };
+}
+
+const resultEvent = (turnId: string, turn: Record<string, unknown> = {}) => ({
+  type: "turn.result", turn_id: turnId, heading: "Done", line: "result text", saved: true,
+  model_summary: null, turn: { execution: "INTERRUPTED", outcome: "NOT_ESTABLISHED", ...turn },
+});
+
+test("runTask copies every sidecar execution and outcome combination unchanged", async (t) => {
+  const executions = ["COMPLETED", "INTERRUPTED", "FAILED", "BLOCKED", "LIMIT_REACHED"];
+  const outcomes = ["VERIFIED", "REGRESSION_FREE", "UNVERIFIED", "NOT_ESTABLISHED", "NOT_REQUIRED"];
+  for (const execution of executions) {
+    for (const outcome of outcomes) {
+      await t.test(`${execution}/${outcome}`, async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  await tick();
+  const prompt = f.commands().find((command) => command.type === "prompt.submit");
+  assert.ok(prompt);
+  await f.say(resultEvent(prompt.id, { execution, outcome }));
+  const result = await running;
+  assert.equal(result.execution, execution);
+  assert.equal(result.outcome, outcome);
+  assert.equal(result.finalResponse, "result text");
+  assert.equal(result.turnId, prompt.id);
+  await f.client.close();
+      });
+    }
+  }
+});
+
+test("runTask is single-flight and cancel resolves with the sidecar interrupted result", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  await tick();
+  const prompt = f.commands().find((command) => command.type === "prompt.submit");
+  await assert.rejects(f.client.runTask("second"), (error: unknown) => error instanceof NexusClientError && error.code === "BUSY");
+  f.client.cancel();
+  await tick();
+  assert.ok(f.commands().some((command) => command.type === "cancel"));
+  await f.say(resultEvent(prompt.id));
+  assert.equal((await running).execution, "INTERRUPTED");
+  await f.client.close();
+});
+
+test("runTask and streamTurns reject each other with BUSY while one turn is active", async (t) => {
+  const cases = [
+    { name: "runTask then streamTurns", first: "runTask", second: "streamTurns" },
+    { name: "streamTurns then runTask", first: "streamTurns", second: "runTask" },
+    { name: "streamTurns then streamTurns", first: "streamTurns", second: "streamTurns" },
+  ] as const;
+  for (const scenario of cases) {
+    await t.test(scenario.name, async () => {
+      const f = fixture();
+      await f.client.connect();
+      const firstIterator = scenario.first === "streamTurns"
+        ? f.client.streamTurns("first")[Symbol.asyncIterator]()
+        : undefined;
+      const firstTask = scenario.first === "runTask" ? f.client.runTask("first") : undefined;
+      const firstRead = firstIterator?.next();
+      await tick();
+      const prompt = f.commands().find((command) => command.type === "prompt.submit");
+      assert.ok(prompt);
+
+      const second = scenario.second === "runTask"
+        ? f.client.runTask("second")
+        : f.client.streamTurns("second")[Symbol.asyncIterator]().next();
+      await assert.rejects(second, (error: unknown) => error instanceof NexusClientError && error.code === "BUSY");
+      assert.equal(f.commands().filter((command) => command.type === "prompt.submit").length, 1);
+
+      await f.say(resultEvent(prompt.id));
+      if (firstTask) await firstTask;
+      if (firstRead) {
+        assert.equal((await firstRead).value?.type, "turn.result");
+        assert.equal((await firstIterator?.next()).done, true);
+      }
+      await f.client.close();
+    });
+  }
+});
+
+test("an already-aborted turn rejects before writing a prompt", async () => {
+  const f = fixture();
+  await f.client.connect();
+  await assert.rejects(f.client.runTask("do work", { signal: AbortSignal.abort() }),
+    (error: unknown) => error instanceof NexusClientError && error.code === "ABORTED");
+  assert.equal(f.commands().some((command) => command.type === "prompt.submit"), false);
+  await f.client.close();
+});
+
+test("approval callback only permits exact approve and never sends always true", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work", { onApproval: () => "approve" });
+  await tick();
+  const prompt = f.commands().find((command) => command.type === "prompt.submit");
+  await f.say({ type: "approval.request", id: "approval-1", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: {} });
+  await tick();
+  assert.deepEqual(f.commands().find((command) => command.type === "approve"), { v: 1, type: "approve", id: "approval-1", always: false });
+  await f.say(resultEvent(prompt.id));
+  await running;
+  await f.client.close();
+});
+
+test("missing, throwing, rejected and non-approve handlers deny", async (t) => {
+  const handlers = [undefined, () => { throw new Error("no"); }, async () => { throw new Error("no"); }, () => "approve-ish"] as const;
+  for (const handler of handlers) {
+    await t.test(String(handler), async () => {
+      const f = fixture();
+      await f.client.connect();
+      const running = f.client.runTask("do work", handler ? { onApproval: handler as any } : {});
+      await tick();
+      const prompt = f.commands().find((command) => command.type === "prompt.submit");
+      await f.say({ type: "approval.request", id: "approval-2", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: {} });
+      await tick();
+      assert.ok(f.commands().some((command) => command.type === "deny" && command.id === "approval-2"));
+      await f.say(resultEvent(prompt.id));
+      await running;
+      await f.client.close();
+    });
+  }
+});
+
+test("approval callbacks are serialized and an aborted callback denies before the cancelled result", async () => {
+  const f = fixture();
+  await f.client.connect();
+  let release!: () => void;
+  const first = new Promise<void>((resolve) => { release = resolve; });
+  const called: string[] = [];
+  const abort = new AbortController();
+  const running = f.client.runTask("do work", {
+    signal: abort.signal,
+    onApproval: async (request) => {
+      called.push(request.id);
+      if (request.id === "approval-1") await first;
+      return "approve";
+    },
+  });
+  await tick();
+  const prompt = f.commands().find((command) => command.type === "prompt.submit");
+  const approval = (id: string) => ({ type: "approval.request", id, turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: {} });
+  await f.say(approval("approval-1"));
+  await f.say(approval("approval-2"));
+  assert.deepEqual(called, ["approval-1"]);
+  abort.abort();
+  await tick();
+  assert.ok(f.commands().some((command) => command.type === "cancel"));
+  release();
+  await tick();
+  assert.deepEqual(called, ["approval-1"]);
+  assert.ok(f.commands().some((command) => command.type === "deny" && command.id === "approval-1"));
+  assert.ok(f.commands().some((command) => command.type === "deny" && command.id === "approval-2"));
+  await f.say(resultEvent(prompt.id));
+  await running;
+  await f.client.close();
+});
+
+test("streamTurns preserves event order and ends at turn.result", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const stream = f.client.streamTurns("do work");
+  const iterator = stream[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = f.commands().find((command) => command.type === "prompt.submit");
+  await f.say({ type: "assistant.delta", turn_id: prompt.id, text: "hello" });
+  await f.say(resultEvent(prompt.id));
+  await f.say({ type: "assistant.delta", turn_id: prompt.id, text: "after result" });
+  assert.equal((await first).value?.type, "assistant.delta");
+  assert.equal((await iterator.next()).value?.type, "turn.result");
+  assert.equal((await iterator.next()).done, true);
+  assert.equal((f.sidecar as unknown as { emitter: EventEmitter }).emitter.listenerCount("event"), 0);
+  await f.client.close();
+});
+
+test("streamTurns cancels when the consumer exits before turn.result", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = f.commands().find((command) => command.type === "prompt.submit");
+  await f.say({ type: "assistant.delta", turn_id: prompt.id, text: "hello" });
+  assert.equal((await first).value?.type, "assistant.delta");
+  await iterator.return?.();
+  assert.ok(f.commands().some((command) => command.type === "cancel"));
+  assert.equal((f.sidecar as unknown as { emitter: EventEmitter }).emitter.listenerCount("event"), 0);
+  await f.say(resultEvent(prompt.id));
+  await f.client.close();
+});
+
+test("streamTurns fails closed and cancels when its bounded buffer overflows", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = f.commands().find((command) => command.type === "prompt.submit");
+  await f.say({ type: "assistant.delta", turn_id: prompt.id, text: "first" });
+  assert.equal((await first).value?.type, "assistant.delta");
+  for (let i = 0; i < 257; i += 1) {
+    await f.say({ type: "assistant.delta", turn_id: prompt.id, text: String(i) });
+  }
+  await assert.rejects(iterator.next(), (error: unknown) => error instanceof NexusClientError && error.code === "PROTOCOL_ERROR");
+  assert.ok(f.commands().some((command) => command.type === "cancel"));
+  await f.say(resultEvent(prompt.id));
+  await f.client.close();
+});
+
+test("runTask propagates a sidecar exit as CHILD_EXITED", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const pending = f.client.runTask("do work");
+  const rejected = assert.rejects(pending, (error: unknown) => error instanceof NexusClientError && error.code === "CHILD_EXITED");
+  await tick();
+  await f.exit();
+  await rejected;
+});
+
+test("streamTurns propagates sidecar failure, removes its listener, and releases the turn slot", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const pending = iterator.next();
+  const rejected = assert.rejects(pending, (error: unknown) => error instanceof NexusClientError && error.code === "CHILD_EXITED");
+  await tick();
+  await f.exit();
+  await rejected;
+  assert.equal((f.sidecar as unknown as { emitter: EventEmitter }).emitter.listenerCount("event"), 0);
+  await tick();
+  assert.equal((f.client as unknown as { activeTurn: boolean }).activeTurn, false);
+  await assert.rejects(f.client.runTask("after exit"),
+    (error: unknown) => error instanceof NexusClientError && error.code === "CHILD_EXITED");
+});

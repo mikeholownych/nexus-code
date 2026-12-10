@@ -143,6 +143,19 @@ test("the SidecarClient surface table lists every schema command and event once"
   assert.equal(request.surface, "observable");
   assert.match(request.reason, /cancel/);
   assert.match(request.reason, /cannot answer/);
+  const verify = rows.find((row) => row.kind === "command" && row.name === "receipt.verify");
+  assert.ok(verify);
+  assert.equal(verify.surface, "exposed");
+  assert.match(verify.reason, /SidecarClient sends/);
+  assert.match(verify.reason, /verifyReceiptChain/);
+  const resume = rows.find((row) => row.kind === "command" && row.name === "session.resume");
+  assert.ok(resume);
+  assert.equal(resume.surface, "exposed");
+  assert.match(resume.reason, /SidecarClient sends/);
+  assert.match(resume.reason, /resumeSession/);
+  const verified = rows.find((row) => row.kind === "event" && row.name === "receipt.verify.result");
+  assert.ok(verified);
+  assert.equal(verified.surface, "observable");
 });
 
 test("a type exclusion or a comment does not count as a sent command", () => {

@@ -127,7 +127,7 @@ test("the package resolves by name to the library entry only: the CLI and the ag
     fs.symlinkSync(CLI_DIR, path.join(dir, "node_modules", "local-code-harness"), "dir");
     const script = `
 const lib = await import("local-code-harness");
-if (lib.NEXUS_LIB_API_VERSION !== 1 || typeof lib.spawnSidecar !== "function" || "ApplicationCore" in lib) process.exit(3);
+if (lib.NEXUS_LIB_API_VERSION !== 2 || typeof lib.NexusClient !== "function" || typeof lib.spawnSidecar !== "function" || "ApplicationCore" in lib) process.exit(3);
 for (const inner of ["local-code-harness/dist/index.js", "local-code-harness/dist/core/app.js", "local-code-harness/dist/sidecar.js"]) {
   const code = await import(inner).then(() => "imported", (error) => error.code);
   if (code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") { console.log(inner, code); process.exit(4); }

@@ -255,6 +255,99 @@
         "status"
       ]
     },
+    "ChainLink": {
+      "type": "object",
+      "properties": {
+        "hash": {
+          "description": "SHA-256 over `${seq}\\n${prev}\\n${canonicalJson(record without its chain)}`, hex.",
+          "type": "string"
+        },
+        "prev": {
+          "description": "`hash` of the previous record; CHAIN_GENESIS for the first.",
+          "type": "string"
+        },
+        "seq": {
+          "description": "Position in the log, from 0.",
+          "type": "number"
+        }
+      },
+      "required": [
+        "hash",
+        "prev",
+        "seq"
+      ]
+    },
+    "ChainProblem": {
+      "enum": [
+        "edited",
+        "out_of_order",
+        "unlinked"
+      ]
+    },
+    "ChainVerdict": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "at": {
+              "type": "number"
+            },
+            "detail": {
+              "type": "string"
+            },
+            "problem": {
+              "$ref": "#/$defs/ChainProblem"
+            },
+            "records": {
+              "type": "number"
+            },
+            "status": {
+              "const": "broken"
+            }
+          },
+          "required": [
+            "at",
+            "detail",
+            "problem",
+            "records",
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "head": {
+              "$ref": "#/$defs/ChainLink"
+            },
+            "records": {
+              "type": "number"
+            },
+            "status": {
+              "const": "intact"
+            }
+          },
+          "required": [
+            "records",
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "records": {
+              "type": "number"
+            },
+            "status": {
+              "const": "unchained"
+            }
+          },
+          "required": [
+            "records",
+            "status"
+          ]
+        }
+      ]
+    },
     "ConnectMethod": {
       "description": "How an operator can connect a provider from the TUI or `nexus connect`.",
       "type": "object",
@@ -1181,6 +1274,50 @@
           ]
         },
         {
+          "title": "receipt.verify",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "receipt.verify"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "id",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "session.resume",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.resume"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "id",
+            "session",
+            "type",
+            "v"
+          ]
+        },
+        {
           "title": "shutdown",
           "type": "object",
           "properties": {
@@ -1853,6 +1990,54 @@
           "required": [
             "id",
             "sections",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "receipt.verify.result",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "receipt.verify.result"
+            },
+            "v": {
+              "const": 1
+            },
+            "verdict": {
+              "$ref": "#/$defs/ChainVerdict"
+            }
+          },
+          "required": [
+            "id",
+            "type",
+            "v",
+            "verdict"
+          ]
+        },
+        {
+          "title": "session.resumed",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.resumed"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "id",
+            "session",
             "type",
             "v"
           ]

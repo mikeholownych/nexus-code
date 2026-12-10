@@ -32,6 +32,12 @@
 {"direction":"event","name":"provider.result","shape":"full","json":"{\"id\":\"s\",\"message\":\"s\",\"provider\":\"s\",\"success\":true,\"type\":\"provider.result\",\"v\":1}"}
 {"direction":"event","name":"receipt","shape":"minimal","json":"{\"id\":\"s\",\"sections\":[],\"type\":\"receipt\",\"v\":1}"}
 {"direction":"event","name":"receipt","shape":"full","json":"{\"id\":\"s\",\"sections\":[{\"note\":\"s\",\"rows\":[[\"s\",\"s\"]],\"title\":\"s\"}],\"type\":\"receipt\",\"v\":1}"}
+{"direction":"event","name":"receipt.verify.result","shape":"minimal","json":"{\"id\":\"s\",\"type\":\"receipt.verify.result\",\"v\":1,\"verdict\":{\"at\":1,\"detail\":\"s\",\"problem\":\"edited\",\"records\":1,\"status\":\"broken\"}}"}
+{"direction":"event","name":"receipt.verify.result","shape":"full","json":"{\"id\":\"s\",\"type\":\"receipt.verify.result\",\"v\":1,\"verdict\":{\"at\":1,\"detail\":\"s\",\"problem\":\"edited\",\"records\":1,\"status\":\"broken\"}}"}
+{"direction":"event","name":"receipt.verify.result","shape":"full","json":"{\"id\":\"s\",\"type\":\"receipt.verify.result\",\"v\":1,\"verdict\":{\"head\":{\"hash\":\"s\",\"prev\":\"s\",\"seq\":1},\"records\":1,\"status\":\"intact\"}}"}
+{"direction":"event","name":"receipt.verify.result","shape":"full","json":"{\"id\":\"s\",\"type\":\"receipt.verify.result\",\"v\":1,\"verdict\":{\"records\":1,\"status\":\"unchained\"}}"}
+{"direction":"event","name":"session.resumed","shape":"minimal","json":"{\"id\":\"s\",\"session\":\"s\",\"type\":\"session.resumed\",\"v\":1}"}
+{"direction":"event","name":"session.resumed","shape":"full","json":"{\"id\":\"s\",\"session\":\"s\",\"type\":\"session.resumed\",\"v\":1}"}
 {"direction":"event","name":"session.state","shape":"minimal","json":"{\"busy\":true,\"git\":null,\"mode\":\"auto\",\"model\":\"s\",\"type\":\"session.state\",\"v\":1,\"workspace\":\"s\",\"workspace_name\":\"s\"}"}
 {"direction":"event","name":"session.state","shape":"full","json":"{\"busy\":true,\"context_limit\":1,\"context_tokens\":1,\"endpoint_kind\":\"cloud\",\"git\":{\"branch\":\"s\",\"dirty\":1},\"mode\":\"auto\",\"model\":\"s\",\"posture\":{\"mode\":\"auto\",\"profile\":\"s\",\"sandbox\":\"s\",\"trusted\":true},\"read_only\":true,\"session\":\"s\",\"type\":\"session.state\",\"v\":1,\"workspace\":\"s\",\"workspace_name\":\"s\"}"}
 {"direction":"event","name":"slash.result","shape":"minimal","json":"{\"command\":\"s\",\"id\":\"s\",\"output\":\"s\",\"success\":true,\"type\":\"slash.result\",\"v\":1}"}
@@ -76,6 +82,10 @@
 {"direction":"command","name":"provider.local-cancel","shape":"full","json":"{\"id\":\"s\",\"type\":\"provider.local-cancel\",\"v\":1}"}
 {"direction":"command","name":"receipt","shape":"minimal","json":"{\"id\":\"s\",\"type\":\"receipt\",\"v\":1}"}
 {"direction":"command","name":"receipt","shape":"full","json":"{\"id\":\"s\",\"type\":\"receipt\",\"v\":1}"}
+{"direction":"command","name":"receipt.verify","shape":"minimal","json":"{\"id\":\"s\",\"type\":\"receipt.verify\",\"v\":1}"}
+{"direction":"command","name":"receipt.verify","shape":"full","json":"{\"id\":\"s\",\"type\":\"receipt.verify\",\"v\":1}"}
+{"direction":"command","name":"session.resume","shape":"minimal","json":"{\"id\":\"s\",\"session\":\"s\",\"type\":\"session.resume\",\"v\":1}"}
+{"direction":"command","name":"session.resume","shape":"full","json":"{\"id\":\"s\",\"session\":\"s\",\"type\":\"session.resume\",\"v\":1}"}
 {"direction":"command","name":"shutdown","shape":"minimal","json":"{\"type\":\"shutdown\",\"v\":1}"}
 {"direction":"command","name":"shutdown","shape":"full","json":"{\"type\":\"shutdown\",\"v\":1}"}
 {"direction":"command","name":"slash","shape":"minimal","json":"{\"args\":\"s\",\"command\":\"s\",\"id\":\"s\",\"type\":\"slash\",\"v\":1}"}

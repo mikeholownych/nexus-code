@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
 import path from "node:path";
-import { parseAddedLines, parseLcov, resolveDiffBase } from "../scripts/diff_coverage.mjs";
+import { fileURLToPath } from "node:url";
+import { coverageMeasurementComplete, parseAddedLines, parseLcov, passesCoverageThreshold, resolveDiffBase } from "../scripts/diff_coverage.mjs";
 import { optionValue, resolveCoverageOut } from "../scripts/script_args.mjs";
 
 test("diff coverage reads only added lines from zero-context hunks", () => {
@@ -71,4 +73,40 @@ test("diff coverage treats missing or all-zero base as unavailable, not a git di
   assert.deepEqual(resolveDiffBase("0000000000000000000000000000000000000000", () => { throw new Error("should not run"); }), { base: null, reason: "no base revision available" });
   assert.deepEqual(resolveDiffBase("deadbeef", () => { throw new Error("fatal: bad object deadbeef"); }), { base: null, reason: "fatal: bad object deadbeef" });
   assert.deepEqual(resolveDiffBase("abc123", () => "abc123\n"), { base: "abc123", reason: null });
+});
+
+test("a positive changed-line threshold requires an LCOV record for every changed source file", () => {
+  assert.equal(coverageMeasurementComplete([{ file: "cli/src/a.ts", added: 2, measured: true }, { file: "cli/src/b.ts", added: 3, measured: false }]), false);
+  assert.equal(coverageMeasurementComplete([{ file: "cli/src/a.ts", added: 2, measured: true }]), true);
+  assert.equal(coverageMeasurementComplete([{ file: "cli/src/types.ts", added: 0, measured: false }]), true);
+});
+
+test("a positive coverage threshold fails closed when the measurement is incomplete", () => {
+  assert.equal(passesCoverageThreshold(100, 80, false, true), false);
+  assert.equal(passesCoverageThreshold(80, 80, true, true), true);
+  assert.equal(passesCoverageThreshold(null, 80, false, true), false, "missing changed-file records cannot pass as not applicable");
+  assert.equal(passesCoverageThreshold(null, 80, true, true), true, "a complete measurement with no coverable added lines is not applicable");
+  assert.equal(passesCoverageThreshold(null, 80, true, false), false, "an unresolved diff base cannot pass as not applicable");
+  assert.equal(passesCoverageThreshold(null, 0, false, false), true, "zero remains a report-only threshold while policy is undecided");
+});
+
+test("coverage runner emits zero-count records for unimported CLI source files", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const runner = fs.readFileSync(path.join(repoRoot, "cli/scripts/run_coverage.mjs"), "utf8");
+  assert.match(runner, /"--all"/, "the coverage collector must enumerate unimported source files");
+  assert.match(runner, /"--src", "src"/);
+  assert.match(runner, /"--include", "src\/\*\*\/\*\.\{ts,tsx,mts,cts\}"/);
+});
+
+test("CI coverage runner writes the lcov file consumed by the changed-line gate", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const workflow = fs.readFileSync(path.join(repoRoot, ".github/workflows/ci.yml"), "utf8");
+  const runner = /- name: T0 coverage \(unit tier\)\s+timeout-minutes: 15\s+run: node cli\/scripts\/run_coverage\.mjs --tier=unit --out (\S+)/.exec(workflow);
+  const consumer = /- name: Diff coverage report\s+run: node cli\/scripts\/diff_coverage\.mjs --lcov (\S+)/.exec(workflow);
+  assert.ok(runner, "CI must run the T0 coverage reporter");
+  assert.ok(consumer, "CI must run the changed-line coverage reporter");
+
+  const writtenPath = resolveCoverageOut(["node", "run_coverage.mjs", "--out", runner[1]], {}, path.join(repoRoot, "cli"));
+  const consumedPath = path.resolve(repoRoot, consumer[1]);
+  assert.equal(writtenPath, consumedPath, "T0 coverage must write the report that the changed-line gate reads");
 });
