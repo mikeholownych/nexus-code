@@ -725,9 +725,9 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `initialize` | command | exposed | SidecarClient sends this command. |
 | `prompt.submit` | command | exposed | SidecarClient sends this command. |
 | `receipt` | command | exposed | SidecarClient sends this command. |
-| `receipt.verify` | command | not-exposed | SidecarClient does not send this experimental protocol-only command; the high-level wrapper belongs to SDK-1(iii) after this protocol addition lands. |
+| `receipt.verify` | command | exposed | SidecarClient sends this experimental command through protocol dispatch; NexusClient.verifyReceiptChain requires experimental: true at connect(). |
 | `shutdown` | command | exposed | SidecarClient sends this command. |
-| `session.resume` | command | not-exposed | SidecarClient does not send this experimental command; client resume is not part of its current surface. |
+| `session.resume` | command | exposed | SidecarClient sends this experimental command through protocol dispatch; NexusClient.resumeSession requires experimental: true at connect(). |
 | `answer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
 | `checkpoint.choice` | command | not-exposed | SidecarClient does not send it. A `checkpoint.choice.request` cancels the turn. An embedder cannot answer (Q20, decided 2026-12-09). |
 | `model.select` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
