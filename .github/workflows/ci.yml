@@ -103,6 +103,8 @@ jobs:
           fi
           echo "changed-file base: $base"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
+      - name: SDK-first protocol schema and ledger parity
+        run: node cli/scripts/check_sdk_first.mjs --base "${NEXUS_CHANGED_BASE:-HEAD^}"
       - name: Reject new explicit TypeScript any
         run: node cli/scripts/check_no_new_any.mjs --base "$NEXUS_CHANGED_BASE"
       - name: Static gates (typecheck, clippy, changed-file rustfmt)
