@@ -44,27 +44,42 @@ async function waitForProcessExit(pid: number): Promise<boolean> {
   return false;
 }
 
+async function waitForWorkerPids(pidFile: string): Promise<number[]> {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    try {
+      return JSON.parse(fs.readFileSync(pidFile, "utf8")) as number[];
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") throw err;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  throw new Error("fallback worker should have started");
+}
+
 test("one-shot worker fallback is cancelled with its process group and reports unknown outcome", async () => {
   const workspace = tempDir();
   const bridge = bridgeWithHangingFallback(workspace);
   const controller = new AbortController();
   bridge.setTurnSignal(controller.signal);
   const started = Date.now();
-  const timer = setTimeout(() => controller.abort(), 100);
+  const execution = bridge.executeTool("read_file", { path: "missing.txt" });
   try {
-    const result = await bridge.executeTool("read_file", { path: "missing.txt" });
+    const pids = await waitForWorkerPids(path.join(workspace, "worker-pids.json"));
+    controller.abort();
+    const result = await execution;
     assert.equal(result.success, false);
     assert.equal(result.cancelled, true);
     assert.equal(result.outcomeUnknown, true);
     assert.match(result.error ?? "", /cancelled/);
     assert.ok(Date.now() - started < 3000, "fallback must return promptly after turn cancellation");
-    const pids = JSON.parse(fs.readFileSync(path.join(workspace, "worker-pids.json"), "utf8")) as number[];
     for (const pid of (process.platform === "win32" ? pids.slice(0, 1) : pids)) {
       assert.equal(await waitForProcessExit(pid), true, `fallback process ${pid} must not survive cancellation`);
     }
   } finally {
-    clearTimeout(timer);
-    bridge.shutdown();
+    controller.abort();
+    await execution;
+    await bridge.shutdown();
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
