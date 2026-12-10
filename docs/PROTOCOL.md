@@ -94,7 +94,7 @@ Experimental, and off by default. `sidecar.js --listen` binds a unix domain sock
 - `protocol`: the default version.
 - `protocol_min`, `protocol_max`: the range. A sidecar older than negotiation sends neither; it speaks exactly `protocol`.
 - `capabilities`: the stable features this sidecar supports (see Capabilities). Absent from an older sidecar.
-- `experimental`: experimental features this sidecar offers. Each is off until the client asks. No experimental feature exists today, so the list is empty.
+- `experimental`: experimental features this sidecar offers. Each is off until the client asks. The current experimental methods are `session.resume` and `receipt.verify`.
 
 A client that can work with the announced range may simply start sending commands. `initialize` is optional: a client that never sends it gets protocol 1 as first published.
 
