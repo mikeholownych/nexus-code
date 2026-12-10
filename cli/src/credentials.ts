@@ -386,6 +386,9 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
     throw new Error("The existing keychain credential reference is malformed; refusing to replace it.");
   }
   if (credential.type === "api") {
+    const providerEnvVar = providerDefinition(providerId)?.credentialEnv;
+    const providerHome = credentialStorageHome();
+    const previousFallback = providerEnvVar ? readConfigEnvSecret(providerEnvVar, providerHome) : undefined;
     const existingKeychainReference = isKeychainApiReference(existingRecord, providerId);
     const account = keychainAccountFor(credentialStorageHome(), providerId);
     const options = keychainOptions();
@@ -420,6 +423,23 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
         }
         throw writeError;
       }
+      if (providerEnvVar) {
+        try {
+          const removed = removeConfigEnvSecret(providerEnvVar, providerHome);
+          if (previousFallback !== undefined && !removed) {
+            throw new Error("The stale config.env credential could not be removed.");
+          }
+        } catch (cleanupError) {
+          try {
+            restoreKeychainSecret(account, previousSecret, options);
+            writeStore(previousStore);
+            if (previousFallback !== undefined) writeConfigEnvSecret(providerEnvVar, previousFallback, providerHome);
+          } catch (rollbackError) {
+            throw new AggregateError([cleanupError, rollbackError], "Credential migration failed and its prior keychain, store, or fallback state could not be restored.");
+          }
+          throw new Error("Could not remove the stale config.env credential; keychain migration was rolled back.", { cause: cleanupError });
+        }
+      }
       return;
     }
     if (existingKeychainReference) {
@@ -428,8 +448,7 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
     if (written.reason === "locked-or-error") {
       throw new Error(`Could not store credential in the available OS keychain: ${written.error ?? written.reason}.`);
     }
-    const envVar = providerDefinition(providerId)?.credentialEnv;
-    if (!envVar) {
+    if (!providerEnvVar) {
       if (providerId.startsWith(LOCAL_ENDPOINT_CREDENTIAL_PREFIX)) {
         store.providers[providerId] = credential;
         writeStore(store);
@@ -437,7 +456,7 @@ function saveCredentialUnlocked(providerId: string, credential: StoredCredential
       }
       throw new Error("The OS keychain is unavailable and this provider has no config.env fallback variable.");
     }
-    saveProviderApiFallback(store, providerId, envVar, credential);
+    saveProviderApiFallback(store, providerId, providerEnvVar, credential);
     return;
   }
   store.providers[providerId] = credential;
@@ -468,6 +487,11 @@ function removeCredentialUnlocked(providerId: string): boolean {
   if (isKeychainRef && previousSecret.status === "unavailable") {
     throw new Error("Could not remove keychain-backed credential because the OS keychain is unavailable.");
   }
+  const configHome = credentialStorageHome();
+  const previousFallback = providerEnvVar ? readConfigEnvSecret(providerEnvVar, configHome) : undefined;
+  if (providerEnvVar && previousFallback !== undefined && !removeConfigEnvSecret(providerEnvVar, configHome)) {
+    throw new Error("Could not remove the stale config.env credential before disconnecting the provider.");
+  }
   const keychainDelete = deleteKeychainSecret(account, options);
   if (isKeychainRef && (!keychainDelete.available || keychainDelete.error)) {
     throw new Error(
@@ -491,6 +515,7 @@ function removeCredentialUnlocked(providerId: string): boolean {
       try {
         if (keychainDelete.deleted) restoreKeychainSecret(account, previousSecret, options);
         writeStore(previousStore);
+        if (providerEnvVar && previousFallback !== undefined) writeConfigEnvSecret(providerEnvVar, previousFallback, configHome);
       } catch (rollbackError) {
         throw new AggregateError([writeError, rollbackError], "Credential removal failed and its previous keychain state could not be restored.");
       }

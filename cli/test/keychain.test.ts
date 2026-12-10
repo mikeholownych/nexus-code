@@ -329,6 +329,19 @@ describe("S-4 backend detection and opt-out", () => {
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-part#tail");
   });
 
+  test("round-trips quotes and literal backslash escapes through config.env unchanged", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    for (const secret of ['sk-"quoted"-tail', String.raw`sk-literal-\n-tail`, String.raw`sk-literal-\r-tail`]) {
+      writeConfigEnvSecret("OPENAI_API_KEY", secret, home);
+      assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), secret);
+    }
+    assert.throws(
+      () => writeConfigEnvSecret("OPENAI_API_KEY", "sk-'double-\"-backtick-`", home),
+      /cannot be represented safely/i,
+    );
+  });
+
   test("writes the complete fallback value across short filesystem writes", () => {
     const home = makeTempHome();
     CLEANUPS.push(home);
@@ -374,6 +387,34 @@ describe("S-4 backend detection and opt-out", () => {
     assert.equal(result.stored, false);
     assert.equal(result.reason, "locked-or-error");
     assert.equal(mac.calls.length, 0);
+  });
+
+  test("rejects a Linux secret-tool key at its input limit before invoking the helper", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const linux = createFakeLibsecret();
+    const options: KeychainEnvironment = {
+      platform: "linux", env: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus" }, home,
+      hasExecutable: () => true, runner: linux.runner,
+    };
+    const result = setKeychainSecret("account", "x".repeat(8192), options);
+    assert.equal(result.stored, false);
+    assert.equal(result.reason, "locked-or-error");
+    assert.equal(linux.calls.length, 0, "oversized input must never reach secret-tool");
+  });
+
+  test("accepts a Linux key below the secret-tool input limit without changing its bytes", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const linux = createFakeLibsecret();
+    const options: KeychainEnvironment = {
+      platform: "linux", env: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus" }, home,
+      hasExecutable: () => true, runner: linux.runner,
+    };
+    const secret = "x".repeat(8190);
+    const result = setKeychainSecret("account", secret, options);
+    assert.equal(result.stored, true);
+    assert.equal(linux.entries.get(`${DEFAULT_KEYCHAIN_SERVICE}\0account`), secret);
   });
 
   test("refuses config.env paths whose parent directory is a symlink", () => {
@@ -654,7 +695,9 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     });
 
     const apiKey = "sk-openai-keychain-only-secret";
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-stale-plaintext-copy", home);
     saveCredential("openai", { type: "api", key: apiKey, savedAt: "2026-12-10T00:00:00Z" });
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined, "keychain migration removes stale plaintext fallback");
 
     const credsFile = credentialsPath();
     const raw = fs.readFileSync(credsFile, "utf8");
@@ -675,9 +718,33 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     assert.equal(resolveCredential("openai", "OPENAI_API_KEY"), undefined);
     mac.clearFailure("get");
 
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-stale-plaintext-before-disconnect", home);
     assert.equal(removeCredential("openai"), true);
     assert.equal(mac.entries.size, 0, "removeCredential must remove keychain entry too");
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined, "disconnect removes a stale fallback too");
     assert.equal(resolveCredential("openai", "OPENAI_API_KEY"), undefined);
+  });
+
+  test("rolls back provider keychain migration when stale config.env cleanup fails", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    setCredentialAuthority({}, home);
+    const mac = createFakeMacKeyring();
+    setKeychainEnvironmentForTests({
+      platform: "darwin", env: {}, home, service: DEFAULT_KEYCHAIN_SERVICE,
+      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    });
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-existing-file-key", home);
+    setConfigEnvRemoveFailureForTests(() => { throw new Error("injected cleanup failure"); });
+
+    assert.throws(
+      () => saveCredential("openai", { type: "api", key: "sk-new-keychain-key", savedAt: "2026-12-10T00:00:00Z" }),
+      /migration was rolled back/i,
+    );
+
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-existing-file-key");
+    assert.deepEqual(JSON.parse(fs.readFileSync(credentialsPath(), "utf8")).providers, {});
+    assert.equal(mac.entries.size, 0);
   });
 
   test("falls back to ~/.config/nexus/config.env in resolveCredential and rolls back keychain on local endpoint setup failure", () => {

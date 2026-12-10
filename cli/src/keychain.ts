@@ -82,6 +82,7 @@ const MACOS_SECURITY_PATH = "/usr/bin/security";
 const LINUX_SECRET_TOOL_CANDIDATES = ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"];
 const MAX_MACOS_INTERACTIVE_COMMAND_BYTES = 1024;
 const COMMAND_TIMEOUT_MS = 5000;
+const MAX_LIBSECRET_STDIN_BYTES = 8190;
 const ENV_VAR_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 
 let testEnvironmentOverride: KeychainEnvironment | undefined;
@@ -274,6 +275,9 @@ export function setKeychainSecret(
   }
 
   const label = validateSingleLine(opts?.label ?? `Nexus Code (${cleanAccount})`, "Keychain label");
+  if (Buffer.byteLength(cleanSecret, "utf8") > MAX_LIBSECRET_STDIN_BYTES) {
+    return { stored: false, reason: "locked-or-error", error: "API key exceeds the safe Linux secret-tool input limit." };
+  }
   const result = resolved.runner({
     command: status.executable,
     args: ["store", "--label", label, "service", resolved.service, "account", cleanAccount],
@@ -520,9 +524,16 @@ export function writeConfigEnvSecret(
   const retained = removeDotenvAssignment(existing, key).content
     .split(/\r?\n/)
     .filter((line, index, lines) => line !== "" || index < lines.length - 1);
-  const nextLines = [...retained, `${key}=${JSON.stringify(secret)}`];
+  const nextLines = [...retained, `${key}=${serializeDotenvValue(secret)}`];
   writeCompleteConfigEnv(file, `${nextLines.join("\n")}\n`, home);
   return file;
+}
+
+function serializeDotenvValue(value: string): string {
+  if (!value.includes("'")) return `'${value}'`;
+  if (!value.includes("`")) return `\`${value}\``;
+  if (!value.includes('"') && !value.includes("\\")) return `"${value}"`;
+  throw new Error("API key contains characters that cannot be represented safely in config.env.");
 }
 
 export function removeConfigEnvSecret(
