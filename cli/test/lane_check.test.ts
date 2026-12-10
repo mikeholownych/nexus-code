@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { classify, compileLanes, globToRegExp, laneOf, runCli, STATUS_CONTEXT } from "../../scripts/lane_check.mjs";
+import { classify, compileLanes, globToRegExp, labelChanges, laneOf, managedLabels, runCli, STATUS_CONTEXT } from "../../scripts/lane_check.mjs";
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const lanesFile = new URL("../../.github/contribution-lanes.json", import.meta.url);
@@ -80,11 +80,12 @@ test("a path in no lane fails for a contributor", () => {
   assert.deepEqual(r.violations, [{ path: "notes.txt", reason: "path is in no contribution lane" }]);
 });
 
-test("DCO: unsigned contributor commits fail; merge commits are skipped", () => {
-  const merge = { sha: "m1", message: "Merge branch", parents: [{}, {}] };
-  const r = run(["docs/USER_MANUAL.md"], "example-contributor", [signed("a1"), unsigned("b2"), merge]);
+test("DCO: every unsigned contributor commit fails, merge commits included", () => {
+  const unsignedMerge = { sha: "m1", message: "Merge branch", parents: [{}, {}] };
+  const signedMerge = { sha: "m2", message: "Merge branch\n\nSigned-off-by: Example Person <person@example.test>", parents: [{}, {}] };
+  const r = run(["docs/USER_MANUAL.md"], "example-contributor", [signed("a1"), unsigned("b2"), unsignedMerge, signedMerge]);
   assert.equal(r.ok, false);
-  assert.deepEqual(r.dcoMissing, ["b2"]);
+  assert.deepEqual(r.dcoMissing, ["b2", "m1"]);
   assert.equal(run(["docs/x.md"], "example-contributor", [{ sha: "c3", message: "x\n\nSigned-off-by: no email", parents: [{}] }]).dcoMissing.length, 1);
 });
 
@@ -98,37 +99,71 @@ test("the maintainer and Dependabot are exempt from ownership and DCO, but still
   assert.equal(run([".github/workflows/ci.yml"], "mikeholownych-imitation").ok, false);
 });
 
-function fakeGitHub(files: Array<{ filename: string }>, author: string) {
-  const calls: Array<{ method: string; path: string; body?: unknown }> = [];
-  const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } });
+type Call = { method: string; path: string; body?: unknown };
+
+function fakeGitHub(opts: { files: Array<{ filename: string }>; author: string; commits?: Array<{ sha: string; commit: { message: string }; parents: unknown[] }>; labels?: string[]; changedFiles?: number; commitCount?: number; headAfter?: string }) {
+  const head = "f".repeat(40);
+  const commits = opts.commits ?? [{ sha: head, commit: { message: "x" }, parents: [{}] }];
+  const calls: Call[] = [];
+  let prReads = 0;
+  const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
   const fetchImpl = async (url: string, init: { method?: string; body?: string } = {}) => {
     const u = new URL(url);
     const method = init.method ?? "GET";
     calls.push({ method, path: u.pathname + u.search, body: init.body ? JSON.parse(init.body) : undefined });
-    if (u.pathname.endsWith("/pulls/7")) return json({ user: { login: author }, head: { sha: "f".repeat(40) } });
     const page = Number(u.searchParams.get("page"));
-    if (u.pathname.endsWith("/pulls/7/files")) return json(files.slice((page - 1) * 100, page * 100));
-    if (u.pathname.endsWith("/pulls/7/commits")) return json(page === 1 ? [{ sha: "a1", commit: { message: "x" }, parents: [{}] }] : []);
+    if (u.pathname.endsWith("/pulls/7")) {
+      prReads++;
+      const sha = prReads > 1 && opts.headAfter ? opts.headAfter : head;
+      return json({ user: { login: opts.author }, head: { sha }, changed_files: opts.changedFiles ?? opts.files.length, commits: opts.commitCount ?? commits.length });
+    }
+    if (u.pathname.endsWith("/pulls/7/files")) return json(opts.files.slice((page - 1) * 100, page * 100));
+    if (u.pathname.endsWith("/pulls/7/commits")) return json(commits.slice((page - 1) * 100, page * 100));
+    if (u.pathname.endsWith("/issues/7/labels") && method === "GET") return json(page === 1 ? (opts.labels ?? []).map((name) => ({ name })) : []);
+    if (method === "DELETE") return new Response(null, { status: 200 });
     return json({});
   };
-  return { calls, fetchImpl };
+  return { calls, fetchImpl, head };
 }
 
-test("runCli pages through files, sets the ownership status on the head, then labels", async () => {
+const quiet = { log: () => {}, error: () => {} };
+
+test("runCli pages through files, sets the ownership status on the head, then reconciles labels", async () => {
   const files = Array.from({ length: 150 }, (_, i) => ({ filename: `docs/page-${i}.md` }));
   files.push({ filename: ".github/workflows/ci.yml" });
-  const gh = fakeGitHub(files, "example-contributor");
+  const gh = fakeGitHub({ files, author: "example-contributor", labels: ["lane:security-boundary", "needs-proposal", "bug"] });
   const errors: string[] = [];
   const code = await runCli(["--repo", "example/repo", "--pr", "7", "--apply-labels", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, log: () => {}, error: (m: string) => errors.push(m) });
   assert.equal(code, 1);
   assert.ok(gh.calls.some((c) => c.path.includes("/files") && c.path.includes("page=2")), "second page of files fetched");
-  const posts = gh.calls.filter((c) => c.method === "POST");
-  assert.equal(posts[0].path, `/repos/example/repo/statuses/${"f".repeat(40)}`);
-  assert.deepEqual({ state: (posts[0].body as { state: string }).state, context: (posts[0].body as { context: string }).context }, { state: "failure", context: STATUS_CONTEXT });
-  assert.equal(posts[1].path, "/repos/example/repo/issues/7/labels");
-  assert.deepEqual(posts[1].body, { labels: ["lane:docs"] });
+  const writes = gh.calls.filter((c) => c.method !== "GET");
+  assert.equal(writes[0].path, `/repos/example/repo/statuses/${gh.head}`);
+  assert.deepEqual({ state: (writes[0].body as { state: string }).state, context: (writes[0].body as { context: string }).context }, { state: "failure", context: STATUS_CONTEXT });
+  assert.deepEqual(writes.filter((c) => c.method === "DELETE").map((c) => decodeURIComponent(c.path.split("/").at(-1)!)), ["lane:security-boundary", "needs-proposal"]);
+  assert.deepEqual(writes.filter((c) => c.method === "POST" && c.path.endsWith("/labels")).map((c) => c.body), [{ labels: ["lane:docs"] }]);
   assert.ok(errors.some((e) => e.includes(".github/workflows/ci.yml")));
-  assert.ok(errors.some((e) => e.includes("a1") && e.includes("Signed-off-by")));
+  assert.ok(errors.some((e) => e.includes("Signed-off-by")));
+});
+
+test("labelChanges touches only managed labels, including when none are wanted", () => {
+  const managed = managedLabels(compiled);
+  assert.deepEqual(labelChanges(["lane:code", "bug", "needs-proposal"], [], managed), { add: [], remove: ["lane:code", "needs-proposal"] });
+  assert.deepEqual(labelChanges(["bug"], ["lane:docs"], managed), { add: ["lane:docs"], remove: [] });
+});
+
+test("runCli fails closed and reports an error status when GitHub truncates the file or commit list", async () => {
+  for (const extra of [{ changedFiles: 3001 }, { commitCount: 251 }]) {
+    const gh = fakeGitHub({ files: [{ filename: "docs/a.md" }], author: "example-contributor", ...extra });
+    await assert.rejects(runCli(["--repo", "example/repo", "--pr", "7", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, ...quiet }), /incomplete PR data/);
+    const status = gh.calls.find((c) => c.path.includes("/statuses/"));
+    assert.equal((status?.body as { state: string }).state, "error");
+  }
+});
+
+test("runCli posts no status when the head moves while it reads the PR", async () => {
+  const gh = fakeGitHub({ files: [{ filename: "docs/a.md" }], author: "example-contributor", headAfter: "e".repeat(40) });
+  await assert.rejects(runCli(["--repo", "example/repo", "--pr", "7", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, ...quiet }), /head changed/);
+  assert.equal(gh.calls.filter((c) => c.path.includes("/statuses/")).length, 0);
 });
 
 test("runCli rejects missing arguments and a missing token", async () => {

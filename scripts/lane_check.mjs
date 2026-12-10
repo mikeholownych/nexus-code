@@ -65,6 +65,18 @@ export function compileLanes(config) {
   };
 }
 
+/** Labels this checker owns: every lane label plus needs-proposal. Other labels are never touched. */
+export function managedLabels(compiled) {
+  return new Set([...compiled.lanes.map((lane) => lane.label).filter(Boolean), "needs-proposal"]);
+}
+
+/** The labels to add and remove so the PR carries exactly `wanted` among the managed labels. */
+export function labelChanges(current, wanted, managed) {
+  const have = new Set(current.filter((name) => managed.has(name)));
+  const want = new Set(wanted);
+  return { add: [...want].filter((name) => !have.has(name)).sort(), remove: [...have].filter((name) => !want.has(name)).sort() };
+}
+
 /** The lane a path belongs to: "maintainer-owned", a lane id, or "unclassified". First match wins. */
 export function laneOf(filePath, compiled) {
   const p = normalize(filePath);
@@ -101,7 +113,7 @@ export function classify({ files, commits, author, compiled }) {
   if (needsProposal) labels.add("needs-proposal");
   const dcoMissing = exempt
     ? []
-    : commits.filter((c) => (c.parents?.length ?? 1) < 2 && !SIGNED_OFF.test(c.message ?? "")).map((c) => c.sha);
+    : commits.filter((c) => !SIGNED_OFF.test(c.message ?? "")).map((c) => c.sha);
   return {
     author,
     exempt,
@@ -120,7 +132,8 @@ async function api(token, url, init = {}, fetchImpl = fetch) {
     headers: { accept: "application/vnd.github+json", authorization: `Bearer ${token}`, "x-github-api-version": "2022-11-28", ...init.headers },
   });
   if (!response.ok) throw new Error(`${init.method ?? "GET"} ${new URL(url).pathname} failed with HTTP ${response.status}`);
-  return response.status === 204 ? null : response.json();
+  const text = await response.text();
+  return text ? JSON.parse(text) : null;
 }
 
 async function paged(token, url, fetchImpl) {
@@ -148,7 +161,11 @@ function parseArgs(argv) {
   return args;
 }
 
-/** Runs the check against the GitHub API. Returns the exit code: 0 ok, 1 violations. Throws when it cannot run. */
+/**
+ * Runs the check against the GitHub API. Returns the exit code: 0 ok, 1 violations. Throws when it cannot run.
+ * It never reports success for data it could not fully read or that no longer matches the PR head: GitHub caps the
+ * commit list at 250 and the file list at 3000, and a push between requests changes what the PR number returns.
+ */
 export async function runCli(argv, { token, fetchImpl = fetch, log = console.log, error = console.error } = {}) {
   const args = parseArgs(argv);
   if (!token) throw new Error("GITHUB_TOKEN is required");
@@ -156,22 +173,44 @@ export async function runCli(argv, { token, fetchImpl = fetch, log = console.log
   const compiled = compileLanes(JSON.parse(readFileSync(args.lanes, "utf8")));
   const base = `https://api.github.com/repos/${args.repo}`;
   const pr = await call(`${base}/pulls/${args.pr}`);
-  const files = await paged(token, `${base}/pulls/${args.pr}/files`, fetchImpl);
-  const commits = (await paged(token, `${base}/pulls/${args.pr}/commits`, fetchImpl)).map((c) => ({ sha: c.sha, message: c.commit?.message, parents: c.parents }));
-  const result = classify({ files, commits, author: pr.user?.login, compiled });
-  log(JSON.stringify(result, null, 2));
-  if (args.reportStatus) {
-    const description = result.ok
-      ? `Lanes: ${result.lanes.join(", ") || "none"}`
-      : `${result.violations.length} path(s) outside the author's lanes; ${result.dcoMissing.length} commit(s) without sign-off`;
-    await call(`${base}/statuses/${pr.head.sha}`, {
+  const headSha = pr.head?.sha;
+  const postStatus = (state, description) =>
+    call(`${base}/statuses/${headSha}`, {
       method: "POST",
-      body: JSON.stringify({ state: result.ok ? "success" : "failure", context: STATUS_CONTEXT, description: description.slice(0, 140) }),
+      body: JSON.stringify({ state, context: STATUS_CONTEXT, description: description.slice(0, 140) }),
       headers: { "content-type": "application/json" },
     });
+  let result;
+  try {
+    const files = await paged(token, `${base}/pulls/${args.pr}/files`, fetchImpl);
+    const rawCommits = await paged(token, `${base}/pulls/${args.pr}/commits`, fetchImpl);
+    if (files.length !== pr.changed_files || rawCommits.length !== pr.commits) {
+      throw new Error(`incomplete PR data: ${files.length}/${pr.changed_files} files, ${rawCommits.length}/${pr.commits} commits (GitHub lists at most 3000 files and 250 commits)`);
+    }
+    const current = await call(`${base}/pulls/${args.pr}`);
+    if (current.head?.sha !== headSha || rawCommits.at(-1)?.sha !== headSha) {
+      throw new Error("the PR head changed while it was being read; the run for the new head reports its status");
+    }
+    const commits = rawCommits.map((c) => ({ sha: c.sha, message: c.commit?.message, parents: c.parents }));
+    result = classify({ files, commits, author: pr.user?.login, compiled });
+  } catch (cause) {
+    if (args.reportStatus && headSha && !/head changed/.test(cause.message)) await postStatus("error", `Lane check could not run: ${cause.message}`);
+    throw cause;
   }
-  if (args.applyLabels && result.labels.length) {
-    await call(`${base}/issues/${args.pr}/labels`, { method: "POST", body: JSON.stringify({ labels: result.labels }), headers: { "content-type": "application/json" } });
+  log(JSON.stringify(result, null, 2));
+  if (args.reportStatus) {
+    await postStatus(
+      result.ok ? "success" : "failure",
+      result.ok
+        ? `Lanes: ${result.lanes.join(", ") || "none"}`
+        : `${result.violations.length} path(s) outside the author's lanes; ${result.dcoMissing.length} commit(s) without sign-off`,
+    );
+  }
+  if (args.applyLabels) {
+    const currentLabels = (await paged(token, `${base}/issues/${args.pr}/labels`, fetchImpl)).map((label) => label.name);
+    const { add, remove } = labelChanges(currentLabels, result.labels, managedLabels(compiled));
+    for (const name of remove) await call(`${base}/issues/${args.pr}/labels/${encodeURIComponent(name)}`, { method: "DELETE" });
+    if (add.length) await call(`${base}/issues/${args.pr}/labels`, { method: "POST", body: JSON.stringify({ labels: add }), headers: { "content-type": "application/json" } });
   }
   for (const v of result.violations) error(`::error file=${v.path}::${v.reason}; see CONTRIBUTING.md, "Choose the contribution lane"`);
   for (const sha of result.dcoMissing) error(`::error::commit ${sha.slice(0, 12)} has no Signed-off-by line; sign off with git commit -s (CONTRIBUTING.md, "Licensing and sign-off")`);

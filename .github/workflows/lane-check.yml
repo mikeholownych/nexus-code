@@ -13,7 +13,8 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
   pull_request_target:
-    types: [opened, synchronize, reopened]
+    # edited covers a retarget: the diff against the new base must be classified again.
+    types: [opened, synchronize, reopened, edited]
 
 permissions: {}
 
