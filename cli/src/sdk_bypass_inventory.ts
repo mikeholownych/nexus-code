@@ -209,12 +209,21 @@ function hasWorkflowNodePreload(source: string): boolean {
     if (explicitBlockKey && decodeYamlScalar(explicitBlockKey[1]) === "NODE_OPTIONS") pendingExplicitOptionsKey = true;
     const explicitFlowKey = lines[i].match(/[,{]\s*\?\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:\s*([^,}]+)/);
     if (explicitFlowKey && decodeYamlScalar(explicitFlowKey[1]) === "NODE_OPTIONS" && nodeOptionsValueHasLoader(explicitFlowKey[2])) return true;
-    const decoratedOptionsKey = lines[i].match(/(?:^|[,{]|-\s+)(?:(?:&[A-Za-z0-9_-]+|!![^\s]+|!<[^>]+>|![^\s]+)\s+)+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:/);
-    if (decoratedOptionsKey && decodeYamlScalar(decoratedOptionsKey[1]) === "NODE_OPTIONS") return true;
-    const taggedKey = lines[i].match(/(?:^|[,{])\s*(?:!![^\s]+|!<[^>]+>|![^\s]+)\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:/);
-    if (taggedKey && decodeYamlScalar(taggedKey[1]) === "NODE_OPTIONS") return true;
-    const anchoredKey = lines[i].match(/(?:^|[,{])\s*&[A-Za-z0-9_-]+\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:/);
-    if (anchoredKey && decodeYamlScalar(anchoredKey[1]) === "NODE_OPTIONS") return true;
+    const decoratedOptionsKey = lines[i].match(/(?:^\s*|[,{]|-\s+)\s*(?:(?:&[A-Za-z0-9_-]+|!![^\s]+|!<[^>]+>|![^\s]+)\s+)+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:\s*(.*)$/);
+    if (decoratedOptionsKey && decodeYamlScalar(decoratedOptionsKey[1]) === "NODE_OPTIONS") {
+      let value = decoratedOptionsKey[2];
+      if (/^\*[A-Za-z0-9_-]+$/.test(value.trim())) return true;
+      if (/^[|>]/.test(value)) {
+        const block: string[] = [];
+        for (let j = i + 1; j < lines.length; j++) {
+          if (lines[j].trim() && indentation(lines[j]) <= indentation(lines[i])) break;
+          if (lines[j].trim()) block.push(lines[j].trim());
+          i = j;
+        }
+        value = block.join(" ");
+      }
+      if (nodeOptionsValueHasLoader(value)) return true;
+    }
     if (/(?:^|[,{])\s*\*[A-Za-z0-9_-]+\s*:/.test(lines[i])) return true;
     const flowPairs = lines[i].matchAll(/[,{]\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:\s*([^,}]+)/g);
     for (const flowPair of flowPairs) {

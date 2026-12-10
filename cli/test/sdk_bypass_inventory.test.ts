@@ -147,6 +147,12 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, benignExplicitFlowWorkflow), `jobs: { build: { steps: [{ ? name : "step label", uses: actions/checkout@v4 }] } }\n`);
   const benignMultilinePreloadWorkflow = ".github/workflows/benign-multiline-node-options.yml";
   fs.writeFileSync(path.join(root, benignMultilinePreloadWorkflow), `env: {\n  NODE_OPTIONS: --max-old-space-size=4096\n}\njobs:\n  build:\n    steps:\n      - run: echo setup\n`);
+  const benignTaggedNodeOptionsWorkflow = ".github/workflows/benign-tagged-node-options.yml";
+  fs.writeFileSync(path.join(root, benignTaggedNodeOptionsWorkflow), `env: { !!str NODE_OPTIONS: --max-old-space-size=4096 }\njobs:\n  build:\n    steps:\n      - run: echo setup\n`);
+  const benignAnchoredNodeOptionsWorkflow = ".github/workflows/benign-anchored-node-options.yml";
+  fs.writeFileSync(path.join(root, benignAnchoredNodeOptionsWorkflow), `env:\n  &options NODE_OPTIONS: --max-old-space-size=4096\njobs:\n  build:\n    steps:\n      - run: echo setup\n`);
+  const benignCombinedNodeOptionsWorkflow = ".github/workflows/benign-combined-node-options.yml";
+  fs.writeFileSync(path.join(root, benignCombinedNodeOptionsWorkflow), `env: { &options !!str NODE_OPTIONS: --max-old-space-size=4096 }\njobs:\n  build:\n    steps:\n      - run: echo setup\n`);
   const splitFlowWorkflow = ".github/workflows/split-flow-run.yml";
   fs.writeFileSync(path.join(root, splitFlowWorkflow), `jobs: { build: { steps: [{ run\n: "node cli/bin/nexus.js verify --json" }] } }\n`);
   const explicitSplitFlowWorkflow = ".github/workflows/explicit-split-flow-run.yml";
