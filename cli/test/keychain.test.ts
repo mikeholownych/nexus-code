@@ -669,6 +669,22 @@ describe("S-4 API key store with config.env fallback", () => {
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined);
   });
 
+  test("does not report deletion success when secret-tool returns no error but the key remains", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const linux = createFakeLibsecret();
+    const env: KeychainEnvironment = {
+      platform: "linux", env: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus" }, home,
+      service: DEFAULT_KEYCHAIN_SERVICE, hasExecutable: () => true, runner: linux.runner,
+    };
+    storeApiKey("OPENAI_API_KEY", "sk-keychain-still-present", env);
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-fallback", home);
+    linux.setFailure("delete", { status: 1, stdout: "", stderr: "" });
+
+    assert.throws(() => deleteApiKey("OPENAI_API_KEY", env), /confirm.*keychain|keychain.*confirm/i);
+    assert.deepEqual([...linux.entries.values()], ["sk-keychain-still-present"]);
+  });
+
   test("reports config.env cleanup failures instead of returning a misleading result", () => {
     const fileHome = makeTempHome();
     CLEANUPS.push(fileHome);

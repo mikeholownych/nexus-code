@@ -647,6 +647,13 @@ export function deleteApiKey(
     configEnvReadError = error;
   }
   const keychainResult = deleteKeychainSecret(account, resolved);
+  let keychainConfirmationError: Error | undefined;
+  if (keychainResult.available && !keychainResult.deleted && !keychainResult.error) {
+    const confirmation = getKeychainSecret(account, resolved);
+    if (confirmation.status !== "not_found") {
+      keychainConfirmationError = new Error("OS keychain deletion could not be confirmed.");
+    }
+  }
   let removedFromConfigEnv = false;
   let configEnvError: unknown;
   try {
@@ -656,6 +663,7 @@ export function deleteApiKey(
   }
   const failures: Error[] = [];
   if (keychainResult.error) failures.push(new Error(`OS keychain deletion failed: ${keychainResult.error}`));
+  if (keychainConfirmationError) failures.push(keychainConfirmationError);
   if (!keychainResult.available && !configEnvHasSecret) {
     failures.push(new Error("OS keychain is unavailable; deletion cannot be confirmed."));
   }
