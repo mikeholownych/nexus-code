@@ -22,6 +22,11 @@ import { currentEntry, openRepo } from "./repo.js";
 export const RECEIPT_MAC_VERSION = "nexus-worktree-receipt-v1";
 const RECEIPT_KEY_BYTES = 32;
 
+function errorCode(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
+  return typeof error.code === "string" ? error.code : undefined;
+}
+
 /** Length-prefixed fields, so a value cannot absorb the separator. `mac` is not an input. */
 export function receiptSigningInput(record: Omit<VerificationRecord, "mac">): Buffer {
   const fields = [record.branch, record.head, record.tree, record.verifier, record.recordedAt];
@@ -51,8 +56,8 @@ export function ensureReceiptKey(home: string): Buffer {
   const hex = randomBytes(RECEIPT_KEY_BYTES).toString("hex");
   try {
     writeExclusiveVerified(root, file, `${hex}\n`);
-  } catch (err: any) {
-    if (err?.code !== "EEXIST") throw err;
+  } catch (err: unknown) {
+    if (errorCode(err) !== "EEXIST") throw err;
   }
   const created = readReceiptKey(root);
   if (!created) throw new Error("receipt key could not be read after it was created");
@@ -66,8 +71,8 @@ export function readReceiptKey(home: string): Buffer | undefined {
   let fd: number;
   try {
     fd = openVerified(root, file, "file");
-  } catch (err: any) {
-    if (err?.code === "ENOENT") return undefined;
+  } catch (err: unknown) {
+    if (errorCode(err) === "ENOENT") return undefined;
     throw err;
   }
   try {
