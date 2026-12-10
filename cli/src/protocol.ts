@@ -56,7 +56,7 @@ export const SIDECAR_CAPABILITIES = [
 ] as const;
 
 /**
- * Experimental features this sidecar offers (none today). A new method sits here, refused with
+ * Experimental features this sidecar offers. A new method sits here, refused with
  * `EXPERIMENTAL_DISABLED` unless the client sent `initialize` with `experimental: true`, until a conformance suite
  * has run against two real clients (docs/v1.3.0/PLAN.md, principle 8); then its name moves to SIDECAR_CAPABILITIES.
  */
