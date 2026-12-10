@@ -115,9 +115,10 @@ function fakeGitHub(opts: { files: Array<{ filename: string }>; author: string; 
     if (u.pathname.endsWith("/pulls/7")) {
       prReads++;
       const sha = prReads > 1 && opts.headAfter ? opts.headAfter : head;
-      return json({ user: { login: opts.author }, head: { sha }, changed_files: opts.changedFiles ?? opts.files.length, commits: opts.commitCount ?? commits.length });
+      return json({ user: { login: opts.author }, head: { sha }, base: { sha: "b".repeat(40) }, changed_files: opts.changedFiles ?? opts.files.length, commits: opts.commitCount ?? commits.length });
     }
-    if (u.pathname.endsWith("/pulls/7/files")) return json(opts.files.slice((page - 1) * 100, page * 100));
+    if (u.pathname.includes("/compare/")) return json({ files: opts.files });
+    if (u.pathname.endsWith("/pulls/7/files")) return json([{ filename: "docs/branch-moved.md" }]);
     if (u.pathname.endsWith("/pulls/7/commits")) return json(commits.slice((page - 1) * 100, page * 100));
     if (u.pathname.endsWith("/issues/7/labels") && method === "GET") return json(page === 1 ? (opts.labels ?? []).map((name) => ({ name })) : []);
     if (method === "DELETE") return new Response(null, { status: 200 });
@@ -128,14 +129,15 @@ function fakeGitHub(opts: { files: Array<{ filename: string }>; author: string; 
 
 const quiet = { log: () => {}, error: () => {} };
 
-test("runCli pages through files, sets the ownership status on the head, then reconciles labels", async () => {
+test("runCli reads files at the head SHA, sets the ownership status on the head, then reconciles labels", async () => {
   const files = Array.from({ length: 150 }, (_, i) => ({ filename: `docs/page-${i}.md` }));
   files.push({ filename: ".github/workflows/ci.yml" });
   const gh = fakeGitHub({ files, author: "example-contributor", labels: ["lane:security-boundary", "needs-proposal", "bug"] });
   const errors: string[] = [];
   const code = await runCli(["--repo", "example/repo", "--pr", "7", "--apply-labels", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, log: () => {}, error: (m: string) => errors.push(m) });
   assert.equal(code, 1);
-  assert.ok(gh.calls.some((c) => c.path.includes("/files") && c.path.includes("page=2")), "second page of files fetched");
+  assert.ok(gh.calls.some((c) => c.path === `/repos/example/repo/compare/${"b".repeat(40)}...${gh.head}?per_page=1`), "files read from a comparison pinned to the head SHA");
+  assert.ok(!gh.calls.some((c) => c.path.includes("/pulls/7/files")), "the PR file list, which follows the branch, is not used");
   const writes = gh.calls.filter((c) => c.method !== "GET");
   assert.equal(writes[0].path, `/repos/example/repo/statuses/${gh.head}`);
   assert.deepEqual({ state: (writes[0].body as { state: string }).state, context: (writes[0].body as { context: string }).context }, { state: "failure", context: STATUS_CONTEXT });
@@ -152,12 +154,23 @@ test("labelChanges touches only managed labels, including when none are wanted",
 });
 
 test("runCli fails closed and reports an error status when GitHub truncates the file or commit list", async () => {
-  for (const extra of [{ changedFiles: 3001 }, { commitCount: 251 }]) {
+  for (const extra of [{ changedFiles: 301 }, { changedFiles: 2 }, { commitCount: 251 }]) {
     const gh = fakeGitHub({ files: [{ filename: "docs/a.md" }], author: "example-contributor", ...extra });
     await assert.rejects(runCli(["--repo", "example/repo", "--pr", "7", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, ...quiet }), /incomplete PR data/);
     const status = gh.calls.find((c) => c.path.includes("/statuses/"));
     assert.equal((status?.body as { state: string }).state, "error");
   }
+});
+
+test("runCli classifies the head's own files after a force-push away and back (H1 -> H2 -> H1)", async () => {
+  // H1 touches a protected path. While the run reads, the branch briefly points at a docs-only H2, so the PR file
+  // list (which follows the branch) would return H2's files, then the branch returns to H1. The comparison pinned to
+  // H1 must decide.
+  const gh = fakeGitHub({ files: [{ filename: ".github/workflows/ci.yml" }], author: "example-contributor", commits: [{ sha: "f".repeat(40), commit: { message: "x\n\nSigned-off-by: Example Person <person@example.test>" }, parents: [{}] }] });
+  const code = await runCli(["--repo", "example/repo", "--pr", "7", "--report-status"], { token: "t", fetchImpl: gh.fetchImpl, ...quiet });
+  assert.equal(code, 1);
+  const status = gh.calls.find((c) => c.path.includes("/statuses/"));
+  assert.equal((status?.body as { state: string }).state, "failure");
 });
 
 test("runCli posts no status when the head moves while it reads the PR", async () => {

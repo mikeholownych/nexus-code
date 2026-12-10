@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "node:path";
 
 export const STATUS_CONTEXT = "lane-check / ownership";
+export const MAX_COMPARE_FILES = 300;
 const DEFAULT_LANES = fileURLToPath(new URL("../.github/contribution-lanes.json", import.meta.url));
 
 /** Converts a lane-file glob to an anchored RegExp: `**` spans segments, `*` and `?` stay within one, `{a,b}` alternates. */
@@ -164,7 +165,7 @@ function parseArgs(argv) {
 /**
  * Runs the check against the GitHub API. Returns the exit code: 0 ok, 1 violations. Throws when it cannot run.
  * It never reports success for data it could not fully read or that no longer matches the PR head: GitHub caps the
- * commit list at 250 and the file list at 3000, and a push between requests changes what the PR number returns.
+ * commit list at 250 and a comparison's file list at 300, and a push between requests changes what the PR number returns.
  */
 export async function runCli(argv, { token, fetchImpl = fetch, log = console.log, error = console.error } = {}) {
   const args = parseArgs(argv);
@@ -182,10 +183,15 @@ export async function runCli(argv, { token, fetchImpl = fetch, log = console.log
     });
   let result;
   try {
-    const files = await paged(token, `${base}/pulls/${args.pr}/files`, fetchImpl);
+    // Files come from a comparison pinned to the head SHA, not from the PR, whose file list follows the branch:
+    // a force-push away and back during the reads could otherwise pair one head's files with another's SHA.
+    // The comparison lists at most 300 files, so a larger PR fails closed.
+    if (!(pr.changed_files <= MAX_COMPARE_FILES)) throw new Error(`incomplete PR data: ${pr.changed_files} changed files exceeds the ${MAX_COMPARE_FILES} the check can read; split the PR`);
+    const comparison = await call(`${base}/compare/${pr.base?.sha}...${headSha}?per_page=1`);
+    const files = Array.isArray(comparison?.files) ? comparison.files : [];
     const rawCommits = await paged(token, `${base}/pulls/${args.pr}/commits`, fetchImpl);
     if (files.length !== pr.changed_files || rawCommits.length !== pr.commits) {
-      throw new Error(`incomplete PR data: ${files.length}/${pr.changed_files} files, ${rawCommits.length}/${pr.commits} commits (GitHub lists at most 3000 files and 250 commits)`);
+      throw new Error(`incomplete PR data: ${files.length}/${pr.changed_files} files, ${rawCommits.length}/${pr.commits} commits (GitHub lists at most 250 commits)`);
     }
     const current = await call(`${base}/pulls/${args.pr}`);
     if (current.head?.sha !== headSha || rawCommits.at(-1)?.sha !== headSha) {
