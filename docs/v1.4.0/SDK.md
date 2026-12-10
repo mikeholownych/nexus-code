@@ -725,6 +725,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `initialize` | command | exposed | SidecarClient sends this command. |
 | `prompt.submit` | command | exposed | SidecarClient sends this command. |
 | `receipt` | command | exposed | SidecarClient sends this command. |
+| `receipt.verify` | command | not-exposed | SidecarClient does not send this experimental protocol-only command; the high-level wrapper belongs to SDK-1(iii) after this protocol addition lands. |
 | `shutdown` | command | exposed | SidecarClient sends this command. |
 | `session.resume` | command | not-exposed | SidecarClient does not send this experimental command; client resume is not part of its current surface. |
 | `answer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
@@ -753,6 +754,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `provider.auth` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `provider.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `receipt` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `receipt.verify.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this protocol-only verification result. |
 | `session.resumed` | event | observable | SidecarClient emits every parsed schema event on `event`, including this acknowledgement. |
 | `session.state` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `slash.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
