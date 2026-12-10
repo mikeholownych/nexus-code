@@ -156,7 +156,17 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
     assert.ok(!pty.includes(KEY), "the key appeared on screen");
     assert.ok(!read(eventsLog).includes(KEY), "the key appeared in sidecar events");
     const stored = path.join(home, ".config/nexus/credentials.json");
-    assert.equal(fs.statSync(stored).mode & 0o777, 0o600);
+    const configEnv = path.join(home, ".config/nexus/config.env");
+    if (fs.existsSync(stored)) {
+      assert.equal(fs.statSync(stored).mode & 0o777, 0o600);
+      const store = fs.readFileSync(stored, "utf8");
+      assert.ok(!store.includes(KEY), "the API key was written to the credential index");
+      assert.match(store, /\"storage\":\"keychain\"/, "credential index does not point to the OS keychain");
+    } else {
+      assert.ok(fs.existsSync(configEnv), "neither keychain reference nor config.env fallback was saved");
+      assert.equal(fs.statSync(configEnv).mode & 0o777, 0o600);
+      assert.ok(fs.readFileSync(configEnv, "utf8").includes(KEY), "config.env fallback does not contain the working provider key");
+    }
 
     proc.stdin!.write("\x03");
     const code = await Promise.race([exited, new Promise<"timeout">((r) => setTimeout(() => r("timeout"), 20_000).unref())]);
