@@ -99,6 +99,8 @@ jobs:
           fi
           echo "changed-file base: ${base:-<none>}"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
+      - name: Reject new explicit TypeScript any
+        run: node cli/scripts/check_no_new_any.mjs --base "${NEXUS_CHANGED_BASE:-HEAD}"
       - name: Static gates (typecheck, clippy, changed-file rustfmt)
         run: NEXUS_FMT_BASE="$NEXUS_CHANGED_BASE" make lint
       - run: cargo test --locked --manifest-path core/Cargo.toml
@@ -368,7 +370,7 @@ jobs:
       - run: cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core
       - name: T0 coverage (unit tier)
         timeout-minutes: 15
-        run: node cli/scripts/run_coverage.mjs --tier=unit --out cli/coverage/unit-lcov.info
+        run: node cli/scripts/run_coverage.mjs --tier=unit --out coverage/unit-lcov.info
       - name: Resolve the base of the changed-file gates
         # A pull-request run checks out GitHub's merge commit, whose first parent is the base it was merged onto.
         # The event's base SHA can be older than that parent, and then `base...HEAD` also lists files that changed

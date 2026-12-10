@@ -111,6 +111,7 @@ test("the CI shard legs and the gates job together run what `npm --prefix cli te
     "- run: node scripts/check_requirements.mjs --enforce",
     "- run: node scripts/check_invariants.mjs",
     'node scripts/check_deprecated_lock.mjs "$lockfile"',
+    'node cli/scripts/check_no_new_any.mjs --base "${NEXUS_CHANGED_BASE:-HEAD}"',
     "make lint",
     "- run: cargo test --locked --manifest-path core/Cargo.toml",
   ]) assert.ok(gates.includes(gate), `the gates job still runs: ${gate}`);

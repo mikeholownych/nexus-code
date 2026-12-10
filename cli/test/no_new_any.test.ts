@@ -1,0 +1,56 @@
+import { test } from "node:test";
+import * as assert from "node:assert/strict";
+import { findIntroducedExplicitAny } from "../scripts/check_no_new_any.mjs";
+
+test("detects newly added explicit any annotations, assertions, and generic arguments", () => {
+  const base = "export const label: string = 'ok';\n";
+  const head = [
+    "export const label: string = 'ok';",
+    "export function read(value: any): string { return String(value); }",
+    "export const cast = (value: unknown) => value as any;",
+    "export type Loose = Record<string, any>;",
+  ].join("\n");
+
+  const found = findIntroducedExplicitAny(base, head, new Set([2, 3, 4]), "src/new.ts");
+  assert.deepEqual(found.map((item) => item.line), [2, 3, 4]);
+});
+
+test("parses TypeScript angle assertions and TSX expressions without missing explicit any", () => {
+  assert.deepEqual(findIntroducedExplicitAny("", "const cast = <any>value;\n", new Set([1]), "src/cast.ts").map(({ line }) => line), [1]);
+  assert.deepEqual(findIntroducedExplicitAny("", "const view = <Widget value={value as any} />;\n", new Set([1]), "src/view.tsx").map(({ line }) => line), [1]);
+});
+
+test("a changed TypeScript file contributes no any keywords from comments or literals", () => {
+  assert.deepEqual(findIntroducedExplicitAny("", "// any\nconst value = 'any';\n", new Set([1, 2]), "src/new.ts"), []);
+});
+
+test("ignores comments, string literals, and existing any outside added lines", () => {
+  const base = [
+    "export type Existing = any;",
+    "// legacy any note",
+    "export const text = 'any';",
+  ].join("\n");
+  const head = [
+    "export type Existing = any;",
+    "// legacy any note",
+    "export const text = 'any';",
+    "export const safe: string = 'added';",
+  ].join("\n");
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([4]), "src/existing.ts"), []);
+});
+
+test("detects a new any use even if another any use was removed in the same file", () => {
+  const base = "export type Existing = any;\n";
+  const head = "export const cast = (value: unknown) => value as any;\n";
+
+  const found = findIntroducedExplicitAny(base, head, new Set([1]), "src/replace.ts");
+  assert.deepEqual(found.map((item) => item.line), [1]);
+});
+
+test("does not report the same any use when unrelated identifiers change", () => {
+  const base = "export function read(value: any): string { return String(value); }\n";
+  const head = "export function inspect(input: any): string { return String(input); }\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/rename.ts"), []);
+});

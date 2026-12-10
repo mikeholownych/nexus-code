@@ -90,6 +90,14 @@ export function parseLcov(text) {
   return hitCounts;
 }
 
+export function coverageMeasurementComplete(rows) {
+  return rows.every((row) => row.added === 0 || row.measured);
+}
+
+export function passesCoverageThreshold(percent, threshold, complete) {
+  return threshold === 0 || (complete && percent !== null && percent >= threshold);
+}
+
 function readLcov(file) {
   return parseLcov(fs.readFileSync(file, "utf8"));
 }
@@ -109,15 +117,19 @@ if (isMain) {
     const hit = lines.filter((line) => hits.get(line) > 0);
     eligible += lines.length;
     covered += hit.length;
-    rows.push({ file, added: added.length, coverable: lines.length, covered: hit.length });
+    rows.push({ file, added: added.length, measured: lcov.has(file), coverable: lines.length, covered: hit.length });
   }
   const percent = eligible ? (covered / eligible) * 100 : null;
+  const complete = coverageMeasurementComplete(rows);
+  const unmeasuredFiles = rows.filter((row) => row.added > 0 && !row.measured).map((row) => row.file);
   const report = {
     base: resolved.base,
     baseRequested: base,
     baseUnavailableReason: resolved.reason,
     lcov: path.relative(root, lcovPath),
     threshold: min,
+    complete,
+    unmeasuredFiles,
     eligible,
     covered,
     percent: percent === null ? null : Math.round(percent * 100) / 100,
@@ -127,13 +139,16 @@ if (isMain) {
     console.log(`Diff coverage skipped: ${resolved.reason}.`);
   } else {
     for (const row of rows) {
-      console.log(`${row.file}: ${row.covered}/${row.coverable} coverable added lines (${row.added} added)`);
+      const measurement = row.measured ? `${row.covered}/${row.coverable} measured coverable` : "no coverage record";
+      console.log(`${row.file}: ${measurement} added lines (${row.added} added)`);
     }
+    if (!complete) console.log(`Coverage measurement incomplete: no records for ${unmeasuredFiles.join(", ")}`);
     if (percent === null) console.log("No coverable added TypeScript lines; diff coverage is not applicable.");
     else console.log(`Diff coverage: ${percent.toFixed(2)}% (${covered}/${eligible}), threshold ${min}%`);
   }
   if (arg("json", "")) fs.writeFileSync(path.resolve(root, arg("json")), `${JSON.stringify(report, null, 2)}\n`);
-  const passed = percent === null || percent >= min;
+  const passed = passesCoverageThreshold(percent, min, complete);
+  if (min > 0 && !complete) console.error("Diff coverage cannot meet a positive threshold while changed files are unmeasured.");
   if (!passed) console.error(`Diff coverage ${percent.toFixed(2)}% is below the ${min}% gate.`);
   process.exit(passed ? 0 : 1);
 }
