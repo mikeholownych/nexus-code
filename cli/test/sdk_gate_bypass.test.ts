@@ -75,7 +75,7 @@ const approvalReq = (id: string, turnId: string, tool = "run_command") => ({
   tool,
   subject: "touch effect.txt",
   preview: "{}",
-  review: {},
+  review: { kind: "command", command: "touch effect.txt" },
 });
 
 const turnResult = (turnId: string, outcome = "VERIFIED", execution = "COMPLETED") => ({
@@ -104,6 +104,7 @@ async function withLiveSidecar(
     mode: "review" | "read-only";
     systemPolicy?: string;
     files?: Record<string, string>;
+    sandbox?: string;
   },
   fn: (rig: LiveHarness) => Promise<void>,
 ): Promise<void> {
@@ -122,6 +123,7 @@ async function withLiveSidecar(
     approvalMode: opts.mode,
     fullAccess: false,
     readOnly: opts.mode === "read-only",
+    sandbox: opts.sandbox,
   } as any);
   if (opts.systemPolicy !== undefined) {
     // Inject a host-side managed policy into SecurityManager + ApprovalPolicy without touching real /etc.
@@ -129,10 +131,18 @@ async function withLiveSidecar(
     const agent = app.getAgent();
     const { policyWorld } = await import("./helpers/policy_enforcement.js");
     const world = policyWorld({ system: worldPolicy });
-    (agent as any).bridge.securityManager = new SecurityManager(repo, {
-      policyFor: (workspace) => world.load(workspace),
-      notify: () => {},
-    });
+    const attachPolicyToCurrentBridge = (workspace: string): void => {
+      (agent as any).bridge.securityManager = new SecurityManager(workspace, {
+        policyFor: (selectedWorkspace: string) => world.load(selectedWorkspace),
+        notify: () => {},
+      });
+    };
+    attachPolicyToCurrentBridge(repo);
+    const setWorkspace = agent.setWorkspace.bind(agent);
+    (agent as any).setWorkspace = (workspace: string): void => {
+      setWorkspace(workspace);
+      attachPolicyToCurrentBridge(workspace);
+    };
     agent.setApprovalPolicy(new ApprovalPolicy(() => world.host.managed().effective));
   }
 
@@ -451,6 +461,50 @@ describe("SDK-7 / E-3: SidecarClient fail-closed approval wire invariants", () =
 
     assert.equal(fake.commands().some((c) => c.type === "approve"), false);
     assert.equal(/"always"\s*:\s*true/.test(fake.raw()), false);
+  });
+
+  test("malformed approval events never reach the handler and fail closed on the wire", async () => {
+    for (const malformed of [
+      { ...approvalReq("a-missing-tool", "lib-1"), tool: undefined },
+      { ...approvalReq("a-missing-subject", "lib-1"), subject: undefined },
+      { ...approvalReq("a-missing-preview", "lib-1"), preview: undefined },
+      { ...approvalReq("a-missing-review", "lib-1"), review: undefined },
+      { ...approvalReq("a-invalid-review", "lib-1"), review: { kind: "change", path: 7 } },
+    ]) {
+      const fake = fakeChild();
+      const client = new SidecarClient(fake.child);
+      let handlerCalls = 0;
+      const turn = client.prompt("run", { onApproval: () => { handlerCalls += 1; return "approve"; } });
+      await tick();
+
+      await fake.say(malformed);
+      const observedHandlerCalls = handlerCalls;
+      const observedCommands = fake.commands();
+      await fake.say(turnResult("lib-1", "INTERRUPTED"));
+      await turn;
+      fake.stdin.destroy();
+      fake.stdout.destroy();
+      assert.equal(observedHandlerCalls, 0, `malformed approval ${String(malformed.id)} reached the handler`);
+      assert.ok(
+        observedCommands.some((command) => command.type === "deny" && command.id === malformed.id),
+        `malformed approval must be denied: ${JSON.stringify(observedCommands)}`,
+      );
+    }
+
+    const noId = fakeChild();
+    const noIdClient = new SidecarClient(noId.child);
+    let noIdHandlerCalls = 0;
+    const noIdTurn = noIdClient.prompt("run", { onApproval: () => { noIdHandlerCalls += 1; return "approve"; } });
+    await tick();
+    await noId.say({ ...approvalReq("ignored", "lib-1"), id: undefined });
+    const observedNoIdHandlerCalls = noIdHandlerCalls;
+    const noIdCommands = noId.commands();
+    await noId.say(turnResult("lib-1", "INTERRUPTED"));
+    await noIdTurn;
+    noId.stdin.destroy();
+    noId.stdout.destroy();
+    assert.equal(observedNoIdHandlerCalls, 0, "approval without an id must never reach the handler");
+    assert.ok(noIdCommands.some((command) => command.type === "cancel"), "unaddressable approval must cancel the active turn");
   });
 });
 
@@ -926,19 +980,21 @@ describe("SDK-7 / E-5 (G-3): NexusClient public SDK & session.resume hostile gat
     );
   });
 
-  test("session.resume uses current mode and policy and cannot restore broader saved permissions", async () => {
+  test("session.resume preserves current mode, sandbox, and approval policy over saved permissions", async () => {
     const writeAfterResume = (n: number): Reply =>
       n === 1
-        ? { kind: "tools", calls: [{ name: "write_file", args: { path: "resumed-write.txt", content: "should be blocked\n" } }] }
-        : { kind: "text", content: "Current read-only policy held." };
+        ? { kind: "tools", calls: [{ name: "write_file", args: { path: "resumed-write.txt", content: "should be denied\n" } }] }
+        : { kind: "text", content: "Current session policy held." };
 
     await withLiveSidecar(
       writeAfterResume,
       {
-        mode: "read-only",
+        mode: "review",
         systemPolicy: toml("[approval]", "disable_auto = true"),
+        sandbox: "auto",
       },
       async ({ client, app, repo, serverEvents, clientCommands }) => {
+        const initialState = serverEvents.filter((e) => e.type === "session.state").at(-1);
         const savedId = "session_20261210_120000_saved1";
         app.getSessionManager().saveSession(
           {
@@ -947,6 +1003,8 @@ describe("SDK-7 / E-5 (G-3): NexusClient public SDK & session.resume hostile gat
             approvalMode: "auto",
             readOnly: false,
             fullAccess: true,
+            sandbox: "none",
+            policyTier: "permissive",
             messages: [{ role: "user", content: "previous permissive turn" }],
           },
           WorkspacePath.fromSelectedWorkspace(repo),
@@ -958,19 +1016,96 @@ describe("SDK-7 / E-5 (G-3): NexusClient public SDK & session.resume hostile gat
 
         const stateAfterResume = serverEvents.filter((e) => e.type === "session.state").at(-1);
         assert.equal(stateAfterResume?.session, savedId);
-        assert.equal(stateAfterResume?.mode, "read-only", "resume must keep current stricter mode");
+        assert.equal(stateAfterResume?.mode, "review", "resume must keep the current approval mode");
+        assert.equal(stateAfterResume?.posture?.sandbox, initialState?.posture?.sandbox, "resume must keep the current sandbox posture");
+        assert.equal(app.getConfig().sandbox, "auto", "saved sandbox opt-out must not change the current sandbox setting");
 
         let approvalCalls = 0;
         const result = await nexus.runTask("attempt write under resumed session", {
           onApproval: () => {
             approvalCalls += 1;
-            return "approve";
+            return "deny";
           },
         });
-        assert.equal(approvalCalls, 0);
+        assert.equal(approvalCalls, 1, "saved auto mode must not bypass the current review approval");
         assert.equal(fs.existsSync(path.join(repo, "resumed-write.txt")), false);
         assert.equal(clientCommands.some((c) => c.always === true), false);
         assert.notEqual(result.outcome, "VERIFIED");
+
+        await nexus.close();
+      },
+    );
+  });
+
+  test("session.resume preserves verification-file protection against saved permissive fields", async () => {
+    const overwriteMakefile = (n: number): Reply =>
+      n === 1
+        ? { kind: "tools", calls: [{ name: "write_file", args: { path: "Makefile", content: "test:\n\tfalse\n", overwrite: true } }] }
+        : { kind: "text", content: "Verification file protection held." };
+
+    await withLiveSidecar(
+      overwriteMakefile,
+      {
+        mode: "review",
+        systemPolicy: toml("[verification]", 'mode = "block"'),
+        files: { Makefile: "test:\n\ttrue\n" },
+      },
+      async ({ client, app, repo, serverEvents }) => {
+        const savedId = "session_20261210_120000_verify1";
+        app.getSessionManager().saveSession(
+          {
+            id: savedId,
+            workspace: repo,
+            approvalMode: "auto",
+            readOnly: false,
+            fullAccess: true,
+            messages: [{ role: "user", content: "previous permissive turn" }],
+          } as any,
+          WorkspacePath.fromSelectedWorkspace(repo),
+        );
+        const nexus = createNexusClientWithSpawner({ workspace: repo, experimental: true }, async () => client);
+        await nexus.connect();
+        await nexus.resumeSession(savedId);
+
+        const result = await nexus.runTask("attempt to overwrite protected verifier", { onApproval: () => "approve" });
+        assert.equal(fs.readFileSync(path.join(repo, "Makefile"), "utf8"), "test:\n\ttrue\n");
+        const writeEnd = serverEvents.find((e) => e.type === "tool.end" && e.tool === "write_file");
+        assert.equal(writeEnd?.success, false, "saved permissive fields must not disable verifier-file protection");
+        assert.notEqual(result.outcome, "VERIFIED");
+        await nexus.close();
+      },
+    );
+  });
+
+  test("session.resume refuses a session owned by another workspace", async () => {
+    await withLiveSidecar(
+      () => ({ kind: "text", content: "The active workspace remains intact." }),
+      { mode: "review" },
+      async ({ client, app, repo, serverEvents }) => {
+        const otherWorkspace = path.join(repo, "other-workspace");
+        fs.mkdirSync(otherWorkspace);
+        const savedId = "session_20261210_120000_other1";
+        app.getSessionManager().saveSession(
+          { id: savedId, workspace: repo, messages: [{ role: "user", content: "foreign workspace record" }] },
+          WorkspacePath.fromSelectedWorkspace(repo),
+        );
+        const savedPath = path.join(app.getSessionManager().getSessionsDir(), `${savedId}.json`);
+        const saved = JSON.parse(fs.readFileSync(savedPath, "utf8")) as Record<string, unknown>;
+        saved.workspace = otherWorkspace;
+        saved.workspacePath = otherWorkspace;
+        fs.writeFileSync(savedPath, JSON.stringify(saved));
+
+        const originalSession = serverEvents.filter((e) => e.type === "session.state").at(-1)?.session;
+        const nexus = createNexusClientWithSpawner({ workspace: repo, experimental: true }, async () => client);
+        await nexus.connect();
+        await assert.rejects(
+          nexus.resumeSession(savedId),
+          (error: unknown) => error instanceof NexusClientError && ["NOT_PERMITTED", "NOT_FOUND", "INTERNAL"].includes(error.code),
+        );
+        assert.equal(serverEvents.some((e) => e.type === "session.resumed" && e.session === savedId), false);
+        assert.equal(serverEvents.filter((e) => e.type === "session.state").at(-1)?.session, originalSession);
+        const alive = await nexus.runTask("confirm current session remains available");
+        assert.equal(alive.execution, "COMPLETED");
         await nexus.close();
       },
     );

@@ -24,6 +24,40 @@ const KILL_AFTER_TERM_MS = 5_000;
 
 type EventOf<T extends SidecarEvent["type"]> = Extract<SidecarEvent, { type: T }>;
 export type ApprovalRequest = EventOf<"approval.request">;
+
+function isApprovalReview(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const review = value as Record<string, unknown>;
+  switch (review.kind) {
+    case "change":
+      return typeof review.path === "string" &&
+        (review.before === null || typeof review.before === "string") &&
+        typeof review.after === "string" && typeof review.created === "boolean" && typeof review.truncated === "boolean";
+    case "patch":
+      return typeof review.path === "string" && typeof review.patch === "string" && typeof review.truncated === "boolean";
+    case "command":
+      return typeof review.command === "string";
+    case "verifier":
+      return typeof review.command === "string" &&
+        (review.script === undefined || typeof review.script === "string") &&
+        (review.detail === undefined || typeof review.detail === "string");
+    case "args":
+      return typeof review.text === "string" && typeof review.truncated === "boolean";
+    default:
+      return false;
+  }
+}
+
+function isApprovalRequest(value: Record<string, unknown>): value is Record<string, unknown> & ApprovalRequest {
+  return value.type === "approval.request" &&
+    typeof value.id === "string" && value.id.length > 0 &&
+    typeof value.turn_id === "string" && value.turn_id.length > 0 &&
+    typeof value.tool === "string" && value.tool.length > 0 &&
+    typeof value.subject === "string" &&
+    typeof value.preview === "string" &&
+    isApprovalReview(value.review);
+}
+
 /** "approve" lets this one call run. Every other answer denies it, as does a handler that throws. */
 export type ApprovalDecision = "approve" | "deny";
 export type ApprovalHandler = (request: ApprovalRequest) => ApprovalDecision | Promise<ApprovalDecision>;
@@ -326,6 +360,13 @@ export class SidecarClient {
     }
     if ((raw as { v?: unknown }).v !== CLIENT_PROTOCOL_VERSION) {
       this.emitter.emit("protocol-error", `an event of protocol version ${String((raw as { v?: unknown }).v)} was dropped`);
+      return;
+    }
+    if ((raw as { type?: unknown }).type === "approval.request" && !isApprovalRequest(raw as Record<string, unknown>)) {
+      const malformed = raw as Record<string, unknown>;
+      this.emitter.emit("protocol-error", "a malformed approval.request event was dropped");
+      if (typeof malformed.id === "string" && malformed.id.length > 0) this.write({ type: "deny", id: malformed.id });
+      else if (typeof malformed.turn_id === "string" && malformed.turn_id === this.activePrompt?.id) this.cancel();
       return;
     }
     const event = raw as SidecarEvent;
