@@ -153,6 +153,14 @@ test("flow-style workflow run commands and escaped run keys fail closed", async 
   fs.writeFileSync(path.join(root, benignBlockScalarWorkflow), `jobs:\n  build:\n    steps:\n      - run: |\n          echo "quoted\n          { run: text }\n`);
   const sequenceAnchorWorkflow = ".github/workflows/sequence-anchor-run.yml";
   fs.writeFileSync(path.join(root, sequenceAnchorWorkflow), `jobs:\n  build:\n    steps:\n      - &options run: "node cli/bin/nexus.js verify --json"\n`);
+  const benignAnchorWorkflow = ".github/workflows/benign-sequence-anchor.yml";
+  fs.writeFileSync(path.join(root, benignAnchorWorkflow), `jobs:\n  build:\n    steps:\n      - &checkout uses: actions/checkout@v4\n`);
+  const benignFlowAnchorWorkflow = ".github/workflows/benign-flow-anchor.yml";
+  fs.writeFileSync(path.join(root, benignFlowAnchorWorkflow), `jobs: { build: { steps: [{ &checkout uses: actions/checkout@v4 }] } }\n`);
+  const benignEscapedKeyWorkflow = ".github/workflows/benign-escaped-key.yml";
+  fs.writeFileSync(path.join(root, benignEscapedKeyWorkflow), `jobs: { build: { steps: [{ "\\x61": "value" }] } }\n`);
+  const indentedBlockScalarWorkflow = ".github/workflows/indented-block-scalar.yml";
+  fs.writeFileSync(path.join(root, indentedBlockScalarWorkflow), `jobs:\n  build:\n    steps:\n      - run: |2\n          echo plain text\n          { run: text }\n`);
 
   const { assertWorkflowCandidatesInventoried, findWorkflowCandidates } = await scanner();
   assert.deepEqual(findWorkflowCandidates(root), [escapedBlockWorkflow, escapedFlowWorkflow, escapedSplitFlowWorkflow, explicitFlowWorkflow, explicitSplitFlowWorkflow, flowWorkflow, hexBlockWorkflow, hexFlowWorkflow, sequenceAnchorWorkflow, splitFlowWorkflow]);

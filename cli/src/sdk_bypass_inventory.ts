@@ -61,7 +61,16 @@ function withoutYamlComment(value: string): string {
 function decodeYamlScalar(value: string): string {
   const clean = withoutYamlComment(value.trim());
   if (clean.startsWith("\"")) {
-    try { return JSON.parse(clean); } catch { return clean.slice(1, clean.endsWith('"') ? -1 : undefined); }
+    try { return JSON.parse(clean); } catch {
+      const inner = clean.slice(1, clean.endsWith('"') ? -1 : undefined);
+      return inner.replace(/\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|([0abtnvfre \"\\/N_LP]))/g, (_match, hex, shortUnicode, longUnicode, escaped) => {
+        if (hex) return String.fromCodePoint(parseInt(hex, 16));
+        if (shortUnicode) return String.fromCodePoint(parseInt(shortUnicode, 16));
+        if (longUnicode) return String.fromCodePoint(parseInt(longUnicode, 16));
+        const escapes: Record<string, string> = { "0": "\0", a: "\x07", b: "\b", t: "\t", n: "\n", v: "\x0b", f: "\f", r: "\r", e: "\x1b", " ": " ", '"': '"', "\\": "\\", "/": "/", N: "\x85", _: "\xa0", L: "\u2028", P: "\u2029" };
+        return escapes[escaped] ?? _match;
+      });
+    }
   }
   if (clean.startsWith("'")) {
     return clean.endsWith("'") ? clean.slice(1, -1).replace(/''/g, "'") : clean.slice(1);
@@ -129,19 +138,20 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
       blockScalarIndent = null;
     }
     const pair = yamlPair(line);
-    if (pair && /^[|>][+-]?$/.test(pair.value)) blockScalarIndent = pair.indent;
+    if (pair && /^[|>](?:[+-]?[1-9]?|[1-9][+-]?)$/.test(pair.value)) blockScalarIndent = pair.indent;
     const quoteWasOpenAtLineStart = quote !== null;
-    if (/^\s*-\s+&[A-Za-z0-9_-]+\s+/.test(line)) return true;
+    const anchoredSequenceKey = line.match(/^\s*-\s+&[A-Za-z0-9_-]+\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[^:\s][^:]*)\s*:/);
+    if (anchoredSequenceKey && decodeYamlScalar(anchoredSequenceKey[1]) === "run") return true;
     if (!quoteWasOpenAtLineStart) {
       if (pendingFlowRunKey && /^\s*:/.test(line)) return true;
       const trailingQuotedKey = [...line.matchAll(/("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*$/g)].at(-1)?.[1];
       const endsInRunKey = /^\s*(?:"run"|'run'|run)\s*$/.test(line)
         || /[{,]\s*(?:"run"|'run'|run)\s*$/.test(line)
-        || trailingQuotedKey !== undefined && (trailingQuotedKey.includes("\\") || decodeYamlScalar(trailingQuotedKey) === "run");
+        || trailingQuotedKey !== undefined && decodeYamlScalar(trailingQuotedKey) === "run";
       pendingFlowRunKey = endsInRunKey && (flowDepth > 0 || /[{,]/.test(line));
       if (/[{,]\s*\?\s+/.test(line)) return true;
       const quotedKeys = line.matchAll(/(?:^|[,{]\s*|\s+)("(?:\\.|[^"\\])*"|'(?:''|[^'])*')\s*:/g);
-      if ([...quotedKeys].some((match) => match[1].includes("\\") || decodeYamlScalar(match[1]) === "run")) return true;
+      if ([...quotedKeys].some((match) => decodeYamlScalar(match[1]) === "run")) return true;
       if (/(?:\{|,)\s*(?:"run"|'run'|run)\s*:/.test(line)
         || flowDepth > 0 && /^\s*(?:"run"|'run'|run)\s*:/.test(line)) return true;
     }
@@ -150,7 +160,7 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
       if (quote === "'") {
         if (char === "'" && line[i + 1] === "'") { quoteValue += "''"; i++; }
         else if (char === "'") {
-          if (/^\s*:/.test(line.slice(i + 1)) && (quoteValue.includes("\\") || quoteValue === "run")) return true;
+          if (/^\s*:/.test(line.slice(i + 1)) && decodeYamlScalar(`'${quoteValue}'`) === "run") return true;
           quote = null;
         } else quoteValue += char;
         continue;
@@ -158,7 +168,7 @@ function hasFlowStyleWorkflowRun(source: string): boolean {
       if (quote === '"') {
         if (char === "\\") { quoteValue += char + (line[i + 1] ?? ""); i++; }
         else if (char === '"') {
-          if (/^\s*:/.test(line.slice(i + 1)) && (quoteValue.includes("\\") || quoteValue === "run")) return true;
+          if (/^\s*:/.test(line.slice(i + 1)) && decodeYamlScalar(`"${quoteValue}"`) === "run") return true;
           quote = null;
         } else quoteValue += char;
         continue;
@@ -179,17 +189,17 @@ function hasWorkflowNodePreload(source: string): boolean {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*\?\s+|[,{]\s*\?\s+/.test(lines[i])) return true;
-    if (/(?:^|[,{])\s*(?:!![^\s]+|![^\s]+)\s+[^,:{}]+\s*:/.test(lines[i])) return true;
-    if (/(?:^|[,{])\s*&[A-Za-z0-9_-]+\s+[^,:{}]+\s*:/.test(lines[i])) return true;
+    const taggedKey = lines[i].match(/(?:^|[,{])\s*(?:!![^\s]+|![^\s]+)\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:/);
+    if (taggedKey && decodeYamlScalar(taggedKey[1]) === "NODE_OPTIONS") return true;
+    const anchoredKey = lines[i].match(/(?:^|[,{])\s*&[A-Za-z0-9_-]+\s+("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:/);
+    if (anchoredKey && decodeYamlScalar(anchoredKey[1]) === "NODE_OPTIONS") return true;
     if (/(?:^|[,{])\s*\*[A-Za-z0-9_-]+\s*:/.test(lines[i])) return true;
     const flowPairs = lines[i].matchAll(/[,{]\s*("(?:\\.|[^"\\])*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_-]*)\s*:\s*([^,}]+)/g);
     for (const flowPair of flowPairs) {
-      if (flowPair[1].startsWith('"') && flowPair[1].includes("\\")) return true;
       if (decodeYamlScalar(flowPair[1]) === "NODE_OPTIONS" && nodeOptionsValueHasLoader(flowPair[2])) return true;
     }
     const pair = yamlPair(lines[i]);
     if (pair?.key.startsWith("*")) return true;
-    if (pair?.key.startsWith('"') && pair.key.includes("\\")) return true;
     if (!pair || decodeYamlScalar(pair.key) !== "NODE_OPTIONS") continue;
     let value = pair.value;
     if (/^\*[A-Za-z0-9_-]+$/.test(value.trim())) return true;
