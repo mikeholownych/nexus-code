@@ -15,6 +15,7 @@ import type { AddressInfo } from "node:net";
 import { environmentCredential, InferenceError, LocalLlmClient, mayBindCredential, setCredentialAuthority, storedCredentialFor } from "../src/client.js";
 import { commitLocalEndpointSetup, credentialsPath, localEndpointCredential, removeCredential, resolveCredential, saveCredential, saveLocalEndpointCredential } from "../src/credentials.js";
 import { setOAuthEndpoints, startAuthFlow } from "../src/oauth.js";
+import { readConfigEnvSecret } from "../src/keychain.js";
 import { connectLocalEndpoint, connectWithKey, disconnect, prepareLocalEndpoint } from "../src/provider_connect.js";
 import { buildCatalog } from "../src/model_catalog.js";
 import { buildConfig, resetApplianceEndpointOverride, saveLocalEndpointSettings } from "../src/config.js";
@@ -114,7 +115,8 @@ describe("credentials: precedence and other clients' sign-ins", () => {
     operator({ OPENROUTER_API_KEY: "sk-or-ENV" });
     assert.equal(resolveCredential("openrouter", "OPENROUTER_API_KEY")?.source, "$OPENROUTER_API_KEY");
     operator({});
-    assert.equal(removeCredential("openrouter"), true);
+    assert.throws(() => removeCredential("openrouter"), /OS keychain is unavailable/i);
+    assert.equal(readConfigEnvSecret("OPENROUTER_API_KEY", home), undefined, "fallback removal completes even though keychain absence is unconfirmed");
     assert.equal(resolveCredential("openrouter", "OPENROUTER_API_KEY")?.source, "opencode");
   });
 
@@ -724,7 +726,10 @@ describe("connecting from the picker", () => {
       assert.equal(fs.existsSync(credentialsPath()), false);
       assert.equal(resolveCredential("anthropic", "ANTHROPIC_API_KEY")?.storage, "config.env");
       operator({ ANTHROPIC_API_KEY: "sk-env" });
-      assert.match(disconnect("anthropic").message, /still connected via \$ANTHROPIC_API_KEY/);
+      const disconnected = disconnect("anthropic");
+      assert.equal(disconnected.ok, false, "a disabled keychain cannot confirm that no orphaned key remains");
+      assert.match(disconnected.message, /keychain.*unavailable/i);
+      assert.match(disconnected.message, /still connected via \$ANTHROPIC_API_KEY/);
     } finally { await m.close(); }
   });
 

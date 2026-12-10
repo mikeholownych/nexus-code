@@ -639,13 +639,6 @@ export function deleteApiKey(
   const key = validateEnvVarName(envVar);
   const resolved = resolveOptions(opts);
   const account = keychainAccountFor(resolved.home, key);
-  let configEnvHasSecret = false;
-  let configEnvReadError: unknown;
-  try {
-    configEnvHasSecret = readConfigEnvSecret(key, resolved.home) !== undefined;
-  } catch (error) {
-    configEnvReadError = error;
-  }
   const keychainResult = deleteKeychainSecret(account, resolved);
   let keychainConfirmationError: Error | undefined;
   if (keychainResult.available && !keychainResult.deleted && !keychainResult.error) {
@@ -664,10 +657,9 @@ export function deleteApiKey(
   const failures: Error[] = [];
   if (keychainResult.error) failures.push(new Error(`OS keychain deletion failed: ${keychainResult.error}`));
   if (keychainConfirmationError) failures.push(keychainConfirmationError);
-  if (!keychainResult.available && !configEnvHasSecret) {
+  if (!keychainResult.available) {
     failures.push(new Error("OS keychain is unavailable; deletion cannot be confirmed."));
   }
-  if (configEnvReadError) failures.push(new Error("config.env could not be checked before deletion.", { cause: configEnvReadError }));
   if (configEnvError) failures.push(new Error("config.env cleanup failed.", { cause: configEnvError }));
   if (failures.length > 0) {
     throw new ApiKeyDeletionError(failures, {

@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parse as parseDotenv } from "dotenv";
 import {
+  ApiKeyDeletionError,
   DEFAULT_KEYCHAIN_SERVICE,
   deleteApiKey,
   deleteKeychainSecret,
@@ -613,8 +614,12 @@ describe("S-4 API key store with config.env fallback", () => {
     });
     assert.equal(readConfigEnvSecret("ANTHROPIC_API_KEY", fallbackHome), "sk-ant-fallback-01");
 
-    const cleared = deleteApiKey("ANTHROPIC_API_KEY", fallbackEnv);
-    assert.equal(cleared.removedFromConfigEnv, true);
+    assert.throws(() => deleteApiKey("ANTHROPIC_API_KEY", fallbackEnv), (error: unknown) => {
+      assert.ok(error instanceof ApiKeyDeletionError);
+      assert.match(error.message, /OS keychain is unavailable/i);
+      assert.deepEqual(error.result, { removedFromKeychain: false, removedFromConfigEnv: true });
+      return true;
+    });
     assert.equal(readApiKey("ANTHROPIC_API_KEY", fallbackEnv), undefined);
   });
 
@@ -652,6 +657,27 @@ describe("S-4 API key store with config.env fallback", () => {
     });
     assert.equal(mac.entries.size, 1, "failed keychain deletion leaves the OS credential available for retry");
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", keychainHome), undefined, "the removed fallback is reported");
+  });
+
+  test("reports partial deletion when config.env is removed but an unavailable keychain may retain an orphaned key", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const available: KeychainEnvironment = {
+      platform: "darwin", env: {}, home, hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    storeApiKey("OPENAI_API_KEY", "sk-orphaned-keychain-secret", available);
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-fallback-secret", home);
+    const unavailable = { ...available, env: { NEXUS_DISABLE_KEYCHAIN: "1" } };
+
+    assert.throws(() => deleteApiKey("OPENAI_API_KEY", unavailable), (error: unknown) => {
+      assert.ok(error instanceof ApiKeyDeletionError);
+      assert.match(error.message, /keychain.*unavailable/i);
+      assert.deepEqual(error.result, { removedFromKeychain: false, removedFromConfigEnv: true });
+      return true;
+    });
+    assert.equal(mac.entries.size, 1, "an inaccessible orphan must never be claimed as deleted");
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined, "the fallback cleanup is reported as partial");
   });
 
   test("reports an unavailable keychain when no config.env fallback can confirm deletion", () => {
@@ -1120,7 +1146,12 @@ describe("S-4 credentials.ts keychain integration & fail-closed behavior", () =>
     const resolved = resolveCredential("openai", "OPENAI_API_KEY");
     assert.equal(resolved?.storage, "config.env");
     assert.equal(resolved?.credential.type === "api" ? resolved.credential.key : undefined, secret);
-    assert.equal(removeCredential("openai"), true);
+    assert.throws(() => removeCredential("openai"), (error: unknown) => {
+      assert.ok(error instanceof ApiKeyDeletionError);
+      assert.match(error.message, /OS keychain is unavailable/i);
+      assert.deepEqual(error.result, { removedFromKeychain: false, removedFromConfigEnv: true });
+      return true;
+    });
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined);
   });
 
