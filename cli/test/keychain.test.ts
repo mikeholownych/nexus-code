@@ -678,6 +678,8 @@ describe("S-4 API key store with config.env fallback", () => {
     });
     assert.equal(mac.entries.size, 1, "an inaccessible orphan must never be claimed as deleted");
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined, "the fallback cleanup is reported as partial");
+    setKeychainEnvironmentForTests(available);
+    assert.equal(readApiKey("OPENAI_API_KEY", available), undefined, "an orphan must not become readable after keychain recovery");
   });
 
   test("reports an unavailable keychain when no config.env fallback can confirm deletion", () => {

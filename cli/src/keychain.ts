@@ -683,7 +683,13 @@ export function deleteApiKey(
   let configEnvError: unknown;
   try {
     removedFromConfigEnv = removeConfigEnvSecret(key, resolved.home);
-    removeConfigEnvSecret(keychainFallbackMarker(key), resolved.home);
+    if (keychainResult.available && !keychainResult.error && !keychainConfirmationError) {
+      removeConfigEnvSecret(keychainFallbackMarker(key), resolved.home);
+    } else {
+      // Keep an authoritative tombstone so a keychain item that becomes readable
+      // later cannot resurrect a credential whose deletion was attempted.
+      writeConfigEnvSecret(keychainFallbackMarker(key), "deleted", resolved.home);
+    }
   } catch (error) {
     configEnvError = error;
   }
