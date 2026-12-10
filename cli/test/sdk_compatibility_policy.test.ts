@@ -24,5 +24,14 @@ test("the compatibility table matches the newest ledger entries and leaves Q6 an
   assert.equal(doc.includes("NEXUS_SDK_API_VERSION"), false);
   assert.match(doc, /answers `initialize` with `UNSUPPORTED_PROTOCOL`/);
   assert.equal(doc.includes("fails `connect()` with `PROTOCOL_ERROR`"), false);
-  assert.match(doc, /`NexusClient.connect\(\)` will map that mismatch to `PROTOCOL_ERROR` when SDK-1 lands/);
+  assert.match(doc, /`NexusClient.connect\(\)` maps that mismatch to `PROTOCOL_ERROR`/);
+  assert.equal(doc.includes("that client is not in this release"), false);
+});
+
+test("sandbox documentation describes the enforced all-or-nothing network behavior", () => {
+  assert.match(doc, /Sandboxed commands have no network by default/);
+  assert.match(doc, /current `--sandbox-network` and `NEXUS_SANDBOX_NETWORK` options enable unrestricted network access/);
+  assert.match(doc, /runtime does not yet enforce a registry-host allowlist/);
+  assert.equal(doc.includes("Default network allowlist hosts"), false);
+  assert.equal(doc.includes("overrides domain allowlisting"), false);
 });

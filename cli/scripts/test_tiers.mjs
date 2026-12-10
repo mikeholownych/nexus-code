@@ -11,6 +11,7 @@ const runner = path.join(cli, "scripts", "run_tests.mjs");
 export const UNIT_FILES = [
   "test/protocol.test.ts",
   "test/protocol_golden.test.ts",
+  "test/sdk_bypass_inventory.test.ts",
   "test/diff_coverage.test.ts",
   "test/no_new_any.test.ts",
   "test/security.test.ts",
@@ -18,10 +19,12 @@ export const UNIT_FILES = [
   "test/approval_policy.test.ts",
   "test/client_tool_grammar.test.ts",
   "test/sdk1_client_resume.test.ts",
+  "test/sdk2_library_api.test.ts",
   "test/flight_sanitization.test.ts",
   "test/flight_exclude.test.ts",
   "test/test_shards.test.ts",
   "test/capabilities.test.ts",
+  "test/keychain.test.ts",
 ];
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

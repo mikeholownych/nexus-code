@@ -284,6 +284,7 @@ test("approve once is forwarded; allow-always, auto mode and every authority-rai
     { type: "provider.connect", id: "p1", provider: "x", method: "api-key", key: "sk-secret" },
     { type: "provider.disconnect", id: "p2", provider: "x" },
     { type: "answer", id: "q1", question: "0123456789ab", option: "approve" },
+    { type: "session.resume", id: "resume1", session: "session_20261210_120000_saved1" },
     { type: "checkpoint.choice", id: "k1", choice: "allow_sensitive" },
     { type: "model.select", id: "m1", provider: "x", model: "y" },
     { type: "models.list", id: "m2" },
