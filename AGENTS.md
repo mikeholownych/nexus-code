@@ -51,3 +51,4 @@ Bias to correct: a green PR is not a green `main`, and a pushed tag cannot be ta
 - When the PR is otherwise ready, post `@coderabbitai full review` alone on its own line. After any later push, post `@coderabbitai review` so the review covers the head being merged. An automatic review does not count; CodeRabbit reviews are disabled for release base branches.
 - Disposition every finding, including findings in the review body, with a fix commit or a written reply, then resolve the thread. Never use `@coderabbitai resolve` or `@coderabbitai approve`; if anyone does, re-run `@coderabbitai full review`.
 - Record the reviewed head, the review link and the dispositions in the PR's "Second review (maintainer)" section. CodeRabbit's review is not a GitHub approval and is never described as a human review.
+- Contributor PRs that need privileged CI follow `docs/releases/INTAKE.md`.
