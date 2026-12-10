@@ -131,7 +131,7 @@ export function loadEnvironment(): void {
   }
   // Credential bindings are decided by the operator environment and config.env only (see setCredentialAuthority).
   if (operatorEnvironment) {
-    setCredentialAuthority({ ...operatorEnvironment, ...userConfigFile }, operatorHome);
+    setCredentialAuthority({ ...operatorEnvironment, ...userConfigFile }, operatorHome, operatorEnvironment);
     credentialAuthorityRecorded = true;
   }
   // 3. Current working directory overrides (skipped when cwd is the install directory: that file is the
