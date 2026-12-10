@@ -107,6 +107,7 @@ test("does not let an any in one type member mask a new any in another member", 
   const cases = [
     ["type Box = { legacy: any; other: string };\n", "type Box = { legacy: string; other: any };\n", "src/type-member.ts"],
     ["interface Box { legacy: any; other: string }\n", "interface Box { legacy: string; other: any }\n", "src/interface-member.ts"],
+    ["class Box { legacy: any; other: string }\n", "class Box { legacy: string; other: any }\n", "src/class-member.ts"],
   ] as const;
 
   for (const [base, head, file] of cases) {
@@ -121,6 +122,13 @@ test("preserves a type-member any across harmless property insertion and same-sl
 
   assert.deepEqual(findIntroducedExplicitAny(base, inserted, new Set([1]), "src/member-insert.ts"), []);
   assert.deepEqual(findIntroducedExplicitAny(base, renamed, new Set([1]), "src/member-rename.ts"), []);
+});
+
+test("does not carry an any between nested members with the same leaf name", () => {
+  const base = "type Box = { a: { x: any }; b: { x: string } };\n";
+  const head = "type Box = { a: { x: string }; b: { x: any } };\n";
+
+  assert.deepEqual(findIntroducedExplicitAny(base, head, new Set([1]), "src/nested-member.ts").map(({ line }) => line), [1]);
 });
 
 test("does not treat an any moved between same-context type aliases as legacy", () => {
