@@ -157,6 +157,7 @@
       "needsProposal": false,
       "paths": [
         "cli/src/**",
+        "core/fuzz/**",
         "core/src/**",
         "action/**"
       ]
