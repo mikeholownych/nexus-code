@@ -17,7 +17,8 @@ import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
 import { sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
-import { supportsReadOnlySandboxEngine } from "../src/tools.js";
+import { readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
+import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
 import { clampSandbox, clampSandboxNetwork, mergePolicies, type EffectivePolicy } from "../src/core/managed_policy.js";
 import {
@@ -162,6 +163,27 @@ test("read-only command dispatch accepts Seatbelt as an enforcing engine", () =>
   assert.equal(supportsReadOnlySandboxEngine("bwrap"), true);
   assert.equal(supportsReadOnlySandboxEngine("seatbelt"), true);
   assert.equal(supportsReadOnlySandboxEngine("none"), false);
+});
+
+test("read-only workspace pin uses a macOS descriptor path and preserves symlink checks", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-readonly-fd-"));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(path.join(workspace, "inside.txt"), "safe\n");
+  fs.writeFileSync(path.join(root, "outside.txt"), "secret\n");
+  fs.symlinkSync(path.join(root, "outside.txt"), path.join(workspace, "escape"));
+  const fd = fs.openSync(workspace, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
+  try {
+    assert.equal(readOnlyWorkspaceDescriptorPath(fd, 42, "darwin"), `/dev/fd/${fd}`);
+    assert.equal(readOnlyWorkspaceDescriptorPath(fd, 42, "linux"), `/proc/42/fd/${fd}`);
+    const pinned = readOnlyWorkspaceDescriptorPath(fd, process.pid, process.platform);
+    assert.ok(pinned);
+    assert.equal(isSafeReadOnlyCommand("cat inside.txt", undefined, pinned), true);
+    assert.equal(isSafeReadOnlyCommand("cat escape", undefined, pinned), false);
+  } finally {
+    fs.closeSync(fd);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("session startup refuses a missing enforcing engine unless none was explicit", () => {

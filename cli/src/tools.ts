@@ -33,6 +33,13 @@ export function supportsReadOnlySandboxEngine(engine: SandboxedCommandResult["en
   return engine === "bwrap" || engine === "seatbelt";
 }
 
+export function readOnlyWorkspaceDescriptorPath(fd: number, pid = process.pid, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (!Number.isSafeInteger(fd) || fd < 3) return undefined;
+  if (platform === "darwin") return `/dev/fd/${fd}`;
+  if (platform === "linux") return `/proc/${pid}/fd/${fd}`;
+  return undefined;
+}
+
 /** Rust engine binaries the bridge looks for, in order (release before debug). */
 export function coreBinaryCandidates(): string[] {
   const packagedCoreDir = process.env.NEXUS_HOME ? path.join(process.env.NEXUS_HOME, "lib", "core") : undefined;
@@ -1999,7 +2006,15 @@ export class RustCoreBridge {
               };
             }
 
-            const pinnedWorkspace = `/proc/${process.pid}/fd/${workspaceFd}`;
+            const pinnedWorkspace = readOnlyWorkspaceDescriptorPath(workspaceFd);
+            if (!pinnedWorkspace) {
+              return {
+                success: false,
+                output: "",
+                error: "Read-only mode violation: platform has no supported workspace descriptor path.",
+                sandboxDenial: { kind: "unavailable", category: "engine", reason: "platform has no supported workspace descriptor path" },
+              };
+            }
             if (!isSafeReadOnlyCommand(args.command || "", undefined, pinnedWorkspace)) {
               return {
                 success: false,
