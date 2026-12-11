@@ -2084,6 +2084,7 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::io::Write;
 
     struct FailsAfterFirstRead(bool);
@@ -2115,6 +2116,27 @@ mod tests {
         let reader = BufReader::new(std::io::Cursor::new(bytes));
         let lines = read_all_lines(reader).unwrap();
         assert_eq!(lines, ["valid prefix", "invalid: \u{fffd}", "last line"]);
+    }
+
+    #[test]
+    fn read_bounded_rejects_growth_after_open_and_accepts_exact_cap() {
+        let path = std::env::temp_dir().join(format!("nexus-read-bounded-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"1234").unwrap();
+        let exact = File::open(&path).unwrap();
+        assert_eq!(read_bounded(&exact, 4).unwrap(), b"1234");
+
+        let opened_before_growth = File::open(&path).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"5")
+            .unwrap();
+        assert!(read_bounded(&opened_before_growth, 4)
+            .unwrap_err()
+            .contains("4 byte read limit"));
+        let _ = fs::remove_file(path);
     }
 
     #[test]
@@ -2929,16 +2951,10 @@ mod tests {
         let locked = base.join("locked.txt");
         fs::write(&locked, "keep").unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
-        // Root ignores the mode bit: a write still succeeds, so this assertion is not a confinement check there.
-        // SAFETY: geteuid takes no pointers and only reads this process's credential.
-        if unsafe { libc::geteuid() } != 0 {
-            assert!(
-                write_file_atomically(&locked, b"x", &base)
-                    .unwrap_err()
-                    .contains("read-only")
-            );
-            assert_eq!(fs::read_to_string(&locked).unwrap(), "keep");
-        }
+        assert!(write_file_atomically(&locked, b"x", &base)
+            .unwrap_err()
+            .contains("read-only"));
+        assert_eq!(fs::read_to_string(&locked).unwrap(), "keep");
 
         let linked = base.join("a.txt");
         fs::write(&linked, "one").unwrap();

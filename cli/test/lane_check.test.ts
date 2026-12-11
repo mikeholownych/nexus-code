@@ -55,7 +55,7 @@ test("a contributor docs PR passes and is labelled", () => {
 });
 
 test("a contributor may not touch maintainer-owned paths, including the review configuration", () => {
-  for (const p of [".github/workflows/ci.yml", ".github/contribution-lanes.json", ".coderabbit.yaml", "REVIEW.md", "scripts/lane_check.mjs", "cli/src/providers.generated.json"]) {
+  for (const p of [".github/workflows/ci.yml", ".github/contribution-lanes.json", ".coderabbit.yaml", "REVIEW.md", "scripts/lane_check.mjs", "cli/src/providers.generated.json", "cli/.env.local", "core/LICENSE-APACHE"]) {
     const r = run([p]);
     assert.equal(r.ok, false, p);
     assert.deepEqual(r.violations, [{ path: p, reason: "maintainer-owned path" }], p);

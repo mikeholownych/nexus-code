@@ -101,6 +101,51 @@ test("receipt key rejects oversized files before reading their contents", () => 
   }
 });
 
+test("failed receipt-key writes never publish an empty final key", { skip: process.platform !== "linux" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtreceipt-write-failure-"));
+  const key = path.join(root, ".config", "nexus", "receipt.key");
+  try {
+    const available = spawnSync("prlimit", ["--version"], { encoding: "utf8" });
+    if (available.error?.code === "ENOENT") return;
+    const script = `import { ensureReceiptKey } from './src/worktrunk/verification.ts'; try { ensureReceiptKey(process.env.HOME); process.exit(2); } catch { process.exit(0); }`;
+    const result = spawnSync("prlimit", ["--fsize=0", "--", process.execPath, "--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 10_000,
+      env: { ...process.env, HOME: root },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(key), false, "a partial key is never visible at the final path");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("hostile receipt keys fail closed for recording and merge", { skip: process.platform === "win32" }, () => {
+  const cases = ["symlink", "insecure mode", "malformed", "oversized"] as const;
+  for (const kind of cases) {
+    const f = fixture();
+    try {
+      const keyDir = path.join(f.home, ".config", "nexus");
+      fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+      const key = path.join(keyDir, "receipt.key");
+      if (kind === "symlink") {
+        const planted = path.join(f.root, "planted.key");
+        fs.writeFileSync(planted, `${"ab".repeat(32)}\n`, { mode: 0o600 });
+        fs.symlinkSync(planted, key);
+      } else if (kind === "insecure mode") {
+        fs.writeFileSync(key, `${"ab".repeat(32)}\n`, { mode: 0o644 });
+      } else if (kind === "malformed") {
+        fs.writeFileSync(key, "not-a-key\n", { mode: 0o600 });
+      } else {
+        fs.writeFileSync(key, Buffer.alloc(1024 * 1024, 0x61), { mode: 0o600 });
+      }
+      const before = git(f.repo, "rev-parse", "HEAD");
+      assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, `${kind}: recording is refused`);
+      assert.equal(f.wt(f.dir, ["merge"]).success, false, `${kind}: merge is refused`);
+      assert.equal(git(f.repo, "rev-parse", "HEAD"), before, `${kind}: target remains unchanged`);
+    } finally { f.cleanup(); }
+  }
+});
+
 test("a registry row with no mac or the wrong mac does not authorise a merge", () => {
   const f = fixture();
   try {

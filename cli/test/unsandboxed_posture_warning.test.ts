@@ -17,6 +17,8 @@ function runTransition(transition: "sandbox-none" | "read-write") {
       : new RustCoreBridge(process.cwd(), "bash", undefined, true, true, false, false);
     if (process.env.TRANSITION === "sandbox-none") bridge.setSandbox("none");
     else bridge.setReadOnly(false);
+    // A later eligible worker shares the once-per-process warning guard.
+    new RustCoreBridge(process.cwd(), "bash", undefined, false, false, "none", false);
     process.stdout.write(JSON.stringify(warnings));
   `;
   try {

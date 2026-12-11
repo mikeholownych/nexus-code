@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { operatorConfigHome } from "../config.js";
-import { mkdirVerified, openVerified, writeExclusiveVerified } from "../safe_fs.js";
+import { mkdirVerified, openVerified, readVerified, unlinkVerified, writeExclusiveVerified } from "../safe_fs.js";
 import { redactSecrets } from "../ui.js";
 import { statusOf } from "./core.js";
 import { git, gitOut, nestedRepositoryReason, parseSubmoduleStatus } from "./git.js";
@@ -55,10 +55,19 @@ export function ensureReceiptKey(home: string): Buffer {
   const existing = readReceiptKey(root);
   if (existing) return existing;
   const hex = randomBytes(RECEIPT_KEY_BYTES).toString("hex");
+  const temporary = `${file}.${randomBytes(12).toString("hex")}.tmp`;
+  let identity: ReturnType<typeof writeExclusiveVerified> | undefined;
   try {
-    writeExclusiveVerified(root, file, `${hex}\n`);
+    identity = writeExclusiveVerified(root, temporary, `${hex}\n`);
+    if (readVerified(root, temporary).trim() !== hex) throw new Error("temporary receipt key failed verification");
+    // A hard link publishes the fully written same-directory inode atomically and refuses to replace a raced key.
+    fs.linkSync(temporary, file);
   } catch (err: unknown) {
     if (errorCode(err) !== "EEXIST") throw err;
+  } finally {
+    if (identity) {
+      try { unlinkVerified(root, temporary, identity); } catch { /* keep the primary creation result */ }
+    }
   }
   const created = readReceiptKey(root);
   if (!created) throw new Error("receipt key could not be read after it was created");
