@@ -148,9 +148,8 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     assert.equal(deletion.removedFromKeychain, true);
     assert.equal(readApiKey(variable, options), undefined);
   } finally {
-    // The test account is scoped to this throwaway HOME and unique service. Remove it even
-    // after assertion failures so hosted runners never retain test credentials. The macOS
-    // workflow owns its HOME because Keychain preferences are scoped to that same home.
+    // The test account is scoped to an isolated Nexus config home and unique service. Remove
+    // it even after assertion failures so the ephemeral native-platform runner retains no test credentials.
     try { if (nativeAvailable) deleteApiKey(variable, options); } finally {
       if (ownsHome) fs.rmSync(home, { recursive: true, force: true });
     }

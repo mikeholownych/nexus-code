@@ -59,38 +59,11 @@ jobs:
         run: |
           set -euo pipefail
           RUN_HOME="$(mktemp -d)"
-          KEYCHAIN_PATH="$RUN_HOME/nexus-test.keychain-db"
-          ORIGINAL_KEYCHAINS_FILE="$(mktemp)"
-          ORIGINAL_DEFAULT_KEYCHAIN_FILE="$(mktemp)"
-          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
           chmod 700 "$RUN_HOME"
-          export HOME="$RUN_HOME"
           export NEXUS_KEYCHAIN_PLATFORM_HOME="$RUN_HOME"
-          security list-keychains -d user > "$ORIGINAL_KEYCHAINS_FILE"
-          security default-keychain -d user > "$ORIGINAL_DEFAULT_KEYCHAIN_FILE" || true
           cleanup() {
-            python3 - "$ORIGINAL_KEYCHAINS_FILE" "$ORIGINAL_DEFAULT_KEYCHAIN_FILE" <<'PY'
-          import subprocess, sys
-          with open(sys.argv[1], encoding="utf-8") as source:
-              keychains = [line.strip().strip('"') for line in source if line.strip()]
-          with open(sys.argv[2], encoding="utf-8") as source:
-              default_keychain = source.read().strip().strip('"')
-          if keychains:
-              subprocess.run(["security", "list-keychains", "-d", "user", "-s", *keychains], check=False)
-          if default_keychain:
-              subprocess.run(["security", "default-keychain", "-d", "user", "-s", default_keychain], check=False)
-          PY
-            security delete-keychain "$KEYCHAIN_PATH" || true
-            python3 -c 'import os,sys; os.unlink(sys.argv[1])' "$ORIGINAL_KEYCHAINS_FILE"
-            python3 -c 'import os,sys; os.unlink(sys.argv[1])' "$ORIGINAL_DEFAULT_KEYCHAIN_FILE"
             python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$RUN_HOME"
           }
           trap cleanup EXIT
-          mkdir -p "$RUN_HOME/Library/Keychains"
-          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-          security list-keychains -d user -s "$KEYCHAIN_PATH"
-          security default-keychain -d user -s "$KEYCHAIN_PATH"
           export NEXUS_KEYCHAIN_CAPTURE_NATIVE_DIAGNOSTICS=1
           node --import tsx --test test/keychain.platform.test.ts
