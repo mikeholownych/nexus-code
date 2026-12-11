@@ -32,7 +32,7 @@ describe("config", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-shell-credential-origin-"));
     try {
       fs.mkdirSync(path.join(home, ".config", "nexus"), { recursive: true });
-      fs.writeFileSync(path.join(home, ".config", "nexus", "config.env"), "LOCAL_LLM_ENDPOINT=https://config.example/v1\n");
+      fs.writeFileSync(path.join(home, ".config", "nexus", "config.env"), "LOCAL_LLM_ENDPOINT=https://config.example/v1\nLOCAL_LLM_CREDENTIAL_ORIGIN=https://config.example\n");
       const run = spawnSync(process.execPath, [
         "--import", "tsx", "--input-type=module", "-e",
         'const { loadEnvironment, buildConfig } = await import("./src/config.ts"); const { mayBindCredential } = await import("./src/client.ts"); loadEnvironment(); const config = buildConfig({ endpoint: "https://config.example/v1" }); process.stdout.write(JSON.stringify({ endpoint: config.endpoint, credentialOrigin: config.credentialOrigin, mayBindToConfigEndpoint: mayBindCredential(config.apiKey, config.endpoint) }));',

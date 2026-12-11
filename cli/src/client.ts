@@ -166,8 +166,8 @@ function storedCredentialHomes(): { gateway?: string; listed: Set<string>; envKe
   const invalidCredentialOrigin = Boolean(configuredCredentialOrigin && !originOf(configuredCredentialOrigin));
   // A malformed explicit binding is not equivalent to an absent binding. Do not fall back to the currently
   // selected endpoint, which could silently attach a legacy key to a different gateway.
-  const envKeyOrigin = invalidCredentialOrigin ? undefined : originOf(configuredCredentialOrigin)
-    ?? originOf(shellCredentialSetting("LOCAL_LLM_ENDPOINT"))
+  const envKeyOrigin = invalidCredentialOrigin ? undefined : originOf(shellCredentialSetting("LOCAL_LLM_ENDPOINT"))
+    ?? originOf(configuredCredentialOrigin)
     ?? originOf(authoritySetting("LOCAL_LLM_ENDPOINT"));
   const gateway = invalidCredentialOrigin ? undefined : originOf(configuredCredentialOrigin)
     ?? originOf(file.LOCAL_LLM_ENDPOINT)
@@ -242,7 +242,7 @@ export function environmentCredential(operatorEndpoint: string): { apiKey: strin
   if (operatorKey === apiKey) {
     return {
       apiKey,
-      origin: originOf(configuredCredentialOrigin ?? shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? authoritySetting("LOCAL_LLM_ENDPOINT") ?? operatorEndpoint),
+      origin: originOf(shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? configuredCredentialOrigin ?? authoritySetting("LOCAL_LLM_ENDPOINT") ?? operatorEndpoint),
     };
   }
   if (isStoredCredential(apiKey)) return undefined;
