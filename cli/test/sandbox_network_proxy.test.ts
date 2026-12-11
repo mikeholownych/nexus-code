@@ -135,8 +135,8 @@ test("proxy times out an incomplete CONNECT header", async (t) => {
   await once(client, "close");
 });
 
-test("proxy refuses DNS answers that include private addresses before opening tunnel", async (t) => {
-  for (const answers of [["93.184.216.34", "127.0.0.1"], ["::ffff:7f00:1"], ["::7f00:1"], ["fe80::1"], ["fc00::1"], ["100::1"], ["100:0:0:1::1"], ["3fff::1"], ["5f00::1"]]) {
+test("proxy refuses private and special DNS answers before opening tunnel", async (t) => {
+  for (const answers of [["93.184.216.34", "127.0.0.1"], ["::ffff:7f00:1"], ["::7f00:1"], ["fe80::1"], ["fc00::1"], ["100::1"], ["100:0:0:1::1"], ["3fff::1"], ["5f00::1"], ["192.88.99.2"]]) {
     const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => answers });
     t.after(() => proxy.close());
     await proxy.listen();

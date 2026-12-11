@@ -154,6 +154,7 @@ function isSafePublicAddress(address: string): boolean {
   if (family === 4) {
     const n = parseIPv4(address);
     if (n === undefined) return false;
+    // 0xc0586300/24 is 192.88.99.0/24, deprecated 6to4 relay anycast.
     const blocked: Array<[bigint, number]> = [[0x00000000n,8],[0x0a000000n,8],[0x64400000n,10],[0x7f000000n,8],[0xa9fe0000n,16],[0xac100000n,12],[0xc0000000n,24],[0xc0000200n,24],[0xc0586300n,24],[0xc0a80000n,16],[0xc6120000n,15],[0xc6336400n,24],[0xcb007100n,24],[0xe0000000n,4],[0xf0000000n,4]];
     return !blocked.some(([base, bits]) => (n >> BigInt(32 - bits)) === (base >> BigInt(32 - bits)));
   }
