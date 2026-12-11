@@ -258,11 +258,19 @@ test("Seatbelt can launch with the generated profile on the hosted macOS runner"
       stdout: result.stdout,
       stderr: result.stderr,
     });
+    const profileVariants = [
+      ["deny-default", "(version 1)\n(deny default)"],
+      ["deny-default-process-star", "(version 1)\n(deny default)\n(allow process*)"],
+      ["deny-default-explicit-process", "(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)"],
+      ["deny-default-explicit-process-and-system-reads", minimal.replace("(allow process*)", "(allow process-exec)\n(allow process-fork)")],
+    ] as const;
+    const variantResults = profileVariants.map(([name, value]) => ({ name, ...describe(run(value)) }));
     const results = {
       plain: describe(plainResult),
       allowDefault: describe(allowDefaultResult),
       minimal: describe(minimalResult),
       generated: describe(generatedResult),
+      variants: variantResults,
     };
     assert.deepEqual(
       [plainResult.status, allowDefaultResult.status, minimalResult.status, generatedResult.status],
