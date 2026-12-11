@@ -7,8 +7,12 @@ import * as path from "node:path";
 import { randomBytes } from "node:crypto";
 import {
   deleteApiKey,
+  deleteKeychainSecret,
   detectKeychainBackend,
+  getKeychainSecret,
+  keychainAccountFor,
   readApiKey,
+  setKeychainSecret,
   storeApiKey,
 } from "../src/keychain.js";
 
@@ -24,31 +28,39 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
   const expectedBackend = process.platform === "darwin" ? "macos-keychain" : "linux-libsecret";
   const variable = "NEXUS_PLATFORM_TEST_API_KEY";
   const secret = `platform-test-${randomBytes(24).toString("hex")}`;
+  const options = { home, env, service };
+  const account = keychainAccountFor(home, variable);
   let nativeAvailable = false;
   try {
-    const status = detectKeychainBackend({ home, env, service });
+    const status = detectKeychainBackend(options);
     assert.equal(status.available, true, `Native keychain is unavailable: ${"reason" in status ? status.reason : "unknown"}`);
     if (!status.available) return;
     nativeAvailable = true;
     assert.equal(status.backend, expectedBackend);
 
-    const stored = storeApiKey(variable, secret, { home, env, service });
+    assert.deepEqual(getKeychainSecret(account, options), { status: "not_found", backend: expectedBackend });
+    const nativeWrite = setKeychainSecret(account, secret, options);
+    assert.equal(nativeWrite.stored, true, `Native keychain write failed: ${"error" in nativeWrite ? nativeWrite.error ?? nativeWrite.reason : "unknown"}`);
+    assert.deepEqual(getKeychainSecret(account, options), { status: "found", value: secret, backend: expectedBackend });
+    assert.equal(deleteKeychainSecret(account, options).deleted, true);
+
+    const stored = storeApiKey(variable, secret, options);
     assert.equal(stored.storage, "keychain", "successful native service use must not persist the secret as config.env fallback");
     assert.equal(stored.backend, expectedBackend);
     assert.equal(fs.existsSync(path.join(home, ".config", "nexus", "config.env")), false);
-    assert.deepEqual(readApiKey(variable, { home, env, service }), {
+    assert.deepEqual(readApiKey(variable, options), {
       value: secret,
       storage: "keychain",
       backend: expectedBackend,
     });
 
-    const deletion = deleteApiKey(variable, { home, env, service });
+    const deletion = deleteApiKey(variable, options);
     assert.equal(deletion.removedFromKeychain, true);
-    assert.equal(readApiKey(variable, { home, env, service }), undefined);
+    assert.equal(readApiKey(variable, options), undefined);
   } finally {
     // The test account is scoped to this throwaway HOME and unique service. Remove it even
     // after assertion failures so hosted runners never retain test credentials.
-    try { if (nativeAvailable) deleteApiKey(variable, { home, env, service }); } finally {
+    try { if (nativeAvailable) deleteApiKey(variable, options); } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
   }
