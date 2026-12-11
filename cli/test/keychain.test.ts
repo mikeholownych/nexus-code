@@ -39,7 +39,7 @@ import {
   saveLocalEndpointCredential,
   setCredentialStoreWriteForTests,
 } from "../src/credentials.js";
-import { mayBindCredential, setCredentialAuthority } from "../src/client.js";
+import { environmentCredential, mayBindCredential, setCredentialAuthority, storedCredentialFor } from "../src/client.js";
 
 interface FakeKeyringCall {
   command: string;
@@ -621,6 +621,77 @@ describe("S-4 API key store with config.env fallback", () => {
       return true;
     });
     assert.equal(readApiKey("ANTHROPIC_API_KEY", fallbackEnv), undefined);
+  });
+
+  test("migrates a legacy config.env API key into an available OS keychain when it is read", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const options: KeychainEnvironment = {
+      platform: "darwin", env: {}, home,
+      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    const configEnv = path.join(home, ".config/nexus/config.env");
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-legacy-config-key", home);
+    writeConfigEnvSecret("NEXUS_MODEL", "gpt-4o", home);
+
+    assert.deepEqual(readApiKey("OPENAI_API_KEY", options), {
+      value: "sk-legacy-config-key", storage: "keychain", backend: "macos-keychain",
+    });
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined);
+    assert.equal(parseDotenv(fs.readFileSync(configEnv, "utf8")).NEXUS_MODEL, "gpt-4o");
+    assert.equal(mac.entries.get(`${DEFAULT_KEYCHAIN_SERVICE}\0${keychainAccountFor(home, "OPENAI_API_KEY")}`), "sk-legacy-config-key");
+  });
+
+  test("does not expose a legacy config.env key when migration fails against an available keychain", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    mac.setFailure("set", { status: 1, stdout: "", stderr: "keychain locked" });
+    const options: KeychainEnvironment = {
+      platform: "darwin", env: {}, home,
+      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    };
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-legacy-keychain-write-fails", home);
+
+    assert.equal(readApiKey("OPENAI_API_KEY", options), undefined);
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-legacy-keychain-write-fails");
+  });
+
+  test("reads a marked file fallback without rewriting it when the OS keychain is unavailable", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const options: KeychainEnvironment = {
+      platform: "darwin", env: { NEXUS_DISABLE_KEYCHAIN: "1" }, home,
+    };
+    const stored = storeApiKey("OPENAI_API_KEY", "sk-explicit-file-fallback", options);
+    assert.equal(stored.storage, "config.env");
+    const file = path.join(home, ".config/nexus/config.env");
+    const before = fs.statSync(file, { bigint: true });
+
+    assert.deepEqual(readApiKey("OPENAI_API_KEY", options), {
+      value: "sk-explicit-file-fallback", storage: "config.env", file,
+    });
+    const after = fs.statSync(file, { bigint: true });
+    assert.equal(after.ino, before.ino, "a read does not replace the file while the OS keychain is unavailable");
+  });
+
+  test("routes the legacy LOCAL_LLM_API_KEY through the keychain-bound gateway credential path", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    setKeychainEnvironmentForTests({
+      platform: "darwin", env: {}, home,
+      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
+    });
+    const endpoint = "https://gateway.example.test/v1";
+    setCredentialAuthority({ LOCAL_LLM_ENDPOINT: endpoint, LOCAL_LLM_API_KEY: "sk-legacy-gateway-key" }, home, {});
+    writeConfigEnvSecret("LOCAL_LLM_API_KEY", "sk-legacy-gateway-key", home);
+    process.env.LOCAL_LLM_API_KEY = "sk-legacy-gateway-key"; // as loadEnvironment leaves the legacy dotenv value in process.env
+
+    assert.equal(storedCredentialFor(endpoint), "sk-legacy-gateway-key");
+    assert.equal(readConfigEnvSecret("LOCAL_LLM_API_KEY", home), undefined);
+    assert.equal(environmentCredential(endpoint), undefined, "a config.env value is not reclassified as a shell credential");
   });
 
   test("refuses symlinked config.env and invalid names/values", () => {
