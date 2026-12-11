@@ -1063,8 +1063,11 @@ export class InformationFlowBoundary {
 
     // Every match with its place in the text; overlaps are resolved once all classifiers have run.
     const matches: PositionedMatch[] = [];
-    const isReference = (value: string): boolean =>
-      value.startsWith("[NEXUS_SEC_REF_") || value.startsWith("[SECRET_REF_") || value.startsWith("[REDACTED:");
+    const isReference = (value: string): boolean => {
+      // The high-entropy tokenizer separates brackets before this check, so accept both the full marker and its token form.
+      const marker = value.startsWith("[") ? value.slice(1) : value;
+      return marker.startsWith("NEXUS_SEC_REF_") || marker.startsWith("SECRET_REF_") || value.startsWith("[REDACTED:");
+    };
 
     // 1. Explicit Operator Classifications (DATA-002: Category 1)
     const explicitList = [

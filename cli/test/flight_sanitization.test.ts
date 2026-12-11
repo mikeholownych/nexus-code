@@ -59,6 +59,13 @@ test("FlightRecorder irreversibly sanitizes nested secrets before appended disk 
   assert.equal(lines[6].payload.arguments.path, "src/other.ts");
 });
 
+test("high entropy classification preserves a reference after tokenization removes brackets", () => {
+  const boundary = new InformationFlowBoundary();
+  const reference = "[NEXUS_SEC_REF_421c0a7b6d0ee1c34e3d78f1685b6d95]";
+
+  assert.deepEqual(boundary.classifyText(`receipt ${reference}`, []), []);
+});
+
 test("rehydrated local tool arguments execute under fullAccess while flight and audit evidence stay redacted", async () => {
   const boundary = new InformationFlowBoundary();
   const credential = `ghp_${"r".repeat(36)}`;
