@@ -20,6 +20,7 @@ pub struct ToolCallCard {
     pub tool_name: String,
     pub result: String,
     pub metadata: ToolCallMetadata,
+    pub preview_note: Option<String>,
     pub detail: String,
 }
 
@@ -40,12 +41,28 @@ impl ToolCallCard {
         detail: impl Into<String>,
     ) -> Self {
         let detail = detail.into();
+        let mut preview_note = None;
         metadata.preview = if metadata.preview.is_empty() {
             detail
                 .lines()
                 .take(MAX_PREVIEW_LINES)
                 .map(str::to_owned)
                 .collect()
+        } else if metadata.preview.len() > MAX_PREVIEW_LINES {
+            let omitted = metadata.total_lines.saturating_sub(metadata.preview.len());
+            let mut tail = metadata
+                .preview
+                .into_iter()
+                .rev()
+                .take(MAX_PREVIEW_LINES - 1)
+                .collect::<Vec<_>>();
+            tail.reverse();
+            if omitted > 0 {
+                preview_note = Some(format!(
+                    "… {omitted} earlier lines · output preview abbreviated"
+                ));
+            }
+            tail
         } else {
             metadata
                 .preview
@@ -58,6 +75,7 @@ impl ToolCallCard {
             tool_name: tool_name.into(),
             result: result.into(),
             metadata,
+            preview_note,
             detail,
         }
     }
@@ -125,7 +143,7 @@ impl CardsState {
         let content_lines = if self.is_expanded(index) {
             card.detail.lines().count().clamp(1, MAX_DETAIL_LINES)
         } else {
-            card.metadata.preview.len()
+            card.metadata.preview.len() + usize::from(card.preview_note.is_some())
         };
         Some((content_lines as u16).saturating_add(3))
     }
@@ -247,7 +265,7 @@ pub fn render_tool_card(
                 body,
             );
         } else {
-            let preview = card
+            let mut preview = card
                 .metadata
                 .preview
                 .iter()
@@ -258,6 +276,15 @@ pub fn render_tool_card(
                     ))
                 })
                 .collect::<Vec<_>>();
+            if let Some(note) = &card.preview_note {
+                preview.insert(
+                    0,
+                    Line::from(Span::styled(
+                        note.as_str(),
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                );
+            }
             frame.render_widget(Paragraph::new(preview).wrap(Wrap { trim: false }), body);
         }
     }
@@ -492,6 +519,42 @@ mod tests {
         let text = buffer_text(terminal.backend());
         assert!(text.contains("exit 0 · 50ms · 121 lines"), "{text:?}");
         assert!(text.contains("Run seq"), "{text:?}");
+    }
+
+    #[test]
+    fn long_output_cards_show_omission_count_and_tail_within_four_preview_rows() {
+        let preview = (116..=120)
+            .map(|line| line.to_string())
+            .chain(std::iter::once("esc:end".to_owned()))
+            .collect::<Vec<_>>();
+        let state = CardsState::new(vec![ToolCallCard::new(
+            "call-output",
+            "Run seq 1 120",
+            "success",
+            ToolCallMetadata {
+                exit_status: Some(0),
+                duration_ms: 50,
+                total_lines: 121,
+                preview: preview.clone(),
+            },
+            preview.join("\n"),
+        )]);
+        let backend = TestBackend::new(86, 9);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_tool_cards(frame, frame.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("… 115 earlier lines"), "{text:?}");
+        assert!(
+            text.contains("119") && text.contains("120") && text.contains("esc:end"),
+            "{text:?}"
+        );
+        assert!(
+            !text.lines().any(|line| line.trim() == "116"),
+            "the collapsed preview should show the tail: {text:?}"
+        );
+        assert_eq!(state.card_height(0), Some(7));
     }
 
     #[test]
