@@ -105,7 +105,11 @@ function currentHeadOwnerApproval(reviews, headSha, repositoryOwner) {
   return review?.state === "APPROVED";
 }
 
-export function evaluateSecurityReviewGate({ changedFiles, headSha, checkRuns = [], statuses = [], reviews = [], repositoryOwner }) {
+function isReleaseBranch(ref) {
+  return typeof ref === "string" && /^release\/v\d+\.\d+\.\d+$/.test(ref);
+}
+
+export function evaluateSecurityReviewGate({ changedFiles, headSha, baseRefName, checkRuns = [], statuses = [], reviews = [], repositoryOwner }) {
   const filePaths = changedFiles.map((file) => typeof file === "string"
     ? [file]
     : [file.filename, file.previous_filename].filter((value) => typeof value === "string"));
@@ -123,7 +127,8 @@ export function evaluateSecurityReviewGate({ changedFiles, headSha, checkRuns = 
     return { passed: true, reason: "CodeRabbit completed a review of the current head", sensitiveFiles };
   }
 
-  if (currentHeadCodeRabbitUnavailable(checkRuns, statuses, headSha)
+  if (isReleaseBranch(baseRefName)
+    && currentHeadCodeRabbitUnavailable(checkRuns, statuses, headSha)
     && currentHeadOwnerApproval(reviews, headSha, repositoryOwner)) {
     return {
       passed: true,
@@ -187,6 +192,7 @@ export async function runSecurityReviewGate({ event, apiUrl, repository, token, 
     if (!headSha) throw new Error("GitHub API did not return the pull request head SHA");
     const baseSha = pull.base?.sha;
     if (!baseSha) throw new Error("GitHub API did not return the pull request base SHA");
+    const baseRefName = pull.base?.ref;
     if (headSha !== eventHeadSha) {
       throw new Error(`pull request head mismatch: event ${eventHeadSha}, API ${headSha}`);
     }
@@ -207,12 +213,12 @@ export async function runSecurityReviewGate({ event, apiUrl, repository, token, 
       throw new Error(`incomplete PR data: comparison returned ${Array.isArray(files) ? files.length : 0}/${changedFiles} changed files`);
     }
     const current = await apiGet(`${root}/pulls/${pullNumber}`, token);
-    if (current.head?.sha !== headSha || current.base?.sha !== baseSha) {
+    if (current.head?.sha !== headSha || current.base?.sha !== baseSha || current.base?.ref !== baseRefName) {
       throw new Error("PR head changed while it was being read; the run for the new revision must report its status");
     }
 
     const repositoryOwner = repository.split("/")[0];
-    const result = evaluateSecurityReviewGate({ changedFiles: files, headSha, checkRuns, statuses, reviews, repositoryOwner });
+    const result = evaluateSecurityReviewGate({ changedFiles: files, headSha, baseRefName, checkRuns, statuses, reviews, repositoryOwner });
     if (result.passed || attempt >= pollAttempts) return { ...result, headSha, sensitiveFiles: result.sensitiveFiles };
     await sleep(pollIntervalMs);
   }

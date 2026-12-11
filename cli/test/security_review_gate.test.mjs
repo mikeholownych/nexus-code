@@ -317,6 +317,7 @@ test("accepts the repository owner's exact-head approval when CodeRabbit is disa
   const result = evaluateSecurityReviewGate({
     changedFiles: ["core/src/file_ops.rs"],
     headSha,
+    baseRefName: "release/v1.4.0",
     repositoryOwner: "nexus-owner",
     statuses: [disabledStatus],
     reviews: [ownerApproval],
@@ -340,6 +341,7 @@ test("accepts the repository owner's exact-head approval when CodeRabbit is rate
   const result = evaluateSecurityReviewGate({
     changedFiles: ["cli/src/sandbox.ts"],
     headSha,
+    baseRefName: "release/v1.4.0",
     repositoryOwner: "nexus-owner",
     checkRuns: [rateLimitedCheck],
     reviews: [ownerApproval],
@@ -353,6 +355,24 @@ test("owner approval is not a fallback without explicit CodeRabbit rate-limit or
     changedFiles: ["core/src/file_ops.rs"],
     headSha,
     repositoryOwner: "nexus-owner",
+    reviews: [{ commit_id: headSha, user: { login: "nexus-owner" }, state: "APPROVED" }],
+  });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
+test("owner fallback does not apply outside release branches", () => {
+  const result = evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"],
+    headSha,
+    baseRefName: "main",
+    repositoryOwner: "nexus-owner",
+    statuses: [{
+      context: "CodeRabbit",
+      state: "success",
+      description: "Review skipped: reviews are disabled for this base branch",
+      avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+    }],
     reviews: [{ commit_id: headSha, user: { login: "nexus-owner" }, state: "APPROVED" }],
   });
   assert.equal(result.passed, false);
@@ -388,7 +408,7 @@ test("loads the repository owner and accepts that owner's approval for the API-r
   t.after(() => { globalThis.fetch = originalFetch; });
   globalThis.fetch = async (url) => {
     const value = String(url);
-    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha }, base: { sha: baseSha }, changed_files: 1 });
+    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha }, base: { sha: baseSha, ref: "release/v1.4.0" }, changed_files: 1 });
     if (value.includes(`/compare/${baseSha}...${headSha}?`)) return Response.json({ files: [{ filename: "core/src/file_ops.rs" }] });
     if (value.includes(`/commits/${headSha}/statuses?`)) return Response.json([{
       context: "CodeRabbit",
