@@ -48,8 +48,8 @@ export function parseSandboxValue(raw: string | true | undefined): { engine?: Sa
 }
 
 const SHARED_RESIDUAL = [
-  "no seccomp filter under Bubblewrap: every system call the kernel offers an unprivileged process stays reachable",
-  "commands run as the operator's own user: the sandbox is a mount and network namespace, not a second account",
+  "Bubblewrap uses namespaces without an additional Nexus seccomp filter; macOS uses Seatbelt policy",
+  "sandboxed commands still run as the operator's user, not a separate account",
   "MCP servers and plugins are not sandboxed",
 ] as const;
 
@@ -57,7 +57,7 @@ const WRITE_RESIDUAL = [
   "broad host reads: / is bound read-only, so /etc, /usr and every other world-readable file outside HOME can be read",
   "the writable workspace includes .git (hooks, config) and ignored trees such as node_modules, which tools run later on the host may execute",
   "toolchain directories under HOME (PATH entries and the fixed list) are readable",
-  "under engine auto with no engine available the native worker runs unconfined, while commands are still refused",
+  "if the default sandbox engine is unavailable, session startup is refused unless the operator explicitly passes --sandbox none",
 ] as const;
 
 /** What each profile is, in terms of today's settings, and what it does not protect against. */

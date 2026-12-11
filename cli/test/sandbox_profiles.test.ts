@@ -273,7 +273,7 @@ test("Seatbelt can re-admit read-only dependency directories below a masked chec
   fs.mkdirSync(workspace, { recursive: true });
   try {
     const profile = seatbeltCommand("true", workspace, { network: false, hideDirectories: [checkout], readOnlyDirectories: [dependency] })[2];
-    const denied = `(deny file-read* (subpath "${checkout}"))`;
+    const denied = `(deny file-read* (subpath "${fs.realpathSync(checkout)}"))`;
     const writeDenied = `(deny file-write* (subpath "${dependency}"))`;
     const readAllowed = `(allow file-read* (subpath "${dependency}"))`;
     assert.ok(profile.includes(denied), "the source checkout stays hidden");
@@ -528,6 +528,9 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
   const home = path.join(root, "home");
   const state = path.join(home, ".nexus");
   const receiptKey = path.join(home, ".config", "nexus", "receipt.key");
+  const configEnv = path.join(home, ".config", "nexus", "config.env");
+  const cargoCredentials = path.join(home, ".cargo", "credentials.toml");
+  const tokenDirectory = path.join(home, ".local", "share", "nexus", "sidecar-token");
   const keyringFile = path.join(home, ".local", "share", "keyrings", "login.keyring");
   const cacheCredential = path.join(home, ".cache", "credential-cache");
   const localTool = path.join(home, ".local", "bin", "safe-tool");
@@ -535,6 +538,13 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
   fs.mkdirSync(home);
   fs.mkdirSync(state);
   fs.writeFileSync(path.join(state, "sentinel"), "state-secret");
+  fs.mkdirSync(path.dirname(configEnv), { recursive: true });
+  fs.writeFileSync(configEnv, "API_KEY=cloud-secret\n");
+  fs.mkdirSync(path.dirname(cargoCredentials), { recursive: true });
+  fs.writeFileSync(cargoCredentials, "token = 'cargo-secret'\n");
+  fs.mkdirSync(tokenDirectory, { recursive: true });
+  fs.writeFileSync(path.join(tokenDirectory, "token"), "sidecar-token-secret");
+  hideDirectoryFromSandbox(tokenDirectory);
   fs.mkdirSync(path.dirname(keyringFile), { recursive: true });
   fs.writeFileSync(keyringFile, "keyring-secret");
   fs.mkdirSync(path.dirname(cacheCredential), { recursive: true });
@@ -568,6 +578,9 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
     fs.writeFileSync(receiptKey, "receipt-secret");
     const protectedRead = run([
       'if cat "$HOME/.config/nexus/receipt.key" >/dev/null 2>&1; then echo KEY_READ; else echo KEY_DENIED; fi',
+      'if cat "$HOME/.config/nexus/config.env" >/dev/null 2>&1; then echo CONFIG_ENV_READ; else echo CONFIG_ENV_DENIED; fi',
+      'if cat "$HOME/.cargo/credentials.toml" >/dev/null 2>&1; then echo CARGO_CREDENTIAL_READ; else echo CARGO_CREDENTIAL_DENIED; fi',
+      'if cat "$HOME/.local/share/nexus/sidecar-token/token" >/dev/null 2>&1; then echo TOKEN_READ; else echo TOKEN_DENIED; fi',
       'if cat "$HOME/.local/share/keyrings/login.keyring" >/dev/null 2>&1; then echo KEYRING_READ; else echo KEYRING_DENIED; fi',
       'if cat "$HOME/.cache/credential-cache" >/dev/null 2>&1; then echo CACHE_CREDENTIAL_READ; else echo CACHE_CREDENTIAL_DENIED; fi',
       'if printf forged > "$HOME/.local/share/keyrings/login.keyring" 2>/dev/null; then echo KEYRING_WRITE; else echo KEYRING_WRITE_DENIED; fi',
@@ -579,6 +592,9 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
     ].join("; "));
     assert.equal(protectedRead.status, 0, protectedRead.stderr);
     assert.match(protectedRead.stdout, /KEY_DENIED/);
+    assert.match(protectedRead.stdout, /CONFIG_ENV_DENIED/);
+    assert.match(protectedRead.stdout, /CARGO_CREDENTIAL_DENIED/);
+    assert.match(protectedRead.stdout, /TOKEN_DENIED/);
     assert.match(protectedRead.stdout, /KEYRING_DENIED/);
     assert.match(protectedRead.stdout, /CACHE_CREDENTIAL_DENIED/);
     assert.match(protectedRead.stdout, /KEYRING_WRITE_DENIED/);
@@ -588,6 +604,9 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
     assert.match(protectedRead.stdout, /STATE_READ_DENIED/);
     assert.match(protectedRead.stdout, /STATE_WRITE_DENIED/);
     assert.equal(fs.readFileSync(receiptKey, "utf8"), "receipt-secret");
+    assert.equal(fs.readFileSync(configEnv, "utf8"), "API_KEY=cloud-secret\n");
+    assert.equal(fs.readFileSync(cargoCredentials, "utf8"), "token = 'cargo-secret'\n");
+    assert.equal(fs.readFileSync(path.join(tokenDirectory, "token"), "utf8"), "sidecar-token-secret");
     assert.equal(fs.readFileSync(keyringFile, "utf8"), "keyring-secret");
     assert.equal(fs.readFileSync(cacheCredential, "utf8"), "cached-credential");
     assert.equal(fs.readFileSync(path.join(state, "sentinel"), "utf8"), "state-secret");
@@ -1097,14 +1116,18 @@ describe("the posture describer", () => {
 
   test("every profile documents its residual holes", () => {
     const all = (name: SandboxProfileName) => PROFILE_SPECS[name].residual.join("\n");
+    const allProfiles = SANDBOX_PROFILE_NAMES.map(all).join("\n");
+    assert.doesNotMatch(allProfiles, /engine auto with no engine available.*worker runs unconfined/i);
+    assert.match(allProfiles, /Bubblewrap uses namespaces without an additional Nexus seccomp filter/i);
+    assert.match(allProfiles, /macOS uses Seatbelt policy/i);
     assert.match(all(":workspace"), /broad host reads/);
     assert.match(all(":workspace"), /node_modules/);
-    assert.match(all(":workspace"), /operator's own user/);
+    assert.match(all(":workspace"), /operator's user/);
     assert.match(all(":network"), /unrestricted egress/);
     assert.match(all(":network"), /broad host reads/);
-    assert.match(all(":read-only"), /operator's own user/);
+    assert.match(all(":read-only"), /operator's user/);
     assert.doesNotMatch(all(":read-only"), /broad host reads/);
-    for (const name of SANDBOX_PROFILE_NAMES) assert.match(all(name), /no seccomp/);
+    for (const name of SANDBOX_PROFILE_NAMES) assert.match(all(name), /without an additional Nexus seccomp filter/);
   });
 });
 
