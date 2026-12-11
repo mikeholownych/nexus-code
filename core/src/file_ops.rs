@@ -2133,9 +2133,11 @@ mod tests {
             .unwrap()
             .write_all(b"5")
             .unwrap();
-        assert!(read_bounded(&opened_before_growth, 4)
-            .unwrap_err()
-            .contains("4 byte read limit"));
+        assert!(
+            read_bounded(&opened_before_growth, 4)
+                .unwrap_err()
+                .contains("4 byte read limit")
+        );
         let _ = fs::remove_file(path);
     }
 
@@ -2951,9 +2953,11 @@ mod tests {
         let locked = base.join("locked.txt");
         fs::write(&locked, "keep").unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(write_file_atomically(&locked, b"x", &base)
-            .unwrap_err()
-            .contains("read-only"));
+        assert!(
+            write_file_atomically(&locked, b"x", &base)
+                .unwrap_err()
+                .contains("read-only")
+        );
         assert_eq!(fs::read_to_string(&locked).unwrap(), "keep");
 
         let linked = base.join("a.txt");
