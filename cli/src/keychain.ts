@@ -81,7 +81,8 @@ export const DEFAULT_KEYCHAIN_SERVICE = "nexus-code";
 const MACOS_SECURITY_PATH = "/usr/bin/security";
 const LINUX_SECRET_TOOL_CANDIDATES = ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"];
 const MAX_MACOS_INTERACTIVE_COMMAND_BYTES = 1024;
-const COMMAND_TIMEOUT_MS = 5000;
+/** @internal Shared with the native platform test so diagnostics cannot outwait production commands. */
+export const KEYCHAIN_COMMAND_TIMEOUT_MS = 5000;
 const MAX_LIBSECRET_STDIN_BYTES = 8190;
 const ENV_VAR_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 
@@ -181,7 +182,7 @@ function defaultRunner(input: KeychainCommandInput): KeychainCommandResult {
     input: input.stdin,
     env: input.env,
     encoding: "utf8",
-    timeout: COMMAND_TIMEOUT_MS,
+    timeout: KEYCHAIN_COMMAND_TIMEOUT_MS,
     stdio: ["pipe", "pipe", "pipe"],
   });
   const errCode = result.error && typeof result.error === "object" && "code" in result.error
@@ -646,19 +647,47 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
   } catch {
     return undefined;
   }
-  if (Object.hasOwn(fileValues, marker)) {
-    if (fileValues[marker] !== "1") return undefined;
-    const fallback = fileValues[key]?.trim();
-    return fallback ? { value: fallback, storage: "config.env", file } : undefined;
+  const markedFallback = Object.hasOwn(fileValues, marker);
+  if (markedFallback && fileValues[marker] !== "1") return undefined;
+  const fallback = fileValues[key]?.trim();
+  if (markedFallback) {
+    if (!fallback) return undefined;
+    if (!detectKeychainBackend(resolved).available) return { value: fallback, storage: "config.env", file };
+    try {
+      // A fallback marker makes the file value authoritative over any orphaned keychain item.
+      const stored = storeApiKey(key, fallback, resolved);
+      return stored.storage === "keychain"
+        ? { value: fallback, storage: "keychain", backend: stored.backend }
+        : { value: fallback, storage: "config.env", file: stored.file };
+    } catch {
+      // An available but failing keychain must not cause plaintext fallback credentials to be used.
+      return undefined;
+    }
   }
   const account = keychainAccountFor(resolved.home, key);
   const read = getKeychainSecret(account, resolved);
   if (read.status === "found" && read.value) {
+    if (fallback) {
+      try {
+        removeConfigEnvSecret(key, resolved.home);
+      } catch {
+        return undefined;
+      }
+    }
     return { value: read.value, storage: "keychain", backend: read.backend };
   }
   if (read.status === "error") return undefined;
-  const fallback = fileValues[key]?.trim();
   if (fallback) {
+    if (read.status === "not_found") {
+      try {
+        const stored = storeApiKey(key, fallback, resolved);
+        return stored.storage === "keychain"
+          ? { value: fallback, storage: "keychain", backend: stored.backend }
+          : { value: fallback, storage: "config.env", file: stored.file };
+      } catch {
+        return undefined;
+      }
+    }
     return { value: fallback, storage: "config.env", file };
   }
   return undefined;

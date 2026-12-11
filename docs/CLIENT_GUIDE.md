@@ -19,7 +19,7 @@ On a terminal, running `nexus` with no arguments opens the live TUI; in non-inte
 
 ## Providers and local inference
 
-The quickstart configures an OpenAI-compatible local endpoint. Nexus also supports explicit providers and provider-specific authentication; see [Cloud providers](CLOUD_PROVIDERS.md) for model selection, API keys, sign-in flows, endpoint disclosure, credential storage, and failure recovery. Keep credentials in the operator environment or `~/.config/nexus/config.env` with mode 0600. Never commit keys, put them in task prompts, or use real keys in examples. Project `.env` files cannot choose a cloud destination.
+The quickstart configures an OpenAI-compatible local endpoint. Nexus also supports explicit providers and provider-specific authentication; see [Cloud providers](CLOUD_PROVIDERS.md) for model selection, API keys, sign-in flows, endpoint disclosure, credential storage, and failure recovery. Save provider API keys with `nexus connect <provider>` to use macOS Keychain or Linux libsecret when available. `~/.config/nexus/config.env` (mode 0600) is the fallback when the OS keychain is unavailable; shell environment keys are also supported explicitly. Never commit keys, put them in task prompts, or use real keys in examples. Project `.env` files cannot choose a cloud destination.
 
 ## Permissions and execution boundary
 
