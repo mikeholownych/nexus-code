@@ -66,7 +66,7 @@ jobs:
           chmod 700 "$RUN_HOME"
           export HOME="$RUN_HOME"
           security list-keychains -d user > "$ORIGINAL_KEYCHAINS_FILE"
-          security default-keychain -d user > "$ORIGINAL_DEFAULT_KEYCHAIN_FILE"
+          security default-keychain -d user > "$ORIGINAL_DEFAULT_KEYCHAIN_FILE" || true
           cleanup() {
             python3 - "$ORIGINAL_KEYCHAINS_FILE" "$ORIGINAL_DEFAULT_KEYCHAIN_FILE" <<'PY'
           import subprocess, sys
