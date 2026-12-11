@@ -173,6 +173,8 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
   const state = path.join(home, ".nexus");
   const socket = path.join(root, "runtime", "nexus-socket");
   fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".local", "share", "keyrings"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".cache"), { recursive: true });
   const nexusConfig = path.join(home, ".config", "nexus");
   fs.mkdirSync(path.join(home, ".cargo"), { recursive: true });
   fs.writeFileSync(path.join(home, ".cargo", "credentials.toml"), "token = 'workspace-secret'");
@@ -183,7 +185,15 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
   hideDirectoryFromSandbox(socket);
   try {
     const profile = seatbeltCommand("true", home, { network: true })[2];
-    for (const hiddenPath of [state, socket, path.join(home, ".ssh"), nexusConfig, path.join(home, ".cargo", "credentials.toml")]) {
+    for (const hiddenPath of [
+      state,
+      socket,
+      path.join(home, ".ssh"),
+      nexusConfig,
+      path.join(home, ".local"),
+      path.join(home, ".cache"),
+      path.join(home, ".cargo", "credentials.toml"),
+    ]) {
       assert.ok(profile.includes(`(deny file-read* (subpath "${hiddenPath}"))`), `${hiddenPath} is unreadable`);
       assert.ok(profile.includes(`(deny file-write* (subpath "${hiddenPath}"))`), `${hiddenPath} is unwritable`);
       assert.ok(profile.indexOf(`(deny file-read* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace read grant`);
@@ -205,9 +215,15 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
   const home = path.join(root, "home");
   const state = path.join(home, ".nexus");
   const receiptKey = path.join(home, ".config", "nexus", "receipt.key");
+  const keyringFile = path.join(home, ".local", "share", "keyrings", "login.keyring");
+  const cacheCredential = path.join(home, ".cache", "credential-cache");
   fs.mkdirSync(home);
   fs.mkdirSync(state);
   fs.writeFileSync(path.join(state, "sentinel"), "state-secret");
+    fs.mkdirSync(path.dirname(keyringFile), { recursive: true });
+    fs.writeFileSync(keyringFile, "keyring-secret");
+    fs.mkdirSync(path.dirname(cacheCredential), { recursive: true });
+    fs.writeFileSync(cacheCredential, "cached-credential");
   process.env.HOME = home;
   process.env.NEXUS_STATE_DIR = state;
   const run = (command: string) => {
@@ -233,14 +249,20 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
     fs.writeFileSync(receiptKey, "receipt-secret");
     const protectedRead = run([
       'if cat "$HOME/.config/nexus/receipt.key" >/dev/null 2>&1; then echo KEY_READ; else echo KEY_DENIED; fi',
+      'if cat "$HOME/.local/share/keyrings/login.keyring" >/dev/null 2>&1; then echo KEYRING_READ; else echo KEYRING_DENIED; fi',
+      'if cat "$HOME/.cache/credential-cache" >/dev/null 2>&1; then echo CACHE_CREDENTIAL_READ; else echo CACHE_CREDENTIAL_DENIED; fi',
       'if cat "$NEXUS_STATE_DIR/sentinel" >/dev/null 2>&1; then echo STATE_READ; else echo STATE_READ_DENIED; fi',
       'if printf forged > "$NEXUS_STATE_DIR/sentinel" 2>/dev/null; then echo STATE_WRITE; else echo STATE_WRITE_DENIED; fi',
     ].join("; "));
     assert.equal(protectedRead.status, 0, protectedRead.stderr);
     assert.match(protectedRead.stdout, /KEY_DENIED/);
+    assert.match(protectedRead.stdout, /KEYRING_DENIED/);
+    assert.match(protectedRead.stdout, /CACHE_CREDENTIAL_DENIED/);
     assert.match(protectedRead.stdout, /STATE_READ_DENIED/);
     assert.match(protectedRead.stdout, /STATE_WRITE_DENIED/);
     assert.equal(fs.readFileSync(receiptKey, "utf8"), "receipt-secret");
+    assert.equal(fs.readFileSync(keyringFile, "utf8"), "keyring-secret");
+    assert.equal(fs.readFileSync(cacheCredential, "utf8"), "cached-credential");
     assert.equal(fs.readFileSync(path.join(state, "sentinel"), "utf8"), "state-secret");
   } finally {
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;

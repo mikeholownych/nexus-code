@@ -456,7 +456,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     );
   }
   const home = path.resolve(process.env.HOME || os.homedir());
-  const homeSecrets = [...HOME_DENIED.filter((entry) => !BROAD_DENIED.has(entry)), ...HOME_MASKED_FILES, ".config"];
+  const homeSecrets = [...HOME_DENIED, ...HOME_MASKED_FILES];
   for (const secret of homeSecrets) {
     const secretPath = quoteProfilePath(path.join(home, secret));
     deny.push(`(deny file-read* (subpath ${secretPath}))`);
