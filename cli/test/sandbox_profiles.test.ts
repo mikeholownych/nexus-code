@@ -168,8 +168,17 @@ test("Seatbelt resolves workspace symlinks before granting the workspace subtree
   fs.symlinkSync(target, alias, "dir");
   try {
     const profile = seatbeltCommand("true", alias, { network: false })[2];
-    assert.ok(profile.includes(`(allow file-read* (subpath "${target}"))`));
+    const canonicalTarget = fs.realpathSync(target);
+    assert.ok(profile.includes(`(allow file-read* (subpath "${canonicalTarget}"))`));
     assert.equal(profile.includes(`(allow file-read* (subpath "${alias}"))`), false);
+    for (const protectedPath of [canonicalTarget, fs.realpathSync("/bin/sh")]) {
+      let parent = path.dirname(protectedPath);
+      while (parent !== path.dirname(parent)) {
+        assert.ok(profile.includes(`(allow file-read-metadata (literal "${parent}"))`), `${parent} metadata is needed to traverse the selected path`);
+        parent = path.dirname(parent);
+      }
+    }
+    assert.doesNotMatch(profile, /\(allow file-read-metadata\s+\(vnode-type DIRECTORY\)\)/, "directory metadata grants remain path-specific");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

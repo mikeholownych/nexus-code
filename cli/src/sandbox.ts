@@ -421,6 +421,18 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   allow.push(`(allow file-read* (literal ${quoteProfilePath(shellExecutable)}))`);
   allow.push('(allow file-read* (literal "/dev/null"))');
   if (!options.readOnlyHost) allow.push('(allow file-write* (literal "/dev/null"))');
+  // getcwd and executable path traversal need metadata on their parent directories, but not directory contents.
+  const pathParents = new Set<string>();
+  for (const protectedPath of [absWorkspace, shellExecutable]) {
+    let parent = path.dirname(protectedPath);
+    while (parent !== path.dirname(parent)) {
+      pathParents.add(parent);
+      parent = path.dirname(parent);
+    }
+  }
+  for (const parent of pathParents) {
+    allow.push(`(allow file-read-metadata (literal ${quoteProfilePath(parent)}))`);
+  }
   const deny: string[] = [];
   if (options.readOnlyHost) {
     if (!Number.isSafeInteger(options.workspaceFd) || options.workspaceFd! < 3) {
