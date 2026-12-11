@@ -205,7 +205,13 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
     let upstream: Socket | undefined;
     const timer = setTimeout(() => client.destroy(), timeoutMs);
     timer.unref();
-    const fail = (code = 400) => { if (!client.destroyed) client.end(`HTTP/1.1 ${code} ${code === 403 ? "Forbidden" : code === 502 ? "Bad Gateway" : "Bad Request"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); upstream?.destroy(); };
+    const fail = (code = 400) => {
+      if (!client.destroyed) {
+        if (stage === "hello" || stage === "tunnel") client.destroy();
+        else client.end(`HTTP/1.1 ${code} ${code === 403 ? "Forbidden" : code === 502 ? "Bad Gateway" : "Bad Request"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+      }
+      upstream?.destroy();
+    };
     client.on("close", () => { clearTimeout(timer); upstream?.destroy(); });
     client.on("error", () => upstream?.destroy());
     client.on("data", async (rawChunk) => {

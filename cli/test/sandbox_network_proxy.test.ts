@@ -77,10 +77,13 @@ test("proxy validates CONNECT policy and pins only safe DNS answers before SNI",
   client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
   const response = await once(client, "data");
   assert.match(String(response[0]), /^HTTP\/1\.1 200/);
+  const postTunnelData: Buffer[] = [];
+  client.on("data", (data) => postTunnelData.push(data));
   client.write(clientHello("other.example"));
   await once(client, "close");
   assert.equal(resolved, 1);
   assert.equal(dialedAddress, "");
+  assert.deepEqual(postTunnelData, []);
 });
 
 test("proxy connects to the checked numeric DNS answer after matching SNI", async (t) => {
