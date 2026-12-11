@@ -57,13 +57,23 @@ test("host matching canonicalizes IDNA and rejects IP literals, ports, and malfo
   ]) {
     assert.equal(isSandboxNetworkHostAllowed(host, parseSandboxNetworkAllowlist()), false, host);
   }
+  assert.equal(isSandboxNetworkHostAllowed("registry%2enpmjs.org", parseSandboxNetworkAllowlist()), false);
 });
 
 test("invalid configured entries fail closed with an actionable error", () => {
   for (const entry of ["*", "https://example.org", "example.org:443", "127.0.0.1", "[::1]", "bad..example"]) {
-    assert.throws(() => parseSandboxNetworkAllowlist([entry]), /Invalid sandbox network allowlist host/);
+    assert.throws(() => parseSandboxNetworkAllowlist([entry]), /Invalid sandbox network allowlist entry 1/);
   }
   assert.throws(() => parseSandboxNetworkAllowlist("registry.npmjs.org" as unknown as string[]), /must be a list/);
+  assert.throws(
+    () => parseSandboxNetworkAllowlist(["registry%2enpmjs.org"]),
+    /entry 1/,
+  );
+  const secret = "url-secret-should-not-leak";
+  assert.throws(
+    () => parseSandboxNetworkAllowlist([`https://user:${secret}@registry.example`]),
+    (error: unknown) => error instanceof Error && /entry 1/.test(error.message) && !error.message.includes(secret),
+  );
 });
 
 test("parsed policy arrays cannot be changed after validation", () => {

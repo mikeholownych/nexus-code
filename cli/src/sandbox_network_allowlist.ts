@@ -36,11 +36,11 @@ export function parseSandboxNetworkAllowlist(configured: unknown = []): SandboxN
 
   const exactHosts = new Set<string>(DEFAULT_SANDBOX_NETWORK_HOSTS);
   const wildcardSuffixes = new Set<string>();
-  for (const entry of configured as string[]) {
+  for (const [index, entry] of (configured as string[]).entries()) {
     const wildcard = entry.startsWith("*.");
     const candidate = wildcard ? entry.slice(2) : entry;
     const normalized = normalizeSandboxNetworkHost(candidate);
-    if (!normalized) throw new Error(`Invalid sandbox network allowlist host '${entry}'.`);
+    if (!normalized) throw new Error(`Invalid sandbox network allowlist entry ${index + 1}.`);
     if (wildcard) wildcardSuffixes.add(normalized);
     else exactHosts.add(normalized);
   }
@@ -60,7 +60,7 @@ export function isSandboxNetworkHostAllowed(hostname: string, policy: SandboxNet
 }
 
 function normalizeSandboxNetworkHost(host: string): string | undefined {
-  if (!host || host !== host.trim() || host.includes("*") || /[\s/:?#@\\]/u.test(host)) return undefined;
+  if (!host || host !== host.trim() || host.includes("*") || host.includes("%") || /[\s/:?#@\\]/u.test(host)) return undefined;
   const withoutTrailingDot = host.endsWith(".") ? host.slice(0, -1) : host;
   if (!withoutTrailingDot || withoutTrailingDot.endsWith(".")) return undefined;
 
