@@ -652,6 +652,7 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
   const fallback = fileValues[key]?.trim();
   if (markedFallback) {
     if (!fallback) return undefined;
+    if (!detectKeychainBackend(resolved).available) return { value: fallback, storage: "config.env", file };
     try {
       // A fallback marker makes the file value authoritative over any orphaned keychain item.
       const stored = storeApiKey(key, fallback, resolved);

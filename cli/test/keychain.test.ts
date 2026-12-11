@@ -658,6 +658,24 @@ describe("S-4 API key store with config.env fallback", () => {
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-legacy-keychain-write-fails");
   });
 
+  test("reads a marked file fallback without rewriting it when the OS keychain is unavailable", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const options: KeychainEnvironment = {
+      platform: "darwin", env: { NEXUS_DISABLE_KEYCHAIN: "1" }, home,
+    };
+    const stored = storeApiKey("OPENAI_API_KEY", "sk-explicit-file-fallback", options);
+    assert.equal(stored.storage, "config.env");
+    const file = path.join(home, ".config/nexus/config.env");
+    const before = fs.statSync(file, { bigint: true });
+
+    assert.deepEqual(readApiKey("OPENAI_API_KEY", options), {
+      value: "sk-explicit-file-fallback", storage: "config.env", file,
+    });
+    const after = fs.statSync(file, { bigint: true });
+    assert.equal(after.ino, before.ino, "a read does not replace the file while the OS keychain is unavailable");
+  });
+
   test("routes the legacy LOCAL_LLM_API_KEY through the keychain-bound gateway credential path", () => {
     const home = makeTempHome();
     CLEANUPS.push(home);

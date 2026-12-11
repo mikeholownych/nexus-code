@@ -14,6 +14,7 @@ import {
   KEYCHAIN_COMMAND_TIMEOUT_MS,
   keychainAccountFor,
   readApiKey,
+  readConfigEnvSecret,
   setKeychainSecret,
   storeApiKey,
   writeConfigEnvSecret,
@@ -160,7 +161,8 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
       storage: "keychain",
       backend: expectedBackend,
     }, "a legacy plaintext API key migrates through the native service");
-    assert.equal(fs.existsSync(path.join(home, ".config", "nexus", "config.env")), false, "successful migration removes the plaintext file");
+    assert.equal(readConfigEnvSecret(variable, home), undefined, "successful migration removes the plaintext API key");
+    assert.equal(readConfigEnvSecret(`NEXUS_KEYCHAIN_FALLBACK_${variable}`, home), undefined, "successful migration removes the fallback marker");
     assert.deepEqual(getKeychainSecret(account, options), { status: "found", value: legacySecret, backend: expectedBackend });
     assert.equal(deleteApiKey(variable, options).removedFromKeychain, true);
   } finally {
