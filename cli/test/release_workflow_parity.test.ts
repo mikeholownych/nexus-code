@@ -163,6 +163,17 @@ test("the shard legs reuse a core build that only a push run can write, and stil
   assert.doesNotMatch(read("release.yml"), /core\/target\n|actions\/cache\/restore/, "nor is the published one");
 });
 
+test("macOS unit tests launch the release core built in the isolated Cargo target directory", () => {
+  const macos = jobSection(read("ci.yml"), "macos-arm64");
+  const runUnit = macos.indexOf("npm --prefix cli run test:unit");
+  assert.ok(runUnit >= 0, "the macOS job runs the unit tier");
+  assert.match(
+    macos,
+    /run: NEXUS_CORE_BIN="\$CARGO_TARGET_DIR\/release\/harness-core" npm --prefix cli run test:unit/,
+    "the bridge uses the core binary built under CARGO_TARGET_DIR instead of silently falling back to cargo run",
+  );
+});
+
 test("the required test-matrix checks fail unless every gate and every shard leg succeeded", () => {
   const ci = read("ci.yml");
   const aggregate = jobSection(ci, "test-matrix");
