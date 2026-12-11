@@ -114,6 +114,13 @@ test("sandboxed verifier scripts stay out of process argv", () => {
   assert.deepEqual(docker.args.slice(0, 2), ["run", "--interactive"]);
   assert.equal(docker.args.includes(script), false);
   assert.equal(docker.stdinScript, script);
+
+  const seatbelt = prepareSandboxedProbeCommand("seatbelt", [
+    "/usr/bin/sandbox-exec", "-p", "(version 1)\n(deny default)", "/bin/sh", "-c", script,
+  ]);
+  assert.deepEqual(seatbelt.args.slice(-2), ["/bin/sh", "-s"]);
+  assert.equal(seatbelt.args.includes(script), false);
+  assert.equal(seatbelt.stdinScript, script);
 });
 
 test("probe process does not resolve an allowlisted executable through caller PATH", async (t) => {
@@ -269,6 +276,56 @@ test("probe cancellation terminates descendants launched by the direct executabl
   assert.equal(result.cancelled, true, JSON.stringify(result));
   await new Promise((resolve) => setTimeout(resolve, 700));
   assert.equal(fs.existsSync(late), false, "cancelling the probe also terminates its subprocess tree");
+});
+
+for (const childStdio of ["ignore", "inherit"] as const) test(`probe completion terminates descendants with ${childStdio} stdio after leader exit`, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-normal-exit-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const started = path.join(root, "started");
+  const late = path.join(root, "late");
+  const scriptPath = path.join(root, "leave-child.cjs");
+  fs.writeFileSync(scriptPath, [
+    "const fs = require('node:fs');",
+    "const { spawn } = require('node:child_process');",
+    `spawn(process.execPath, ['-e', "const fs=require('node:fs');fs.writeFileSync(process.argv[1], 'started');setTimeout(()=>fs.writeFileSync(process.argv[2], 'late'), 700)", process.argv[2], process.argv[3]], { stdio: '${childStdio}' });`,
+    "const deadline = Date.now() + 3500;",
+    "const poll = setInterval(() => { if (fs.existsSync(process.argv[2])) { clearInterval(poll); process.stdout.write('ready\\n', () => process.exit(0)); } else if (Date.now() > deadline) process.exit(2); }, 10);",
+    "",
+  ].join("\n"), { mode: 0o600, flag: "wx" });
+  const result = await runProbeProcess("node", [scriptPath, started, late], { cwd: root, timeoutMs: 5_000 });
+  assert.equal(result.status, 0, JSON.stringify(result));
+  assert.match(result.stdout, /ready/);
+  assert.equal(result.outputTruncated, undefined, "normally drained output is complete");
+  assert.equal(fs.existsSync(started), true, "the background child started before the probe leader exited");
+  await new Promise((resolve) => setTimeout(resolve, 900));
+  assert.equal(fs.existsSync(late), false, "a normally completed probe does not leave a background child running");
+});
+
+test("probe marks output as truncated when it must close an inherited pipe", { skip: process.platform === "win32", timeout: 10_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-output-drain-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const childPid = path.join(root, "pipe-holder.pid");
+  const leader = [
+    'const { spawn } = require("node:child_process");',
+    'const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { detached: true, stdio: ["ignore", "inherit", "ignore"] });',
+    'require("node:fs").writeFileSync(process.argv[1], String(holder.pid));',
+    'holder.unref();',
+    'process.stdout.write("ready");',
+  ].join("\n");
+  try {
+    const result = await runProbeProcess("node", ["-e", leader, childPid], { cwd: root, timeoutMs: 5_000 });
+    assert.equal(result.status, 0);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.stdout, "ready");
+    assert.equal(result.outputTruncated, true, "a forced close cannot certify complete output");
+  } finally {
+    if (fs.existsSync(childPid)) {
+      const pid = Number(fs.readFileSync(childPid, "utf8"));
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        try { process.kill(pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      }
+    }
+  }
 });
 
 test("probe adapters reject directory symlink cycles while copying candidate trees", async (t) => {

@@ -5,7 +5,7 @@
  * that set only the legacy flags), so the shape did not have to change when those names arrived.
  */
 
-export type SandboxEventEngine = "auto" | "bwrap" | "docker" | "none";
+export type SandboxEventEngine = "auto" | "bwrap" | "docker" | "seatbelt" | "none";
 export type SandboxEventKind = "denied" | "unavailable" | "violation";
 export type SandboxEventCategory = "filesystem" | "network" | "engine" | "policy";
 
@@ -25,7 +25,7 @@ export interface SandboxDenialEvent {
 export function sandboxEngineLabel(value: unknown): SandboxEventEngine {
   if (typeof value === "string") {
     const name = value.trim().toLowerCase();
-    if (name === "bwrap" || name === "docker" || name === "none" || name === "auto") return name;
+    if (name === "bwrap" || name === "docker" || name === "seatbelt" || name === "none" || name === "auto") return name;
   }
   return value ? "auto" : "none";
 }

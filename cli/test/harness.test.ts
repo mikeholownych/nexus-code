@@ -1242,7 +1242,14 @@ error[E0308]: mismatched types
       "",
     ].join("\n"));
 
-    const unavailableSandbox = new RustCoreBridge(workspace, "bash", coreBinary, false, false, "bwrap");
+    const unavailableSandbox = new RustCoreBridge(workspace, "bash", coreBinary, false, false, "bwrap", false, {
+      availability: () => false,
+      command: {
+        bwrapSandboxAvailable: () => false,
+        dockerSandboxAvailable: () => false,
+        seatbeltAvailable: () => false,
+      },
+    });
     const noSandbox = new RustCoreBridge(workspace, "bash", coreBinary);
     try {
       const commandResult = await unavailableSandbox.executeTool("run_command", {

@@ -8,7 +8,7 @@ import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFla
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
 
-export type SandboxMode = "auto" | "bwrap" | "docker" | "none";
+export type SandboxMode = "auto" | "bwrap" | "docker" | "seatbelt" | "none";
 
 export interface SandboxOptions {
   mode?: SandboxMode;
@@ -20,6 +20,20 @@ export interface SandboxOptions {
   customBwrapArgs?: string[];
   /** Directories to hide from the command in addition to those registered with `hideDirectoryFromSandbox`. */
   hideDirectories?: readonly string[];
+  /** Exact executable or data files a sandboxed command must read outside its workspace. */
+  readOnlyPaths?: readonly string[];
+  /** Exact directory trees a sandboxed verifier must read without writing, such as linked dependencies. */
+  readOnlyDirectories?: readonly string[];
+}
+
+/** Internal command-construction seams for tests; production callers use the trusted host resolver. */
+export interface SandboxCommandDependencies {
+  resolveTrustedSystemTool?: (name: string) => string | undefined;
+  dockerAvailable?: () => boolean;
+  bwrapSandboxAvailable?: () => boolean;
+  dockerSandboxAvailable?: () => boolean;
+  seatbeltAvailable?: () => boolean;
+  createSeatbeltTempDirectory?: () => string;
 }
 
 const hiddenDirectories = new Set<string>();
@@ -126,10 +140,14 @@ export interface SandboxedCommandResult {
   command: string;
   argv?: string[];
   sandboxed: boolean;
-  engine: "bwrap" | "docker" | "none";
+  engine: "bwrap" | "docker" | "seatbelt" | "none";
   warning?: string;
   /** Set when sandboxed is false because confinement was refused or unavailable. */
   denial?: SandboxDenialReason;
+  /** Host-side cleanup for resources that cannot rely on a shell trap after SIGKILL. */
+  cleanup?: () => void;
+  /** Private host directory backing a Seatbelt launch; supervisors that outlive their caller must remove it on exit. */
+  cleanupPath?: string;
 }
 
 /**
@@ -146,6 +164,7 @@ const HOME_DENIED = [
   ".config/BraveSoftware", ".config/microsoft-edge", ".mozilla", ".config/mozilla",
   ".config", ".local/share", ".local", ".cache",
 ];
+const HOME_DENIED_FILES = new Set([".netrc", ".npmrc", ".pypirc", ".gitconfig", ".git-credentials"]);
 /** Allowed roots may contain these files (cargo keeps its registry token in ~/.cargo); they are masked. */
 const HOME_MASKED_FILES = [".cargo/credentials", ".cargo/credentials.toml"];
 /** Broad directories: refused as a whole (or as a parent), while a specific safe child such as ~/.cache/pip is allowed. */
@@ -261,6 +280,13 @@ export interface SandboxWorkspaceOverlays {
   files: string[];
 }
 
+function sandboxHomePaths(env: NodeJS.ProcessEnv): string[] {
+  const home = path.resolve(env.HOME || os.homedir());
+  const paths = new Set([home]);
+  try { paths.add(fs.realpathSync(home)); } catch { /* the lexical home still protects paths planned before creation */ }
+  return [...paths];
+}
+
 /**
  * The writable workspace bind is applied on top of the masked HOME, so when the workspace is HOME, sits above it, or
  * contains a credential directory, it would bring that directory back. These are the existing credential paths
@@ -269,27 +295,41 @@ export interface SandboxWorkspaceOverlays {
  * file system.
  */
 export function sandboxWorkspaceOverlays(workspace: string, env: NodeJS.ProcessEnv = process.env): SandboxWorkspaceOverlays {
-  const home = path.resolve(env.HOME || os.homedir());
+  const homes = sandboxHomePaths(env);
   const root = path.resolve(workspace);
   const out: SandboxWorkspaceOverlays = { dirs: [], files: [] };
-  if (home === "/") return out;
-  const candidates = [...HOME_DENIED.filter((entry) => !BROAD_DENIED.has(entry)), ...HOME_MASKED_FILES].map((rel) => path.join(home, rel));
-  for (const candidate of candidates) {
+  if (homes.includes("/")) return out;
+  const directories = [...HOME_DENIED.filter((entry) => !HOME_DENIED_FILES.has(entry) && !BROAD_DENIED.has(entry)), ".config"];
+  const files = [...HOME_DENIED_FILES, ...HOME_MASKED_FILES];
+  for (const [entries, defaultKind] of [[directories, "dirs"], [files, "files"]] as const) for (const entry of entries) for (const home of homes) {
+    const candidate = path.join(home, entry);
     if (!isPathWithin(candidate, root)) continue;
     // A symlink is overlaid at its target when that lies inside the workspace; the link then reads the overlay.
     let target = candidate;
+    let exists = true;
     try {
       if (fs.lstatSync(candidate).isSymbolicLink()) target = fs.realpathSync(candidate);
-    } catch {
-      continue;
+    } catch (error: unknown) {
+      if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "ENOENT") continue;
+      // Missing files have no host credential to expose and a placeholder bind can break tools that inspect HOME.
+      // Missing protected directories must still be masked so the sandbox cannot create a host-side key or profile.
+      if (defaultKind === "files") continue;
+      exists = false;
     }
     if (!isPathWithin(target, root)) continue;
+    let list: string[] | undefined = defaultKind === "dirs" ? out.dirs : out.files;
     try {
-      const stat = fs.statSync(target);
-      const list = stat.isDirectory() ? out.dirs : stat.isFile() ? out.files : undefined;
+      if (exists) {
+        const stat = fs.statSync(target);
+        list = stat.isDirectory() ? out.dirs : stat.isFile() ? out.files : undefined;
+      }
       if (list && !list.includes(target)) list.push(target);
-    } catch {
-      // Dangling link or vanished path: nothing to hide.
+    } catch (error: unknown) {
+      // If a protected path vanished, still overlay its lexical mount point: the workspace bind could otherwise let
+      // the sandbox create a receipt key or credential there after this check. Dangling symlinks remain refused.
+      if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "ENOENT") continue;
+      const missing = defaultKind === "dirs" ? out.dirs : out.files;
+      if (!missing.includes(target)) missing.push(target);
     }
   }
   return out;
@@ -341,8 +381,10 @@ export function quoteForShell(arg: string): string {
  * Check if bubblewrap (bwrap) sandbox utility is installed
  */
 export function isBwrapAvailable(): boolean {
+  const bwrap = trustedSystemTool("bwrap");
+  if (!bwrap) return false;
   try {
-    execFileSync("bwrap", ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
+    execFileSync(bwrap, ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
     return true;
   } catch {
     return false;
@@ -353,19 +395,232 @@ export function isBwrapAvailable(): boolean {
  * Check if docker daemon is available
  */
 export function isDockerAvailable(): boolean {
+  const docker = trustedSystemTool("docker");
+  if (!docker) return false;
   try {
-    execFileSync("docker", ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
+    execFileSync(docker, ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
     return true;
   } catch {
     return false;
   }
 }
 
-export function isSandboxAvailable(mode: SandboxMode = "auto"): boolean {
+const SEATBELT_EXECUTABLE = "/usr/bin/sandbox-exec";
+
+function resolveSeatbeltWorkspace(workspace: string): string {
+  const resolved = path.resolve(workspace);
+  try { return fs.realpathSync(resolved); } catch { /* retain paths for workspaces planned before creation */ }
+  return resolved;
+}
+
+export function isSeatbeltAvailable(): boolean {
+  if (process.platform !== "darwin") return false;
+  try {
+    execFileSync(SEATBELT_EXECUTABLE, ["-p", "(version 1) (allow default)", "/usr/bin/true"], { stdio: "ignore", timeout: 2000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Build a Seatbelt invocation without launching it. */
+export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories"> = {}): string[] {
+  const absWorkspace = resolveSeatbeltWorkspace(workspace);
+  const state = stateRootPlan(absWorkspace);
+  if (state?.refusal) throw new Error(state.refusal);
+  return buildSeatbeltCommand(cmd, absWorkspace, options, state);
+}
+
+function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories">, state: StateRootPlan, tempDirectory?: string): string[] {
+  const overlays = sandboxWorkspaceOverlays(absWorkspace);
+  const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
+  const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
+  const readOnlyPaths = [...new Set((options.readOnlyPaths ?? []).map((candidate) => {
+    const resolved = fs.realpathSync(candidate);
+    if (!fs.statSync(resolved).isFile()) throw new Error(`Seatbelt read-only path is not a file: ${candidate}`);
+    return resolved;
+  }))];
+  const readOnlyDirectories = [...new Set((options.readOnlyDirectories ?? []).map((candidate) => {
+    const resolved = fs.realpathSync(candidate);
+    if (!fs.statSync(resolved).isDirectory()) throw new Error(`Seatbelt read-only path is not a directory: ${candidate}`);
+    return resolved;
+  }))];
+  const shell = options.shell || "/bin/sh";
+  let shellExecutable = shell;
+  try { shellExecutable = fs.realpathSync(shell); } catch { /* command launch will report an unavailable shell */ }
+  const shellPaths = [...new Set([shell, shellExecutable])];
+  const allow = [
+    "(version 1)",
+    "(deny default)",
+    "(allow process*)",
+    "(allow sysctl-read)",
+    "(deny file-write*)",
+  ];
+  // macOS process startup inspects the filesystem root vnode; this does not grant reads beneath root.
+  allow.push('(allow file-read* (literal "/"))');
+  for (const shellPath of shellPaths) allow.push(`(allow file-read* (literal ${quoteProfilePath(shellPath)}))`);
+  allow.push('(allow file-read* (literal "/dev/null"))');
+  if (!options.readOnlyHost) allow.push('(allow file-write* (literal "/dev/null"))');
+  // getcwd and executable path traversal need metadata on their parent directories, but not directory contents.
+  const pathParents = new Set<string>();
+  for (const protectedPath of [absWorkspace, ...shellPaths, ...readOnlyPaths, ...readOnlyDirectories]) {
+    let parent = path.dirname(protectedPath);
+    while (parent !== path.dirname(parent)) {
+      pathParents.add(parent);
+      parent = path.dirname(parent);
+    }
+  }
+  for (const parent of pathParents) {
+    allow.push(`(allow file-read-metadata (literal ${quoteProfilePath(parent)}))`);
+  }
+  const deny: string[] = [];
+  const hardVisibilityMasks = new Set(directoriesToHide(state.root));
+  const verifierMasks = new Set(directoriesToHide(undefined, options.hideDirectories));
+  const visibilityMasks = new Set([...hardVisibilityMasks, ...verifierMasks]);
+  if (options.readOnlyHost) {
+    if (!Number.isSafeInteger(options.workspaceFd) || options.workspaceFd! < 3) {
+      throw new Error("Seatbelt read-only mode requires an inherited pinned workspace descriptor.");
+    }
+    // runReadOnlySandbox maps the opened host descriptor to child fd 3. Use that inherited descriptor for both the
+    // profile's admitted subtree and cwd so replacing the original workspace pathname cannot redirect the command.
+    const sandboxWorkspace = "/dev/fd/3";
+    // Keep the read-only shell inside the admitted workspace plus the OS runtime needed to start commands.
+    // The default-deny profile must not expose arbitrary host files or the operator's home directory.
+    for (const runtimePath of ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev"]) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(runtimePath)}))`);
+    }
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(sandboxWorkspace)}))`);
+  } else {
+    // Keep the host read surface bounded to the system runtime, the workspace, and the same reviewed toolchain mounts
+    // used by the Linux sandbox. A blanket host read would expose credentials outside the small deny list below.
+    for (const runtimePath of ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/private/etc", "/Library", "/Applications", "/opt/homebrew", "/usr/local"]) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(runtimePath)}))`);
+    }
+    for (const mount of homeMounts) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
+    }
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(absWorkspace)}))`);
+    if (tempDirectory) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(tempDirectory)}))`);
+      allow.push(`(allow file-write* (subpath ${quoteProfilePath(tempDirectory)}))`);
+    }
+  }
+  // Seatbelt has no mount namespace for a tmpfs overlay. Explicit deny rules provide the equivalent visibility
+  // boundary for the state root, registered sidecar-token directories, and credential paths a workspace bind would
+  // otherwise make reachable again. Apply write denies too: a workspace that is HOME must not restore access.
+  for (const dir of new Set([...visibilityMasks, ...overlays.dirs])) {
+    const quoted = quoteProfilePath(dir);
+    deny.push(`(deny file-read* (subpath ${quoted}))`);
+    deny.push(`(deny file-write* (subpath ${quoted}))`);
+  }
+  for (const file of overlays.files) {
+    const quoted = quoteProfilePath(file);
+    deny.push(`(deny file-read* (subpath ${quoted}))`);
+    deny.push(`(deny file-write* (subpath ${quoted}))`);
+  }
+  for (const directory of readOnlyDirectories) {
+    deny.push(`(deny file-write* (subpath ${quoteProfilePath(directory)}))`);
+  }
+  for (const dir of state.pins) {
+    deny.push(`(deny file-write* (subpath ${quoteProfilePath(dir)}))`);
+  }
+  if (!options.readOnlyHost) {
+    allow.push(`(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`);
+  }
+  // Protect both the configured HOME spelling and its resolved target: the sandbox workspace may have been canonicalized.
+  const homes = sandboxHomePaths(process.env);
+  const homeSecrets = [...HOME_DENIED, ...HOME_MASKED_FILES];
+  for (const secret of homeSecrets) for (const home of homes) {
+    const secretPath = quoteProfilePath(path.join(home, secret));
+    deny.push(`(deny file-read* (subpath ${secretPath}))`);
+    deny.push(`(deny file-write* (subpath ${secretPath}))`);
+  }
+  if (!options.readOnlyHost && (options.network === true || (options.network !== false && sandboxNetworkEnabled()))) allow.push("(allow network*)");
+  // Keep every restrictive rule after every broad grant, including the workspace and network opt-ins. Re-admit only
+  // the read-only toolchain subdirectories already approved by sandboxHomeMounts; this preserves safe toolchains
+  // beneath broad HOME roots such as .local and .cache without reopening their sensitive siblings.
+  allow.push(...deny);
+  for (const mount of homeMounts) {
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
+  }
+  for (const readOnlyPath of readOnlyPaths) {
+    allow.push(`(allow file-read* (literal ${quoteProfilePath(readOnlyPath)}))`);
+  }
+  for (const directory of readOnlyDirectories) {
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(directory)}))`);
+  }
+  // Explicit visibility masks are security boundaries, so reapply them after every broad HOME and read-only grant.
+  for (const directory of visibilityMasks) {
+    const quoted = quoteProfilePath(directory);
+    allow.push(`(deny file-read* (subpath ${quoted}))`);
+    allow.push(`(deny file-write* (subpath ${quoted}))`);
+  }
+  // `nexus verify` may mask a checkout while deliberately admitting a pinned dependency subtree read-only.
+  // Registered hidden directories and the Nexus state root are hard masks and never receive this exception.
+  for (const directory of readOnlyDirectories) {
+    const isVerifierException = [...verifierMasks].some((mask) => isPathWithin(directory, mask));
+    const crossesHardMask = [...hardVisibilityMasks].some((mask) => isPathWithin(directory, mask) || isPathWithin(mask, directory));
+    if (isVerifierException && !crossesHardMask) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(directory)}))`);
+    }
+  }
+  // Cargo's toolchain root is admitted, but these credential files remain hidden after that child grant.
+  for (const file of HOME_MASKED_FILES) for (const home of homes) {
+    allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
+  }
+  const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
+  const script = tempDirectory && !options.readOnlyHost
+    ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
+    : command;
+  return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), shell, "-c", script];
+}
+
+function createSeatbeltTempDirectory(): string {
+  const created = fs.mkdtempSync("/private/tmp/nexus-sandbox-");
+  try {
+    fs.chmodSync(created, 0o700);
+    return fs.realpathSync(created);
+  } catch (error) {
+    fs.rmSync(created, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export function sandboxModesForAuto(platform: NodeJS.Platform = process.platform): SandboxMode[] {
+  if (platform === "darwin") return ["seatbelt"];
+  if (platform === "linux") return ["bwrap", "docker"];
+  return [];
+}
+
+export function sandboxWorkerEngines(
+  requested: SandboxMode | boolean | string,
+  platform: NodeJS.Platform = process.platform,
+  isUsable?: (engine: SandboxMode) => boolean,
+): Array<"bwrap" | "docker" | "seatbelt"> {
+  if (requested === "none") return [];
+  if (requested === "bwrap" || requested === "docker" || requested === "seatbelt") return [requested];
+  const canUse = isUsable ?? (platform === process.platform ? (engine: SandboxMode) => isSandboxAvailable(engine) : () => true);
+  const candidates = sandboxModesForAuto(platform);
+  const firstUsable = candidates.findIndex((engine) => canUse(engine));
+  return firstUsable < 0 ? [] : candidates.slice(firstUsable) as Array<"bwrap" | "docker" | "seatbelt">;
+}
+
+export function isSandboxAvailable(mode: SandboxMode = (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto")): boolean {
   if (mode === "bwrap") return probeBwrapSandbox();
   if (mode === "docker") return probeDockerSandbox();
+  if (mode === "seatbelt") return isSeatbeltAvailable();
   if (mode === "none") return false;
-  return probeBwrapSandbox() || probeDockerSandbox();
+  return sandboxModesForAuto().some((engine) => isSandboxAvailable(engine));
+}
+
+/** A session cannot start without an enforcing engine unless the operator explicitly opted out. */
+export function sandboxStartupRefusal(requested: SandboxMode | boolean | string, available?: boolean): string | undefined {
+  if (requested === "none") return undefined;
+  const mode: SandboxMode = typeof requested === "string" && ["auto", "bwrap", "docker", "seatbelt"].includes(requested)
+    ? requested as SandboxMode
+    : "auto";
+  if (available ?? isSandboxAvailable(mode)) return undefined;
+  return `Cannot start a Nexus session: no enforcing sandbox engine is available for ${mode}. Install the platform sandbox or explicitly pass --sandbox none to run unconfined.`;
 }
 
 /** `candidate` is `root` or below it. A first segment that merely starts with two dots (`..hid`) is inside. */
@@ -619,12 +874,20 @@ function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): s
 }
 
 /** Exercise the actual mount boundary, not just the presence of a binary. */
-function probeBwrapSandbox(): boolean {
-  if (!isBwrapAvailable()) return false;
-  const root = fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-"));
-  const workspace = path.join(root, "workspace");
-  const outside = path.join(root, "outside.txt");
+export function probeBwrapSandbox(dependencies: {
+  resolveTrustedBwrap?: () => string | undefined;
+  bwrapAvailable?: () => boolean;
+  createProbeRoot?: () => string;
+} = {}): boolean {
+  const resolveTrustedBwrap = dependencies.resolveTrustedBwrap ?? (() => trustedSystemTool("bwrap"));
+  const bwrapAvailable = dependencies.bwrapAvailable ?? isBwrapAvailable;
+  if (!resolveTrustedBwrap() || !bwrapAvailable()) return false;
+  let root: string | undefined;
   try {
+    const createProbeRoot = dependencies.createProbeRoot ?? (() => fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-")));
+    root = createProbeRoot();
+    const workspace = path.join(root, "workspace");
+    const outside = path.join(root, "outside.txt");
     fs.mkdirSync(workspace);
     fs.writeFileSync(outside, "protected");
     const probe = wrapSandboxedCommand(`printf escaped > ${JSON.stringify(outside)}; printf writable > probe.txt`, workspace, { mode: "bwrap" });
@@ -636,7 +899,7 @@ function probeBwrapSandbox(): boolean {
   } catch {
     return false;
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    if (root) fs.rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -671,17 +934,21 @@ export interface SandboxedWorkerLaunch {
   engine: SandboxedCommandResult["engine"];
   warning?: string;
   denial?: SandboxDenialReason;
+  /** Host-side cleanup for resources owned by this worker launch. */
+  cleanup?: () => void;
 }
 
 export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network"> {
   /** Engines to try, in order. Default: Bubblewrap only. */
-  engines?: readonly ("bwrap" | "docker")[];
+  engines?: readonly ("bwrap" | "docker" | "seatbelt")[];
+  /** Injectable platform probes and resource creation for deterministic launch tests. */
+  sandboxDependencies?: SandboxCommandDependencies;
 }
 
 /**
  * CS-10: launches a long-lived worker (the native core) inside the sandbox a command would get: a read-only root, the
  * workspace the only writable path, $HOME masked, a scrubbed environment, no network unless the operator allowed it, and
- * the worker ends with its parent. The worker's commands then run in the same box, so the per-command wrap is not
+ * the worker ends with its parent. The worker's commands then run in the same box, so the per-invocation wrap is not
  * applied a second time.
  *
  * The first engine in `options.engines` that can build the box is used; with none, the result is unsandboxed with the
@@ -697,7 +964,9 @@ export function wrapSandboxedWorker(
   for (const engine of options.engines ?? ["bwrap"]) {
     const launch = engine === "bwrap"
       ? wrapBwrapWorker(workerPath, workerArgs, workspace, options)
-      : wrapDockerWorker(workerPath, workerArgs, workspace, options);
+      : engine === "docker"
+        ? wrapDockerWorker(workerPath, workerArgs, workspace, options)
+        : wrapSeatbeltWorker(workerPath, workerArgs, workspace, options);
     if (launch.sandboxed) return launch;
     if (launch.warning) warnings.push(launch.warning);
   }
@@ -705,9 +974,32 @@ export function wrapSandboxedWorker(
   return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
 }
 
+function wrapSeatbeltWorker(workerPath: string, workerArgs: readonly string[], workspace: string, options: SandboxedWorkerOptions): SandboxedWorkerLaunch {
+  const seatbeltAvailable = options.sandboxDependencies?.seatbeltAvailable ?? isSeatbeltAvailable;
+  if (!seatbeltAvailable()) {
+    const warning = "macOS Seatbelt (/usr/bin/sandbox-exec) is not available, so the worker cannot be isolated.";
+    return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
+  }
+  let canonicalWorkerPath: string;
+  try {
+    canonicalWorkerPath = fs.realpathSync(workerPath);
+  } catch {
+    const warning = "The installed worker path could not be resolved to a canonical file path.";
+    return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
+  }
+  const exec = `exec ${[canonicalWorkerPath, ...workerArgs].map(quoteForShell).join(" ")}`;
+  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network, readOnlyPaths: [canonicalWorkerPath] }, options.sandboxDependencies);
+  if (!wrapped.sandboxed || wrapped.engine !== "seatbelt" || !wrapped.argv?.length) {
+    const warning = wrapped.warning ?? "The Seatbelt profile could not be built for the worker.";
+    return { sandboxed: false, engine: "none", warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
+  }
+  return { command: wrapped.argv[0], args: wrapped.argv.slice(1), sandboxed: true, engine: "seatbelt", cleanup: wrapped.cleanup };
+}
+
 /** The worker's own directory is bound read-only because it may live under the masked $HOME (a checkout or a per-user install). */
 function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], workspace: string, options: SandboxedWorkerOptions): SandboxedWorkerLaunch {
-  if (!isBwrapAvailable()) {
+  const bwrapAvailable = options.sandboxDependencies?.bwrapSandboxAvailable ?? isBwrapAvailable;
+  if (!bwrapAvailable()) {
     const warning = "Bubblewrap (bwrap) is not available, so the worker cannot be isolated.";
     return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
   }
@@ -717,7 +1009,7 @@ function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], work
     shell: "bash",
     network: options.network,
     customBwrapArgs: ["--ro-bind", path.dirname(workerPath), path.dirname(workerPath)],
-  });
+  }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "bwrap" || !wrapped.argv?.length) {
     const warning = wrapped.warning ?? "The Bubblewrap profile could not be built for the worker.";
     return { sandboxed: false, engine: wrapped.engine, warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
@@ -893,15 +1185,23 @@ export function workerRuntimeFiles(workerPath: string): { loader?: string; libra
 function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], workspace: string, options: SandboxedWorkerOptions): SandboxedWorkerLaunch {
   const refuse = (warning: string, denial?: SandboxDenialReason): SandboxedWorkerLaunch => ({ sandboxed: false, engine: "none", warning, denial: denial ?? { kind: "unavailable", category: "engine", reason: warning } });
   if (process.platform !== "linux") return refuse("The worker can only run in a Docker container on a Linux host.");
+  const resolveTrustedTool = options.sandboxDependencies?.resolveTrustedSystemTool ?? trustedSystemTool;
+  const dockerAvailable = options.sandboxDependencies?.dockerAvailable;
+  const dockerExecutable = resolveTrustedTool("docker");
+  if (!dockerExecutable) return refuse("No trusted system Docker executable is installed.");
   // The CLI being installed is not enough for a long-lived worker: with the daemon down the container would never start
   // and every tool would fail. Ask the daemon, so `auto` can fall back and an explicit `docker` refuses with the reason.
   try {
-    execFileSync("docker", ["version", "--format", "{{.Server.Version}}"], { stdio: ["ignore", "ignore", "ignore"], timeout: 5000 });
+    if (dockerAvailable) {
+      if (!dockerAvailable()) throw new Error("unavailable");
+    } else {
+      execFileSync(dockerExecutable, ["version", "--format", "{{.Server.Version}}"], { stdio: ["ignore", "ignore", "ignore"], timeout: 5000 });
+    }
   } catch {
     return refuse("The Docker daemon is not reachable, so the worker cannot run in a container.");
   }
   const placeholder = "true";
-  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network });
+  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "docker" || !wrapped.argv?.length) {
     return refuse(wrapped.warning ?? "The Docker sandbox could not be built for the worker.", wrapped.denial);
   }
@@ -936,7 +1236,7 @@ function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], wor
     : [inContainer];
   const profile = wrapped.argv.slice(2, -6);
   return {
-    command: "docker",
+    command: dockerExecutable,
     // The label names the CLI process that owns the container, so a leftover can be found (`docker ps --filter label=...`).
     args: ["run", "--interactive", "--init", "--label", `${DOCKER_WORKER_LABEL}=${process.pid}`, ...profile, ...mounts, "-w", absWorkspace, image, ...start, ...workerArgs],
     sandboxed: true,
@@ -947,10 +1247,17 @@ function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], wor
 export function wrapSandboxedCommand(
   cmd: string,
   workspace: string,
-  options: SandboxOptions = {}
+  options: SandboxOptions = {},
+  dependencies: SandboxCommandDependencies = {},
 ): SandboxedCommandResult {
-  const mode = options.mode || "auto";
-  const absWorkspace = path.resolve(workspace);
+  const resolveTrustedTool = dependencies.resolveTrustedSystemTool ?? trustedSystemTool;
+  const dockerAvailable = dependencies.dockerAvailable ?? isDockerAvailable;
+  const bwrapSandboxAvailable = dependencies.bwrapSandboxAvailable ?? (() => isSandboxAvailable("bwrap"));
+  const dockerSandboxAvailable = dependencies.dockerSandboxAvailable ?? (() => isSandboxAvailable("docker"));
+  const seatbeltAvailable = dependencies.seatbeltAvailable ?? isSeatbeltAvailable;
+  const mode = options.mode || (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto");
+  const usesSeatbelt = mode === "seatbelt" || (mode === "auto" && process.platform === "darwin");
+  const absWorkspace = usesSeatbelt ? resolveSeatbeltWorkspace(workspace) : path.resolve(workspace);
   const shell = options.shell || "bash";
 
   if (mode === "none") {
@@ -962,21 +1269,45 @@ export function wrapSandboxedCommand(
   }
   const state = stateRootPlan(absWorkspace);
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
+  if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && seatbeltAvailable())) {
+    if (!seatbeltAvailable()) {
+      const reason = "macOS Seatbelt requires /usr/bin/sandbox-exec; no command was run. Install or restore the platform sandbox, or explicitly pass --sandbox none to run unconfined.";
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
+    }
+    let tempDirectory: string | undefined;
+    try {
+      tempDirectory = options.readOnlyHost ? undefined : (dependencies.createSeatbeltTempDirectory ?? createSeatbeltTempDirectory)();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const reason = `macOS Seatbelt could not allocate its temporary policy directory: ${detail}; no command was run.`;
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
+    }
+    let argv: string[];
+    try {
+      argv = buildSeatbeltCommand(cmd, absWorkspace, options, state, tempDirectory);
+    } catch (error) {
+      if (tempDirectory) fs.rmSync(tempDirectory, { recursive: true, force: true });
+      throw error;
+    }
+    return { command: argv.map(quoteForShell).join(" "), argv, sandboxed: true, engine: "seatbelt", cleanupPath: tempDirectory, cleanup: tempDirectory ? () => fs.rmSync(tempDirectory, { recursive: true, force: true }) : undefined };
+  }
 
   // 1. Try Bubblewrap (bwrap)
-  if (mode === "bwrap" || (mode === "auto" && isBwrapAvailable())) {
-    if (!isBwrapAvailable() && mode === "bwrap") {
+  if (mode === "bwrap" || (mode === "auto" && process.platform === "linux" && bwrapSandboxAvailable())) {
+    const bwrapExecutable = resolveTrustedTool("bwrap");
+    if (!bwrapExecutable) {
+      const reason = "Bubblewrap (bwrap) is requested but no trusted system installation is available; no command was run. Install it or explicitly pass --sandbox none to run unconfined.";
       return {
         command: cmd,
         sandboxed: false,
         engine: "none",
-        warning: "Bubblewrap (bwrap) is requested but not found in PATH.",
-        denial: { kind: "unavailable", category: "engine", reason: "Bubblewrap (bwrap) is requested but not found in PATH." },
+        warning: reason,
+        denial: { kind: "unavailable", category: "engine", reason },
       };
     }
 
     const userHome = path.resolve(process.env.HOME || os.homedir());
-    const bwrapArgs: string[] = ["bwrap"];
+    const bwrapArgs: string[] = [bwrapExecutable];
     const networkAllowed = !options.readOnlyHost && options.network !== false && (options.network === true || sandboxNetworkEnabled());
 
     if (options.readOnlyHost) {
@@ -1126,7 +1457,7 @@ export function wrapSandboxedCommand(
   }
 
   // 2. Try Docker container isolation
-  if (mode === "docker" || (mode === "auto" && isDockerAvailable())) {
+  if (mode === "docker" || (mode === "auto" && sandboxModesForAuto().includes("docker") && dockerSandboxAvailable())) {
     if (options.readOnlyHost) {
       return {
         command: cmd,
@@ -1136,7 +1467,7 @@ export function wrapSandboxedCommand(
         denial: { kind: "unavailable", category: "engine", reason: "Read-only host confinement requires Bubblewrap with a pinned workspace descriptor; Docker path mounts are not supported." },
       };
     }
-    if (!isDockerAvailable() && mode === "docker") {
+    if (!dockerAvailable() && mode === "docker") {
       return {
         command: cmd,
         sandboxed: false,
@@ -1157,11 +1488,17 @@ export function wrapSandboxedCommand(
       };
     }
 
+    const dockerExecutable = resolveTrustedTool("docker");
+    if (!dockerExecutable) {
+      const reason = "Docker is requested but no trusted system executable is installed; no command was run.";
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
+    }
+
     // Hardened `docker run`: unprivileged host uid, no capabilities, no setuid escalation, read-only root with a
     // writable /tmp tmpfs, bounded process count, no network unless the operator opted in (same switch as bwrap).
     const networkAllowed = options.network !== false && (options.network === true || sandboxNetworkEnabled());
     const dockerArgs = [
-      "docker",
+      dockerExecutable,
       "run",
       "--rm",
       "--user", `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
@@ -1204,7 +1541,7 @@ export function wrapSandboxedCommand(
     command: cmd,
     sandboxed: false,
     engine: "none",
-    warning: "No sandboxing engine (bwrap or docker) available. Running directly on host.",
-    denial: { kind: "unavailable", category: "engine", reason: "No sandboxing engine (bwrap or docker) available. Running directly on host." },
+    warning: "No enforcing sandbox engine is available. Install a supported platform engine or explicitly pass --sandbox none to run unconfined.",
+    denial: { kind: "unavailable", category: "engine", reason: "No enforcing sandbox engine is available. Install a supported platform engine or explicitly pass --sandbox none to run unconfined." },
   };
 }
