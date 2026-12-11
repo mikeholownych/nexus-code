@@ -7,6 +7,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const MAX_PREVIEW_LINES: usize = 4;
 const MAX_DETAIL_LINES: usize = 12;
@@ -196,17 +198,41 @@ pub fn render_tool_card(
         .exit_status
         .map_or_else(|| "running".to_owned(), |code| format!("exit {code}"));
     let duration = format_duration(card.metadata.duration_ms);
-    let header = Line::from(vec![
-        Span::styled(format!("{marker} {}", card.tool_name), style),
-        Span::raw(format!(
-            " · {} · {exit} · {duration} · {} lines",
-            card.result, card.metadata.total_lines
-        )),
-    ]);
     let block = Block::default().borders(Borders::ALL);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let header_area = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
+    let full_metadata = format!(
+        " · {} · {exit} · {duration} · {} lines",
+        card.result, card.metadata.total_lines
+    );
+    let metadata = if usize::from(inner.width)
+        < UnicodeWidthStr::width(full_metadata.as_str()).saturating_add(6)
+    {
+        let result = match card.result.as_str() {
+            "completed" | "success" => "ok",
+            "failed" => "fail",
+            other => other,
+        };
+        let short_exit = card
+            .metadata
+            .exit_status
+            .map_or_else(|| "…".to_owned(), |code| code.to_string());
+        format!(
+            " · {result} {short_exit} {duration} {}L",
+            card.metadata.total_lines
+        )
+    } else {
+        full_metadata
+    };
+    let name_width = usize::from(inner.width)
+        .saturating_sub(UnicodeWidthStr::width(metadata.as_str()))
+        .saturating_sub(2);
+    let name = truncate_label(&card.tool_name, name_width);
+    let header = Line::from(vec![
+        Span::styled(format!("{marker} {name}"), style),
+        Span::raw(metadata),
+    ]);
     frame.render_widget(Paragraph::new(header), header_area);
     if inner.height > 1 {
         let body = Rect::new(
@@ -236,6 +262,27 @@ pub fn render_tool_card(
         }
     }
     true
+}
+
+fn truncate_label(label: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(label) <= width {
+        return label.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut result = String::new();
+    let mut used = 0usize;
+    for grapheme in label.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if used.saturating_add(grapheme_width) > width.saturating_sub(1) {
+            break;
+        }
+        result.push_str(grapheme);
+        used += grapheme_width;
+    }
+    result.push('…');
+    result
 }
 
 fn format_duration(duration_ms: u64) -> String {
@@ -421,6 +468,30 @@ mod tests {
             .draw(|frame| render_tool_cards(frame, frame.area(), &state))
             .unwrap();
         assert_eq!(state.cards()[0].call_id, "call-ユニコード");
+    }
+
+    #[test]
+    fn long_tool_labels_leave_exit_duration_and_line_count_visible_at_86_columns() {
+        let state = CardsState::new(vec![ToolCallCard::new(
+            "call-long",
+            "Run seq 1 120; printf 'esc:'\\033]52;c;SGk=\\007 end\\n'",
+            "success",
+            ToolCallMetadata {
+                exit_status: Some(0),
+                duration_ms: 50,
+                total_lines: 121,
+                preview: vec!["114".into(), "115".into(), "116".into(), "117".into()],
+            },
+            "114\n115\n116\n117",
+        )]);
+        let backend = TestBackend::new(86, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_tool_cards(frame, frame.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("exit 0 · 50ms · 121 lines"), "{text:?}");
+        assert!(text.contains("Run seq"), "{text:?}");
     }
 
     #[test]

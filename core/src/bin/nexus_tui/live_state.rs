@@ -1905,21 +1905,25 @@ impl LiveState {
             // Not on screen this frame (too small a terminal): no decision until it is drawn again, timed afresh.
             approval.shown = false;
         }
-        if let Some(back) = layout.followed {
-            self.scroll_back = back;
-            self.follow = false;
-        }
-        if let Some(back) = layout.anchored {
-            self.scroll_back = back;
-        }
-        self.scroll_back = self.scroll_back.min(layout.scroll_limit);
-        self.anchor = if self.scroll_back > 0 {
-            layout.top
-        } else {
-            None
-        };
-        if self.scroll_back == 0 {
-            self.unseen = false;
+        // Modal frames cover the transcript and often use a different width. Keep its scroll position
+        // anchored to the last visible non-modal frame so closing a review restores the same viewport.
+        if self.overlay.is_none() {
+            if let Some(back) = layout.followed {
+                self.scroll_back = back;
+                self.follow = false;
+            }
+            if let Some(back) = layout.anchored {
+                self.scroll_back = back;
+            }
+            self.scroll_back = self.scroll_back.min(layout.scroll_limit);
+            self.anchor = if self.scroll_back > 0 {
+                layout.top
+            } else {
+                None
+            };
+            if self.scroll_back == 0 {
+                self.unseen = false;
+            }
         }
         if let Some(Overlay::Review(review)) = &mut self.overlay {
             review.top = review.top.min(layout.overlay_limit);
@@ -6208,6 +6212,24 @@ mod tests {
             ..LiveLayout::default()
         });
         assert_eq!(state.scroll_back, 12);
+    }
+
+    #[test]
+    fn overlay_frames_do_not_replace_the_transcript_scroll_anchor() {
+        let mut state = ready();
+        state.scroll_back = 7;
+        state.anchor = Some((2, 1, 0));
+        state.overlay = Some(Overlay::Help { scroll: 0 });
+
+        state.note_layout(LiveLayout {
+            transcript_rows: 20,
+            scroll_limit: 0,
+            top: None,
+            ..LiveLayout::default()
+        });
+
+        assert_eq!(state.scroll_back, 7);
+        assert_eq!(state.anchor, Some((2, 1, 0)));
     }
 
     const CATALOG: &str = r#"{"v":1,"type":"models.catalog","id":"ID","providers":[{"id":"appliance","label":"Appliance (10.0.8.5:8443)","disclosure":"local","connected":true,"methods":[],"status":"ok"},{"id":"chatgpt","label":"ChatGPT plan","disclosure":"cloud","connected":true,"source":"Codex CLI","external":true,"methods":[{"id":"chatgpt-oauth","label":"Sign in with ChatGPT (unofficial)","kind":"browser","unofficial":true}],"status":"ok"},{"id":"anthropic","label":"Anthropic","disclosure":"cloud","connected":false,"methods":[{"id":"api-key","label":"API key","kind":"key"}],"status":"disconnected"}],"models":[{"provider":"appliance","id":"engineering/b0"},{"provider":"chatgpt","id":"gpt-5-codex"}],"current":{"provider":"appliance","model":"engineering/b0"},"recent":[]}"#;
