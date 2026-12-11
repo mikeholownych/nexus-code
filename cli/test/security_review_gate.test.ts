@@ -18,6 +18,7 @@ const coderabbit = {
 test("the trusted workflow runs only the main-branch checker without checking out PR code", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/security-review-gate.yml", import.meta.url), "utf8");
   assert.match(workflow, /pull_request_target:/);
+  assert.match(workflow, /pull_request_target:\s*\n\s+types:\s*\[[^\]]*\bedited\b[^\]]*\]/, "base-branch edits must rerun the trusted gate");
   assert.match(workflow, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
   assert.match(workflow, /pull_request_review:/);
   assert.doesNotMatch(workflow, /^  pull_request:/m);
