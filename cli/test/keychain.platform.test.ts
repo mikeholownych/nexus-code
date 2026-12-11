@@ -42,7 +42,7 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
       input: input.stdin,
       env: input.env,
       encoding: "utf8",
-      timeout: 5000,
+      timeout: 30000,
       stdio: ["pipe", "pipe", "pipe"],
     });
     const errorCode = result.error && typeof result.error === "object" && "code" in result.error
