@@ -44,6 +44,8 @@ mod live_state;
 mod live_view;
 #[path = "nexus_tui/live.rs"]
 mod live;
+#[path = "nexus_tui/cards.rs"]
+pub mod cards;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::Reset;
