@@ -295,9 +295,37 @@ for (const childStdio of ["ignore", "inherit"] as const) test(`probe completion 
   const result = await runProbeProcess("node", [scriptPath, started, late], { cwd: root, timeoutMs: 5_000 });
   assert.equal(result.status, 0, JSON.stringify(result));
   assert.match(result.stdout, /ready/);
+  assert.equal(result.outputTruncated, undefined, "normally drained output is complete");
   assert.equal(fs.existsSync(started), true, "the background child started before the probe leader exited");
   await new Promise((resolve) => setTimeout(resolve, 900));
   assert.equal(fs.existsSync(late), false, "a normally completed probe does not leave a background child running");
+});
+
+test("probe marks output as truncated when it must close an inherited pipe", { skip: process.platform === "win32", timeout: 10_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-output-drain-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const childPid = path.join(root, "pipe-holder.pid");
+  const leader = [
+    'const { spawn } = require("node:child_process");',
+    'const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 8000)"], { detached: true, stdio: ["ignore", "inherit", "ignore"] });',
+    'require("node:fs").writeFileSync(process.argv[1], String(holder.pid));',
+    'holder.unref();',
+    'process.stdout.write("ready");',
+  ].join("\n");
+  try {
+    const result = await runProbeProcess("node", ["-e", leader, childPid], { cwd: root, timeoutMs: 5_000 });
+    assert.equal(result.status, 0);
+    assert.equal(result.timedOut, false);
+    assert.equal(result.stdout, "ready");
+    assert.equal(result.outputTruncated, true, "a forced close cannot certify complete output");
+  } finally {
+    if (fs.existsSync(childPid)) {
+      const pid = Number(fs.readFileSync(childPid, "utf8"));
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        try { process.kill(pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      }
+    }
+  }
 });
 
 test("probe adapters reject directory symlink cycles while copying candidate trees", async (t) => {

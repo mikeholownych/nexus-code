@@ -231,6 +231,7 @@ export function runProbeProcess(
       if (killTimer) clearTimeout(killTimer);
       signalProcessTree(child, "SIGKILL");
       drainTimer = setTimeout(() => {
+        outputTruncated = true;
         child.stdout?.destroy();
         child.stderr?.destroy();
       }, KILL_GRACE_MS);
