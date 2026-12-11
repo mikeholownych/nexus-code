@@ -167,10 +167,11 @@ function storedCredentialHomes(): { gateway?: string; listed: Set<string>; envKe
   // A malformed explicit binding is not equivalent to an absent binding. Do not fall back to the currently
   // selected endpoint, which could silently attach a legacy key to a different gateway.
   const envKeyOrigin = invalidCredentialOrigin ? undefined : originOf(configuredCredentialOrigin)
+    ?? originOf(shellCredentialSetting("LOCAL_LLM_ENDPOINT"))
     ?? originOf(authoritySetting("LOCAL_LLM_ENDPOINT"));
   const gateway = invalidCredentialOrigin ? undefined : originOf(configuredCredentialOrigin)
     ?? originOf(file.LOCAL_LLM_ENDPOINT)
-    ?? envKeyOrigin;
+    ?? originOf(authoritySetting("LOCAL_LLM_ENDPOINT"));
   const listed = new Set(
     (authoritySetting("LOCAL_LLM_CREDENTIAL_ORIGINS") ?? "").split(",").map((o) => originOf(o)).filter((o): o is string => Boolean(o)),
   );
@@ -220,7 +221,9 @@ export function mayBindCredential(key: string | undefined, endpoint: string): bo
   if (!isStoredCredential(value)) return true;
   const homes = storedCredentialHomes();
   const endpointCredential = localEndpointCredentials().find((credential) => credential.key === value);
-  return target === homes.gateway || homes.listed.has(target) || (target === homes.envKeyOrigin && value === homes.envKey) || endpointCredential?.origin === target;
+  const gatewayCredential = readGatewayTokenFile() === value || readApiKey("LOCAL_LLM_API_KEY")?.value === value;
+  return (target === homes.gateway && gatewayCredential) || homes.listed.has(target) ||
+    (target === homes.envKeyOrigin && value === homes.envKey) || endpointCredential?.origin === target;
 }
 
 /**
@@ -239,7 +242,7 @@ export function environmentCredential(operatorEndpoint: string): { apiKey: strin
   if (operatorKey === apiKey) {
     return {
       apiKey,
-      origin: originOf(configuredCredentialOrigin ?? authoritySetting("LOCAL_LLM_ENDPOINT") ?? operatorEndpoint),
+      origin: originOf(configuredCredentialOrigin ?? shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? authoritySetting("LOCAL_LLM_ENDPOINT") ?? operatorEndpoint),
     };
   }
   if (isStoredCredential(apiKey)) return undefined;

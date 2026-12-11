@@ -125,7 +125,7 @@ Copilot token in memory (nothing rotates). Nexus-owned sign-ins are refreshed be
 
    ```bash
    nexus run --provider anthropic --model claude-sonnet-4-5 "..."
-   # or in ~/.config/nexus/config.env for operator settings (or an explicit file-based key fallback)
+   # or in ~/.config/nexus/config.env for non-secret operator settings
    NEXUS_PROVIDER=openrouter
    NEXUS_MODEL=anthropic/claude-sonnet-4.5
    ```
@@ -195,11 +195,13 @@ or receipts; provider error bodies are bounded and redacted.
 
 When you save a provider API key with `nexus connect`, Nexus uses macOS Keychain or Linux libsecret when its OS service
 is available. If the service is unavailable (for example, libsecret has no user D-Bus session), Nexus stores the key in
-`~/.config/nexus/config.env`. Keys entered directly into `config.env` remain plaintext in that file; prefer
-`nexus connect` when an OS keychain is available. Nexus creates missing config directories with mode `0700` and stores the file with mode
-`0600`; existing directories are accepted only when they are not group/world writable. Set
-`NEXUS_DISABLE_KEYCHAIN=1` to opt out of OS keychain use and use that protected-file fallback. A keychain write error
-while the service is available fails instead of silently storing the key in plaintext. Removing a key while the OS
+`~/.config/nexus/config.env`. A legacy API key entered there is migrated to the OS keychain on its next read when the
+service is available; Nexus removes the plaintext assignment after a successful migration. Until then, and whenever
+the service is unavailable or explicitly disabled, the fallback key is plaintext in the protected file. Use
+`nexus connect` to avoid writing a new key there when the keychain is available. Nexus creates missing config
+directories with mode `0700` and stores the file with mode `0600`; existing directories are accepted only when they are
+not group/world writable. Set `NEXUS_DISABLE_KEYCHAIN=1` to opt out of OS keychain use and use that protected-file
+fallback. A keychain write error while the service is available fails instead of silently storing the key in plaintext. Removing a key while the OS
 keychain is unavailable removes any Nexus file fallback and reports that a keychain copy could not be ruled out; retry
 the removal when the keychain service is available.
 

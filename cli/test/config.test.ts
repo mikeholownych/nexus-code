@@ -27,6 +27,36 @@ function runOperatorConfig(home: string, workspace: string, extraEnv: Record<str
 }
 
 describe("config", () => {
+  test("binds a shell API key to the shell endpoint when config.env selects another endpoint", () => {
+    const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-shell-credential-origin-"));
+    try {
+      fs.mkdirSync(path.join(home, ".config", "nexus"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".config", "nexus", "config.env"), "LOCAL_LLM_ENDPOINT=https://config.example/v1\n");
+      const run = spawnSync(process.execPath, [
+        "--import", "tsx", "--input-type=module", "-e",
+        'const { loadEnvironment, buildConfig } = await import("./src/config.ts"); const { mayBindCredential } = await import("./src/client.ts"); loadEnvironment(); const config = buildConfig({ endpoint: "https://config.example/v1" }); process.stdout.write(JSON.stringify({ endpoint: config.endpoint, credentialOrigin: config.credentialOrigin, mayBindToConfigEndpoint: mayBindCredential(config.apiKey, config.endpoint) }));',
+      ], {
+        cwd: cliDir,
+        env: {
+          PATH: process.env.PATH,
+          HOME: home,
+          LOCAL_LLM_ENDPOINT: "https://shell.example/v1",
+          LOCAL_LLM_API_KEY: "shell-secret",
+        },
+        encoding: "utf8",
+      });
+      assert.equal(run.status, 0, run.stderr);
+      assert.deepEqual(JSON.parse(run.stdout), {
+        endpoint: "https://config.example/v1",
+        credentialOrigin: "https://shell.example",
+        mayBindToConfigEndpoint: false,
+      });
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("operator config bounded read rejects growth after stat without consuming the whole file", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-config-growth-race-"));
     const file = path.join(dir, "config.json");

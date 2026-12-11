@@ -466,7 +466,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   // A config.env API key is stored via readApiKey()/storedCredentialFor(), not copied into HarnessConfig as plaintext.
   const projectApiKey = effectiveApiKey === configuredApiKey ? projectSetting("LOCAL_LLM_API_KEY") : effectiveApiKey;
   const configuredCredentialOrigin = operatorSetting("LOCAL_LLM_CREDENTIAL_ORIGIN");
-  const operatorOrigin = credentialOriginOf(configuredCredentialOrigin ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT);
+  const operatorOrigin = credentialOriginOf(configuredCredentialOrigin ?? shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT);
   const invalidOperatorBinding = Boolean(operatorKey && configuredCredentialOrigin && !operatorOrigin);
   const projectCredential = projectSetting("LOCAL_LLM_API_KEY");
   const invalidFallback = projectCredential !== undefined ? (projectCredential === operatorKey ? undefined : projectCredential) : (projectApiKey === operatorKey ? undefined : projectApiKey);
