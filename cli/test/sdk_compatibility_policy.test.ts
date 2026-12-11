@@ -1,6 +1,6 @@
 /**
- * SDK-3 day-1: the integrator compatibility note names the ledger versions it was written against.
- * The Nexus-release mapping (Q6) and the deprecation minimum (Q15) stay open on purpose.
+ * SDK-3: the integrator compatibility note names the ledger versions it was written against
+ * and records the owner-decided Nexus/protocol mapping and deprecation floor.
  */
 import "./helpers/leak_guard.js";
 import { test } from "node:test";
@@ -12,15 +12,16 @@ const doc = fs.readFileSync(fileURLToPath(new URL("../../docs/SDK.md", import.me
 const lib = JSON.parse(fs.readFileSync(fileURLToPath(new URL("../../docs/protocol/LIB_API_VERSIONS.json", import.meta.url)), "utf8")) as Array<{ api_version: number }>;
 const versions = JSON.parse(fs.readFileSync(fileURLToPath(new URL("../../docs/protocol/VERSIONS.json", import.meta.url)), "utf8")) as Array<{ protocol: number }>;
 
-test("the compatibility table matches the newest ledger entries and leaves Q6 and Q15 open", () => {
+test("the compatibility table matches the newest ledger entries and records Q6 and Q15", () => {
   const api = lib.at(-1)?.api_version;
   const protocol = versions.at(-1)?.protocol;
   assert.equal(typeof api, "number");
   assert.equal(typeof protocol, "number");
   assert.match(doc, new RegExp(`\\| docs/protocol/LIB_API_VERSIONS.json \\| newest api_version \\| ${api} \\|`));
   assert.match(doc, new RegExp(`\\| docs/protocol/VERSIONS.json \\| newest protocol \\| ${protocol} \\|`));
-  assert.match(doc, /not decided \(Q6\)/);
-  assert.match(doc, /not decided \(Q15\)/);
+  assert.match(doc, /\| SDK API v2 \| Nexus Code 1\.4\.x \| Sidecar protocol v1 \|/);
+  assert.match(doc, /A deprecated export remains available for at least two SDK API releases or 90 days, whichever is longer/);
+  assert.match(doc, /roll back to the last compatible release/);
   assert.equal(doc.includes("NEXUS_SDK_API_VERSION"), false);
   assert.match(doc, /answers `initialize` with `UNSUPPORTED_PROTOCOL`/);
   assert.equal(doc.includes("fails `connect()` with `PROTOCOL_ERROR`"), false);

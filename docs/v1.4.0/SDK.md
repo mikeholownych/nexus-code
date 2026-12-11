@@ -69,7 +69,7 @@ The SDK is the v1.4.0 realization of PF-4 ("library entry point", landed in v1.3
 > [DEC] Q14/D14 (2026-12-09): Zed and JetBrains AI Assistant are the two Linux ACP conformance targets; ACP remains experimental unless AC-2 passes against both.
 - Publishable package: `@nexus-code-ai/nexus-sdk` (name and licence to be decided, D13). v1.4.0 ships the package build and docs; external publishing is gated on owner authorisation (see the publish guard in §7).
 - Versioned contract with a ledger (`docs/protocol/LIB_API_VERSIONS.json`) and a schema-diff CI gate (PF-1 principle).
-- [INT] **Integrator-facing compatibility, versioning and deprecation policy:** a published statement of which SDK versions work with which Nexus versions, how breaking changes are signalled, and how long a deprecated export keeps working. That the policy must exist for integrators is now a goal; its contents are Q6 and Q15.
+- [INT] **Integrator-facing compatibility, versioning and deprecation policy:** a published statement of which SDK versions work with which Nexus versions, how breaking changes are signalled, and how long a deprecated export keeps working. Its v1.4.0 policy is decided in Q6/NF-9 and Q15 below.
 - [DEC] **Cross-platform readiness of the protocol, not platform expansion.** CLI expansion to other platforms is deferred to a later release (non-goal below). What v1.4.0 must not do is preclude it: the protocol must not depend on Linux-only behaviour in its message formats, versioning or schema (Q8).
 
 ### Non-goals (v1.4.0)
@@ -321,10 +321,17 @@ export type NexusClientErrorCode =
 - `cli/package.json` already has `private: false`, `exports`/`types`, `bin`, and a `prepublishOnly` → `npm run build` hook (PF-4, v1.3).
 - **Publish guard [NEW]:** D13's default is "no publish" and `docs/EMBEDDING.md` says "`npm publish` is made to fail". On `main` today, `prepublishOnly` only builds and `publishConfig` is `access: public`, so `npm publish` would succeed. Until D13 is authorised, `npm publish` must fail, and a CI test must prove it (for example, a `prepublishOnly` that exits non-zero unless an owner-set flag is present). Publishing is irreversible, so the default must fail closed.
 - API version ledger: add an entry to `docs/protocol/LIB_API_VERSIONS.json` for the SDK export and type list.
-  > [DEC] Q6 (2026-12-09, API-ledger identity): use the existing `NEXUS_LIB_API_VERSION` and `LIB_API_VERSIONS.json`; adding `NexusClient` increments the entry to version 2. Do not add a separate `NEXUS_SDK_API_VERSION` or second ledger. This is the decision recorded in PLAN.md §SDK-2. The integrator policy's supported-Nexus/protocol-version mapping remains open under Q6/NF-9.
+> [DEC] Q6 (2026-12-09, API-ledger identity): use the existing `NEXUS_LIB_API_VERSION` and `LIB_API_VERSIONS.json`; adding `NexusClient` increments the entry to version 2. Do not add a separate `NEXUS_SDK_API_VERSION` or second ledger. This is the decision recorded in PLAN.md §SDK-2.
+- [DEC] Q6/NF-9 (2026-12-11, compatibility mapping): SDK API v2 supports Nexus Code 1.4.x and sidecar protocol v1. SDK API v2 first ships with Nexus Code 1.4.0. A sidecar whose protocol does not overlap v1 fails closed during `NexusClient.connect()` with `PROTOCOL_ERROR`; the client does not silently downgrade.
+- [DEC] Q15 (2026-12-11, deprecation and rollback): a deprecated export remains available for at least two SDK API releases or 90 days, whichever is longer; removal requires a ledger entry and migration note. For a major incompatibility, roll back to the last compatible release, fail closed for incompatible pairings, mark the affected version deprecated, and publish an advisory and corrected release when publishing is authorized.
+
+| SDK API version | Supported Nexus Code | Sidecar protocol | First Nexus release |
+|---|---|---|---|
+| 2 | 1.4.x | v1 | 1.4.0 |
+
 - Schema-diff CI: a change to exported types without a new ledger entry fails CI.
 - [NEW] Compatibility: the SDK declares the sidecar protocol versions it supports. A sidecar outside that range fails `connect()` with `PROTOCOL_ERROR`; there is no silent downgrade. The release notes list the supported Nexus versions per SDK version.
-- [NEW] Deprecation: removing or changing an export needs a ledger entry, a migration note, and at least one release marked deprecated first. (Confirm the "one release" minimum: Q15.)
+- [NEW] Deprecation: removing or changing an export needs a ledger entry, a migration note, and the Q15 minimum support period recorded above.
 - [INT] **Integrator-facing policy (goal).** The compatibility, versioning and deprecation rules above are written for third-party integrators (HOL Guard, IDEs, desktop clients), published in one place (`docs/SDK.md` or a compatibility table), and CI-checked (NF-9). Q6's API-ledger identity is decided above; the policy must still state which Nexus and sidecar protocol versions each SDK API version supports.
 - Node ≥ 22 (matches `cli/`); ES module only.
 > [DEC] Q8 (2026-12-09): promoting macOS to supported and adding platforms are deferred. The protocol wire format, schema, and versioning must remain platform-neutral; Linux x86_64 and arm64 are supported, macOS arm64 is best effort.
@@ -403,7 +410,7 @@ New for v1.4.0: SDK example script runs a verified task through `NexusClient` in
 5. A release is blocked if any G-3 test is red; the schema, either ledger or exports disagree; the publish guard test is red; or the first-class parity test (NF-11) is red.
 6. [INT] Integrator readiness is not claimed until the compatibility/deprecation policy is published (NF-9), ACP client targets are confirmed, and the Guard exit criterion is completed in v1.4.x (Q17/X-1). This is not a v1.4.0 release gate.
 7. [CORE] SDK-first gate applies from v1.4.0: no new surface capability ships without its contract and SDK counterpart (or a recorded exception). Existing bypasses (§16) migrate in the v1.4.x order in Q24; each migration is a separate, revertible slice with parity green before and after.
-   > OPEN QUESTION (Q15): rollback and deprecation. If a published SDK version has a gate flaw, what is the procedure (deprecate on npm, advisory, forced minimum version via protocol negotiation)? Not needed until D13 is authorised, but decide before the first publish.
+   > [DEC] Q15 (2026-12-11): deprecation lasts at least two SDK API releases or 90 days, whichever is longer. A major incompatibility triggers rollback to the last compatible release, fail-closed pairing checks, a deprecation notice, and an advisory; publish a corrected release only when authorized.
 
 ## 11. v1.4.0 work units
 
@@ -511,7 +518,7 @@ Columns: **Release** is the provisional placement. **Decided by** names the open
 Notes on placements:
 - **SDK-5 is split** into two lines by the accepted plan: the fail-closed publish guard is v1.4.0; package naming, licence and publishing remain v1.4.x under D13.
 - **F-12/F-13** describe the ACP server that exists since AC-1. Placing them in v1.4.0 means "re-verified by the AC-1 fixture suite", not new work. The real-client conformance (SDK-4) is v1.4.x, so v1.4.0 ships ACP marked **"experimental"** (G-2).
-- **NF-9** (integrator compatibility policy) is placed in v1.4.0 because third parties cannot rely on a contract with no compatibility statement. Its contents (Q6, Q15) can still change.
+- **NF-9** (integrator compatibility policy) is placed in v1.4.0 because third parties cannot rely on a contract with no compatibility statement. Q6 and Q15 are now resolved by the dated decisions above; any later policy change requires a new owner decision.
 - **First internal migration slice:** none is placed in v1.4.0. v1.4.0 ships the inventory and the bypass list (SDK-11) so that no *new* bypass appears; moving existing bypasses starts in v1.4.x (Q24) in the order recorded in §16.1.
 
 #### 11.1.2 Dependency check
@@ -592,9 +599,9 @@ A v1.4.x release may contain:
 **Decision reconciliation (2026-12-09, against `docs/v1.4.0/PLAN.md`):**
 
 - Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q6 (including Q4's process-option surface and Q6's API-ledger identity), Q8–Q11, Q13–Q14, Q16–Q25, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
-- Open by plan: Q7 (D13 package/licence/publish decision), Q12 (event-trigger wording/target), Q15 (deprecation/rollback), Q26 (GitHub Actions contract and `-y`), Q27 (`stream-json` contract), plus Q9(a–c).
-- **R-5 reconciliation:** the plan's header labels Q4, Q6, Q11, Q16 and Q25 closed. Q6's API-ledger identity is one constant, version 2; the recorded owner decisions now resolve Q4 (complete process-option surface), Q11 (ACP verification update), Q16 (experimental chain-verification call) and Q25 (in-process `SidecarServer` dispatch is allowed). Q18 is resolved only for v1.4.0 scope by the plan's explicit non-goal; no decision is made about later releases. The NF-9 compatibility mapping and Q15 deprecation details remain open as stated by the plan.
-- Remaining gates: the NF-9 mapping depends on Q6 policy details. Q11, Q16 and Q25 no longer block their corresponding SDK slices. These decisions do not promote any v1.4.x surface into v1.4.0.
+- Open by plan: Q7 (D13 package/licence/publish decision), Q12 (event-trigger wording/target), Q26 (GitHub Actions contract and `-y`), Q27 (`stream-json` contract), plus Q9(a–c).
+- **R-5 reconciliation:** the plan's header labels Q4, Q6, Q11, Q16 and Q25 closed. Q6's API-ledger identity is one constant, version 2; the recorded owner decisions resolve Q4 (complete process-option surface), Q6/NF-9 (SDK API v2 supports Nexus Code 1.4.x and protocol v1), Q11 (ACP verification update), Q15 (two-release/90-day deprecation floor and major-incompatibility rollback), Q16 (experimental chain-verification call) and Q25 (in-process `SidecarServer` dispatch is allowed). Q18 is resolved only for v1.4.0 scope by the plan's explicit non-goal; no decision is made about later releases.
+- Remaining gates: NF-9 still requires its compatibility test against the supported protocol range; the policy values themselves are decided. Q11, Q16 and Q25 no longer block their corresponding SDK slices. These decisions do not promote any v1.4.x surface into v1.4.0.
 
 
 **Decided (2026-12-08) [DEC]**
@@ -609,8 +616,8 @@ Questions raised by the review. **Effect of Mike's clarification** ("prepare for
 **Narrowed by the clarification**
 - Q9 — *Narrowed.* Whether a gate-status query and pre-execution decision point belong in the SDK is settled: they are a stated requirement area (F-16 to F-18). Still open, specifics only: (a) command, SDK method or both; (b) how the decision point reaches the integrator; (c) timeout and what an unanswered check means (fail closed either way); (d) v1.4.0 or later (SDK-8). (§8, §9)
 - Q14/D14 — **Decided 2026-12-09:** AC-2 targets are Zed and JetBrains AI Assistant on Linux. (§2)
-- Q6 — *Partly decided.* The API-ledger identity is fixed above: one `NEXUS_LIB_API_VERSION` constant and `LIB_API_VERSIONS.json`, incremented to version 2 for the new exports, per PLAN.md §SDK-2. The integrator-facing NF-9 policy remains required; its supported Nexus/protocol-version mapping is still open. (§7)
-- Q15 — *Raised to goal, not narrowed in content.* Deprecation and rollback are part of that same policy. Still open: the deprecation minimum and the rollback procedure before the first publish. (§7, §10)
+- Q6 — *Decided.* The API-ledger identity is one `NEXUS_LIB_API_VERSION` constant and `LIB_API_VERSIONS.json`, incremented to v2 for the new exports. SDK API v2 supports Nexus Code 1.4.x and sidecar protocol v1, beginning with Nexus Code 1.4.0. Out-of-range pairing fails closed at `connect()`. (§7)
+- Q15 — *Decided.* Deprecated exports remain available for at least two SDK API releases or 90 days, whichever is longer. Major incompatibility requires rollback to the last compatible release, fail-closed pairing, a deprecation notice and advisory, and an authorized corrected release. (§7, §10)
 - Q8 — *Mostly deferred [DEC].* CLI expansion to other platforms is out of v1.4.0 (D-SDK-2). Still open in v1.4.0: the protocol must not preclude other platforms, and how a client learns whether an enforcing sandbox exists. (§7)
 
 **New because of the clarification**
