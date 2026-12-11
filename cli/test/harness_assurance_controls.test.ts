@@ -278,7 +278,7 @@ test("probe cancellation terminates descendants launched by the direct executabl
   assert.equal(fs.existsSync(late), false, "cancelling the probe also terminates its subprocess tree");
 });
 
-test("probe completion terminates descendants left by a normally exiting leader", async (t) => {
+for (const childStdio of ["ignore", "inherit"] as const) test(`probe completion terminates descendants with ${childStdio} stdio after leader exit`, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hir-process-normal-exit-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const started = path.join(root, "started");
@@ -287,12 +287,14 @@ test("probe completion terminates descendants left by a normally exiting leader"
   fs.writeFileSync(scriptPath, [
     "const fs = require('node:fs');",
     "const { spawn } = require('node:child_process');",
-    "spawn(process.execPath, ['-e', \"const fs=require('node:fs');fs.writeFileSync(process.argv[1], 'started');setTimeout(()=>fs.writeFileSync(process.argv[2], 'late'), 700)\", process.argv[2], process.argv[3]], { stdio: 'ignore' });",
-    "setTimeout(() => process.exit(0), 150);",
+    `spawn(process.execPath, ['-e', "const fs=require('node:fs');fs.writeFileSync(process.argv[1], 'started');setTimeout(()=>fs.writeFileSync(process.argv[2], 'late'), 700)", process.argv[2], process.argv[3]], { stdio: '${childStdio}' });`,
+    "const deadline = Date.now() + 3500;",
+    "const poll = setInterval(() => { if (fs.existsSync(process.argv[2])) { clearInterval(poll); process.stdout.write('ready\\n', () => process.exit(0)); } else if (Date.now() > deadline) process.exit(2); }, 10);",
     "",
   ].join("\n"), { mode: 0o600, flag: "wx" });
   const result = await runProbeProcess("node", [scriptPath, started, late], { cwd: root, timeoutMs: 5_000 });
   assert.equal(result.status, 0, JSON.stringify(result));
+  assert.match(result.stdout, /ready/);
   assert.equal(fs.existsSync(started), true, "the background child started before the probe leader exited");
   await new Promise((resolve) => setTimeout(resolve, 900));
   assert.equal(fs.existsSync(late), false, "a normally completed probe does not leave a background child running");

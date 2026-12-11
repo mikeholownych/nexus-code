@@ -307,7 +307,8 @@ function pathWordIndexes(base: string, words: string[], separator: number): Set<
 export function isSafeReadOnlyCommand(
   command: string,
   customRegex?: RegExp,
-  workspace?: string
+  workspace?: string,
+  pinnedRoot?: string,
 ): boolean {
   if (!command || typeof command !== "string") return false;
   if (command.length > MAX_SAFE_READONLY_COMMAND_LENGTH) return false;
@@ -371,6 +372,7 @@ export function isSafeReadOnlyCommand(
   if (resolvedWs) {
     try {
       realWs = fs.realpathSync(resolvedWs);
+      if (pinnedRoot && realWs !== pinnedRoot) return false;
     } catch {
       // A workspace was supplied but cannot be resolved: fail closed rather than skip confinement.
       return false;
@@ -389,7 +391,12 @@ export function isSafeReadOnlyCommand(
     const candidatePath = words[i];
     if (!candidatePath) continue;
     if (candidatePath.startsWith("/") && !withinWorkspace(path.resolve(candidatePath))) {
-      return false;
+      // A workspace can be entered through a symlink, including /tmp on macOS.
+      const absolute = path.resolve(candidatePath);
+      if (!resolvedWs || (absolute !== resolvedWs && !absolute.startsWith(resolvedWs + path.sep))) return false;
+      try {
+        if (!withinWorkspace(fs.realpathSync(candidatePath))) return false;
+      } catch { return false; }
     }
     if (candidatePath.includes("..")) {
       const target = realWs ? path.resolve(realWs, candidatePath) : path.resolve(candidatePath);

@@ -921,7 +921,6 @@ export class ValidationCommandManager {
           record.processIdentity && sameProcess(record.processIdentity, this.identityReader),
         );
         if (!alive) {
-          if (record.logRef) cleanupSandboxFromLaunchConfig(path.join(path.dirname(record.logRef), "launch-config.json"));
           // Process is gone and wrote no exit receipt (e.g., SIGKILL / crash / reboot / reused PID).
           const rawLog = this.readRedactedLogTail(record.logRef);
           record.outcome = "unknown";
@@ -932,6 +931,12 @@ export class ValidationCommandManager {
           dirty = true;
         }
       }
+    }
+
+    // If the supervisor died after recording the result it may have left its sandbox
+    // directory behind. Retry even when a prior reconciliation saved the terminal outcome.
+    if (isTerminalOutcome(record.outcome) && record.logRef) {
+      cleanupSandboxFromLaunchConfig(path.join(this.checkDir(taskId, record.checkId), "launch-config.json"));
     }
 
     // Reconcile staleness for already-passed checks against current workspace diff.

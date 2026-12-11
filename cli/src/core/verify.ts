@@ -713,7 +713,7 @@ export function sandboxedVerifierCommand(
         "--clearenv",
         ...Object.entries({ ...environment, TMPDIR: "/tmp" }).flatMap(([name, value]) => ["--setenv", name, value]),
       ],
-    });
+    }, options.sandboxDependencies);
     if (!wrapped.sandboxed || wrapped.engine !== "bwrap" || !wrapped.argv?.length) return { unavailable: wrapped.warning ?? "the Bubblewrap profile could not be built" };
     return { command: wrapped.command, argv: wrapped.argv };
   }

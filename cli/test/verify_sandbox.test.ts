@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { DOCKER_SANDBOX_IMAGE, isBwrapAvailable, isSandboxAvailable } from "../src/sandbox.js";
+import { DOCKER_SANDBOX_IMAGE, isSandboxAvailable } from "../src/sandbox.js";
 import { runVerifierShell } from "../src/tester.js";
 import { renderVerifyText, sandboxedVerifierCommand, usableSandboxEngine, type VerifySandboxBox } from "../src/core/verify.js";
 import { BASE_FILES, GOOD, MATH_FIXED, commit, consume, consumeResult, fakeEngines, head, runCli, verifyInProcess, withRepos, writeFiles } from "./helpers/verify_fixture.js";
@@ -46,11 +46,13 @@ test("bwrap composition: only the run's own tree is writable, the scratch direct
     const box: VerifySandboxBox = { engine: "bwrap", network: false, scratch, readOnlyDirs: [dependency] };
     const environment = { PATH: "/usr/bin:/bin", HOME: "/home/someone", LANG: "C" };
     const command = "npm test && echo 'a b' \"$HOME\"";
-    const built = sandboxedVerifierCommand(command, directory, box, { environment });
+    const fixtureLauncher = path.join(root, "bwrap");
+    const sandboxDependencies = { resolveTrustedSystemTool: (name: string) => name === "bwrap" ? fixtureLauncher : undefined };
+    const built = sandboxedVerifierCommand(command, directory, box, { environment, sandboxDependencies });
     assert.ok("argv" in built, JSON.stringify(built));
     const argv = built.argv;
     assert.equal(path.isAbsolute(argv[0]), true, "the sandbox launcher is resolved before startup rather than searched on PATH");
-    assert.equal(fs.statSync(argv[0]).uid, 0, "the launcher comes from a root-owned system directory");
+    assert.equal(argv[0], fixtureLauncher, "the composition uses the supplied trusted launcher");
     assert.deepEqual(argv.slice(-3), ["bash", "-c", command], "the command is one argument of the shell inside the box");
 
     // The wrapper's profile: a read-only host, a private /tmp, no host processes.
@@ -78,7 +80,7 @@ test("bwrap composition: only the run's own tree is writable, the scratch direct
 
     // The network: off by default, on only when the box says so.
     assert.ok(argv.includes("--unshare-net"));
-    const open = sandboxedVerifierCommand(command, directory, { ...box, network: true }, { environment });
+    const open = sandboxedVerifierCommand(command, directory, { ...box, network: true }, { environment, sandboxDependencies });
     assert.ok("argv" in open && !open.argv.includes("--unshare-net"));
 
     // The shell line is those arguments, each quoted. Parse it without running the sandboxed verifier command.
@@ -97,7 +99,7 @@ test("verification auto selects the platform engine and skips unavailable candid
 });
 
 test("Seatbelt verifier composition hides the caller checkout and re-admits linked dependencies read-only", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-seatbelt-"));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-seatbelt-")));
   const scratch = path.join(root, "scratch");
   const directory = path.join(scratch, "head");
   const checkout = path.join(root, "checkout");
@@ -118,6 +120,7 @@ test("Seatbelt verifier composition hides the caller checkout and re-admits link
     const dependencyWriteDeny = `(deny file-write* (subpath "${dependency}"))`;
     const dependencyReadAllow = `(allow file-read* (subpath "${dependency}"))`;
     assert.ok(profile.includes(checkoutDeny));
+    assert.ok(profile.includes(dependencyWriteDeny));
     assert.ok(profile.indexOf(dependencyWriteDeny) < profile.indexOf(dependencyReadAllow));
     assert.ok(profile.includes(dependencyReadAllow));
     assert.doesNotMatch(profile, /\(allow network\*\)/);
@@ -298,10 +301,11 @@ test("CLI: sandbox defaults to auto, --sandbox takes auto, bwrap, docker or none
       ]);
       assert.equal(unknown.code, 2);
       assert.match(consume(unknown).error, /not a sandbox setting|--sandbox takes/);
-      if (isBwrapAvailable()) {
+      const expectedEngine = usableSandboxEngine("auto");
+      if (expectedEngine) {
         const defaultSandboxed = consumeResult(defaultRun);
         assert.equal(defaultRun.code, 0, defaultSandboxed.detail);
-        assert.deepEqual(defaultSandboxed.sandbox, { requested: false, engine: "bwrap", network: false, profile: "default" }, "implicit native confinement is applied without recording an explicit request");
+        assert.deepEqual(defaultSandboxed.sandbox, { requested: false, engine: expectedEngine, network: false, profile: "default" }, "implicit native confinement is applied without recording an explicit request");
       } else {
         const defaultBlocked = consumeResult(defaultRun);
         assert.equal(defaultRun.code, 3);

@@ -2100,7 +2100,7 @@ export class RustCoreBridge {
                 sandboxDenial: { kind: "violation", category: "filesystem", reason: "workspace path could not be resolved against the opened descriptor" },
               };
             }
-            if (!isSafeReadOnlyCommand(args.command || "", undefined, pinnedWorkspaceRoot)) {
+            if (!isSafeReadOnlyCommand(args.command || "", undefined, this.workspace, pinnedWorkspaceRoot)) {
               return {
                 success: false,
                 output: "",

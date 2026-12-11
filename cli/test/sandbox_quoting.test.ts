@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execSync, execFileSync } from "node:child_process";
 import { RustCoreBridge } from "../src/tools.js";
-import { wrapSandboxedCommand, isBwrapAvailable } from "../src/sandbox.js";
+import { wrapSandboxedCommand, wrapSandboxedWorker, isBwrapAvailable } from "../src/sandbox.js";
 
 describe("ACC-SAFE-05 & REQ-SEC-108: Sandbox execution with complex workspace paths containing spaces and quotes", () => {
   test("Sandbox with workspace path containing spaces and quotes prints path via pwd", async () => {
@@ -87,7 +87,12 @@ describe("ACC-SAFE-05 & REQ-SEC-108: Sandbox execution with complex workspace pa
       assert.ok(sandboxed.argv, "Docker commands must be executed with argv, not shell parsing");
       assert.ok(sandboxed.argv.includes(`${ws}:${ws}`), "mount path must remain one literal argument");
 
+      execFileSync(sandboxed.argv[0], sandboxed.argv.slice(1));
+      const direct = fs.readFileSync(argvLog, "utf8").split("\n");
+      assert.ok(direct.includes(`${ws}:${ws}`));
+      assert.ok(direct.includes(ws));
       if (process.platform === "linux") {
+        fs.unlinkSync(argvLog);
         const bridge = new RustCoreBridge(ws, "bash", undefined, false, false, "docker", false, { command: fakeDockerDependencies });
         try {
           // The stand-in Docker records literal argv and exits, so no worker answers; this tests launch argument integrity.

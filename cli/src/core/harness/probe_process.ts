@@ -179,6 +179,7 @@ export function runProbeProcess(
 
     let termination: "timeout" | "cancelled" | undefined;
     let killTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
     let settled = false;
     let timer: NodeJS.Timeout;
 
@@ -197,11 +198,11 @@ export function runProbeProcess(
     const finish = (result: { status: number | null; signal: NodeJS.Signals | null; error?: string }) => {
       if (settled) return;
       settled = true;
-      // A shell can exit normally or on SIGTERM while leaving descendants alive. The process
-      // group belongs to this probe, so sweep it before settling in every exit path.
-      signalProcessTree(child, "SIGKILL");
+      // Spawn errors may arrive without an exit event.
+      if (result.error && !drainTimer) signalProcessTree(child, "SIGKILL");
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (drainTimer) clearTimeout(drainTimer);
       options.signal?.removeEventListener("abort", onAbort);
       if (options.dockerContainerName && (termination || result.error || result.status === null)) {
         // Killing the Docker CLI does not stop its container. Name it at launch and remove it on abort/deadline.
@@ -222,6 +223,19 @@ export function runProbeProcess(
     };
 
     child.once("error", (error) => finish({ status: null, signal: null, error: error.message }));
+    child.once("exit", () => {
+      if (settled) return;
+      // A descendant can keep the pipes open after the leader exited. Sweep the owned group
+      // immediately, then allow already-buffered output to reach the normal close handler.
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      signalProcessTree(child, "SIGKILL");
+      drainTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, KILL_GRACE_MS);
+      drainTimer.unref?.();
+    });
     child.once("close", (status, signal) => finish({ status, signal }));
     // Close the abort race between the initial check and listener registration.
     if (options.signal?.aborted) onAbort();

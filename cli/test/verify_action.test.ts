@@ -249,7 +249,7 @@ test("verify action: a real fix exits 0 with verdict VERIFIED and a receipt; the
     assert.equal(verified.receipt.verdict, "VERIFIED");
     assert.equal(verified.receipt.base.commit, goodBase);
     assert.equal(verified.receipt.sandbox.requested, false, "the action used default confinement without an explicit sandbox input");
-    assert.ok(["bwrap", "docker"].includes(verified.receipt.sandbox.engine), "a verified result must record the effective confinement engine");
+    assert.ok(["bwrap", "docker", "seatbelt"].includes(verified.receipt.sandbox.engine), "a verified result must record the effective confinement engine");
     assert.equal(verified.receipt.sandbox.network, false);
     assert.deepEqual(verified.receipt.runs.map((ran: any) => ran.sandboxed), [true, true]);
     assert.match(verified.summary, /^### nexus verify: VERIFIED \(exit 0\)\n/);
@@ -275,14 +275,13 @@ test("verify action: hostile input and event values are data, never shell; witho
   const zone = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-action-zone-"));
   const marker = path.join(zone, "INJECTED");
   const inject = `"; touch ${marker}; echo "$(touch ${marker})\`touch ${marker}\``;
-  const unavailableEngine: "bwrap" | "seatbelt" = process.platform === "darwin" ? "bwrap" : "seatbelt";
+  const unavailableShim = path.join(zone, "unavailable-verifier");
+  fs.writeFileSync(unavailableShim, `#!/bin/sh\nprintf '%s\\n' '{"verdict":"BLOCKED","reason":"SANDBOX_UNAVAILABLE"}'\nexit 3\n`, { mode: 0o700 });
   try {
     await withRepos([BASE_FILES], async (repo) => {
       const base = head(repo);
       commit(repo, GOOD);
-      const unusablePromise = isSandboxAvailable(unavailableEngine)
-        ? Promise.resolve(undefined)
-        : runAction({ NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_BASE: base, NEXUS_VERIFY_VERIFIER: `touch ${marker}`, NEXUS_VERIFY_SANDBOX: unavailableEngine });
+      const unusablePromise = runAction({ NEXUS: unavailableShim, NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_BASE: base, NEXUS_VERIFY_VERIFIER: `touch ${marker}`, NEXUS_VERIFY_SANDBOX: "auto" });
       const [hostile, hostileEvent, noBase, unusable] = await Promise.all([
         runAction({
           NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_BASE: base, NEXUS_VERIFY_HEAD: inject, NEXUS_VERIFY_VERIFIER: "node --test", NEXUS_VERIFY_DELIVERABLES: `${inject}\n--yes\n`,
@@ -299,10 +298,8 @@ test("verify action: hostile input and event values are data, never shell; witho
         assert.match(run.out, /::error::nexus verify needs a base commit/);
         assert.equal(run.outputs["exit-code"], "2");
       }
-      if (unusable) {
-        assert.equal(unusable.code, 3, said(unusable));
-        assert.deepEqual([unusable.outputs.verdict, unusable.outputs.reason], ["BLOCKED", "SANDBOX_UNAVAILABLE"]);
-      }
+      assert.equal(unusable.code, 3, said(unusable));
+      assert.deepEqual([unusable.outputs.verdict, unusable.outputs.reason, unusable.outputs.blocked, unusable.outputs["exit-code"]], ["BLOCKED", "SANDBOX_UNAVAILABLE", "true", "3"]);
       assert.equal(fs.existsSync(marker), false, "an input was interpreted as shell, or a verifier ran outside the sandbox that was asked for");
     });
   } finally {

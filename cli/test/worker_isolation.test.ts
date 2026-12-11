@@ -443,10 +443,10 @@ describe("what happens when the box cannot be built", () => {
     assert.equal((b as any).channels.files.process, null, "nor a files worker");
   });
 
-  test("`--sandbox` (auto) without an enforcing engine refuses before starting a worker", { skip: !core ? "the Rust core is not built" : false }, async () => {
+  test("`--sandbox` (auto) without an enforcing engine refuses before starting a worker", async () => {
     const coreFixture = path.join(root, "harness-core-no-engine-fixture");
-    fs.copyFileSync(core!, coreFixture);
-    fs.chmodSync(coreFixture, 0o700);
+    const launched = path.join(root, "unexpected-no-engine-launch");
+    fs.writeFileSync(coreFixture, `#!/bin/sh\ntouch "${launched}"\nexit 1\n`, { mode: 0o700 });
     let availabilityChecks = 0;
     const unavailable = {
       availability: () => { availabilityChecks++; return false; },
@@ -465,6 +465,7 @@ describe("what happens when the box cannot be built", () => {
     assert.match(String(res.error), /Worker isolation violation: .*--sandbox none/);
     assert.equal((b as any).channels.primary.process, null, "no worker starts outside a sandbox");
     assert.equal((b as any).channels.files.process, null, "no files worker starts outside a sandbox");
+    assert.equal(fs.existsSync(launched), false, "the stub was never launched");
     assert.ok(availabilityChecks > 0, "engine availability was checked before refusal");
   });
 

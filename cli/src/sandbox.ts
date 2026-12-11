@@ -1289,12 +1289,12 @@ export function wrapSandboxedCommand(
       if (tempDirectory) fs.rmSync(tempDirectory, { recursive: true, force: true });
       throw error;
     }
-    return { command: argv[0], argv, sandboxed: true, engine: "seatbelt", cleanupPath: tempDirectory, cleanup: tempDirectory ? () => fs.rmSync(tempDirectory, { recursive: true, force: true }) : undefined };
+    return { command: argv.map(quoteForShell).join(" "), argv, sandboxed: true, engine: "seatbelt", cleanupPath: tempDirectory, cleanup: tempDirectory ? () => fs.rmSync(tempDirectory, { recursive: true, force: true }) : undefined };
   }
 
   // 1. Try Bubblewrap (bwrap)
   if (mode === "bwrap" || (mode === "auto" && process.platform === "linux" && bwrapSandboxAvailable())) {
-    const bwrapExecutable = trustedSystemTool("bwrap");
+    const bwrapExecutable = resolveTrustedTool("bwrap");
     if (!bwrapExecutable) {
       const reason = "Bubblewrap (bwrap) is requested but no trusted system installation is available; no command was run. Install it or explicitly pass --sandbox none to run unconfined.";
       return {

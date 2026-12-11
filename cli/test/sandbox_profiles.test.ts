@@ -4,10 +4,11 @@
  * (helpers/policy_enforcement.ts); the machine's own policy files are never read.
  */
 import "./helpers/leak_guard.js";
-import { test, describe } from "node:test";
+import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { buildConfigWithPolicy, isProjectEnvKey } from "../src/config.js";
@@ -18,7 +19,10 @@ import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
 import { hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
-import { readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
+import { once } from "node:events";
+import { WorktreeManager } from "../src/worktree.js";
+import { runWorktreeCommand } from "../src/worktrunk/command.js";
+import { RustCoreBridge, readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
 import { clampSandbox, clampSandboxNetwork, mergePolicies, type EffectivePolicy } from "../src/core/managed_policy.js";
@@ -36,8 +40,23 @@ import {
 } from "../src/sandbox_profile.js";
 import { defaultSandboxEngineForPlatform } from "../src/sandbox_profile.js";
 import { buildCommandEnvironment } from "../src/command_env.js";
-import { cleanupSandboxFromLaunchConfig } from "../src/core/validation_commands.js";
+import { ValidationCommandManager, cleanupSandboxFromLaunchConfig } from "../src/core/validation_commands.js";
 import { FAKE_SYSTEM, policyWorld, toml } from "./helpers/policy_enforcement.js";
+
+// Profile construction may create state even in pure command-builder tests.
+const previousEnvironment = { HOME: process.env.HOME, NEXUS_STATE_DIR: process.env.NEXUS_STATE_DIR };
+let suiteHome: string;
+before(() => {
+  suiteHome = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-profile-home-"));
+  process.env.HOME = suiteHome;
+  process.env.NEXUS_STATE_DIR = path.join(suiteHome, ".nexus");
+});
+after(() => {
+  for (const [key, value] of Object.entries(previousEnvironment)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  fs.rmSync(suiteHome, { recursive: true, force: true });
+});
 
 const ENGINES = [undefined, "auto", "bwrap", "docker", "seatbelt"] as const;
 const TAG = (key: string): string => `[policy: system ${FAKE_SYSTEM} ${key}]`;
@@ -278,6 +297,7 @@ test("Seatbelt can re-admit read-only dependency directories below a masked chec
     const writeDenied = `(deny file-write* (subpath "${canonicalDependency}"))`;
     const readAllowed = `(allow file-read* (subpath "${canonicalDependency}"))`;
     assert.ok(profile.includes(denied), "the source checkout stays hidden");
+    assert.ok(profile.includes(writeDenied), "the dependency write denial exists");
     assert.ok(profile.indexOf(writeDenied) < profile.indexOf(readAllowed), "read-only dependency access follows a write denial");
     assert.ok(profile.includes(readAllowed), "only the linked dependency subtree is re-admitted for reads");
     assert.ok(profile.lastIndexOf(readAllowed) > profile.lastIndexOf(denied), "the verified dependency exception remains after the checkout mask");
@@ -402,6 +422,24 @@ test("a Bubblewrap probe setup failure is treated as unavailable so auto can con
   assert.equal(allocationAttempted, true, "the injected usable Bubblewrap reaches the failing setup step");
 });
 
+test("Seatbelt shell command encodes its complete literal invocation", () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-argv-"));
+  try {
+    const wrapped = wrapSandboxedCommand("printf '%s' value", workspace, { mode: "seatbelt" }, {
+      seatbeltAvailable: () => true,
+      createSeatbeltTempDirectory: () => fs.mkdtempSync(path.join(workspace, "temp-")),
+    });
+    try {
+      assert.ok(wrapped.argv, wrapped.warning);
+      // Use the shell only to parse the vector. The sandbox and its payload remain arguments to printf.
+      const parsed = spawnSync("/bin/sh", ["-c", `set -- ${wrapped.command}; printf '%s\\0' "$@"`], { encoding: "utf8" });
+      assert.ifError(parsed.error);
+      assert.equal(parsed.status, 0, parsed.stderr);
+      assert.deepEqual(parsed.stdout.split("\0"), [...wrapped.argv, ""]);
+    } finally { wrapped.cleanup?.(); }
+  } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+});
+
 test("Seatbelt temporary-directory allocation failures refuse commands and workers", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-temp-failure-"));
   const dependencies = {
@@ -424,6 +462,89 @@ test("Seatbelt temporary-directory allocation failures refuse commands and worke
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("trusted inspection reports the active managed worktree HEAD without revealing the repository config", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-managed-")));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const repo = path.join(root, "repository");
+  const operatorHome = path.join(root, "operator");
+  fs.mkdirSync(repo);
+  fs.mkdirSync(operatorHome);
+  try {
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "config", "user.name", "Fixture");
+    git(repo, "config", "user.email", "fixture@example.test");
+    git(repo, "config", "commit.gpgsign", "false");
+    git(repo, "commit", "--allow-empty", "-qm", "start");
+    const managed = new WorktreeManager(repo).createWorktree("linked-check");
+    git(repo, "config", "nexus.privateFixture", "config-sentinel");
+    fs.writeFileSync(path.join(managed.worktreePath, "task.txt"), "linked change");
+    git(managed.worktreePath, "add", "task.txt");
+    git(managed.worktreePath, "commit", "-qm", "linked change");
+    const expected = git(managed.worktreePath, "rev-parse", "--verify", "HEAD");
+    assert.notEqual(expected, git(repo, "rev-parse", "HEAD"));
+    const listed = runWorktreeCommand(["list", "--json"], { cwd: managed.worktreePath, home: operatorHome, readOnly: true });
+    assert.equal(listed.success, true, listed.output);
+    const active = JSON.parse(listed.output).items.find((item: { current: boolean }) => item.current);
+    assert.equal(active.branch, managed.branch);
+    assert.equal(active.head, expected);
+    assert.doesNotMatch(listed.output, /config-sentinel/);
+    if (process.platform === "darwin") {
+      const config = path.join(repo, ".git", "config");
+      const launch = wrapSandboxedCommand(`cat task.txt && cat ${quoteForShell(config)}`, managed.worktreePath, { mode: "seatbelt" });
+      try {
+        assert.equal(launch.sandboxed, true, launch.warning);
+        assert.ok(launch.argv);
+        const attempt = spawnSync(launch.argv[0], launch.argv.slice(1), {
+          cwd: managed.worktreePath, encoding: "utf8", timeout: 5000,
+        });
+        assert.ifError(attempt.error);
+        assert.equal(attempt.stdout, "linked change");
+        assert.notEqual(attempt.status, 0);
+        assert.match(attempt.stderr, /not permitted|permission denied/i);
+        assert.doesNotMatch(attempt.stdout, /config-sentinel/);
+      } finally { launch.cleanup?.(); }
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("retiring a native Seatbelt worker stops the core behind the shell and removes its private temp", {
+  skip: process.platform !== "darwin", timeout: 15_000,
+}, async (t) => {
+  const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-retirement-")));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const pidFile = path.join(workspace, "seatbelt-worker.pid");
+  const tempFile = path.join(workspace, "seatbelt-worker.temp");
+  const coreFixture = path.join(workspace, "seatbelt-core");
+  fs.writeFileSync(coreFixture, [
+    "#!/bin/sh", 'trap "" TERM', 'echo "$$" > seatbelt-worker.pid',
+    'echo "$TMPDIR" > seatbelt-worker.tmp && mv seatbelt-worker.tmp seatbelt-worker.temp', 'while read -r unused; do :; done', 'exec /bin/sleep 60',
+  ].join("\n"), { mode: 0o700 });
+  const bridge = new RustCoreBridge(workspace, "/bin/sh", coreFixture, false, false, "seatbelt");
+  try {
+    const worker = bridge as unknown as {
+      channels: { primary: { refusal?: string } };
+      ensureRpcDaemon(channel: { refusal?: string }): import("node:child_process").ChildProcess | null;
+      retireRpcWorker(channel: { refusal?: string }, child: import("node:child_process").ChildProcess, reason: string): void;
+    };
+    const channel = worker.channels.primary;
+    const child = worker.ensureRpcDaemon(channel);
+    assert.ok(child, channel.refusal);
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(tempFile) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    const corePid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    const tempDir = fs.readFileSync(tempFile, "utf8").trim();
+    assert.ok(Number.isSafeInteger(corePid) && corePid > 0);
+    assert.ok(fs.existsSync(tempDir));
+    const closed = once(child, "close");
+    worker.retireRpcWorker(channel, child, "fixture retirement");
+    await closed;
+    const state = spawnSync("ps", ["-o", "stat=", "-p", String(corePid)], { encoding: "utf8" });
+    assert.ifError(state.error);
+    assert.ok(state.status === 1 || state.stdout.trim().startsWith("Z"), "retired core is no longer running");
+    assert.equal(fs.existsSync(tempDir), false);
+  } finally { await bridge.shutdown(); }
 });
 
 test("Seatbelt worker can launch from an installed path outside the workspace on macOS", {
@@ -737,7 +858,7 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
     assert.equal(wrapped.engine, "seatbelt");
     const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath "(\/private\/tmp\/nexus-sandbox-[^"]+)"\)\)/)?.[1];
     assert.ok(privateTemp, "the profile grants access to one private temporary directory");
-    const result = spawnSync(wrapped.command, wrapped.argv!.slice(1), {
+    const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), {
       cwd: workspaceAlias,
       encoding: "utf8",
       timeout: 10_000,
@@ -764,7 +885,7 @@ test("Seatbelt temp directory is removed by the host after forced worker termina
   assert.equal(wrapped.sandboxed, true, wrapped.warning);
   const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath \"(\/private\/tmp\/nexus-sandbox-[^\"]+)\"\)\)/)?.[1];
   assert.ok(privateTemp, "the profile grants one private temp directory");
-  const child = spawn(wrapped.command, wrapped.argv!.slice(1), { cwd: workspace, detached: true, stdio: "ignore" });
+  const child = spawn(wrapped.argv![0], wrapped.argv!.slice(1), { cwd: workspace, detached: true, stdio: "ignore" });
   try {
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", resolve);
@@ -798,6 +919,34 @@ test("durable validation cleanup accepts only canonical private Seatbelt temp di
   } finally {
     fs.rmSync(path.dirname(config), { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("durable recovery retries pending cleanup when an exit receipt has been recorded", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-terminal-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const checkDir = path.join(root, "checks", "task", "check");
+  fs.mkdirSync(checkDir, { recursive: true });
+  const config = path.join(checkDir, "launch-config.json");
+  const exitReceiptPath = path.join(checkDir, "exit.json");
+  const logRef = path.join(checkDir, "output.log");
+  fs.writeFileSync(config, "{}");
+  fs.writeFileSync(exitReceiptPath, JSON.stringify({ exitCode: 1, durationMs: 10, endedAt: new Date().toISOString() }));
+  const manager = new ValidationCommandManager({ baseDir: path.join(root, "checks") });
+  const reader = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  t.after(() => { reader.mock.restore(); syncBuiltinESMExports(); });
+  for (const outcome of ["running", "failed"]) {
+    fs.writeFileSync(path.join(checkDir, "record.json"), JSON.stringify({
+      checkId: "check", worktreePath: workspace, startedAt: new Date().toISOString(),
+      diffFingerprint: "fixture", command: "false", outcome, logRef, exitReceiptPath,
+    }));
+    reader.mock.resetCalls();
+    const report = await manager.recoverChecks("task", workspace);
+    assert.equal(report.checks[0]?.outcome, "failed");
+    assert.ok(reader.mock.calls.some((call) => call.arguments[0] === config), `${outcome} should retry cleanup from durable config`);
   }
 });
 
@@ -837,6 +986,14 @@ test("read-only workspace pin uses a macOS descriptor path and preserves symlink
     const pinned = readOnlyWorkspaceDescriptorPath(fd, process.pid, process.platform);
     assert.ok(pinned);
     const openedWorkspace = fs.realpathSync(workspace);
+    const alias = path.join(root, "workspace-alias");
+    fs.symlinkSync(workspace, alias, "dir");
+    assert.equal(isSafeReadOnlyCommand(`cat ${path.join(alias, "inside.txt")}`, undefined, alias, openedWorkspace), true);
+    assert.equal(isSafeReadOnlyCommand("cat inside.txt", undefined, alias, root), false);
+    assert.equal(isSafeReadOnlyCommand(`cat ${path.join(alias, "escape")}`, undefined, alias), false);
+    const unrelatedAlias = path.join(root, "unrelated-alias");
+    fs.symlinkSync(workspace, unrelatedAlias, "dir");
+    assert.equal(isSafeReadOnlyCommand(`cat ${path.join(unrelatedAlias, "inside.txt")}`, undefined, alias), false);
     assert.equal(isSafeReadOnlyCommand("cat inside.txt", undefined, openedWorkspace), true);
     assert.equal(isSafeReadOnlyCommand("cat escape", undefined, openedWorkspace), false);
   } finally {
