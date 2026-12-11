@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 export const CODERABBIT_APP_ID = 347564;
 export const MAX_COMPARE_FILES = 300;
 
-const skippedReview = /review\s+(?:skipped|paused|rate[- ]limited|not run|not started)|automatic reviews are disabled|reviews are disabled/i;
+const skippedReview = /review\s+(?:skipped|paused|rate[- ]limited|not run|not started)|no files (?:are )?(?:available )?to review|no files (?:were )?reviewed|no files selected for review|automatic reviews are disabled|reviews are disabled/i;
 const completedReview = /^review\s+(?:complete|completed|finished)\b/i;
 
 export function isSecuritySensitivePath(path) {

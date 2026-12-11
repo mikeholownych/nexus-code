@@ -104,6 +104,16 @@ test("does not accept a successful check with no review output", () => {
   assert.equal(result.passed, false);
 });
 
+test("does not accept a successful CodeRabbit check that says no files were reviewed", () => {
+  const result = evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"],
+    headSha,
+    checkRuns: [{ ...coderabbit, output: { summary: "No files to review." } }],
+  });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
 test("accepts nonempty CodeRabbit review text when title and summary are blank", () => {
   const withTextEvidence = { ...coderabbit, output: { title: "", summary: "", text: "Reviewed the current changes." } };
   assert.equal(evaluateSecurityReviewGate({
