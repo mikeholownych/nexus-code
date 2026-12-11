@@ -128,8 +128,9 @@ describe("doctor findings name the actual failure", () => {
     const finding = find(await doctor({ config: cfg() }), "sandbox.confinement")!;
     assert.equal(finding.status, "skip");
     assert.match(finding.explanation, /Effective sandbox profile: unconfined/);
-    assert.ok(finding.evidence.some((e) => /^bubblewrap \(bwrap\): (available|not available)$/.test(e)));
-    assert.match(finding.action ?? "", /--sandbox bwrap/);
+    const expectedEngine = process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bubblewrap (bwrap)" : "auto";
+    assert.ok(finding.evidence.some((e) => e === `${expectedEngine}: available` || e === `${expectedEngine}: not available`));
+    assert.match(finding.action ?? "", /--sandbox :workspace/);
   });
 
   test("sandbox.confinement follows the resolved configuration, not the raw flag, for every way to ask for a sandbox (#795)", async () => {

@@ -630,12 +630,13 @@ const sandboxCheck: Check = async (ctx) => {
   if (posture.profile === "unconfined") {
     const nativeEngine = process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto";
     const engineAvailable = available(nativeEngine);
+    const nativeEngineLabel = nativeEngine === "bwrap" ? "bubblewrap (bwrap)" : nativeEngine;
     return f(
       "sandbox.confinement",
       "runtime",
       "skip",
       `Effective sandbox profile: unconfined (${posture.source}). run_command runs on the host with the scrubbed environment only.`,
-      [`${nativeEngine}: ${engineAvailable ? "available" : "not available"}`, `workspace: ${ctx.config?.workspace ?? "(none)"}`, "residual holes:", ...posture.residual.map((r) => `  - ${r}`)],
+      [`${nativeEngineLabel}: ${engineAvailable ? "available" : "not available"}`, `workspace: ${ctx.config?.workspace ?? "(none)"}`, "residual holes:", ...posture.residual.map((r) => `  - ${r}`)],
       engineAvailable ? "Run with --sandbox :workspace to confine commands and the native worker; use :read-only or :network for other named profiles." : `Install the platform sandbox engine (${nativeEngine}) or explicitly pass --sandbox none to run unconfined.`,
     );
   }
