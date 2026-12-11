@@ -21,7 +21,11 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     ? "Run only in the native keychain platform CI job."
     : false,
 }, () => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-keychain-platform-"));
+  const configuredHome = process.env.NEXUS_KEYCHAIN_PLATFORM_HOME;
+  const home = configuredHome
+    ? path.resolve(configuredHome)
+    : fs.mkdtempSync(path.join(os.tmpdir(), "nexus-keychain-platform-"));
+  const ownsHome = configuredHome === undefined;
   const env = { ...process.env, HOME: home };
   delete env.NEXUS_DISABLE_KEYCHAIN;
   const service = `nexus-platform-test-${process.pid}-${randomBytes(6).toString("hex")}`;
@@ -59,9 +63,10 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     assert.equal(readApiKey(variable, options), undefined);
   } finally {
     // The test account is scoped to this throwaway HOME and unique service. Remove it even
-    // after assertion failures so hosted runners never retain test credentials.
+    // after assertion failures so hosted runners never retain test credentials. The macOS
+    // workflow owns its HOME because Keychain preferences are scoped to that same home.
     try { if (nativeAvailable) deleteApiKey(variable, options); } finally {
-      fs.rmSync(home, { recursive: true, force: true });
+      if (ownsHome) fs.rmSync(home, { recursive: true, force: true });
     }
   }
 });

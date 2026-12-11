@@ -65,6 +65,7 @@ jobs:
           KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
           chmod 700 "$RUN_HOME"
           export HOME="$RUN_HOME"
+          export NEXUS_KEYCHAIN_PLATFORM_HOME="$RUN_HOME"
           security list-keychains -d user > "$ORIGINAL_KEYCHAINS_FILE"
           security default-keychain -d user > "$ORIGINAL_DEFAULT_KEYCHAIN_FILE" || true
           cleanup() {
