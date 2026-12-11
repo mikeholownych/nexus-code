@@ -63,7 +63,7 @@ function createFakeMacKeyring(): FakeKeyringHarness {
 
   const parseInteractiveSet = (stdin: string): { service: string; account: string; secret: string } | undefined => {
     const trimmed = stdin.trim();
-    const match = /^add-generic-password\s+-U\s+-s\s+"((?:[^"\\]|\\.)*)"\s+-a\s+"((?:[^"\\]|\\.)*)"\s+-w\s+"((?:[^"\\]|\\.)*)"$/.exec(trimmed);
+    const match = /^add-generic-password\s+-U\s+-s\s+"((?:[^"\\]|\\.)*)"\s+-a\s+"((?:[^"\\]|\\.)*)"\s+-w\s+"((?:[^"\\]|\\.)*)"\s+-T\s+"((?:[^"\\]|\\.)*)"$/.exec(trimmed);
     if (!match) return undefined;
     const unescape = (value: string) => value.replace(/\\(["\\])/g, "$1");
     return {
@@ -480,6 +480,7 @@ describe("S-4 platform drivers avoid argv secret leakage", () => {
     assert.equal(mac.calls[0].command, "/usr/bin/security");
     assert.deepEqual(mac.calls[0].args, ["-i"]);
     assert.equal(mac.calls[0].args.join(" ").includes(secret), false, "secret must never be passed on argv");
+    assert.match(mac.calls[0].stdin ?? "", /-T "\/usr\/bin\/security"\n$/);
 
     const read = getKeychainSecret("acct-1", env);
     assert.deepEqual(read, { status: "found", value: secret, backend: "macos-keychain" });

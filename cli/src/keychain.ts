@@ -254,7 +254,7 @@ export function setKeychainSecret(
 
   if (status.backend === "macos-keychain") {
     // Use `security -i` so the secret rides over stdin and never appears in `ps` argv.
-    const stdin = `add-generic-password -U -s ${quoteInteractiveArg(resolved.service)} -a ${quoteInteractiveArg(cleanAccount)} -w ${quoteInteractiveArg(cleanSecret)}\n`;
+    const stdin = `add-generic-password -U -s ${quoteInteractiveArg(resolved.service)} -a ${quoteInteractiveArg(cleanAccount)} -w ${quoteInteractiveArg(cleanSecret)} -T ${quoteInteractiveArg(MACOS_SECURITY_PATH)}\n`;
     if (Buffer.byteLength(stdin, "utf8") > MAX_MACOS_INTERACTIVE_COMMAND_BYTES) {
       return { stored: false, reason: "locked-or-error", error: "API key is too large for a safe macOS Keychain command." };
     }
