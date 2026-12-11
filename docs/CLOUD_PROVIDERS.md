@@ -115,12 +115,17 @@ Copilot token in memory (nothing rotates). Nexus-owned sign-ins are refreshed be
 
 ## Setup
 
-1. Put the key in your environment or `~/.config/nexus/config.env` (mode 600), e.g. `ANTHROPIC_API_KEY=...`.
+1. Prefer `nexus connect <provider>` to enter a provider key. Nexus stores saved API keys in macOS Keychain or Linux
+   libsecret when available. If the OS keychain is unavailable, Nexus uses the protected `config.env` fallback described
+   below. A legacy key in `config.env` migrates to the keychain the next time Nexus reads it when the OS keychain is
+   available; Nexus removes its plaintext assignment after the migration succeeds.
+   You can also supply a provider key through the operator's shell environment; that is an explicit environment-based
+   credential and is not copied into the OS keychain.
 2. Select a provider and model, per run or as your default:
 
    ```bash
    nexus run --provider anthropic --model claude-sonnet-4-5 "..."
-   # or in ~/.config/nexus/config.env
+   # or in ~/.config/nexus/config.env for non-secret operator settings
    NEXUS_PROVIDER=openrouter
    NEXUS_MODEL=anthropic/claude-sonnet-4.5
    ```
@@ -188,12 +193,15 @@ token, `LOCAL_LLM_API_KEY`, or another provider's key, and the appliance never r
 refuse redirects so a key cannot follow a server to another origin. Keys are never persisted in sessions, task state
 or receipts; provider error bodies are bounded and redacted.
 
-When you save a provider API key, Nexus uses macOS Keychain or Linux libsecret when its OS service is available. If the
-service is unavailable (for example, libsecret has no user D-Bus session), Nexus stores the key in
-`~/.config/nexus/config.env`. Nexus creates missing config directories with mode `0700` and stores the file with mode
-`0600`; existing directories are accepted only when they are not group/world writable. Set
-`NEXUS_DISABLE_KEYCHAIN=1` to opt out of OS keychain use and use that protected-file fallback. A keychain write error
-while the service is available fails instead of silently storing the key in plaintext. Removing a key while the OS
+When you save a provider API key with `nexus connect`, Nexus uses macOS Keychain or Linux libsecret when its OS service
+is available. If the service is unavailable (for example, libsecret has no user D-Bus session), Nexus stores the key in
+`~/.config/nexus/config.env`. A legacy API key entered there is migrated to the OS keychain on its next read when the
+service is available; Nexus removes the plaintext assignment after a successful migration. Until then, and whenever
+the service is unavailable or explicitly disabled, the fallback key is plaintext in the protected file. Use
+`nexus connect` to avoid writing a new key there when the keychain is available. Nexus creates missing config
+directories with mode `0700` and stores the file with mode `0600`; existing directories are accepted only when they are
+not group/world writable. Set `NEXUS_DISABLE_KEYCHAIN=1` to opt out of OS keychain use and use that protected-file
+fallback. A keychain write error while the service is available fails instead of silently storing the key in plaintext. Removing a key while the OS
 keychain is unavailable removes any Nexus file fallback and reports that a keychain copy could not be ruled out; retry
 the removal when the keychain service is available.
 
