@@ -31,7 +31,9 @@ for (const configured of [true, false]) {
       const ws = failingRepo();
       const gw = await startGateway((n): Reply => n === 1
         ? { kind: "tools", calls: [{ name: "run_command", args: { command: "echo repro > repro_notes.txt" } }] }
-        : { kind: "tools", calls: [{ name: "task_completed", args: { summary: report } }] });
+        : n === 2
+          ? { kind: "tools", calls: [{ name: "task_completed", args: { summary: report } }] }
+          : { kind: "text", content: "The verifier still fails; I cannot claim completion." });
       const executor = new AgentWorkUnitExecutor({
         baseConfig: {
           endpoint: gw.url, model: "m", workspace: ws, shell: "bash", maxSteps: 8, temperature: 0, approvalMode: "auto", fullAccess: true,
@@ -45,6 +47,7 @@ for (const configured of [true, false]) {
           { objective: "x", dependencies: deps, bindAgentTask: () => {}, observeFailure: () => null, observeSuccess: () => {}, shouldYield: () => false, workspace: ws, ...(diagnostic ? { diagnostic: true as const } : {}) } as any);
         if (diagnostic) assert.equal(out.kind, "completed", JSON.stringify(out).slice(0, 400));
         else assert.equal(out.kind, "failed", "a debugger on the live tree is still gated by the verifier");
+        if (!diagnostic) assert.equal(gw.requests.length, 3, "after one rejected completion, the mock debugger should stop rather than repeat it");
       } finally {
         await gw.close();
         fs.rmSync(ws, { recursive: true, force: true });
