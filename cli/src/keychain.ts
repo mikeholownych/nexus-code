@@ -81,7 +81,8 @@ export const DEFAULT_KEYCHAIN_SERVICE = "nexus-code";
 const MACOS_SECURITY_PATH = "/usr/bin/security";
 const LINUX_SECRET_TOOL_CANDIDATES = ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool"];
 const MAX_MACOS_INTERACTIVE_COMMAND_BYTES = 1024;
-const COMMAND_TIMEOUT_MS = 5000;
+/** @internal Shared with the native platform test so diagnostics cannot outwait production commands. */
+export const KEYCHAIN_COMMAND_TIMEOUT_MS = 5000;
 const MAX_LIBSECRET_STDIN_BYTES = 8190;
 const ENV_VAR_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 
@@ -181,7 +182,7 @@ function defaultRunner(input: KeychainCommandInput): KeychainCommandResult {
     input: input.stdin,
     env: input.env,
     encoding: "utf8",
-    timeout: COMMAND_TIMEOUT_MS,
+    timeout: KEYCHAIN_COMMAND_TIMEOUT_MS,
     stdio: ["pipe", "pipe", "pipe"],
   });
   const errCode = result.error && typeof result.error === "object" && "code" in result.error
