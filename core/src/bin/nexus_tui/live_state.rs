@@ -2442,7 +2442,7 @@ impl LiveState {
             self.unseen = false;
             return None;
         }
-        let page = Self::page(self.layout.transcript_rows);
+        let page = self.layout.transcript_rows.max(1);
         match key.code {
             KeyCode::Tab => {
                 self.focus = match self.focus {
@@ -5435,14 +5435,17 @@ mod tests {
         };
         state.note_layout(layout.clone());
         assert_eq!(state.on_key(key(KeyCode::PageUp)), None);
-        assert_eq!(state.scroll_back, 9, "pgup scrolls from the composer too");
+        assert_eq!(
+            state.scroll_back, 10,
+            "pgup advances a full viewport from the composer too"
+        );
         assert_eq!(state.on_key(key(KeyCode::Tab)), None);
         assert_eq!(state.focus, Focus::Transcript);
         assert_eq!(state.on_key(key(KeyCode::Up)), None);
         assert_eq!(state.on_key(key(KeyCode::Char('k'))), None);
-        assert_eq!(state.scroll_back, 11);
+        assert_eq!(state.scroll_back, 12);
         assert_eq!(state.on_key(key(KeyCode::Down)), None);
-        assert_eq!(state.scroll_back, 10);
+        assert_eq!(state.scroll_back, 11);
         assert_eq!(state.on_key(key(KeyCode::Home)), None);
         state.note_layout(layout.clone());
         assert_eq!(state.scroll_back, 50);
