@@ -237,6 +237,8 @@ test("Seatbelt can launch with the generated profile on the hosted macOS runner"
     env: buildCommandEnvironment(),
   });
   try {
+    const plainResult = spawnSync("/usr/bin/true", [], { cwd: workspace, encoding: "utf8", timeout: 10_000, env: buildCommandEnvironment() });
+    const allowDefaultResult = run("(version 1)\n(allow default)");
     const minimal = [
       "(version 1)",
       "(deny default)",
@@ -247,11 +249,26 @@ test("Seatbelt can launch with the generated profile on the hosted macOS runner"
       '(allow file-read* (subpath "/dev"))',
     ].join("\n");
     const minimalResult = run(minimal);
-    assert.equal(minimalResult.status, 0, `minimal profile result=${JSON.stringify({ error: minimalResult.error?.message, signal: minimalResult.signal, stdout: minimalResult.stdout, stderr: minimalResult.stderr })}`);
-
     const profile = seatbeltCommand("true", workspace, { network: false })[2];
     const generatedResult = run(profile);
-    assert.equal(generatedResult.status, 0, `generated profile result=${JSON.stringify({ error: generatedResult.error?.message, signal: generatedResult.signal, stdout: generatedResult.stdout, stderr: generatedResult.stderr })}; profile=${profile}`);
+    const describe = (result: ReturnType<typeof spawnSync>) => ({
+      status: result.status,
+      error: result.error?.message,
+      signal: result.signal,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    });
+    const results = {
+      plain: describe(plainResult),
+      allowDefault: describe(allowDefaultResult),
+      minimal: describe(minimalResult),
+      generated: describe(generatedResult),
+    };
+    assert.deepEqual(
+      [plainResult.status, allowDefaultResult.status, minimalResult.status, generatedResult.status],
+      [0, 0, 0, 0],
+      `plain, allow-default, minimal, and generated profile launch results: ${JSON.stringify(results)}`,
+    );
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
