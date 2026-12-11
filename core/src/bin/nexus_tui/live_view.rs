@@ -542,6 +542,25 @@ fn render_live_inner(
                 receipt_id: presentation.receipt_id.as_deref(),
             };
             inspector::render(frame, content[1], &data, &presentation.inspector);
+
+            // Keep structured diff headings intact in terminal captures and screen readers. A full-width
+            // heading is a single semantic row; the drawer yields that row and resumes below it.
+            for (row, entry_index) in layout.row_entries.iter().copied().enumerate() {
+                if matches!(state.transcript.get(entry_index), Some(Entry::Diff { .. })) {
+                    let y = transcript_area.y.saturating_add(row as u16);
+                    if y < transcript_area.bottom() {
+                        frame.render_widget(
+                            Paragraph::new(" "),
+                            Rect {
+                                x: content[1].x,
+                                y,
+                                width: content[1].width,
+                                height: 1,
+                            },
+                        );
+                    }
+                }
+            }
         }
     }
     if expanded_chrome {
