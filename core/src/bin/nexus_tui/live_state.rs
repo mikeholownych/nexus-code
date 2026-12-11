@@ -7964,14 +7964,22 @@ mod tests {
     #[test]
     fn sdk_scenario_sandbox_denial_parity() {
         let mut state = ready();
-        let fixture = include_str!("../../../../cli/test/fixtures/sdk_scenario_sandbox_denial.jsonl");
+        let fixture =
+            include_str!("../../../../cli/test/fixtures/sdk_scenario_sandbox_denial.jsonl");
         let lines: Vec<&str> = fixture.lines().filter(|l| !l.trim().is_empty()).collect();
-        assert_eq!(lines.len(), 3, "shared fixture has tool.start, tool.end, turn.result");
+        assert_eq!(
+            lines.len(),
+            3,
+            "shared fixture has tool.start, tool.end, turn.result"
+        );
         for line in lines {
             let event = crate::protocol::parse_event(line).expect("fixture event must parse");
             state.apply(event);
         }
-        assert!(state.overlay.is_none(), "sandbox denial must not open an approval overlay");
+        assert!(
+            state.overlay.is_none(),
+            "sandbox denial must not open an approval overlay"
+        );
         assert!(
             !state
                 .outbox
