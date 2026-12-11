@@ -36,6 +36,7 @@ import {
 } from "../src/sandbox_profile.js";
 import { defaultSandboxEngineForPlatform } from "../src/sandbox_profile.js";
 import { buildCommandEnvironment } from "../src/command_env.js";
+import { cleanupSandboxFromLaunchConfig } from "../src/core/validation_commands.js";
 import { FAKE_SYSTEM, policyWorld, toml } from "./helpers/policy_enforcement.js";
 
 const ENGINES = [undefined, "auto", "bwrap", "docker", "seatbelt"] as const;
@@ -204,10 +205,12 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
       path.join(home, ".cache"),
       path.join(home, ".cargo", "credentials.toml"),
     ]) {
-      assert.ok(profile.includes(`(deny file-read* (subpath "${hiddenPath}"))`), `${hiddenPath} is unreadable`);
-      assert.ok(profile.includes(`(deny file-write* (subpath "${hiddenPath}"))`), `${hiddenPath} is unwritable`);
-      assert.ok(profile.indexOf(`(deny file-read* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace read grant`);
-      assert.ok(profile.indexOf(`(deny file-write* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-write* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace write grant`);
+      let canonicalHiddenPath = hiddenPath;
+      try { canonicalHiddenPath = fs.realpathSync(hiddenPath); } catch { /* absent protected paths remain lexical masks */ }
+      assert.ok(profile.includes(`(deny file-read* (subpath "${canonicalHiddenPath}"))`), `${canonicalHiddenPath} is unreadable`);
+      assert.ok(profile.includes(`(deny file-write* (subpath "${canonicalHiddenPath}"))`), `${canonicalHiddenPath} is unwritable`);
+      assert.ok(profile.indexOf(`(deny file-read* (subpath "${canonicalHiddenPath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${canonicalHiddenPath} denial follows the workspace read grant`);
+      assert.ok(profile.indexOf(`(deny file-write* (subpath "${canonicalHiddenPath}"))`) > profile.indexOf(`(allow file-write* (subpath "${home}"))`), `${canonicalHiddenPath} denial follows the workspace write grant`);
     }
     for (const safePath of [path.join(home, ".local", "bin"), path.join(home, ".cache", "pip")]) {
       assert.ok(profile.lastIndexOf(`(allow file-read* (subpath "${safePath}"))`) > profile.lastIndexOf(`(deny file-read* (subpath "${path.dirname(safePath)}"))`), `${safePath} remains readable after the broader deny`);
@@ -259,11 +262,11 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
   };
   try {
     const createKey = run('if mkdir -p "$HOME/.config/nexus" 2>/dev/null && printf forged > "$HOME/.config/nexus/receipt.key" 2>/dev/null; then exit 42; else exit 0; fi');
-    assert.equal(createKey.status, 0, createKey.stderr);
+    assert.equal(createKey.status, 0, JSON.stringify({ error: createKey.error?.message, signal: createKey.signal, stdout: createKey.stdout, stderr: createKey.stderr }));
     assert.equal(fs.existsSync(receiptKey), false, "the sandbox cannot create the host receipt key");
 
     const workspaceWrite = run('printf workspace-ok > allowed.txt && cat allowed.txt');
-    assert.equal(workspaceWrite.status, 0, workspaceWrite.stderr);
+    assert.equal(workspaceWrite.status, 0, JSON.stringify({ error: workspaceWrite.error?.message, signal: workspaceWrite.signal, stdout: workspaceWrite.stdout, stderr: workspaceWrite.stderr }));
     assert.equal(workspaceWrite.stdout.trim(), "workspace-ok");
     assert.equal(fs.readFileSync(path.join(home, "allowed.txt"), "utf8"), "workspace-ok");
 
@@ -328,7 +331,7 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
       timeout: 10_000,
       env: buildCommandEnvironment(),
     });
-    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.status, 0, JSON.stringify({ error: result.error?.message, signal: result.signal, stdout: result.stdout, stderr: result.stderr }));
     assert.ok(result.stdout.includes(`TMPDIR=${privateTemp} TMP=${privateTemp} TEMP=${privateTemp}`));
     assert.match(result.stdout, /workspace-ok/);
     assert.equal(fs.existsSync(privateTemp), false, "the temporary directory is removed after the command exits");
@@ -361,6 +364,22 @@ test("Seatbelt temp directory is removed by the host after forced worker termina
   } finally {
     wrapped.cleanup?.();
     fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("durable validation cancellation can recover and remove its private Seatbelt temp directory", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/private/tmp"),
+}, () => {
+  const temp = fs.mkdtempSync("/private/tmp/nexus-sandbox-recovery-");
+  const config = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-recovery-config-")), "launch-config.json");
+  fs.chmodSync(temp, 0o700);
+  fs.writeFileSync(config, JSON.stringify({ sandboxCleanupPath: temp }));
+  try {
+    assert.equal(cleanupSandboxFromLaunchConfig(config), true);
+    assert.equal(fs.existsSync(temp), false);
+  } finally {
+    fs.rmSync(path.dirname(config), { recursive: true, force: true });
+    fs.rmSync(temp, { recursive: true, force: true });
   }
 });
 

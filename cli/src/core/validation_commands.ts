@@ -284,6 +284,25 @@ function readJsonIfExists<T>(filePath: string): T | undefined {
   }
 }
 
+/** Recover a generated Seatbelt temp directory when its durable supervisor was SIGKILLed. */
+export function cleanupSandboxFromLaunchConfig(configPath: string): boolean {
+  const config = readJsonIfExists<{ sandboxCleanupPath?: unknown }>(configPath);
+  const candidate = config?.sandboxCleanupPath;
+  if (typeof candidate !== "string" || !candidate.startsWith("/private/tmp/nexus-sandbox-")) return false;
+  try {
+    const absolute = path.resolve(candidate);
+    if (absolute !== candidate || path.dirname(absolute) !== "/private/tmp") return false;
+    const stat = fs.lstatSync(absolute);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) return false;
+    if (fs.realpathSync(absolute) !== absolute) return false;
+    fs.rmSync(absolute, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+
 function isTerminalOutcome(outcome: ValidationCheckRecord["outcome"]): boolean {
   return outcome !== "planned" && outcome !== "starting" && outcome !== "running";
 }
@@ -781,6 +800,9 @@ export class ValidationCommandManager {
     const exitReceipt = reconciled.exitReceiptPath
       ? readJsonIfExists<ValidationCommandExitReceipt>(reconciled.exitReceiptPath)
       : undefined;
+    if (reconciled.logRef) {
+      cleanupSandboxFromLaunchConfig(path.join(path.dirname(reconciled.logRef), "launch-config.json"));
+    }
     const rawLog = this.readRedactedLogTail(reconciled.logRef);
     reconciled.outcome = "cancelled";
     reconciled.failureClassification = "cancelled";
@@ -887,6 +909,7 @@ export class ValidationCommandManager {
           record.processIdentity && sameProcess(record.processIdentity, this.identityReader),
         );
         if (!alive) {
+          if (record.logRef) cleanupSandboxFromLaunchConfig(path.join(path.dirname(record.logRef), "launch-config.json"));
           // Process is gone and wrote no exit receipt (e.g., SIGKILL / crash / reboot / reused PID).
           const rawLog = this.readRedactedLogTail(record.logRef);
           record.outcome = "unknown";

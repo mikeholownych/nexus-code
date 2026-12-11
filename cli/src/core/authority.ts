@@ -377,7 +377,7 @@ export function isSafeReadOnlyCommand(
     }
   }
   const withinWorkspace = (target: string): boolean =>
-    Boolean(resolvedWs) && (target === resolvedWs || target.startsWith(resolvedWs + path.sep));
+    Boolean(realWs) && (target === realWs || target.startsWith(realWs + path.sep));
   const pathIndexes = pathWordIndexes(baseCommand, words, separator);
   const resolveWords = REALPATH_COMMANDS.has(baseCommand);
   for (let i = 1; i < words.length; i++) {
@@ -392,7 +392,7 @@ export function isSafeReadOnlyCommand(
       return false;
     }
     if (candidatePath.includes("..")) {
-      const target = resolvedWs ? path.resolve(resolvedWs, candidatePath) : path.resolve(candidatePath);
+      const target = realWs ? path.resolve(realWs, candidatePath) : path.resolve(candidatePath);
       if (!withinWorkspace(target)) {
         return false;
       }
@@ -402,7 +402,7 @@ export function isSafeReadOnlyCommand(
     // that read contents or traverse the tree; listing/text commands keep working.
     if (realWs && resolveWords) {
       try {
-        const realTarget = fs.realpathSync(path.resolve(resolvedWs!, candidatePath));
+        const realTarget = fs.realpathSync(path.resolve(realWs!, candidatePath));
         if (realTarget !== realWs && !realTarget.startsWith(realWs + path.sep)) {
           return false;
         }

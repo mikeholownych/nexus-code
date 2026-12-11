@@ -504,10 +504,16 @@ test("forced validation cancellation kills the detached command group if its sup
       taskId: "task-validation-cancel-escalation",
       workspace: repo.dir,
       command: `node -e 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 800); setInterval(() => {}, 1000)' '${survivorMarker}'`,
+      ...(process.platform === "darwin" ? { sandbox: "seatbelt" } : {}),
       authorize: async () => ({ allowed: true }),
     });
     assert.equal(started.record.outcome, "running");
     const readyPath = path.join(path.dirname(started.record.exitReceiptPath!), "ready.json");
+    const launchPath = path.join(path.dirname(started.record.exitReceiptPath!), "launch-config.json");
+    const launch = JSON.parse(fs.readFileSync(launchPath, "utf8")) as { sandboxCleanupPath?: string };
+    if (process.platform === "darwin") {
+      assert.match(launch.sandboxCleanupPath ?? "", /^\/private\/tmp\/nexus-sandbox-/);
+    }
     const ready = JSON.parse(fs.readFileSync(readyPath, "utf8")) as { childPgid: number };
     childPgid = ready.childPgid;
     assert.ok(childPgid > 1);
@@ -518,6 +524,9 @@ test("forced validation cancellation kills the detached command group if its sup
       graceMs: 100,
     });
     assert.equal(cancelled.record.outcome, "cancelled");
+    if (launch.sandboxCleanupPath) {
+      assert.equal(fs.existsSync(launch.sandboxCleanupPath), false, "cancel escalation removes the durable Seatbelt temp directory");
+    }
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     assert.equal(fs.existsSync(survivorMarker), false, "a child process must not continue side effects after cancellation returns");
   } finally {
