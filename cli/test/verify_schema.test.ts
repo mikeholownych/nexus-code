@@ -26,6 +26,9 @@ test("verify documentation names the current result schema version", () => {
   }
   const manual = fs.readFileSync(new URL("../../docs/USER_MANUAL.md", import.meta.url), "utf8");
   assert.ok(manual.includes(`schema_version\` (now \`${VERIFY_RESULT_SCHEMA_VERSION}\`)`));
+  const ciGuide = fs.readFileSync(new URL("../../docs/VERIFY_IN_CI.md", import.meta.url), "utf8");
+  assert.match(ciGuide, /Linux.*Bubblewrap.*Docker/s);
+  assert.match(ciGuide, /macOS.*Seatbelt/s);
 });
 
 test("the checked-in verify-result schema equals a fresh generation from src/verify_contract.ts", () => {
