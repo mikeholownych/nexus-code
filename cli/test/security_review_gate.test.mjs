@@ -299,6 +299,124 @@ test("does not accept a rate-limited CodeRabbit check as review evidence", () =>
   assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
+test("accepts the repository owner's exact-head approval when CodeRabbit is disabled for the base branch", () => {
+  const ownerApproval = {
+    commit_id: headSha,
+    user: { login: "mikeholownych" },
+    state: "APPROVED",
+    body: "",
+    submitted_at: "2026-12-11T20:00:00Z",
+  };
+  const disabledStatus = {
+    context: "CodeRabbit",
+    state: "success",
+    description: "Review skipped: reviews are disabled for this base branch",
+    avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+    creator: { login: "coderabbitai[bot]" },
+  };
+  const result = evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"],
+    headSha,
+    repositoryOwner: "mikeholownych",
+    statuses: [disabledStatus],
+    reviews: [ownerApproval],
+  });
+  assert.equal(result.passed, true);
+  assert.match(result.reason, /repository owner.*approved.*current head.*CodeRabbit.*unavailable/i);
+});
+
+test("accepts the repository owner's exact-head approval when CodeRabbit is rate limited", () => {
+  const ownerApproval = {
+    commit_id: headSha,
+    user: { login: "mikeholownych" },
+    state: "APPROVED",
+    body: "Approved after review.",
+    submitted_at: "2026-12-11T20:00:00Z",
+  };
+  const rateLimitedCheck = {
+    ...coderabbit,
+    output: { title: "Review rate limited", summary: "Review rate limited" },
+  };
+  const result = evaluateSecurityReviewGate({
+    changedFiles: ["cli/src/sandbox.ts"],
+    headSha,
+    repositoryOwner: "mikeholownych",
+    checkRuns: [rateLimitedCheck],
+    reviews: [ownerApproval],
+  });
+  assert.equal(result.passed, true);
+  assert.match(result.reason, /repository owner.*approved.*current head.*CodeRabbit.*unavailable/i);
+});
+
+test("owner approval is not a fallback without explicit CodeRabbit rate-limit or disabled evidence", () => {
+  const result = evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"],
+    headSha,
+    repositoryOwner: "mikeholownych",
+    reviews: [{ commit_id: headSha, user: { login: "mikeholownych" }, state: "APPROVED" }],
+  });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
+test("owner fallback rejects non-owner, stale-head, and superseded approvals", () => {
+  const disabledStatus = {
+    context: "CodeRabbit",
+    state: "success",
+    description: "Review skipped: reviews are disabled for this base branch",
+    avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+  };
+  const approvals = [
+    { commit_id: headSha, user: { login: "other-maintainer" }, state: "APPROVED", submitted_at: "2026-12-11T20:00:00Z" },
+    { commit_id: "f".repeat(40), user: { login: "mikeholownych" }, state: "APPROVED", submitted_at: "2026-12-11T20:00:00Z" },
+    { commit_id: headSha, user: { login: "mikeholownych" }, state: "APPROVED", submitted_at: "2026-12-11T20:00:00Z" },
+    { commit_id: headSha, user: { login: "mikeholownych" }, state: "COMMENTED", submitted_at: "2026-12-11T20:01:00Z" },
+  ];
+  const result = evaluateSecurityReviewGate({
+    changedFiles: ["core/src/file_ops.rs"],
+    headSha,
+    repositoryOwner: "mikeholownych",
+    statuses: [disabledStatus],
+    reviews: approvals,
+  });
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
+});
+
+test("loads the repository owner and accepts that owner's approval for the API-reported head", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  globalThis.fetch = async (url) => {
+    const value = String(url);
+    if (value.endsWith("/pulls/42")) return Response.json({ head: { sha: headSha }, base: { sha: baseSha }, changed_files: 1 });
+    if (value.includes(`/compare/${baseSha}...${headSha}?`)) return Response.json({ files: [{ filename: "core/src/file_ops.rs" }] });
+    if (value.includes(`/commits/${headSha}/statuses?`)) return Response.json([{
+      context: "CodeRabbit",
+      state: "success",
+      description: "Review rate limited",
+      avatar_url: "https://avatars.githubusercontent.com/in/347564?v=4",
+    }]);
+    if (value.includes(`/commits/${headSha}/check-runs?`)) return Response.json({ check_runs: [] });
+    if (value.includes("/pulls/42/reviews?")) return Response.json([{
+      commit_id: headSha,
+      user: { login: "mikeholownych" },
+      state: "APPROVED",
+      body: "",
+      submitted_at: "2026-12-11T20:00:00Z",
+    }]);
+    throw new Error(`unexpected request ${url}`);
+  };
+
+  const result = await runSecurityReviewGate({
+    event: { pull_request: { number: 42, head: { sha: headSha } } },
+    apiUrl: "https://api.test",
+    repository: "mikeholownych/nexus-code",
+    token: "test-token",
+  });
+  assert.equal(result.passed, true);
+  assert.match(result.reason, /repository owner.*approved.*current head.*CodeRabbit.*unavailable/i);
+});
+
 test("does not accept a CodeRabbit review from an earlier head", () => {
   const stale = { ...coderabbit, head_sha: "f".repeat(40) };
   const result = evaluateSecurityReviewGate({ changedFiles: ["core/src/file_ops.rs"], headSha, checkRuns: [stale] });

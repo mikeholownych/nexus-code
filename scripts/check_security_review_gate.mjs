@@ -5,6 +5,7 @@ export const CODERABBIT_APP_ID = 347564;
 export const MAX_COMPARE_FILES = 300;
 
 const skippedReview = /review\s+(?:skipped|paused|rate[- ]limited|not run|not started)|no files (?:are )?(?:available )?to review|no files (?:were )?reviewed|no files selected for review|automatic reviews are disabled|reviews are disabled/i;
+const unavailableReview = /\breview\s+rate[- ]limited\b|\breviews?\s+(?:are|is)\s+disabled\b/i;
 const completedReview = /^review\s+(?:complete|completed|finished)\b/i;
 
 export function isSecuritySensitivePath(path) {
@@ -78,7 +79,33 @@ function currentHeadReviewObject(reviews, headSha) {
     && !skippedReview.test(review.body);
 }
 
-export function evaluateSecurityReviewGate({ changedFiles, headSha, checkRuns = [], statuses = [], reviews = [] }) {
+function currentHeadCodeRabbitUnavailable(checkRuns, statuses, headSha) {
+  const check = latest(checkRuns.filter((candidate) => candidate.name === "CodeRabbit"));
+  const checkOutput = [check?.output?.title, check?.output?.summary, check?.output?.text]
+    .filter((value) => typeof value === "string")
+    .join("\n");
+  if (check?.head_sha === headSha
+    && check.app?.id === CODERABBIT_APP_ID
+    && check.app?.slug === "coderabbitai"
+    && check.status === "completed"
+    && unavailableReview.test(checkOutput)) return true;
+
+  const status = latest(statuses.filter((candidate) => candidate.context === "CodeRabbit"));
+  return ["success", "failure", "error"].includes(status?.state)
+    && isCodeRabbitAvatarUrl(status?.avatar_url)
+    && unavailableReview.test(status?.description ?? "");
+}
+
+function currentHeadOwnerApproval(reviews, headSha, repositoryOwner) {
+  if (typeof repositoryOwner !== "string" || !repositoryOwner.trim()) return false;
+  const owner = repositoryOwner.toLowerCase();
+  const review = latest(reviews.filter((candidate) =>
+    candidate.commit_id === headSha && candidate.user?.login?.toLowerCase() === owner,
+  ));
+  return review?.state === "APPROVED";
+}
+
+export function evaluateSecurityReviewGate({ changedFiles, headSha, checkRuns = [], statuses = [], reviews = [], repositoryOwner }) {
   const filePaths = changedFiles.map((file) => typeof file === "string"
     ? [file]
     : [file.filename, file.previous_filename].filter((value) => typeof value === "string"));
@@ -94,6 +121,15 @@ export function evaluateSecurityReviewGate({ changedFiles, headSha, checkRuns = 
     || currentHeadCommitStatus(statuses)
     || currentHeadReviewObject(reviews, headSha)) {
     return { passed: true, reason: "CodeRabbit completed a review of the current head", sensitiveFiles };
+  }
+
+  if (currentHeadCodeRabbitUnavailable(checkRuns, statuses, headSha)
+    && currentHeadOwnerApproval(reviews, headSha, repositoryOwner)) {
+    return {
+      passed: true,
+      reason: "repository owner approved the current head while CodeRabbit is unavailable",
+      sensitiveFiles,
+    };
   }
 
   return {
@@ -175,7 +211,8 @@ export async function runSecurityReviewGate({ event, apiUrl, repository, token, 
       throw new Error("PR head changed while it was being read; the run for the new revision must report its status");
     }
 
-    const result = evaluateSecurityReviewGate({ changedFiles: files, headSha, checkRuns, statuses, reviews });
+    const repositoryOwner = repository.split("/")[0];
+    const result = evaluateSecurityReviewGate({ changedFiles: files, headSha, checkRuns, statuses, reviews, repositoryOwner });
     if (result.passed || attempt >= pollAttempts) return { ...result, headSha, sensitiveFiles: result.sensitiveFiles };
     await sleep(pollIntervalMs);
   }
