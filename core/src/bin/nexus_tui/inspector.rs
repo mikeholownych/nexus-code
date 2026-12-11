@@ -148,7 +148,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
             } else {
                 " "
             };
-            let text = format!("{prefix} {}  +{} −{}", file.path, file.added, file.removed);
+            let text = format!("{prefix} {}  +{}/-{}", file.path, file.added, file.removed);
             let color = if index == state.selected_file {
                 Color::Cyan
             } else {
@@ -314,7 +314,7 @@ mod tests {
             assert!(output.contains("VERIFIED"));
             assert!(output.contains("receipt-42"));
             assert!(output.contains("+3"));
-            assert!(output.contains("−1"));
+            assert!(output.contains("/-1"));
         }
     }
 
