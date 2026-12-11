@@ -49,19 +49,34 @@ impl ToolCallCard {
                 .map(str::to_owned)
                 .collect()
         } else if metadata.preview.len() > MAX_PREVIEW_LINES {
-            let omitted = metadata.total_lines.saturating_sub(metadata.preview.len());
-            let mut tail = metadata
+            let source_note = metadata
                 .preview
+                .first()
+                .filter(|line| line.starts_with("… ") && line.contains(" earlier lines"))
+                .cloned();
+            let lines = metadata
+                .preview
+                .into_iter()
+                .skip(usize::from(source_note.is_some()))
+                .collect::<Vec<_>>();
+            let omitted = source_note
+                .as_deref()
+                .and_then(|note| note.split_whitespace().nth(1))
+                .and_then(|count| count.parse::<usize>().ok())
+                .unwrap_or_else(|| metadata.total_lines.saturating_sub(lines.len()));
+            if let Some(note) = source_note {
+                preview_note = Some(format!("{note} · output preview abbreviated"));
+            } else if omitted > 0 {
+                preview_note = Some(format!(
+                    "… {omitted} earlier lines · output preview abbreviated"
+                ));
+            }
+            let mut tail = lines
                 .into_iter()
                 .rev()
                 .take(MAX_PREVIEW_LINES - 1)
                 .collect::<Vec<_>>();
             tail.reverse();
-            if omitted > 0 {
-                preview_note = Some(format!(
-                    "… {omitted} earlier lines · output preview abbreviated"
-                ));
-            }
             tail
         } else {
             metadata
@@ -523,9 +538,12 @@ mod tests {
 
     #[test]
     fn long_output_cards_show_omission_count_and_tail_within_four_preview_rows() {
-        let preview = (116..=120)
-            .map(|line| line.to_string())
-            .chain(std::iter::once("esc:end".to_owned()))
+        let preview = std::iter::once("… 115 earlier lines".to_owned())
+            .chain(
+                (116..=120)
+                    .map(|line| line.to_string())
+                    .chain(std::iter::once("esc:end".to_owned())),
+            )
             .collect::<Vec<_>>();
         let state = CardsState::new(vec![ToolCallCard::new(
             "call-output",
