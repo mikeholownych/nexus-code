@@ -261,8 +261,11 @@ test("Seatbelt can launch with the generated profile on the hosted macOS runner"
     const profileVariants = [
       ["deny-default", "(version 1)\n(deny default)"],
       ["deny-default-process-star", "(version 1)\n(deny default)\n(allow process*)"],
-      ["deny-default-explicit-process", "(version 1)\n(deny default)\n(allow process-exec)\n(allow process-fork)"],
-      ["deny-default-explicit-process-and-system-reads", minimal.replace("(allow process*)", "(allow process-exec)\n(allow process-fork)")],
+      ["deny-default-process-exec", "(version 1)\n(deny default)\n(allow process-exec)"],
+      ["deny-default-process-fork", "(version 1)\n(deny default)\n(allow process-fork)"],
+      ["process-exec-and-usr-bin-read", '(version 1)\n(deny default)\n(allow process-exec)\n(allow file-read* (subpath "/usr/bin"))'],
+      ["process-exec-and-usr-bin-usr-lib-read", '(version 1)\n(deny default)\n(allow process-exec)\n(allow file-read* (subpath "/usr/bin"))\n(allow file-read* (subpath "/usr/lib"))'],
+      ["process-exec-and-all-system-reads", minimal.replace("(allow process*)", "(allow process-exec)")],
     ] as const;
     const variantResults = profileVariants.map(([name, value]) => ({ name, ...describe(run(value)) }));
     const results = {
