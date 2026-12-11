@@ -136,7 +136,7 @@ test("proxy times out an incomplete CONNECT header", async (t) => {
 });
 
 test("proxy refuses private and special DNS answers before opening tunnel", async (t) => {
-  for (const answers of [["93.184.216.34", "127.0.0.1"], ["::ffff:7f00:1"], ["::7f00:1"], ["fe80::1"], ["fc00::1"], ["100::1"], ["100:0:0:1::1"], ["3fff::1"], ["5f00::1"], ["192.88.99.2"]]) {
+  for (const answers of [["93.184.216.34", "127.0.0.1"], ["::ffff:7f00:1"], ["::7f00:1"], ["fe80::1"], ["fc00::1"], ["100::1"], ["100:0:0:1::1"], ["3fff::1"], ["5f00::1"], ["192.88.99.2"], ["4000::1"]]) {
     const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => answers });
     t.after(() => proxy.close());
     await proxy.listen();
@@ -148,4 +148,17 @@ test("proxy refuses private and special DNS answers before opening tunnel", asyn
     assert.match(String(response[0]), /^HTTP\/1\.1 502/);
     client.destroy();
   }
+});
+
+test("proxy accepts an IPv6 global-unicast DNS answer", async (t) => {
+  const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => ["2606:4700:4700::1111"], connect: async () => { throw new Error("must wait for and validate SNI before dialing"); } });
+  t.after(() => proxy.close());
+  await proxy.listen();
+  const addr = proxy.address()!;
+  const client = net.connect(addr.port, addr.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  const response = await once(client, "data");
+  assert.match(String(response[0]), /^HTTP\/1\.1 200/);
+  client.destroy();
 });

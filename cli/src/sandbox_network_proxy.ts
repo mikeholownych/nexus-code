@@ -161,7 +161,8 @@ function isSafePublicAddress(address: string): boolean {
   if (family === 6) {
     const n = parseIPv6(address);
     if (n === undefined) return false;
-    if ((n >> 32n) === 0xffffn) return isSafePublicAddress(`${Number((n >> 24n) & 255n)}.${Number((n >> 16n) & 255n)}.${Number((n >> 8n) & 255n)}.${Number(n & 255n)}`);
+    // Only IPv6 global-unicast space (2000::/3) is eligible for outbound dialing.
+    if ((n >> 125n) !== 1n) return false;
     const blocked: Array<[bigint, number]> = [[0n,96],[1n,128],[0x01000000000000000000000000000000n,64],[0x01000000000000010000000000000000n,64],[0x0064ff9b000000000000000000000000n,96],[0x0064ff9b000100000000000000000000n,48],[0x20010000000000000000000000000000n,23],[0x20010db8000000000000000000000000n,32],[0x20020000000000000000000000000000n,16],[0x3fff0000000000000000000000000000n,20],[0x5f000000000000000000000000000000n,16],[0xfc000000000000000000000000000000n,7],[0xfe800000000000000000000000000000n,10],[0xfec00000000000000000000000000000n,10],[0xff000000000000000000000000000000n,8]];
     return !blocked.some(([base, bits]) => (n >> BigInt(128 - bits)) === (base >> BigInt(128 - bits)));
   }
