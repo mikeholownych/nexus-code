@@ -121,6 +121,10 @@ test("packaging and installer scripts pass shell syntax checks and executable pe
 });
 
 test("Linux and macOS package staging includes the exact Apache license", () => {
+  assert.deepEqual(
+    fs.readFileSync(path.join(root, "LICENSE-APACHE")),
+    fs.readFileSync(path.join(root, "core/LICENSE-APACHE")),
+  );
   for (const script of [packageLinuxScript, packageMacosScript]) {
     assert.ok(fs.readFileSync(script, "utf8").includes('bash "$ROOT/scripts/stage-package-license.sh" "$ROOT" "$PKG"'));
   }
