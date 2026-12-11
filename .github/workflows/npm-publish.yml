@@ -51,7 +51,8 @@ jobs:
           registry-url: https://registry.npmjs.org
       - name: Ensure npm supports trusted publishing
         run: |
-          npm install -g npm@^11.5.1
+          # Exact pin. npm@^11.5.1 resolved to 11.21.3 on 2026-12-09.
+          npm install -g npm@11.21.3
           npm --version
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build

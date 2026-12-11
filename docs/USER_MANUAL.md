@@ -683,7 +683,7 @@ Use `/batch status <operation-id>`, `/batch results <operation-id>`, or `/batch 
 
 Nexus Code provides high-performance tools executed via compiled native 64-bit Rust ELF, persistent JSON-RPC stdio daemon, and async Tokio runtime:
 
-1. **`read_file`**: Read file lines with line numbering and range slices using zero-copy `memmap2`.
+1. **`read_file`**: Read file lines with line numbering and range slices, bounded to 8 MB.
 2. **`batch_read`**: Read multiple files in parallel in a single turn.
 3. **`file_tree`**: Render directory tree hierarchy respecting `.gitignore`.
 4. **`file_info`**: Inspect file size, permissions, line count, binary status, and modified timestamps.

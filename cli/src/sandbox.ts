@@ -297,13 +297,14 @@ function sandboxHomePaths(env: NodeJS.ProcessEnv): string[] {
 export function sandboxWorkspaceOverlays(workspace: string, env: NodeJS.ProcessEnv = process.env): SandboxWorkspaceOverlays {
   const homes = sandboxHomePaths(env);
   const root = path.resolve(workspace);
+  let physicalRoot = root;
+  try { physicalRoot = fs.realpathSync(root); } catch { /* workspaces can be created after the sandbox plan */ }
   const out: SandboxWorkspaceOverlays = { dirs: [], files: [] };
-  if (homes.includes("/")) return out;
   const directories = [...HOME_DENIED.filter((entry) => !HOME_DENIED_FILES.has(entry) && !BROAD_DENIED.has(entry)), ".config"];
   const files = [...HOME_DENIED_FILES, ...HOME_MASKED_FILES];
   for (const [entries, defaultKind] of [[directories, "dirs"], [files, "files"]] as const) for (const entry of entries) for (const home of homes) {
     const candidate = path.join(home, entry);
-    if (!isPathWithin(candidate, root)) continue;
+    if (!isPathWithin(candidate, physicalRoot)) continue;
     // A symlink is overlaid at its target when that lies inside the workspace; the link then reads the overlay.
     let target = candidate;
     let exists = true;
@@ -316,20 +317,23 @@ export function sandboxWorkspaceOverlays(workspace: string, env: NodeJS.ProcessE
       if (defaultKind === "files") continue;
       exists = false;
     }
-    if (!isPathWithin(target, root)) continue;
+    if (!isPathWithin(target, physicalRoot)) continue;
+    // Mount destinations are names in the sandbox namespace. A symlinked workspace
+    // is bound at its lexical alias, so project physical HOME paths back onto it.
+    const visibleTarget = path.resolve(root, path.relative(physicalRoot, target));
     let list: string[] | undefined = defaultKind === "dirs" ? out.dirs : out.files;
     try {
       if (exists) {
         const stat = fs.statSync(target);
         list = stat.isDirectory() ? out.dirs : stat.isFile() ? out.files : undefined;
       }
-      if (list && !list.includes(target)) list.push(target);
+      if (list && !list.includes(visibleTarget)) list.push(visibleTarget);
     } catch (error: unknown) {
       // If a protected path vanished, still overlay its lexical mount point: the workspace bind could otherwise let
       // the sandbox create a receipt key or credential there after this check. Dangling symlinks remain refused.
       if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "ENOENT") continue;
       const missing = defaultKind === "dirs" ? out.dirs : out.files;
-      if (!missing.includes(target)) missing.push(target);
+      if (!missing.includes(visibleTarget)) missing.push(visibleTarget);
     }
   }
   return out;
@@ -1370,6 +1374,11 @@ export function wrapSandboxedCommand(
       // Bind through inherited fd 3 so a rename or replacement of the source
       // pathname cannot redirect Bubblewrap to a different directory.
       bwrapArgs.push("--ro-bind", "/proc/self/fd/3", absWorkspace);
+      const workspaceOverlays = sandboxWorkspaceOverlays(absWorkspace);
+      // A read-only workspace cannot plant missing credentials. Overlay only existing
+      // mount points, since bwrap cannot create a target inside the read-only bind.
+      for (const dir of workspaceOverlays.dirs) if (fs.existsSync(dir)) bwrapArgs.push("--tmpfs", dir);
+      for (const file of workspaceOverlays.files) if (fs.existsSync(file)) bwrapArgs.push("--ro-bind", "/dev/null", file);
       // This synthetic root holds only /tmp (a fresh tmpfs), $HOME (masked) and the workspace, so a hidden directory
       // elsewhere is absent already. Mask it where it could be visible: under $HOME, or inside the workspace.
       for (const dir of directoriesToHide(state.root, options.hideDirectories)) {
@@ -1409,6 +1418,9 @@ export function wrapSandboxedCommand(
           // Not present.
         }
       }
+      // HOME=/ means the host root remains visible read-only in this profile. If
+      // Nexus credentials already exist there, mask them before binding a workspace.
+      if (userHome === "/" && fs.existsSync("/.config/nexus")) bwrapArgs.push("--tmpfs", "/.config/nexus");
       bwrapArgs.push("--bind", absWorkspace, absWorkspace);
       // The state root's ancestors inside the workspace become mount points: they cannot be renamed away and replaced.
       for (const dir of state.pins) bwrapArgs.push("--bind", dir, dir);

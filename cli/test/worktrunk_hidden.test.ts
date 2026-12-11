@@ -49,7 +49,7 @@ for (const hider of HIDERS) {
   test(`merge with a recorded receipt refuses a worktree holding a hidden edit (${hider.name}) and keeps it`, () => {
     const f = fixture("feat/receipt");
     try {
-      assert.equal(recordVerification(f.dir, "npm test"), true, "a receipt for the clean branch");
+      assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true, "a receipt for the clean branch");
       hider.hide(f.dir);
       const before = git(f.repo, "rev-parse", "HEAD");
       const r = f.run(f.dir, ["merge"]);

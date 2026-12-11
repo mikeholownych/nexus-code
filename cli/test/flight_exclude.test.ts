@@ -88,7 +88,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     assert.equal(wm.discardWorktree("exclude-test").success, true);
   });
 
-  test("unavailable exclude metadata does not prevent startup or expose flight state", () => {
+  test("unavailable exclude metadata does not prevent startup or expose flight state", { skip: process.getuid?.() === 0 ? "mode 0444 does not deny the root user" : false }, () => {
     const excludePath = path.resolve(gitRepoDir, ".git", "info", "exclude");
     fs.writeFileSync(excludePath, "");
     fs.chmodSync(excludePath, 0o444);
@@ -148,7 +148,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     assert.equal(fs.existsSync(path.join(linkedNestedWorkspace, ".nexus", "flights")), false);
   });
 
-  test("a subdirectory workspace protects root worktree state when Git metadata is unavailable", () => {
+  test("a subdirectory workspace protects root worktree state when Git metadata is unavailable", { skip: process.getuid?.() === 0 ? "mode 0444 does not deny the root user" : false }, () => {
     const workspace = path.join(gitRepoDir, "packages", "app");
     fs.mkdirSync(workspace, { recursive: true });
     const excludePath = path.resolve(gitRepoDir, ".git", "info", "exclude");
@@ -173,7 +173,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     }
   });
 
-  test("an ineffective read-only self-ignore rule blocks flight state writes", () => {
+  test("an ineffective read-only self-ignore rule blocks flight state writes", { skip: process.getuid?.() === 0 ? "mode 0444 does not deny the root user" : false }, () => {
     const nexusDir = path.join(gitRepoDir, ".nexus");
     fs.mkdirSync(nexusDir);
     const selfIgnorePath = path.join(nexusDir, ".gitignore");

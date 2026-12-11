@@ -65,14 +65,14 @@ Nexus makes three commitments for supported workflows:
 
 - **Recoverable operations:** Long-running jobs persist their progress and can resume after interruption within bounded recovery limits. A crash does not make an in-flight external action safe to repeat automatically; uncertain outcomes are reconciled before recovery. See [runner recovery](docs/RUNNER.md).
 - **Isolated changes:** Pass `--worktree` (ephemeral) or `--worktree-branch <name>` (named, kept) to put agent edits in a separate Git worktree instead of the active checkout. Worktree isolation is opt-in for interactive runs. See [Git worktree isolation](docs/WORKTREES.md).
-- **Verified merges:** Verification is tied to the exact Git tree being merged, and verification receipts carry a SHA-256 digest. `nexus worktree merge` requires a passing record for that state; bypassing it requires `--no-verify-receipt --reason` and records the operator's reason. See [verification and merge behavior](docs/WORKTREES.md).
+- **Verified merges:** Verification is tied to the exact Git tree being merged. A verification receipt is an HMAC-SHA256 over that tree and the recorded head, under a key kept in the operator home (`~/.config/nexus/receipt.key`), which the sandbox does not mount. Receipts only resist sandboxed sessions: an unsandboxed process running as you can read that key, or create one, and sign its own receipt. `nexus worktree merge` requires a passing record for that state; bypassing it requires `--no-verify-receipt --reason` and records the operator's reason. See [verification and merge behavior](docs/WORKTREES.md).
 
 ### Durability & Verification Guarantees
 
 | Failure / Risk Class | Nexus Code Guarantee | Evidence / Reference |
 |---|---|---|
 | Mid-operation / mid-stream `SIGKILL` | Durable state recovery with zero silent side-effect replay; uncertain in-flight actions reconcile before resuming | [`docs/RUNNER.md`](docs/RUNNER.md) |
-| Unverified merge attempt | Blocked unless a passing SHA-256 tree-bound verification receipt matches the exact Git tree (`nexus worktree merge`) | [`docs/WORKTREES.md`](docs/WORKTREES.md) |
+| Unverified merge attempt | Blocked unless a passing HMAC-SHA256 verification receipt matches the exact Git tree; the signature resists sandboxed sessions only (`nexus worktree merge`) | [`docs/WORKTREES.md`](docs/WORKTREES.md) |
 | Fault-injection suite (T4) | 45/45 exact-artifact pass (9 fault classes × 5 runs), 0 false `VERIFIED` claims | [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) |
 | Untrusted command / egress | Opt-in `bwrap` / Docker sandbox (no network by default) + files-only worker + `--read-only` egress & mutation denial | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 

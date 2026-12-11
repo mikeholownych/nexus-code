@@ -873,6 +873,15 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
 
+let unsandboxedCommandWarningEmitted = false;
+
+/** Once per process, when a bridge will run commands on the host. Read-only mode already refuses an unsandboxed shell. */
+function warnIfCommandsAreUnsandboxed(sandbox: boolean | string, readOnly: boolean, requireSandbox: boolean): void {
+  if (unsandboxedCommandWarningEmitted || readOnly || requireSandbox || (sandbox && sandbox !== "none")) return;
+  unsandboxedCommandWarningEmitted = true;
+  console.error("nexus: command execution is not sandboxed. Pass --sandbox auto, bwrap, or docker to confine it.");
+}
+
 export class RustCoreBridge {
   private static activeBridges: Set<RustCoreBridge> = new Set();
   private workspace: string;
@@ -937,6 +946,7 @@ export class RustCoreBridge {
     this.sandboxAvailability = dependencies?.availability;
     this.sandboxCommandDependencies = dependencies?.command;
     this.securityManager = new SecurityManager(this.workspace);
+    warnIfCommandsAreUnsandboxed(sandbox, readOnly, requireSandbox);
     this.concurrency = new WorkspaceConcurrencyCoordinator({
       workspace: this.workspace,
       sessionId: `bridge-${randomUUID().slice(0, 8)}`,
@@ -965,12 +975,14 @@ export class RustCoreBridge {
 
   public setReadOnly(enabled: boolean): void {
     this.readOnly = enabled;
+    warnIfCommandsAreUnsandboxed(this.sandbox, this.readOnly, this.requireSandbox);
     this.concurrency.setReadOnly(enabled);
   }
 
   public setSandbox(sandbox: boolean | string): void {
     const changed = this.sandbox !== sandbox;
     this.sandbox = sandbox;
+    warnIfCommandsAreUnsandboxed(this.sandbox, this.readOnly, this.requireSandbox);
     // A running worker was launched under the previous setting; the next request starts one under the new one.
     if (changed) this.cleanupRpc();
   }
