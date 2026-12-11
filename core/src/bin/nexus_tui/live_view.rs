@@ -138,9 +138,22 @@ impl LivePresentation {
         if state.focus == Focus::Transcript {
             if key.code == KeyCode::Tab && !self.cards.cards().is_empty() {
                 self.cards.on_key(key);
+                let selected = self.cards.cards().get(self.cards.selected()).and_then(|card| {
+                    state.transcript.iter().position(
+                        |entry| matches!(entry, Entry::Tool { call_id, .. } if call_id == &card.call_id),
+                    )
+                });
+                state.selected = selected;
                 return (true, None);
             }
-            if key.code == KeyCode::Enter && !self.cards.cards().is_empty() {
+            let selected_card = state.selected.is_some_and(|selected| {
+                matches!(
+                    state.transcript.get(selected),
+                    Some(Entry::Tool { call_id, .. })
+                        if self.cards.cards().iter().any(|card| card.call_id == *call_id)
+                )
+            });
+            if key.code == KeyCode::Enter && selected_card {
                 self.cards.on_key(key);
                 return (true, None);
             }
@@ -4413,6 +4426,8 @@ mod tests {
                 r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"edit-ok","tool":"edit_file","success":true,"summary":"updated","lines":1,"evidence":"e1"}"#,
                 r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"edit-failed","tool":"edit_file","subject":"notes.txt","evidence":"e2"}"#,
                 r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"edit-failed","tool":"edit_file","success":false,"summary":"target text not found","lines":1,"evidence":"e2"}"#,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"read","tool":"read_file","subject":"notes.txt","evidence":"e3"}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"read","tool":"read_file","success":true,"summary":"read complete","lines":1,"evidence":"e3"}"#,
             ],
         );
         let mut presentation = LivePresentation::default();
@@ -4426,6 +4441,20 @@ mod tests {
                 "× Edit notes.txt",
             ],
         );
+
+        state.focus = Focus::Transcript;
+        state.selected = state
+            .transcript
+            .iter()
+            .position(|entry| matches!(entry, Entry::Tool { call_id, .. } if call_id == "edit-ok"));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let (handled, _) = presentation.on_key(&mut state, 120, enter);
+        assert!(
+            !handled,
+            "Enter on a structured edit opens its existing review"
+        );
+        state.on_key(enter);
+        assert!(matches!(state.overlay, Some(Overlay::Review(_))));
     }
 
     #[test]
