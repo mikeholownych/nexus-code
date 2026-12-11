@@ -52,6 +52,9 @@ test("shard K of N covers every file exactly once for N = 1, 2, 4 and 8, whateve
 test("the real suite file list is covered exactly once by 4 and by 8 shards", () => {
   const files = listCliTestFiles();
   assert.ok(files.length > 100, "the real list is the whole suite");
+  assert.ok(files.includes("test/security_review_gate.test.mjs"), "standalone GOV-1 tests are in the maintained shard list");
+  const defaultRunner = fs.readFileSync(path.resolve(import.meta.dirname, "../scripts/run_tests.mjs"), "utf8");
+  assert.match(defaultRunner, /listCliTestFiles/, "the default test runner uses the same maintained file list");
   for (const total of [4, 8]) {
     const shards = Array.from({ length: total }, (_, i) => selectShardFiles(files, { index: i + 1, total }));
     assert.equal(shards.flat().length, files.length, `${total} shards hold as many entries as there are files`);
