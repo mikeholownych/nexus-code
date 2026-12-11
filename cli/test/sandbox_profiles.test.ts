@@ -389,7 +389,17 @@ test("auto command selection falls back to Docker when Bubblewrap cannot confine
 });
 
 test("a Bubblewrap probe setup failure is treated as unavailable so auto can continue to Docker", () => {
-  assert.equal(probeBwrapSandbox(() => { throw new Error("no writable probe directory"); }), false);
+  let allocationAttempted = false;
+  const availableBwrap = {
+    resolveTrustedBwrap: () => "/usr/bin/bwrap",
+    bwrapAvailable: () => true,
+    createProbeRoot: () => {
+      allocationAttempted = true;
+      throw new Error("no writable probe directory");
+    },
+  };
+  assert.equal(probeBwrapSandbox(availableBwrap), false);
+  assert.equal(allocationAttempted, true, "the injected usable Bubblewrap reaches the failing setup step");
 });
 
 test("Seatbelt temporary-directory allocation failures refuse commands and workers", () => {

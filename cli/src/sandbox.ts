@@ -874,10 +874,17 @@ function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): s
 }
 
 /** Exercise the actual mount boundary, not just the presence of a binary. */
-export function probeBwrapSandbox(createProbeRoot: () => string = () => fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-"))): boolean {
-  if (!trustedSystemTool("bwrap") || !isBwrapAvailable()) return false;
+export function probeBwrapSandbox(dependencies: {
+  resolveTrustedBwrap?: () => string | undefined;
+  bwrapAvailable?: () => boolean;
+  createProbeRoot?: () => string;
+} = {}): boolean {
+  const resolveTrustedBwrap = dependencies.resolveTrustedBwrap ?? (() => trustedSystemTool("bwrap"));
+  const bwrapAvailable = dependencies.bwrapAvailable ?? isBwrapAvailable;
+  if (!resolveTrustedBwrap() || !bwrapAvailable()) return false;
   let root: string | undefined;
   try {
+    const createProbeRoot = dependencies.createProbeRoot ?? (() => fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-")));
     root = createProbeRoot();
     const workspace = path.join(root, "workspace");
     const outside = path.join(root, "outside.txt");
