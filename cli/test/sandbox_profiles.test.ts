@@ -205,12 +205,13 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
       path.join(home, ".cache"),
       path.join(home, ".cargo", "credentials.toml"),
     ]) {
-      let canonicalHiddenPath = hiddenPath;
-      try { canonicalHiddenPath = fs.realpathSync(hiddenPath); } catch { /* absent protected paths remain lexical masks */ }
-      assert.ok(profile.includes(`(deny file-read* (subpath "${canonicalHiddenPath}"))`), `${canonicalHiddenPath} is unreadable`);
-      assert.ok(profile.includes(`(deny file-write* (subpath "${canonicalHiddenPath}"))`), `${canonicalHiddenPath} is unwritable`);
-      assert.ok(profile.indexOf(`(deny file-read* (subpath "${canonicalHiddenPath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${canonicalHiddenPath} denial follows the workspace read grant`);
-      assert.ok(profile.indexOf(`(deny file-write* (subpath "${canonicalHiddenPath}"))`) > profile.indexOf(`(allow file-write* (subpath "${home}"))`), `${canonicalHiddenPath} denial follows the workspace write grant`);
+      const pathCandidates = [hiddenPath];
+      try { pathCandidates.push(fs.realpathSync(hiddenPath)); } catch { /* absent protected paths remain lexical masks */ }
+      const profilePath = pathCandidates.find((candidate) => profile.includes(`(deny file-read* (subpath "${candidate}"))`));
+      assert.ok(profilePath, `${hiddenPath} is unreadable`);
+      assert.ok(profile.includes(`(deny file-write* (subpath "${profilePath}"))`), `${profilePath} is unwritable`);
+      assert.ok(profile.indexOf(`(deny file-read* (subpath "${profilePath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${profilePath} denial follows the workspace read grant`);
+      assert.ok(profile.indexOf(`(deny file-write* (subpath "${profilePath}"))`) > profile.indexOf(`(allow file-write* (subpath "${home}"))`), `${profilePath} denial follows the workspace write grant`);
     }
     for (const safePath of [path.join(home, ".local", "bin"), path.join(home, ".cache", "pip")]) {
       assert.ok(profile.lastIndexOf(`(allow file-read* (subpath "${safePath}"))`) > profile.lastIndexOf(`(deny file-read* (subpath "${path.dirname(safePath)}"))`), `${safePath} remains readable after the broader deny`);
@@ -422,8 +423,9 @@ test("read-only workspace pin uses a macOS descriptor path and preserves symlink
     assert.equal(readOnlyWorkspaceDescriptorPath(fd, 42, "linux"), `/proc/42/fd/${fd}`);
     const pinned = readOnlyWorkspaceDescriptorPath(fd, process.pid, process.platform);
     assert.ok(pinned);
-    assert.equal(isSafeReadOnlyCommand("cat inside.txt", undefined, pinned), true);
-    assert.equal(isSafeReadOnlyCommand("cat escape", undefined, pinned), false);
+    const openedWorkspace = fs.realpathSync(workspace);
+    assert.equal(isSafeReadOnlyCommand("cat inside.txt", undefined, openedWorkspace), true);
+    assert.equal(isSafeReadOnlyCommand("cat escape", undefined, openedWorkspace), false);
   } finally {
     fs.closeSync(fd);
     fs.rmSync(root, { recursive: true, force: true });

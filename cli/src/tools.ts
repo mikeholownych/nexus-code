@@ -2051,7 +2051,27 @@ export class RustCoreBridge {
                 sandboxDenial: { kind: "unavailable", category: "engine", reason: "platform has no supported workspace descriptor path" },
               };
             }
-            if (!isSafeReadOnlyCommand(args.command || "", undefined, pinnedWorkspace)) {
+            let pinnedWorkspaceRoot: string;
+            try {
+              pinnedWorkspaceRoot = fs.realpathSync(this.workspace);
+              const rootStat = fs.statSync(pinnedWorkspaceRoot);
+              if (rootStat.dev !== pinnedStat.dev || rootStat.ino !== pinnedStat.ino) {
+                return {
+                  success: false,
+                  output: "",
+                  error: "Read-only mode violation: workspace path no longer names the opened workspace.",
+                  sandboxDenial: { kind: "violation", category: "filesystem", reason: "workspace path no longer names the opened workspace" },
+                };
+              }
+            } catch {
+              return {
+                success: false,
+                output: "",
+                error: "Read-only mode violation: workspace path could not be resolved against the opened descriptor.",
+                sandboxDenial: { kind: "violation", category: "filesystem", reason: "workspace path could not be resolved against the opened descriptor" },
+              };
+            }
+            if (!isSafeReadOnlyCommand(args.command || "", undefined, pinnedWorkspaceRoot)) {
               return {
                 success: false,
                 output: "",
