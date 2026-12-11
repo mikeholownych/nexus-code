@@ -598,6 +598,6 @@ test("CI runs the requirements ledger gate in enforce mode before anything is bu
     assert.ok(at === -1 || enforce < at, `the enforce gate runs before ${build}`);
   }
   assert.match(matrix, /^ {8}node: \[22, 24\]$/m, "the gate runs for both Node versions");
-  assert.match(section("test-matrix"), /^ {4}needs: \[test-gates, test-shard, diff-coverage\]$/m, "the required checks depend on the job that runs the gate and changed-line coverage");
+  assert.match(section("test-matrix"), /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64\]$/m, "the required checks depend on the job that runs the gate, changed-line coverage, and macOS tier");
   assert.match(matrix, /^\s+- run: node scripts\/check_requirements\.mjs --enforce$/m);
 });

@@ -380,7 +380,7 @@ export class OperationStore {
    * Returns the release function.
    * Assumptions: the unreadable-lock rule compares the lock file's mtime with this process's clock, so it holds on one
    * host and one filesystem (NFS, or clock skew beyond the grace, can take a live lock over early). The stale takeover
-   * depends on the `flock` utility (/usr/bin/flock); without it a stale lock fails closed with a manual-removal message.
+   * depends on the native kernel `flock` binding; if locking is unavailable, stale recovery fails closed with a manual-removal message.
    */
   acquire(id: string): () => void {
     const lockPath = path.join(this.manager.getBaseDir(), `${id}.lock`);
