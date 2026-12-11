@@ -292,8 +292,9 @@ test("Seatbelt worker executes the canonical installed path admitted by its prof
   const workerPath = path.join(alias, "harness-core");
   fs.mkdirSync(installed);
   fs.mkdirSync(workspace);
-  const canonicalWorker = path.join(installed, "harness-core");
-  fs.writeFileSync(canonicalWorker, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const lexicalWorker = path.join(installed, "harness-core");
+  fs.writeFileSync(lexicalWorker, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const canonicalWorker = fs.realpathSync(lexicalWorker);
   fs.symlinkSync(installed, alias, "dir");
   let launch: ReturnType<typeof wrapSandboxedWorker> | undefined;
   try {
@@ -1040,8 +1041,9 @@ describe("the posture describer", () => {
     for (const [sandbox, readOnly, network, label, engine, effectiveNetwork] of rows) {
       const posture = describeSandboxPosture({ sandbox, readOnly, network });
       const where = JSON.stringify({ sandbox, readOnly, network });
+      const platformEngine = readOnly && engine === "bwrap" && process.platform === "darwin" ? "seatbelt" : engine;
       assert.equal(posture.profile, label, where);
-      assert.equal(posture.engine, engine, where);
+      assert.equal(posture.engine, platformEngine, where);
       assert.equal(posture.network, effectiveNetwork, where);
       assert.equal(posture.readOnly, readOnly, where);
       assert.equal(posture.explicit, false, where);
@@ -1066,7 +1068,7 @@ describe("the posture describer", () => {
         assert.equal(posture.explicit, true);
         assert.equal(posture.source, `--sandbox ${profile}`);
         assert.deepEqual(posture.residual, [...spec.residual]);
-        const shownEngine = spec.readOnly ? "bwrap" : engine ?? "auto";
+        const shownEngine = spec.readOnly ? process.platform === "darwin" ? "seatbelt" : "bwrap" : engine ?? "auto";
         assert.equal(sandboxPostureText(input), `${profile} (${shownEngine}, network ${spec.network ? "on" : "off"}, --sandbox ${profile})`);
       }
     }

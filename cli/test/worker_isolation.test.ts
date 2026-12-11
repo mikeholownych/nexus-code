@@ -470,24 +470,26 @@ describe("what happens when the box cannot be built", () => {
     fs.rmSync(empty, { recursive: true, force: true });
   });
 
-  test("Docker installed but its daemon down: `--sandbox` (auto) and `--sandbox docker` refuse", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {
-    // A stand-in docker CLI that exists (`--version`) but cannot reach a daemon; no bwrap on this PATH.
-    const fakeBin = fs.mkdtempSync(path.join(root || "/var/tmp", "docker-down-"));
-    fs.writeFileSync(path.join(fakeBin, "docker"), `#!/bin/sh\n[ "$1" = "--version" ] && { echo "Docker version 0 (stand-in)"; exit 0; }\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n`, { mode: 0o755 });
-    process.env.PATH = fakeBin;
-    const auto = new RustCoreBridge(workspace, "bash", core, false, false, true);
+  test("auto and explicit Docker refuse when no sandbox engine is usable", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {
+    const unavailable = {
+      availability: () => false,
+      command: {
+        resolveTrustedSystemTool: (name: string) => name === "docker" ? "/usr/bin/docker" : undefined,
+        dockerAvailable: () => false,
+      },
+    };
+    const auto = new RustCoreBridge(workspace, "bash", core, false, false, true, false, unavailable);
     bridges.push(auto);
     const read = await auto.executeTool("read_file", { path: "a.txt" });
     assert.equal(read.success, false, JSON.stringify(read).slice(0, 300));
-    assert.match(String(read.error), /Worker isolation violation: .*Docker daemon is not reachable/);
+    assert.match(String(read.error), /Worker isolation violation: .*sandbox engine/);
     assert.equal((auto as any).channels.primary.process, null, "auto never starts an unconfined worker");
     assert.equal((auto as any).channels.files.process, null, "auto never starts an unconfined files worker");
-    const required = new RustCoreBridge(workspace, "bash", core, false, false, "docker");
+    const required = new RustCoreBridge(workspace, "bash", core, false, false, "docker", false, unavailable);
     bridges.push(required);
     const refused = await required.executeTool("read_file", { path: "a.txt" });
     assert.equal(refused.success, false);
     assert.match(String(refused.error), /Worker isolation violation: .*Docker daemon is not reachable/);
-    fs.rmSync(fakeBin, { recursive: true, force: true });
   });
 
   test("auto mode refuses a files-only worker if its cached sandbox becomes unavailable", { skip: DOCKER_SKIP }, async () => {

@@ -1156,17 +1156,23 @@ export function workerRuntimeFiles(workerPath: string): { loader?: string; libra
 function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], workspace: string, options: SandboxedWorkerOptions): SandboxedWorkerLaunch {
   const refuse = (warning: string, denial?: SandboxDenialReason): SandboxedWorkerLaunch => ({ sandboxed: false, engine: "none", warning, denial: denial ?? { kind: "unavailable", category: "engine", reason: warning } });
   if (process.platform !== "linux") return refuse("The worker can only run in a Docker container on a Linux host.");
-  const dockerExecutable = trustedSystemTool("docker");
+  const resolveTrustedTool = options.sandboxDependencies?.resolveTrustedSystemTool ?? trustedSystemTool;
+  const dockerAvailable = options.sandboxDependencies?.dockerAvailable;
+  const dockerExecutable = resolveTrustedTool("docker");
   if (!dockerExecutable) return refuse("No trusted system Docker executable is installed.");
   // The CLI being installed is not enough for a long-lived worker: with the daemon down the container would never start
   // and every tool would fail. Ask the daemon, so `auto` can fall back and an explicit `docker` refuses with the reason.
   try {
-    execFileSync(dockerExecutable, ["version", "--format", "{{.Server.Version}}"], { stdio: ["ignore", "ignore", "ignore"], timeout: 5000 });
+    if (dockerAvailable) {
+      if (!dockerAvailable()) throw new Error("unavailable");
+    } else {
+      execFileSync(dockerExecutable, ["version", "--format", "{{.Server.Version}}"], { stdio: ["ignore", "ignore", "ignore"], timeout: 5000 });
+    }
   } catch {
     return refuse("The Docker daemon is not reachable, so the worker cannot run in a container.");
   }
   const placeholder = "true";
-  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network });
+  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "docker" || !wrapped.argv?.length) {
     return refuse(wrapped.warning ?? "The Docker sandbox could not be built for the worker.", wrapped.denial);
   }

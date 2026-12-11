@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult } from "./sandbox.js";
+import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -851,8 +851,8 @@ function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
     try {
       process.kill(-worker.pid, signal);
       return;
-    } catch (error: any) {
-      if (error?.code === "ESRCH") return;
+    } catch (error: unknown) {
+      if (typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH") return;
     }
   }
   try { worker.kill(signal); } catch {}
@@ -892,6 +892,8 @@ export class RustCoreBridge {
   private readOnly: boolean = false;
   private sandbox: boolean | string = false;
   private requireSandbox: boolean = false;
+  private sandboxAvailability?: (engine: SandboxMode) => boolean;
+  private sandboxCommandDependencies?: SandboxCommandDependencies;
   private verifierTimeoutSecs?: number;
   private authoritativeVerifierCommand?: string;
   private securityManager: SecurityManager;
@@ -914,7 +916,8 @@ export class RustCoreBridge {
     dryRun: boolean = false,
     readOnly: boolean = false,
     sandbox: boolean | string = false,
-    requireSandbox: boolean = false
+    requireSandbox: boolean = false,
+    dependencies?: { availability?: (engine: SandboxMode) => boolean; command?: SandboxCommandDependencies }
   ) {
     this.workspace = path.resolve(workspace);
     try {
@@ -931,6 +934,8 @@ export class RustCoreBridge {
     this.readOnly = readOnly;
     this.sandbox = sandbox;
     this.requireSandbox = requireSandbox;
+    this.sandboxAvailability = dependencies?.availability;
+    this.sandboxCommandDependencies = dependencies?.command;
     this.securityManager = new SecurityManager(this.workspace);
     this.concurrency = new WorkspaceConcurrencyCoordinator({
       workspace: this.workspace,
@@ -980,7 +985,7 @@ export class RustCoreBridge {
   }
 
   private workerEngines(): ("bwrap" | "docker" | "seatbelt")[] {
-    return sandboxWorkerEngines(this.sandbox ?? "auto");
+    return sandboxWorkerEngines(this.sandbox ?? "auto", process.platform, this.sandboxAvailability);
   }
 
   /**
@@ -998,6 +1003,7 @@ export class RustCoreBridge {
       const launch = wrapSandboxedWorker(this.coreBinaryPath!, coreArgs, this.workspace, {
         engines: this.workerEngines(),
         network: role === "files" ? false : undefined,
+        sandboxDependencies: this.sandboxCommandDependencies,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
         return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine, cleanup: launch.cleanup };
