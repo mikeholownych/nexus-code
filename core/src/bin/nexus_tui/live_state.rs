@@ -7960,4 +7960,48 @@ mod tests {
             "narrow split fallback must jump to unified hunk row index"
         );
     }
+
+    #[test]
+    fn sdk_scenario_sandbox_denial_parity() {
+        let mut state = ready();
+        let fixture = include_str!("../../../../cli/test/fixtures/sdk_scenario_sandbox_denial.jsonl");
+        let lines: Vec<&str> = fixture.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 3, "shared fixture has tool.start, tool.end, turn.result");
+        for line in lines {
+            let event = crate::protocol::parse_event(line).expect("fixture event must parse");
+            state.apply(event);
+        }
+        assert!(state.overlay.is_none(), "sandbox denial must not open an approval overlay");
+        assert!(
+            !state
+                .outbox
+                .iter()
+                .any(|action| matches!(action, Action::Send(Command::Approve { .. }))),
+            "sandbox denial must never emit an approve command"
+        );
+        assert!(
+            state.transcript.iter().any(|entry| matches!(
+                entry,
+                Entry::Tool {
+                    call_id,
+                    status: ToolStatus::Failed,
+                    summary,
+                    run,
+                    ..
+                } if call_id == "c1" && summary == DENIED_BY_YOU && run.duration_ms.is_none()
+            )),
+            "tool.end denied:true must mark tool Failed with DENIED_BY_YOU and no duration"
+        );
+        assert!(
+            state.transcript.iter().any(|entry| matches!(
+                entry,
+                Entry::Banner { heading, line, outcome, .. }
+                    if heading == "Blocked"
+                    && line == "Sandbox denied command"
+                    && outcome.title == "Done"
+                    && outcome.cause.as_deref() == Some("No files changed: you denied 1 action.")
+            )),
+            "turn.result must preserve the shared fixture denial outcome"
+        );
+    }
 }

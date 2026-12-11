@@ -75,7 +75,14 @@ function fakeChild() {
 /** The prompt id SidecarClient uses for its first request. */
 const TURN = "lib-1";
 
-test("approval: the SDK answers one request with the command shape the Rust TUI sends, but never with always", async () => {
+const SANDBOX_DENIAL_FIXTURE = new URL("./fixtures/sdk_scenario_sandbox_denial.jsonl", import.meta.url);
+const sandboxDenialEvents: Wire[] = fs
+  .readFileSync(SANDBOX_DENIAL_FIXTURE, "utf8")
+  .trim()
+  .split("\n")
+  .map((line) => JSON.parse(line) as Wire);
+
+test("approval: the SDK one-time approve matches the Rust TUI one-time outcome and has no session-wide path", async () => {
   const fake = fakeChild();
   const client = new SidecarClient(fake.child);
   const turn = client.prompt("go", { onApproval: () => "approve" });
@@ -89,12 +96,20 @@ test("approval: the SDK answers one request with the command shape the Rust TUI 
 
   const rust = rustSends("approve");
   assert.ok(rust, "the Rust client serializes approve");
-  // Same command, same fields. They differ in one value only: the TUI offers "always approve" to a person, the SDK has
-  // no such path (docs/v1.4.0/SDK.md, F-5), so it sends always:false.
-  assert.deepEqual(Object.keys(withoutId(sdk)).sort(), Object.keys(withoutId(rust)).sort(), "same field set");
-  assert.equal(sdk.always, false, "the SDK never sends always:true");
-  assert.equal(rust.always, true, "the intended divergence still exists on the Rust side; if it goes, parity can be exact");
-  assert.deepEqual({ ...withoutId(sdk), always: null }, { ...withoutId(rust), always: null }, "equal apart from always");
+  // protocol_v1_rust_commands.jsonl uses the Command::Approve { always: true } serialization representative
+  // (protocol.rs:1585-1588); for a one-time Verdict::Approved decision the Rust TUI sets always:false
+  // (live_state.rs:2191). Compare the SDK one-time approval against that equivalent one-time outcome.
+  const rustOneTime = { ...withoutId(rust), always: false };
+  assert.deepEqual(withoutId(sdk), rustOneTime, "one-time approval matches Rust Verdict::Approved");
+  assert.equal(sdk.always, false, "the SDK only sends one-time always:false");
+
+  // Separately verify the SDK exposes no session-wide (always:true) approval path, unlike TUI ApprovedForSession.
+  assert.equal(rust.always, true, "Rust protocol representative exercises TUI-only ApprovedForSession");
+  assert.equal(
+    fake.commands().some((command) => command.type === "approve" && command.always === true),
+    false,
+    "the SDK never emits always:true",
+  );
 
   await fake.say({ ...fullEvent("turn.result"), turn_id: TURN });
   await turn;
@@ -148,20 +163,29 @@ test("verdict: both clients read the same turn.result sample, and the SDK return
   assert.ok(received.turn.outcome, "the outcome is the sidecar's own");
 });
 
-test("sandbox denial: a denied tool.end reaches the SDK unchanged, as it reaches the Rust TUI", async () => {
+test("sandbox denial: shared scenario fixture reaches the SDK unchanged with matching denied outcome", async () => {
+  assert.equal(sandboxDenialEvents.length, 3, "shared fixture has tool.start, tool.end, turn.result");
+  for (const event of sandboxDenialEvents) {
+    assert.deepEqual(validate(event, eventSchema, schema), [], `fixture event ${String(event.type)} is schema-valid`);
+  }
   const fake = fakeChild();
   const client = new SidecarClient(fake.child);
   const seen: Wire[] = [];
   client.on("event", (event) => seen.push(event as unknown as Wire));
   const turn = client.prompt("go");
   await tick();
-  const denied = { ...fullEvent("tool.end"), turn_id: TURN, success: false, denied: true };
-  assert.deepEqual(validate(denied, eventSchema, schema), []);
-  await fake.say(denied);
-  assert.deepEqual(seen.find((event) => event.type === "tool.end"), denied, "the denial is observable and not rewritten");
+  for (const event of sandboxDenialEvents) {
+    await fake.say(event);
+  }
+  const received = await turn;
+  const toolEnd = seen.find((event) => event.type === "tool.end");
+  assert.deepEqual(toolEnd, sandboxDenialEvents[1], "the denied tool.end is observable and not rewritten");
+  assert.equal(toolEnd?.denied, true);
+  assert.equal(toolEnd?.success, false);
   assert.equal(fake.commands().some((command) => command.type === "approve"), false, "a denial is never answered with an approval");
-  await fake.say({ ...fullEvent("turn.result"), turn_id: TURN });
-  await turn;
+  assert.deepEqual(received, sandboxDenialEvents[2], "turn.result matches the shared fixture");
+  assert.equal(received.turn.execution, "COMPLETED");
+  assert.equal(received.turn.outcome, "NOT_REQUIRED");
 });
 
 test("resume: the SDK sends session.resume, which the Rust TUI does not send (a recorded, one-sided scenario)", async () => {
