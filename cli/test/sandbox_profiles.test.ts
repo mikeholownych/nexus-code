@@ -266,6 +266,9 @@ test("Seatbelt can launch with the generated profile on the hosted macOS runner"
       ["process-exec-and-usr-bin-read", '(version 1)\n(deny default)\n(allow process-exec)\n(allow file-read* (subpath "/usr/bin"))'],
       ["process-exec-and-usr-bin-usr-lib-read", '(version 1)\n(deny default)\n(allow process-exec)\n(allow file-read* (subpath "/usr/bin"))\n(allow file-read* (subpath "/usr/lib"))'],
       ["process-exec-and-all-system-reads", minimal.replace("(allow process*)", "(allow process-exec)")],
+      ["process-exec-fork-system-reads-root-literal", `${minimal.replace("(allow process*)", "(allow process-exec)\n(allow process-fork)")}\n(allow file-read* (literal "/"))`],
+      ["process-exec-fork-system-reads-root-literal-loader-sysctls", `${minimal.replace("(allow process*)", "(allow process-exec)\n(allow process-fork)")}\n(allow file-read* (literal "/"))\n(allow sysctl-read (sysctl-name "security.mac.lockdown_mode_state"))\n(allow sysctl-read (sysctl-name "kern.bootargs"))`],
+      ["process-exec-fork-system-reads-root-literal-workspace", `${minimal.replace("(allow process*)", "(allow process-exec)\n(allow process-fork)")}\n(allow file-read* (literal "/"))\n(allow file-read* (subpath "${workspace}"))`],
     ] as const;
     const variantResults = profileVariants.map(([name, value]) => ({ name, ...describe(run(value)) }));
     const results = {
