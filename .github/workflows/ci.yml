@@ -5,6 +5,11 @@ on:
     branches: [main, 'release/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_ref:
+        description: Optional same-repository ref for macOS validation; defaults to the workflow SHA.
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -15,9 +20,9 @@ concurrency:
   group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# The required checks are `test-matrix (22)`, `test-matrix (24)` and `linux-x86_64`. `test-matrix` only aggregates:
-# the gates that are not the CLI suite run in `test-gates`, the CLI suite runs in four `test-shard` legs per Node
-# version, and source-complete changed-line coverage runs in `diff-coverage`. cli/test/release_workflow_parity.test.ts pins this structure.
+# The required checks are `test-matrix (22)`, `test-matrix (24)` and `linux-x86_64`. `test-matrix` aggregates the
+# gates that are not the CLI suite (`test-gates`), four CLI shard legs per Node version, source-complete changed-line
+# coverage (`diff-coverage`), and the macOS arm64 Rust plus CLI unit tier. cli/test/release_workflow_parity.test.ts pins this structure.
 jobs:
   test-gates:
     runs-on: ubuntu-22.04
@@ -103,6 +108,8 @@ jobs:
           fi
           echo "changed-file base: $base"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
+      - name: SDK-first protocol schema and ledger parity
+        run: node cli/scripts/check_sdk_first.mjs --base "${NEXUS_CHANGED_BASE:-HEAD^}"
       - name: Reject new explicit TypeScript any
         run: node cli/scripts/check_no_new_any.mjs --base "$NEXUS_CHANGED_BASE"
       - name: Static gates (typecheck, clippy, changed-file rustfmt)
@@ -230,11 +237,38 @@ jobs:
           retention-days: 14
           overwrite: true
 
+  macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: 2
+      RUSTUP_TOOLCHAIN: 1.95.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_ref != '' && inputs.macos_ref || github.sha }}
+          persist-credentials: false
+      - name: Isolate Rust build output under the runner temp directory
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/nexus-cargo-target" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cli/package-lock.json
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+      - run: npm ci --prefix cli
+      - run: npm --prefix cli run build
+      - run: cargo test --locked --manifest-path core/Cargo.toml
+      - run: cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core
+      - run: NEXUS_CORE_BIN="$CARGO_TARGET_DIR/release/harness-core" npm --prefix cli run test:unit
+
   # The required checks. `always()` makes this job run, and fail, even when a leg failed, was skipped or was cancelled:
   # a skipped required check would count as passing. The result of a matrix job is `success` only when every one of its
   # legs succeeded, so each of the two checks also fails when a leg of the other Node version fails.
   test-matrix:
-    needs: [test-gates, test-shard, diff-coverage]
+    needs: [test-gates, test-shard, diff-coverage, macos-arm64]
     if: ${{ always() }}
     runs-on: ubuntu-22.04
     timeout-minutes: 5
@@ -243,18 +277,21 @@ jobs:
       matrix:
         node: [22, 24]
     steps:
-      - name: Require every gate, CLI shard, and changed-line coverage job to have succeeded
+      - name: Require every gate, CLI shard, coverage, and macOS job to have succeeded
         env:
           GATES_RESULT: ${{ needs.test-gates.result }}
           SHARDS_RESULT: ${{ needs.test-shard.result }}
           COVERAGE_RESULT: ${{ needs.diff-coverage.result }}
+          MACOS_RESULT: ${{ needs.macos-arm64.result }}
         run: |
           echo "test-gates: $GATES_RESULT"
           echo "test-shard: $SHARDS_RESULT"
           echo "diff-coverage: $COVERAGE_RESULT"
+          echo "macos-arm64: $MACOS_RESULT"
           test "$GATES_RESULT" = success
           test "$SHARDS_RESULT" = success
           test "$COVERAGE_RESULT" = success
+          test "$MACOS_RESULT" = success
 
   linux-x86_64:
     runs-on: ubuntu-22.04
@@ -330,6 +367,16 @@ jobs:
           curl -fsSL https://github.com/CycloneDX/cyclonedx-cli/releases/download/v0.33.1/cyclonedx-linux-x64 -o "$CARGO_HOME/bin/cyclonedx"
           chmod +x "$CARGO_HOME/bin/cyclonedx"
       - run: cargo deny --manifest-path core/Cargo.toml --config deny.toml check licenses advisories
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly-2026-12-10 --profile minimal
+          cargo +nightly-2026-12-10 install cargo-fuzz --locked --version 0.13.2
+      - name: Compile every Rust fuzz target
+        working-directory: core
+        run: |
+          for target in unified_diff safe_path patch_file; do
+            cargo +nightly-2026-12-10 fuzz build "$target"
+          done
       - run: node scripts/sync-version.mjs --check
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build

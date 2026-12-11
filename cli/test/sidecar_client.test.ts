@@ -48,7 +48,7 @@ function fakeChild() {
 }
 
 const turnResult = (id: string, outcome = "VERIFIED") => ({ type: "turn.result", turn_id: id, heading: outcome, line: "", turn: { outcome }, model_summary: null, saved: true });
-const approvalRequest = (id: string, turn: string, tool = "run_command") => ({ type: "approval.request", id, turn_id: turn, tool, subject: "x", preview: "{}", review: {} });
+const approvalRequest = (id: string, turn: string, tool = "run_command") => ({ type: "approval.request", id, turn_id: turn, tool, subject: "x", preview: "{}", review: { kind: "command", command: "echo x" } });
 const isClientError = (code: string) => (error: unknown) => error instanceof SidecarClientError && error.code === code;
 
 test("framing: split chunks and CRLF parse; a non-JSON, non-event or other-version line is a protocol-error and later lines still parse", async () => {
@@ -209,7 +209,7 @@ test("a checkpoint choice is never made for the embedder: the turn is cancelled"
 test("the client has no raw send: its public methods are the documented ones", () => {
   const methods = Object.getOwnPropertyNames(SidecarClient.prototype).filter((name) => name !== "constructor").sort();
   const internal = ["answerApproval", "failInput", "failOutput", "keepStderr", "nextId", "onExit", "request", "settle", "takeLine", "write"];
-  assert.deepEqual(methods.filter((name) => !internal.includes(name)), ["cancel", "hello", "initialize", "off", "on", "pid", "prompt", "receipt", "shutdown", "stderrTail"]);
+  assert.deepEqual(methods.filter((name) => !internal.includes(name)), ["cancel", "hello", "initialize", "off", "on", "pid", "prompt", "receipt", "resumeSession", "shutdown", "stderrTail", "verifyReceiptChain"]);
 });
 
 test("a closed or failed child input rejects requests instead of leaving them pending", async () => {

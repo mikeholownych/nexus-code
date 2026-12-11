@@ -24,6 +24,40 @@ const KILL_AFTER_TERM_MS = 5_000;
 
 type EventOf<T extends SidecarEvent["type"]> = Extract<SidecarEvent, { type: T }>;
 export type ApprovalRequest = EventOf<"approval.request">;
+
+function isApprovalReview(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const review = value as Record<string, unknown>;
+  switch (review.kind) {
+    case "change":
+      return typeof review.path === "string" &&
+        (review.before === null || typeof review.before === "string") &&
+        typeof review.after === "string" && typeof review.created === "boolean" && typeof review.truncated === "boolean";
+    case "patch":
+      return typeof review.path === "string" && typeof review.patch === "string" && typeof review.truncated === "boolean";
+    case "command":
+      return typeof review.command === "string";
+    case "verifier":
+      return typeof review.command === "string" &&
+        (review.script === undefined || typeof review.script === "string") &&
+        (review.detail === undefined || typeof review.detail === "string");
+    case "args":
+      return typeof review.text === "string" && typeof review.truncated === "boolean";
+    default:
+      return false;
+  }
+}
+
+function isApprovalRequest(value: Record<string, unknown>): value is Record<string, unknown> & ApprovalRequest {
+  return value.type === "approval.request" &&
+    typeof value.id === "string" && value.id.length > 0 &&
+    typeof value.turn_id === "string" && value.turn_id.length > 0 &&
+    typeof value.tool === "string" && value.tool.length > 0 &&
+    typeof value.subject === "string" &&
+    typeof value.preview === "string" &&
+    isApprovalReview(value.review);
+}
+
 /** "approve" lets this one call run. Every other answer denies it, as does a handler that throws. */
 export type ApprovalDecision = "approve" | "deny";
 export type ApprovalHandler = (request: ApprovalRequest) => ApprovalDecision | Promise<ApprovalDecision>;
@@ -108,7 +142,14 @@ export class SidecarClient {
   private readonly stderrChunks: Buffer[] = [];
   private stderrBytes = 0;
   private seq = 0;
-  private activePrompt?: { id: string; onApproval?: ApprovalHandler };
+  private activePrompt?: {
+    id: string;
+    onApproval?: ApprovalHandler;
+    signal?: AbortSignal;
+    pendingApproval?: { id: string; settled: boolean };
+    approvalTail: Promise<void>;
+    turnEnd: AbortController;
+  };
   private helloEvent?: EventOf<"hello">;
   private exited?: SidecarExit;
   private inputFailure?: SidecarClientError;
@@ -166,7 +207,10 @@ export class SidecarClient {
    * Optional version negotiation; a client that skips it gets protocol 1. `range`, when given, is the inclusive
    * protocol span this client can speak.
    */
-  initialize(client: { name: string; version: string }, range?: { protocol_min: number; protocol_max: number }): Promise<EventOf<"initialized">> {
+  initialize(
+    client: { name: string; version: string },
+    range?: { protocol_min: number; protocol_max: number; experimental?: boolean },
+  ): Promise<EventOf<"initialized">> {
     const id = this.nextId();
     return this.request({ type: "initialize", id, client, ...(range ?? {}) }, id, "initialized");
   }
@@ -180,13 +224,31 @@ export class SidecarClient {
     if (this.activePrompt) throw new SidecarClientError("BUSY", "a prompt is already running on this client");
     if (options.signal?.aborted) throw new SidecarClientError("ABORTED", "the prompt was aborted before it was sent");
     const id = this.nextId();
-    this.activePrompt = { id, onApproval: options.onApproval };
-    const onAbort = (): void => this.cancel();
+    const active: NonNullable<SidecarClient["activePrompt"]> = {
+      id,
+      onApproval: options.onApproval,
+      signal: options.signal,
+      approvalTail: Promise.resolve(),
+      turnEnd: new AbortController(),
+    };
+    this.activePrompt = active;
+    const onAbort = (): void => {
+      if (active.pendingApproval && !active.pendingApproval.settled) {
+        active.pendingApproval.settled = true;
+        this.write({ type: "deny", id: active.pendingApproval.id });
+      }
+      this.cancel();
+    };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       return await this.request({ type: "prompt.submit", id, text }, id, "turn.result");
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
+      active.turnEnd.abort();
+      if (active.pendingApproval && !active.pendingApproval.settled) {
+        active.pendingApproval.settled = true;
+        if (!this.exited && !this.shutdownPromise) this.write({ type: "deny", id: active.pendingApproval.id });
+      }
       this.activePrompt = undefined;
     }
   }
@@ -195,6 +257,18 @@ export class SidecarClient {
   receipt(): Promise<EventOf<"receipt">> {
     const id = this.nextId();
     return this.request({ type: "receipt", id }, id, "receipt");
+  }
+
+  /** Resumes one existing session on this sidecar; the server returns NOT_FOUND for an unknown id. */
+  resumeSession(session: string): Promise<EventOf<"session.resumed">> {
+    const id = this.nextId();
+    return this.request({ type: "session.resume", id, session }, id, "session.resumed");
+  }
+
+  /** Verifies the current sidecar session's flight-recorder log. */
+  verifyReceiptChain(): Promise<EventOf<"receipt.verify.result">> {
+    const id = this.nextId();
+    return this.request({ type: "receipt.verify", id }, id, "receipt.verify.result");
   }
 
   /** Cancels the running turn, if any; its `prompt` promise then resolves with the interrupted result. */
@@ -288,9 +362,26 @@ export class SidecarClient {
       this.emitter.emit("protocol-error", `an event of protocol version ${String((raw as { v?: unknown }).v)} was dropped`);
       return;
     }
+    if ((raw as { type?: unknown }).type === "approval.request" && !isApprovalRequest(raw as Record<string, unknown>)) {
+      const malformed = raw as Record<string, unknown>;
+      this.emitter.emit("protocol-error", "a malformed approval.request event was dropped");
+      if (typeof malformed.id === "string" && malformed.id.length > 0) this.write({ type: "deny", id: malformed.id });
+      else if (this.activePrompt) this.cancel();
+      return;
+    }
     const event = raw as SidecarEvent;
     if (event.type === "hello") this.helloEvent ??= event;
-    else if (event.type === "approval.request") void this.answerApproval(event);
+    else if (event.type === "approval.request") {
+      const prompt = this.activePrompt;
+      if (!prompt || event.turn_id !== prompt.id || prompt.turnEnd.signal.aborted || prompt.signal?.aborted || this.exited || this.shutdownPromise) {
+        this.write({ type: "deny", id: event.id });
+      } else {
+        prompt.approvalTail = prompt.approvalTail.then(
+          () => this.answerApproval(event, prompt),
+          () => this.answerApproval(event, prompt),
+        );
+      }
+    }
     // No choice is granted on the embedder's behalf (the others drop the rollback checkpoint or persist sensitive
     // content): the turn is cancelled, which the sidecar takes as the choice "cancel", instead of waiting for ever.
     else if (event.type === "checkpoint.choice.request") this.cancel();
@@ -311,16 +402,56 @@ export class SidecarClient {
     }
   }
 
-  /** Approve once only on the handler's exact "approve"; no handler, any other value or a throw is a denial. */
-  private async answerApproval(request: ApprovalRequest): Promise<void> {
+  /** Approve once only on the handler's exact "approve"; no handler, out-of-scope turn, abort, any other value or a throw is a denial. */
+  private async answerApproval(
+    request: ApprovalRequest,
+    prompt?: NonNullable<SidecarClient["activePrompt"]>,
+  ): Promise<void> {
+    if (!prompt || this.activePrompt !== prompt || prompt.turnEnd.signal.aborted || prompt.signal?.aborted || this.exited || this.shutdownPromise) {
+      this.write({ type: "deny", id: request.id });
+      return;
+    }
+    const handler = prompt.onApproval;
+    if (!handler) {
+      this.write({ type: "deny", id: request.id });
+      return;
+    }
+    const pending = { id: request.id, settled: false };
+    prompt.pendingApproval = pending;
+    let onAbort: (() => void) | undefined;
+    let onTurnEnd: (() => void) | undefined;
     let decision: unknown = "deny";
     try {
-      decision = await this.activePrompt?.onApproval?.(request);
+      const handlerPromise = Promise.resolve().then(() => handler(request));
+      decision = await new Promise<unknown>((resolve) => {
+        const settleDeny = () => resolve("deny");
+        onAbort = settleDeny;
+        onTurnEnd = settleDeny;
+        prompt.signal?.addEventListener("abort", onAbort, { once: true });
+        prompt.turnEnd.signal.addEventListener("abort", onTurnEnd, { once: true });
+        handlerPromise.then(resolve, settleDeny);
+      });
     } catch {
       decision = "deny";
+    } finally {
+      if (onAbort) prompt.signal?.removeEventListener("abort", onAbort);
+      if (onTurnEnd) prompt.turnEnd.signal.removeEventListener("abort", onTurnEnd);
+      if (prompt.pendingApproval === pending) prompt.pendingApproval = undefined;
     }
-    if (decision === "approve") this.write({ type: "approve", id: request.id, always: false });
-    else this.write({ type: "deny", id: request.id });
+    if (pending.settled) return;
+    pending.settled = true;
+    if (
+      this.activePrompt === prompt &&
+      !prompt.turnEnd.signal.aborted &&
+      !prompt.signal?.aborted &&
+      !this.exited &&
+      !this.shutdownPromise &&
+      decision === "approve"
+    ) {
+      this.write({ type: "approve", id: request.id, always: false });
+    } else {
+      this.write({ type: "deny", id: request.id });
+    }
   }
 
   private keepStderr(chunk: Buffer): void {
