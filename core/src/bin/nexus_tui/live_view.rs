@@ -6,12 +6,14 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Gauge, Paragraph, Wrap},
 };
 
+use crate::cards::{self, CardsState, StatusGroup, StatusPill, ToolCallCard, ToolCallMetadata};
 use crate::composer::{ComposerLayout, PREFIX_WIDTH};
 use crate::diff_view::approval_safe_text;
 use crate::diff_view::{self, CardContext, Fit, Geometry, Palette};
+use crate::inspector::{self, Action as InspectorAction, InspectorData, InspectorState, ModifiedFile, PlanItem};
 use crate::live_state::{
     Approval, Detail, DiffReview, DiffViewMode, Entry, Focus, Link, LiveLayout, LiveState, Loaded,
     Overlay, ReceiptPanel, ReviewFocus, ReviewScope, SessionScope, SteerState, Tone, ToolRecord,
@@ -23,6 +25,8 @@ use crate::protocol::{ReceiptSection, SlashSpec};
 use crate::review::LineKind;
 use crate::theme;
 use std::time::Duration;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 // Keep the live view readable on both light and dark terminal themes. Meaningful colors are terminal palette roles;
 // neutral text and surfaces inherit the user's configured foreground and background.
@@ -39,6 +43,222 @@ const TAGLINE: &str = "Understand the work. Inspect the evidence. Keep the decis
 /// Spinner frames; one per `FRAME` of wall-clock time, so the animation never depends on model output.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 pub const FRAME: Duration = Duration::from_millis(100);
+
+/// Presentation-only state for the live screen. Protocol outcomes remain owned by `LiveState`.
+#[derive(Default)]
+pub struct LivePresentation {
+    cards: CardsState,
+    inspector: InspectorState,
+    inspector_focus: bool,
+    usage: Option<String>,
+    receipt_id: Option<String>,
+    verdict: Option<String>,
+}
+
+impl LivePresentation {
+    pub fn record_turn(
+        &mut self,
+        receipt_id: Option<&str>,
+        usage: Option<&serde_json::Value>,
+        turn: &serde_json::Value,
+    ) {
+        self.receipt_id = receipt_id.map(str::to_owned);
+        self.usage = usage.and_then(format_usage);
+        self.verdict = turn
+            .get("outcome")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                turn.get("execution")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+    }
+
+    pub fn begin_turn(&mut self) {
+        self.usage = None;
+        self.verdict = None;
+    }
+
+    /// Applies live-screen keys before they reach the composer or transcript state machine.
+    pub fn on_key(
+        &mut self,
+        state: &mut LiveState,
+        width: u16,
+        key: crossterm::event::KeyEvent,
+    ) -> (bool, Option<crate::live_state::Action>) {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if state.overlay.is_some() {
+            return (false, None);
+        }
+        let file_count = inspector_files(state).len();
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('b' | 'B'))
+        {
+            if self.inspector.is_visible(width) && !self.inspector_focus {
+                self.inspector_focus = true;
+                return (true, None);
+            }
+            self.inspector.handle_key(key, width, file_count);
+            self.inspector_focus = self.inspector.is_visible(width);
+            return (true, None);
+        }
+        if self.inspector_focus {
+            if key.code == KeyCode::Tab || key.code == KeyCode::BackTab || key.code == KeyCode::Esc
+            {
+                self.inspector_focus = false;
+                if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
+                    state.focus = Focus::Composer;
+                }
+                return (true, None);
+            } else {
+                let action = self.inspector.handle_key(key, width, file_count);
+                if let Some(InspectorAction::JumpToDiff(file_index)) = action {
+                    if let Some(index) = inspector_transcript_index(state, file_index) {
+                        state.focus = Focus::Transcript;
+                        state.selected = Some(index);
+                        return (
+                            true,
+                            state.on_key(crossterm::event::KeyEvent::new(
+                                KeyCode::Char('d'),
+                                KeyModifiers::CONTROL,
+                            )),
+                        );
+                    }
+                }
+                return (true, None);
+            }
+        }
+        if state.focus == Focus::Transcript && key.code == KeyCode::BackTab {
+            state.focus = Focus::Composer;
+            return (true, None);
+        }
+        if state.focus == Focus::Transcript {
+            if key.code == KeyCode::Tab && !self.cards.cards().is_empty() {
+                self.cards.on_key(key);
+                return (true, None);
+            }
+            if key.code == KeyCode::Enter && !self.cards.cards().is_empty() {
+                self.cards.on_key(key);
+                return (true, None);
+            }
+        }
+        (false, None)
+    }
+
+    pub fn inspector_visible(&self, width: u16) -> bool {
+        self.inspector.is_visible(width)
+    }
+
+    fn sync(&mut self, state: &LiveState) {
+        self.cards.sync_cards(tool_cards(state));
+    }
+}
+
+fn format_usage(usage: &serde_json::Value) -> Option<String> {
+    let input = usage
+        .get("inputTokens")
+        .and_then(serde_json::Value::as_u64)?;
+    let output = usage
+        .get("outputTokens")
+        .and_then(serde_json::Value::as_u64)?;
+    let mut summary = format!("{input} in / {output} out");
+    if let Some(cost) = usage.get("costUsd").and_then(serde_json::Value::as_f64) {
+        summary.push_str(&format!(" · ${cost:.4}"));
+    }
+    Some(summary)
+}
+
+fn tool_cards(state: &LiveState) -> Vec<ToolCallCard> {
+    state
+        .transcript
+        .iter()
+        .filter_map(|entry| {
+            let Entry::Tool {
+                call_id,
+                tool,
+                subject,
+                status,
+                summary,
+                run,
+                ..
+            } = entry
+            else {
+                return None;
+            };
+            let result = match status {
+                ToolStatus::Running => "running",
+                ToolStatus::Succeeded => "success",
+                ToolStatus::Failed => "failed",
+                ToolStatus::Interrupted => "interrupted",
+            };
+            let output = run.output.as_ref();
+            let preview: Vec<String> = output
+                .map(|out| out.preview.lines().map(str::to_owned).collect())
+                .unwrap_or_else(|| summary.lines().map(str::to_owned).collect());
+            let detail = output.map_or_else(|| summary.clone(), |out| out.preview.clone());
+            let duration_ms = run.duration_ms.unwrap_or_else(|| {
+                run.started.map_or(0, |started| {
+                    u64::try_from(state.now.saturating_duration_since(started).as_millis())
+                        .unwrap_or(u64::MAX)
+                })
+            });
+            Some(ToolCallCard::new(
+                call_id.clone(),
+                format!(
+                    "{}{}",
+                    tool_verb(tool),
+                    if subject.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {subject}")
+                    }
+                ),
+                result,
+                ToolCallMetadata {
+                    exit_status: output
+                        .and_then(|out| out.exit_code)
+                        .and_then(|code| i32::try_from(code).ok())
+                        .or_else(|| matches!(status, ToolStatus::Succeeded).then_some(0)),
+                    duration_ms,
+                    total_lines: output.map_or(preview.len(), |out| {
+                        usize::try_from(out.lines).unwrap_or(usize::MAX)
+                    }),
+                    preview,
+                },
+                detail,
+            ))
+        })
+        .collect()
+}
+
+fn inspector_files(state: &LiveState) -> Vec<ModifiedFile<'_>> {
+    let mut files = Vec::new();
+    for entry in &state.transcript {
+        if let Some(card) = entry.card() {
+            if !files
+                .iter()
+                .any(|file: &ModifiedFile<'_>| file.path == card.path)
+            {
+                files.push(ModifiedFile {
+                    path: &card.path,
+                    added: usize::try_from(card.added).unwrap_or(usize::MAX),
+                    removed: usize::try_from(card.removed).unwrap_or(usize::MAX),
+                });
+            }
+        }
+    }
+    files
+}
+
+fn inspector_transcript_index(state: &LiveState, file_index: usize) -> Option<usize> {
+    let path = inspector_files(state).get(file_index)?.path;
+    state
+        .transcript
+        .iter()
+        .enumerate()
+        .find_map(|(index, entry)| entry.card().filter(|card| card.path == path).map(|_| index))
+}
 
 /// The spinner frame for `elapsed` since the turn started.
 pub fn spinner_frame(elapsed: Duration) -> &'static str {
@@ -186,7 +406,25 @@ pub fn activity_line(state: &LiveState) -> String {
     )
 }
 
+#[cfg(test)]
 pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
+    render_live_inner(frame, state, None)
+}
+
+pub fn render_live_with_presentation(
+    frame: &mut Frame,
+    state: &LiveState,
+    presentation: &mut LivePresentation,
+) -> LiveLayout {
+    presentation.sync(state);
+    render_live_inner(frame, state, Some(presentation))
+}
+
+fn render_live_inner(
+    frame: &mut Frame,
+    state: &LiveState,
+    presentation: Option<&mut LivePresentation>,
+) -> LiveLayout {
     let area = frame.area();
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         frame.render_widget(
@@ -207,17 +445,39 @@ pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
             .unwrap_or(MAX_COMPOSER_ROWS)
             .clamp(1, MAX_COMPOSER_ROWS)
     };
+    // Keep established modal and non-integrated render paths at their original height. The live
+    // screen uses the expanded chrome while no modal owns the transcript.
+    let expanded_chrome = presentation.is_some() && state.overlay.is_none();
+    let composer_index = if expanded_chrome { 3 } else { 2 };
+    let mut constraints = if expanded_chrome {
+        vec![Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]
+    } else {
+        vec![Constraint::Length(1), Constraint::Min(1)]
+    };
+    constraints.push(Constraint::Length(composer_rows + 1));
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(1),
-            Constraint::Length(composer_rows + 1),
-        ])
+        .constraints(constraints)
         .split(area);
-    render_status(frame, rows[0], state);
+    if expanded_chrome {
+        let status_rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[0]);
+        render_status(frame, status_rows[0], state);
+        render_status_details(frame, status_rows[1], state);
+    } else {
+        render_status_legacy(frame, rows[0], state);
+    }
+    let inspector_visible = presentation.as_deref().is_some_and(|p| {
+        p.inspector_visible(area.width) && state.overlay.is_none()
+    });
+    let content = if inspector_visible {
+        let drawer_width = inspector::DRAWER_WIDTH.min(rows[1].width);
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(drawer_width)]).split(rows[1])
+    } else {
+        Layout::horizontal([Constraint::Percentage(100), Constraint::Length(0)]).split(rows[1])
+    };
+    let transcript_area = content[0];
     let mut layout = LiveLayout {
-        transcript_rows: usize::from(rows[1].height),
+        transcript_rows: usize::from(transcript_area.height),
         ..LiveLayout::default()
     };
     match &state.link {
@@ -225,20 +485,40 @@ pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
             code,
             reason,
             stderr,
-        } => render_crash(frame, rows[1], *code, reason, stderr),
-        _ if state.transcript.is_empty() => render_empty(frame, rows[1]),
+        } => render_crash(frame, transcript_area, *code, reason, stderr),
+        _ if state.transcript.is_empty() => render_empty(frame, transcript_area),
         _ => {
-            let drawn = render_transcript(frame, rows[1], state);
+            let drawn = render_transcript(frame, transcript_area, state, presentation.as_deref().map(|p| &p.cards));
             layout.scroll_limit = drawn.limit;
             layout.followed = state.follow.then_some(drawn.back);
             layout.top = drawn.top;
             layout.anchored = drawn.anchored;
-            layout.transcript_area = rows[1];
+            layout.transcript_area = transcript_area;
             layout.row_entries = drawn.row_entries;
         }
     }
+    if inspector_visible {
+        if let Some(presentation) = presentation.as_deref() {
+            let files = inspector_files(state);
+            let plan = [PlanItem { text: "No plan reported", complete: false }];
+            let data = InspectorData {
+                plan: &plan,
+                files: &files,
+                verdict: presentation.verdict.as_deref().unwrap_or("IN PROGRESS"),
+                receipt_id: presentation.receipt_id.as_deref(),
+            };
+            inspector::render(frame, content[1], &data, &presentation.inspector);
+        }
+    }
+    if expanded_chrome {
+        render_turn_strip(frame, rows[2], state, presentation.as_deref().and_then(|p| p.usage.as_deref()));
+    }
     let max_hint = usize::from(area.width.saturating_sub(4));
-    let raw_hint = composer_hint(state, max_hint);
+    let raw_hint = if expanded_chrome {
+        composer_hint(state, max_hint)
+    } else {
+        composer_hint_legacy(state, max_hint)
+    };
     let hint_text = if raw_hint.chars().count() > max_hint && max_hint > 3 {
         let mut s: String = raw_hint.chars().take(max_hint - 1).collect();
         s.push('…');
@@ -264,21 +544,21 @@ pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
             .right_aligned(),
         );
     }
-    let inner = block.inner(rows[2]);
-    frame.render_widget(block, rows[2]);
+    let inner = block.inner(rows[composer_index]);
+    frame.render_widget(block, rows[composer_index]);
     render_composer(frame, inner, state, &composer);
     if let Some((found, pick)) = state.completion() {
-        render_completion(frame, rows[1], &found, pick);
+        render_completion(frame, transcript_area, &found, pick);
     }
     if state.overlay.is_some() {
         // A panel takes the transcript area: nothing half-covered shows beside it.
-        frame.render_widget(Clear, rows[1]);
+        frame.render_widget(Clear, transcript_area);
     }
     match &state.overlay {
         Some(Overlay::Approval(approval)) => {
             render_approval(
                 frame,
-                rows[1],
+                transcript_area,
                 approval,
                 state.depth,
                 state.approvals_waiting(),
@@ -288,12 +568,12 @@ pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
         Some(Overlay::CheckpointChoice {
             message, selected, ..
         }) => {
-            layout.overlay_rows = render_checkpoint_choice(frame, rows[1], message, *selected);
+            layout.overlay_rows = render_checkpoint_choice(frame, transcript_area, message, *selected);
         }
         Some(Overlay::Help { scroll }) => {
             (layout.overlay_rows, layout.overlay_limit) = render_help(
                 frame,
-                rows[1],
+                transcript_area,
                 *scroll,
                 &state.commands,
                 state.shift_enter,
@@ -301,16 +581,16 @@ pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
             );
         }
         Some(Overlay::Detail(detail)) => {
-            (layout.overlay_rows, layout.overlay_limit) = render_detail(frame, rows[1], detail);
+            (layout.overlay_rows, layout.overlay_limit) = render_detail(frame, transcript_area, detail);
         }
         Some(Overlay::Receipt(panel)) => {
-            (layout.overlay_rows, layout.overlay_limit) = render_receipt(frame, rows[1], panel);
+            (layout.overlay_rows, layout.overlay_limit) = render_receipt(frame, transcript_area, panel);
         }
-        Some(Overlay::Models(picker)) => render_models(frame, rows[1], picker),
-        Some(Overlay::Connect(flow)) => render_connect(frame, rows[1], flow),
+        Some(Overlay::Models(picker)) => render_models(frame, transcript_area, picker),
+        Some(Overlay::Connect(flow)) => render_connect(frame, transcript_area, flow),
         Some(Overlay::Paste { number, scroll }) => {
             (layout.overlay_rows, layout.overlay_limit) =
-                render_paste(frame, rows[1], state, *number, *scroll);
+                render_paste(frame, transcript_area, state, *number, *scroll);
         }
         Some(Overlay::Review(review)) => {
             (
@@ -318,7 +598,7 @@ pub fn render_live(frame: &mut Frame, state: &LiveState) -> LiveLayout {
                 layout.overlay_limit,
                 layout.overlay_hlimit,
                 layout.overlay_diff_width,
-            ) = render_review(frame, rows[1], state, review);
+            ) = render_review(frame, transcript_area, state, review);
         }
         None => {}
     }
@@ -2178,11 +2458,178 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &LiveState, layout: &Co
     }
 }
 
-/// The status bar: identity and context use (workspace, branch, model, mode, `ctx N%`). Activity is shown once, on the
-/// composer line. Segments are dropped from the least important when the terminal is narrow, in this order (last
-/// dropped first): workspace, mode and read-only, model, context percent, branch, sandbox and trust, session id,
-/// endpoint kind; the context counts are added to the percent only when room is left.
+/// First header row: repository/workspace identity, branch, and current model.
 fn render_status(frame: &mut Frame, area: Rect, state: &LiveState) {
+    let session = &state.session;
+    let muted = Style::default().fg(MUTED);
+    let surface = Style::default().bg(SURFACE);
+    let badge = Span::styled(
+        " NEXUS ",
+        Style::default()
+            .fg(Color::Black)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD),
+    );
+    let mut spans = vec![badge];
+    match &state.link {
+        _ if state.connecting() => spans.push(Span::styled("  connecting to the agent…", muted)),
+        Link::Crashed { .. } => spans.push(Span::styled(
+            "  agent stopped — not running",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )),
+        _ => {
+            spans.push(Span::styled(
+                format!("  {}", session.workspace_name),
+                Style::default()
+                    .fg(Color::Reset)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            if let Some(branch) = &session.branch {
+                spans.push(Span::styled(format!("  ⎇ {branch}"), muted));
+                if session.dirty > 0 {
+                    spans.push(Span::styled(
+                        format!(" ●{} changed", session.dirty),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
+            }
+            if !session.model.is_empty() {
+                spans.extend([
+                    Span::styled("  model ", muted),
+                    Span::styled(session.model.clone(), Style::default().fg(Color::Reset)),
+                ]);
+            }
+            if area.width >= 160 {
+                if let Some(id) = &session.session_id {
+                    spans.push(Span::styled(format!("  {id}"), muted));
+                }
+                if let Some(kind) = &session.endpoint_kind {
+                    spans.push(Span::styled(format!("  {kind}"), muted));
+                }
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
+}
+
+/// Second header row: safety posture badges and the context-use meter.
+fn render_status_details(frame: &mut Frame, area: Rect, state: &LiveState) {
+    let session = &state.session;
+    let mut pills = Vec::new();
+    if let Some(posture) = &session.posture {
+        pills.push(StatusPill::new("mode", posture.mode.clone()));
+        pills.push(StatusPill::new("sandbox", posture.sandbox.clone()));
+        pills.push(StatusPill::new(
+            "workspace",
+            if posture.trusted {
+                "trusted"
+            } else {
+                "untrusted"
+            },
+        ));
+        if let Some(profile) = posture.profile_to_show() {
+            pills.push(StatusPill::new("profile", profile.to_string()));
+        }
+    } else if !session.mode.is_empty() {
+        pills.push(StatusPill::new("mode", session.mode.clone()));
+    }
+    if session.read_only == Some(true) {
+        pills.push(StatusPill::new("access", "read-only"));
+    }
+    if let Some(kind) = &session.endpoint_kind {
+        pills.push(StatusPill::new("endpoint", kind.clone()));
+    }
+    let groups = [StatusGroup::new("session", pills)];
+    let Some((used, limit)) = session
+        .context_tokens
+        .zip(session.context_limit)
+        .filter(|(_, limit)| *limit > 0)
+    else {
+        cards::render_status_groups(frame, area, &groups);
+        return;
+    };
+    let percent = used.saturating_mul(100) / limit;
+    let gauge_width = if area.width >= 160 { 40 } else { area.width.clamp(1, 24) };
+    let columns =
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(gauge_width)]).split(area);
+    cards::render_status_groups(frame, columns[0], &groups);
+    frame.render_widget(
+        Gauge::default()
+            .ratio((percent.min(100) as f64) / 100.0)
+            .label(if area.width >= 160 {
+                format!("context {used}/{limit} · {percent}%")
+            } else {
+                format!("ctx {percent}%")
+            })
+            .gauge_style(Style::default().fg(ACCENT).bg(SURFACE)),
+        columns[1],
+    );
+}
+
+fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, usage: Option<&str>) {
+    let hint = if state.session.busy {
+        if area.width >= 120 {
+            "  tab cards · enter expand · ctrl+b inspector"
+        } else {
+            "  tab cards · enter expand"
+        }
+    } else {
+        "  tab cards · enter expand · shift+tab composer · ctrl+b inspector"
+    };
+    let hint_width = UnicodeWidthStr::width(hint).min(usize::from(area.width));
+    let activity_width = usize::from(area.width).saturating_sub(hint_width);
+    let activity = if state.session.busy {
+        let line = fit_activity_line(state, activity_width);
+        let mut fitted = String::new();
+        let mut used: usize = 0;
+        for grapheme in line.graphemes(true) {
+            let width = UnicodeWidthStr::width(grapheme);
+            if used.saturating_add(width) > activity_width {
+                break;
+            }
+            fitted.push_str(grapheme);
+            used += width;
+        }
+        fitted
+    } else {
+        " idle ".to_owned()
+    };
+    let mut spans = vec![Span::styled(
+        activity,
+        if state.session.busy {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD)
+        },
+    )];
+    if let Some(usage) = usage {
+        spans.push(Span::styled(
+            format!("  {usage}  "),
+            Style::default().fg(Color::Black).bg(Color::LightCyan),
+        ));
+    }
+    if state.session.busy {
+        spans.push(Span::styled(
+            hint,
+            Style::default().fg(Color::Black).bg(Color::LightCyan),
+        ));
+    } else {
+        spans.push(Span::styled(hint, Style::default().fg(MUTED)));
+    }
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(SURFACE)),
+        area,
+    );
+}
+
+
+fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
     let session = &state.session;
     let muted = Style::default().fg(MUTED);
     let surface = Style::default().bg(SURFACE);
@@ -2399,7 +2846,7 @@ struct TranscriptFrame {
 /// Only the entries needed to fill the window are laid out, so the cost follows the window, not the transcript.
 /// The exception is the anchored entry while scrolled back: it is laid out once per frame and wrapped from the
 /// anchored line to its end to find the distance to the bottom, so that frame costs O(that entry plus the entries below it).
-fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState) -> TranscriptFrame {
+fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState, cards: Option<&CardsState>) -> TranscriptFrame {
     let transcript = &state.transcript;
     let selected = state.selected.filter(|_| state.focus == Focus::Transcript);
     let height = usize::from(area.height);
@@ -2414,7 +2861,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState) -> Transc
         } else {
             "tab, [ ] to select, enter to review"
         };
-        entry_lines(
+        let lines = entry_lines(
             &transcript[index],
             &EntryContext {
                 first: index == 0,
@@ -2428,7 +2875,19 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState) -> Transc
                     && matches!(transcript[index], Entry::Assistant { .. }),
                 now: state.now,
             },
-        )
+        );
+        if let (Some(cards), Entry::Tool { call_id, .. }) = (cards, &transcript[index])
+            && let Some(card_index) = cards.cards().iter().position(|card| card.call_id == *call_id)
+        {
+            let separator = usize::from(index > 0 && transcript[index - 1].card().is_some());
+            let height = usize::from(cards.card_height(card_index).unwrap_or(1));
+            let mut placeholder = vec![Line::default(); height];
+            if separator > 0 {
+                placeholder.insert(0, Line::default());
+            }
+            return placeholder;
+        }
+        lines
     };
     let rows_of = |lines: &[Line<'_>]| {
         lines
@@ -2542,6 +3001,25 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState) -> Transc
             .scroll((offset, 0)),
         area,
     );
+    if let Some(cards) = cards {
+        for (index, entry) in transcript.iter().enumerate() {
+            let Entry::Tool { call_id, .. } = entry else { continue; };
+            let Some(card_index) = cards.cards().iter().position(|card| card.call_id == *call_id) else { continue; };
+            let Some(first) = row_entries.iter().position(|row_entry| *row_entry == index) else { continue; };
+            let visible_rows = row_entries[first..].iter().take_while(|row_entry| **row_entry == index).count();
+            let separator = usize::from(index > 0 && transcript[index - 1].card().is_some());
+            let card_row = first.saturating_add(separator);
+            let card_visible_rows = visible_rows.saturating_sub(separator);
+            if card_visible_rows == 0 || card_row >= usize::from(area.height) { continue; }
+            let rect = Rect::new(
+                area.x,
+                area.y.saturating_add(u16::try_from(card_row).unwrap_or(area.height)),
+                area.width,
+                u16::try_from(card_visible_rows).unwrap_or(area.height).min(area.height),
+            );
+            cards::render_tool_card(frame, rect, cards, card_index);
+        }
+    }
     if back > 0 {
         render_scroll_badge(frame, area, back, state.unseen);
     }
@@ -2820,7 +3298,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
         }
         Entry::Assistant { text, .. } => {
             lines.push(Line::default());
-            lines.extend(markdown::render(
+            lines.extend(markdown::render_assistant(
                 text,
                 width,
                 ctx.pal,
@@ -2860,7 +3338,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 }
             } else {
                 lines.push(Line::default());
-                lines.extend(markdown::render(
+                lines.extend(markdown::render_assistant(
                     text,
                     width,
                     ctx.pal,
@@ -3292,6 +3770,85 @@ fn composer_hint(state: &LiveState, max_hint: usize) -> Cow<'static, str> {
         _ if state.overlay.is_some() => " esc close · ↑↓ scroll ",
         _ if state.completion().is_some() => " tab complete · enter run · esc close ",
         _ if state.focus == Focus::Transcript => {
+            " transcript · ↑↓ scroll · [ ] tools · tab cards · enter expand · shift+tab composer · ctrl+d diff · v receipt "
+        }
+        _ if state.composer.paste_at_cursor().is_some() => {
+            " ctrl+o view paste · ctrl+x edit inline · backspace remove "
+        }
+        (_, true) if state.cancel_requested() => {
+            let cancel_elapsed = state
+                .now
+                .saturating_duration_since(state.cancel_started().unwrap_or(state.now));
+            let secs = cancel_elapsed.as_secs();
+            if let Some(tool) = state.running_tool() {
+                return Cow::Owned(format!(
+                    " cancelling — waiting for {tool} ({secs}s) · ctrl-c again to quit "
+                ));
+            }
+            return Cow::Borrowed(" cancelling… ctrl-c again to quit ");
+        }
+        (_, true) if !state.composer.is_empty() => {
+            return Cow::Borrowed(" enter steers · esc cancels · ? help ");
+        }
+        (_, true) => return Cow::Borrowed(" enter sends · esc cancels · ? help "),
+        // Only the newline key this terminal can really send is advertised: Shift+Enter arrives as plain enter (and
+        // sends the draft) unless the terminal speaks the kitty keyboard protocol.
+        (_, false) if state.shift_enter => {
+            if " enter send · shift+enter newline · ? help "
+                .chars()
+                .count()
+                > max_hint
+            {
+                " enter send · ⇧↵ newline · ? help "
+            } else {
+                " enter send · shift+enter newline · ? help "
+            }
+        }
+        // Ctrl+J is the one newline key every terminal can send; Alt+Enter depends on the terminal's Meta handling.
+        (_, false) => {
+            if " enter send · alt+enter or ctrl+j newline · ? help "
+                .chars()
+                .count()
+                > max_hint
+            {
+                " ↵ send · ctrl+j newline · ? help "
+            } else {
+                " enter send · alt+enter or ctrl+j newline · ? help "
+            }
+        }
+    };
+    Cow::Borrowed(hint)
+}
+
+fn composer_hint_legacy(state: &LiveState, max_hint: usize) -> Cow<'static, str> {
+    let hint = match (&state.link, state.session.busy) {
+        _ if state.closing => " shutting down the agent… ",
+        (Link::Crashed { .. }, _) if state.quit_asked => {
+            " esc again quits and discards your draft · ctrl+r restarts and keeps it "
+        }
+        (Link::Crashed { .. }, _) if !state.composer.is_empty() => {
+            " ctrl+r restart · esc twice quits · your draft is kept "
+        }
+        (Link::Crashed { .. }, _) => " r restart · q quit ",
+        _ if state.connecting() && state.submit_when_ready => {
+            " starting the agent… your message is sent when it is ready "
+        }
+        _ if state.connecting() => " starting the agent… ",
+        _ if matches!(state.overlay, Some(Overlay::Approval(_))) => {
+            " approval needed · y approve · n deny · other typing goes to your draft "
+        }
+        _ if matches!(state.overlay, Some(Overlay::CheckpointChoice { .. })) => {
+            " checkpoint choice · 1–5 choose · enter confirm · esc cancel "
+        }
+        // An approval waits behind the open panel: say so, and how to reach it.
+        _ if state.approval_waiting() => " approval waiting · esc closes this panel to review it ",
+        _ if matches!(state.overlay, Some(Overlay::Help { .. })) => " esc close help ",
+        _ if matches!(state.overlay, Some(Overlay::Review(_))) => {
+            " reviewing a diff · esc returns to the transcript and your draft "
+        }
+        _ if state.overlay.is_some() => " esc close · ↑↓ scroll ",
+        _ if state.completion().is_some() => " tab complete · enter run · esc close ",
+        _ if state.focus == Focus::Transcript => {
             " transcript · ↑↓ scroll · [ ] tools · enter details · ctrl+d diff · v receipt · tab back "
         }
         _ if state.composer.paste_at_cursor().is_some() => {
@@ -3399,6 +3956,21 @@ mod tests {
             .draw(|frame| layout = render_live(frame, state))
             .unwrap();
         (terminal.backend().to_string(), layout)
+    }
+
+    fn draw_with_presentation(
+        state: &LiveState,
+        presentation: &mut LivePresentation,
+        width: u16,
+        height: u16,
+    ) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_live_with_presentation(frame, state, presentation);
+            })
+            .unwrap();
+        terminal.backend().to_string()
     }
 
     fn feed(state: &mut LiveState, lines: &[&str]) {
@@ -3605,6 +4177,123 @@ mod tests {
             ],
         );
         assert!(!draw(&old, 100, 15).lines().next().unwrap().contains('%'));
+    }
+
+    #[test]
+    fn live_chrome_has_two_header_rows_and_a_pinned_activity_strip_at_target_sizes() {
+        let mut state = ready();
+        feed(
+            &mut state,
+            &[
+                r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"engineering/b0","mode":"review","git":{"branch":"main","dirty":2},"busy":false,"posture":{"mode":"review","sandbox":"off","trusted":true},"context_tokens":11381,"context_limit":65536}"#,
+                r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"engineering/b0","mode":"review","git":{"branch":"main","dirty":2},"busy":true,"posture":{"mode":"review","sandbox":"off","trusted":true},"context_tokens":11381,"context_limit":65536}"#,
+                r#"{"v":1,"type":"activity","turn_id":"t1","phase":"tool","step":7,"segment":1,"tool":"run_command","subject":"cargo test"}"#,
+            ],
+        );
+        let start = state.turn_started.unwrap();
+        state.set_now(start + std::time::Duration::from_secs(65));
+        let mut presentation = LivePresentation::default();
+
+        for (width, height) in [(80u16, 24u16), (120, 40), (160, 50)] {
+            let rendered = draw_with_presentation(&state, &mut presentation, width, height);
+            let rows = rendered.lines().collect::<Vec<_>>();
+            assert!(rows[0].contains("app") && rows[0].contains("main"), "{width}x{height}: {rendered}");
+            assert!(rows[1].contains("review") && rows[1].contains("off") && rows[1].contains("17%"), "{width}x{height}: {rendered}");
+            let strip = rows[usize::from(height) - 3];
+            assert!(strip.contains("1:05") && strip.contains("step 7") && strip.contains("cargo test"), "{width}x{height}: {rendered}");
+            assert!(strip.contains("tab cards") && strip.contains("enter expand"), "{width}x{height}: {rendered}");
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_live_with_presentation(frame, &state, &mut presentation);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let review_x = u16::try_from("session: [mode] ".len()).unwrap();
+        let off_x = u16::try_from("session: [mode] review  [sandbox] ".len()).unwrap();
+        assert_eq!(buffer[(review_x, 1)].symbol(), "r");
+        assert_eq!(buffer[(review_x, 1)].fg, Color::Yellow);
+        assert_eq!(buffer[(off_x, 1)].symbol(), "o");
+        assert_eq!(buffer[(off_x, 1)].fg, Color::Green);
+
+        presentation.record_turn(
+            Some("receipt-42"),
+            Some(&serde_json::json!({"inputTokens": 123, "outputTokens": 45, "costUsd": 0.0123})),
+            &serde_json::json!({"outcome": "VERIFIED"}),
+        );
+        let completed = draw_with_presentation(&state, &mut presentation, 160, 50);
+        let completed_strip = completed.lines().nth(47).unwrap();
+        assert!(completed_strip.contains("123 in / 45 out") && completed_strip.contains("$0.0123"));
+        assert!(completed.contains("receipt-42") && completed.contains("VERIFIED"));
+
+        presentation.record_turn(None, None, &serde_json::json!({"execution": "FAILED"}));
+        let no_receipt = draw_with_presentation(&state, &mut presentation, 160, 50);
+        assert!(!no_receipt.contains("receipt-42"), "receipt ids never go stale");
+        assert!(no_receipt.contains("FAILED"));
+    }
+
+    #[test]
+    fn live_components_are_visible_and_keyboard_interactive() {
+        let mut state = ready();
+        feed(
+            &mut state,
+            &[
+                BUSY,
+                r###"{"v":1,"type":"assistant.delta","turn_id":"t1","text":"## Answer\n\nInline `code` and 🧪."}"###,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c1","tool":"read_file","subject":"src/main.rs","evidence":"e1"}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"c1","tool":"read_file","success":true,"summary":"read complete","lines":2,"preview":"line one\nline two","exit_code":0,"duration_ms":42}"#,
+            ],
+        );
+        let mut presentation = LivePresentation::default();
+        let narrow = draw_with_presentation(&state, &mut presentation, 80, 24);
+        assert_shows(&narrow, &["▶ Read src/main.rs", "line one", "│ Answer", "code"]);
+
+        assert_eq!(state.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)), None);
+        assert_eq!(state.focus, Focus::Transcript);
+        assert!(presentation.on_key(&mut state, 80, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).0);
+        assert!(presentation.on_key(&mut state, 80, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).0);
+        let expanded = draw_with_presentation(&state, &mut presentation, 80, 24);
+        assert_shows(&expanded, &["▼ Read src/main.rs", "line two"]);
+
+        state.transcript.push(Entry::Diff {
+            call_id: "c2".into(),
+            card: Box::new(crate::diff_view::DiffCard {
+                evidence: String::new(),
+                path: "src/changed.rs".into(),
+                kind: "modified".into(),
+                added: 2,
+                removed: 1,
+                preview: crate::diff_view::Patch::default(),
+                truncated: false,
+                total_lines: 3,
+                diff_lines: None,
+                hunks: None,
+                note: None,
+                full_path: None,
+            }),
+        });
+        let wide = draw_with_presentation(&state, &mut presentation, 120, 40);
+        assert_shows(&wide, &["Inspector", "Modified Files", "src/changed.rs"]);
+        let (handled, action) = presentation.on_key(
+            &mut state,
+            120,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        assert!(handled && action.is_none(), "first Ctrl+B focuses the auto-visible drawer");
+        let (handled, action) = presentation.on_key(&mut state, 120, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(handled && action.is_none());
+        assert!(matches!(state.overlay, Some(Overlay::Review(_))));
+
+        let mut small_state = ready();
+        let mut small_presentation = LivePresentation::default();
+        let (handled, _) = small_presentation.on_key(
+            &mut small_state,
+            80,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        assert!(handled);
+        assert!(draw_with_presentation(&small_state, &mut small_presentation, 80, 24).contains("Inspector"));
     }
 
     #[test]
@@ -4570,12 +5259,12 @@ mod tests {
         });
         state.scroll_back = 9;
         let screen = rows(&draw(&state, 40, 16));
-        assert_eq!(screen[1], "w".repeat(40), "{screen:#?}");
-        assert_eq!(screen[2], "w".repeat(20), "{screen:#?}");
+        assert_eq!(screen[1], format!("│ {}", "w".repeat(38)), "{screen:#?}");
+        assert_eq!(screen[2], format!("│ {}", "w".repeat(24)), "{screen:#?}");
         for n in 1..=10 {
-            assert_eq!(screen[2 + n], format!("short {n}"), "{screen:#?}");
+            assert_eq!(screen[2 + n], format!("│ short {n}"), "{screen:#?}");
         }
-        assert!(screen[13].starts_with("short 11"), "{screen:#?}");
+        assert!(screen[13].starts_with("│ short 11"), "{screen:#?}");
         assert!(
             !screen.iter().any(|row| row.contains("short 12")),
             "{screen:#?}"

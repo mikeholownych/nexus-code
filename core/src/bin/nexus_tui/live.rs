@@ -21,7 +21,9 @@ use crossterm::{
 };
 
 use crate::live_state::{Action, Link, LiveLayout, LiveState};
-use crate::live_view::{FRAME, render_live};
+use crate::live_view::{FRAME, LivePresentation, render_live_with_presentation};
+#[cfg(test)]
+use crate::live_view::render_live;
 use crate::protocol::{Command, Event};
 use crate::sidecar::{Sidecar, SidecarMsg, SidecarSpec};
 
@@ -190,6 +192,7 @@ pub fn resolve_spec(
 /// The live session without the terminal: sidecar lifecycle plus state. The event loop feeds it keys.
 pub struct LiveApp {
     pub state: LiveState,
+    pub presentation: LivePresentation,
     spec: SidecarSpec,
     sidecar: Option<Sidecar>,
     messages: mpsc::Receiver<SidecarMsg>,
@@ -200,6 +203,7 @@ impl LiveApp {
         let (_, messages) = mpsc::channel();
         let mut app = LiveApp {
             state: LiveState::new(),
+            presentation: LivePresentation::default(),
             spec,
             sidecar: None,
             messages,
@@ -235,6 +239,15 @@ impl LiveApp {
             match message {
                 SidecarMsg::Event(event) => {
                     let ended = matches!(*event, Event::TurnResult { .. });
+                    match event.as_ref() {
+                        Event::TurnResult { receipt_id, usage, turn, .. } => self.presentation.record_turn(
+                            receipt_id.as_deref(),
+                            usage.as_ref(),
+                            turn,
+                        ),
+                        Event::SessionState { busy: true, .. } => self.presentation.begin_turn(),
+                        _ => {}
+                    }
                     self.state.apply(*event);
                     if ended && let Some(sidecar) = &self.sidecar {
                         sidecar.forget_stderr();
@@ -548,7 +561,7 @@ pub fn format_exit_breadcrumb(session_id: &str) -> String {
 fn draw(terminal: &mut LiveTerminal, app: &mut LiveApp) -> io::Result<()> {
     app.state.set_now(Instant::now());
     let mut layout = LiveLayout::default();
-    terminal.draw(|frame| layout = render_live(frame, &app.state))?;
+    terminal.draw(|frame| layout = render_live_with_presentation(frame, &app.state, &mut app.presentation))?;
     app.state.note_layout(layout);
     Ok(())
 }
@@ -751,7 +764,11 @@ fn event_loop(
                     }
                 }
             }
-            TermEvent::Key(key) if key.kind == KeyEventKind::Press => app.state.on_key(key),
+            TermEvent::Key(key) if key.kind == KeyEventKind::Press => {
+                let width = terminal.size()?.width;
+                let (handled, action) = app.presentation.on_key(&mut app.state, width, key);
+                if handled { action } else { app.state.on_key(key) }
+            }
             TermEvent::Paste(text) => {
                 app.state.on_paste(&text);
                 None
