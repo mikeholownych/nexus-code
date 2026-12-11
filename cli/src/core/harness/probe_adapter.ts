@@ -39,7 +39,8 @@ export class MockProbeAdapter implements ProbeAdapter {
 
       if (input.case.expected?.verifierCommand) {
         const sandboxed = wrapSandboxedCommand(input.case.expected.verifierCommand, work, { mode: "auto", network: false });
-        if (!sandboxed.sandboxed || !sandboxed.argv?.length || (sandboxed.engine !== "bwrap" && sandboxed.engine !== "docker")) {
+        if (!sandboxed.sandboxed || !sandboxed.argv?.length || (sandboxed.engine !== "bwrap" && sandboxed.engine !== "docker" && sandboxed.engine !== "seatbelt")) {
+          sandboxed.cleanup?.();
           status = "BLOCKED";
           verifierPass = null;
           observations.push(`os_sandbox_unavailable:${sandboxed.warning ?? sandboxed.denial?.reason ?? "no sandbox engine"}`);

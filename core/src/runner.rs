@@ -786,20 +786,8 @@ pub fn run_command_tracked(
     let cancelled = key.map(|k| registry::start(k, pgid));
 
     if args.background {
-        let startup_grace = Duration::from_millis(150);
-        let poll_step = Duration::from_millis(20);
-        let start_wait = Instant::now();
-        let mut early_exit = None;
-        while start_wait.elapsed() < startup_grace {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    early_exit = Some(status);
-                    break;
-                }
-                Ok(None) => std::thread::sleep(poll_step),
-                Err(e) => return Err(format!("Error checking background process: {e}")),
-            }
-        }
+        let early_exit = wait_for_background_exit(&mut child, Duration::from_millis(150))
+            .map_err(|e| format!("Error checking background process: {e}"))?;
 
         #[cfg(unix)]
         if let Some(k) = key {
@@ -919,6 +907,22 @@ pub fn run_command_tracked(
         timed_out,
         cancelled: was_cancelled,
     })
+}
+
+fn wait_for_background_exit(
+    child: &mut std::process::Child,
+    startup_grace: Duration,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let poll_step = Duration::from_millis(20);
+    let start_wait = Instant::now();
+    while start_wait.elapsed() < startup_grace {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        std::thread::sleep(poll_step);
+    }
+    // The child may have exited during the last sleep, including when the scheduler woke us late.
+    child.try_wait()
 }
 
 /// Best-effort process-group cleanup: SIGTERM first, then SIGKILL after a grace period. A numeric
@@ -1741,6 +1745,20 @@ mod tests {
             "registered service was killed on shutdown"
         );
         assert_eq!(list_services().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_background_startup_checks_child_when_grace_has_elapsed() {
+        let mut child = Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(7));
+
+        assert_eq!(
+            wait_for_background_exit(&mut child, Duration::ZERO).unwrap(),
+            Some(status),
+            "the final poll must observe a child that exited before startup completes"
+        );
     }
 
     #[cfg(unix)]

@@ -92,11 +92,11 @@ Every input and event field reaches the action's script as an environment variab
 
 Only `VERIFIED` exits 0, and the action does not change that. To treat `BLOCKED` apart from a failure, set `fail-on-blocked: "false"`: the step then succeeds on exit code 3 and sets the output `blocked` to `true` (the outputs `verdict`, `reason` and `exit-code` still say `BLOCKED` and `3`), so a later step can ask for a review or label the pull request. A workflow that does this must not let the job count as a passed gate: check `steps.<id>.outputs.verdict == 'VERIFIED'` wherever the gate is decided.
 
-Outputs: `verdict`, `reason`, `blocked`, `exit-code`, `receipt-path`. The receipt is the JSON result document (schema `docs/protocol/verify-result-v3.schema.json`); keep it as an artifact. Only the verdict and the reason are copied into outputs and the job summary: the document also holds text that came from the repository.
+Outputs: `verdict`, `reason`, `blocked`, `exit-code`, `receipt-path`. The receipt is the JSON result document (schema `docs/protocol/verify-result-v4.schema.json`); keep it as an artifact. Only the verdict and the reason are copied into outputs and the job summary: the document also holds text that came from the repository.
 
 ## The sandbox
 
-By default, `nexus verify` uses `--sandbox auto`: Bubblewrap when usable, otherwise Docker. It blocks with `SANDBOX_UNAVAILABLE` if neither engine can confine the run; it never silently falls back to executing repository code with the caller's privileges. Every process it starts on repository code runs confined:
+By default, `nexus verify` uses `--sandbox auto`: on Linux it uses Bubblewrap when usable, then Docker; on macOS it uses Seatbelt. It blocks with `SANDBOX_UNAVAILABLE` if the platform's available engines cannot confine the run; it never silently falls back to executing repository code with the caller's privileges. Every process it starts on repository code runs confined:
 
 | | Default (`auto`) | Explicit `--sandbox none` |
 |---|---|---|
@@ -106,10 +106,10 @@ By default, `nexus verify` uses `--sandbox auto`: Bubblewrap when usable, otherw
 | Linked dependency directories (`node_modules`, `vendor`, `.venv`, `venv` of your checkout) | read-only | **writable** |
 | HOME | masked; toolchain directories read-only | readable and writable |
 | Network | none, unless `--sandbox-network` | the job's |
-| Other processes (`/proc`), processes that outlive the run | not visible; end with the run | visible; can survive |
+| Other processes (`/proc`), processes that outlive the run | Bubblewrap isolates the PID namespace. On macOS, Nexus stops descendants that remain in the verifier’s process group when the leader exits. Seatbelt alone does not prevent a process from leaving that group. Docker controls lifetime inside its container. | visible; can survive |
 | Environment | the verifier's allowlist | the same allowlist |
 
-`--sandbox none` is an explicit opt-out for trusted changes. The hostile scratch-index rewrite is still possible when an operator deliberately opts out; it is prevented by the default sandbox. The receipt records the effective sandbox in `sandbox.engine` (`bwrap`, `docker`, or `none`) and `sandboxed` on every run; `sandbox.requested` records whether the operator explicitly supplied `--sandbox`. A refusal is also a typed `sandboxEvents` entry with its engine, profile and reason, so an audit bundle that copies the receipt carries it; the event is evidence, never a verdict or approval. A sandbox changes no verdict rule; it only takes authority away from the code under test.
+`--sandbox none` is an explicit opt-out for trusted changes. The hostile scratch-index rewrite is still possible when an operator deliberately opts out; it is prevented by the default sandbox. The receipt records the effective sandbox in `sandbox.engine` (`bwrap`, `docker`, `seatbelt`, or `none`) and `sandboxed` on every run; `sandbox.requested` records whether the operator explicitly supplied `--sandbox`. A refusal is also a typed `sandboxEvents` entry with its engine, profile and reason, so an audit bundle that copies the receipt carries it; the event is evidence, never a verdict or approval. A sandbox changes no verdict rule; it only takes authority away from the code under test.
 
 Engines: Bubblewrap needs unprivileged user namespaces. The Docker engine runs the commands in the pinned Alpine image of `nexus run --sandbox docker`, which has a shell and no toolchain, so a real verifier needs your own image (`NEXUS_SANDBOX_DOCKER_IMAGE`, pinned by digest, set in the workflow's `env`, never from the pull request).
 

@@ -14,6 +14,7 @@ const sharedEvaluatorFixtures = new Set([
 export function listCliTestFiles(root = cli) {
   return [
     ...fs.readdirSync(path.join(root, "test")).filter((file) => file.endsWith(".test.ts")).sort().map((file) => path.join("test", file)),
+    path.join("test", "security_review_gate.test.mjs"),
     path.resolve(root, "../eval/dataset.test.mjs"),
     path.resolve(root, "../eval/package_runtime.test.mjs"),
     path.resolve(root, "../eval/resources.test.mjs"),

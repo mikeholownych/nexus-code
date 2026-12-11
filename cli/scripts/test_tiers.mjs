@@ -25,6 +25,7 @@ export const UNIT_FILES = [
   "test/flight_exclude.test.ts",
   "test/test_shards.test.ts",
   "test/capabilities.test.ts",
+  "test/sandbox_profiles.test.ts",
   "test/keychain.test.ts",
   "test/sandbox_network_allowlist.test.ts",
 ];

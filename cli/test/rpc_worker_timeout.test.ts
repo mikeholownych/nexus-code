@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { once } from "node:events";
+import { once, type EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { CORE_PROTOCOL_VERSION, RustCoreBridge } from "../src/tools.js";
 import { getBuildIdentity } from "../src/build_identity.js";
@@ -80,6 +80,45 @@ test("an unanswered RPC retires its worker and does not leave pending calls behi
     assert.equal(fs.readFileSync(starts, "utf8").trim().split("\n").length, 2);
   } finally {
     bridge.shutdown();
+  }
+});
+
+test("a retiring worker only runs cleanup callbacks owned by its own launch", { skip: process.platform === "win32", timeout: 10_000 }, async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  const cleaned: string[] = [];
+  const workerScript = `
+const readline = require("node:readline");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "hello") process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+});
+input.on("close", () => setTimeout(() => process.exit(0), 1500));
+process.on("SIGTERM", () => setTimeout(() => process.exit(0), 1500));
+`;
+  const launches = ["A", "B"].map((name) => ({
+    command: process.execPath,
+    args: ["-e", workerScript],
+    sandboxed: true,
+    engine: "seatbelt",
+    cleanup: () => cleaned.push(name),
+  }));
+  Object.defineProperty(bridge, "workerLaunch", { value: () => launches.shift() });
+  const channels = Reflect.get(bridge, "channels") as { primary: { process: EventEmitter | null } };
+  const channel = channels.primary;
+  const executeViaRpc = Reflect.get(bridge, "executeViaRpc") as (method: string, args: Record<string, unknown>) => Promise<{ success: boolean }>;
+  try {
+    assert.equal((await executeViaRpc.call(bridge, "hello", {})).success, true);
+    const retiringWorker = channel.process;
+    assert.ok(retiringWorker);
+    const oldClose = once(retiringWorker, "close");
+    const cleanupChannel = Reflect.get(bridge, "cleanupChannel") as (channel: unknown) => void;
+    cleanupChannel.call(bridge, channel);
+    assert.equal((await executeViaRpc.call(bridge, "hello", {})).success, true);
+    await oldClose;
+    assert.deepEqual(cleaned, ["A"], "the old close handler cannot clean up the replacement worker");
+  } finally {
+    await bridge.shutdown();
   }
 });
 
@@ -228,7 +267,9 @@ input.on("close", () => setInterval(() => {}, 1000));
     assert.equal(hello.success, true);
     const worker = channel.process;
     assert.ok(worker);
+    // Observe the channel during exit itself: the stdio close event may follow on a later tick.
     const exited = once(worker, "exit");
+    const channelAtExit = new Promise((resolve) => worker.once("exit", () => resolve(channel.process)));
     const result = await (bridge as any).executeViaRpc("read_file", { path: "stuck.txt", timeout_secs: 1 });
     assert.equal(result.timedOut, true);
     assert.equal(result.outcomeUnknown, true);
@@ -236,10 +277,103 @@ input.on("close", () => setInterval(() => {}, 1000));
     const [code, signal] = await exited;
     assert.equal(code, null);
     assert.equal(signal, "SIGKILL");
+    assert.equal(await channelAtExit, null, "the retired worker must release its channel when it exits");
     assert.equal(channel.process, null);
     assert.equal(channel.pending.size, 0);
   } finally {
     bridge.shutdown();
+  }
+});
+
+test("worker shutdown grace allows Rust-style command cleanup to finish", { skip: process.platform === "win32", timeout: 10_000 }, async () => {
+  const cleanupMarker = path.join(root, "worker-cleanup-complete");
+  const cleanupWorker = path.join(root, "cleanup-worker");
+  fs.writeFileSync(cleanupWorker, `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "hello") process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+});
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  setTimeout(() => {
+    fs.writeFileSync(${JSON.stringify(cleanupMarker)}, "complete");
+    process.exit(0);
+  }, 1500);
+}
+input.on("close", shutdown);
+process.on("SIGTERM", shutdown);
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", cleanupWorker, false, false, false);
+  try {
+    const hello = await (bridge as any).executeViaRpc("hello", {});
+    assert.equal(hello.success, true);
+    bridge.shutdown();
+    for (let attempt = 0; attempt < 40 && !fs.existsSync(cleanupMarker); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(fs.existsSync(cleanupMarker), true, "the bridge must leave time for the worker's bounded command cleanup");
+  } finally {
+    bridge.shutdown();
+  }
+});
+
+test("retiring a worker also kills a SIGTERM-ignoring process it started", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  const childPidFile = path.join(root, "worker-child.pid");
+  const descendantCore = path.join(root, "descendant-core");
+  fs.writeFileSync(descendantCore, `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const readline = require("node:readline");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "hello") {
+    const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));
+    process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+  }
+});
+input.on("close", () => setInterval(() => {}, 1000));
+process.on("SIGTERM", () => {});
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", descendantCore, false, false, false);
+  let descendantPid: number | undefined;
+  try {
+    const channel = (bridge as any).channels.primary;
+    const hello = await (bridge as any).executeViaRpc("hello", {});
+    assert.equal(hello.success, true);
+    descendantPid = Number(fs.readFileSync(childPidFile, "utf8"));
+    assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
+    const worker = channel.process;
+    assert.ok(worker);
+    const exited = once(worker, "exit");
+    const result = await (bridge as any).executeViaRpc("read_file", { path: "stuck.txt", timeout_secs: 1 });
+    assert.equal(result.timedOut, true);
+    await exited;
+
+    let descendantAlive = true;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        process.kill(descendantPid!, 0);
+        const state = spawnSync("ps", ["-o", "stat=", "-p", String(descendantPid)], { encoding: "utf8" }).stdout.trim();
+        if (state.startsWith("Z")) { descendantAlive = false; break; }
+      } catch {
+        descendantAlive = false;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(descendantAlive, false, "the child started by the retired worker must not survive its process-group kill");
+  } finally {
+    bridge.shutdown();
+    if (descendantPid) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
   }
 });
 

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { wrapSandboxedWorker } from "./sandbox.js";
+import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -28,6 +28,17 @@ export { HARNESS_TOOLS, defaultRegistry };
 
 /** JSON-RPC protocol version spoken between the CLI and harness-core (REQ-REL-103). */
 export const CORE_PROTOCOL_VERSION = 1;
+
+export function supportsReadOnlySandboxEngine(engine: SandboxedCommandResult["engine"]): boolean {
+  return engine === "bwrap" || engine === "seatbelt";
+}
+
+export function readOnlyWorkspaceDescriptorPath(fd: number, pid = process.pid, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (!Number.isSafeInteger(fd) || fd < 3) return undefined;
+  if (platform === "darwin") return `/dev/fd/${fd}`;
+  if (platform === "linux") return `/proc/${pid}/fd/${fd}`;
+  return undefined;
+}
 
 /** Rust engine binaries the bridge looks for, in order (release before debug). */
 export function coreBinaryCandidates(): string[] {
@@ -807,6 +818,7 @@ function runReadOnlySandbox(
 const RPC_CANCEL_CONFIRM_MS = 5_000;
 /** Allow the Rust worker to process stdin EOF and clean up owned child process groups before forcing its exit. */
 const RPC_WORKER_SHUTDOWN_GRACE_MS = 5_000;
+const RPC_WORKER_GROUP_KILL_GRACE_MS = 2_500;
 /** Rust serializes these bounded model-facing results within its byte cap; pretty printing would expand them past it. */
 const COMPACT_MODEL_RESULT_TOOLS: ReadonlySet<string> = new Set(["git_diff", "list_dir", "file_tree"]);
 
@@ -824,6 +836,7 @@ interface WorkerChannel {
   handshakeError: Error | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
+  cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
 }
 
 interface FallbackWorker {
@@ -831,7 +844,31 @@ interface FallbackWorker {
   stopped: Promise<void>;
 }
 
-const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null });
+const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null, cleanupByProcess: new Map() });
+
+function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32" && worker.pid !== undefined) {
+    try {
+      process.kill(-worker.pid, signal);
+      return;
+    } catch (error: unknown) {
+      if (typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH") return;
+    }
+  }
+  try { worker.kill(signal); } catch {}
+}
+
+function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): void {
+  const resources = channel.cleanupByProcess.get(worker);
+  if (!resources) return;
+  channel.cleanupByProcess.delete(worker);
+  if (resources.cleanupSandbox) {
+    try { resources.cleanupSandbox(); } catch { /* best effort after worker exit */ }
+  }
+  for (const cleanup of resources.afterExit) {
+    try { cleanup(); } catch { /* best effort after worker exit */ }
+  }
+}
 
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
@@ -855,6 +892,8 @@ export class RustCoreBridge {
   private readOnly: boolean = false;
   private sandbox: boolean | string = false;
   private requireSandbox: boolean = false;
+  private sandboxAvailability?: (engine: SandboxMode) => boolean;
+  private sandboxCommandDependencies?: SandboxCommandDependencies;
   private verifierTimeoutSecs?: number;
   private authoritativeVerifierCommand?: string;
   private securityManager: SecurityManager;
@@ -877,7 +916,8 @@ export class RustCoreBridge {
     dryRun: boolean = false,
     readOnly: boolean = false,
     sandbox: boolean | string = false,
-    requireSandbox: boolean = false
+    requireSandbox: boolean = false,
+    dependencies?: { availability?: (engine: SandboxMode) => boolean; command?: SandboxCommandDependencies }
   ) {
     this.workspace = path.resolve(workspace);
     try {
@@ -894,6 +934,8 @@ export class RustCoreBridge {
     this.readOnly = readOnly;
     this.sandbox = sandbox;
     this.requireSandbox = requireSandbox;
+    this.sandboxAvailability = dependencies?.availability;
+    this.sandboxCommandDependencies = dependencies?.command;
     this.securityManager = new SecurityManager(this.workspace);
     this.concurrency = new WorkspaceConcurrencyCoordinator({
       workspace: this.workspace,
@@ -934,21 +976,16 @@ export class RustCoreBridge {
   }
 
   /**
-   * CS-10: what `--sandbox` asks of the worker, and with which engines. An explicit `bwrap` or `docker` requires the
-   * worker inside that sandbox and fails closed when it cannot be. `auto` (or a bare `--sandbox`) uses Bubblewrap, else
-   * Docker, and otherwise leaves the worker as it was. A Docker container can only run the worker on a Linux host, so
-   * elsewhere `docker` keeps confining commands only.
+   * CS-10: a configured enforcing sandbox requires the worker inside that sandbox and fails closed when it cannot be.
+   * Automatic selection uses Seatbelt on macOS and Bubblewrap then Docker on Linux. An unconfigured low-level bridge
+   * retains its legacy mode; session configuration resolves its secure default before constructing the bridge.
    */
-  private workerSandboxMode(): "required" | "preferred" | "off" {
-    if (!this.sandbox || this.sandbox === "none") return "off";
-    if (this.sandbox === "docker") return process.platform === "linux" ? "required" : "off";
-    return this.sandbox === "bwrap" ? "required" : "preferred";
+  private workerSandboxMode(): "required" | "off" {
+    return !this.sandbox || this.sandbox === "none" ? "off" : "required";
   }
 
-  private workerEngines(): ("bwrap" | "docker")[] {
-    if (this.sandbox === "bwrap") return ["bwrap"];
-    if (this.sandbox === "docker") return ["docker"];
-    return ["bwrap", "docker"];
+  private workerEngines(): ("bwrap" | "docker" | "seatbelt")[] {
+    return sandboxWorkerEngines(this.sandbox ?? "auto", process.platform, this.sandboxAvailability);
   }
 
   /**
@@ -958,7 +995,7 @@ export class RustCoreBridge {
    *
    * A `files` worker is started with `--files-only` and is never given a network, whatever the operator allowed commands.
    */
-  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "none" } | { refused: string } {
+  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void } | { refused: string } {
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
     const coreArgs = ["--workspace", this.workspace, ...(role === "files" ? ["--files-only"] : []), ...workerArgs];
@@ -966,9 +1003,10 @@ export class RustCoreBridge {
       const launch = wrapSandboxedWorker(this.coreBinaryPath!, coreArgs, this.workspace, {
         engines: this.workerEngines(),
         network: role === "files" ? false : undefined,
+        sandboxDependencies: this.sandboxCommandDependencies,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
-        return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine };
+        return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine, cleanup: launch.cleanup };
       }
       // A files-only worker is a capability boundary, not a best-effort optimization. If its
       // sandbox disappears after the command worker was selected, never fall back to a worker
@@ -990,18 +1028,23 @@ export class RustCoreBridge {
     };
   }
 
-  private workerBoxCache?: { key: string; engine: "bwrap" | "docker" | "none" };
+  private workerBoxCache?: { key: string; engine: "bwrap" | "docker" | "seatbelt" | "none" };
 
   /**
    * The sandbox engine this bridge's worker runs inside, or "none". Decided once per sandbox setting and core binary
    * (probing an engine is not free).
    */
-  private workerEngine(): "bwrap" | "docker" | "none" {
+  private workerEngine(): "bwrap" | "docker" | "seatbelt" | "none" {
     if (this.workerSandboxMode() === "off") return "none";
     const key = `${String(this.sandbox)}|${this.coreBinaryPath ?? ""}`;
-    if (this.workerBoxCache?.key !== key) {
+    if (this.workerBoxCache?.key !== key || this.workerBoxCache.engine === "none") {
       const launch = this.workerLaunch(["rpc"]);
-      this.workerBoxCache = { key, engine: "refused" in launch ? "none" : launch.engine };
+      if ("refused" in launch) {
+        this.workerBoxCache = undefined;
+        return "none";
+      }
+      this.workerBoxCache = { key, engine: launch.engine };
+      launch.cleanup?.();
     }
     return this.workerBoxCache.engine;
   }
@@ -1016,10 +1059,12 @@ export class RustCoreBridge {
 
   /** The worker a method is sent to: with a sandboxed worker, everything but commands goes to the files worker. */
   private channelFor(method: string): WorkerChannel {
-    return this.workerIsSandboxed() && !WORKER_COMMAND_METHODS.has(method) ? this.channels.files : this.channels.primary;
+    const splitFiles = this.workerSandboxMode() === "required" || this.workerIsSandboxed();
+    return splitFiles && !WORKER_COMMAND_METHODS.has(method) ? this.channels.files : this.channels.primary;
   }
 
   private roleOf(channel: WorkerChannel): WorkerRole {
+    if (this.workerSandboxMode() === "required") return channel === this.channels.files ? "files" : "commands";
     if (channel === this.channels.files) return "files";
     return this.workerIsSandboxed() ? "commands" : "all";
   }
@@ -1053,15 +1098,20 @@ export class RustCoreBridge {
     channel.refusal = undefined;
     const command = launch.command;
     const spawnArgs = launch.args;
-
     try {
       const child = spawn(command, spawnArgs, {
         cwd: this.workspace,
         // The engine's commands inherit its environment: keep the operator's credentials out of it (command_env.ts).
         env: buildCommandEnvironment(),
+        detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
       });
       channel.process = child;
+      channel.cleanupByProcess.set(child, { cleanupSandbox: launch.cleanup, afterExit: [] });
+      if (channel === this.channels.primary && launch.sandboxed) {
+        const key = `${String(this.sandbox)}|${this.coreBinaryPath ?? ""}`;
+        this.workerBoxCache = { key, engine: launch.engine };
+      }
 
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
@@ -1081,11 +1131,17 @@ export class RustCoreBridge {
       });
 
       child.on("exit", () => {
+        // Timed-out requests are already settled. Release the retiring channel even if its pipes close later.
+        if (channel.process === child && channel.retiring === child) this.cleanupChannel(channel);
+      });
+      child.on("close", () => {
+        cleanupWorkerResources(channel, child);
         if (channel.process === child) this.cleanupChannel(channel);
       });
 
       return child;
     } catch {
+      try { launch.cleanup?.(); } catch { /* best effort after worker launch failure */ }
       this.cleanupChannel(channel);
       return null;
     }
@@ -1098,16 +1154,25 @@ export class RustCoreBridge {
   }
 
   private cleanupChannel(channel: WorkerChannel): void {
+    const workerWasRunning = channel.process !== null;
     if (channel.retireTimer) clearTimeout(channel.retireTimer);
     channel.retireTimer = null;
     if (channel.process) {
+      const worker = channel.process;
+      if (worker.exitCode !== null || worker.signalCode !== null) cleanupWorkerResources(channel, worker);
       try {
-        channel.process.stdin?.end();
-        channel.process.stdout?.destroy();
-        channel.process.stderr?.destroy();
-        channel.process.kill("SIGTERM");
+        worker.stdin?.end();
+        worker.stdout?.destroy();
+        worker.stderr?.destroy();
+        signalWorkerTree(worker, "SIGTERM");
+        const forceTreeKill = setTimeout(() => signalWorkerTree(worker, "SIGKILL"), RPC_WORKER_GROUP_KILL_GRACE_MS);
+        forceTreeKill.unref();
       } catch {}
       channel.process = null;
+    } else if (!workerWasRunning) {
+      for (const worker of channel.cleanupByProcess.keys()) {
+        if (worker.exitCode !== null || worker.signalCode !== null) cleanupWorkerResources(channel, worker);
+      }
     }
     channel.retiring = null;
     for (const [_, pending] of channel.pending.entries()) {
@@ -1152,7 +1217,7 @@ export class RustCoreBridge {
     channel.retireTimer = setTimeout(() => {
       if (channel.process !== worker || channel.retiring !== worker) return;
       try {
-        worker.kill("SIGKILL");
+        signalWorkerTree(worker, "SIGKILL");
       } catch {}
     }, RPC_WORKER_SHUTDOWN_GRACE_MS);
     channel.retireTimer.unref();
@@ -1464,13 +1529,16 @@ export class RustCoreBridge {
 
     const launch = this.workerLaunch(["call", "--tool", toolName, "--args", argsJson], this.roleOf(this.channelFor(toolName)));
     if ("refused" in launch) {
-      return { success: false, output: "", error: `Worker isolation violation: ${launch.refused} The core worker was not started outside the sandbox.` };
+      return { success: false, output: "", error: `Worker isolation violation: ${launch.refused} The core worker was not started outside the sandbox. Install a supported sandbox engine or explicitly pass --sandbox none to run unconfined.` };
     }
     const command = launch.command;
     const spawnArgs = launch.args;
 
     const signal = this.turnSignal;
-    if (signal?.aborted) return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+    if (signal?.aborted) {
+      launch.cleanup?.();
+      return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+    }
     const timeoutMs = rpcDeadlines(toolName, args).bridgeMs;
     return new Promise<ExecutionResult>((resolve) => {
       let cancelFallback: () => void = () => {};
@@ -1489,6 +1557,7 @@ export class RustCoreBridge {
       } catch (err: any) {
         this.fallbackWorkers.delete(tracked);
         resolveStopped();
+        launch.cleanup?.();
         resolve({ success: false, output: "", error: `Failed to execute core engine: ${err?.message ?? String(err)}` });
         return;
       }
@@ -1526,6 +1595,7 @@ export class RustCoreBridge {
           return;
         }
         settled = true;
+        launch.cleanup?.();
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
         signal?.removeEventListener("abort", onAbort);
@@ -1966,6 +2036,7 @@ export class RustCoreBridge {
     // For run_command, path protection is advisory because shell commands (e.g. cat, grep)
     // execute through the host shell environment.
     let clampedNotice = "";
+    let commandSandboxCleanup: (() => void) | undefined;
     if (toolName === "run_command") {
       const maxSecs = maxToolTimeoutSecs(toolName);
       if (typeof args.timeout_secs === "number" && args.timeout_secs > maxSecs) {
@@ -2000,8 +2071,36 @@ export class RustCoreBridge {
               };
             }
 
-            const pinnedWorkspace = `/proc/${process.pid}/fd/${workspaceFd}`;
-            if (!isSafeReadOnlyCommand(args.command || "", undefined, pinnedWorkspace)) {
+            const pinnedWorkspace = readOnlyWorkspaceDescriptorPath(workspaceFd);
+            if (!pinnedWorkspace) {
+              return {
+                success: false,
+                output: "",
+                error: "Read-only mode violation: platform has no supported workspace descriptor path.",
+                sandboxDenial: { kind: "unavailable", category: "engine", reason: "platform has no supported workspace descriptor path" },
+              };
+            }
+            let pinnedWorkspaceRoot: string;
+            try {
+              pinnedWorkspaceRoot = fs.realpathSync(this.workspace);
+              const rootStat = fs.statSync(pinnedWorkspaceRoot);
+              if (rootStat.dev !== pinnedStat.dev || rootStat.ino !== pinnedStat.ino) {
+                return {
+                  success: false,
+                  output: "",
+                  error: "Read-only mode violation: workspace path no longer names the opened workspace.",
+                  sandboxDenial: { kind: "violation", category: "filesystem", reason: "workspace path no longer names the opened workspace" },
+                };
+              }
+            } catch {
+              return {
+                success: false,
+                output: "",
+                error: "Read-only mode violation: workspace path could not be resolved against the opened descriptor.",
+                sandboxDenial: { kind: "violation", category: "filesystem", reason: "workspace path could not be resolved against the opened descriptor" },
+              };
+            }
+            if (!isSafeReadOnlyCommand(args.command || "", undefined, this.workspace, pinnedWorkspaceRoot)) {
               return {
                 success: false,
                 output: "",
@@ -2017,7 +2116,10 @@ export class RustCoreBridge {
               workspaceFd,
               network: false,
             });
-            if (!sandboxed.sandboxed || sandboxed.engine !== "bwrap" || !sandboxed.argv) {
+            commandSandboxCleanup = sandboxed.cleanup;
+            if (!sandboxed.sandboxed || !supportsReadOnlySandboxEngine(sandboxed.engine) || !sandboxed.argv) {
+              commandSandboxCleanup?.();
+              commandSandboxCleanup = undefined;
               return {
                 success: false,
                 output: "",
@@ -2053,15 +2155,18 @@ export class RustCoreBridge {
         // A containerised worker runs the command with the image's `sh`, as the per-command Docker wrap did (`sh -c`).
         if (workerEngine === "docker") args.shell = "sh";
         const sandboxed = inWorkerBox
-          ? { command: args.command || "", sandboxed: true, engine: workerEngine, argv: undefined as string[] | undefined, warning: undefined as string | undefined }
+          ? { command: args.command || "", sandboxed: true, engine: workerEngine, argv: undefined as string[] | undefined, warning: undefined as string | undefined, cleanup: undefined as (() => void) | undefined }
           : wrapSandboxedCommand(args.command || "", this.workspace, {
               mode,
               shell: args.shell,
               readOnlyHost: this.readOnly,
               network: this.readOnly ? false : undefined,
             });
+        commandSandboxCleanup = sandboxed.cleanup;
         const explicitlyRequestedSandbox = Boolean(this.sandbox) && configuredMode !== "none";
         if ((this.readOnly || this.requireSandbox || explicitlyRequestedSandbox) && !sandboxed.sandboxed) {
+          commandSandboxCleanup?.();
+          commandSandboxCleanup = undefined;
           const authority = this.readOnly
             ? "Read-only mode"
             : this.requireSandbox
@@ -2145,6 +2250,14 @@ export class RustCoreBridge {
         rawResult = await this.executeViaSpawn(toolName, dispatchArgs);
       }
     } finally {
+      if (commandSandboxCleanup) {
+        const channel = this.channelFor(toolName);
+        if (rawResult?.outcomeUnknown && channel.process && channel.retiring === channel.process) {
+          const resources = channel.cleanupByProcess.get(channel.process);
+          if (resources) resources.afterExit.push(commandSandboxCleanup);
+          else commandSandboxCleanup();
+        } else commandSandboxCleanup();
+      }
       if (isFileMutation && mutationTarget) {
         this.concurrency.releasePath(mutationTarget);
       }
