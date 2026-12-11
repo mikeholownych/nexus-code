@@ -6,6 +6,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
+use std::collections::HashMap;
 
 const MAX_PREVIEW_LINES: usize = 4;
 const MAX_DETAIL_LINES: usize = 12;
@@ -78,6 +79,32 @@ impl CardsState {
         }
     }
 
+    /// Replace the latest transcript cards while retaining UI state by stable call ID.
+    /// New calls start collapsed. If the selected call disappeared, selection falls back
+    /// to the nearest valid index in the refreshed list.
+    pub fn sync_cards(&mut self, cards: Vec<ToolCallCard>) {
+        let selected_call_id = self
+            .cards
+            .get(self.selected)
+            .map(|card| card.call_id.clone());
+        let old_selected = self.selected;
+        let old_expanded = self
+            .cards
+            .iter()
+            .zip(&self.expanded)
+            .map(|(card, expanded)| (card.call_id.clone(), *expanded))
+            .collect::<HashMap<_, _>>();
+
+        self.expanded = cards
+            .iter()
+            .map(|card| old_expanded.get(&card.call_id).copied().unwrap_or(false))
+            .collect();
+        self.selected = selected_call_id
+            .and_then(|call_id| cards.iter().position(|card| card.call_id == call_id))
+            .unwrap_or_else(|| old_selected.min(cards.len().saturating_sub(1)));
+        self.cards = cards;
+    }
+
     pub fn selected(&self) -> usize {
         self.selected
     }
@@ -88,6 +115,17 @@ impl CardsState {
 
     pub fn is_expanded(&self, index: usize) -> bool {
         self.expanded.get(index).copied().unwrap_or(false)
+    }
+
+    /// Full height needed to draw the indexed card, including its border.
+    pub fn card_height(&self, index: usize) -> Option<u16> {
+        let card = self.cards.get(index)?;
+        let content_lines = if self.is_expanded(index) {
+            card.detail.lines().count().clamp(1, MAX_DETAIL_LINES)
+        } else {
+            card.metadata.preview.len()
+        };
+        Some((content_lines as u16).saturating_add(3))
     }
 
     /// Tab advances focus; Enter toggles the focused card. Other keys are ignored.
@@ -112,80 +150,92 @@ impl CardsState {
 /// Draw bordered tool cards. Collapsed cards show their metadata and at most four preview lines.
 pub fn render_tool_cards(frame: &mut Frame<'_>, area: Rect, state: &CardsState) {
     let mut y = area.y;
-    for (index, card) in state.cards.iter().enumerate() {
+    for index in 0..state.cards.len() {
         if y >= area.y.saturating_add(area.height) {
             break;
         }
-        let content_lines = if state.is_expanded(index) {
-            card.detail.lines().count().clamp(1, MAX_DETAIL_LINES)
-        } else {
-            card.metadata.preview.len()
-        };
-        let card_height = (content_lines as u16).saturating_add(3);
+        let card_height = state.card_height(index).unwrap_or_default();
         let rect = Rect::new(
             area.x,
             y,
             area.width,
             card_height.min(area.y.saturating_add(area.height).saturating_sub(y)),
         );
-        let marker = if state.is_expanded(index) {
-            "▼"
-        } else {
-            "▶"
-        };
-        let style = if index == state.selected {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default()
-        };
-        let exit = card
-            .metadata
-            .exit_status
-            .map_or_else(|| "running".to_owned(), |code| format!("exit {code}"));
-        let duration = format_duration(card.metadata.duration_ms);
-        let header = Line::from(vec![
-            Span::styled(format!("{marker} {}", card.tool_name), style),
-            Span::raw(format!(
-                " · {} · {exit} · {duration} · {} lines",
-                card.result, card.metadata.total_lines
-            )),
-        ]);
-        let block = Block::default().borders(Borders::ALL);
-        let inner = block.inner(rect);
-        frame.render_widget(block, rect);
-        let header_area = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
-        frame.render_widget(Paragraph::new(header), header_area);
-        if inner.height > 1 {
-            let body = Rect::new(
-                inner.x,
-                inner.y.saturating_add(1),
-                inner.width,
-                inner.height.saturating_sub(1),
-            );
-            if state.is_expanded(index) {
-                frame.render_widget(
-                    Paragraph::new(card.detail.as_str()).wrap(Wrap { trim: false }),
-                    body,
-                );
-            } else {
-                let preview = card
-                    .metadata
-                    .preview
-                    .iter()
-                    .map(|line| {
-                        Line::from(Span::styled(
-                            line.as_str(),
-                            Style::default().fg(Color::DarkGray),
-                        ))
-                    })
-                    .collect::<Vec<_>>();
-                frame.render_widget(Paragraph::new(preview).wrap(Wrap { trim: false }), body);
-            }
-        }
+        render_tool_card(frame, rect, state, index);
         y = y.saturating_add(card_height);
     }
+}
+
+/// Render one card into a transcript-owned rectangle. Returns false for an invalid index or empty area.
+pub fn render_tool_card(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    state: &CardsState,
+    index: usize,
+) -> bool {
+    let Some(card) = state.cards.get(index) else {
+        return false;
+    };
+    if area.is_empty() {
+        return false;
+    }
+    let marker = if state.is_expanded(index) {
+        "▼"
+    } else {
+        "▶"
+    };
+    let style = if index == state.selected {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    let exit = card
+        .metadata
+        .exit_status
+        .map_or_else(|| "running".to_owned(), |code| format!("exit {code}"));
+    let duration = format_duration(card.metadata.duration_ms);
+    let header = Line::from(vec![
+        Span::styled(format!("{marker} {}", card.tool_name), style),
+        Span::raw(format!(
+            " · {} · {exit} · {duration} · {} lines",
+            card.result, card.metadata.total_lines
+        )),
+    ]);
+    let block = Block::default().borders(Borders::ALL);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let header_area = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
+    frame.render_widget(Paragraph::new(header), header_area);
+    if inner.height > 1 {
+        let body = Rect::new(
+            inner.x,
+            inner.y.saturating_add(1),
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        if state.is_expanded(index) {
+            frame.render_widget(
+                Paragraph::new(card.detail.as_str()).wrap(Wrap { trim: false }),
+                body,
+            );
+        } else {
+            let preview = card
+                .metadata
+                .preview
+                .iter()
+                .map(|line| {
+                    Line::from(Span::styled(
+                        line.as_str(),
+                        Style::default().fg(Color::DarkGray),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            frame.render_widget(Paragraph::new(preview).wrap(Wrap { trim: false }), body);
+        }
+    }
+    true
 }
 
 fn format_duration(duration_ms: u64) -> String {
@@ -393,6 +443,92 @@ mod tests {
         assert!(!buffer_text(terminal.backend()).contains("tests/b.rs"));
         state.on_key(key(KeyCode::Tab));
         assert_eq!(state.selected(), 0);
+    }
+
+    #[test]
+    fn syncing_live_cards_preserves_survivors_and_collapses_new_calls() {
+        let mut state = CardsState::new(calls());
+        state.on_key(key(KeyCode::Tab));
+        state.on_key(key(KeyCode::Enter));
+        state.sync_cards(vec![
+            ToolCallCard::new(
+                "call-new",
+                "write",
+                "completed",
+                ToolCallMetadata {
+                    exit_status: Some(0),
+                    duration_ms: 10,
+                    total_lines: 2,
+                    preview: vec!["created".into(), "file.rs".into()],
+                },
+                "created\nfile.rs",
+            ),
+            ToolCallCard::new(
+                "call-read-1",
+                "read",
+                "completed",
+                ToolCallMetadata {
+                    exit_status: Some(0),
+                    duration_ms: 50,
+                    total_lines: 7,
+                    preview: vec!["refreshed read".into()],
+                },
+                "refreshed read",
+            ),
+            ToolCallCard::new(
+                "call-search-2",
+                "completed",
+                "completed",
+                ToolCallMetadata {
+                    exit_status: Some(0),
+                    duration_ms: 2_000,
+                    total_lines: 1,
+                    preview: vec!["updated result".into()],
+                },
+                "updated detail",
+            ),
+        ]);
+
+        assert_eq!(state.selected(), 2);
+        assert!(state.is_expanded(2));
+        assert!(!state.is_expanded(0));
+        assert!(!state.is_expanded(1));
+        let terminal_backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(terminal_backend).unwrap();
+        terminal
+            .draw(|frame| render_tool_cards(frame, frame.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        for expected in [
+            "write",
+            "created",
+            "refreshed read",
+            "2.00s",
+            "updated detail",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+        }
+        assert_eq!(state.cards()[2].call_id, "call-search-2");
+    }
+
+    #[test]
+    fn one_card_renderer_respects_transcript_rect_and_reports_height() {
+        let state = CardsState::new(calls());
+        assert_eq!(state.card_height(0), Some(6));
+        assert_eq!(state.card_height(99), None);
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                assert!(render_tool_card(frame, Rect::new(2, 2, 24, 5), &state, 0));
+            })
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("read"), "card was not rendered: {text:?}");
+        assert!(
+            !text.contains("search"),
+            "renderer drew a sibling card: {text:?}"
+        );
     }
 
     #[test]
