@@ -244,12 +244,68 @@ pub fn verify_descriptor_confinement<F: AsRawFd>(
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        // macOS PATH_MAX. F_GETPATH writes one NUL-terminated absolute path and does not keep the pointer.
+        let mut buf = vec![0u8; 1024];
+        // SAFETY: `buf` is writable for its whole length, and F_GETPATH writes at most PATH_MAX bytes including the NUL.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return Err(format!(
+                "Security Violation: Failed to verify descriptor confinement (F_GETPATH): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let end = buf.iter().position(|&b| b == 0).ok_or_else(|| {
+            "Security Violation: F_GETPATH returned an unterminated descriptor path".to_owned()
+        })?;
+        let opened = Path::new(OsStr::from_bytes(&buf[..end]));
+        let canon = opened.canonicalize().map_err(|e| {
+            format!("Security Violation: Failed to canonicalize descriptor path: {e}")
+        })?;
+        if !canon.starts_with(base_canon) {
+            return Err(format!(
+                "Security Violation: File descriptor points outside workspace jail: {}",
+                canon.display()
+            ));
+        }
+        let same_object = descriptor_matches_path(file, &canon).map_err(|e| {
+            format!("Security Violation: Failed to verify descriptor path identity: {e}")
+        })?;
+        if !same_object {
+            return Err(format!(
+                "Security Violation: Descriptor path changed while verifying confinement: {}",
+                canon.display()
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = file;
         let _ = base_canon;
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn descriptor_matches_path<F: AsRawFd>(file: &F, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut opened = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `opened` points to writable storage for a libc stat structure.
+    if unsafe { libc::fstat(file.as_raw_fd(), opened.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstat initialized the structure after returning success.
+    let opened = unsafe { opened.assume_init() };
+    let named = fs::metadata(path)?;
+    #[cfg(target_os = "macos")]
+    let identity_matches = opened.st_dev as u64 == named.dev() && opened.st_ino == named.ino();
+    #[cfg(target_os = "linux")]
+    let identity_matches = opened.st_dev == named.dev() && opened.st_ino == named.ino();
+    Ok(identity_matches)
 }
 
 static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2519,7 +2575,45 @@ mod tests {
         // 2. Direct descriptor verification on escaping symlink descriptor
         let sym_f = File::open(&sym_file).unwrap();
         let res = verify_descriptor_confinement(&sym_f, &ws_canon);
-        assert!(res.is_err());
+        #[cfg(target_os = "macos")]
+        let descriptor_diagnostic = |file: &File| {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            let mut path_buf = vec![0u8; 1024];
+            // SAFETY: F_GETPATH writes a NUL-terminated path into the writable buffer.
+            let rc =
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path_buf.as_mut_ptr()) };
+            let raw = if rc == -1 {
+                format!("F_GETPATH failed: {}", std::io::Error::last_os_error())
+            } else {
+                let end = path_buf
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(path_buf.len());
+                let raw = Path::new(std::ffi::OsStr::from_bytes(&path_buf[..end]));
+                let canonical = raw.canonicalize().map(|path| path.display().to_string());
+                let fd = file.metadata().map(|meta| (meta.dev(), meta.ino()));
+                let path_identity = fs::metadata(raw).map(|meta| (meta.dev(), meta.ino()));
+                format!(
+                    "raw={raw:?} canonical={canonical:?} workspace={ws_canon:?} fd={fd:?} path={path_identity:?}"
+                )
+            };
+            raw
+        };
+        assert!(
+            res.is_err(),
+            "external symlink descriptor was accepted: {}",
+            {
+                #[cfg(target_os = "macos")]
+                {
+                    descriptor_diagnostic(&sym_f)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    String::new()
+                }
+            }
+        );
         assert!(
             res.unwrap_err()
                 .contains("File descriptor points outside workspace jail")
@@ -2551,6 +2645,30 @@ mod tests {
         assert!(write_res.is_err());
         // Verify external file was NOT overwritten
         assert_eq!(fs::read_to_string(&ext_file).unwrap(), "external secret");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_descriptor_path_identity_rejects_replaced_file() {
+        let root =
+            std::env::temp_dir().join(format!("test_descriptor_identity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let opened_path = root.join("opened.txt");
+        let replacement_path = root.join("replacement.txt");
+        fs::write(&opened_path, "opened object").unwrap();
+        fs::write(&replacement_path, "replacement object").unwrap();
+        let opened = File::open(&opened_path).unwrap();
+
+        assert!(descriptor_matches_path(&opened, &opened_path).unwrap());
+        fs::rename(&opened_path, root.join("moved.txt")).unwrap();
+        fs::rename(&replacement_path, &opened_path).unwrap();
+        assert!(
+            !descriptor_matches_path(&opened, &opened_path).unwrap(),
+            "a replacement at F_GETPATH's returned path must not be trusted for the open descriptor"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

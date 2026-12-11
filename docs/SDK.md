@@ -10,16 +10,20 @@ The TypeScript entry point that does this today is `cli/src/lib.ts`.
 
 ## Supported versions
 
-These two rows are the versions a client can rely on today. Which Nexus release each library API version supports, and whether an SDK version tracks a Nexus minor or bumps its own major on a breaking change, are not decided (Q6). The deprecation minimum and the rollback procedure before the first publish are not decided (Q15).
+The compatibility mapping and deprecation policy are owner-decided in [`v1.4.0/SDK.md`](v1.4.0/SDK.md) §7.
+
+| SDK API | Supported Nexus Code | Sidecar protocol |
+|---|---|---|
+| SDK API v2 | Nexus Code 1.4.x | Sidecar protocol v1 |
 
 | Ledger | Field | Value |
 |---|---|---|
 | docs/protocol/LIB_API_VERSIONS.json | newest api_version | 2 |
 | docs/protocol/VERSIONS.json | newest protocol | 1 |
 
-A client speaks an inclusive protocol range. A sidecar that shares no version with that range answers `initialize` with `UNSUPPORTED_PROTOCOL`, and `SidecarClient.initialize()` surfaces that code. There is no silent downgrade. `NexusClient.connect()` maps that mismatch to `PROTOCOL_ERROR`. The current protocol range is 1 to 1.
+SDK API v2 first ships with Nexus Code 1.4.0. A client speaks an inclusive protocol range. A sidecar that shares no version with that range answers `initialize` with `UNSUPPORTED_PROTOCOL`, and `SidecarClient.initialize()` surfaces that code. There is no silent downgrade. `NexusClient.connect()` maps that mismatch to `PROTOCOL_ERROR`. The current protocol range is 1 to 1. Nexus Code versions outside the table are unsupported for this SDK API.
 
-Removing or changing an export needs a new ledger entry. How many releases an export stays deprecated before removal is not decided (Q15).
+Removing or changing an export needs a new ledger entry and a migration note. A deprecated export remains available for at least two SDK API releases or 90 days, whichever is longer. For a major incompatibility, roll back to the last compatible release, fail closed for incompatible protocol pairings, mark the affected version deprecated, and publish an advisory and corrected release when publishing is authorized.
 
 ## Runnable example
 
