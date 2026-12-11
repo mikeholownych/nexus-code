@@ -5,15 +5,30 @@
  */
 import { spawn } from "node:child_process";
 import { wrapSandboxedCommand } from "../sandbox.js";
+import { buildCommandEnvironment } from "../command_env.js";
 import { DIFFERENTIAL_MAX_OUTPUT_CHARS, type DifferentialExecutor } from "./regression_obligations.js";
 
 export const DIFFERENTIAL_TIMEOUT_MS = 30_000;
 
+export function differentialCommandEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return buildCommandEnvironment(source);
+}
+
 export function sandboxedExecutor(workspace: string): DifferentialExecutor {
   return (command, input) => new Promise((resolve) => {
     const w = wrapSandboxedCommand(command, workspace, { network: false });
-    if (!w.sandboxed || !w.argv?.length) return resolve({ exit: null, output: "", error: w.warning ?? "no sandbox engine available" });
-    const child = spawn(w.argv[0], w.argv.slice(1), { cwd: workspace, stdio: ["pipe", "pipe", "pipe"] });
+    const cleanup = () => { try { w.cleanup?.(); } catch { /* cleanup failure must not strand the result promise */ } };
+    if (!w.sandboxed || !w.argv?.length) {
+      cleanup();
+      return resolve({ exit: null, output: "", error: w.warning ?? "no sandbox engine available" });
+    }
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(w.argv[0], w.argv.slice(1), { cwd: workspace, env: differentialCommandEnvironment(), stdio: ["pipe", "pipe", "pipe"] });
+    } catch (error) {
+      cleanup();
+      return resolve({ exit: null, output: "", error: String(error) });
+    }
     let output = "";
     let timedOut = false;
     let capped = false;
@@ -21,14 +36,15 @@ export function sandboxedExecutor(workspace: string): DifferentialExecutor {
       output += d.toString("utf8");
       if (output.length > DIFFERENTIAL_MAX_OUTPUT_CHARS && !capped) { capped = true; child.kill("SIGKILL"); }
     };
-    child.stdout.on("data", take);
-    child.stderr.on("data", take);
-    child.stdin.on("error", () => {});
-    child.stdin.end(input);
+    child.stdout?.on("data", take);
+    child.stderr?.on("data", take);
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, DIFFERENTIAL_TIMEOUT_MS);
-    child.on("error", (e) => { clearTimeout(timer); resolve({ exit: null, output: "", error: String(e) }); });
+    child.on("error", (e) => { clearTimeout(timer); cleanup(); resolve({ exit: null, output: "", error: String(e) }); });
     child.on("close", (code) => {
       clearTimeout(timer);
+      cleanup();
       resolve({ exit: code, output, timedOut, ...(capped ? { error: "output over the cap" } : {}) });
     });
   });

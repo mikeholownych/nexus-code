@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { wrapSandboxedCommand } from "../../sandbox.js";
+import { wrapSandboxedCommand, type SandboxCommandDependencies } from "../../sandbox.js";
 import { prepareSandboxedProbeCommand, PROBE_TEMP_ROOT, runProbeProcess, scrubProbeEnv } from "./probe_process.js";
 import { copyProbeTree } from "./probe_tree.js";
 import { writeProbeArtifacts } from "./probe_artifacts.js";
@@ -10,6 +10,8 @@ import type { ProbeAdapter, ProbeInput } from "./probe_adapter.js";
 
 export interface RealProbeAdapterOptions {
   allowUnsandboxed?: boolean;
+  /** @internal Deterministic engine probes for the fail-closed adapter test. */
+  sandboxDependencies?: SandboxCommandDependencies;
 }
 
 export class RealProbeAdapter implements ProbeAdapter {
@@ -32,8 +34,9 @@ export class RealProbeAdapter implements ProbeAdapter {
 
       const cmd = input.case.expected?.verifierCommand;
       if (cmd) {
-        const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
-        const useSandbox = sandboxed.sandboxed && !!sandboxed.argv?.length && (sandboxed.engine === "bwrap" || sandboxed.engine === "docker");
+        const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false }, this.opts.sandboxDependencies);
+        const useSandbox = sandboxed.sandboxed && !!sandboxed.argv?.length && (sandboxed.engine === "bwrap" || sandboxed.engine === "docker" || sandboxed.engine === "seatbelt");
+        if (!useSandbox) sandboxed.cleanup?.();
         if (!useSandbox && !this.opts.allowUnsandboxed) {
           const blocked: ProbeResult = {
             schemaVersion: 1,
@@ -56,11 +59,11 @@ export class RealProbeAdapter implements ProbeAdapter {
         observations.push(useSandbox ? `os_sandbox=${sandboxed.engine}` : "os_sandbox=UNSANDBOXED_EXPLICIT_OVERRIDE");
         const probeId = `hprobe_${randomUUID()}`;
         const containerName = useSandbox && sandboxed.engine === "docker" ? `nexus-hir-${probeId.slice(-24)}` : undefined;
-        const executable = useSandbox ? (sandboxed.engine === "bwrap" ? "bwrap" : "docker") : "bash";
+        const executable = useSandbox ? sandboxed.engine === "bwrap" ? "bwrap" : sandboxed.engine === "docker" ? "docker" : "seatbelt" : "bash";
         let args = useSandbox ? sandboxed.argv!.slice(1) : ["-s"];
         if (containerName && args[0] === "run") args.splice(1, 0, "--name", containerName);
         const sandboxedInput = useSandbox
-          ? prepareSandboxedProbeCommand(sandboxed.engine as "bwrap" | "docker", [sandboxed.argv![0], ...args])
+          ? prepareSandboxedProbeCommand(sandboxed.engine as "bwrap" | "docker" | "seatbelt", [sandboxed.argv![0], ...args])
           : undefined;
         if (sandboxedInput) args = sandboxedInput.args;
         const r = await runProbeProcess(executable, args, {
@@ -71,6 +74,7 @@ export class RealProbeAdapter implements ProbeAdapter {
           ...(sandboxedInput ? { stdinScript: sandboxedInput.stdinScript } : !useSandbox ? { stdinScript: cmd } : {}),
           ...(containerName ? { dockerContainerName: containerName } : {}),
         });
+        sandboxed.cleanup?.();
         stdout = r.stdout;
         stderr = r.stderr;
         verifierPass = r.cancelled || r.timedOut || r.error ? null : r.status === 0;

@@ -20,6 +20,8 @@ nexus worktree merge                            # from inside the worktree: squa
 nexus worktree prune --dry-run --min-age 1d
 ```
 
+On macOS, Seatbelt grants access to the linked checkout. When the main repository is outside the profile’s existing read grants, a command inside the sandbox cannot read its Git configuration or worktree registry. For the current branch and commit, use `/worktree list --json` in the Nexus session, or `nexus worktree list --json` from the host in the linked checkout. Read `branch` and `head` from the item with `current: true`. This also works in a speculative task worktree and in read-only mode.
+
 Shortcuts work wherever a branch is accepted: `^` the default branch, `@` the branch of the current worktree, `-` the
 branch that was active before the last `switch`. A worktree path is accepted too.
 

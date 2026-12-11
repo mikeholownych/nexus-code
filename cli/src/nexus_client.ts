@@ -51,7 +51,7 @@ export interface NexusClientOptions {
   model?: string;
   /** "auto" is never offered. The sidecar defaults to "review". */
   mode?: "review" | "read-only";
-  sandbox?: "bwrap" | "docker" | "none";
+  sandbox?: "bwrap" | "docker" | "seatbelt" | "none";
   authoritativeVerifier?: string;
   deliverableFiles?: readonly string[];
   env?: NodeJS.ProcessEnv;
@@ -447,8 +447,8 @@ export class NexusClient implements AsyncDisposable {
     if (raw.mode !== undefined && raw.mode !== "review" && raw.mode !== "read-only") {
       throw new NexusClientError("SPAWN_FAILED", "mode must be review or read-only");
     }
-    if (raw.sandbox !== undefined && raw.sandbox !== "bwrap" && raw.sandbox !== "docker" && raw.sandbox !== "none") {
-      throw new NexusClientError("SPAWN_FAILED", "sandbox must be bwrap, docker, or none");
+    if (raw.sandbox !== undefined && raw.sandbox !== "bwrap" && raw.sandbox !== "docker" && raw.sandbox !== "seatbelt" && raw.sandbox !== "none") {
+      throw new NexusClientError("SPAWN_FAILED", "sandbox must be bwrap, docker, seatbelt, or none");
     }
     if (raw.extraArgs !== undefined && (!Array.isArray(raw.extraArgs) || raw.extraArgs.some((arg) => typeof arg !== "string"))) {
       throw new NexusClientError("SPAWN_FAILED", "extraArgs must be an array of strings");

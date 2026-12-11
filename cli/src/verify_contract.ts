@@ -2,7 +2,7 @@
  * VR-1: the machine contract of `nexus verify`: the verdicts, the process exit codes and the JSON document `--json`
  * prints (the same document `--receipt <file>` writes). docs/USER_MANUAL.md documents the exit codes from the table
  * below and test/verify_command.test.ts fails when the manual falls behind. The published schema
- * (docs/protocol/verify-result-v3.schema.json) is generated from the types here by scripts/gen_verify_result_schema.mjs,
+ * (docs/protocol/verify-result-v4.schema.json) is generated from the types here by scripts/gen_verify_result_schema.mjs,
  * so they are plain data (no functions, no index signatures); test/verify_schema.test.ts fails when it falls behind.
  */
 import type { EngineeringOutcome, TypecheckEvidence, VerificationEvidence } from "./core/turn.js";
@@ -17,7 +17,7 @@ import type { SandboxDenialEvent } from "./sandbox_events.js";
  * renaming a member, or changing a member's type or meaning, bumps it. Every change is recorded in
  * docs/protocol/VERIFY_RESULT_VERSIONS.json.
  */
-export const VERIFY_RESULT_SCHEMA_VERSION = 3;
+export const VERIFY_RESULT_SCHEMA_VERSION = 4;
 
 /**
  * VERIFIED: evidence independent of the change shows it. REGRESSION_FREE: the tests pass, which shows only that nothing
@@ -152,8 +152,8 @@ export interface VerifyVerifierRecord {
   script?: string;
 }
 
-/** A sandbox engine `--sandbox` can name: Bubblewrap or Docker (the ones `nexus run --sandbox` uses). */
-export type VerifySandboxEngine = "bwrap" | "docker";
+/** A sandbox engine `--sandbox` can name: Bubblewrap, Docker, or macOS Seatbelt. */
+export type VerifySandboxEngine = "bwrap" | "docker" | "seatbelt";
 
 /**
  * How the processes `nexus verify` started on repository content were confined: the verifier on each side, the base's
