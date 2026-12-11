@@ -302,7 +302,7 @@ test("does not accept a rate-limited CodeRabbit check as review evidence", () =>
 test("accepts the repository owner's exact-head approval when CodeRabbit is disabled for the base branch", () => {
   const ownerApproval = {
     commit_id: headSha,
-    user: { login: "mikeholownych" },
+    user: { login: "nexus-owner" },
     state: "APPROVED",
     body: "",
     submitted_at: "2026-12-11T20:00:00Z",
@@ -317,7 +317,7 @@ test("accepts the repository owner's exact-head approval when CodeRabbit is disa
   const result = evaluateSecurityReviewGate({
     changedFiles: ["core/src/file_ops.rs"],
     headSha,
-    repositoryOwner: "mikeholownych",
+    repositoryOwner: "nexus-owner",
     statuses: [disabledStatus],
     reviews: [ownerApproval],
   });
@@ -328,7 +328,7 @@ test("accepts the repository owner's exact-head approval when CodeRabbit is disa
 test("accepts the repository owner's exact-head approval when CodeRabbit is rate limited", () => {
   const ownerApproval = {
     commit_id: headSha,
-    user: { login: "mikeholownych" },
+    user: { login: "nexus-owner" },
     state: "APPROVED",
     body: "Approved after review.",
     submitted_at: "2026-12-11T20:00:00Z",
@@ -340,7 +340,7 @@ test("accepts the repository owner's exact-head approval when CodeRabbit is rate
   const result = evaluateSecurityReviewGate({
     changedFiles: ["cli/src/sandbox.ts"],
     headSha,
-    repositoryOwner: "mikeholownych",
+    repositoryOwner: "nexus-owner",
     checkRuns: [rateLimitedCheck],
     reviews: [ownerApproval],
   });
@@ -352,8 +352,8 @@ test("owner approval is not a fallback without explicit CodeRabbit rate-limit or
   const result = evaluateSecurityReviewGate({
     changedFiles: ["core/src/file_ops.rs"],
     headSha,
-    repositoryOwner: "mikeholownych",
-    reviews: [{ commit_id: headSha, user: { login: "mikeholownych" }, state: "APPROVED" }],
+    repositoryOwner: "nexus-owner",
+    reviews: [{ commit_id: headSha, user: { login: "nexus-owner" }, state: "APPROVED" }],
   });
   assert.equal(result.passed, false);
   assert.match(result.reason, /actual CodeRabbit review/i);
@@ -368,14 +368,14 @@ test("owner fallback rejects non-owner, stale-head, and superseded approvals", (
   };
   const approvals = [
     { commit_id: headSha, user: { login: "other-maintainer" }, state: "APPROVED", submitted_at: "2026-12-11T20:00:00Z" },
-    { commit_id: "f".repeat(40), user: { login: "mikeholownych" }, state: "APPROVED", submitted_at: "2026-12-11T20:00:00Z" },
-    { commit_id: headSha, user: { login: "mikeholownych" }, state: "APPROVED", submitted_at: "2026-12-11T20:00:00Z" },
-    { commit_id: headSha, user: { login: "mikeholownych" }, state: "COMMENTED", submitted_at: "2026-12-11T20:01:00Z" },
+    { commit_id: "f".repeat(40), user: { login: "nexus-owner" }, state: "APPROVED", submitted_at: "2026-12-11T20:00:00Z" },
+    { commit_id: headSha, user: { login: "nexus-owner" }, state: "APPROVED", submitted_at: "2026-12-11T20:00:00Z" },
+    { commit_id: headSha, user: { login: "nexus-owner" }, state: "COMMENTED", submitted_at: "2026-12-11T20:01:00Z" },
   ];
   const result = evaluateSecurityReviewGate({
     changedFiles: ["core/src/file_ops.rs"],
     headSha,
-    repositoryOwner: "mikeholownych",
+    repositoryOwner: "nexus-owner",
     statuses: [disabledStatus],
     reviews: approvals,
   });
@@ -399,7 +399,7 @@ test("loads the repository owner and accepts that owner's approval for the API-r
     if (value.includes(`/commits/${headSha}/check-runs?`)) return Response.json({ check_runs: [] });
     if (value.includes("/pulls/42/reviews?")) return Response.json([{
       commit_id: headSha,
-      user: { login: "mikeholownych" },
+      user: { login: "nexus-owner" },
       state: "APPROVED",
       body: "",
       submitted_at: "2026-12-11T20:00:00Z",
@@ -410,7 +410,7 @@ test("loads the repository owner and accepts that owner's approval for the API-r
   const result = await runSecurityReviewGate({
     event: { pull_request: { number: 42, head: { sha: headSha } } },
     apiUrl: "https://api.test",
-    repository: "mikeholownych/nexus-code",
+    repository: "nexus-owner/example-repo",
     token: "test-token",
   });
   assert.equal(result.passed, true);
