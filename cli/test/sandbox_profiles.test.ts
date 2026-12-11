@@ -139,6 +139,8 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
   assert.equal(argv[1], "-p");
   assert.match(argv[2], /\(deny file-write\*\)/);
   assert.doesNotMatch(argv[2], /\(allow file-read\*\)/, "read access is granted only to explicit roots");
+  assert.match(argv[2], /\(allow file-read\* \(literal "\/"\)\)/, "macOS process startup may inspect only the root directory vnode");
+  assert.doesNotMatch(argv[2], /\(allow file-read\* \(subpath "\/"\)\)/, "root metadata permission must not grant recursive host reads");
   assert.match(argv[2], /\(allow file-read\* \(subpath "\/tmp\/workspace"\)\)/);
   assert.match(argv[2], /\(allow file-read\* \(subpath "\/usr\/bin"\)\)/);
   assert.match(argv[2], /\(allow file-write\* \(subpath "\/tmp\/workspace"\)\)/);

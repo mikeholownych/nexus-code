@@ -411,6 +411,8 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     "(allow sysctl-read)",
     "(deny file-write*)",
   ];
+  // macOS process startup inspects the filesystem root vnode; this does not grant reads beneath root.
+  allow.push('(allow file-read* (literal "/"))');
   const deny: string[] = [];
   if (options.readOnlyHost) {
     if (!Number.isSafeInteger(options.workspaceFd) || options.workspaceFd! < 3) {
