@@ -396,7 +396,7 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
   return buildSeatbeltCommand(cmd, absWorkspace, options, state);
 }
 
-function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories">, state: StateRootPlan): string[] {
+function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories">, state: StateRootPlan, tempDirectory?: string): string[] {
   const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
@@ -424,13 +424,17 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   } else {
     // Keep the host read surface bounded to the system runtime, the workspace, and the same reviewed toolchain mounts
     // used by the Linux sandbox. A blanket host read would expose credentials outside the small deny list below.
-    for (const runtimePath of ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/private/etc", "/Library", "/Applications", "/opt/homebrew", "/usr/local", "/private/tmp", "/private/var/tmp", "/private/var/folders"]) {
+    for (const runtimePath of ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/private/etc", "/Library", "/Applications", "/opt/homebrew", "/usr/local"]) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(runtimePath)}))`);
     }
     for (const mount of homeMounts) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
     }
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(absWorkspace)}))`);
+    if (tempDirectory) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(tempDirectory)}))`);
+      allow.push(`(allow file-write* (subpath ${quoteProfilePath(tempDirectory)}))`);
+    }
   }
   // Seatbelt has no mount namespace for a tmpfs overlay. Explicit deny rules provide the equivalent visibility
   // boundary for the state root, registered sidecar-token directories, and credential paths a workspace bind would
@@ -449,12 +453,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     deny.push(`(deny file-write* (subpath ${quoteProfilePath(dir)}))`);
   }
   if (!options.readOnlyHost) {
-    allow.push(
-      `(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`,
-      "(allow file-write* (subpath \"/private/tmp\"))",
-      "(allow file-write* (subpath \"/private/var/tmp\"))",
-      "(allow file-write* (subpath \"/private/var/folders\"))",
-    );
+    allow.push(`(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`);
   }
   const home = path.resolve(process.env.HOME || os.homedir());
   const homeSecrets = [...HOME_DENIED, ...HOME_MASKED_FILES];
@@ -475,8 +474,23 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   for (const file of HOME_MASKED_FILES) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
   }
-  const script = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
-  return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), options.shell || "/bin/sh", "-c", script];
+  const shell = options.shell || "/bin/sh";
+  const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
+  const script = tempDirectory && !options.readOnlyHost
+    ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
+    : command;
+  return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), shell, "-c", script];
+}
+
+function createSeatbeltTempDirectory(): string {
+  const created = fs.mkdtempSync("/private/tmp/nexus-sandbox-");
+  try {
+    fs.chmodSync(created, 0o700);
+    return fs.realpathSync(created);
+  } catch (error) {
+    fs.rmSync(created, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export function sandboxModesForAuto(platform: NodeJS.Platform = process.platform): SandboxMode[] {
@@ -1126,7 +1140,14 @@ export function wrapSandboxedCommand(
       const reason = "macOS Seatbelt requires /usr/bin/sandbox-exec; no command was run. Install or restore the platform sandbox, or explicitly pass --sandbox none to run unconfined.";
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
     }
-    const argv = buildSeatbeltCommand(cmd, absWorkspace, options, state);
+    const tempDirectory = options.readOnlyHost ? undefined : createSeatbeltTempDirectory();
+    let argv: string[];
+    try {
+      argv = buildSeatbeltCommand(cmd, absWorkspace, options, state, tempDirectory);
+    } catch (error) {
+      if (tempDirectory) fs.rmSync(tempDirectory, { recursive: true, force: true });
+      throw error;
+    }
     return { command: argv[0], argv, sandboxed: true, engine: "seatbelt" };
   }
 

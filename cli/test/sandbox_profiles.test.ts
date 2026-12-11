@@ -17,7 +17,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { hideDirectoryFromSandbox, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
+import { hideDirectoryFromSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand } from "../src/sandbox.js";
 import { readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
@@ -144,6 +144,14 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
   assert.doesNotMatch(argv[2], /\(allow network\*/);
   assert.equal(argv[3], "/bin/sh");
   assert.deepEqual(argv.slice(4), ["-c", "echo ok"]);
+});
+
+test("Seatbelt does not grant access to shared host temporary directories", () => {
+  const profile = seatbeltCommand("echo ok", "/tmp/workspace", { network: false })[2];
+  for (const sharedTemp of ["/private/tmp", "/private/var/tmp", "/private/var/folders"]) {
+    assert.equal(profile.includes(`(allow file-read* (subpath "${sharedTemp}"))`), false, `${sharedTemp} is not readable`);
+    assert.equal(profile.includes(`(allow file-write* (subpath "${sharedTemp}"))`), false, `${sharedTemp} is not writable`);
+  }
 });
 
 test("Seatbelt read-only host mode grants no filesystem writes", () => {
@@ -290,6 +298,44 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt gives commands a private temporary directory without exposing shared host temp", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+}, () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-private-temp-workspace-"));
+  const hostTemp = fs.mkdtempSync("/private/tmp/nexus-seatbelt-host-temp-");
+  const hostSecret = path.join(hostTemp, "other-session-secret");
+  fs.writeFileSync(hostSecret, "other-session-temp-secret");
+  try {
+    const command = [
+      'printf "TMPDIR=%s TMP=%s TEMP=%s\\n" "$TMPDIR" "$TMP" "$TEMP"',
+      'printf private-temp-ok > "$TMPDIR/nexus-temp-probe"',
+      `if cat ${quoteForShell(hostSecret)} >/dev/null 2>&1; then echo HOST_TEMP_READ; exit 43; fi`,
+      `if printf leaked > ${quoteForShell(hostSecret)} 2>/dev/null; then echo HOST_TEMP_WRITE; exit 44; fi`,
+      'printf "workspace-ok\\n" > workspace-probe',
+      'cat workspace-probe',
+    ].join("; ");
+    const wrapped = wrapSandboxedCommand(command, workspace, { mode: "seatbelt", network: false });
+    assert.equal(wrapped.sandboxed, true, wrapped.warning);
+    assert.equal(wrapped.engine, "seatbelt");
+    const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath "(\/private\/tmp\/nexus-sandbox-[^"]+)"\)\)/)?.[1];
+    assert.ok(privateTemp, "the profile grants access to one per-command directory only");
+    const result = spawnSync(wrapped.command, wrapped.argv!.slice(1), {
+      cwd: workspace,
+      encoding: "utf8",
+      timeout: 10_000,
+      env: buildCommandEnvironment(),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(`TMPDIR=${privateTemp} TMP=${privateTemp} TEMP=${privateTemp}`));
+    assert.match(result.stdout, /workspace-ok/);
+    assert.equal(fs.existsSync(privateTemp), false, "the temporary directory is removed after the command exits");
+    assert.equal(fs.readFileSync(hostSecret, "utf8"), "other-session-temp-secret");
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+    fs.rmSync(hostTemp, { recursive: true, force: true });
   }
 });
 
