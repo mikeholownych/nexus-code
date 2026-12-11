@@ -10,12 +10,13 @@ import { encodeMessage } from "../src/acp/jsonrpc.js";
 import { encodeEvent } from "../src/protocol.js";
 import { mergePolicies } from "../src/core/managed_policy.js";
 import { VERIFY_KILL_GRACE_MS, type VerifyRunner, type VerifyWorkerJob } from "../src/core/verify_service.js";
+import { VERIFY_RESULT_SCHEMA_VERSION } from "../src/verify_contract.js";
 import { makeRepo } from "./helpers/fixtures.js";
 
 // VR-2 review follow-ups: the base is pinned per workspace, the result names what it covered, a request without a
 // receipt id serves turn receipts only, and the interlocks between a verification and a turn hold.
 
-const VERDICT = { result: { schema_version: 3, verdict: "VERIFIED", outcome: "VERIFIED" } as any };
+const VERDICT = { result: { schema_version: VERIFY_RESULT_SCHEMA_VERSION, verdict: "VERIFIED", outcome: "VERIFIED" } as any };
 const sessionName = (n: number) => `session_20261124_0300${String(n).padStart(2, "0")}_abcdefgh`;
 const turnResult = { type: "turn.result", turn_id: "turn-1", heading: "Interrupted", line: "", turn: { execution: "INTERRUPTED" }, model_summary: null, saved: false };
 const head = (repo: string) => execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();

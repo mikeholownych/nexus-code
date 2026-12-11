@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { buildCommandEnvironment } from "../src/command_env.js";
+import { wrapSandboxedCommand } from "../src/sandbox.js";
 
 import {
   createLedger,
@@ -31,7 +33,7 @@ import {
   setTaskScope,
   TaskCompletionInvariantError,
 } from "../src/core/task_contract.js";
-import { ValidationCommandManager } from "../src/core/validation_commands.js";
+import { runWithSandboxCleanupOnFailure, shellCommandForSandboxArgv, ValidationCommandManager } from "../src/core/validation_commands.js";
 import { DurableStateManager, CURRENT_STATE_SCHEMA_VERSION } from "../src/core/state.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
 import { SessionDiffTracker } from "../src/core/session_diff.js";
@@ -60,6 +62,21 @@ function makeTempStateDir(prefix = "nexus-v132-state-"): { dir: string; cleanup:
     cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
   };
 }
+
+test("durable validation keeps sandbox argv boundaries when encoding its shell command", () => {
+  const script = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
+  const args = [process.execPath, "-e", script, "profile with spaces", "an apostrophe's path"];
+  const command = shellCommandForSandboxArgv(args);
+  const result = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, JSON.stringify(args.slice(3)));
+});
+
+test("failed durable validation setup cleans the sandbox temporary directory", () => {
+  let cleaned = 0;
+  assert.throws(() => runWithSandboxCleanupOnFailure(() => { cleaned++; }, () => { throw new Error("disk full"); }), /disk full/);
+  assert.equal(cleaned, 1);
+});
 
 async function waitFor<T>(fn: () => T | Promise<T>, pred: (v: T) => boolean, timeoutMs = 8000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
@@ -496,18 +513,37 @@ test("validation sandbox requests never fall back to running on the host", async
 test("forced validation cancellation kills the detached command group if its supervisor is stopped", async () => {
   const repo = makeTempGitRepo();
   const stateDir = makeTempStateDir();
-  const survivorMarker = path.join(stateDir.dir, "child-survived-cancellation");
+  const survivorMarker = path.join(repo.dir, "child-survived-cancellation");
   let childPgid: number | undefined;
   try {
+    if (process.platform === "darwin") {
+      const controlMarker = path.join(repo.dir, "seatbelt-write-control");
+      const control = wrapSandboxedCommand(`printf control > '${controlMarker}'`, repo.dir, { mode: "seatbelt", network: false });
+      try {
+        assert.equal(control.sandboxed, true, control.warning);
+        const ran = spawnSync(control.argv![0], control.argv!.slice(1), { cwd: repo.dir, env: buildCommandEnvironment(), encoding: "utf8" });
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.equal(fs.readFileSync(controlMarker, "utf8"), "control", "Seatbelt allows the uncancelled workspace-write control");
+      } finally {
+        control.cleanup?.();
+        fs.rmSync(controlMarker, { force: true });
+      }
+    }
     const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
     const started = await mgr.startCheck({
       taskId: "task-validation-cancel-escalation",
       workspace: repo.dir,
       command: `node -e 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], "survived"), 800); setInterval(() => {}, 1000)' '${survivorMarker}'`,
+      ...(process.platform === "darwin" ? { sandbox: "seatbelt" } : {}),
       authorize: async () => ({ allowed: true }),
     });
     assert.equal(started.record.outcome, "running");
     const readyPath = path.join(path.dirname(started.record.exitReceiptPath!), "ready.json");
+    const launchPath = path.join(path.dirname(started.record.exitReceiptPath!), "launch-config.json");
+    const launch = JSON.parse(fs.readFileSync(launchPath, "utf8")) as { sandboxCleanupPath?: string };
+    if (process.platform === "darwin") {
+      assert.match(launch.sandboxCleanupPath ?? "", /^\/private\/tmp\/nexus-sandbox-/);
+    }
     const ready = JSON.parse(fs.readFileSync(readyPath, "utf8")) as { childPgid: number };
     childPgid = ready.childPgid;
     assert.ok(childPgid > 1);
@@ -518,6 +554,9 @@ test("forced validation cancellation kills the detached command group if its sup
       graceMs: 100,
     });
     assert.equal(cancelled.record.outcome, "cancelled");
+    if (launch.sandboxCleanupPath) {
+      assert.equal(fs.existsSync(launch.sandboxCleanupPath), false, "cancel escalation removes the durable Seatbelt temp directory");
+    }
     await new Promise((resolve) => setTimeout(resolve, 1_000));
     assert.equal(fs.existsSync(survivorMarker), false, "a child process must not continue side effects after cancellation returns");
   } finally {

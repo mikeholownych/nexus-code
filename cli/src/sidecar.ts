@@ -137,7 +137,7 @@ import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
 import { AmbiguousSessionResumeError, type SessionData } from "./session.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
-import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig } from "./sandbox.js";
+import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig, sandboxStartupRefusal } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
 import { verifyFlightLog } from "./flight.js";
 
@@ -1805,7 +1805,10 @@ async function main(argv: string[]): Promise<void> {
   const configLoadError = operatorConfigLoadError();
   if (configLoadError) throw new Error(`Configuration error: ${configLoadError.message}`);
   const options = program.opts();
-  const config = await autoDetectModel(buildConfig(options), { resuming: Boolean(options.resume) });
+  const configured = buildConfig(options);
+  const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
+  if (sandboxRefusal) throw new Error(sandboxRefusal);
+  const config = await autoDetectModel(configured, { resuming: Boolean(options.resume) });
   config.surface = "tui";
   const app = createAdmittedApplicationCore(config, { homeDir: home });
   let hub: SessionSocketServer | undefined;

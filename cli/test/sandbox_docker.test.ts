@@ -41,7 +41,8 @@ describe("docker sandbox argv is hardened (hardening S5)", { skip: HAVE_DOCKER ?
     const w = forceDockerArgv();
     assert.equal(w.sandboxed, true, w.warning);
     const argv = w.argv!;
-    assert.deepEqual(argv.slice(0, 3), ["docker", "run", "--rm"]);
+    assert.equal(path.basename(argv[0]), "docker");
+    assert.deepEqual(argv.slice(1, 3), ["run", "--rm"]);
     assert.equal(flagValue(argv, "--user"), `${process.getuid!()}:${process.getgid!()}`);
     assert.equal(flagValue(argv, "--cap-drop"), "ALL");
     assert.equal(flagValue(argv, "--security-opt"), "no-new-privileges");

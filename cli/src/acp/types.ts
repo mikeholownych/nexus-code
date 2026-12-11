@@ -480,7 +480,13 @@ export interface NexusReceipt {
   sections: ReceiptSection[];
 }
 
-/** Receipt of a workspace verification requested over ACP. Its result is the existing `nexus verify` v3 document. */
+/** The historical v3 verification document remains readable after the current v4 document added Seatbelt. */
+export type VerifyJsonResultV3 = Omit<VerifyJsonResult, "schema_version" | "sandbox"> & {
+  schema_version: 3;
+  sandbox?: Omit<NonNullable<VerifyJsonResult["sandbox"]>, "engine"> & { engine: "bwrap" | "docker" | "none" };
+};
+
+/** Receipt of a workspace verification requested over ACP, in the historical v3 or current v4 document format. */
 export interface NexusVerificationReceipt {
   receipt_id: string;
   receipt_sha256: string;
@@ -489,7 +495,7 @@ export interface NexusVerificationReceipt {
   session_id: string;
   workspace: string;
   base_pinned_at: string;
-  result: VerifyJsonResult;
+  result: VerifyJsonResult | VerifyJsonResultV3;
 }
 
 /** Small result returned from `_nexus/verify`; the full verification result lives in its receipt. */

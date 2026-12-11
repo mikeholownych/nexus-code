@@ -11,6 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildConfigWithPolicy } from "../src/config.js";
+import { defaultSandboxEngineForPlatform } from "../src/sandbox_profile.js";
 import { ApprovalPolicy, type PolicyContext } from "../src/core/approval_policy.js";
 import { mergePolicies, type EffectivePolicy } from "../src/core/managed_policy.js";
 import { ManagedPolicyError, PROJECT_POLICY_FILE_NAME, type LoadedPolicy } from "../src/core/managed_policy_load.js";
@@ -70,7 +71,7 @@ describe("launch: what managed policy disables is refused, and the message names
     { name: "NEXUS_APPROVAL_MODE=auto under approval.disable_full_access", system: toml("[approval]", "disable_full_access = true"), options: {}, env: ["NEXUS_APPROVAL_MODE", "auto"], message: `NEXUS_APPROVAL_MODE=auto is refused: managed policy disables full access. ${SYSTEM_TAG("approval.disable_full_access")}` },
     { name: "a programmatic full-access setting under approval.disable_full_access", system: toml("[approval]", "disable_full_access = true"), options: { fullAccess: true, approve: true }, message: `the full-access setting is refused: managed policy disables full access. ${SYSTEM_TAG("approval.disable_full_access")}` },
     { name: "--sandbox none under sandbox.required", system: toml("[sandbox]", "required = true"), options: { sandbox: "none" }, message: `--sandbox none is refused: managed policy requires the sandbox. ${SYSTEM_TAG("sandbox.required")}` },
-    { name: "--sandbox NONE under sandbox.required", system: toml("[sandbox]", "required = true"), options: { sandbox: " NONE " }, message: `--sandbox  NONE  is refused: managed policy requires the sandbox. ${SYSTEM_TAG("sandbox.required")}` },
+    { name: "--sandbox NONE under sandbox.required", system: toml("[sandbox]", "required = true"), options: { sandbox: " NONE " }, message: `--sandbox none is refused: managed policy requires the sandbox. ${SYSTEM_TAG("sandbox.required")}` },
     { name: "--sandbox-network under sandbox.forbid_network", system: toml("[sandbox]", "forbid_network = true"), options: { sandbox: "auto", sandboxNetwork: true }, message: `--sandbox-network is refused: managed policy forbids network access in the sandbox. ${SYSTEM_TAG("sandbox.forbid_network")}` },
     { name: "NEXUS_SANDBOX_NETWORK under sandbox.forbid_network", system: toml("[sandbox]", "forbid_network = true"), options: {}, env: ["NEXUS_SANDBOX_NETWORK", "On"], message: `NEXUS_SANDBOX_NETWORK is refused: managed policy forbids network access in the sandbox. ${SYSTEM_TAG("sandbox.forbid_network")}` },
   ];
@@ -87,12 +88,13 @@ describe("launch: what managed policy disables is refused, and the message names
     });
   }
 
-  test("sandbox.required switches the sandbox on when none was asked for, and leaves an asked-for engine alone", () => {
+  test("sandbox.required refuses an explicit opt-out and leaves the platform default in place", () => {
     const policy = policyWorld({ system: toml("[sandbox]", "required = true") }).host.managed().effective;
-    assert.equal(buildConfigWithPolicy({ ...BASE }, policy).sandbox, "auto");
+    const native = defaultSandboxEngineForPlatform(process.platform);
+    assert.equal(buildConfigWithPolicy({ ...BASE }, policy).sandbox, native);
     assert.equal(buildConfigWithPolicy({ ...BASE, sandbox: "bwrap" }, policy).sandbox, "bwrap");
     assert.equal(buildConfigWithPolicy({ ...BASE, sandbox: true }, policy).sandbox, true);
-    assert.equal(buildConfigWithPolicy({ ...BASE }, NO_POLICY).sandbox, undefined);
+    assert.equal(buildConfigWithPolicy({ ...BASE }, NO_POLICY).sandbox, native);
   });
 
   test("what the policy does not disable is configured exactly as with no policy", () => {
@@ -149,7 +151,7 @@ describe("a project file cannot loosen a system value (through the enforcing cod
     { key: "approval.require_human", system: toml("[approval]", 'require_human = ["exec"]'), holds: ({ effective }) => assert.equal(new ApprovalPolicy(() => effective).requiresDecision("exec", { mode: "auto", trusted: true, fullAccess: true }), true) },
     { key: "sandbox.required", system: toml("[sandbox]", "required = true"), holds: ({ effective }) => {
       assert.throws(() => buildConfigWithPolicy({ ...BASE, sandbox: "none" }, effective), /--sandbox none is refused.*sandbox\.required\]/);
-      assert.equal(buildConfigWithPolicy({ ...BASE }, effective).sandbox, "auto");
+      assert.equal(buildConfigWithPolicy({ ...BASE }, effective).sandbox, defaultSandboxEngineForPlatform(process.platform));
     } },
     { key: "sandbox.forbid_network", system: toml("[sandbox]", "forbid_network = true"), holds: ({ effective }) => assert.throws(() => buildConfigWithPolicy({ ...BASE, sandbox: "auto", sandboxNetwork: true }, effective), /--sandbox-network is refused.*sandbox\.forbid_network\]/) },
     { key: "verification.mode", system: toml("[verification]", 'mode = "block"'), holds: ({ security, workspace }) => {
