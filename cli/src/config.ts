@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config as loadDotenv, parse as parseDotenv } from "dotenv";
-import { credentialOriginOf, credentialStorageHome, environmentCredential, LocalLlmClient, operatorSetting, setCredentialAuthority } from "./client.js";
+import { credentialOriginOf, credentialStorageHome, environmentCredential, LocalLlmClient, operatorSetting, setCredentialAuthority, shellCredentialSetting } from "./client.js";
 import { vertexOrigin } from "./protocols/gcp_adc.js";
 import { baseUrlSetting, originOf, parseOriginList, providerDefinition, providerIds, setOperatorProviders } from "./providers.js";
 import { readProvidersFile } from "./provider_file.js";
@@ -460,8 +460,11 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const model = provider ? options.model || operatorSetting("NEXUS_MODEL") || "" : options.model || (options.appliance ? applianceEndpointOverride?.model : undefined) || effectiveSetting("LOCAL_LLM_MODEL") || "local-model";
   // Stored gateway credentials are not baked in here: the client attaches them only to the gateway they belong to.
   const provisionalKey = options.appliance ? pendingApplianceEndpointKey(endpoint) : undefined;
-  const operatorKey = operatorSetting("LOCAL_LLM_API_KEY");
-  const projectApiKey = effectiveSetting("LOCAL_LLM_API_KEY");
+  const operatorKey = shellCredentialSetting("LOCAL_LLM_API_KEY");
+  const effectiveApiKey = effectiveSetting("LOCAL_LLM_API_KEY");
+  const configuredApiKey = operatorSetting("LOCAL_LLM_API_KEY");
+  // A config.env API key is stored via readApiKey()/storedCredentialFor(), not copied into HarnessConfig as plaintext.
+  const projectApiKey = effectiveApiKey === configuredApiKey ? projectSetting("LOCAL_LLM_API_KEY") : effectiveApiKey;
   const configuredCredentialOrigin = operatorSetting("LOCAL_LLM_CREDENTIAL_ORIGIN");
   const operatorOrigin = credentialOriginOf(configuredCredentialOrigin ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT);
   const invalidOperatorBinding = Boolean(operatorKey && configuredCredentialOrigin && !operatorOrigin);

@@ -30,6 +30,7 @@ import {
   type ProviderClassification,
 } from "./core/provider_recovery.js";
 import { redactSecrets } from "./ui.js";
+import { readApiKey } from "./keychain.js";
 import { classifyLocality, setLocalityAuthorityResolver } from "./core/egress.js";
 import { connectionFor, disclosureClass, promptCacheEnabled, operatorSettingKeyForAuth, type ResolvedConnection } from "./providers.js";
 import { ProviderStreamError, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
@@ -173,7 +174,7 @@ function storedCredentialHomes(): { gateway?: string; listed: Set<string>; envKe
   const listed = new Set(
     (authoritySetting("LOCAL_LLM_CREDENTIAL_ORIGINS") ?? "").split(",").map((o) => originOf(o)).filter((o): o is string => Boolean(o)),
   );
-  return { gateway, listed, envKey: authoritySetting("LOCAL_LLM_API_KEY"), envKeyOrigin };
+  return { gateway, listed, envKey: shellCredentialSetting("LOCAL_LLM_API_KEY"), envKeyOrigin };
 }
 
 /**
@@ -190,7 +191,7 @@ export function storedCredentialFor(endpoint: string): string | null {
   if (!target) return null;
   const homes = storedCredentialHomes();
   if (target === homes.gateway || homes.listed.has(target)) {
-    const token = readGatewayTokenFile() || readConfigEnv().LOCAL_LLM_API_KEY;
+    const token = readGatewayTokenFile() || readApiKey("LOCAL_LLM_API_KEY")?.value;
     if (token) return token;
   }
   const endpointCredential = localEndpointCredential(target);
@@ -202,7 +203,7 @@ export function storedCredentialFor(endpoint: string): string | null {
 /** True when `value` is one of the locally stored credentials (token file, config.env key, operator env key). */
 function isStoredCredential(value: string): boolean {
   const homes = storedCredentialHomes();
-  return [readGatewayTokenFile(), readConfigEnv().LOCAL_LLM_API_KEY, homes.envKey, ...localEndpointCredentials().map((credential) => credential.key)]
+  return [readGatewayTokenFile(), readApiKey("LOCAL_LLM_API_KEY")?.value, homes.envKey, ...localEndpointCredentials().map((credential) => credential.key)]
     .some((stored) => stored && stored === value);
 }
 
@@ -223,12 +224,12 @@ export function mayBindCredential(key: string | undefined, endpoint: string): bo
 }
 
 /**
- * $LOCAL_LLM_API_KEY and the origin it is bound to. The operator's key belongs to the operator's endpoint (or, when
- * the operator configured none, `operatorEndpoint`: the command-line endpoint or the built-in default). A key that a
- * project .env supplied belongs to the endpoint that configuration selects; it is that project's credential.
+ * An explicit shell `$LOCAL_LLM_API_KEY` and the origin it is bound to. The operator's shell key belongs to the
+ * operator's endpoint (or, when the operator configured none, `operatorEndpoint`: the command-line endpoint or the
+ * built-in default). A key in config.env is resolved separately through the keychain-backed stored-credential path.
  */
 export function environmentCredential(operatorEndpoint: string): { apiKey: string; origin: string | undefined } | undefined {
-  const apiKey = process.env.LOCAL_LLM_API_KEY?.trim();
+  const apiKey = shellCredentialSetting("LOCAL_LLM_API_KEY");
   if (!apiKey) return undefined;
   const operatorKey = authoritySetting("LOCAL_LLM_API_KEY");
   const configuredCredentialOrigin = authoritySetting("LOCAL_LLM_CREDENTIAL_ORIGIN") ?? readConfigEnv().LOCAL_LLM_CREDENTIAL_ORIGIN;
