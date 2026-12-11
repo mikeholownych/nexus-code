@@ -15,6 +15,7 @@ import { encodeMessage, parseMessage } from "../src/acp/jsonrpc.js";
 import { ACP_ADAPTER_SCHEMA_VERSION, ACP_ERROR, ACP_PERMISSION_OPTIONS, ACP_RECEIPT_GET_METHOD, ACP_VERIFY_METHOD } from "../src/acp/types.js";
 import { AGENT_EXAMPLES, CLIENT_EXAMPLES } from "./helpers/acp_examples.js";
 import { validate } from "./helpers/json_schema.js";
+import { BASE_FILES, DELIVERABLE, GOOD, commit, consumeResult, head, runCli, withRepos } from "./helpers/verify_fixture.js";
 
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCHEMA_TEXT = fs.readFileSync(acpAdapterSchemaFile(ACP_ADAPTER_SCHEMA_VERSION), "utf8");
@@ -89,6 +90,37 @@ test("the schema carries the contract's closed lists: stop reasons, tool kinds a
 
 test("the published verification schema includes the macOS Seatbelt engine", () => {
   assert.deepEqual(schema.$defs.VerifySandbox.properties.engine.enum.slice().sort(), ["bwrap", "docker", "none", "seatbelt"]);
+});
+
+test("ACP v4 verification receipts retain support for verify schema v3 and accept v4", async () => {
+  const receiptResult = schema.$defs.NexusVerificationReceipt.properties.result;
+  const verifyVersions = (receiptResult.anyOf as Array<{ $ref: string }>).map((branch) => branch.$ref.split("/").pop());
+  assert.ok(verifyVersions.includes("VerifyJsonResultV3"));
+  assert.ok(verifyVersions.includes("VerifyJsonResult"));
+  const v3 = schema.$defs.VerifyJsonResultV3;
+  assert.equal(v3.properties.schema_version.const, 3);
+  assert.deepEqual(v3.properties.sandbox.properties.engine.enum.slice().sort(), ["bwrap", "docker", "none"]);
+  assert.equal(schema.$defs.VerifyJsonResult.properties.schema_version.const, 4);
+
+  await withRepos([BASE_FILES], async (repo) => {
+    const base = head(repo);
+    const fixed = commit(repo, GOOD);
+    const run = await runCli(["-w", repo, "--base", base, "--head", fixed, ...DELIVERABLE, "-y", "--json"]);
+    const current = consumeResult(run);
+    const envelope = (result: unknown) => ({
+      base_pinned_at: new Date(0).toISOString(),
+      issued_at: new Date(0).toISOString(),
+      receipt_id: "verify:fixture",
+      receipt_sha256: "0".repeat(64),
+      result,
+      session_id: "fixture",
+      surface: "acp",
+      workspace: repo,
+    });
+    assert.deepEqual(validate(envelope(current), schema.$defs.NexusVerificationReceipt, schema), [], "current v4 receipt result validates");
+    const historical = { ...current, schema_version: 3, sandbox: { ...current.sandbox, engine: "bwrap" } };
+    assert.deepEqual(validate(envelope(historical), schema.$defs.NexusVerificationReceipt, schema), [], "previous ACP v4 receipt result validates");
+  });
 });
 
 test("every example message of the mapping tests validates against the schema, and survives the wire", () => {

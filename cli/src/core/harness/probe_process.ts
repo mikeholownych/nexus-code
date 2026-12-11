@@ -197,9 +197,9 @@ export function runProbeProcess(
     const finish = (result: { status: number | null; signal: NodeJS.Signals | null; error?: string }) => {
       if (settled) return;
       settled = true;
-      // A shell can exit on SIGTERM while leaving descendants alive. Sweep the owned tree
-      // before settling, even when the leader closed before the grace timer fired.
-      if (termination) signalProcessTree(child, "SIGKILL");
+      // A shell can exit normally or on SIGTERM while leaving descendants alive. The process
+      // group belongs to this probe, so sweep it before settling in every exit path.
+      signalProcessTree(child, "SIGKILL");
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       options.signal?.removeEventListener("abort", onAbort);

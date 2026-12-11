@@ -106,7 +106,7 @@ By default, `nexus verify` uses `--sandbox auto`: on Linux it uses Bubblewrap wh
 | Linked dependency directories (`node_modules`, `vendor`, `.venv`, `venv` of your checkout) | read-only | **writable** |
 | HOME | masked; toolchain directories read-only | readable and writable |
 | Network | none, unless `--sandbox-network` | the job's |
-| Other processes (`/proc`), processes that outlive the run | not visible; end with the run | visible; can survive |
+| Other processes (`/proc`), processes that outlive the run | `/proc` is confined to the sandbox. Bubblewrap and Seatbelt verifier launches are owned process groups and Nexus terminates remaining group members when the verifier exits. Docker controls process lifetime inside its container; do not infer host process cleanup from this row. | visible; can survive |
 | Environment | the verifier's allowlist | the same allowlist |
 
 `--sandbox none` is an explicit opt-out for trusted changes. The hostile scratch-index rewrite is still possible when an operator deliberately opts out; it is prevented by the default sandbox. The receipt records the effective sandbox in `sandbox.engine` (`bwrap`, `docker`, `seatbelt`, or `none`) and `sandboxed` on every run; `sandbox.requested` records whether the operator explicitly supplied `--sandbox`. A refusal is also a typed `sandboxEvents` entry with its engine, profile and reason, so an audit bundle that copies the receipt carries it; the event is evidence, never a verdict or approval. A sandbox changes no verdict rule; it only takes authority away from the code under test.

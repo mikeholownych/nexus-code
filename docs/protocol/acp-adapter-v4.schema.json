@@ -1673,7 +1673,7 @@
       ]
     },
     "NexusVerificationReceipt": {
-      "description": "Receipt of a workspace verification requested over ACP. Its result is the existing `nexus verify` v3 document.",
+      "description": "Receipt of a workspace verification requested over ACP, in the historical v3 or current v4 document format.",
       "type": "object",
       "properties": {
         "base_pinned_at": {
@@ -1689,7 +1689,14 @@
           "type": "string"
         },
         "result": {
-          "$ref": "#/$defs/VerifyJsonResult"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VerifyJsonResult"
+            },
+            {
+              "$ref": "#/$defs/VerifyJsonResultV3"
+            }
+          ]
         },
         "session_id": {
           "type": "string"
@@ -2440,6 +2447,177 @@
         "schema_version": {
           "description": "Version of this document's schema. Always the first member.",
           "const": 4
+        },
+        "startedAt": {
+          "type": "string"
+        },
+        "typecheck": {
+          "$ref": "#/$defs/VerifyTypecheck"
+        },
+        "verdict": {
+          "$ref": "#/$defs/VerifyVerdict"
+        },
+        "verification": {
+          "description": "The evidence the outcome was derived from.",
+          "$ref": "#/$defs/VerificationEvidence"
+        },
+        "verifier": {
+          "description": "Absent when no verifier applies.",
+          "$ref": "#/$defs/VerifyVerifierRecord"
+        }
+      },
+      "required": [
+        "approvedVerificationEdits",
+        "changedFileCount",
+        "changedFiles",
+        "deliverables",
+        "durationMs",
+        "environment",
+        "exitCode",
+        "guard",
+        "limits",
+        "linkedDependencyDirs",
+        "nexusVersion",
+        "outcome",
+        "review",
+        "runs",
+        "schema_version",
+        "startedAt",
+        "typecheck",
+        "verdict"
+      ]
+    },
+    "VerifyJsonResultV3": {
+      "description": "The historical v3 verification document remains readable after the current v4 document added Seatbelt.",
+      "type": "object",
+      "properties": {
+        "approvedVerificationEdits": {
+          "description": "The paths given with `--approve-verification-edit`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "base": {
+          "description": "Absent when the checkout was refused before anything was resolved.",
+          "$ref": "#/$defs/VerifyTreeRef"
+        },
+        "baseline": {
+          "$ref": "#/$defs/VerifyBaselineSummary"
+        },
+        "changedFileCount": {
+          "type": "number"
+        },
+        "changedFiles": {
+          "description": "Paths that differ between base and head (at most 200 are listed).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "deliverables": {
+          "description": "The operator-declared deliverable files.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "detail": {
+          "type": "string"
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "environment": {
+          "description": "Names (never values) of verdict-affecting environment variables that were set.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "exitCode": {
+          "description": "The process exit code.",
+          "type": "number"
+        },
+        "guard": {
+          "$ref": "#/$defs/VerifyGuard"
+        },
+        "head": {
+          "$ref": "#/$defs/VerifyTreeRef"
+        },
+        "limits": {
+          "$ref": "#/$defs/VerifyLimits"
+        },
+        "linkedDependencyDirs": {
+          "description": "Dependency directories of the caller's checkout that were linked into both scratch trees.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "nexusVersion": {
+          "type": "string"
+        },
+        "outcome": {
+          "enum": [
+            "NOT_ESTABLISHED",
+            "REGRESSION_FREE",
+            "UNVERIFIED",
+            "VERIFIED"
+          ]
+        },
+        "reason": {
+          "description": "Absent only when the verdict is VERIFIED.",
+          "$ref": "#/$defs/VerifyReason"
+        },
+        "review": {
+          "$ref": "#/$defs/VerifyReview"
+        },
+        "runs": {
+          "description": "Every verifier process that ran, in order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VerifyRunRecord"
+          }
+        },
+        "sandbox": {
+          "type": "object",
+          "properties": {
+            "engine": {
+              "enum": [
+                "bwrap",
+                "docker",
+                "none"
+              ]
+            },
+            "network": {
+              "description": "The confined processes could use the network (`--sandbox-network`). Always false when `engine` is `none`: an unconfined process has the caller's network, which this member does not describe.",
+              "type": "boolean"
+            },
+            "profile": {
+              "description": "SB-1 profile label when known (`:workspace`, `:read-only`, `:network`), `unconfined` for explicit opt-out, or `default` for legacy/unprofiled confinement.",
+              "type": "string"
+            },
+            "requested": {
+              "description": "The operator explicitly selected a sandbox; the effective engine and run records also show default confinement.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "engine",
+            "network",
+            "requested"
+          ]
+        },
+        "sandboxEvents": {
+          "description": "Sandbox refusals encountered in this run. Present only when one happened; a denial is evidence, never an approval.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SandboxDenialEvent"
+          }
+        },
+        "schema_version": {
+          "const": 3
         },
         "startedAt": {
           "type": "string"

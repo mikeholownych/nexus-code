@@ -87,18 +87,19 @@ describe("ACC-SAFE-05 & REQ-SEC-108: Sandbox execution with complex workspace pa
       assert.ok(sandboxed.argv, "Docker commands must be executed with argv, not shell parsing");
       assert.ok(sandboxed.argv.includes(`${ws}:${ws}`), "mount path must remain one literal argument");
 
-      const bridge = new RustCoreBridge(ws, "bash", undefined, false, false, "docker", false, {
-        command: fakeDockerDependencies,
-      });
-      try {
-        // CS-10: on Linux the worker itself is launched through Docker, and this stand-in `docker` only records its
-        // arguments and exits, so no worker answers. What is under test is the launch: the path reaches Docker as one
-        // literal argument and nothing in it runs as host shell syntax. Elsewhere the command is wrapped as before.
-        const res = await bridge.executeTool("run_command", { command: "true" });
-        if (process.platform === "linux") assert.equal(res.success, false, `a stand-in docker cannot serve the worker protocol: ${res.error ?? res.output}`);
-        else assert.equal(res.success, true, res.error);
-      } finally {
-        bridge.shutdown();
+      if (process.platform === "linux") {
+        const bridge = new RustCoreBridge(ws, "bash", undefined, false, false, "docker", false, { command: fakeDockerDependencies });
+        try {
+          // The stand-in Docker records literal argv and exits, so no worker answers; this tests launch argument integrity.
+          const res = await bridge.executeTool("run_command", { command: "true" });
+          assert.equal(res.success, false, `a stand-in docker cannot serve the worker protocol: ${res.error ?? res.output}`);
+        } finally {
+          bridge.shutdown();
+        }
+      } else {
+        const worker = wrapSandboxedWorker("/bin/sh", [], ws, { engines: ["docker"], network: false });
+        assert.equal(worker.sandboxed, false);
+        assert.match(worker.warning ?? "", /Linux/);
       }
 
       assert.equal(fs.existsSync(canary), false, "workspace path must not execute as host shell syntax");

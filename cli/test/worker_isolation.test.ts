@@ -443,21 +443,29 @@ describe("what happens when the box cannot be built", () => {
     assert.equal((b as any).channels.files.process, null, "nor a files worker");
   });
 
-  test("`--sandbox` (auto) without an enforcing engine refuses before starting a worker", async () => {
+  test("`--sandbox` (auto) without an enforcing engine refuses before starting a worker", { skip: !core ? "the Rust core is not built" : false }, async () => {
+    const coreFixture = path.join(root, "harness-core-no-engine-fixture");
+    fs.copyFileSync(core!, coreFixture);
+    fs.chmodSync(coreFixture, 0o700);
+    let availabilityChecks = 0;
     const unavailable = {
-      availability: () => false,
+      availability: () => { availabilityChecks++; return false; },
       command: {
         resolveTrustedSystemTool: () => undefined,
         dockerAvailable: () => false,
+        bwrapSandboxAvailable: () => false,
+        dockerSandboxAvailable: () => false,
+        seatbeltAvailable: () => false,
       },
     };
-    const b = new RustCoreBridge(workspace, "bash", core, false, false, true, false, unavailable);
+    const b = new RustCoreBridge(workspace, "bash", coreFixture, false, false, true, false, unavailable);
     bridges.push(b);
     const res = await b.executeTool("read_file", { path: "a.txt" });
     assert.equal(res.success, false, JSON.stringify(res).slice(0, 300));
     assert.match(String(res.error), /Worker isolation violation: .*--sandbox none/);
     assert.equal((b as any).channels.primary.process, null, "no worker starts outside a sandbox");
     assert.equal((b as any).channels.files.process, null, "no files worker starts outside a sandbox");
+    assert.ok(availabilityChecks > 0, "engine availability was checked before refusal");
   });
 
   test("`--sandbox docker` with no Docker fails closed: no worker is started outside a container", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {

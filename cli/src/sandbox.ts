@@ -874,12 +874,13 @@ function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): s
 }
 
 /** Exercise the actual mount boundary, not just the presence of a binary. */
-function probeBwrapSandbox(): boolean {
+export function probeBwrapSandbox(createProbeRoot: () => string = () => fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-"))): boolean {
   if (!trustedSystemTool("bwrap") || !isBwrapAvailable()) return false;
-  const root = fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-"));
-  const workspace = path.join(root, "workspace");
-  const outside = path.join(root, "outside.txt");
+  let root: string | undefined;
   try {
+    root = createProbeRoot();
+    const workspace = path.join(root, "workspace");
+    const outside = path.join(root, "outside.txt");
     fs.mkdirSync(workspace);
     fs.writeFileSync(outside, "protected");
     const probe = wrapSandboxedCommand(`printf escaped > ${JSON.stringify(outside)}; printf writable > probe.txt`, workspace, { mode: "bwrap" });
@@ -891,7 +892,7 @@ function probeBwrapSandbox(): boolean {
   } catch {
     return false;
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    if (root) fs.rmSync(root, { recursive: true, force: true });
   }
 }
 
@@ -1266,7 +1267,14 @@ export function wrapSandboxedCommand(
       const reason = "macOS Seatbelt requires /usr/bin/sandbox-exec; no command was run. Install or restore the platform sandbox, or explicitly pass --sandbox none to run unconfined.";
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
     }
-    const tempDirectory = options.readOnlyHost ? undefined : (dependencies.createSeatbeltTempDirectory ?? createSeatbeltTempDirectory)();
+    let tempDirectory: string | undefined;
+    try {
+      tempDirectory = options.readOnlyHost ? undefined : (dependencies.createSeatbeltTempDirectory ?? createSeatbeltTempDirectory)();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const reason = `macOS Seatbelt could not allocate its temporary policy directory: ${detail}; no command was run.`;
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
+    }
     let argv: string[];
     try {
       argv = buildSeatbeltCommand(cmd, absWorkspace, options, state, tempDirectory);

@@ -153,7 +153,7 @@ describe("doctor findings name the actual failure", () => {
       // buildConfig records a profile's network posture in module state; doctor reads it from there.
       setSandboxNetworkProfile(c.config.sandboxProfile === undefined ? undefined : c.config.sandboxProfile === ":network");
       // Both a configuration and the flags that produced it, as the CLI passes them.
-      const finding = find(await doctor({ config: cfg(c.config), flags: c.flag ? { sandbox: c.flag } : {} } as any), "sandbox.confinement")!;
+      const finding = find(await doctor({ config: cfg(c.config), flags: c.flag ? { sandbox: c.flag } : {}, sandboxAvailability: () => true } as any), "sandbox.confinement")!;
       const text = `${finding.explanation}\n${finding.evidence.join("\n")}`;
       assert.match(finding.explanation, new RegExp(`Effective sandbox profile: ${c.profile}`), c.name);
       if (c.profile === "unconfined") continue;

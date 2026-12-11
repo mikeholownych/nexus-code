@@ -17,7 +17,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
+import { hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
 import { readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
@@ -383,6 +383,34 @@ test("auto command selection falls back to Docker when Bubblewrap cannot confine
     assert.equal(wrapped.sandboxed, true, wrapped.warning);
     assert.equal(wrapped.engine, "docker");
     assert.equal(wrapped.argv?.[0], "/usr/bin/docker");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a Bubblewrap probe setup failure is treated as unavailable so auto can continue to Docker", () => {
+  assert.equal(probeBwrapSandbox(() => { throw new Error("no writable probe directory"); }), false);
+});
+
+test("Seatbelt temporary-directory allocation failures refuse commands and workers", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-temp-failure-"));
+  const dependencies = {
+    seatbeltAvailable: () => true,
+    createSeatbeltTempDirectory: () => { throw new Error("temp directory unavailable"); },
+  };
+  try {
+    const command = wrapSandboxedCommand("true", root, { mode: "seatbelt" }, dependencies);
+    assert.equal(command.sandboxed, false);
+    assert.match(command.warning ?? "", /could not allocate its temporary policy directory/);
+    assert.equal(command.denial?.category, "engine");
+
+    const worker = wrapSandboxedWorker(process.execPath, [], root, {
+      engines: ["seatbelt"],
+      network: false,
+      sandboxDependencies: dependencies,
+    });
+    assert.equal(worker.sandboxed, false);
+    assert.match(worker.warning ?? "", /could not allocate its temporary policy directory/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
