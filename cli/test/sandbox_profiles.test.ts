@@ -92,7 +92,7 @@ describe("grammar of --sandbox [engine]:profile", () => {
     const message = (() => { try { parseSandboxValue(`:${"a".repeat(4096)}`); return ""; } catch (error) { return (error as Error).message; } })();
     assert.match(message, /Valid values: auto, bwrap, docker, seatbelt, none, or /);
     assert.ok(message.length < 400, `message is ${message.length} chars`);
-    assert.match((() => { try { parseSandboxValue("docker:read-only"); return ""; } catch (error) { return (error as Error).message; } })(), /read-only confinement needs Bubblewrap/);
+    assert.match((() => { try { parseSandboxValue("docker:read-only"); return ""; } catch (error) { return (error as Error).message; } })(), /Docker does not provide Nexus read-only command confinement/);
   });
 });
 

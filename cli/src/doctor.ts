@@ -646,7 +646,7 @@ const sandboxCheck: Check = async (ctx) => {
     return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but ${posture.engine} is not available.`, [`source: ${posture.source}`], `Install or enable ${posture.engine}, or explicitly pass --sandbox none to run unconfined.`);
   }
   const m = sandboxHomeMounts();
-  // Read-only mode confines each command in Bubblewrap whether or not --sandbox names an engine; the native worker and
+  // Read-only mode confines each command with Bubblewrap on Linux or Seatbelt on macOS whether or not --sandbox names an engine; the native worker and
   // the HOME mounts below belong to --sandbox itself, so with no engine set they are not in force.
   const engineSet = Boolean(sandbox) && String(sandbox).trim().toLowerCase() !== "none";
   const workerInBox = engineSet && (posture.engine !== "docker" || process.platform === "linux");

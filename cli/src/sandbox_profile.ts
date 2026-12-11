@@ -42,7 +42,7 @@ export function parseSandboxValue(raw: string | true | undefined): { engine?: Sa
   const engine = match[1] as "auto" | "bwrap" | "docker" | "seatbelt" | undefined;
   const profile = match[2] as SandboxProfileName | undefined;
   if (engine === "docker" && profile === ":read-only") {
-    throw new SandboxProfileError("--sandbox docker:read-only is refused: read-only confinement needs Bubblewrap (use :read-only or bwrap:read-only).");
+    throw new SandboxProfileError("--sandbox docker:read-only is refused: Docker does not provide Nexus read-only command confinement (use :read-only, bwrap:read-only on Linux, or seatbelt:read-only on macOS).");
   }
   return { ...(engine ? { engine } : {}), ...(profile ? { profile } : {}) };
 }
