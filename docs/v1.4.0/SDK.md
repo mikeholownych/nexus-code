@@ -397,7 +397,7 @@ Scope and shape of F-16 and F-17 are Q9.
 
 ## 10. Acceptance criteria and release gates
 
-Gate G-2 (protocol conformance): schema parity test + wire-fixture suite green; **AC-2** passes against two real ACP clients (Zed and JetBrains AI Assistant) or the release marks ACP "experimental". G-2, G-3 and E-1…E-11 run on Linux; macOS runs are informational only and never block the release.
+Gate G-2 (protocol conformance): schema parity test + wire-fixture suite green; **AC-2** passes against two real ACP clients (Zed and JetBrains AI Assistant) or the release marks ACP "experimental". G-2, G-3 and E-1…E-11 run on Linux. The macOS arm64 CI job is also a blocking release check for the Rust test suite and CLI unit tier, as required by E-6 and §11.1.6; passing it does not by itself promote macOS to a supported platform (D-SDK-2).
 Gate G-3 (gate bypass): a hostile client/hook/plugin/schedule/policy cannot approve a denied action, raise a verdict, widen a policy tier, or remove verification-file protection — tested against the SDK.
 Gate G-6 (docs/examples): `docs/PROTOCOL.md`, SDK docs, hooks, plugins, policy, schedules, audit documented with runnable examples in CI. [FIX] `docs/PROTOCOL.md` still says "No Agent Client Protocol (ACP)… planned as AC-1"; updating it is part of SDK-3.
 New for v1.4.0: SDK example script runs a verified task through `NexusClient` in CI (F-1/F-2/F-3/F-5/F-7/F-8).

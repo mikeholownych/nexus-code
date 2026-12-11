@@ -88,7 +88,9 @@ impl Sidecar {
                 let message = if cut {
                     SidecarMsg::Malformed
                 } else {
-                    parse_event(&line).map_or(SidecarMsg::Malformed, |event| SidecarMsg::Event(Box::new(event)))
+                    parse_event(&line).map_or(SidecarMsg::Malformed, |event| {
+                        SidecarMsg::Event(Box::new(event))
+                    })
                 };
                 events.send(message).is_ok()
             });
@@ -539,13 +541,20 @@ echo '{"v":1,"type":"hello","protocol":1,"pid":7}'"#),
         };
         let (tx, rx) = mpsc::channel();
         let sidecar = Sidecar::spawn(&spec, tx).unwrap();
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(20)).unwrap(),
-            SidecarMsg::Event(event) if matches!(*event, Event::Hello { protocol: 1, .. })
-        ));
+        let hello = rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(
+            matches!(
+                &hello,
+                SidecarMsg::Event(event) if matches!(event.as_ref(), Event::Hello { protocol: 1, .. })
+            ),
+            "expected protocol hello, got {hello:?}; sidecar stderr: {:?}",
+            sidecar.stderr_tail()
+        );
         match rx.recv_timeout(Duration::from_secs(20)).unwrap() {
             SidecarMsg::Event(event) if matches!(*event, Event::SessionState { .. }) => {
-                let Event::SessionState { model, busy, .. } = *event else { unreachable!() };
+                let Event::SessionState { model, busy, .. } = *event else {
+                    unreachable!()
+                };
                 assert_eq!(model, "m");
                 assert!(!busy);
             }

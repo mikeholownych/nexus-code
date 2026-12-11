@@ -91,7 +91,7 @@ describe("ACC-TRUST-09: protected paths matching covers .env* and canonical, cas
       try {
         // Normal read works
         const normalRes = await bridge.executeTool("read_file", { path: "normal.txt" });
-        assert.equal(normalRes.success, true);
+        assert.equal(normalRes.success, true, `ordinary file read should work: ${JSON.stringify(normalRes)}`);
         assert.ok(normalRes.output.includes("hello world"));
 
         // read_file .env.local is refused
