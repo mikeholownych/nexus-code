@@ -362,10 +362,18 @@ pub fn render(
     let all = blocks(text);
     let last = all.len().saturating_sub(1);
     let mut out: Vec<Line<'static>> = Vec::new();
+    let mut previous_was_heading = false;
     for (index, block) in all.into_iter().enumerate() {
         let hide = streaming && index == last;
+        if matches!(&block, Block::Blank) {
+            if !previous_was_heading {
+                out.push(Line::default());
+            }
+            continue;
+        }
+        previous_was_heading = matches!(&block, Block::Heading(..));
         match block {
-            Block::Blank => out.push(Line::default()),
+            Block::Blank => {}
             Block::Heading(level, title) => {
                 let style = match level {
                     1 => Style::default()

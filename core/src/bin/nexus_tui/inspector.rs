@@ -97,7 +97,7 @@ impl InspectorState {
 
 pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state: &InspectorState) {
     let panel = Block::default()
-        .title(" Inspector ")
+        .title(" Inspector · Modified Files ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray));
     let inner = panel.inner(area);

@@ -501,13 +501,7 @@ fn render_live_inner(
     } else {
         Layout::horizontal([Constraint::Percentage(100), Constraint::Length(0)]).split(rows[1])
     };
-    // The drawer floats over the right edge instead of shrinking transcript wrapping. This preserves
-    // readable message blocks at the 120-column auto-show breakpoint.
-    let transcript_area = if inspector_visible {
-        rows[1]
-    } else {
-        content[0]
-    };
+    let transcript_area = content[0];
     let mut layout = LiveLayout {
         transcript_rows: usize::from(transcript_area.height),
         ..LiveLayout::default()
@@ -552,11 +546,14 @@ fn render_live_inner(
             // Keep structured diff headings intact in terminal captures and screen readers. A full-width
             // heading is a single semantic row; the drawer yields that row and resumes below it.
             for (row, entry_index) in layout.row_entries.iter().copied().enumerate() {
-                if matches!(state.transcript.get(entry_index), Some(Entry::Diff { .. })) {
+                if matches!(
+                    state.transcript.get(entry_index),
+                    Some(Entry::Diff { .. } | Entry::Tool { diff: Some(_), .. })
+                ) {
                     let y = transcript_area.y.saturating_add(row as u16);
                     if y < transcript_area.bottom() {
                         frame.render_widget(
-                            Paragraph::new(" "),
+                            Clear,
                             Rect {
                                 x: content[1].x,
                                 y,
@@ -4436,6 +4433,57 @@ mod tests {
         assert!(
             draw_with_presentation(&small_state, &mut small_presentation, 80, 24)
                 .contains("Inspector")
+        );
+    }
+
+    #[test]
+    fn wide_inspector_keeps_markdown_heading_and_structured_diff_row_readable() {
+        let mut state = ready();
+        let answer = "## Cache layer plan\n\nThe cache sits **between** the loader and the store, so reads stay fast while writes remain authoritative. It keeps the existing `Loader` interface.\n\n### Steps\n\n1. Add `src/cache.ts` with an LRU map.\n2. Route `load()` through it.\n3. Invalidate on write.\n\n- Reads: O(1)\n- Writes: unchanged\n  - nested detail\n\n```ts\nexport class Cache<K, V> {\n\tprivate map = new Map<K, V>();\n\tget(key: K): V | undefined {\n\t\treturn this.map.get(key); // a long trailing comment that runs well past the width of a narrow terminal window\n\t}\n}\n```\n\n| Option | Default | Note |\n|---|---|---|\n| size | 512 | entries |\n| ttl | 60 s | per entry |\n\nEmoji and marks: ✅ café naïve 字符 — done.";
+        state
+            .transcript
+            .push(Entry::User("Explain the plan".into()));
+        feed(
+            &mut state,
+            &[
+                &serde_json::json!({"v":1,"type":"assistant.delta","turn_id":"t1","text":answer})
+                    .to_string(),
+            ],
+        );
+        state.transcript.push(Entry::Tool {
+            call_id: "diff-row".into(),
+            tool: "edit_file".into(),
+            subject: "src/app.ts".into(),
+            status: ToolStatus::Succeeded,
+            summary: "updated".into(),
+            run: Box::default(),
+            diff: Some(Box::new(crate::diff_view::DiffCard {
+                evidence: String::new(),
+                path: "src/app.ts".into(),
+                kind: "modified".into(),
+                added: 4,
+                removed: 2,
+                preview: crate::diff_view::Patch::default(),
+                truncated: false,
+                total_lines: 6,
+                diff_lines: None,
+                hunks: None,
+                note: None,
+                full_path: None,
+            })),
+            evidence: String::new(),
+        });
+
+        let rendered = draw_with_presentation(&state, &mut LivePresentation::default(), 120, 36);
+        assert!(rendered.contains("Cache layer plan"), "{rendered}");
+        let diff_row = rendered
+            .lines()
+            .find(|line| line.contains("Edited src/app.ts"))
+            .expect("structured diff heading is visible");
+        let diff_row = diff_row.trim_matches('"');
+        assert!(
+            diff_row.chars().skip(86).all(char::is_whitespace),
+            "inspector overlapped diff heading: {diff_row:?}"
         );
     }
 
