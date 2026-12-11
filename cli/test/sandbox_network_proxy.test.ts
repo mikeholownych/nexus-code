@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import net from "node:net";
+import test from "node:test";
+import { parseConnectRequest, parseClientHelloSni, startSandboxEgressProxy } from "../src/sandbox_network_proxy.js";
+
+function clientHello(host?: string, options: { malformedSni?: boolean; ech?: boolean } = {}): Buffer {
+  const extensions: Buffer[] = [];
+  if (host !== undefined) {
+    const name = Buffer.from(host);
+    const entry = options.malformedSni ? Buffer.from([0, 0, 0, 8, 0, 0, 0, 1, ...name]) : Buffer.concat([Buffer.from([0, (name.length >> 8) & 255, name.length & 255]), name]);
+    const list = Buffer.concat([Buffer.from([entry.length >> 8, entry.length & 255]), entry]);
+    extensions.push(Buffer.concat([Buffer.from([0, 0, list.length >> 8, list.length & 255]), list]));
+  }
+  if (options.ech) extensions.push(Buffer.from([0xfe, 0x0d, 0, 0]));
+  const ext = Buffer.concat(extensions);
+  const body = Buffer.concat([Buffer.from([3, 3]), Buffer.alloc(32), Buffer.from([0]), Buffer.from([0, 2, 0x13, 1]), Buffer.from([1, 0]), Buffer.from([ext.length >> 8, ext.length & 255]), ext]);
+  const handshake = Buffer.concat([Buffer.from([1, body.length >> 16, (body.length >> 8) & 255, body.length & 255]), body]);
+  return Buffer.concat([Buffer.from([0x16, 3, 1, handshake.length >> 8, handshake.length & 255]), handshake]);
+}
+
+test("CONNECT parser rejects duplicate, mismatched, body-bearing, and non-443 requests", () => {
+  assert.deepEqual(parseConnectRequest(Buffer.from("CONNECT registry.example:443 HTTP/1.1\r\nHost: registry.example:443\r\n\r\n")), { host: "registry.example", port: 443 });
+  for (const request of [
+    "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
+    "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
+    "CONNECT registry.example:443 HTTP/1.1\r\nHost: registry.example:443\r\nHost: registry.example:443\r\n\r\n",
+    "CONNECT registry.example:443 HTTP/1.1\r\nHost: other.example:443\r\n\r\n",
+    "CONNECT registry.example:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    "CONNECT registry.example:8443 HTTP/1.1\r\nHost: registry.example:8443\r\n\r\n",
+    "CONNECT user@registry.example:443 HTTP/1.1\r\nHost: user@registry.example:443\r\n\r\n",
+  ]) assert.throws(() => parseConnectRequest(Buffer.from(request)));
+});
+
+test("ClientHello parser accepts one DNS SNI and rejects absent, malformed, and ECH SNI", () => {
+  assert.equal(parseClientHelloSni(clientHello("registry.example")), "registry.example");
+  assert.throws(() => parseClientHelloSni(clientHello()));
+  assert.throws(() => parseClientHelloSni(clientHello("registry.example", { malformedSni: true })));
+  assert.throws(() => parseClientHelloSni(clientHello("registry.example", { ech: true })));
+  const badLength = clientHello("registry.example");
+  badLength[7] = 0xff;
+  assert.throws(() => parseClientHelloSni(badLength));
+});
+
+test("proxy fails closed without host policy or resolver", async () => {
+  assert.throws(() => startSandboxEgressProxy({ resolve: async () => ["93.184.216.34"] }));
+  assert.throws(() => startSandboxEgressProxy({ allowHost: () => true }));
+});
+
+test("proxy validates CONNECT policy and pins only safe DNS answers before SNI", async (t) => {
+  const upstream = net.createServer((socket) => socket.on("data", (data) => socket.write(data)));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const upstreamPort = (upstream.address() as net.AddressInfo).port;
+  let resolved = 0;
+  let dialedAddress = "";
+  const proxy = startSandboxEgressProxy({
+    allowHost: (host) => host === "allowed.example",
+    resolve: async () => { resolved++; return ["93.184.216.34"]; },
+    connect: async (address) => { dialedAddress = address; return net.connect(upstreamPort, "127.0.0.1"); },
+  });
+  t.after(async () => { await proxy.close(); await new Promise<void>((resolve) => upstream.close(() => resolve())); });
+  await proxy.listen();
+  const addr = proxy.address();
+  assert.ok(addr);
+
+  const denied = net.connect(addr.port, addr.host);
+  await once(denied, "connect");
+  denied.write("CONNECT denied.example:443 HTTP/1.1\r\nHost: denied.example:443\r\n\r\n");
+  const deniedData = await once(denied, "data");
+  assert.match(String(deniedData[0]), /^HTTP\/1\.1 403/);
+  denied.destroy();
+  assert.equal(resolved, 0);
+
+  const client = net.connect(addr.port, addr.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  const response = await once(client, "data");
+  assert.match(String(response[0]), /^HTTP\/1\.1 200/);
+  const postTunnelData: Buffer[] = [];
+  client.on("data", (data) => postTunnelData.push(data));
+  client.write(clientHello("other.example"));
+  await once(client, "close");
+  assert.equal(resolved, 1);
+  assert.equal(dialedAddress, "");
+  assert.deepEqual(postTunnelData, []);
+});
+
+test("proxy connects to the checked numeric DNS answer after matching SNI", async (t) => {
+  const upstream = net.createServer((socket) => socket.on("data", (data) => socket.write(data)));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  let dialed: [string, number, number] | undefined;
+  const proxy = startSandboxEgressProxy({
+    allowHost: () => true,
+    resolve: async () => ["93.184.216.34"],
+    connect: async (address, port, family) => { dialed = [address, port, family]; return net.connect((upstream.address() as net.AddressInfo).port, "127.0.0.1"); },
+  });
+  t.after(async () => { await proxy.close(); await new Promise<void>((resolve) => upstream.close(() => resolve())); });
+  await proxy.listen();
+  const addr = proxy.address()!;
+  const client = net.connect(addr.port, addr.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  await once(client, "data");
+  client.write(clientHello("allowed.example"));
+  await once(client, "data");
+  client.destroy();
+  assert.deepEqual(dialed, ["93.184.216.34", 443, 4]);
+});
+
+test("proxy cancels a client that disconnects before ClientHello without dialing", async (t) => {
+  let dialed = false;
+  const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => ["93.184.216.34"], connect: async () => { dialed = true; throw new Error("unexpected dial"); } });
+  t.after(() => proxy.close());
+  await proxy.listen();
+  const addr = proxy.address()!;
+  const client = net.connect(addr.port, addr.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  await once(client, "data");
+  client.destroy();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(dialed, false);
+});
+
+test("proxy times out an incomplete CONNECT header", async (t) => {
+  const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => ["93.184.216.34"], timeoutMs: 50 });
+  t.after(() => proxy.close());
+  await proxy.listen();
+  const addr = proxy.address()!;
+  const client = net.connect(addr.port, addr.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost:");
+  await once(client, "close");
+});
+
+test("proxy refuses private and special DNS answers before opening tunnel", async (t) => {
+  for (const answers of [["93.184.216.34", "127.0.0.1"], ["::ffff:7f00:1"], ["::7f00:1"], ["fe80::1"], ["fc00::1"], ["100::1"], ["100:0:0:1::1"], ["3fff::1"], ["5f00::1"], ["192.88.99.2"], ["4000::1"], ["3ffe::1"], ["2d00::1"], ["2e00::1"], ["3000::1"]]) {
+    const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => answers });
+    t.after(() => proxy.close());
+    await proxy.listen();
+    const addr = proxy.address()!;
+    const client = net.connect(addr.port, addr.host);
+    await once(client, "connect");
+    client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+    const response = await once(client, "data");
+    assert.match(String(response[0]), /^HTTP\/1\.1 502/);
+    client.destroy();
+  }
+});
+
+test("proxy accepts an IPv6 global-unicast DNS answer", async (t) => {
+  const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => ["2606:4700:4700::1111"], connect: async () => { throw new Error("must wait for and validate SNI before dialing"); } });
+  t.after(() => proxy.close());
+  await proxy.listen();
+  const addr = proxy.address()!;
+  const client = net.connect(addr.port, addr.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  const response = await once(client, "data");
+  assert.match(String(response[0]), /^HTTP\/1\.1 200/);
+  client.destroy();
+});
