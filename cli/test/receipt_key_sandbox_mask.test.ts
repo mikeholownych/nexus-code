@@ -48,6 +48,8 @@ test("receipt-key masks follow a workspace symlink to HOME for Docker and read-o
   const alias = path.join(root, "workspace-alias");
   fs.mkdirSync(home);
   fs.mkdirSync(state);
+  fs.mkdirSync(path.join(home, ".config", "nexus"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".config", "nexus", "receipt.key"), `${"ab".repeat(32)}\n`, { mode: 0o600 });
   fs.symlinkSync(home, alias, "dir");
   const previousHome = process.env.HOME;
   const previousState = process.env.NEXUS_STATE_DIR;

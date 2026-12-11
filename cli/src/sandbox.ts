@@ -1375,8 +1375,10 @@ export function wrapSandboxedCommand(
       // pathname cannot redirect Bubblewrap to a different directory.
       bwrapArgs.push("--ro-bind", "/proc/self/fd/3", absWorkspace);
       const workspaceOverlays = sandboxWorkspaceOverlays(absWorkspace);
-      for (const dir of workspaceOverlays.dirs) bwrapArgs.push("--tmpfs", dir);
-      for (const file of workspaceOverlays.files) bwrapArgs.push("--ro-bind", "/dev/null", file);
+      // A read-only workspace cannot plant missing credentials. Overlay only existing
+      // mount points, since bwrap cannot create a target inside the read-only bind.
+      for (const dir of workspaceOverlays.dirs) if (fs.existsSync(dir)) bwrapArgs.push("--tmpfs", dir);
+      for (const file of workspaceOverlays.files) if (fs.existsSync(file)) bwrapArgs.push("--ro-bind", "/dev/null", file);
       // This synthetic root holds only /tmp (a fresh tmpfs), $HOME (masked) and the workspace, so a hidden directory
       // elsewhere is absent already. Mask it where it could be visible: under $HOME, or inside the workspace.
       for (const dir of directoriesToHide(state.root, options.hideDirectories)) {

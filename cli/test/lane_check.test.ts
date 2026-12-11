@@ -33,6 +33,7 @@ test("every tracked file is in a lane or maintainer-owned, and every glob matche
 });
 
 test("first match wins: maintainer-owned paths beat any lane", () => {
+  assert.equal(laneOf("LICENSE-APACHE", compiled).id, "maintainer-owned");
   assert.equal(laneOf("cli/test/fixtures/ceri/case.json", compiled).id, "maintainer-owned");
   assert.equal(laneOf("cli/test/example.test.ts", compiled).id, "tests");
   assert.equal(laneOf("docs/v1.4.0/SDK.md", compiled).id, "maintainer-owned");
