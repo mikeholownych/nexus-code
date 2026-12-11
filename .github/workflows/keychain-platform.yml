@@ -44,7 +44,7 @@ jobs:
           export XDG_RUNTIME_DIR
           chmod 700 "$XDG_RUNTIME_DIR"
           cleanup() {
-            python3 -c 'import shutil,sys; [shutil.rmtree(p, ignore_errors=True) for p in sys.argv[1:]]' "$RUN_HOME" "$XDG_RUNTIME_DIR"
+            rm -rf -- "$RUN_HOME" "$XDG_RUNTIME_DIR"
           }
           trap cleanup EXIT
           dbus-run-session -- bash -euo pipefail -c '
@@ -61,9 +61,11 @@ jobs:
           RUN_HOME="$(mktemp -d)"
           chmod 700 "$RUN_HOME"
           export NEXUS_KEYCHAIN_PLATFORM_HOME="$RUN_HOME"
+          # The native HOME is passed only to `security` so it can reach the disposable hosted runner's login keychain.
+          # Nexus config stays under RUN_HOME; test credentials use a random service and are deleted in the test's finally block.
           export NEXUS_KEYCHAIN_PLATFORM_NATIVE_HOME="$HOME"
           cleanup() {
-            python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$RUN_HOME"
+            rm -rf -- "$RUN_HOME"
           }
           trap cleanup EXIT
           export NEXUS_KEYCHAIN_CAPTURE_NATIVE_DIAGNOSTICS=1

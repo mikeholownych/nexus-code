@@ -11,6 +11,7 @@ import {
   deleteKeychainSecret,
   detectKeychainBackend,
   getKeychainSecret,
+  KEYCHAIN_COMMAND_TIMEOUT_MS,
   keychainAccountFor,
   readApiKey,
   setKeychainSecret,
@@ -31,6 +32,8 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     : fs.mkdtempSync(path.join(os.tmpdir(), "nexus-keychain-platform-"));
   const ownsHome = configuredHome === undefined;
   const nativeKeychainHome = process.env.NEXUS_KEYCHAIN_PLATFORM_NATIVE_HOME;
+  // This native integration is the narrow exception to test HOME isolation: Nexus config uses
+  // the throwaway `home`; only the OS `security` process needs the disposable runner keychain home.
   const env = { ...process.env, HOME: nativeKeychainHome ?? home };
   delete env.NEXUS_DISABLE_KEYCHAIN;
   const service = `nexus-platform-test-${process.pid}-${randomBytes(6).toString("hex")}`;
@@ -62,7 +65,7 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
       input: input.stdin,
       env: input.env,
       encoding: "utf8",
-      timeout: 30000,
+      timeout: KEYCHAIN_COMMAND_TIMEOUT_MS,
       stdio: ["pipe", "pipe", "pipe"],
     });
     const errorCode = result.error && typeof result.error === "object" && "code" in result.error
