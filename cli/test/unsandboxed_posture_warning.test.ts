@@ -17,9 +17,10 @@ function runTransition(transition: "sandbox-none" | "read-write") {
       : new RustCoreBridge(process.cwd(), "bash", undefined, true, true, false, false);
     if (process.env.TRANSITION === "sandbox-none") bridge.setSandbox("none");
     else bridge.setReadOnly(false);
+    const transitionWarnings = [...warnings];
     // A later eligible worker shares the once-per-process warning guard.
     new RustCoreBridge(process.cwd(), "bash", undefined, false, false, "none", false);
-    process.stdout.write(JSON.stringify(warnings));
+    process.stdout.write(JSON.stringify({ transitionWarnings, warnings }));
   `;
   try {
     const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
@@ -29,7 +30,9 @@ function runTransition(transition: "sandbox-none" | "read-write") {
       env: { ...process.env, HOME: home, TRANSITION: transition },
     });
     assert.equal(result.status, 0, result.stderr);
-    const warnings = JSON.parse(result.stdout) as string[];
+    const { transitionWarnings, warnings } = JSON.parse(result.stdout) as { transitionWarnings: string[]; warnings: string[] };
+    assert.equal(transitionWarnings.length, 1, "the posture transition itself emits the warning");
+    assert.match(transitionWarnings[0]!, /command execution is not sandboxed/);
     assert.equal(warnings.length, 1);
     assert.match(warnings[0]!, /command execution is not sandboxed/);
   } finally {

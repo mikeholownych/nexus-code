@@ -527,6 +527,16 @@ fn read_bounded(file: &File, cap: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+fn bounded_line_count(file: &File, opened_size: u64) -> Result<Option<usize>, String> {
+    if opened_size > MAX_READ_BYTES as u64 {
+        return Ok(None);
+    }
+    let bytes = read_bounded(file, MAX_READ_BYTES)?;
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let has_trailing = bytes.last().map(|&b| b != b'\n').unwrap_or(false);
+    Ok(Some(if has_trailing { newlines + 1 } else { newlines }))
+}
+
 /// Helper to verify a file is not binary
 #[allow(dead_code)]
 fn is_binary_file(path: &Path) -> io::Result<bool> {
@@ -1606,12 +1616,8 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
                 // Count lines only within the read tool's limit. Use the opened descriptor's size, not the path
                 // metadata read earlier: the file may have grown or been replaced since.
                 let opened_size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-                if !is_bin && opened_size <= MAX_READ_BYTES as u64 {
-                    if let Ok(bytes) = read_bounded(&file, MAX_READ_BYTES) {
-                        let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
-                        let has_trailing = bytes.last().map(|&b| b != b'\n').unwrap_or(false);
-                        line_count = Some(if has_trailing { newlines + 1 } else { newlines });
-                    }
+                if !is_bin {
+                    line_count = bounded_line_count(&file, opened_size)?;
                 }
             }
         }
@@ -2137,6 +2143,28 @@ mod tests {
             read_bounded(&opened_before_growth, 4)
                 .unwrap_err()
                 .contains("4 byte read limit")
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn bounded_line_count_propagates_growth_after_the_size_gate() {
+        let path =
+            std::env::temp_dir().join(format!("nexus-line-count-growth-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"small\n").unwrap();
+        let opened = File::open(&path).unwrap();
+        let opened_size = opened.metadata().unwrap().len();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&vec![b'x'; MAX_READ_BYTES])
+            .unwrap();
+        assert!(
+            bounded_line_count(&opened, opened_size)
+                .unwrap_err()
+                .contains("read limit")
         );
         let _ = fs::remove_file(path);
     }

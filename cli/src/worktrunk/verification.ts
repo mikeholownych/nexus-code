@@ -272,7 +272,13 @@ export function recordVerification(workspace: string, verifier: string, expected
     if (!state) return false;
     if (expected && (expected.head !== state.head || expected.tree !== state.tree)) return false;
     const branch = entry.branch;
-    const key = ensureReceiptKey(home);
+    let key: Buffer;
+    try {
+      key = ensureReceiptKey(home);
+    } catch {
+      console.error("nexus: verification receipt was not recorded because receipt.key is invalid or unavailable; check ~/.config/nexus/receipt.key and retry verification.");
+      return false;
+    }
     const body = {
       branch,
       head: state.head,
@@ -323,7 +329,7 @@ export function hasVerification(registry: Registry, branch: string, state: Worki
   try {
     key = readReceiptKey(home);
   } catch {
-    return false;
+    throw new Error("receipt.key is invalid or unavailable; check ~/.config/nexus/receipt.key before merging");
   }
   if (!key) return false;
   return (registry.verifications ?? []).some((item) => item.branch === branch && item.head === state.head && item.tree === state.tree && macMatches(key, item));

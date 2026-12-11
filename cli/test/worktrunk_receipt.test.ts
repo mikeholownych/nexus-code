@@ -106,7 +106,8 @@ test("failed receipt-key writes never publish an empty final key", { skip: proce
   const key = path.join(root, ".config", "nexus", "receipt.key");
   try {
     const available = spawnSync("prlimit", ["--version"], { encoding: "utf8" });
-    if (available.error?.code === "ENOENT") return;
+    assert.equal(available.error?.code, undefined, "prlimit is required to run this fault-injection test");
+    assert.equal(available.status, 0, available.stderr);
     const script = `import { ensureReceiptKey } from './src/worktrunk/verification.ts'; try { ensureReceiptKey(process.env.HOME); process.exit(2); } catch { process.exit(0); }`;
     const result = spawnSync("prlimit", ["--fsize=0", "--", process.execPath, "--import", "tsx", "--input-type=module", "-e", script], {
       cwd: process.cwd(),
@@ -139,8 +140,18 @@ test("hostile receipt keys fail closed for recording and merge", { skip: process
         fs.writeFileSync(key, Buffer.alloc(1024 * 1024, 0x61), { mode: 0o600 });
       }
       const before = git(f.repo, "rev-parse", "HEAD");
-      assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, `${kind}: recording is refused`);
-      assert.equal(f.wt(f.dir, ["merge"]).success, false, `${kind}: merge is refused`);
+      const diagnostics: string[] = [];
+      const originalError = console.error;
+      console.error = (...args: unknown[]) => diagnostics.push(args.join(" "));
+      try {
+        assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, `${kind}: recording is refused`);
+      } finally {
+        console.error = originalError;
+      }
+      assert.match(diagnostics.join(" "), /receipt\.key is invalid or unavailable/);
+      const merge = f.wt(f.dir, ["merge"]);
+      assert.equal(merge.success, false, `${kind}: merge is refused`);
+      assert.match(merge.output, /receipt\.key is invalid or unavailable/);
       assert.equal(git(f.repo, "rev-parse", "HEAD"), before, `${kind}: target remains unchanged`);
     } finally { f.cleanup(); }
   }

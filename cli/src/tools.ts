@@ -879,7 +879,7 @@ let unsandboxedCommandWarningEmitted = false;
 function warnIfCommandsAreUnsandboxed(sandbox: boolean | string, readOnly: boolean, requireSandbox: boolean): void {
   if (unsandboxedCommandWarningEmitted || readOnly || requireSandbox || (sandbox && sandbox !== "none")) return;
   unsandboxedCommandWarningEmitted = true;
-  console.error("nexus: command execution is not sandboxed (the default). Pass --sandbox auto, bwrap, or docker to confine it.");
+  console.error("nexus: command execution is not sandboxed. Pass --sandbox auto, bwrap, or docker to confine it.");
 }
 
 export class RustCoreBridge {
