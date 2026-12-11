@@ -66,6 +66,13 @@ test("high entropy classification preserves a reference after tokenization remov
   assert.deepEqual(boundary.classifyText(`receipt ${reference}`, []), []);
 });
 
+test("high entropy classification does not exempt malformed reference-like tokens", () => {
+  const boundary = new InformationFlowBoundary();
+  const malformed = "NEXUS_SEC_REF_421c0a7b6d0ee1c34e3d78f1685b6d95_suffix";
+
+  assert.ok(boundary.classifyText(malformed, []).some((item) => item.patternName === "HIGH_ENTROPY_STRING"));
+});
+
 test("rehydrated local tool arguments execute under fullAccess while flight and audit evidence stay redacted", async () => {
   const boundary = new InformationFlowBoundary();
   const credential = `ghp_${"r".repeat(36)}`;
