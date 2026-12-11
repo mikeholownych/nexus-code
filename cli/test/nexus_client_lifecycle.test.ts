@@ -504,61 +504,66 @@ test("NexusClient forwards the complete Q4 process option set to spawnSidecar", 
 });
 
 test("Q4 process options reach the real sidecar child process", { timeout: 30_000 }, async () => {
-  const repo = makeRepo({});
-  const home = makeHome();
-  const sidecarScript = path.join(repo, "option-capture-sidecar.mjs");
-  const nodeWrapper = path.join(repo, "node-wrapper");
-  const capture = path.join(repo, "captured-options.json");
-  const wrapperInvoked = path.join(repo, "node-wrapper-invoked");
-  fs.writeFileSync(sidecarScript, [
-    'import fs from "node:fs";',
-    'fs.writeFileSync(process.env.NEXUS_TEST_CAPTURE, JSON.stringify({ script: process.argv[1], args: process.argv.slice(2), setting: process.env.NEXUS_CHILD_SETTING, path: process.env.PATH }));',
-    'const send = (event) => process.stdout.write(`${JSON.stringify({ v: 1, ...event })}\\n`);',
-    'send({ type: "hello", protocol: 1, pid: process.pid, commands: [] });',
-    'let pending = "";',
-    'for await (const chunk of process.stdin) {',
-    '  pending += chunk;',
-    '  for (;;) {',
-    '    const end = pending.indexOf("\\n");',
-    '    if (end < 0) break;',
-    '    const line = pending.slice(0, end); pending = pending.slice(end + 1);',
-    '    const request = JSON.parse(line);',
-    '    if (request.type === "initialize") send({ type: "initialized", id: request.id, protocol: 1, capabilities: [], experimental: [] });',
-    '    if (request.type === "shutdown") process.exit(0);',
-    '  }',
-    '}',
-  ].join("\n"));
-  fs.writeFileSync(nodeWrapper, [
-    "#!/bin/sh",
-    'printf invoked > "$NEXUS_TEST_WRAPPER_MARKER"',
-    'exec "$NEXUS_TEST_REAL_NODE" "$@"',
-    "",
-  ].join("\n"), { mode: 0o700 });
-  const options = {
-    workspace: repo,
-    endpoint: "https://inference.example/v1",
-    model: "model-x",
-    mode: "read-only" as const,
-    sandbox: "none" as const,
-    authoritativeVerifier: "/tools/verify with spaces",
-    deliverableFiles: ["out file.txt"],
-    extraArgs: ["--allow-operator-option", "value with spaces"],
-    node: nodeWrapper,
-    sidecarScript,
-    env: {
-      HOME: home,
-      XDG_CONFIG_HOME: path.join(home, ".config"),
-      NEXUS_TEST_CAPTURE: capture,
-      NEXUS_TEST_WRAPPER_MARKER: wrapperInvoked,
-      NEXUS_TEST_REAL_NODE: process.execPath,
-      NEXUS_CHILD_SETTING: "explicit-child-value",
-    },
-  };
-  const client = new NexusClient(options);
+  let repo: string | undefined;
+  let home: string | undefined;
+  let client: NexusClient | undefined;
+  const priorParentOnlyValue = process.env.NEXUS_Q4_PARENT_ONLY;
   try {
+    repo = makeRepo({});
+    home = makeHome();
+    const sidecarScript = path.join(repo, "option-capture-sidecar.mjs");
+    const nodeWrapper = path.join(repo, "node-wrapper");
+    const capture = path.join(repo, "captured-options.json");
+    const wrapperInvoked = path.join(repo, "node-wrapper-invoked");
+    fs.writeFileSync(sidecarScript, [
+      'import fs from "node:fs";',
+      'fs.writeFileSync(process.env.NEXUS_TEST_CAPTURE, JSON.stringify({ script: process.argv[1], args: process.argv.slice(2), setting: process.env.NEXUS_CHILD_SETTING, path: process.env.PATH, parentOnly: process.env.NEXUS_Q4_PARENT_ONLY }));',
+      'const send = (event) => process.stdout.write(`${JSON.stringify({ v: 1, ...event })}\\n`);',
+      'send({ type: "hello", protocol: 1, pid: process.pid, commands: [] });',
+      'let pending = "";',
+      'for await (const chunk of process.stdin) {',
+      '  pending += chunk;',
+      '  for (;;) {',
+      '    const end = pending.indexOf("\\n");',
+      '    if (end < 0) break;',
+      '    const line = pending.slice(0, end); pending = pending.slice(end + 1);',
+      '    const request = JSON.parse(line);',
+      '    if (request.type === "initialize") send({ type: "initialized", id: request.id, protocol: 1, capabilities: [], experimental: [] });',
+      '    if (request.type === "shutdown") process.exit(0);',
+      '  }',
+      '}',
+    ].join("\n"));
+    fs.writeFileSync(nodeWrapper, [
+      "#!/bin/sh",
+      'printf invoked > "$NEXUS_TEST_WRAPPER_MARKER"',
+      'exec "$NEXUS_TEST_REAL_NODE" "$@"',
+      "",
+    ].join("\n"), { mode: 0o700 });
+    process.env.NEXUS_Q4_PARENT_ONLY = "must-not-reach-child";
+    const options = {
+      workspace: repo,
+      endpoint: "https://inference.example/v1",
+      model: "model-x",
+      mode: "read-only" as const,
+      sandbox: "none" as const,
+      authoritativeVerifier: "/tools/verify with spaces",
+      deliverableFiles: ["out file.txt"],
+      extraArgs: ["--allow-operator-option", "value with spaces"],
+      node: nodeWrapper,
+      sidecarScript,
+      env: {
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_TEST_CAPTURE: capture,
+        NEXUS_TEST_WRAPPER_MARKER: wrapperInvoked,
+        NEXUS_TEST_REAL_NODE: process.execPath,
+        NEXUS_CHILD_SETTING: "explicit-child-value",
+      },
+    };
+    client = new NexusClient(options);
     await client.connect();
     assert.equal(fs.existsSync(wrapperInvoked), true, "the configured Node executable must launch the sidecar");
-    const child = JSON.parse(fs.readFileSync(capture, "utf8")) as { script: string; args: string[]; setting: string; path?: string };
+    const child = JSON.parse(fs.readFileSync(capture, "utf8")) as { script: string; args: string[]; setting: string; path?: string; parentOnly?: string };
     assert.equal(child.script, sidecarScript, "the configured sidecar script must be launched");
     assert.deepEqual(child.args, [
       "-w", repo,
@@ -572,12 +577,15 @@ test("Q4 process options reach the real sidecar child process", { timeout: 30_00
     ]);
     assert.equal(child.setting, options.env.NEXUS_CHILD_SETTING);
     assert.equal(child.path, undefined, "the explicit child environment replaces inherited host variables");
+    assert.equal(child.parentOnly, undefined, "a parent-only sentinel must not leak into the child");
   } finally {
     try {
-      await client.close();
+      await client?.close();
     } finally {
-      fs.rmSync(repo, { recursive: true, force: true });
-      fs.rmSync(home, { recursive: true, force: true });
+      if (priorParentOnlyValue === undefined) delete process.env.NEXUS_Q4_PARENT_ONLY;
+      else process.env.NEXUS_Q4_PARENT_ONLY = priorParentOnlyValue;
+      if (repo) fs.rmSync(repo, { recursive: true, force: true });
+      if (home) fs.rmSync(home, { recursive: true, force: true });
     }
   }
 });
