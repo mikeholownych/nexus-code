@@ -183,11 +183,17 @@ fn tool_cards(state: &LiveState) -> Vec<ToolCallCard> {
                 status,
                 summary,
                 run,
+                diff,
                 ..
             } = entry
             else {
                 return None;
             };
+            // Structured edits already render as complete diff cards, and failures use the legacy row's visible
+            // failure marker. Keep both out of the generic collapsible card so their outcome remains inspectable.
+            if diff.is_some() || matches!(*status, ToolStatus::Failed) {
+                return None;
+            }
             let result = match status {
                 ToolStatus::Running => "running",
                 ToolStatus::Succeeded => "success",
@@ -4392,6 +4398,33 @@ mod tests {
         assert!(
             draw_with_presentation(&small_state, &mut small_presentation, 80, 24)
                 .contains("Inspector")
+        );
+    }
+
+    #[test]
+    fn structured_edit_diffs_and_failed_tools_keep_their_inline_transcript_rendering() {
+        let mut state = ready();
+        feed(
+            &mut state,
+            &[
+                BUSY,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"edit-ok","tool":"edit_file","subject":"notes.txt","evidence":"e1"}"#,
+                r#"{"v":1,"type":"file.diff","turn_id":"t1","call_id":"edit-ok","evidence":"e1","path":"notes.txt","kind":"modified","added":1,"removed":1,"preview":"--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-line2\n+linetwo","truncated":false,"total_lines":4}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"edit-ok","tool":"edit_file","success":true,"summary":"updated","lines":1,"evidence":"e1"}"#,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"edit-failed","tool":"edit_file","subject":"notes.txt","evidence":"e2"}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"edit-failed","tool":"edit_file","success":false,"summary":"target text not found","lines":1,"evidence":"e2"}"#,
+            ],
+        );
+        let mut presentation = LivePresentation::default();
+        let rendered = draw_with_presentation(&state, &mut presentation, 120, 40);
+        assert_shows(
+            &rendered,
+            &[
+                "Edited notes.txt",
+                "− line2",
+                "+ linetwo",
+                "× Edit notes.txt",
+            ],
         );
     }
 
