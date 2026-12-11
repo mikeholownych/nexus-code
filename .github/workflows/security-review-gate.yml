@@ -1,0 +1,34 @@
+name: Security review gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  security-review:
+    name: security-review-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+    steps:
+      - name: Check out the trusted default-branch gate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Require an actual CodeRabbit review of sensitive changes
+        shell: bash
+        run: node scripts/check_security_review_gate.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SECURITY_REVIEW_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SECURITY_REVIEW_WAIT_SECONDS: ${{ github.event_name == 'pull_request_target' && '900' || '0' }}
+          SECURITY_REVIEW_POLL_SECONDS: "15"
