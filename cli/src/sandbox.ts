@@ -389,6 +389,12 @@ export function isDockerAvailable(): boolean {
 
 const SEATBELT_EXECUTABLE = "/usr/bin/sandbox-exec";
 
+function resolveSeatbeltWorkspace(workspace: string): string {
+  const resolved = path.resolve(workspace);
+  try { return fs.realpathSync(resolved); } catch { /* retain paths for workspaces planned before creation */ }
+  return resolved;
+}
+
 export function isSeatbeltAvailable(): boolean {
   if (process.platform !== "darwin") return false;
   try {
@@ -401,9 +407,7 @@ export function isSeatbeltAvailable(): boolean {
 
 /** Build a Seatbelt invocation without launching it. */
 export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories"> = {}): string[] {
-  const resolvedWorkspace = path.resolve(workspace);
-  let absWorkspace = resolvedWorkspace;
-  try { absWorkspace = fs.realpathSync(resolvedWorkspace); } catch { /* retain the resolved path when a planned workspace does not exist yet */ }
+  const absWorkspace = resolveSeatbeltWorkspace(workspace);
   const state = stateRootPlan(absWorkspace);
   if (state?.refusal) throw new Error(state.refusal);
   return buildSeatbeltCommand(cmd, absWorkspace, options, state);
@@ -1158,7 +1162,7 @@ export function wrapSandboxedCommand(
   options: SandboxOptions = {}
 ): SandboxedCommandResult {
   const mode = options.mode || (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto");
-  const absWorkspace = path.resolve(workspace);
+  const absWorkspace = mode === "seatbelt" ? resolveSeatbeltWorkspace(workspace) : path.resolve(workspace);
   const shell = options.shell || "bash";
 
   if (mode === "none") {
