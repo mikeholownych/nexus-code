@@ -430,17 +430,19 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
 }, () => {
   const previousHome = process.env.HOME;
   const previousState = process.env.NEXUS_STATE_DIR;
-  const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-private-temp-workspace-"));
-  const workspace = path.join(workspaceRoot, "real-home");
-  const workspaceAlias = path.join(workspaceRoot, "home-alias");
-  fs.mkdirSync(workspace);
-  fs.symlinkSync(workspace, workspaceAlias, "dir");
-  process.env.HOME = workspaceAlias;
-  process.env.NEXUS_STATE_DIR = path.join(workspaceAlias, ".nexus");
-  const hostTemp = fs.mkdtempSync("/private/tmp/nexus-seatbelt-host-temp-");
-  const hostSecret = path.join(hostTemp, "other-session-secret");
-  fs.writeFileSync(hostSecret, "other-session-temp-secret");
+  let workspaceRoot: string | undefined;
+  let hostTemp: string | undefined;
   try {
+    workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-private-temp-workspace-"));
+    const workspace = path.join(workspaceRoot, "real-home");
+    const workspaceAlias = path.join(workspaceRoot, "home-alias");
+    fs.mkdirSync(workspace);
+    fs.symlinkSync(workspace, workspaceAlias, "dir");
+    process.env.HOME = workspaceAlias;
+    process.env.NEXUS_STATE_DIR = path.join(workspaceAlias, ".nexus");
+    hostTemp = fs.mkdtempSync("/private/tmp/nexus-seatbelt-host-temp-");
+    const hostSecret = path.join(hostTemp, "other-session-secret");
+    fs.writeFileSync(hostSecret, "other-session-temp-secret");
     const command = [
       'printf "TMPDIR=%s TMP=%s TEMP=%s\\n" "$TMPDIR" "$TMP" "$TEMP"',
       'printf private-temp-ok > "$TMPDIR/nexus-temp-probe"',
@@ -449,7 +451,7 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
       'printf "workspace-ok\\n" > workspace-probe',
       'cat workspace-probe',
     ].join("; ");
-    const wrapped = wrapSandboxedCommand(command, workspaceAlias, { network: false });
+    const wrapped = wrapSandboxedCommand(command, workspaceAlias, { mode: "auto", network: false });
     assert.equal(wrapped.sandboxed, true, wrapped.warning);
     assert.equal(wrapped.engine, "seatbelt");
     const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath "(\/private\/tmp\/nexus-sandbox-[^"]+)"\)\)/)?.[1];
@@ -468,8 +470,8 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
   } finally {
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
-    fs.rmSync(workspaceRoot, { recursive: true, force: true });
-    fs.rmSync(hostTemp, { recursive: true, force: true });
+    if (workspaceRoot) fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    if (hostTemp) fs.rmSync(hostTemp, { recursive: true, force: true });
   }
 });
 
