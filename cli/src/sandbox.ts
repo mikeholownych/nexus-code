@@ -266,6 +266,13 @@ export interface SandboxWorkspaceOverlays {
   files: string[];
 }
 
+function sandboxHomePaths(env: NodeJS.ProcessEnv): string[] {
+  const home = path.resolve(env.HOME || os.homedir());
+  const paths = new Set([home]);
+  try { paths.add(fs.realpathSync(home)); } catch { /* the lexical home still protects paths planned before creation */ }
+  return [...paths];
+}
+
 /**
  * The writable workspace bind is applied on top of the masked HOME, so when the workspace is HOME, sits above it, or
  * contains a credential directory, it would bring that directory back. These are the existing credential paths
@@ -274,13 +281,13 @@ export interface SandboxWorkspaceOverlays {
  * file system.
  */
 export function sandboxWorkspaceOverlays(workspace: string, env: NodeJS.ProcessEnv = process.env): SandboxWorkspaceOverlays {
-  const home = path.resolve(env.HOME || os.homedir());
+  const homes = sandboxHomePaths(env);
   const root = path.resolve(workspace);
   const out: SandboxWorkspaceOverlays = { dirs: [], files: [] };
-  if (home === "/") return out;
+  if (homes.includes("/")) return out;
   const directories = [...HOME_DENIED.filter((entry) => !HOME_DENIED_FILES.has(entry) && !BROAD_DENIED.has(entry)), ".config"];
   const files = [...HOME_DENIED_FILES, ...HOME_MASKED_FILES];
-  for (const [entries, defaultKind] of [[directories, "dirs"], [files, "files"]] as const) for (const entry of entries) {
+  for (const [entries, defaultKind] of [[directories, "dirs"], [files, "files"]] as const) for (const entry of entries) for (const home of homes) {
     const candidate = path.join(home, entry);
     if (!isPathWithin(candidate, root)) continue;
     // A symlink is overlaid at its target when that lies inside the workspace; the link then reads the overlay.
@@ -481,9 +488,10 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   if (!options.readOnlyHost) {
     allow.push(`(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`);
   }
-  const home = path.resolve(process.env.HOME || os.homedir());
+  // Protect both the configured HOME spelling and its resolved target: the sandbox workspace may have been canonicalized.
+  const homes = sandboxHomePaths(process.env);
   const homeSecrets = [...HOME_DENIED, ...HOME_MASKED_FILES];
-  for (const secret of homeSecrets) {
+  for (const secret of homeSecrets) for (const home of homes) {
     const secretPath = quoteProfilePath(path.join(home, secret));
     deny.push(`(deny file-read* (subpath ${secretPath}))`);
     deny.push(`(deny file-write* (subpath ${secretPath}))`);
@@ -497,7 +505,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
   }
   // Cargo's toolchain root is admitted, but these credential files remain hidden after that child grant.
-  for (const file of HOME_MASKED_FILES) {
+  for (const file of HOME_MASKED_FILES) for (const home of homes) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
   }
   const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;

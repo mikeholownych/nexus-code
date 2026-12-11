@@ -193,6 +193,26 @@ test("Seatbelt limits writable device access to /dev/null", () => {
   assert.equal(readOnly.includes('(allow file-write* (literal "/dev/null"))'), false);
 });
 
+test("Seatbelt masks canonical credential paths when HOME is a symlink workspace", () => {
+  const previousHome = process.env.HOME;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-symlink-home-"));
+  const canonicalHome = path.join(root, "real-home");
+  const homeAlias = path.join(root, "home-alias");
+  fs.mkdirSync(canonicalHome);
+  fs.symlinkSync(canonicalHome, homeAlias, "dir");
+  process.env.HOME = homeAlias;
+  try {
+    const profile = seatbeltCommand("true", homeAlias, { network: false })[2];
+    for (const protectedPath of [path.join(canonicalHome, ".config"), path.join(canonicalHome, ".config", "nexus")]) {
+      assert.ok(profile.includes(`(deny file-read* (subpath "${protectedPath}"))`), `${protectedPath} stays unreadable`);
+      assert.ok(profile.includes(`(deny file-write* (subpath "${protectedPath}"))`), `${protectedPath} stays unwritable`);
+    }
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Seatbelt read-only host mode grants no filesystem writes", () => {
   const argv = seatbeltCommand("touch marker", "/tmp/workspace", { network: true, readOnlyHost: true, workspaceFd: 9 });
   assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath/);
