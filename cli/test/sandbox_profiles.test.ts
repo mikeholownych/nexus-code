@@ -280,6 +280,7 @@ test("Seatbelt can re-admit read-only dependency directories below a masked chec
     assert.ok(profile.includes(denied), "the source checkout stays hidden");
     assert.ok(profile.indexOf(writeDenied) < profile.indexOf(readAllowed), "read-only dependency access follows a write denial");
     assert.ok(profile.includes(readAllowed), "only the linked dependency subtree is re-admitted for reads");
+    assert.ok(profile.lastIndexOf(readAllowed) > profile.lastIndexOf(denied), "the verified dependency exception remains after the checkout mask");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

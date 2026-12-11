@@ -474,7 +474,9 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     allow.push(`(allow file-read-metadata (literal ${quoteProfilePath(parent)}))`);
   }
   const deny: string[] = [];
-  const visibilityMasks = new Set(directoriesToHide(state.root, options.hideDirectories));
+  const hardVisibilityMasks = new Set(directoriesToHide(state.root));
+  const verifierMasks = new Set(directoriesToHide(undefined, options.hideDirectories));
+  const visibilityMasks = new Set([...hardVisibilityMasks, ...verifierMasks]);
   if (options.readOnlyHost) {
     if (!Number.isSafeInteger(options.workspaceFd) || options.workspaceFd! < 3) {
       throw new Error("Seatbelt read-only mode requires an inherited pinned workspace descriptor.");
@@ -552,6 +554,15 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     const quoted = quoteProfilePath(directory);
     allow.push(`(deny file-read* (subpath ${quoted}))`);
     allow.push(`(deny file-write* (subpath ${quoted}))`);
+  }
+  // `nexus verify` may mask a checkout while deliberately admitting a pinned dependency subtree read-only.
+  // Registered hidden directories and the Nexus state root are hard masks and never receive this exception.
+  for (const directory of readOnlyDirectories) {
+    const isVerifierException = [...verifierMasks].some((mask) => isPathWithin(directory, mask));
+    const crossesHardMask = [...hardVisibilityMasks].some((mask) => isPathWithin(directory, mask));
+    if (isVerifierException && !crossesHardMask) {
+      allow.push(`(allow file-read* (subpath ${quoteProfilePath(directory)}))`);
+    }
   }
   // Cargo's toolchain root is admitted, but these credential files remain hidden after that child grant.
   for (const file of HOME_MASKED_FILES) for (const home of homes) {
