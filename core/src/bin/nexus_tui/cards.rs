@@ -4,27 +4,58 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Wrap},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 
-/// A tool call card with a compact summary and optional full detail.
+const MAX_PREVIEW_LINES: usize = 4;
+const MAX_DETAIL_LINES: usize = 12;
+
+/// A tool call with stable identity and bounded collapsed and expanded content.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolCallCard {
-    pub name: String,
-    pub summary: String,
+    pub call_id: String,
+    pub tool_name: String,
+    pub result: String,
+    pub metadata: ToolCallMetadata,
     pub detail: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolCallMetadata {
+    pub exit_status: Option<i32>,
+    pub duration_ms: u64,
+    pub total_lines: usize,
+    pub preview: Vec<String>,
 }
 
 impl ToolCallCard {
     pub fn new(
-        name: impl Into<String>,
-        summary: impl Into<String>,
+        call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        result: impl Into<String>,
+        mut metadata: ToolCallMetadata,
         detail: impl Into<String>,
     ) -> Self {
+        let detail = detail.into();
+        metadata.preview = if metadata.preview.is_empty() {
+            detail
+                .lines()
+                .take(MAX_PREVIEW_LINES)
+                .map(str::to_owned)
+                .collect()
+        } else {
+            metadata
+                .preview
+                .into_iter()
+                .take(MAX_PREVIEW_LINES)
+                .collect()
+        };
         Self {
-            name: name.into(),
-            summary: summary.into(),
-            detail: detail.into(),
+            call_id: call_id.into(),
+            tool_name: tool_name.into(),
+            result: result.into(),
+            metadata,
+            detail,
         }
     }
 }
@@ -51,6 +82,10 @@ impl CardsState {
         self.selected
     }
 
+    pub fn cards(&self) -> &[ToolCallCard] {
+        &self.cards
+    }
+
     pub fn is_expanded(&self, index: usize) -> bool {
         self.expanded.get(index).copied().unwrap_or(false)
     }
@@ -74,20 +109,19 @@ impl CardsState {
     }
 }
 
-/// Draw the tool cards into the supplied area. Cards are clipped by Ratatui to the viewport.
+/// Draw bordered tool cards. Collapsed cards show their metadata and at most four preview lines.
 pub fn render_tool_cards(frame: &mut Frame<'_>, area: Rect, state: &CardsState) {
     let mut y = area.y;
     for (index, card) in state.cards.iter().enumerate() {
         if y >= area.y.saturating_add(area.height) {
             break;
         }
-        let header_height: u16 = 1;
-        let body_height = if state.is_expanded(index) {
-            card.detail.lines().count().clamp(1, 6) as u16
+        let content_lines = if state.is_expanded(index) {
+            card.detail.lines().count().clamp(1, MAX_DETAIL_LINES)
         } else {
-            0
+            card.metadata.preview.len()
         };
-        let card_height = header_height.saturating_add(body_height);
+        let card_height = (content_lines as u16).saturating_add(3);
         let rect = Rect::new(
             area.x,
             y,
@@ -95,9 +129,9 @@ pub fn render_tool_cards(frame: &mut Frame<'_>, area: Rect, state: &CardsState) 
             card_height.min(area.y.saturating_add(area.height).saturating_sub(y)),
         );
         let marker = if state.is_expanded(index) {
-            "▾"
+            "▼"
         } else {
-            "▸"
+            "▶"
         };
         let style = if index == state.selected {
             Style::default()
@@ -106,24 +140,59 @@ pub fn render_tool_cards(frame: &mut Frame<'_>, area: Rect, state: &CardsState) 
         } else {
             Style::default()
         };
+        let exit = card
+            .metadata
+            .exit_status
+            .map_or_else(|| "running".to_owned(), |code| format!("exit {code}"));
+        let duration = format_duration(card.metadata.duration_ms);
         let header = Line::from(vec![
-            Span::styled(format!("{marker} {}", card.name), style),
-            Span::raw(format!("  {}", card.summary)),
+            Span::styled(format!("{marker} {}", card.tool_name), style),
+            Span::raw(format!(
+                " · {} · {exit} · {duration} · {} lines",
+                card.result, card.metadata.total_lines
+            )),
         ]);
-        frame.render_widget(Paragraph::new(header), rect);
-        if body_height > 0 && rect.height > 1 {
+        let block = Block::default().borders(Borders::ALL);
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        let header_area = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
+        frame.render_widget(Paragraph::new(header), header_area);
+        if inner.height > 1 {
             let body = Rect::new(
-                rect.x,
-                rect.y.saturating_add(1),
-                rect.width,
-                rect.height.saturating_sub(1),
+                inner.x,
+                inner.y.saturating_add(1),
+                inner.width,
+                inner.height.saturating_sub(1),
             );
-            frame.render_widget(
-                Paragraph::new(card.detail.as_str()).wrap(Wrap { trim: false }),
-                body,
-            );
+            if state.is_expanded(index) {
+                frame.render_widget(
+                    Paragraph::new(card.detail.as_str()).wrap(Wrap { trim: false }),
+                    body,
+                );
+            } else {
+                let preview = card
+                    .metadata
+                    .preview
+                    .iter()
+                    .map(|line| {
+                        Line::from(Span::styled(
+                            line.as_str(),
+                            Style::default().fg(Color::DarkGray),
+                        ))
+                    })
+                    .collect::<Vec<_>>();
+                frame.render_widget(Paragraph::new(preview).wrap(Wrap { trim: false }), body);
+            }
         }
         y = y.saturating_add(card_height);
+    }
+}
+
+fn format_duration(duration_ms: u64) -> String {
+    if duration_ms < 1_000 {
+        format!("{duration_ms}ms")
+    } else {
+        format!("{:.2}s", duration_ms as f64 / 1_000.0)
     }
 }
 
@@ -173,16 +242,30 @@ pub fn render_status_groups(frame: &mut Frame<'_>, area: Rect, groups: &[StatusG
             if index > 0 {
                 spans.push(Span::raw("  "));
             }
+            let status_color = status_color(&pill.status);
             spans.push(Span::styled(
                 format!("[{}]", pill.label),
-                Style::default().fg(Color::Cyan),
+                Style::default().fg(status_color),
             ));
-            spans.push(Span::raw(format!(" {}", pill.status)));
+            spans.push(Span::styled(
+                format!(" {}", pill.status),
+                Style::default().fg(status_color),
+            ));
         }
         frame.render_widget(
             Paragraph::new(Line::from(spans)).wrap(Wrap { trim: true }),
             *row,
         );
+    }
+}
+
+fn status_color(status: &str) -> Color {
+    match status.to_ascii_lowercase().as_str() {
+        "done" | "complete" | "completed" | "success" | "passed" => Color::Green,
+        "active" | "running" | "in progress" | "in_progress" => Color::Yellow,
+        "blocked" | "failed" | "error" | "denied" => Color::Red,
+        "pending" | "queued" | "skipped" => Color::DarkGray,
+        _ => Color::Gray,
     }
 }
 
@@ -194,8 +277,34 @@ mod tests {
 
     fn calls() -> Vec<ToolCallCard> {
         vec![
-            ToolCallCard::new("read", "src/main.rs", "line one\nline two"),
-            ToolCallCard::new("search", "Find symbols", "matched 3 files"),
+            ToolCallCard::new(
+                "call-read-1",
+                "read",
+                "completed",
+                ToolCallMetadata {
+                    exit_status: Some(0),
+                    duration_ms: 42,
+                    total_lines: 7,
+                    preview: vec!["line one".into(), "line two".into(), "line three".into()],
+                },
+                "line one\nline two\nline three\nline four\nline five\nline six\nline seven",
+            ),
+            ToolCallCard::new(
+                "call-search-2",
+                "search",
+                "failed",
+                ToolCallMetadata {
+                    exit_status: Some(2),
+                    duration_ms: 1_250,
+                    total_lines: 5,
+                    preview: vec![
+                        "matched 3 files".into(),
+                        "src/main.rs".into(),
+                        "src/lib.rs".into(),
+                    ],
+                },
+                "matched 3 files\nsrc/main.rs\nsrc/lib.rs\ntests/a.rs\ntests/b.rs",
+            ),
         ]
     }
 
@@ -212,19 +321,54 @@ mod tests {
             terminal
                 .draw(|frame| render_tool_cards(frame, frame.area(), &state))
                 .unwrap();
-            assert!(buffer_text(terminal.backend()).contains("read"));
+            let text = buffer_text(terminal.backend());
+            for expected in [
+                "┌",
+                "read",
+                "completed",
+                "exit 0",
+                "42ms",
+                "7 lines",
+                "line one",
+                "line three",
+                "exit 2",
+                "1.25s",
+                "5 lines",
+            ] {
+                assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+            }
+            assert!(
+                text.find("line four").is_none(),
+                "collapsed preview must be bounded: {text:?}"
+            );
+            let preview_cell = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .find(|cell| cell.symbol() == "l" && cell.fg == Color::DarkGray)
+                .unwrap();
+            assert_eq!(preview_cell.fg, Color::DarkGray);
         }
 
         let backend = TestBackend::new(8, 4);
         let mut terminal = Terminal::new(backend).unwrap();
         let state = CardsState::new(vec![ToolCallCard::new(
+            "call-ユニコード",
             "🔧非常に長いツール名",
-            "要約🙂要約🙂",
-            "詳細🧪詳細🧪",
+            "completed",
+            ToolCallMetadata {
+                exit_status: Some(0),
+                duration_ms: 9_999,
+                total_lines: 12,
+                preview: vec!["要約🙂要約🙂要約🙂".into(), "詳細🧪詳細🧪詳細🧪".into()],
+            },
+            "詳細🧪詳細🧪詳細🧪",
         )]);
         terminal
             .draw(|frame| render_tool_cards(frame, frame.area(), &state))
             .unwrap();
+        assert_eq!(state.cards()[0].call_id, "call-ユニコード");
     }
 
     #[test]
@@ -235,8 +379,18 @@ mod tests {
         assert_eq!(state.selected(), 1);
         state.on_key(key(KeyCode::Enter));
         assert!(state.is_expanded(1));
+        let backend = TestBackend::new(80, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_tool_cards(frame, frame.area(), &state))
+            .unwrap();
+        assert!(buffer_text(terminal.backend()).contains("tests/b.rs"));
         state.on_key(key(KeyCode::Enter));
         assert!(!state.is_expanded(1));
+        terminal
+            .draw(|frame| render_tool_cards(frame, frame.area(), &state))
+            .unwrap();
+        assert!(!buffer_text(terminal.backend()).contains("tests/b.rs"));
         state.on_key(key(KeyCode::Tab));
         assert_eq!(state.selected(), 0);
     }
@@ -271,6 +425,25 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text:?}");
         }
+        let buffer = terminal.backend().buffer();
+        let done_cell = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "[")
+            .unwrap();
+        assert_eq!(done_cell.fg, Color::Green);
+        let active_cell = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "[" && cell.fg == Color::Yellow)
+            .unwrap();
+        assert_eq!(active_cell.fg, Color::Yellow);
+        let blocked_cell = buffer
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == "R" && cell.fg == Color::Red)
+            .unwrap();
+        assert_eq!(blocked_cell.fg, Color::Red);
     }
 
     fn buffer_text(backend: &TestBackend) -> String {
