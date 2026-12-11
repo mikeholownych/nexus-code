@@ -367,19 +367,23 @@ test("Seatbelt temp directory is removed by the host after forced worker termina
   }
 });
 
-test("durable validation cancellation can recover and remove its private Seatbelt temp directory", {
-  skip: process.platform !== "darwin" || !fs.existsSync("/private/tmp"),
-}, () => {
-  const temp = fs.mkdtempSync("/private/tmp/nexus-sandbox-recovery-");
+test("durable validation cleanup accepts only canonical private Seatbelt temp directories", () => {
   const config = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-recovery-config-")), "launch-config.json");
-  fs.chmodSync(temp, 0o700);
-  fs.writeFileSync(config, JSON.stringify({ sandboxCleanupPath: temp }));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-not-private-"));
   try {
-    assert.equal(cleanupSandboxFromLaunchConfig(config), true);
-    assert.equal(fs.existsSync(temp), false);
+    fs.writeFileSync(config, JSON.stringify({ sandboxCleanupPath: outside }));
+    assert.equal(cleanupSandboxFromLaunchConfig(config), false);
+    assert.equal(fs.existsSync(outside), true, "a path outside the generated Seatbelt directory cannot be removed");
+    if (process.platform === "darwin" && fs.existsSync("/private/tmp")) {
+      const temp = fs.mkdtempSync("/private/tmp/nexus-sandbox-recovery-");
+      fs.chmodSync(temp, 0o700);
+      fs.writeFileSync(config, JSON.stringify({ sandboxCleanupPath: temp }));
+      assert.equal(cleanupSandboxFromLaunchConfig(config), true);
+      assert.equal(fs.existsSync(temp), false);
+    }
   } finally {
     fs.rmSync(path.dirname(config), { recursive: true, force: true });
-    fs.rmSync(temp, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
   }
 });
 
