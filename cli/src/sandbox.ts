@@ -990,7 +990,8 @@ function wrapSeatbeltWorker(workerPath: string, workerArgs: readonly string[], w
 
 /** The worker's own directory is bound read-only because it may live under the masked $HOME (a checkout or a per-user install). */
 function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], workspace: string, options: SandboxedWorkerOptions): SandboxedWorkerLaunch {
-  if (!isBwrapAvailable()) {
+  const bwrapAvailable = options.sandboxDependencies?.bwrapSandboxAvailable ?? isBwrapAvailable;
+  if (!bwrapAvailable()) {
     const warning = "Bubblewrap (bwrap) is not available, so the worker cannot be isolated.";
     return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
   }
@@ -1000,7 +1001,7 @@ function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], work
     shell: "bash",
     network: options.network,
     customBwrapArgs: ["--ro-bind", path.dirname(workerPath), path.dirname(workerPath)],
-  });
+  }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "bwrap" || !wrapped.argv?.length) {
     const warning = wrapped.warning ?? "The Bubblewrap profile could not be built for the worker.";
     return { sandboxed: false, engine: wrapped.engine, warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };

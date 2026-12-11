@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { wrapSandboxedCommand } from "../../sandbox.js";
+import { wrapSandboxedCommand, type SandboxCommandDependencies } from "../../sandbox.js";
 import { prepareSandboxedProbeCommand, PROBE_TEMP_ROOT, runProbeProcess, scrubProbeEnv } from "./probe_process.js";
 import { copyProbeTree } from "./probe_tree.js";
 import { writeProbeArtifacts } from "./probe_artifacts.js";
@@ -10,6 +10,8 @@ import type { ProbeAdapter, ProbeInput } from "./probe_adapter.js";
 
 export interface RealProbeAdapterOptions {
   allowUnsandboxed?: boolean;
+  /** @internal Deterministic engine probes for the fail-closed adapter test. */
+  sandboxDependencies?: SandboxCommandDependencies;
 }
 
 export class RealProbeAdapter implements ProbeAdapter {
@@ -32,7 +34,7 @@ export class RealProbeAdapter implements ProbeAdapter {
 
       const cmd = input.case.expected?.verifierCommand;
       if (cmd) {
-        const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
+        const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false }, this.opts.sandboxDependencies);
         const useSandbox = sandboxed.sandboxed && !!sandboxed.argv?.length && (sandboxed.engine === "bwrap" || sandboxed.engine === "docker" || sandboxed.engine === "seatbelt");
         if (!useSandbox) sandboxed.cleanup?.();
         if (!useSandbox && !this.opts.allowUnsandboxed) {
