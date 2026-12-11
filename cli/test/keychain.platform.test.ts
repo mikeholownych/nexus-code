@@ -37,6 +37,25 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
   const variable = "NEXUS_PLATFORM_TEST_API_KEY";
   const secret = `platform-test-${randomBytes(24).toString("hex")}`;
   const commandDiagnostics: string[] = [];
+  if (process.platform === "darwin" && process.env.NEXUS_KEYCHAIN_CAPTURE_NATIVE_DIAGNOSTICS === "1") {
+    const interactiveProbe = spawnSync("/usr/bin/security", ["-i"], {
+      input: "help\n",
+      env,
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const probeErrorCode = interactiveProbe.error && typeof interactiveProbe.error === "object" && "code" in interactiveProbe.error
+      ? String((interactiveProbe.error as { code?: unknown }).code ?? "")
+      : "";
+    commandDiagnostics.push(JSON.stringify({
+      probe: "security -i help then stdin EOF",
+      status: interactiveProbe.status,
+      errorCode: probeErrorCode,
+      stdoutBytes: Buffer.byteLength(interactiveProbe.stdout ?? "", "utf8"),
+      stderr: (interactiveProbe.stderr ?? "").slice(0, 200),
+    }));
+  }
   const diagnosticRunner: KeychainCommandRunner = (input: KeychainCommandInput): KeychainCommandResult => {
     const result = spawnSync(input.command, [...input.args], {
       input: input.stdin,
