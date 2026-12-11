@@ -105,6 +105,30 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     if (!nativeWrite.stored) {
       const afterFailedWrite = getKeychainSecret(account, options);
       commandDiagnostics.push(`post-write lookup: ${afterFailedWrite.status}`);
+      if (process.platform === "darwin" && process.env.NEXUS_KEYCHAIN_CAPTURE_NATIVE_DIAGNOSTICS === "1") {
+        const securityLog = spawnSync("/usr/bin/log", [
+          "show", "--last", "1m", "--style", "compact",
+          "--predicate", 'process == "securityd" OR process == "SecurityAgent"',
+        ], {
+          env,
+          encoding: "utf8",
+          timeout: 5000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        const safeLog = (securityLog.stdout ?? "")
+          .replaceAll(secret, "[redacted]")
+          .replaceAll(service, "[service]")
+          .replaceAll(account, "[account]")
+          .slice(-2000);
+        commandDiagnostics.push(JSON.stringify({
+          probe: "recent securityd log",
+          status: securityLog.status,
+          errorCode: securityLog.error && typeof securityLog.error === "object" && "code" in securityLog.error
+            ? String((securityLog.error as { code?: unknown }).code ?? "")
+            : "",
+          output: safeLog,
+        }));
+      }
     }
     assert.equal(nativeWrite.stored, true, `Native keychain write failed: ${"error" in nativeWrite ? nativeWrite.error ?? nativeWrite.reason : "unknown"} ${commandDiagnostics.join(" ")}`);
     assert.deepEqual(getKeychainSecret(account, options), { status: "found", value: secret, backend: expectedBackend });
