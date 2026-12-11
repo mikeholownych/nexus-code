@@ -908,22 +908,25 @@ test("auto worker engine selection skips unavailable Bubblewrap and falls back t
   );
 });
 
-test("an unavailable requested default engine refuses and never launches the host shell", { skip: process.platform !== "linux" || isDockerAvailable() }, () => {
-  const oldPath = process.env.PATH;
-  const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-empty-path-"));
+test("an unavailable requested Docker engine refuses and supplies no launch arguments", () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-workspace-"));
   try {
-    process.env.PATH = emptyPath;
-    const result = wrapSandboxedCommand("touch should-not-run", workspace, { mode: "docker" });
-    assert.equal(result.sandboxed, false);
-    assert.equal(result.engine, "none");
-    assert.equal(result.denial?.kind, "unavailable");
-    assert.match(result.warning ?? "", /trusted system Docker executable/);
-    assert.equal(fs.existsSync(path.join(workspace, "should-not-run")), false);
+    for (const [available, warning] of [
+      [false, /Docker is requested but not available/],
+      [true, /no trusted system executable/],
+    ] as const) {
+      const result = wrapSandboxedCommand("touch should-not-run", workspace, { mode: "docker" }, {
+        dockerAvailable: () => available,
+        resolveTrustedSystemTool: () => undefined,
+      });
+      assert.equal(result.sandboxed, false);
+      assert.equal(result.engine, "none");
+      assert.equal(result.denial?.kind, "unavailable");
+      assert.match(result.warning ?? "", warning);
+      assert.equal(result.argv, undefined);
+      assert.equal(fs.existsSync(path.join(workspace, "should-not-run")), false);
+    }
   } finally {
-    if (oldPath === undefined) delete process.env.PATH;
-    else process.env.PATH = oldPath;
-    fs.rmSync(emptyPath, { recursive: true, force: true });
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });

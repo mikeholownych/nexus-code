@@ -1130,6 +1130,10 @@ export class RustCoreBridge {
         if (channel.process === child && channel.retiring !== child) this.cleanupChannel(channel);
       });
 
+      child.on("exit", () => {
+        // Timed-out requests are already settled. Release the retiring channel even if its pipes close later.
+        if (channel.process === child && channel.retiring === child) this.cleanupChannel(channel);
+      });
       child.on("close", () => {
         cleanupWorkerResources(channel, child);
         if (channel.process === child) this.cleanupChannel(channel);

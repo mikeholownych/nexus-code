@@ -267,7 +267,9 @@ input.on("close", () => setInterval(() => {}, 1000));
     assert.equal(hello.success, true);
     const worker = channel.process;
     assert.ok(worker);
+    // Observe the channel during exit itself: the stdio close event may follow on a later tick.
     const exited = once(worker, "exit");
+    const channelAtExit = new Promise((resolve) => worker.once("exit", () => resolve(channel.process)));
     const result = await (bridge as any).executeViaRpc("read_file", { path: "stuck.txt", timeout_secs: 1 });
     assert.equal(result.timedOut, true);
     assert.equal(result.outcomeUnknown, true);
@@ -275,6 +277,7 @@ input.on("close", () => setInterval(() => {}, 1000));
     const [code, signal] = await exited;
     assert.equal(code, null);
     assert.equal(signal, "SIGKILL");
+    assert.equal(await channelAtExit, null, "the retired worker must release its channel when it exits");
     assert.equal(channel.process, null);
     assert.equal(channel.pending.size, 0);
   } finally {
