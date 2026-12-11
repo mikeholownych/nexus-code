@@ -174,7 +174,9 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
   const socket = path.join(root, "runtime", "nexus-socket");
   fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
   fs.mkdirSync(path.join(home, ".local", "share", "keyrings"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
   fs.mkdirSync(path.join(home, ".cache"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".cache", "pip"), { recursive: true });
   const nexusConfig = path.join(home, ".config", "nexus");
   fs.mkdirSync(path.join(home, ".cargo"), { recursive: true });
   fs.writeFileSync(path.join(home, ".cargo", "credentials.toml"), "token = 'workspace-secret'");
@@ -199,6 +201,12 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
       assert.ok(profile.indexOf(`(deny file-read* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace read grant`);
       assert.ok(profile.indexOf(`(deny file-write* (subpath "${hiddenPath}"))`) > profile.indexOf(`(allow file-write* (subpath "${home}"))`), `${hiddenPath} denial follows the workspace write grant`);
     }
+    for (const safePath of [path.join(home, ".local", "bin"), path.join(home, ".cache", "pip")]) {
+      assert.ok(profile.lastIndexOf(`(allow file-read* (subpath "${safePath}"))`) > profile.lastIndexOf(`(deny file-read* (subpath "${path.dirname(safePath)}"))`), `${safePath} remains readable after the broader deny`);
+    }
+    const cargoAllow = `(allow file-read* (subpath "${path.join(home, ".cargo")}"))`;
+    const cargoCredentialDeny = `(deny file-read* (subpath "${path.join(home, ".cargo", "credentials.toml")}"))`;
+    assert.ok(profile.lastIndexOf(cargoCredentialDeny) > profile.lastIndexOf(cargoAllow), "Cargo credentials stay denied after its admitted toolchain root");
   } finally {
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
@@ -217,13 +225,19 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
   const receiptKey = path.join(home, ".config", "nexus", "receipt.key");
   const keyringFile = path.join(home, ".local", "share", "keyrings", "login.keyring");
   const cacheCredential = path.join(home, ".cache", "credential-cache");
+  const localTool = path.join(home, ".local", "bin", "safe-tool");
+  const pipCache = path.join(home, ".cache", "pip", "safe-cache");
   fs.mkdirSync(home);
   fs.mkdirSync(state);
   fs.writeFileSync(path.join(state, "sentinel"), "state-secret");
-    fs.mkdirSync(path.dirname(keyringFile), { recursive: true });
-    fs.writeFileSync(keyringFile, "keyring-secret");
-    fs.mkdirSync(path.dirname(cacheCredential), { recursive: true });
-    fs.writeFileSync(cacheCredential, "cached-credential");
+  fs.mkdirSync(path.dirname(keyringFile), { recursive: true });
+  fs.writeFileSync(keyringFile, "keyring-secret");
+  fs.mkdirSync(path.dirname(cacheCredential), { recursive: true });
+  fs.writeFileSync(cacheCredential, "cached-credential");
+  fs.mkdirSync(path.dirname(localTool), { recursive: true });
+  fs.writeFileSync(localTool, "safe-tool");
+  fs.mkdirSync(path.dirname(pipCache), { recursive: true });
+  fs.writeFileSync(pipCache, "safe-cache");
   process.env.HOME = home;
   process.env.NEXUS_STATE_DIR = state;
   const run = (command: string) => {
@@ -251,6 +265,10 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
       'if cat "$HOME/.config/nexus/receipt.key" >/dev/null 2>&1; then echo KEY_READ; else echo KEY_DENIED; fi',
       'if cat "$HOME/.local/share/keyrings/login.keyring" >/dev/null 2>&1; then echo KEYRING_READ; else echo KEYRING_DENIED; fi',
       'if cat "$HOME/.cache/credential-cache" >/dev/null 2>&1; then echo CACHE_CREDENTIAL_READ; else echo CACHE_CREDENTIAL_DENIED; fi',
+      'if printf forged > "$HOME/.local/share/keyrings/login.keyring" 2>/dev/null; then echo KEYRING_WRITE; else echo KEYRING_WRITE_DENIED; fi',
+      'if printf forged > "$HOME/.cache/credential-cache" 2>/dev/null; then echo CACHE_CREDENTIAL_WRITE; else echo CACHE_CREDENTIAL_WRITE_DENIED; fi',
+      'if cat "$HOME/.local/bin/safe-tool" >/dev/null 2>&1; then echo LOCAL_TOOL_READ; else echo LOCAL_TOOL_READ_DENIED; fi',
+      'if cat "$HOME/.cache/pip/safe-cache" >/dev/null 2>&1; then echo PIP_CACHE_READ; else echo PIP_CACHE_READ_DENIED; fi',
       'if cat "$NEXUS_STATE_DIR/sentinel" >/dev/null 2>&1; then echo STATE_READ; else echo STATE_READ_DENIED; fi',
       'if printf forged > "$NEXUS_STATE_DIR/sentinel" 2>/dev/null; then echo STATE_WRITE; else echo STATE_WRITE_DENIED; fi',
     ].join("; "));
@@ -258,6 +276,10 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
     assert.match(protectedRead.stdout, /KEY_DENIED/);
     assert.match(protectedRead.stdout, /KEYRING_DENIED/);
     assert.match(protectedRead.stdout, /CACHE_CREDENTIAL_DENIED/);
+    assert.match(protectedRead.stdout, /KEYRING_WRITE_DENIED/);
+    assert.match(protectedRead.stdout, /CACHE_CREDENTIAL_WRITE_DENIED/);
+    assert.match(protectedRead.stdout, /LOCAL_TOOL_READ/);
+    assert.match(protectedRead.stdout, /PIP_CACHE_READ/);
     assert.match(protectedRead.stdout, /STATE_READ_DENIED/);
     assert.match(protectedRead.stdout, /STATE_WRITE_DENIED/);
     assert.equal(fs.readFileSync(receiptKey, "utf8"), "receipt-secret");

@@ -399,6 +399,7 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
 function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories">, state: StateRootPlan): string[] {
   const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
+  const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
   const allow = [
     "(version 1)",
     "(deny default)",
@@ -426,7 +427,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     for (const runtimePath of ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/private/etc", "/Library", "/Applications", "/opt/homebrew", "/usr/local", "/private/tmp", "/private/var/tmp", "/private/var/folders"]) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(runtimePath)}))`);
     }
-    for (const mount of sandboxHomeMounts().mounts) {
+    for (const mount of homeMounts) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
     }
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(absWorkspace)}))`);
@@ -463,8 +464,17 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     deny.push(`(deny file-write* (subpath ${secretPath}))`);
   }
   if (!options.readOnlyHost && (options.network === true || (options.network !== false && sandboxNetworkEnabled()))) allow.push("(allow network*)");
-  // Keep every restrictive rule after every broad grant, including the workspace and network opt-ins.
+  // Keep every restrictive rule after every broad grant, including the workspace and network opt-ins. Re-admit only
+  // the read-only toolchain subdirectories already approved by sandboxHomeMounts; this preserves safe toolchains
+  // beneath broad HOME roots such as .local and .cache without reopening their sensitive siblings.
   allow.push(...deny);
+  for (const mount of homeMounts) {
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
+  }
+  // Cargo's toolchain root is admitted, but these credential files remain hidden after that child grant.
+  for (const file of HOME_MASKED_FILES) {
+    allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
+  }
   const script = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
   return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), options.shell || "/bin/sh", "-c", script];
 }
