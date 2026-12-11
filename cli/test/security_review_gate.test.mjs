@@ -17,34 +17,61 @@ const coderabbit = {
   app: { id: 347564, slug: "coderabbitai" },
 };
 
-test("workflow selects the base checker when present and falls back to the PR checker during bootstrap", () => {
+test("the gate uses only the trusted base checker and fails closed when it is absent", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/security-review-gate.yml", import.meta.url), "utf8");
-  const commandBlock = workflow.match(/^        run: \|\n((?:          .*\n)+)        env:/m)?.[1];
-  assert.ok(commandBlock, "workflow checker-selection shell block exists");
-  const command = commandBlock.split("\n").map((line) => line.replace(/^ {10}/, "")).join("\n");
-  const fixture = mkdtempSync(path.join(os.tmpdir(), "nexus-security-review-selector-"));
-  const home = mkdtempSync(path.join(os.tmpdir(), "nexus-security-review-home-"));
-  const baseChecker = path.join(fixture, "scripts", "check_security_review_gate.mjs");
-  const prChecker = path.join(fixture, "pull-request", "scripts", "check_security_review_gate.mjs");
+  const command = workflow.match(/^        run: (.+)$/m)?.[1];
+  assert.equal(command, "node scripts/check_security_review_gate.mjs");
+  const fixture = mkdtempSync(path.join(os.tmpdir(), "nexus-review-gate-"));
+  const base = path.join(fixture, "scripts", "check_security_review_gate.mjs");
   try {
-    mkdirSync(path.dirname(baseChecker), { recursive: true });
-    mkdirSync(path.dirname(prChecker), { recursive: true });
-    writeFileSync(baseChecker, 'process.stdout.write("base checker\\n");\n');
-    writeFileSync(prChecker, 'process.stdout.write("PR checker\\n");\n');
-    const run = () => spawnSync("bash", ["-e", "-c", command], { cwd: fixture, env: { ...process.env, HOME: home }, encoding: "utf8" });
+    const run = () => spawnSync("bash", ["-eu", "-c", command], { cwd: fixture, encoding: "utf8", env: { ...process.env, HOME: fixture } });
+    mkdirSync(path.dirname(base));
+    writeFileSync(base, 'console.log("base")');
+    assert.equal(run().stdout.trim(), "base");
+    rmSync(base);
+    assert.notEqual(run().status, 0);
+    assert.match(workflow, /^  pull_request_target:/m);
+    assert.match(workflow, /^  pull_request_review:/m);
+    assert.doesNotMatch(workflow, /^  pull_request:/m);
+    const refs = [...workflow.matchAll(/^          ref: (.+)$/gm)].map((match) => match[1]);
+    assert.deepEqual(refs, ["${{ github.event.pull_request.base.sha }}"]);
+    assert.equal([...workflow.matchAll(/persist-credentials: false/g)].length, refs.length);
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
+});
 
-    const baseSelected = run();
-    assert.equal(baseSelected.status, 0, baseSelected.stderr);
-    assert.equal(baseSelected.stdout, "base checker\n");
-
-    rmSync(baseChecker);
-    const fallbackSelected = run();
-    assert.equal(fallbackSelected.status, 0, fallbackSelected.stderr);
-    assert.equal(fallbackSelected.stdout, "PR checker\n");
-  } finally {
-    rmSync(fixture, { recursive: true, force: true });
-    rmSync(home, { recursive: true, force: true });
-  }
+test("late CodeRabbit completion rechecks the original gate on the reviewed head", () => {
+  const refresh = readFileSync(new URL("../../.github/workflows/security-review-refresh.yml", import.meta.url), "utf8");
+  assert.match(refresh, /^  status:/m);
+  assert.match(refresh, /check_run:\s+types: \[completed\]/);
+  assert.match(refresh, /github\.event\.check_run\.head_sha \|\| github\.event\.sha/);
+  assert.match(refresh, /github\.event\.check_run\.app\.id == 347564/);
+  assert.match(refresh, /github\.event\.context == 'CodeRabbit'/);
+  assert.doesNotMatch(refresh, /pull_request_review:|pull_request:|actions\/checkout/);
+  const script = refresh.match(/        run: \|\n([\s\S]+)$/)?.[1];
+  assert.ok(script);
+  const fixture = mkdtempSync(path.join(os.tmpdir(), "nexus-gate-refresh-"));
+  try {
+    // Stand in for the GitHub API, verifying the original PR run selector and rerun request.
+    const gh = path.join(fixture, "gh");
+    writeFileSync(gh, `#!/bin/sh
+case "$1 $2" in
+  "api repos/owner/repo/actions/workflows/security-review-gate.yml/runs")
+    case " $* " in *" event=pull_request_target "*" head_sha=$REVIEW_HEAD "*) echo 42;; *) exit 2;; esac;;
+  "api repos/owner/repo/actions/runs/42") echo "$PREVIOUS_RESULT";;
+  "api repos/owner/repo/actions/runs/42/rerun-failed-jobs") test "$3 $4" = "--method POST" && echo reran;;
+  *) exit 2;;
+esac\n`, { mode: 0o700 });
+    const run = (previous) => spawnSync("bash", ["-eu", "-o", "pipefail", "-c", script], {
+      cwd: fixture, encoding: "utf8", env: { ...process.env, HOME: fixture, PATH: `${fixture}:${process.env.PATH}`,
+        GH_REPO: "owner/repo", REVIEW_HEAD: headSha, PREVIOUS_RESULT: previous },
+    });
+    const failed = run("failure");
+    assert.equal(failed.status, 0, failed.stderr);
+    assert.match(failed.stdout, /reran/);
+    const passed = run("success");
+    assert.equal(passed.status, 0, passed.stderr);
+    assert.doesNotMatch(passed.stdout, /reran/);
+  } finally { rmSync(fixture, { recursive: true, force: true }); }
 });
 
 test("marks the v1.4.0 security-sensitive paths", () => {
