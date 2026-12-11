@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import {
   deleteApiKey,
   deleteKeychainSecret,
@@ -14,6 +15,9 @@ import {
   readApiKey,
   setKeychainSecret,
   storeApiKey,
+  type KeychainCommandInput,
+  type KeychainCommandResult,
+  type KeychainCommandRunner,
 } from "../src/keychain.js";
 
 test("S-4 stores and retrieves an API key through the native OS credential service", {
@@ -32,7 +36,42 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
   const expectedBackend = process.platform === "darwin" ? "macos-keychain" : "linux-libsecret";
   const variable = "NEXUS_PLATFORM_TEST_API_KEY";
   const secret = `platform-test-${randomBytes(24).toString("hex")}`;
-  const options = { home, env, service };
+  const commandDiagnostics: string[] = [];
+  const diagnosticRunner: KeychainCommandRunner = (input: KeychainCommandInput): KeychainCommandResult => {
+    const result = spawnSync(input.command, [...input.args], {
+      input: input.stdin,
+      env: input.env,
+      encoding: "utf8",
+      timeout: 5000,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const errorCode = result.error && typeof result.error === "object" && "code" in result.error
+      ? String((result.error as { code?: unknown }).code ?? "")
+      : undefined;
+    if (result.error || result.status !== 0) {
+      const redact = (value: string) => value.replaceAll(secret, "[redacted]").slice(0, 300);
+      commandDiagnostics.push(JSON.stringify({
+        command: input.command,
+        args: input.args,
+        status: result.status,
+        errorCode,
+        stdout: redact(result.stdout ?? ""),
+        stderr: redact(result.stderr ?? ""),
+      }));
+    }
+    return {
+      status: result.status,
+      stdout: result.stdout ?? "",
+      stderr: result.stderr ?? "",
+      ...(errorCode ? { errorCode } : {}),
+    };
+  };
+  const options = {
+    home,
+    env,
+    service,
+    ...(process.env.NEXUS_KEYCHAIN_CAPTURE_NATIVE_DIAGNOSTICS === "1" ? { runner: diagnosticRunner } : {}),
+  };
   const account = keychainAccountFor(home, variable);
   let nativeAvailable = false;
   try {
@@ -44,7 +83,7 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
 
     assert.deepEqual(getKeychainSecret(account, options), { status: "not_found", backend: expectedBackend });
     const nativeWrite = setKeychainSecret(account, secret, options);
-    assert.equal(nativeWrite.stored, true, `Native keychain write failed: ${"error" in nativeWrite ? nativeWrite.error ?? nativeWrite.reason : "unknown"}`);
+    assert.equal(nativeWrite.stored, true, `Native keychain write failed: ${"error" in nativeWrite ? nativeWrite.error ?? nativeWrite.reason : "unknown"} ${commandDiagnostics.join(" ")}`);
     assert.deepEqual(getKeychainSecret(account, options), { status: "found", value: secret, backend: expectedBackend });
     assert.equal(deleteKeychainSecret(account, options).deleted, true);
 

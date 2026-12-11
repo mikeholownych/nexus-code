@@ -92,4 +92,5 @@ jobs:
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH"
           security default-keychain -d user -s "$KEYCHAIN_PATH"
+          export NEXUS_KEYCHAIN_CAPTURE_NATIVE_DIAGNOSTICS=1
           node --import tsx --test test/keychain.platform.test.ts
