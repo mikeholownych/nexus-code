@@ -167,7 +167,8 @@ pub fn inline(text: &str, base: Style, prose: &Prose, hide_unclosed: bool) -> Ve
             if let Some(end) = find(i + 1, &['`']) {
                 flush(&mut plain, &mut spans);
                 let code: String = chars[i + 1..end].iter().collect();
-                spans.push(Span::styled(code, base.fg(prose.code)));
+                // Reverse video makes a compact inline-code pill that remains visible with colour disabled.
+                spans.push(Span::styled(format!(" {code} "), base.fg(prose.code).add_modifier(Modifier::REVERSED)));
                 i = end + 1;
                 continue;
             }
@@ -334,6 +335,40 @@ pub fn render(text: &str, width: usize, pal: &Palette, prose: &Prose, streaming:
     out
 }
 
+/// Renders an assistant message with a persistent accent gutter. `width` includes the gutter, so callers can place
+/// the returned lines directly in the transcript's allotted width.
+#[allow(dead_code)] // Exposed for transcript chrome integration, which is owned by another slice.
+pub fn render_assistant(text: &str, width: usize, pal: &Palette, prose: &Prose, streaming: bool) -> Vec<Line<'static>> {
+    let gutter_width = width.min(2);
+    let body_width = width.saturating_sub(gutter_width);
+    render(text, body_width.max(20), pal, prose, streaming)
+        .into_iter()
+        .map(|line| {
+            let gutter = if gutter_width == 2 { "│ " } else if gutter_width == 1 { "│" } else { "" };
+            let mut spans = vec![Span::styled(gutter, Style::default().fg(pal.bar))];
+            let mut remaining = body_width;
+            'spans: for span in line.spans {
+                let mut content = String::new();
+                for grapheme in span.content.graphemes(true) {
+                    let grapheme_width = UnicodeWidthStr::width(grapheme);
+                    if grapheme_width > remaining {
+                        break;
+                    }
+                    content.push_str(grapheme);
+                    remaining -= grapheme_width;
+                }
+                if !content.is_empty() {
+                    spans.push(Span::styled(content, span.style));
+                }
+                if remaining == 0 {
+                    break 'spans;
+                }
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
 /// A fenced code block: a gutter bar, the language as a quiet label, syntax colours on a code background spanning
 /// the row, and long lines wrapped onto continuation rows marked `↪` so nothing is hidden.
 fn code_block(lang: &str, lines: &[&str], width: usize, pal: &Palette, prose: &Prose) -> Vec<Line<'static>> {
@@ -417,6 +452,8 @@ fn table(rows: &[Vec<String>], width: usize, prose: &Prose) -> Vec<Line<'static>
 mod tests {
     use super::*;
     use crate::theme::Depth;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{Terminal, backend::TestBackend, layout::Rect, widgets::Paragraph};
 
     fn prose() -> Prose {
         Prose { text: Color::White, heading: Color::Cyan, muted: Color::Gray, code: Color::Yellow, link: Color::Blue }
@@ -429,6 +466,54 @@ mod tests {
     const SAMPLE: &str = "## Plan\n\nThe cache sits **between** the `Loader` and *the store*.\n\n1. First step\n2. Second step\n\n- Reads\n  - nested\n\n```ts\nconst x = 1;\n\tindented();\n```\n\n| Option | Default |\n|---|---|\n| size | 512 |\n\n> quoted\n\nSee [docs](https://example.com) and snake_case_name.";
 
     #[test]
+    fn assistant_message_is_framed_and_markdown_stays_styled_at_common_terminal_sizes() {
+        let pal = diff_view::palette(Depth::TrueColor);
+        let source = "## Summary\n\nUse `cargo test` for **checks**.\n\n- one\n- two\n\n```rust\nfn main() {}\n```";
+        for (width, height) in [(80u16, 24u16), (120, 40), (160, 50)] {
+            let lines = render_assistant(source, usize::from(width), &pal, &prose(), false);
+            assert!(lines.iter().all(|line| UnicodeWidthStr::width(line.spans.iter().map(|span| span.content.as_ref()).collect::<String>().as_str()) <= usize::from(width)));
+            assert!(lines.iter().all(|line| line.spans.first().is_some_and(|span| span.content == "│ ")));
+            assert!(lines.iter().all(|line| line.spans[0].style.fg == Some(pal.bar)));
+            let heading = lines.iter().flat_map(|line| &line.spans).find(|span| span.content == "Summary").unwrap();
+            assert!(heading.style.add_modifier.contains(Modifier::BOLD));
+            let code_pill = lines.iter().flat_map(|line| &line.spans).find(|span| span.content.contains("cargo test")).unwrap();
+            assert!(code_pill.style.add_modifier.contains(Modifier::REVERSED));
+            let list_marker = lines.iter().flat_map(|line| &line.spans).find(|span| span.content == "• ").unwrap();
+            assert_eq!(list_marker.style.fg, Some(prose().muted));
+            assert!(lines.iter().flat_map(|line| &line.spans).any(|span| span.content.contains("rust") && span.style.add_modifier.contains(Modifier::ITALIC)));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| frame.render_widget(Paragraph::new(lines.clone()), Rect::new(0, 0, width, height))).unwrap();
+            let screen = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+            assert!(screen.contains("Summary") && screen.contains("cargo test"), "{width}x{height}: {screen:?}");
+        }
+    }
+
+    #[test]
+    fn assistant_message_clips_unicode_and_truncation_safely() {
+        let pal = diff_view::palette(Depth::TrueColor);
+        let source = format!("## 界面 ✅\n\n{}", "界🙂e\u{301} longword".repeat(200));
+        for (width, height) in [(80u16, 24u16), (120, 40), (160, 50)] {
+            let lines = render_assistant(&source, usize::from(width), &pal, &prose(), false);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| frame.render_widget(Paragraph::new(lines), Rect::new(0, 0, width, height))).unwrap();
+            assert_eq!(terminal.backend().buffer().area.width, width);
+            assert_eq!(terminal.backend().buffer().area.height, height);
+        }
+    }
+
+    #[test]
+    fn transcript_navigation_keys_leave_the_markdown_row_renderable() {
+        let pal = diff_view::palette(Depth::TrueColor);
+        let mut state = crate::live_state::LiveState::new();
+        state.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(state.scroll_back > 0, "PageUp navigates the transcript");
+        let lines = render_assistant("## Older reply\n\nSome `code`.", 80, &pal, &prose(), false);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| frame.render_widget(Paragraph::new(lines), Rect::new(0, 0, 80, 24))).unwrap();
+        assert!(terminal.backend().buffer().content.iter().any(|cell| cell.symbol() == "│"));
+    }
+
+    #[test]
     fn markdown_renders_without_leftover_markers() {
         let lines = render(SAMPLE, 80, &diff_view::palette(Depth::TrueColor), &prose(), false);
         let all = texts(&lines);
@@ -437,7 +522,7 @@ mod tests {
             assert!(!joined.contains(marker), "{marker:?} left in:\n{joined}");
         }
         assert!(all.contains(&"Plan".to_string()));
-        assert!(all.contains(&"The cache sits between the Loader and the store.".to_string()), "{all:#?}");
+        assert!(all.contains(&"The cache sits between the  Loader  and the store.".to_string()), "{all:#?}");
         assert!(all.contains(&"1. First step".to_string()));
         assert!(all.contains(&"• Reads".to_string()) && all.contains(&"  ◦ nested".to_string()));
         assert!(all.iter().any(|l| l.contains("▎ ts")) && all.iter().any(|l| l.contains("const x = 1;")));
