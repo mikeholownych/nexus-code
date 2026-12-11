@@ -7,6 +7,7 @@ import { credentialOriginOf, credentialStorageHome, environmentCredential, Local
 import { vertexOrigin } from "./protocols/gcp_adc.js";
 import { baseUrlSetting, originOf, parseOriginList, providerDefinition, providerIds, setOperatorProviders } from "./providers.js";
 import { readProvidersFile } from "./provider_file.js";
+import { readApiKey } from "./keychain.js";
 import { parseLocalOrigins } from "./core/egress.js";
 import { providerApiKey } from "./credentials.js";
 import { validateBranchName } from "./worktrunk/paths.js";
@@ -466,8 +467,12 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   // A config.env API key is stored via readApiKey()/storedCredentialFor(), not copied into HarnessConfig as plaintext.
   const projectApiKey = effectiveApiKey === configuredApiKey ? projectSetting("LOCAL_LLM_API_KEY") : effectiveApiKey;
   const configuredCredentialOrigin = operatorSetting("LOCAL_LLM_CREDENTIAL_ORIGIN");
-  const operatorOrigin = credentialOriginOf(shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? configuredCredentialOrigin ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT);
-  const invalidOperatorBinding = Boolean(operatorKey && configuredCredentialOrigin && !operatorOrigin);
+  const configuredKey = readApiKey("LOCAL_LLM_API_KEY", { home: credentialStorageHome() })?.value;
+  const shellKeyUsesSavedOrigin = Boolean(operatorKey && operatorKey === configuredKey);
+  const operatorOrigin = credentialOriginOf(shellKeyUsesSavedOrigin
+    ? configuredCredentialOrigin ?? shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT
+    : shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? configuredCredentialOrigin ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT);
+  const invalidOperatorBinding = Boolean(operatorKey && configuredCredentialOrigin && !credentialOriginOf(configuredCredentialOrigin));
   const projectCredential = projectSetting("LOCAL_LLM_API_KEY");
   const invalidFallback = projectCredential !== undefined ? (projectCredential === operatorKey ? undefined : projectCredential) : (projectApiKey === operatorKey ? undefined : projectApiKey);
   const envCredential = options.apiKey || provider ? undefined : environmentCredential(options.endpoint || DEFAULT_ENDPOINT);
