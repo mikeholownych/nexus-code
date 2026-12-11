@@ -311,9 +311,11 @@ pub fn render_status_groups(frame: &mut Frame<'_>, area: Rect, groups: &[StatusG
 
 fn status_color(status: &str) -> Color {
     match status.to_ascii_lowercase().as_str() {
-        "done" | "complete" | "completed" | "success" | "passed" => Color::Green,
-        "active" | "running" | "in progress" | "in_progress" => Color::Yellow,
-        "blocked" | "failed" | "error" | "denied" => Color::Red,
+        "done" | "complete" | "completed" | "success" | "passed" | "trusted" | "off" => {
+            Color::Green
+        }
+        "active" | "running" | "in progress" | "in_progress" | "review" => Color::Yellow,
+        "blocked" | "failed" | "error" | "denied" | "untrusted" => Color::Red,
         "pending" | "queued" | "skipped" => Color::DarkGray,
         _ => Color::Gray,
     }
@@ -580,6 +582,35 @@ mod tests {
             .find(|cell| cell.symbol() == "R" && cell.fg == Color::Red)
             .unwrap();
         assert_eq!(blocked_cell.fg, Color::Red);
+    }
+
+    #[test]
+    fn access_and_sandbox_pills_use_meaningful_state_colors() {
+        let groups = vec![StatusGroup::new(
+            "Execution",
+            vec![
+                StatusPill::new("Review", "review"),
+                StatusPill::new("Trusted", "trusted"),
+                StatusPill::new("Sandbox", "off"),
+                StatusPill::new("Untrusted", "untrusted"),
+            ],
+        )];
+        let backend = TestBackend::new(120, 4);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_status_groups(frame, frame.area(), &groups))
+            .unwrap();
+        let row = &terminal.backend().buffer().content[..120];
+        let row_text = row.iter().map(|cell| cell.symbol()).collect::<String>();
+        for (status, expected_color) in [
+            ("review", Color::Yellow),
+            ("trusted", Color::Green),
+            ("off", Color::Green),
+            ("untrusted", Color::Red),
+        ] {
+            let index = row_text.find(status).unwrap();
+            assert_eq!(row[index].fg, expected_color, "wrong color for {status}");
+        }
     }
 
     fn buffer_text(backend: &TestBackend) -> String {
