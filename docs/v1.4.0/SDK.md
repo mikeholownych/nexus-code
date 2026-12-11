@@ -596,7 +596,7 @@ A v1.4.x release may contain:
 
 ## 12. Open decisions
 
-**Decision reconciliation (2026-12-09, against `docs/v1.4.0/PLAN.md`):**
+**Decision reconciliation (updated 2026-12-11 against `docs/v1.4.0/PLAN.md`):**
 
 - Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q6 (including Q4's process-option surface and Q6's API-ledger identity), Q8–Q11, Q13–Q14, Q16–Q25, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
 - Open by plan: Q7 (D13 package/licence/publish decision), Q12 (event-trigger wording/target), Q26 (GitHub Actions contract and `-y`), Q27 (`stream-json` contract), plus Q9(a–c).

@@ -19,7 +19,8 @@ test("the compatibility table matches the newest ledger entries and records Q6 a
   assert.equal(typeof protocol, "number");
   assert.match(doc, new RegExp(`\\| docs/protocol/LIB_API_VERSIONS.json \\| newest api_version \\| ${api} \\|`));
   assert.match(doc, new RegExp(`\\| docs/protocol/VERSIONS.json \\| newest protocol \\| ${protocol} \\|`));
-  assert.match(doc, /\| SDK API v2 \| Nexus Code 1\.4\.x \| Sidecar protocol v1 \|/);
+  assert.match(doc, new RegExp(`\\| SDK API v${api} \\| Nexus Code 1\\.4\\.x \\| Sidecar protocol v${protocol} \\|`));
+  assert.match(doc, new RegExp(`The current protocol range is ${protocol} to ${protocol}\\.`));
   assert.match(doc, /A deprecated export remains available for at least two SDK API releases or 90 days, whichever is longer/);
   assert.match(doc, /roll back to the last compatible release/);
   assert.equal(doc.includes("NEXUS_SDK_API_VERSION"), false);
