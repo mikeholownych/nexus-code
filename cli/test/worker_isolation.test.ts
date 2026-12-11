@@ -430,16 +430,17 @@ describe("CS-10: the worker inside a Docker container", { skip: DOCKER_SKIP }, (
 
 describe("what happens when the box cannot be built", () => {
   test("`--sandbox bwrap` with no Bubblewrap fails closed: no worker is started outside the box", async () => {
-    const empty = fs.mkdtempSync(path.join(root || "/var/tmp", "empty-path-"));
-    process.env.PATH = empty;
-    const b = new RustCoreBridge(workspace, "bash", core, false, false, "bwrap");
+    const unavailable = {
+      availability: () => false,
+      command: { resolveTrustedSystemTool: () => undefined, dockerAvailable: () => false, bwrapSandboxAvailable: () => false },
+    };
+    const b = new RustCoreBridge(workspace, "bash", core, false, false, "bwrap", false, unavailable);
     bridges.push(b);
     const res = await b.executeTool("read_file", { path: "a.txt" });
     assert.equal(res.success, false);
     assert.match(String(res.error), /Worker isolation violation/);
     assert.equal((b as any).rpcProcess ?? null, null, "no worker process exists");
     assert.equal((b as any).channels.files.process, null, "nor a files worker");
-    fs.rmSync(empty, { recursive: true, force: true });
   });
 
   test("`--sandbox` (auto) without an enforcing engine refuses before starting a worker", async () => {
@@ -460,9 +461,11 @@ describe("what happens when the box cannot be built", () => {
   });
 
   test("`--sandbox docker` with no Docker fails closed: no worker is started outside a container", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {
-    const empty = fs.mkdtempSync(path.join(root || "/var/tmp", "empty-path-"));
-    process.env.PATH = empty;
-    const b = new RustCoreBridge(workspace, "bash", core, false, false, "docker");
+    const unavailable = {
+      availability: () => false,
+      command: { resolveTrustedSystemTool: () => undefined, dockerAvailable: () => false },
+    };
+    const b = new RustCoreBridge(workspace, "bash", core, false, false, "docker", false, unavailable);
     bridges.push(b);
     for (const [tool, args] of [["read_file", { path: "a.txt" }], ["list_dir", { path: "." }]] as const) {
       const res = await b.executeTool(tool, args);
@@ -471,7 +474,6 @@ describe("what happens when the box cannot be built", () => {
     }
     assert.equal((b as any).channels.primary.process, null);
     assert.equal((b as any).channels.files.process, null);
-    fs.rmSync(empty, { recursive: true, force: true });
   });
 
   test("auto and explicit Docker refuse when no sandbox engine is usable", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {
@@ -496,20 +498,22 @@ describe("what happens when the box cannot be built", () => {
     assert.match(String(refused.error), /Worker isolation violation: .*Docker daemon is not reachable/);
   });
 
-  test("auto mode refuses a files-only worker if its cached sandbox becomes unavailable", { skip: DOCKER_SKIP }, async () => {
-    const available = fs.mkdtempSync(path.join(root, "docker-available-"));
-    const unavailable = fs.mkdtempSync(path.join(root, "docker-unavailable-"));
-    for (const bin of [available, unavailable]) {
-      // Keep Bubblewrap out of the engine preference while leaving host tools and the real Docker CLI available.
-      fs.writeFileSync(path.join(bin, "bwrap"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    }
-    fs.writeFileSync(path.join(unavailable, "docker"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-    process.env.PATH = `${available}:/usr/bin:/bin:/usr/sbin:/sbin`;
-    const b = new RustCoreBridge(workspace, "bash", core, false, false, true);
+  test("auto mode refuses a files-only worker if its cached sandbox becomes unavailable", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {
+    let dockerAvailable = true;
+    const dependencies = {
+      availability: (engine: "bwrap" | "docker" | "seatbelt") => engine === "docker" && dockerAvailable,
+      command: {
+        resolveTrustedSystemTool: (name: string) => name === "docker" ? "/usr/bin/docker" : undefined,
+        bwrapSandboxAvailable: () => false,
+        dockerSandboxAvailable: () => dockerAvailable,
+        dockerAvailable: () => dockerAvailable,
+      },
+    };
+    const b = new RustCoreBridge(workspace, "bash", core, false, false, true, false, dependencies);
     bridges.push(b);
     assert.equal((b as any).workerEngine(), "docker", "the command worker initially has a container");
 
-    process.env.PATH = `${unavailable}:/usr/bin:/bin:/usr/sbin:/sbin`;
+    dockerAvailable = false;
     const result = await b.executeTool("read_file", { path: "a.txt" });
     assert.equal(result.success, false);
     assert.match(String(result.error), /Worker isolation violation/);

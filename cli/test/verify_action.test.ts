@@ -12,7 +12,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { isSandboxAvailable } from "../src/sandbox.js";
 import { VERIFY_EXIT_CODES } from "../src/verify_contract.js";
-import { BASE_FILES, BASE_VERIFIER_DIGEST, CLI_DIR, GOOD, TEST_FILE, TEST_HEAD, VERIFY_SCHEMA, commit, fakeEngines, head, withRepos } from "./helpers/verify_fixture.js";
+import { BASE_FILES, BASE_VERIFIER_DIGEST, CLI_DIR, GOOD, TEST_FILE, TEST_HEAD, VERIFY_SCHEMA, commit, head, withRepos } from "./helpers/verify_fixture.js";
 import { validate } from "./helpers/json_schema.js";
 
 const ROOT = path.resolve(CLI_DIR, "..");
@@ -275,11 +275,14 @@ test("verify action: hostile input and event values are data, never shell; witho
   const zone = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-action-zone-"));
   const marker = path.join(zone, "INJECTED");
   const inject = `"; touch ${marker}; echo "$(touch ${marker})\`touch ${marker}\``;
-  const engines = fakeEngines({ bwrap: "refuses", docker: "refuses" });
+  const unavailableEngine: "bwrap" | "seatbelt" = process.platform === "darwin" ? "bwrap" : "seatbelt";
   try {
     await withRepos([BASE_FILES], async (repo) => {
       const base = head(repo);
       commit(repo, GOOD);
+      const unusablePromise = isSandboxAvailable(unavailableEngine)
+        ? Promise.resolve(undefined)
+        : runAction({ NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_BASE: base, NEXUS_VERIFY_VERIFIER: `touch ${marker}`, NEXUS_VERIFY_SANDBOX: unavailableEngine });
       const [hostile, hostileEvent, noBase, unusable] = await Promise.all([
         runAction({
           NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_BASE: base, NEXUS_VERIFY_HEAD: inject, NEXUS_VERIFY_VERIFIER: "node --test", NEXUS_VERIFY_DELIVERABLES: `${inject}\n--yes\n`,
@@ -287,7 +290,7 @@ test("verify action: hostile input and event values are data, never shell; witho
         }),
         runAction({ NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_EVENT_BASE: `$(touch ${marker})`, NEXUS_VERIFY_VERIFIER: "node --test" }),
         runAction({ NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_VERIFIER: `touch ${marker}` }),
-        runAction({ NEXUS_VERIFY_WORKTREE: repo, NEXUS_VERIFY_BASE: base, NEXUS_VERIFY_VERIFIER: `touch ${marker}`, NEXUS_VERIFY_SANDBOX: "bwrap", PATH: engines.PATH }),
+        unusablePromise,
       ]);
       assert.equal(hostile.code, 2, said(hostile));
       assert.deepEqual([hostile.outputs.verdict, hostile.outputs["exit-code"]], ["", "2"], "a usage error: no verdict");
@@ -296,12 +299,14 @@ test("verify action: hostile input and event values are data, never shell; witho
         assert.match(run.out, /::error::nexus verify needs a base commit/);
         assert.equal(run.outputs["exit-code"], "2");
       }
-      assert.equal(unusable.code, 3, said(unusable));
-      assert.deepEqual([unusable.outputs.verdict, unusable.outputs.reason], ["BLOCKED", "SANDBOX_UNAVAILABLE"]);
+      if (unusable) {
+        assert.equal(unusable.code, 3, said(unusable));
+        assert.deepEqual([unusable.outputs.verdict, unusable.outputs.reason], ["BLOCKED", "SANDBOX_UNAVAILABLE"]);
+      }
       assert.equal(fs.existsSync(marker), false, "an input was interpreted as shell, or a verifier ran outside the sandbox that was asked for");
     });
   } finally {
-    for (const dir of [zone, engines.dir]) fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(zone, { recursive: true, force: true });
   }
 });
 
