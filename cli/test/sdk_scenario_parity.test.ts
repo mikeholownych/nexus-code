@@ -7,6 +7,9 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION } from "../src/protocol.js";
 import { samplesFile, schemaFile } from "../scripts/gen_protocol_samples.mjs";
+import os from "node:os";
+import path from "node:path";
+import { SidecarServer } from "../src/sidecar.js";
 import { SidecarClient, type SidecarChild } from "../src/sidecar_client.js";
 import { validate, type Schema } from "./helpers/json_schema.js";
 
@@ -188,22 +191,138 @@ test("sandbox denial: shared scenario fixture reaches the SDK unchanged with mat
   assert.equal(received.turn.outcome, "NOT_REQUIRED");
 });
 
-test("resume: the SDK sends session.resume, which the Rust TUI does not send (a recorded, one-sided scenario)", async () => {
-  const fake = fakeChild();
-  const client = new SidecarClient(fake.child);
-  const resumed = client.resumeSession("session_20261210_120000_abcd1234");
-  await tick();
-  const sdk = fake.commands().find((command) => command.type === "session.resume");
-  assert.ok(sdk, "the SDK wrote a session.resume");
-  assert.deepEqual(validate(sdk, commandSchema, schema), []);
-  await fake.say({ ...fullEvent("session.resumed"), id: sdk.id, session: "session_20261210_120000_abcd1234" });
-  await resumed;
+function createResumeParityHarness(savedId: string, savedMessages: Array<{ role: string; content: string }>, resume?: string) {
+  const events: Wire[] = [];
+  const stdout = new PassThrough();
+  const stdin = new PassThrough();
+  let workspace = os.tmpdir();
+  let liveMessages: Array<{ role: string; content: string }> = [{ role: "user", content: "unsaved prompt" }];
+  const record = {
+    id: savedId,
+    createdAt: "2026-12-10T12:00:00.000Z",
+    updatedAt: "2026-12-10T12:01:00.000Z",
+    workspace,
+    messages: savedMessages,
+  };
+  const manager = {
+    generateSessionId: () => "session_20261210_120000_current1",
+    getSessionsDir: () => path.join(os.tmpdir(), "nexus-sdk9-sessions"),
+    loadSession: (id: string) => (id === savedId ? record : null),
+    getLatestSession: () => record,
+    listSessions: () => [record],
+    saveSession: () => {},
+    readArchivedHistory: () => ({ messages: [], unreadableLines: 0, missingCompactions: [], byCompaction: new Map() }),
+    appendArchivedHistory() {},
+  };
+  const agent = {
+    setApprovalMode() {},
+    getApprovalMode: () => "review",
+    setWorkspace(dir: string) { workspace = dir; },
+    getWorkspacePathIdentity: () => undefined,
+    bindSessionDiff() {},
+    setArchiveSink() {},
+    setProgressListener() {},
+    setObserver() {},
+    restoreConversation(session: typeof record) { liveMessages = [...session.messages]; },
+    setActivePlan() {},
+    getActivePlan: () => [],
+    getMessages: () => liveMessages,
+    getTurnLifecycle: () => undefined,
+    hasUnverifiedChanges: () => false,
+    detectPlaceholderModel: async () => {},
+    probeEndpointProblem: async () => undefined,
+    getModel: () => "test-model",
+    getProvider: () => "test-provider",
+    getContextTokens: () => 0,
+    getContextLimit: () => 100000,
+    getContextBudget: () => ({ totalActiveTokens: 0, contextLimit: 100000 }),
+    getLastTurnUsage: () => undefined,
+  };
+  const config = { workspace, approvalMode: "review", readOnly: false, fullAccess: false, model: "test-model", provider: "test-provider" };
+  const app = {
+    getConfig: () => config,
+    getAgent: () => agent,
+    getSessionManager: () => manager,
+    getCheckpointManager: () => ({}),
+  };
+  const server = new SidecarServer({
+    app: app as any,
+    mode: "review",
+    resume,
+    experimentalFeatures: ["session.resume"],
+    write: (line) => {
+      events.push(JSON.parse(line) as Wire);
+      stdout.write(line);
+    },
+    historyFile: path.join(os.tmpdir(), "nexus-sdk9-resume-history"),
+  });
+  let buffer = "";
+  stdin.setEncoding("utf8");
+  stdin.on("data", (chunk: string) => {
+    buffer += chunk;
+    for (let nl = buffer.indexOf("\n"); nl >= 0; nl = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, nl);
+      buffer = buffer.slice(nl + 1);
+      if (line.trim()) void server.handleLine(line);
+    }
+  });
+  const proc = new EventEmitter();
+  const child = {
+    pid: process.pid,
+    stdin,
+    stdout,
+    stderr: new PassThrough(),
+    kill: () => true,
+    once: (event: string, listener: (...args: unknown[]) => void) => proc.once(event, listener),
+  } as unknown as SidecarChild;
+  return { server, child, events, sessionIdOf: () => (server as unknown as { sessionId: string }).sessionId };
+}
 
-  // The two-sided comparison the other scenarios make is not possible for resume yet: the Rust client has no
-  // session.resume command (core/src/bin/nexus_tui/protocol.rs lists it in COMMANDS_NOT_SENT). The fixture is the
-  // proof. When the TUI gains resume this assertion fails and must become a command-shape comparison like the above.
+test("resume: SDK session.resume restores the same session id and history event as --resume and /resume", async () => {
+  const savedId = "session_20261210_120000_abcd1234";
+  const savedMessages = [
+    { role: "user", content: "earlier prompt" },
+    { role: "assistant", content: "earlier answer" },
+  ];
+
+  // 1. SDK path: SidecarClient -> initialize(experimental:true) -> session.resume
+  const sdkHarness = createResumeParityHarness(savedId, savedMessages);
+  sdkHarness.server.start();
+  const client = new SidecarClient(sdkHarness.child);
+  await client.initialize(
+    { name: "sdk9-parity", version: "1.0.0" },
+    { protocol_min: PROTOCOL_VERSION, protocol_max: PROTOCOL_VERSION, experimental: true },
+  );
+  const sdkEventsBefore = sdkHarness.events.length;
+  const resumed = await client.resumeSession(savedId);
+  const sdkAfter = sdkHarness.events.slice(sdkEventsBefore);
+  const sdkHistory = sdkAfter.find((event) => event.type === "history");
+  assert.equal(resumed.session, savedId);
+  assert.equal(sdkHarness.sessionIdOf(), savedId);
+  assert.ok(sdkHistory, "SDK session.resume emits a history event");
+
+  // 2. Startup `--resume` path (`sidecar.ts:253`)
+  const cliHarness = createResumeParityHarness(savedId, savedMessages, savedId);
+  cliHarness.server.start();
+  const cliHistory = cliHarness.events.find((event) => event.type === "history");
+  assert.equal(cliHarness.sessionIdOf(), savedId);
+  assert.ok(cliHistory, "--resume emits a history event");
+  assert.deepEqual(sdkHistory, cliHistory, "SDK session.resume and --resume restore identical history");
+
+  // 3. Slash `/resume` path (`slash/session_commands.ts:401`)
+  const slashHarness = createResumeParityHarness(savedId, savedMessages);
+  slashHarness.server.start();
+  const slashBefore = slashHarness.events.length;
+  await slashHarness.server.handleLine(JSON.stringify({ v: 1, type: "slash", id: "slash-1", command: "resume", args: savedId }));
+  await slashHarness.server.idle();
+  const slashAfter = slashHarness.events.slice(slashBefore);
+  const slashHistory = slashAfter.find((event) => event.type === "history");
+  assert.equal(slashHarness.sessionIdOf(), savedId);
+  assert.ok(slashHistory, "/resume emits a history event");
+  assert.deepEqual(sdkHistory, slashHistory, "SDK session.resume and /resume restore identical history");
+
+  // Rust TUI still does not send `session.resume`, but parses `session.resumed` (`protocol.rs`).
   assert.equal(rustSends("session.resume"), undefined, "the Rust TUI does not send session.resume");
-  // The Rust side does read the answer, so the event half of the scenario is shared.
   assert.ok(
     fs.readFileSync(fileURLToPath(new URL("../../core/src/bin/nexus_tui/protocol.rs", import.meta.url)), "utf8").includes("SessionResumed"),
     "the Rust client parses session.resumed",
