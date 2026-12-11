@@ -818,7 +818,7 @@ function runReadOnlySandbox(
 const RPC_CANCEL_CONFIRM_MS = 5_000;
 /** Allow the Rust worker to process stdin EOF and clean up owned child process groups before forcing its exit. */
 const RPC_WORKER_SHUTDOWN_GRACE_MS = 5_000;
-const RPC_WORKER_GROUP_KILL_GRACE_MS = 500;
+const RPC_WORKER_GROUP_KILL_GRACE_MS = 2_500;
 /** Rust serializes these bounded model-facing results within its byte cap; pretty printing would expand them past it. */
 const COMPACT_MODEL_RESULT_TOOLS: ReadonlySet<string> = new Set(["git_diff", "list_dir", "file_tree"]);
 

@@ -274,12 +274,39 @@ test("Seatbelt can re-admit read-only dependency directories below a masked chec
   try {
     const profile = seatbeltCommand("true", workspace, { network: false, hideDirectories: [checkout], readOnlyDirectories: [dependency] })[2];
     const denied = `(deny file-read* (subpath "${fs.realpathSync(checkout)}"))`;
-    const writeDenied = `(deny file-write* (subpath "${dependency}"))`;
-    const readAllowed = `(allow file-read* (subpath "${dependency}"))`;
+    const canonicalDependency = fs.realpathSync(dependency);
+    const writeDenied = `(deny file-write* (subpath "${canonicalDependency}"))`;
+    const readAllowed = `(allow file-read* (subpath "${canonicalDependency}"))`;
     assert.ok(profile.includes(denied), "the source checkout stays hidden");
     assert.ok(profile.indexOf(writeDenied) < profile.indexOf(readAllowed), "read-only dependency access follows a write denial");
     assert.ok(profile.includes(readAllowed), "only the linked dependency subtree is re-admitted for reads");
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt keeps explicitly hidden paths denied after read-only HOME mounts", () => {
+  const previousHome = process.env.HOME;
+  const previousState = process.env.NEXUS_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-hidden-home-path-"));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  const hidden = path.join(home, ".cargo", "private-token-cache");
+  fs.mkdirSync(hidden, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  process.env.HOME = home;
+  process.env.NEXUS_STATE_DIR = path.join(root, "state");
+  try {
+    const profile = seatbeltCommand("true", workspace, { network: false, hideDirectories: [hidden] })[2];
+    const homeGrant = `(allow file-read* (subpath "${path.join(home, ".cargo")}"))`;
+    const hiddenReadDeny = `(deny file-read* (subpath "${fs.realpathSync(hidden)}"))`;
+    const hiddenWriteDeny = `(deny file-write* (subpath "${fs.realpathSync(hidden)}"))`;
+    assert.ok(profile.indexOf(homeGrant) >= 0, "the Cargo toolchain remains available");
+    assert.ok(profile.lastIndexOf(hiddenReadDeny) > profile.lastIndexOf(homeGrant), "hidden reads stay denied after Cargo is admitted");
+    assert.ok(profile.lastIndexOf(hiddenWriteDeny) > profile.lastIndexOf(homeGrant), "hidden writes stay denied after Cargo is admitted");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -530,7 +557,7 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
   const receiptKey = path.join(home, ".config", "nexus", "receipt.key");
   const configEnv = path.join(home, ".config", "nexus", "config.env");
   const cargoCredentials = path.join(home, ".cargo", "credentials.toml");
-  const tokenDirectory = path.join(home, ".local", "share", "nexus", "sidecar-token");
+  const tokenDirectory = path.join(home, ".cargo", "sidecar-token");
   const keyringFile = path.join(home, ".local", "share", "keyrings", "login.keyring");
   const cacheCredential = path.join(home, ".cache", "credential-cache");
   const localTool = path.join(home, ".local", "bin", "safe-tool");
@@ -580,7 +607,7 @@ test("Seatbelt enforces workspace access and denies receipt-key and state paths 
       'if cat "$HOME/.config/nexus/receipt.key" >/dev/null 2>&1; then echo KEY_READ; else echo KEY_DENIED; fi',
       'if cat "$HOME/.config/nexus/config.env" >/dev/null 2>&1; then echo CONFIG_ENV_READ; else echo CONFIG_ENV_DENIED; fi',
       'if cat "$HOME/.cargo/credentials.toml" >/dev/null 2>&1; then echo CARGO_CREDENTIAL_READ; else echo CARGO_CREDENTIAL_DENIED; fi',
-      'if cat "$HOME/.local/share/nexus/sidecar-token/token" >/dev/null 2>&1; then echo TOKEN_READ; else echo TOKEN_DENIED; fi',
+      'if cat "$HOME/.cargo/sidecar-token/token" >/dev/null 2>&1; then echo TOKEN_READ; else echo TOKEN_DENIED; fi',
       'if cat "$HOME/.local/share/keyrings/login.keyring" >/dev/null 2>&1; then echo KEYRING_READ; else echo KEYRING_DENIED; fi',
       'if cat "$HOME/.cache/credential-cache" >/dev/null 2>&1; then echo CACHE_CREDENTIAL_READ; else echo CACHE_CREDENTIAL_DENIED; fi',
       'if printf forged > "$HOME/.local/share/keyrings/login.keyring" 2>/dev/null; then echo KEYRING_WRITE; else echo KEYRING_WRITE_DENIED; fi',
@@ -799,6 +826,16 @@ test("worker sandbox defaults use Seatbelt on macOS and never prefer an unconfin
   assert.deepEqual(sandboxWorkerEngines("auto", "linux", () => true), ["bwrap", "docker"]);
   assert.deepEqual(sandboxWorkerEngines("auto", "win32"), []);
   assert.deepEqual(sandboxWorkerEngines("none", "darwin"), []);
+});
+
+test("auto worker engine selection does not probe fallback engines after a usable engine", () => {
+  const probed: string[] = [];
+  const engines = sandboxWorkerEngines("auto", "linux", (engine) => {
+    probed.push(engine);
+    return engine === "bwrap";
+  });
+  assert.deepEqual(engines, ["bwrap", "docker"], "keep Docker available for a launch-time fallback");
+  assert.deepEqual(probed, ["bwrap"], "avoid readiness probes for fallback engines until they are needed");
 });
 
 test("auto worker engine selection skips unavailable Bubblewrap and falls back to Docker", () => {

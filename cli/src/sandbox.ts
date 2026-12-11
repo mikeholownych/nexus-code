@@ -474,6 +474,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     allow.push(`(allow file-read-metadata (literal ${quoteProfilePath(parent)}))`);
   }
   const deny: string[] = [];
+  const visibilityMasks = new Set(directoriesToHide(state.root, options.hideDirectories));
   if (options.readOnlyHost) {
     if (!Number.isSafeInteger(options.workspaceFd) || options.workspaceFd! < 3) {
       throw new Error("Seatbelt read-only mode requires an inherited pinned workspace descriptor.");
@@ -505,7 +506,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   // Seatbelt has no mount namespace for a tmpfs overlay. Explicit deny rules provide the equivalent visibility
   // boundary for the state root, registered sidecar-token directories, and credential paths a workspace bind would
   // otherwise make reachable again. Apply write denies too: a workspace that is HOME must not restore access.
-  for (const dir of new Set([...directoriesToHide(state.root, options.hideDirectories), ...overlays.dirs])) {
+  for (const dir of new Set([...visibilityMasks, ...overlays.dirs])) {
     const quoted = quoteProfilePath(dir);
     deny.push(`(deny file-read* (subpath ${quoted}))`);
     deny.push(`(deny file-write* (subpath ${quoted}))`);
@@ -546,6 +547,12 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   for (const directory of readOnlyDirectories) {
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(directory)}))`);
   }
+  // Explicit visibility masks are security boundaries, so reapply them after every broad HOME and read-only grant.
+  for (const directory of visibilityMasks) {
+    const quoted = quoteProfilePath(directory);
+    allow.push(`(deny file-read* (subpath ${quoted}))`);
+    allow.push(`(deny file-write* (subpath ${quoted}))`);
+  }
   // Cargo's toolchain root is admitted, but these credential files remain hidden after that child grant.
   for (const file of HOME_MASKED_FILES) for (const home of homes) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
@@ -582,7 +589,9 @@ export function sandboxWorkerEngines(
   if (requested === "none") return [];
   if (requested === "bwrap" || requested === "docker" || requested === "seatbelt") return [requested];
   const canUse = isUsable ?? (platform === process.platform ? (engine: SandboxMode) => isSandboxAvailable(engine) : () => true);
-  return sandboxModesForAuto(platform).filter((engine): engine is "bwrap" | "docker" | "seatbelt" => canUse(engine));
+  const candidates = sandboxModesForAuto(platform);
+  const firstUsable = candidates.findIndex((engine) => canUse(engine));
+  return firstUsable < 0 ? [] : candidates.slice(firstUsable) as Array<"bwrap" | "docker" | "seatbelt">;
 }
 
 export function isSandboxAvailable(mode: SandboxMode = (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto")): boolean {

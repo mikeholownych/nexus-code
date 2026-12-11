@@ -282,6 +282,43 @@ input.on("close", () => setInterval(() => {}, 1000));
   }
 });
 
+test("worker shutdown grace allows Rust-style command cleanup to finish", { skip: process.platform === "win32", timeout: 10_000 }, async () => {
+  const cleanupMarker = path.join(root, "worker-cleanup-complete");
+  const cleanupWorker = path.join(root, "cleanup-worker");
+  fs.writeFileSync(cleanupWorker, `#!/usr/bin/env node
+const fs = require("node:fs");
+const readline = require("node:readline");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "hello") process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+});
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  setTimeout(() => {
+    fs.writeFileSync(${JSON.stringify(cleanupMarker)}, "complete");
+    process.exit(0);
+  }, 1500);
+}
+input.on("close", shutdown);
+process.on("SIGTERM", shutdown);
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", cleanupWorker, false, false, false);
+  try {
+    const hello = await (bridge as any).executeViaRpc("hello", {});
+    assert.equal(hello.success, true);
+    bridge.shutdown();
+    for (let attempt = 0; attempt < 40 && !fs.existsSync(cleanupMarker); attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(fs.existsSync(cleanupMarker), true, "the bridge must leave time for the worker's bounded command cleanup");
+  } finally {
+    bridge.shutdown();
+  }
+});
+
 test("retiring a worker also kills a SIGTERM-ignoring process it started", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
   const childPidFile = path.join(root, "worker-child.pid");
   const descendantCore = path.join(root, "descendant-core");
