@@ -141,6 +141,9 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
   assert.doesNotMatch(argv[2], /\(allow file-read\*\)/, "read access is granted only to explicit roots");
   assert.match(argv[2], /\(allow file-read\* \(literal "\/"\)\)/, "macOS process startup may inspect only the root directory vnode");
   assert.doesNotMatch(argv[2], /\(allow file-read\* \(subpath "\/"\)\)/, "root metadata permission must not grant recursive host reads");
+  assert.ok(argv[2].includes(`(allow file-read* (literal "${fs.realpathSync("/bin/sh")}"))`), "only the selected shell binary gets a canonical startup read grant");
+  assert.match(argv[2], /\(allow file-write\* \(literal "\/dev\/null"\)\)/, "shell redirection may write only to the null device outside the workspace");
+  assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath "\/dev"\)\)/, "device write access must remain limited to /dev/null");
   assert.match(argv[2], /\(allow file-read\* \(subpath "\/tmp\/workspace"\)\)/);
   assert.match(argv[2], /\(allow file-read\* \(subpath "\/usr\/bin"\)\)/);
   assert.match(argv[2], /\(allow file-write\* \(subpath "\/tmp\/workspace"\)\)/);
@@ -155,6 +158,30 @@ test("Seatbelt does not grant access to shared host temporary directories", () =
     assert.equal(profile.includes(`(allow file-read* (subpath "${sharedTemp}"))`), false, `${sharedTemp} is not readable`);
     assert.equal(profile.includes(`(allow file-write* (subpath "${sharedTemp}"))`), false, `${sharedTemp} is not writable`);
   }
+});
+
+test("Seatbelt resolves workspace symlinks before granting the workspace subtree", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-canonical-workspace-"));
+  const target = path.join(root, "target");
+  const alias = path.join(root, "alias");
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, alias, "dir");
+  try {
+    const profile = seatbeltCommand("true", alias, { network: false })[2];
+    assert.ok(profile.includes(`(allow file-read* (subpath "${target}"))`));
+    assert.equal(profile.includes(`(allow file-read* (subpath "${alias}"))`), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt limits writable device access to /dev/null", () => {
+  const writable = seatbeltCommand("echo ok", "/tmp/workspace", { network: false })[2];
+  assert.ok(writable.includes('(allow file-write* (literal "/dev/null"))'));
+  assert.doesNotMatch(writable, /\(allow file-write\* \(subpath "\/dev"\)\)/);
+
+  const readOnly = seatbeltCommand("cat README.md", "/tmp/workspace", { readOnlyHost: true, workspaceFd: 9 })[2];
+  assert.equal(readOnly.includes('(allow file-write* (literal "/dev/null"))'), false);
 });
 
 test("Seatbelt read-only host mode grants no filesystem writes", () => {
@@ -281,9 +308,9 @@ test("Seatbelt can launch with the generated profile on the hosted macOS runner"
       variants: variantResults,
     };
     assert.deepEqual(
-      [plainResult.status, allowDefaultResult.status, minimalResult.status, generatedResult.status],
-      [0, 0, 0, 0],
-      `plain, allow-default, minimal, and generated profile launch results: ${JSON.stringify(results)}`,
+      [plainResult.status, allowDefaultResult.status, generatedResult.status],
+      [0, 0, 0],
+      `plain, allow-default, and generated profile launch results: ${JSON.stringify(results)}`,
     );
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });

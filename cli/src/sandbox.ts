@@ -394,7 +394,9 @@ export function isSeatbeltAvailable(): boolean {
 
 /** Build a Seatbelt invocation without launching it. */
 export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories"> = {}): string[] {
-  const absWorkspace = path.resolve(workspace);
+  const resolvedWorkspace = path.resolve(workspace);
+  let absWorkspace = resolvedWorkspace;
+  try { absWorkspace = fs.realpathSync(resolvedWorkspace); } catch { /* retain the resolved path when a planned workspace does not exist yet */ }
   const state = stateRootPlan(absWorkspace);
   if (state?.refusal) throw new Error(state.refusal);
   return buildSeatbeltCommand(cmd, absWorkspace, options, state);
@@ -404,6 +406,9 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
+  const shell = options.shell || "/bin/sh";
+  let shellExecutable = shell;
+  try { shellExecutable = fs.realpathSync(shell); } catch { /* command launch will report an unavailable shell */ }
   const allow = [
     "(version 1)",
     "(deny default)",
@@ -413,6 +418,9 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   ];
   // macOS process startup inspects the filesystem root vnode; this does not grant reads beneath root.
   allow.push('(allow file-read* (literal "/"))');
+  allow.push(`(allow file-read* (literal ${quoteProfilePath(shellExecutable)}))`);
+  allow.push('(allow file-read* (literal "/dev/null"))');
+  if (!options.readOnlyHost) allow.push('(allow file-write* (literal "/dev/null"))');
   const deny: string[] = [];
   if (options.readOnlyHost) {
     if (!Number.isSafeInteger(options.workspaceFd) || options.workspaceFd! < 3) {
@@ -480,7 +488,6 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   for (const file of HOME_MASKED_FILES) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
   }
-  const shell = options.shell || "/bin/sh";
   const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
   const script = tempDirectory && !options.readOnlyHost
     ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
