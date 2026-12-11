@@ -19,7 +19,8 @@ test("a refreshed stored credential is reused after waiting for the cross-proces
   const storePath = path.join(dir, "store.json");
   fs.writeFileSync(storePath, JSON.stringify(credential("old", "r0", 1)));
   const published = JSON.stringify(credential("fresh", "r1", Date.now() + 3_600_000));
-  const holder = spawn("/usr/bin/flock", ["-x", guardPath, "-c", `echo ready; sleep 0.2; printf '%s' '${published}' > '${storePath}'`], { stdio: ["ignore", "pipe", "ignore"] });
+  const holderCode = `import * as fs from "node:fs"; import { flockSync } from "fs-ext-extra-prebuilt"; const fd=fs.openSync(${JSON.stringify(guardPath)},"r+"); flockSync(fd,"ex"); console.log("ready"); await new Promise(resolve=>setTimeout(resolve,200)); fs.writeFileSync(${JSON.stringify(storePath)},${JSON.stringify(published)});`;
+  const holder = spawn(process.execPath, ["--input-type=module", "-e", holderCode], { stdio: ["ignore", "pipe", "ignore"] });
   t.after(() => { if (holder.exitCode === null) holder.kill(); });
   await new Promise<void>((resolve, reject) => {
     holder.stdout.once("data", () => resolve());
@@ -43,7 +44,8 @@ test("lock contention fails closed without sending the rotating refresh token", 
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const guardPath = path.join(dir, "credentials.json.refresh.lock");
   fs.writeFileSync(guardPath, "", { mode: 0o600 });
-  const holder = spawn("/usr/bin/flock", ["-x", guardPath, "-c", "echo ready; sleep 2"], { stdio: ["ignore", "pipe", "ignore"] });
+  const holderCode = `import * as fs from "node:fs"; import { flockSync } from "fs-ext-extra-prebuilt"; const fd=fs.openSync(${JSON.stringify(guardPath)},"r+"); flockSync(fd,"ex"); console.log("ready"); await new Promise(resolve=>setTimeout(resolve,2000));`;
+  const holder = spawn(process.execPath, ["--input-type=module", "-e", holderCode], { stdio: ["ignore", "pipe", "ignore"] });
   t.after(() => { if (holder.exitCode === null) holder.kill(); });
   await new Promise<void>((resolve, reject) => {
     holder.stdout.once("data", () => resolve());
