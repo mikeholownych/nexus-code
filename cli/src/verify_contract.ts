@@ -17,7 +17,7 @@ import type { SandboxDenialEvent } from "./sandbox_events.js";
  * renaming a member, or changing a member's type or meaning, bumps it. Every change is recorded in
  * docs/protocol/VERIFY_RESULT_VERSIONS.json.
  */
-export const VERIFY_RESULT_SCHEMA_VERSION = 3;
+export const VERIFY_RESULT_SCHEMA_VERSION = 4;
 
 /**
  * VERIFIED: evidence independent of the change shows it. REGRESSION_FREE: the tests pass, which shows only that nothing
@@ -152,8 +152,8 @@ export interface VerifyVerifierRecord {
   script?: string;
 }
 
-/** A sandbox engine `--sandbox` can name: Bubblewrap or Docker (the ones `nexus run --sandbox` uses). */
-export type VerifySandboxEngine = "bwrap" | "docker";
+/** A sandbox engine `--sandbox` can name: Bubblewrap, Docker, or macOS Seatbelt. */
+export type VerifySandboxEngine = "bwrap" | "docker" | "seatbelt";
 
 /**
  * How the processes `nexus verify` started on repository content were confined: the verifier on each side, the base's

@@ -114,6 +114,13 @@ test("sandboxed verifier scripts stay out of process argv", () => {
   assert.deepEqual(docker.args.slice(0, 2), ["run", "--interactive"]);
   assert.equal(docker.args.includes(script), false);
   assert.equal(docker.stdinScript, script);
+
+  const seatbelt = prepareSandboxedProbeCommand("seatbelt", [
+    "/usr/bin/sandbox-exec", "-p", "(version 1)\n(deny default)", "/bin/sh", "-c", script,
+  ]);
+  assert.deepEqual(seatbelt.args.slice(-2), ["/bin/sh", "-s"]);
+  assert.equal(seatbelt.args.includes(script), false);
+  assert.equal(seatbelt.stdinScript, script);
 });
 
 test("probe process does not resolve an allowlisted executable through caller PATH", async (t) => {

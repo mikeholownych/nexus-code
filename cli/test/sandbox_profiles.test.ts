@@ -17,7 +17,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { hideDirectoryFromSandbox, isBwrapAvailable, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
+import { hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
 import { readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
@@ -68,6 +68,11 @@ describe("grammar of --sandbox [engine]:profile", () => {
         assert.deepEqual(parseSandboxValue(`${engine}${profile}`), { engine, profile });
       }
     }
+  });
+
+  test("Seatbelt engine spelling is normalized before selecting the sandbox", () => {
+    const expanded = expandSandboxProfile({ sandbox: " Seatbelt " }, false);
+    assert.equal(expanded.options.sandbox, "seatbelt");
   });
 
   test("hostile and malformed values are refused, never read as an engine or as unconfined", () => {
@@ -142,6 +147,7 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
   assert.match(argv[2], /\(allow file-read\* \(literal "\/"\)\)/, "macOS process startup may inspect only the root directory vnode");
   assert.doesNotMatch(argv[2], /\(allow file-read\* \(subpath "\/"\)\)/, "root metadata permission must not grant recursive host reads");
   assert.ok(argv[2].includes(`(allow file-read* (literal "${fs.realpathSync("/bin/sh")}"))`), "only the selected shell binary gets a canonical startup read grant");
+  assert.ok(argv[2].includes('(allow file-read* (literal "/bin/sh"))'), "the selected shell pathname itself is readable when it is a platform symlink");
   assert.match(argv[2], /\(allow file-write\* \(literal "\/dev\/null"\)\)/, "shell redirection may write only to the null device outside the workspace");
   assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath "\/dev"\)\)/, "device write access must remain limited to /dev/null");
   assert.match(argv[2], /\(allow file-read\* \(subpath "\/tmp\/workspace"\)\)/);
@@ -187,8 +193,23 @@ test("Bubblewrap availability never executes a PATH-supplied binary", () => {
   }
 });
 
+test("Docker availability never executes a PATH-supplied binary", () => {
+  const priorPath = process.env.PATH;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-fake-docker-path-"));
+  const marker = path.join(directory, "executed");
+  fs.writeFileSync(path.join(directory, "docker"), `#!/bin/sh\nprintf executed > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o700 });
+  try {
+    process.env.PATH = directory;
+    isDockerAvailable();
+    assert.equal(fs.existsSync(marker), false, "availability must not execute a Docker binary selected from PATH");
+  } finally {
+    if (priorPath === undefined) delete process.env.PATH; else process.env.PATH = priorPath;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("Seatbelt resolves workspace symlinks before granting the workspace subtree", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-canonical-workspace-"));
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-canonical-workspace-")));
   const target = path.join(root, "target");
   const alias = path.join(root, "alias");
   fs.mkdirSync(target);
@@ -243,6 +264,78 @@ test("Seatbelt can admit an installed worker executable without reopening its ho
   }
 });
 
+test("Seatbelt can re-admit read-only dependency directories below a masked checkout", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-readonly-dependency-"));
+  const checkout = path.join(root, "checkout");
+  const dependency = path.join(checkout, "node_modules", "dep");
+  const workspace = path.join(root, "scratch", "head");
+  fs.mkdirSync(dependency, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  try {
+    const profile = seatbeltCommand("true", workspace, { network: false, hideDirectories: [checkout], readOnlyDirectories: [dependency] })[2];
+    const denied = `(deny file-read* (subpath "${checkout}"))`;
+    const writeDenied = `(deny file-write* (subpath "${dependency}"))`;
+    const readAllowed = `(allow file-read* (subpath "${dependency}"))`;
+    assert.ok(profile.includes(denied), "the source checkout stays hidden");
+    assert.ok(profile.indexOf(writeDenied) < profile.indexOf(readAllowed), "read-only dependency access follows a write denial");
+    assert.ok(profile.includes(readAllowed), "only the linked dependency subtree is re-admitted for reads");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt worker executes the canonical installed path admitted by its profile", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-worker path-"));
+  const installed = path.join(root, "installed");
+  const alias = path.join(root, "alias");
+  const workspace = path.join(root, "workspace");
+  const workerPath = path.join(alias, "harness-core");
+  fs.mkdirSync(installed);
+  fs.mkdirSync(workspace);
+  const canonicalWorker = path.join(installed, "harness-core");
+  fs.writeFileSync(canonicalWorker, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  fs.symlinkSync(installed, alias, "dir");
+  let launch: ReturnType<typeof wrapSandboxedWorker> | undefined;
+  try {
+    launch = wrapSandboxedWorker(workerPath, [], workspace, {
+      engines: ["seatbelt"],
+      network: false,
+      sandboxDependencies: {
+        seatbeltAvailable: () => true,
+        createSeatbeltTempDirectory: () => fs.mkdtempSync(path.join(root, "sandbox-temp-")),
+      },
+    });
+    assert.equal(launch.sandboxed, true, launch.warning);
+    assert.equal(launch.engine, "seatbelt");
+    assert.ok(launch.args);
+    assert.ok(launch.args[1]?.includes(`(allow file-read* (literal "${canonicalWorker}"))`), "the profile admits the canonical worker path");
+    assert.ok(launch.args.at(-1)?.includes(canonicalWorker), "the shell executes the same canonical worker path");
+    assert.ok(!launch.args.at(-1)?.includes(workerPath), "the shell does not execute the unadmitted alias");
+  } finally {
+    launch?.cleanup?.();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auto command selection falls back to Docker when Bubblewrap cannot confine a process", {
+  skip: process.platform !== "linux",
+}, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-auto-fallback-"));
+  try {
+    const wrapped = wrapSandboxedCommand("true", root, { mode: "auto", network: false }, {
+      bwrapSandboxAvailable: () => false,
+      dockerSandboxAvailable: () => true,
+      dockerAvailable: () => true,
+      resolveTrustedSystemTool: (name) => name === "docker" ? "/usr/bin/docker" : undefined,
+    });
+    assert.equal(wrapped.sandboxed, true, wrapped.warning);
+    assert.equal(wrapped.engine, "docker");
+    assert.equal(wrapped.argv?.[0], "/usr/bin/docker");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Seatbelt worker can launch from an installed path outside the workspace on macOS", {
   skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
   timeout: 10_000,
@@ -254,7 +347,7 @@ test("Seatbelt worker can launch from an installed path outside the workspace on
   const workerPath = path.join(home, ".local", "lib", "nexus", "1.4.0", "lib", "core", "harness-core");
   fs.mkdirSync(path.dirname(workerPath), { recursive: true });
   fs.mkdirSync(workspace);
-  fs.writeFileSync(workerPath, "#!/bin/sh\\nexit 0\\n", { mode: 0o700 });
+  fs.writeFileSync(workerPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
   process.env.HOME = home;
   let launch: ReturnType<typeof wrapSandboxedWorker> | undefined;
   try {
@@ -683,12 +776,20 @@ test("automatic sandbox selection uses Seatbelt on macOS and bwrap on Linux", ()
 
 test("worker sandbox defaults use Seatbelt on macOS and never prefer an unconfined worker", () => {
   assert.deepEqual(sandboxWorkerEngines("auto", "darwin"), ["seatbelt"]);
-  assert.deepEqual(sandboxWorkerEngines("auto", "linux"), ["bwrap", "docker"]);
+  assert.deepEqual(sandboxWorkerEngines("auto", "linux", () => true), ["bwrap", "docker"]);
   assert.deepEqual(sandboxWorkerEngines("auto", "win32"), []);
   assert.deepEqual(sandboxWorkerEngines("none", "darwin"), []);
 });
 
-test("an unavailable requested default engine refuses and never launches the host shell", { skip: process.platform !== "linux" }, () => {
+test("auto worker engine selection skips unavailable Bubblewrap and falls back to Docker", () => {
+  assert.deepEqual(
+    sandboxWorkerEngines("auto", "linux", (engine) => engine === "docker"),
+    ["docker"],
+    "selection must match the availability probe that allowed session startup",
+  );
+});
+
+test("an unavailable requested default engine refuses and never launches the host shell", { skip: process.platform !== "linux" || isDockerAvailable() }, () => {
   const oldPath = process.env.PATH;
   const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-empty-path-"));
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-workspace-"));
@@ -698,7 +799,7 @@ test("an unavailable requested default engine refuses and never launches the hos
     assert.equal(result.sandboxed, false);
     assert.equal(result.engine, "none");
     assert.equal(result.denial?.kind, "unavailable");
-    assert.match(result.warning ?? "", /Docker is requested but not available/);
+    assert.match(result.warning ?? "", /trusted system Docker executable/);
     assert.equal(fs.existsSync(path.join(workspace, "should-not-run")), false);
   } finally {
     if (oldPath === undefined) delete process.env.PATH;
@@ -766,12 +867,15 @@ describe("named profile network enforcement", () => {
 });
 
 describe("a profile expands to flags that already exist", () => {
-  test("no profile: the options object is returned untouched, for every legacy value", () => {
+  test("no profile: legacy engine spelling is canonicalized and other options stay untouched", () => {
     for (const sandbox of [undefined, false, true, null, "auto", "bwrap", "docker", "seatbelt", "none", " seatbelt ", "Seatbelt", " NONE ", "Auto"]) {
       for (const extra of [{}, { readOnly: true }, { sandboxNetwork: true }, { yes: true, mode: "auto" }]) {
         const options = { sandbox, ...extra };
         const result = expandSandboxProfile(options, true);
-        assert.equal(result.options, options, `options were rewritten for ${JSON.stringify(sandbox)}`);
+        const normalized = typeof sandbox === "string" && /^\s*(auto|bwrap|docker|seatbelt|none)\s*$/i.test(sandbox)
+          ? sandbox.trim().toLowerCase()
+          : sandbox;
+        assert.deepEqual(result.options, { ...options, sandbox: normalized }, `unexpected options for ${JSON.stringify(sandbox)}`);
         assert.equal(result.profile, undefined);
         assert.deepEqual(result.notices, []);
       }

@@ -282,6 +282,61 @@ input.on("close", () => setInterval(() => {}, 1000));
   }
 });
 
+test("retiring a worker also kills a SIGTERM-ignoring process it started", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  const childPidFile = path.join(root, "worker-child.pid");
+  const descendantCore = path.join(root, "descendant-core");
+  fs.writeFileSync(descendantCore, `#!/usr/bin/env node
+const fs = require("node:fs");
+const { spawn } = require("node:child_process");
+const readline = require("node:readline");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "hello") {
+    const child = spawn(process.execPath, ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: "ignore" });
+    fs.writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));
+    process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+  }
+});
+input.on("close", () => setInterval(() => {}, 1000));
+process.on("SIGTERM", () => {});
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", descendantCore, false, false, false);
+  let descendantPid: number | undefined;
+  try {
+    const channel = (bridge as any).channels.primary;
+    const hello = await (bridge as any).executeViaRpc("hello", {});
+    assert.equal(hello.success, true);
+    descendantPid = Number(fs.readFileSync(childPidFile, "utf8"));
+    assert.ok(Number.isInteger(descendantPid) && descendantPid > 0);
+    const worker = channel.process;
+    assert.ok(worker);
+    const exited = once(worker, "exit");
+    const result = await (bridge as any).executeViaRpc("read_file", { path: "stuck.txt", timeout_secs: 1 });
+    assert.equal(result.timedOut, true);
+    await exited;
+
+    let descendantAlive = true;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      try {
+        process.kill(descendantPid!, 0);
+        const state = spawnSync("ps", ["-o", "stat=", "-p", String(descendantPid)], { encoding: "utf8" }).stdout.trim();
+        if (state.startsWith("Z")) { descendantAlive = false; break; }
+      } catch {
+        descendantAlive = false;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(descendantAlive, false, "the child started by the retired worker must not survive its process-group kill");
+  } finally {
+    bridge.shutdown();
+    if (descendantPid) {
+      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+    }
+  }
+});
+
 test("a timed-out blocked filesystem RPC exits the Rust worker and permits a clean restart", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
   const fifo = path.join(workspace, "blocked.fifo");
   const created = spawnSync("mkfifo", [fifo], { encoding: "utf8" });

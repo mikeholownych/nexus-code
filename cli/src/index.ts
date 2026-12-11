@@ -752,7 +752,7 @@ program
   .option("--approve-verifier <sha256>", "Approve the discovered verifier with exactly this digest (printed when approval is needed)")
   .option("--approve-verification-edit <path>", "Approve the change's edit to this verification file (a weakened test, CI, build or test configuration); it lifts BLOCKED and never makes the change VERIFIED (repeatable)", collectDeliverableFile, [])
   .option("--timeout-secs <n>", "Deadline of each verifier run, and of each side's type-checks, in seconds (default: NEXUS_VERIFIER_TIMEOUT_SECS, else 300)")
-  .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap, docker, none, or [engine]:workspace|:read-only|:network (default: auto)")
+  .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap, docker, seatbelt, none, or [engine]:workspace|:read-only|:network (default: auto)")
   .option("--sandbox-network", "Let sandboxed verification processes use the network (off by default; incompatible with --sandbox none)")
   .option("--receipt <file>", "Also write the result document (the receipt) to this file")
   .option("-j, --json", "Print the result as one JSON document on stdout (see the manual: nexus verify)")
@@ -795,8 +795,6 @@ program
         sandbox = { engine: "none" };
       } else {
         const engine = parsed.engine ?? "auto";
-        // Seatbelt is a command-execution engine. Verification still runs under Bubblewrap or Docker.
-        if (engine === "seatbelt") return fail("usage", "--sandbox seatbelt is not a verification engine. Verification uses auto, bwrap, docker, or none.");
         const network = parsed.profile === ":network" ? true : parsed.profile === ":workspace" || parsed.profile === ":read-only" ? false : Boolean(options.sandboxNetwork);
         sandbox = { engine, network, ...(sandboxProfile ? { profile: sandboxProfile } : {}) };
       }

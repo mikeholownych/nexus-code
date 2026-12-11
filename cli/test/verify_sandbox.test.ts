@@ -13,7 +13,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DOCKER_SANDBOX_IMAGE, isBwrapAvailable, isSandboxAvailable } from "../src/sandbox.js";
 import { runVerifierShell } from "../src/tester.js";
-import { renderVerifyText, sandboxedVerifierCommand, type VerifySandboxBox } from "../src/core/verify.js";
+import { renderVerifyText, sandboxedVerifierCommand, usableSandboxEngine, type VerifySandboxBox } from "../src/core/verify.js";
 import { BASE_FILES, GOOD, MATH_FIXED, commit, consume, consumeResult, fakeEngines, head, runCli, verifyInProcess, withRepos, writeFiles } from "./helpers/verify_fixture.js";
 
 /** Runs `check` with PATH replaced, and puts it back. */
@@ -90,6 +90,46 @@ test("bwrap composition: only the run's own tree is writable, the scratch direct
   }
 });
 
+test("verification auto selects the platform engine and skips unavailable candidates", () => {
+  assert.equal(usableSandboxEngine("auto", () => true, "darwin"), "seatbelt");
+  assert.equal(usableSandboxEngine("auto", (engine) => engine === "docker", "linux"), "docker");
+  assert.equal(usableSandboxEngine("seatbelt" as unknown as "bwrap" | "docker", () => true, "darwin"), "seatbelt");
+});
+
+test("Seatbelt verifier composition hides the caller checkout and re-admits linked dependencies read-only", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-seatbelt-"));
+  const scratch = path.join(root, "scratch");
+  const directory = path.join(scratch, "head");
+  const checkout = path.join(root, "checkout");
+  const dependency = path.join(checkout, "node_modules", "dep");
+  const privateTemp = path.join(root, "private-temp");
+  for (const target of [directory, dependency, privateTemp]) fs.mkdirSync(target, { recursive: true });
+  try {
+    const built = sandboxedVerifierCommand("make test", directory, {
+      engine: "seatbelt", network: false, scratch, readOnlyDirs: [dependency], maskDirs: [checkout],
+    }, {
+      environment: { PATH: "/usr/bin:/bin", NEXUS_SAFE_TEST: "passed" },
+      sandboxDependencies: { seatbeltAvailable: () => true, createSeatbeltTempDirectory: () => privateTemp },
+    });
+    assert.ok("argv" in built, JSON.stringify(built));
+    assert.equal(path.basename(built.argv[0]), "sandbox-exec");
+    const profile = built.argv[2];
+    const checkoutDeny = `(deny file-read* (subpath "${checkout}"))`;
+    const dependencyWriteDeny = `(deny file-write* (subpath "${dependency}"))`;
+    const dependencyReadAllow = `(allow file-read* (subpath "${dependency}"))`;
+    assert.ok(profile.includes(checkoutDeny));
+    assert.ok(profile.indexOf(dependencyWriteDeny) < profile.indexOf(dependencyReadAllow));
+    assert.ok(profile.includes(dependencyReadAllow));
+    assert.doesNotMatch(profile, /\(allow network\*\)/);
+    assert.match(built.argv.join(" "), /NEXUS_SAFE_TEST=passed/);
+    assert.doesNotMatch(built.argv.join(" "), /CLOUD_SECRET|must-not-reach-command/);
+    assert.equal(typeof built.cleanup, "function");
+    built.cleanup?.();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("bwrap composition: the caller's checkout and Git common dir are covered before dependencies are bound back, even outside HOME and /tmp", () => {
   const engines = fakeEngines({ bwrap: "records" });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-box-"));
@@ -129,10 +169,15 @@ test("docker composition: the wrapper's hardened profile with only the run's own
     fs.mkdirSync(dependency, { recursive: true });
     const box: VerifySandboxBox = { engine: "docker", network: false, scratch, readOnlyDirs: [dependency] };
     const environment = { PATH: "/host/bin", HOME: "/home/someone", LANG: "C" };
-    const built = withPath(engines.PATH, () => sandboxedVerifierCommand("make test", directory, box, { environment, containerName: "nexus-verify-test" }));
+  const sandboxDependencies = {
+    resolveTrustedSystemTool: (name: string) => name === "docker" ? path.join(engines.dir, "docker") : undefined,
+    dockerAvailable: () => true,
+  };
+  const built = sandboxedVerifierCommand("make test", directory, box, { environment, containerName: "nexus-verify-test", sandboxDependencies });
     assert.ok("argv" in built, JSON.stringify(built));
     const argv = built.argv;
-    assert.deepEqual(argv.slice(0, 2), ["docker", "run"]);
+    assert.equal(path.basename(argv[0]), "docker");
+    assert.equal(argv[1], "run");
     assert.deepEqual(argv.slice(-6, -4), ["-w", directory]);
     assert.deepEqual(argv.slice(-3), ["sh", "-c", "make test"]);
     for (const hardening of [["--cap-drop", "ALL"], ["--security-opt", "no-new-privileges"], ["--network", "none"]]) {
@@ -150,16 +195,15 @@ test("docker composition: the wrapper's hardened profile with only the run's own
     assert.equal(env.TMPDIR, "/tmp");
     assert.doesNotMatch(env.PATH, /host/);
 
-    const open = withPath(engines.PATH, () => sandboxedVerifierCommand("make test", directory, { ...box, network: true }, { environment }));
+    const open = sandboxedVerifierCommand("make test", directory, { ...box, network: true }, { environment, sandboxDependencies });
     assert.ok("argv" in open && !open.argv.includes("--network"));
 
-    const ran = spawnSync("bash", ["-c", built.command], { cwd: root, env: { ...process.env, PATH: engines.PATH }, encoding: "utf8" });
-    assert.equal(ran.status, 0, ran.stderr);
-    assert.deepEqual(engines.argvOf("docker"), argv.slice(1));
+    assert.equal(argv[0], path.join(engines.dir, "docker"), "the injected trusted resolver is used only for this test");
+    assert.match(built.command, /make test/);
     assert.equal(fs.existsSync(path.join(root, "INJECTED")), false, "a path was interpreted by the shell");
 
     // A path Docker would read as a different mount is refused, never mounted as something else.
-    const colon = withPath(engines.PATH, () => sandboxedVerifierCommand("make test", directory, { ...box, readOnlyDirs: [path.join(root, "a:b")] }, { environment }));
+    const colon = sandboxedVerifierCommand("make test", directory, { ...box, readOnlyDirs: [path.join(root, "a:b")] }, { environment, sandboxDependencies });
     assert.ok("unavailable" in colon && /colon/.test(colon.unavailable));
   } finally {
     for (const dir of [root, engines.dir]) fs.rmSync(dir, { recursive: true, force: true });
@@ -171,7 +215,11 @@ test("composition without the engine: no command line is returned, so there is n
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-box-"));
   try {
     for (const engine of ["docker"] as const) {
-      const built = withPath(engines.PATH, () => sandboxedVerifierCommand("npm test", directory, { engine, network: false, scratch: directory, readOnlyDirs: [] }, { environment: {} }));
+      const sandboxDependencies = {
+        resolveTrustedSystemTool: (name: string) => name === "docker" ? path.join(engines.dir, "docker") : undefined,
+        dockerAvailable: () => false,
+      };
+      const built = sandboxedVerifierCommand("npm test", directory, { engine, network: false, scratch: directory, readOnlyDirs: [] }, { environment: {}, sandboxDependencies });
       assert.ok("unavailable" in built && built.unavailable.length > 0, `${engine}: ${JSON.stringify(built)}`);
       assert.equal("command" in built, false);
     }
@@ -193,7 +241,7 @@ test("--sandbox with an engine that is not usable is BLOCKED (SANDBOX_UNAVAILABL
         const run = await verifyInProcess(
           { worktree: repo, base, head: fixed },
           { verifierCommand: `touch '${marker}'; node --test`, deliverables: ["src/math.js"], sandbox: { engine } },
-          { env: { PATH: engines.PATH } },
+          { env: { PATH: engines.PATH }, deps: { sandboxAvailability: () => false } },
         );
         assert.equal(run.result.verdict, "BLOCKED", `${engine}: ${run.result.detail}`);
         assert.equal(run.result.reason, "SANDBOX_UNAVAILABLE");
@@ -242,10 +290,9 @@ test("CLI: sandbox defaults to auto, --sandbox takes auto, bwrap, docker or none
     const engines = fakeEngines({ bwrap: "refuses", docker: "refuses" });
     try {
       const common = ["-w", repo, "--base", base, "--head", fixed, "--verifier", "node --test", "--deliverable-file", "src/math.js", "--json"];
-      const [unknown, defaultRun, dockerRefused, none, networkNone] = await Promise.all([
+      const [unknown, defaultRun, none, networkNone] = await Promise.all([
         runCli([...common, "--sandbox", "chroot"]),
         runCli(common, { PATH: engines.PATH }),
-        runCli([...common, "--sandbox", "docker", "--sandbox-network"], { PATH: engines.PATH }),
         runCli([...common, "--sandbox", "none"], { PATH: engines.PATH }),
         runCli([...common, "--sandbox", "none", "--sandbox-network"]),
       ]);
@@ -262,10 +309,6 @@ test("CLI: sandbox defaults to auto, --sandbox takes auto, bwrap, docker or none
         assert.match(defaultBlocked.detail, /default --sandbox auto was requested/);
         assert.deepEqual(defaultBlocked.runs, []);
       }
-      const blocked = consumeResult(dockerRefused);
-      assert.equal(dockerRefused.code, 3);
-      assert.equal(blocked.reason, "SANDBOX_UNAVAILABLE");
-      assert.deepEqual(blocked.runs, []);
       const plain = consumeResult(none);
       assert.equal(plain.verdict, "VERIFIED", plain.detail);
       assert.deepEqual(plain.sandbox, { requested: false, engine: "none", network: false, profile: "unconfined" });

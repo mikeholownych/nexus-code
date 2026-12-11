@@ -478,7 +478,7 @@ export class ValidationCommandManager {
     const startedAt = this.now().toISOString();
 
     const rawSandboxMode = typeof options.sandbox === "string" ? options.sandbox.trim().toLowerCase() : undefined;
-    const validSandboxModes: readonly string[] = ["auto", "bwrap", "docker", "none"];
+    const validSandboxModes: readonly string[] = ["auto", "bwrap", "docker", "seatbelt", "none"];
     const sandboxMode: SandboxMode = options.sandbox === true
       ? "auto"
       : rawSandboxMode === "off"

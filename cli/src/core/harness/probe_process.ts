@@ -14,16 +14,16 @@ const PROBE_PATH = process.platform === "win32"
 // parent environment and would make the verifier process working directory environment-controlled.
 export const PROBE_TEMP_ROOT = process.platform === "win32" ? "C:\\Windows\\Temp" : "/tmp";
 
-export type ProbeProcessExecutable = "bash" | "bwrap" | "docker" | "node";
+export type ProbeProcessExecutable = "bash" | "bwrap" | "docker" | "seatbelt" | "node";
 
 /** Move the shell program from sandbox argv into stdin while preserving the engine's command shape. */
 export function prepareSandboxedProbeCommand(
-  engine: "bwrap" | "docker",
+  engine: "bwrap" | "docker" | "seatbelt",
   sandboxArgv: readonly string[],
 ): { args: string[]; stdinScript: string } {
   const args = sandboxArgv.slice(1);
   const shellIndex = args.length - 3;
-  const expectedShell = engine === "bwrap" ? "bash" : "sh";
+  const expectedShell = engine === "bwrap" ? "bash" : engine === "seatbelt" ? "/bin/sh" : "sh";
   if (args[shellIndex] !== expectedShell || args[shellIndex + 1] !== "-c" || typeof args[shellIndex + 2] !== "string") {
     throw new Error(`sandboxed ${engine} command must end with ${expectedShell} -c <script>`);
   }
@@ -42,6 +42,7 @@ function resolveProbeProcessExecutable(executable: ProbeProcessExecutable): stri
     case "bash": return process.platform === "win32" ? trustedSystemTool("bash") : "/bin/bash";
     case "bwrap": return trustedSystemTool("bwrap");
     case "docker": return trustedSystemTool("docker");
+    case "seatbelt": return trustedSystemTool("sandbox-exec");
     case "node": return process.execPath;
     default: throw new Error("unsupported probe process executable");
   }

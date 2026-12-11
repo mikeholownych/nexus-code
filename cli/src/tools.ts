@@ -818,6 +818,7 @@ function runReadOnlySandbox(
 const RPC_CANCEL_CONFIRM_MS = 5_000;
 /** Allow the Rust worker to process stdin EOF and clean up owned child process groups before forcing its exit. */
 const RPC_WORKER_SHUTDOWN_GRACE_MS = 5_000;
+const RPC_WORKER_GROUP_KILL_GRACE_MS = 500;
 /** Rust serializes these bounded model-facing results within its byte cap; pretty printing would expand them past it. */
 const COMPACT_MODEL_RESULT_TOOLS: ReadonlySet<string> = new Set(["git_diff", "list_dir", "file_tree"]);
 
@@ -844,6 +845,18 @@ interface FallbackWorker {
 }
 
 const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null, cleanupByProcess: new Map() });
+
+function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
+  if (process.platform !== "win32" && worker.pid !== undefined) {
+    try {
+      process.kill(-worker.pid, signal);
+      return;
+    } catch (error: any) {
+      if (error?.code === "ESRCH") return;
+    }
+  }
+  try { worker.kill(signal); } catch {}
+}
 
 function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): void {
   const resources = channel.cleanupByProcess.get(worker);
@@ -1018,10 +1031,14 @@ export class RustCoreBridge {
   private workerEngine(): "bwrap" | "docker" | "seatbelt" | "none" {
     if (this.workerSandboxMode() === "off") return "none";
     const key = `${String(this.sandbox)}|${this.coreBinaryPath ?? ""}`;
-    if (this.workerBoxCache?.key !== key) {
+    if (this.workerBoxCache?.key !== key || this.workerBoxCache.engine === "none") {
       const launch = this.workerLaunch(["rpc"]);
-      this.workerBoxCache = { key, engine: "refused" in launch ? "none" : launch.engine };
-      if (!("refused" in launch)) launch.cleanup?.();
+      if ("refused" in launch) {
+        this.workerBoxCache = undefined;
+        return "none";
+      }
+      this.workerBoxCache = { key, engine: launch.engine };
+      launch.cleanup?.();
     }
     return this.workerBoxCache.engine;
   }
@@ -1036,10 +1053,12 @@ export class RustCoreBridge {
 
   /** The worker a method is sent to: with a sandboxed worker, everything but commands goes to the files worker. */
   private channelFor(method: string): WorkerChannel {
-    return this.workerIsSandboxed() && !WORKER_COMMAND_METHODS.has(method) ? this.channels.files : this.channels.primary;
+    const splitFiles = this.workerSandboxMode() === "required" || this.workerIsSandboxed();
+    return splitFiles && !WORKER_COMMAND_METHODS.has(method) ? this.channels.files : this.channels.primary;
   }
 
   private roleOf(channel: WorkerChannel): WorkerRole {
+    if (this.workerSandboxMode() === "required") return channel === this.channels.files ? "files" : "commands";
     if (channel === this.channels.files) return "files";
     return this.workerIsSandboxed() ? "commands" : "all";
   }
@@ -1078,10 +1097,15 @@ export class RustCoreBridge {
         cwd: this.workspace,
         // The engine's commands inherit its environment: keep the operator's credentials out of it (command_env.ts).
         env: buildCommandEnvironment(),
+        detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
       });
       channel.process = child;
       channel.cleanupByProcess.set(child, { cleanupSandbox: launch.cleanup, afterExit: [] });
+      if (channel === this.channels.primary && launch.sandboxed) {
+        const key = `${String(this.sandbox)}|${this.coreBinaryPath ?? ""}`;
+        this.workerBoxCache = { key, engine: launch.engine };
+      }
 
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
@@ -1130,7 +1154,9 @@ export class RustCoreBridge {
         worker.stdin?.end();
         worker.stdout?.destroy();
         worker.stderr?.destroy();
-        worker.kill("SIGTERM");
+        signalWorkerTree(worker, "SIGTERM");
+        const forceTreeKill = setTimeout(() => signalWorkerTree(worker, "SIGKILL"), RPC_WORKER_GROUP_KILL_GRACE_MS);
+        forceTreeKill.unref();
       } catch {}
       channel.process = null;
     } else if (!workerWasRunning) {
@@ -1181,7 +1207,7 @@ export class RustCoreBridge {
     channel.retireTimer = setTimeout(() => {
       if (channel.process !== worker || channel.retiring !== worker) return;
       try {
-        worker.kill("SIGKILL");
+        signalWorkerTree(worker, "SIGKILL");
       } catch {}
     }, RPC_WORKER_SHUTDOWN_GRACE_MS);
     channel.retireTimer.unref();

@@ -4,6 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { buildCommandEnvironment } from "../src/command_env.js";
+import { wrapSandboxedCommand } from "../src/sandbox.js";
 
 import {
   createLedger,
@@ -511,9 +513,22 @@ test("validation sandbox requests never fall back to running on the host", async
 test("forced validation cancellation kills the detached command group if its supervisor is stopped", async () => {
   const repo = makeTempGitRepo();
   const stateDir = makeTempStateDir();
-  const survivorMarker = path.join(stateDir.dir, "child-survived-cancellation");
+  const survivorMarker = path.join(repo.dir, "child-survived-cancellation");
   let childPgid: number | undefined;
   try {
+    if (process.platform === "darwin") {
+      const controlMarker = path.join(repo.dir, "seatbelt-write-control");
+      const control = wrapSandboxedCommand(`printf control > '${controlMarker}'`, repo.dir, { mode: "seatbelt", network: false });
+      try {
+        assert.equal(control.sandboxed, true, control.warning);
+        const ran = spawnSync(control.argv![0], control.argv!.slice(1), { cwd: repo.dir, env: buildCommandEnvironment(), encoding: "utf8" });
+        assert.equal(ran.status, 0, ran.stderr);
+        assert.equal(fs.readFileSync(controlMarker, "utf8"), "control", "Seatbelt allows the uncancelled workspace-write control");
+      } finally {
+        control.cleanup?.();
+        fs.rmSync(controlMarker, { force: true });
+      }
+    }
     const mgr = new ValidationCommandManager({ baseDir: path.join(stateDir.dir, "val-cmds") });
     const started = await mgr.startCheck({
       taskId: "task-validation-cancel-escalation",

@@ -17,15 +17,16 @@ export function differentialCommandEnvironment(source: NodeJS.ProcessEnv = proce
 export function sandboxedExecutor(workspace: string): DifferentialExecutor {
   return (command, input) => new Promise((resolve) => {
     const w = wrapSandboxedCommand(command, workspace, { network: false });
+    const cleanup = () => { try { w.cleanup?.(); } catch { /* cleanup failure must not strand the result promise */ } };
     if (!w.sandboxed || !w.argv?.length) {
-      w.cleanup?.();
+      cleanup();
       return resolve({ exit: null, output: "", error: w.warning ?? "no sandbox engine available" });
     }
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(w.argv[0], w.argv.slice(1), { cwd: workspace, env: differentialCommandEnvironment(), stdio: ["pipe", "pipe", "pipe"] });
     } catch (error) {
-      w.cleanup?.();
+      cleanup();
       return resolve({ exit: null, output: "", error: String(error) });
     }
     let output = "";
@@ -40,10 +41,10 @@ export function sandboxedExecutor(workspace: string): DifferentialExecutor {
     child.stdin?.on("error", () => {});
     child.stdin?.end(input);
     const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, DIFFERENTIAL_TIMEOUT_MS);
-    child.on("error", (e) => { clearTimeout(timer); w.cleanup?.(); resolve({ exit: null, output: "", error: String(e) }); });
+    child.on("error", (e) => { clearTimeout(timer); cleanup(); resolve({ exit: null, output: "", error: String(e) }); });
     child.on("close", (code) => {
       clearTimeout(timer);
-      w.cleanup?.();
+      cleanup();
       resolve({ exit: code, output, timedOut, ...(capped ? { error: "output over the cap" } : {}) });
     });
   });

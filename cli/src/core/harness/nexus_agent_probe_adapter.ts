@@ -20,7 +20,7 @@ export interface NexusAgentProbeOptions {
   credentialOrigin?: string;
   maxSteps?: number;
   temperature?: number;
-  sandbox?: "auto" | "bwrap" | "docker" | "none";
+  sandbox?: "auto" | "bwrap" | "docker" | "seatbelt" | "none";
   network?: boolean;
 }
 
@@ -167,7 +167,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
       const cmd = input.case.expected?.verifierCommand;
       if (turnOk && cmd && !probeSignal.aborted) {
         const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
-        if (!sandboxed.sandboxed || !sandboxed.argv?.length || (sandboxed.engine !== "bwrap" && sandboxed.engine !== "docker")) {
+        if (!sandboxed.sandboxed || !sandboxed.argv?.length || (sandboxed.engine !== "bwrap" && sandboxed.engine !== "docker" && sandboxed.engine !== "seatbelt")) {
           sandboxed.cleanup?.();
           status = "BLOCKED";
           verifierPass = null;

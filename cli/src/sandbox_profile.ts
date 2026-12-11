@@ -134,7 +134,7 @@ export function describeSandboxPosture(i: { sandbox: boolean | string | undefine
     profile,
     explicit,
     // Read-only confinement is Bubblewrap only; a Docker setting is shown as it is (its commands are refused).
-    engine: i.readOnly ? (engine === "docker" ? "docker" : "bwrap") : engine,
+    engine: i.readOnly ? (engine === "docker" ? "docker" : process.platform === "darwin" ? "seatbelt" : "bwrap") : engine,
     // An unconfined command has the host's network.
     network: i.readOnly ? false : on ? i.network : true,
     readOnly: i.readOnly,
@@ -164,7 +164,10 @@ const LEGACY_ENGINE_WORD = /^\s*(auto|bwrap|docker|seatbelt|none)\s*$/i;
 export function expandSandboxProfile<T extends { sandbox?: unknown; readOnly?: unknown; sandboxNetwork?: unknown }>(options: T, networkEnv: boolean): { options: T; profile?: SandboxProfileName; notices: string[] } {
   const raw = options?.sandbox;
   if (raw === undefined || raw === null || raw === false || raw === true) return { options, notices: [] };
-  if (typeof raw === "string" && LEGACY_ENGINE_WORD.test(raw)) return { options, notices: [] };
+  if (typeof raw === "string" && LEGACY_ENGINE_WORD.test(raw)) {
+    const engine = raw.trim().toLowerCase() as SandboxProfileEngine;
+    return engine === raw ? { options, notices: [] } : { options: { ...options, sandbox: engine }, notices: [] };
+  }
   const parsed = parseSandboxValue(raw as string);
   const profile = parsed.profile;
   // Unreachable: a value with no profile is a legacy engine word, returned above. Kept so a grammar change fails closed.

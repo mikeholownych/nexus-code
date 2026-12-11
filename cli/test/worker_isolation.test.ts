@@ -521,6 +521,16 @@ describe("what happens when the box cannot be built", () => {
     assert.equal((bridge("auto") as any).workerSandboxMode(), "required");
   });
 
+  test("a cached engine refusal never routes file tools through a command-capable worker", () => {
+    const b = bridge("auto");
+    (b as any).workerBoxCache = {
+      key: `${String((b as any).sandbox)}|${(b as any).coreBinaryPath ?? ""}`,
+      engine: "none",
+    };
+    assert.equal((b as any).channelFor("read_file"), (b as any).channels.files);
+    assert.equal((b as any).roleOf((b as any).channels.primary), "commands");
+  });
+
   test("coreBinaryCandidates includes NEXUS_CORE_BIN and common install/home locations", () => {
     const prev = process.env.NEXUS_CORE_BIN;
     const prevHome = process.env.HOME;

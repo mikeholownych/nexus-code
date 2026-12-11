@@ -33,7 +33,7 @@ export class RealProbeAdapter implements ProbeAdapter {
       const cmd = input.case.expected?.verifierCommand;
       if (cmd) {
         const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
-        const useSandbox = sandboxed.sandboxed && !!sandboxed.argv?.length && (sandboxed.engine === "bwrap" || sandboxed.engine === "docker");
+        const useSandbox = sandboxed.sandboxed && !!sandboxed.argv?.length && (sandboxed.engine === "bwrap" || sandboxed.engine === "docker" || sandboxed.engine === "seatbelt");
         if (!useSandbox) sandboxed.cleanup?.();
         if (!useSandbox && !this.opts.allowUnsandboxed) {
           const blocked: ProbeResult = {
@@ -57,11 +57,11 @@ export class RealProbeAdapter implements ProbeAdapter {
         observations.push(useSandbox ? `os_sandbox=${sandboxed.engine}` : "os_sandbox=UNSANDBOXED_EXPLICIT_OVERRIDE");
         const probeId = `hprobe_${randomUUID()}`;
         const containerName = useSandbox && sandboxed.engine === "docker" ? `nexus-hir-${probeId.slice(-24)}` : undefined;
-        const executable = useSandbox ? (sandboxed.engine === "bwrap" ? "bwrap" : "docker") : "bash";
+        const executable = useSandbox ? sandboxed.engine === "bwrap" ? "bwrap" : sandboxed.engine === "docker" ? "docker" : "seatbelt" : "bash";
         let args = useSandbox ? sandboxed.argv!.slice(1) : ["-s"];
         if (containerName && args[0] === "run") args.splice(1, 0, "--name", containerName);
         const sandboxedInput = useSandbox
-          ? prepareSandboxedProbeCommand(sandboxed.engine as "bwrap" | "docker", [sandboxed.argv![0], ...args])
+          ? prepareSandboxedProbeCommand(sandboxed.engine as "bwrap" | "docker" | "seatbelt", [sandboxed.argv![0], ...args])
           : undefined;
         if (sandboxedInput) args = sandboxedInput.args;
         const r = await runProbeProcess(executable, args, {
