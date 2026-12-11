@@ -1926,7 +1926,8 @@
         "auto",
         "bwrap",
         "docker",
-        "none"
+        "none",
+        "seatbelt"
       ]
     },
     "SandboxEventKind": {
@@ -2438,7 +2439,7 @@
         },
         "schema_version": {
           "description": "Version of this document's schema. Always the first member.",
-          "const": 3
+          "const": 4
         },
         "startedAt": {
           "type": "string"
@@ -2676,7 +2677,8 @@
           "enum": [
             "bwrap",
             "docker",
-            "none"
+            "none",
+            "seatbelt"
           ]
         },
         "network": {

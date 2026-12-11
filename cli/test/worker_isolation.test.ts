@@ -443,16 +443,20 @@ describe("what happens when the box cannot be built", () => {
   });
 
   test("`--sandbox` (auto) without an enforcing engine refuses before starting a worker", async () => {
-    const empty = fs.mkdtempSync(path.join(root || "/var/tmp", "empty-path-"));
-    process.env.PATH = empty;
-    const b = new RustCoreBridge(workspace, "bash", core, false, false, true);
+    const unavailable = {
+      availability: () => false,
+      command: {
+        resolveTrustedSystemTool: () => undefined,
+        dockerAvailable: () => false,
+      },
+    };
+    const b = new RustCoreBridge(workspace, "bash", core, false, false, true, false, unavailable);
     bridges.push(b);
     const res = await b.executeTool("read_file", { path: "a.txt" });
     assert.equal(res.success, false, JSON.stringify(res).slice(0, 300));
     assert.match(String(res.error), /Worker isolation violation: .*--sandbox none/);
     assert.equal((b as any).channels.primary.process, null, "no worker starts outside a sandbox");
     assert.equal((b as any).channels.files.process, null, "no files worker starts outside a sandbox");
-    fs.rmSync(empty, { recursive: true, force: true });
   });
 
   test("`--sandbox docker` with no Docker fails closed: no worker is started outside a container", { skip: process.platform !== "linux" ? "Linux only" : !core ? "the Rust core is not built" : false }, async () => {

@@ -129,8 +129,14 @@ describe("doctor findings name the actual failure", () => {
     assert.equal(finding.status, "skip");
     assert.match(finding.explanation, /Effective sandbox profile: unconfined/);
     const expectedEngine = process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bubblewrap (bwrap)" : "auto";
-    assert.ok(finding.evidence.some((e) => e === `${expectedEngine}: available` || e === `${expectedEngine}: not available`));
-    assert.match(finding.action ?? "", /--sandbox :workspace/);
+    const engineAvailable = finding.evidence.some((e) => e === `${expectedEngine}: available`);
+    assert.ok(engineAvailable || finding.evidence.some((e) => e === `${expectedEngine}: not available`));
+    assert.match(finding.action ?? "", engineAvailable ? /--sandbox :workspace/ : /--sandbox none/);
+  });
+
+  test("sandbox.confinement names the explicit opt-out when no enforcing engine is available", async () => {
+    const finding = find(await doctor({ config: cfg(), sandboxAvailability: () => false }), "sandbox.confinement")!;
+    assert.match(finding.action ?? "", /Install the platform sandbox engine .* explicitly pass --sandbox none/);
   });
 
   test("sandbox.confinement follows the resolved configuration, not the raw flag, for every way to ask for a sandbox (#795)", async () => {

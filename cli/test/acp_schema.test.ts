@@ -87,6 +87,10 @@ test("the schema carries the contract's closed lists: stop reasons, tool kinds a
   assert.deepEqual(Object.keys(defs.AcpError.properties), ["code", "data", "message"]);
 });
 
+test("the published verification schema includes the macOS Seatbelt engine", () => {
+  assert.deepEqual(schema.$defs.VerifySandbox.properties.engine.enum.slice().sort(), ["bwrap", "docker", "none", "seatbelt"]);
+});
+
 test("every example message of the mapping tests validates against the schema, and survives the wire", () => {
   assert.ok(AGENT_EXAMPLES.length >= 30 && CLIENT_EXAMPLES.length >= 10);
   for (const { name, message } of [...AGENT_EXAMPLES, ...CLIENT_EXAMPLES]) {
