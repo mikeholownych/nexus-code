@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { DOCKER_SANDBOX_IMAGE, isSandboxAvailable } from "../src/sandbox.js";
+import { DOCKER_SANDBOX_IMAGE, isBwrapAvailable, isSandboxAvailable } from "../src/sandbox.js";
 import { runVerifierShell } from "../src/tester.js";
 import { renderVerifyText, sandboxedVerifierCommand, type VerifySandboxBox } from "../src/core/verify.js";
 import { BASE_FILES, GOOD, MATH_FIXED, commit, consume, consumeResult, fakeEngines, head, runCli, verifyInProcess, withRepos, writeFiles } from "./helpers/verify_fixture.js";
@@ -36,7 +36,6 @@ const HOSTILE_NAME = "dep dir; $(touch INJECTED) `touch INJECTED` 'q' \"d\"\nlin
 // ---- 1. The command line ----
 
 test("bwrap composition: only the run's own tree is writable, the scratch directory is covered, dependency directories are bound read-only, the environment is the verifier's, and the network is off unless asked", () => {
-  const engines = fakeEngines({ bwrap: "records" });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-box-"));
   try {
     const scratch = path.join(root, "scratch");
@@ -47,10 +46,11 @@ test("bwrap composition: only the run's own tree is writable, the scratch direct
     const box: VerifySandboxBox = { engine: "bwrap", network: false, scratch, readOnlyDirs: [dependency] };
     const environment = { PATH: "/usr/bin:/bin", HOME: "/home/someone", LANG: "C" };
     const command = "npm test && echo 'a b' \"$HOME\"";
-    const built = withPath(engines.PATH, () => sandboxedVerifierCommand(command, directory, box, { environment }));
+    const built = sandboxedVerifierCommand(command, directory, box, { environment });
     assert.ok("argv" in built, JSON.stringify(built));
     const argv = built.argv;
-    assert.equal(argv[0], "bwrap");
+    assert.equal(path.isAbsolute(argv[0]), true, "the sandbox launcher is resolved before startup rather than searched on PATH");
+    assert.equal(fs.statSync(argv[0]).uid, 0, "the launcher comes from a root-owned system directory");
     assert.deepEqual(argv.slice(-3), ["bash", "-c", command], "the command is one argument of the shell inside the box");
 
     // The wrapper's profile: a read-only host, a private /tmp, no host processes.
@@ -78,17 +78,15 @@ test("bwrap composition: only the run's own tree is writable, the scratch direct
 
     // The network: off by default, on only when the box says so.
     assert.ok(argv.includes("--unshare-net"));
-    const open = withPath(engines.PATH, () => sandboxedVerifierCommand(command, directory, { ...box, network: true }, { environment }));
+    const open = sandboxedVerifierCommand(command, directory, { ...box, network: true }, { environment });
     assert.ok("argv" in open && !open.argv.includes("--unshare-net"));
 
-    // The shell line is those arguments, each quoted: run through a real shell, the stand-in engine receives them unchanged
-    // and nothing named in a path is executed.
-    const ran = spawnSync("bash", ["-c", built.command], { cwd: root, env: { ...process.env, PATH: engines.PATH }, encoding: "utf8" });
+    // The shell line is those arguments, each quoted. Parse it without running the sandboxed verifier command.
+    const ran = spawnSync("bash", ["-n", "-c", built.command], { cwd: root, encoding: "utf8" });
     assert.equal(ran.status, 0, ran.stderr);
-    assert.deepEqual(engines.argvOf("bwrap"), argv.slice(1));
     assert.equal(fs.existsSync(path.join(root, "INJECTED")), false, "a path was interpreted by the shell");
   } finally {
-    for (const dir of [root, engines.dir]) fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -169,10 +167,10 @@ test("docker composition: the wrapper's hardened profile with only the run's own
 });
 
 test("composition without the engine: no command line is returned, so there is nothing to run outside a sandbox", () => {
-  const engines = fakeEngines({ bwrap: "refuses", docker: "refuses" });
+  const engines = fakeEngines({ docker: "refuses" });
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-box-"));
   try {
-    for (const engine of ["bwrap", "docker"] as const) {
+    for (const engine of ["docker"] as const) {
       const built = withPath(engines.PATH, () => sandboxedVerifierCommand("npm test", directory, { engine, network: false, scratch: directory, readOnlyDirs: [] }, { environment: {} }));
       assert.ok("unavailable" in built && built.unavailable.length > 0, `${engine}: ${JSON.stringify(built)}`);
       assert.equal("command" in built, false);
@@ -189,9 +187,9 @@ test("--sandbox with an engine that is not usable is BLOCKED (SANDBOX_UNAVAILABL
     const base = head(repo);
     const fixed = commit(repo, GOOD);
     const marker = path.join(repo, "..", `${path.basename(repo)}-ran`);
-    const engines = fakeEngines({ bwrap: "refuses", docker: "refuses" });
+    const engines = fakeEngines({ docker: "refuses" });
     try {
-      for (const engine of ["bwrap", "docker", "auto"] as const) {
+      for (const engine of ["docker"] as const) {
         const run = await verifyInProcess(
           { worktree: repo, base, head: fixed },
           { verifierCommand: `touch '${marker}'; node --test`, deliverables: ["src/math.js"], sandbox: { engine } },
@@ -244,26 +242,28 @@ test("CLI: sandbox defaults to auto, --sandbox takes auto, bwrap, docker or none
     const engines = fakeEngines({ bwrap: "refuses", docker: "refuses" });
     try {
       const common = ["-w", repo, "--base", base, "--head", fixed, "--verifier", "node --test", "--deliverable-file", "src/math.js", "--json"];
-      const [unknown, defaultRefused, refused, none, networkNone] = await Promise.all([
+      const [unknown, defaultRun, dockerRefused, none, networkNone] = await Promise.all([
         runCli([...common, "--sandbox", "chroot"]),
         runCli(common, { PATH: engines.PATH }),
-        runCli([...common, "--sandbox", "bwrap", "--sandbox-network"], { PATH: engines.PATH }),
+        runCli([...common, "--sandbox", "docker", "--sandbox-network"], { PATH: engines.PATH }),
         runCli([...common, "--sandbox", "none"], { PATH: engines.PATH }),
         runCli([...common, "--sandbox", "none", "--sandbox-network"]),
       ]);
       assert.equal(unknown.code, 2);
       assert.match(consume(unknown).error, /not a sandbox setting|--sandbox takes/);
-      const defaultBlocked = consumeResult(defaultRefused);
-      assert.equal(defaultRefused.code, 3);
-      assert.equal(defaultBlocked.reason, "SANDBOX_UNAVAILABLE", "the default must not run verifier code without a sandbox");
-      assert.deepEqual(defaultBlocked.sandbox, { requested: false, engine: "none", network: false, profile: "default" }, "the result distinguishes implicit default confinement from an explicit flag");
-      assert.match(defaultBlocked.detail, /default --sandbox auto was requested/);
-      assert.equal(defaultBlocked.sandboxEvents?.length, 1);
-      assert.equal(defaultBlocked.sandboxEvents![0].engine, "auto");
-      assert.match(defaultBlocked.sandboxEvents![0].reason, /default --sandbox auto was requested/);
-      assert.deepEqual(defaultBlocked.runs, []);
-      const blocked = consumeResult(refused);
-      assert.equal(refused.code, 3);
+      if (isBwrapAvailable()) {
+        const defaultSandboxed = consumeResult(defaultRun);
+        assert.equal(defaultRun.code, 0, defaultSandboxed.detail);
+        assert.deepEqual(defaultSandboxed.sandbox, { requested: false, engine: "bwrap", network: false, profile: "default" }, "implicit native confinement is applied without recording an explicit request");
+      } else {
+        const defaultBlocked = consumeResult(defaultRun);
+        assert.equal(defaultRun.code, 3);
+        assert.equal(defaultBlocked.reason, "SANDBOX_UNAVAILABLE");
+        assert.match(defaultBlocked.detail, /default --sandbox auto was requested/);
+        assert.deepEqual(defaultBlocked.runs, []);
+      }
+      const blocked = consumeResult(dockerRefused);
+      assert.equal(dockerRefused.code, 3);
       assert.equal(blocked.reason, "SANDBOX_UNAVAILABLE");
       assert.deepEqual(blocked.runs, []);
       const plain = consumeResult(none);

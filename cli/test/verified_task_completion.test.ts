@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 import {
   createLedger,
@@ -31,7 +31,7 @@ import {
   setTaskScope,
   TaskCompletionInvariantError,
 } from "../src/core/task_contract.js";
-import { ValidationCommandManager } from "../src/core/validation_commands.js";
+import { runWithSandboxCleanupOnFailure, shellCommandForSandboxArgv, ValidationCommandManager } from "../src/core/validation_commands.js";
 import { DurableStateManager, CURRENT_STATE_SCHEMA_VERSION } from "../src/core/state.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
 import { SessionDiffTracker } from "../src/core/session_diff.js";
@@ -60,6 +60,21 @@ function makeTempStateDir(prefix = "nexus-v132-state-"): { dir: string; cleanup:
     cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
   };
 }
+
+test("durable validation keeps sandbox argv boundaries when encoding its shell command", () => {
+  const script = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
+  const args = [process.execPath, "-e", script, "profile with spaces", "an apostrophe's path"];
+  const command = shellCommandForSandboxArgv(args);
+  const result = spawnSync("/bin/sh", ["-c", command], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, JSON.stringify(args.slice(3)));
+});
+
+test("failed durable validation setup cleans the sandbox temporary directory", () => {
+  let cleaned = 0;
+  assert.throws(() => runWithSandboxCleanupOnFailure(() => { cleaned++; }, () => { throw new Error("disk full"); }), /disk full/);
+  assert.equal(cleaned, 1);
+});
 
 async function waitFor<T>(fn: () => T | Promise<T>, pred: (v: T) => boolean, timeoutMs = 8000): Promise<T> {
   const deadline = Date.now() + timeoutMs;

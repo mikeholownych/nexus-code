@@ -49,6 +49,18 @@ const DEFAULT_CANCEL_GRACE_MS = 3_000;
 const DEFAULT_START_READY_WAIT_MS = 2_000;
 const SAFE_ID = /^[A-Za-z0-9._-]{1,96}$/;
 
+export function runWithSandboxCleanupOnFailure<T>(cleanup: (() => void) | undefined, operation: () => T): T {
+  try { return operation(); } catch (error) {
+    try { cleanup?.(); } catch { /* preserve the setup error */ }
+    throw error;
+  }
+}
+
+export function shellCommandForSandboxArgv(argv: readonly string[]): string {
+  if (argv.length === 0) throw new Error("A sandbox launch requires an executable argument.");
+  return argv.map(quoteForShell).join(" ");
+}
+
 export interface CommandAuthorizationRequest {
   command: string;
   cwd: string;
@@ -497,15 +509,15 @@ export class ValidationCommandManager {
         sandboxRefusal = wrapped.denial?.reason ?? wrapped.warning ?? `Requested ${sandboxMode} sandbox could not be applied.`;
         effectiveSandbox = `${sandboxMode}:denied`;
       } else {
-        executionCommand = wrapped.command;
+        executionCommand = runWithSandboxCleanupOnFailure(sandboxCleanup, () => wrapped.argv?.length ? shellCommandForSandboxArgv(wrapped.argv) : wrapped.command);
         effectiveSandbox = wrapped.engine;
       }
     }
-    const effectiveEnvironmentProfile = buildEnvironmentProfile({
+    const effectiveEnvironmentProfile = runWithSandboxCleanupOnFailure(sandboxCleanup, () => buildEnvironmentProfile({
       shell,
       sandbox: effectiveSandbox,
       externalFingerprint: fingerprint.externalFingerprint,
-    });
+    }));
 
     // 2. Mandatory ExecutionSpine / Policy / Approval / Read-Only authorization BEFORE spawn.
     let auth: CommandAuthorizationDecision;
@@ -586,10 +598,10 @@ export class ValidationCommandManager {
       attemptNumber: matchingChecks.length + 1,
       ...(latestMatch ? { retryOf: latestMatch.checkId } : {}),
     };
-    this.persistRecord(options.taskId, initialRecord, options.ledger);
+    runWithSandboxCleanupOnFailure(sandboxCleanup, () => this.persistRecord(options.taskId, initialRecord, options.ledger));
 
     // 4. Write private launch config & spawn detached supervisor with scrubbed environment.
-    writePrivateFile(
+    runWithSandboxCleanupOnFailure(sandboxCleanup, () => writePrivateFile(
       cfgPath,
       JSON.stringify({
         checkId,
@@ -603,7 +615,7 @@ export class ValidationCommandManager {
         maxLogBytes: MAX_LOG_BYTES,
         ...(sandboxCleanupPath ? { sandboxCleanupPath } : {}),
       }),
-    );
+    ));
 
     const scrubbedEnv = buildCommandEnvironment();
     let child: ReturnType<typeof spawn>;

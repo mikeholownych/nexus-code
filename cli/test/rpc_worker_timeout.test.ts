@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { once } from "node:events";
+import { once, type EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { CORE_PROTOCOL_VERSION, RustCoreBridge } from "../src/tools.js";
 import { getBuildIdentity } from "../src/build_identity.js";
@@ -80,6 +80,45 @@ test("an unanswered RPC retires its worker and does not leave pending calls behi
     assert.equal(fs.readFileSync(starts, "utf8").trim().split("\n").length, 2);
   } finally {
     bridge.shutdown();
+  }
+});
+
+test("a retiring worker only runs cleanup callbacks owned by its own launch", { skip: process.platform === "win32", timeout: 10_000 }, async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  const cleaned: string[] = [];
+  const workerScript = `
+const readline = require("node:readline");
+const input = readline.createInterface({ input: process.stdin });
+input.on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "hello") process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+});
+input.on("close", () => setTimeout(() => process.exit(0), 1500));
+process.on("SIGTERM", () => setTimeout(() => process.exit(0), 1500));
+`;
+  const launches = ["A", "B"].map((name) => ({
+    command: process.execPath,
+    args: ["-e", workerScript],
+    sandboxed: true,
+    engine: "seatbelt",
+    cleanup: () => cleaned.push(name),
+  }));
+  Object.defineProperty(bridge, "workerLaunch", { value: () => launches.shift() });
+  const channels = Reflect.get(bridge, "channels") as { primary: { process: EventEmitter | null } };
+  const channel = channels.primary;
+  const executeViaRpc = Reflect.get(bridge, "executeViaRpc") as (method: string, args: Record<string, unknown>) => Promise<{ success: boolean }>;
+  try {
+    assert.equal((await executeViaRpc.call(bridge, "hello", {})).success, true);
+    const retiringWorker = channel.process;
+    assert.ok(retiringWorker);
+    const oldClose = once(retiringWorker, "close");
+    const cleanupChannel = Reflect.get(bridge, "cleanupChannel") as (channel: unknown) => void;
+    cleanupChannel.call(bridge, channel);
+    assert.equal((await executeViaRpc.call(bridge, "hello", {})).success, true);
+    await oldClose;
+    assert.deepEqual(cleaned, ["A"], "the old close handler cannot clean up the replacement worker");
+  } finally {
+    await bridge.shutdown();
   }
 });
 

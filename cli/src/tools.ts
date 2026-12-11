@@ -835,8 +835,7 @@ interface WorkerChannel {
   handshakeError: Error | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
-  cleanupSandbox?: () => void;
-  cleanupAfterExit: Array<() => void>;
+  cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
 }
 
 interface FallbackWorker {
@@ -844,7 +843,19 @@ interface FallbackWorker {
   stopped: Promise<void>;
 }
 
-const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null, cleanupAfterExit: [] });
+const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null, cleanupByProcess: new Map() });
+
+function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): void {
+  const resources = channel.cleanupByProcess.get(worker);
+  if (!resources) return;
+  channel.cleanupByProcess.delete(worker);
+  if (resources.cleanupSandbox) {
+    try { resources.cleanupSandbox(); } catch { /* best effort after worker exit */ }
+  }
+  for (const cleanup of resources.afterExit) {
+    try { cleanup(); } catch { /* best effort after worker exit */ }
+  }
+}
 
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
@@ -1062,8 +1073,6 @@ export class RustCoreBridge {
     channel.refusal = undefined;
     const command = launch.command;
     const spawnArgs = launch.args;
-    channel.cleanupSandbox = launch.cleanup;
-
     try {
       const child = spawn(command, spawnArgs, {
         cwd: this.workspace,
@@ -1072,6 +1081,7 @@ export class RustCoreBridge {
         stdio: ["pipe", "pipe", "pipe"],
       });
       channel.process = child;
+      channel.cleanupByProcess.set(child, { cleanupSandbox: launch.cleanup, afterExit: [] });
 
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
@@ -1091,18 +1101,13 @@ export class RustCoreBridge {
       });
 
       child.on("close", () => {
-        if (channel.cleanupSandbox) {
-          try { channel.cleanupSandbox(); } catch { /* best effort after worker exit */ }
-          channel.cleanupSandbox = undefined;
-        }
-        for (const cleanup of channel.cleanupAfterExit.splice(0)) {
-          try { cleanup(); } catch { /* best effort after worker exit */ }
-        }
+        cleanupWorkerResources(channel, child);
         if (channel.process === child) this.cleanupChannel(channel);
       });
 
       return child;
     } catch {
+      try { launch.cleanup?.(); } catch { /* best effort after worker launch failure */ }
       this.cleanupChannel(channel);
       return null;
     }
@@ -1120,15 +1125,7 @@ export class RustCoreBridge {
     channel.retireTimer = null;
     if (channel.process) {
       const worker = channel.process;
-      const cleanupSandbox = channel.cleanupSandbox;
-      channel.cleanupSandbox = undefined;
-      if (cleanupSandbox) {
-        const cleanup = () => {
-          try { cleanupSandbox(); } catch { /* best effort after worker exit */ }
-        };
-        if (worker.exitCode !== null || worker.signalCode !== null) cleanup();
-        else worker.once("close", cleanup);
-      }
+      if (worker.exitCode !== null || worker.signalCode !== null) cleanupWorkerResources(channel, worker);
       try {
         worker.stdin?.end();
         worker.stdout?.destroy();
@@ -1136,13 +1133,9 @@ export class RustCoreBridge {
         worker.kill("SIGTERM");
       } catch {}
       channel.process = null;
-    } else if (channel.cleanupSandbox) {
-      try { channel.cleanupSandbox(); } catch { /* best effort after worker exit */ }
-      channel.cleanupSandbox = undefined;
-    }
-    if (!workerWasRunning) {
-      for (const cleanup of channel.cleanupAfterExit.splice(0)) {
-        try { cleanup(); } catch { /* best effort after worker exit */ }
+    } else if (!workerWasRunning) {
+      for (const worker of channel.cleanupByProcess.keys()) {
+        if (worker.exitCode !== null || worker.signalCode !== null) cleanupWorkerResources(channel, worker);
       }
     }
     channel.retiring = null;
@@ -2224,7 +2217,9 @@ export class RustCoreBridge {
       if (commandSandboxCleanup) {
         const channel = this.channelFor(toolName);
         if (rawResult?.outcomeUnknown && channel.process && channel.retiring === channel.process) {
-          channel.cleanupAfterExit.push(commandSandboxCleanup);
+          const resources = channel.cleanupByProcess.get(channel.process);
+          if (resources) resources.afterExit.push(commandSandboxCleanup);
+          else commandSandboxCleanup();
         } else commandSandboxCleanup();
       }
       if (isFileMutation && mutationTarget) {

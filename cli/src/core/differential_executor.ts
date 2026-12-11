@@ -5,9 +5,14 @@
  */
 import { spawn } from "node:child_process";
 import { wrapSandboxedCommand } from "../sandbox.js";
+import { buildCommandEnvironment } from "../command_env.js";
 import { DIFFERENTIAL_MAX_OUTPUT_CHARS, type DifferentialExecutor } from "./regression_obligations.js";
 
 export const DIFFERENTIAL_TIMEOUT_MS = 30_000;
+
+export function differentialCommandEnvironment(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return buildCommandEnvironment(source);
+}
 
 export function sandboxedExecutor(workspace: string): DifferentialExecutor {
   return (command, input) => new Promise((resolve) => {
@@ -18,7 +23,7 @@ export function sandboxedExecutor(workspace: string): DifferentialExecutor {
     }
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(w.argv[0], w.argv.slice(1), { cwd: workspace, stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(w.argv[0], w.argv.slice(1), { cwd: workspace, env: differentialCommandEnvironment(), stdio: ["pipe", "pipe", "pipe"] });
     } catch (error) {
       w.cleanup?.();
       return resolve({ exit: null, output: "", error: String(error) });

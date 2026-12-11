@@ -20,6 +20,8 @@ export interface SandboxOptions {
   customBwrapArgs?: string[];
   /** Directories to hide from the command in addition to those registered with `hideDirectoryFromSandbox`. */
   hideDirectories?: readonly string[];
+  /** Exact executable or data files a sandboxed command must read outside its workspace. */
+  readOnlyPaths?: readonly string[];
 }
 
 const hiddenDirectories = new Set<string>();
@@ -367,8 +369,10 @@ export function quoteForShell(arg: string): string {
  * Check if bubblewrap (bwrap) sandbox utility is installed
  */
 export function isBwrapAvailable(): boolean {
+  const bwrap = trustedSystemTool("bwrap");
+  if (!bwrap) return false;
   try {
-    execFileSync("bwrap", ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
+    execFileSync(bwrap, ["--version"], { stdio: ["ignore", "ignore", "ignore"], timeout: 2000 });
     return true;
   } catch {
     return false;
@@ -406,17 +410,22 @@ export function isSeatbeltAvailable(): boolean {
 }
 
 /** Build a Seatbelt invocation without launching it. */
-export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories"> = {}): string[] {
+export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths"> = {}): string[] {
   const absWorkspace = resolveSeatbeltWorkspace(workspace);
   const state = stateRootPlan(absWorkspace);
   if (state?.refusal) throw new Error(state.refusal);
   return buildSeatbeltCommand(cmd, absWorkspace, options, state);
 }
 
-function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories">, state: StateRootPlan, tempDirectory?: string): string[] {
+function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths">, state: StateRootPlan, tempDirectory?: string): string[] {
   const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
+  const readOnlyPaths = [...new Set((options.readOnlyPaths ?? []).map((candidate) => {
+    const resolved = fs.realpathSync(candidate);
+    if (!fs.statSync(resolved).isFile()) throw new Error(`Seatbelt read-only path is not a file: ${candidate}`);
+    return resolved;
+  }))];
   const shell = options.shell || "/bin/sh";
   let shellExecutable = shell;
   try { shellExecutable = fs.realpathSync(shell); } catch { /* command launch will report an unavailable shell */ }
@@ -434,7 +443,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   if (!options.readOnlyHost) allow.push('(allow file-write* (literal "/dev/null"))');
   // getcwd and executable path traversal need metadata on their parent directories, but not directory contents.
   const pathParents = new Set<string>();
-  for (const protectedPath of [absWorkspace, shellExecutable]) {
+  for (const protectedPath of [absWorkspace, shellExecutable, ...readOnlyPaths]) {
     let parent = path.dirname(protectedPath);
     while (parent !== path.dirname(parent)) {
       pathParents.add(parent);
@@ -507,6 +516,9 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   allow.push(...deny);
   for (const mount of homeMounts) {
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
+  }
+  for (const readOnlyPath of readOnlyPaths) {
+    allow.push(`(allow file-read* (literal ${quoteProfilePath(readOnlyPath)}))`);
   }
   // Cargo's toolchain root is admitted, but these credential files remain hidden after that child grant.
   for (const file of HOME_MASKED_FILES) for (const home of homes) {
@@ -814,7 +826,7 @@ function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): s
 
 /** Exercise the actual mount boundary, not just the presence of a binary. */
 function probeBwrapSandbox(): boolean {
-  if (!isBwrapAvailable()) return false;
+  if (!trustedSystemTool("bwrap") || !isBwrapAvailable()) return false;
   const root = fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-"));
   const workspace = path.join(root, "workspace");
   const outside = path.join(root, "outside.txt");
@@ -909,7 +921,7 @@ function wrapSeatbeltWorker(workerPath: string, workerArgs: readonly string[], w
     return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
   }
   const exec = `exec ${[workerPath, ...workerArgs].map(quoteForShell).join(" ")}`;
-  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network });
+  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network, readOnlyPaths: [workerPath] });
   if (!wrapped.sandboxed || wrapped.engine !== "seatbelt" || !wrapped.argv?.length) {
     const warning = wrapped.warning ?? "The Seatbelt profile could not be built for the worker.";
     return { sandboxed: false, engine: "none", warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
@@ -1193,8 +1205,9 @@ export function wrapSandboxedCommand(
 
   // 1. Try Bubblewrap (bwrap)
   if (mode === "bwrap" || (mode === "auto" && process.platform === "linux" && isBwrapAvailable())) {
-    if (!isBwrapAvailable() && mode === "bwrap") {
-      const reason = "Bubblewrap (bwrap) is requested but not found in PATH; no command was run. Install it or explicitly pass --sandbox none to run unconfined.";
+    const bwrapExecutable = trustedSystemTool("bwrap");
+    if (!bwrapExecutable) {
+      const reason = "Bubblewrap (bwrap) is requested but no trusted system installation is available; no command was run. Install it or explicitly pass --sandbox none to run unconfined.";
       return {
         command: cmd,
         sandboxed: false,
@@ -1205,7 +1218,7 @@ export function wrapSandboxedCommand(
     }
 
     const userHome = path.resolve(process.env.HOME || os.homedir());
-    const bwrapArgs: string[] = ["bwrap"];
+    const bwrapArgs: string[] = [bwrapExecutable];
     const networkAllowed = !options.readOnlyHost && options.network !== false && (options.network === true || sandboxNetworkEnabled());
 
     if (options.readOnlyHost) {
