@@ -100,7 +100,23 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     nativeAvailable = true;
     assert.equal(status.backend, expectedBackend);
 
-    assert.deepEqual(getKeychainSecret(account, options), { status: "not_found", backend: expectedBackend });
+    if (process.platform === "darwin" && process.env.NEXUS_KEYCHAIN_PLATFORM_SEED_WITH_SECURITY_ACCESS === "1") {
+      // The hosted runner has no person to answer the SecurityAgent prompt for a brand-new item's ACL.
+      // Seed only this random test item, with access limited to Apple's security utility, then verify
+      // the Nexus backend can update, read, and delete that same native item without a GUI prompt.
+      const seedSecret = randomBytes(24).toString("hex");
+      const seed = spawnSync("/usr/bin/security", ["-i"], {
+        input: `add-generic-password -U -s "${service}" -a "${account}" -w "${seedSecret}" -T "/usr/bin/security"\n`,
+        env,
+        encoding: "utf8",
+        timeout: 30000,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      assert.equal(seed.status, 0, `Could not seed the isolated Keychain item: ${seed.error?.message ?? seed.stderr}`);
+      assert.deepEqual(getKeychainSecret(account, options), { status: "found", value: seedSecret, backend: expectedBackend });
+    } else {
+      assert.deepEqual(getKeychainSecret(account, options), { status: "not_found", backend: expectedBackend });
+    }
     const nativeWrite = setKeychainSecret(account, secret, options);
     if (!nativeWrite.stored) {
       const afterFailedWrite = getKeychainSecret(account, options);

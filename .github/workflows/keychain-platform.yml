@@ -56,6 +56,7 @@ jobs:
         working-directory: cli
         env:
           NEXUS_KEYCHAIN_PLATFORM_TEST: "1"
+          NEXUS_KEYCHAIN_PLATFORM_SEED_WITH_SECURITY_ACCESS: "1"
         run: |
           set -euo pipefail
           RUN_HOME="$(mktemp -d)"
