@@ -30,7 +30,8 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     ? path.resolve(configuredHome)
     : fs.mkdtempSync(path.join(os.tmpdir(), "nexus-keychain-platform-"));
   const ownsHome = configuredHome === undefined;
-  const env = { ...process.env, HOME: home };
+  const nativeKeychainHome = process.env.NEXUS_KEYCHAIN_PLATFORM_NATIVE_HOME;
+  const env = { ...process.env, HOME: nativeKeychainHome ?? home };
   delete env.NEXUS_DISABLE_KEYCHAIN;
   const service = `nexus-platform-test-${process.pid}-${randomBytes(6).toString("hex")}`;
   const expectedBackend = process.platform === "darwin" ? "macos-keychain" : "linux-libsecret";
@@ -149,8 +150,13 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     assert.equal(readApiKey(variable, options), undefined);
   } finally {
     // The test account is scoped to an isolated Nexus config home and unique service. Remove
-    // it even after assertion failures so the ephemeral native-platform runner retains no test credentials.
-    try { if (nativeAvailable) deleteApiKey(variable, options); } finally {
+    // it even after assertion failures and confirm the ephemeral runner retains no test credential.
+    try {
+      if (nativeAvailable) {
+        deleteApiKey(variable, options);
+        assert.equal(getKeychainSecret(account, options).status, "not_found", "native keychain test credential must be removed");
+      }
+    } finally {
       if (ownsHome) fs.rmSync(home, { recursive: true, force: true });
     }
   }

@@ -61,6 +61,7 @@ jobs:
           RUN_HOME="$(mktemp -d)"
           chmod 700 "$RUN_HOME"
           export NEXUS_KEYCHAIN_PLATFORM_HOME="$RUN_HOME"
+          export NEXUS_KEYCHAIN_PLATFORM_NATIVE_HOME="$HOME"
           cleanup() {
             python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$RUN_HOME"
           }
