@@ -163,22 +163,35 @@ test("the shard legs reuse a core build that only a push run can write, and stil
   assert.doesNotMatch(read("release.yml"), /core\/target\n|actions\/cache\/restore/, "nor is the published one");
 });
 
+test("macOS unit tests launch the release core built in the isolated Cargo target directory", () => {
+  const macos = jobSection(read("ci.yml"), "macos-arm64");
+  const runUnit = macos.indexOf("npm --prefix cli run test:unit");
+  assert.ok(runUnit >= 0, "the macOS job runs the unit tier");
+  assert.match(
+    macos,
+    /run: NEXUS_CORE_BIN="\$CARGO_TARGET_DIR\/release\/harness-core" npm --prefix cli run test:unit/,
+    "the bridge uses the core binary built under CARGO_TARGET_DIR instead of silently falling back to cargo run",
+  );
+});
+
 test("the required test-matrix checks fail unless every gate and every shard leg succeeded", () => {
   const ci = read("ci.yml");
   const aggregate = jobSection(ci, "test-matrix");
   // Check names `test-matrix (22)` and `test-matrix (24)` come from the job id and this matrix; a `name:` would change them.
   assert.match(aggregate, /^ {8}node: \[22, 24\]$/m);
   assert.doesNotMatch(aggregate, /^ {4}name:/m);
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64\]$/m);
   // A skipped required check counts as passing, so the job must run whatever happened to the jobs it needs.
   assert.match(aggregate, /^ {4}if: \$\{\{ always\(\) \}\}$/m);
   assert.doesNotMatch(aggregate, /continue-on-error/);
   assert.match(aggregate, /GATES_RESULT: \$\{\{ needs\.test-gates\.result \}\}/);
   assert.match(aggregate, /SHARDS_RESULT: \$\{\{ needs\.test-shard\.result \}\}/);
   assert.match(aggregate, /COVERAGE_RESULT: \$\{\{ needs\.diff-coverage\.result \}\}/);
+  assert.match(aggregate, /MACOS_RESULT: \$\{\{ needs\.macos-arm64\.result \}\}/);
   assert.match(aggregate, /^ {10}test "\$GATES_RESULT" = success$/m);
   assert.match(aggregate, /^ {10}test "\$SHARDS_RESULT" = success$/m);
   assert.match(aggregate, /^ {10}test "\$COVERAGE_RESULT" = success$/m);
+  assert.match(aggregate, /^ {10}test "\$MACOS_RESULT" = success$/m);
   const coverage = jobSection(ci, "diff-coverage");
   assert.match(coverage, /^ {4}name: diff coverage$/m, "changed-line coverage is a named required job");
   assert.match(coverage, /diff_coverage\.mjs --lcov cli\/coverage\/unit-lcov\.info --base "\$NEXUS_CHANGED_BASE" --min 6\.37/);
@@ -191,9 +204,9 @@ test("superseded pull-request runs are cancelled, push runs never are, and every
   const ci = read("ci.yml");
   assert.match(ci, /^concurrency:\n {2}group: ci-\$\{\{ github\.event_name == 'pull_request' && format\('pr-\{0\}', github\.event\.pull_request\.number\) \|\| format\('run-\{0\}', github\.run_id\) \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
   const names = [...ci.slice(ci.indexOf("\njobs:")).matchAll(/^ {2}([a-zA-Z0-9_-]+):$/gm)].map((match) => match[1]);
-  assert.deepEqual(names, ["test-gates", "test-shard", "test-matrix", "linux-x86_64", "diff-coverage"]);
+  assert.deepEqual(names, ["test-gates", "test-shard", "macos-arm64", "test-matrix", "linux-x86_64", "diff-coverage"]);
   for (const name of names) assert.match(jobSection(ci, name), /^ {4}timeout-minutes: \d+$/m, `${name} has a job timeout`);
-  const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*\n {10}persist-credentials: false/g) ?? [];
+  const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*(?:\n {10}ref: [^\n]+)?\n {10}persist-credentials: false/g) ?? [];
   assert.equal(checkouts.length, (ci.match(/uses: actions\/checkout@/g) ?? []).length, "no checkout leaves the token in the clone");
 });
 

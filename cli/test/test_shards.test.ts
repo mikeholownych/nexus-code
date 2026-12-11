@@ -117,7 +117,11 @@ test("both CLI shards execute every file once with separate throwaway homes", as
       else process.env.NEXUS_TEST_DURATIONS_OUT = previousDurationsOut;
     }
     const measured = JSON.parse(fs.readFileSync(durationsOut, "utf8"));
-    assert.equal(Object.keys(measured).length, 4, "both concurrent processes' durations land in the one output file");
+    assert.equal(
+      Object.keys(measured).length,
+      4,
+      `both concurrent processes should record one duration per fixture file: ${JSON.stringify(measured)}`,
+    );
     assert.ok(Object.values(measured).every((seconds) => typeof seconds === "number" && seconds >= 0));
     assert.deepEqual(fs.readdirSync(path.dirname(durationsOut)), ["test-durations.json"], "the per-process parts are removed");
     const observed = fs.readdirSync(markers);
