@@ -17,6 +17,7 @@ import {
   pinBase, VerifyService, VERIFY_MAX_RESULT_BYTES, VERIFY_RECEIPT_STORE_SIZE, VERIFY_WORKER_TAG,
   type PinnedBase, type VerifyRunner, type VerifyServiceConfig, type VerifyServiceDeps, type VerifyWorkerReply,
 } from "../src/core/verify_service.js";
+import { VERIFY_RESULT_SCHEMA_VERSION } from "../src/verify_contract.js";
 import { makeHome, processGone, waitUntil } from "./helpers/fixtures.js";
 import { assertVerifyResult, BAD, BASE_FILES, commit, GOOD, head, withRepos, writeFiles } from "./helpers/verify_fixture.js";
 
@@ -26,7 +27,7 @@ const sha256 = (text: string) => createHash("sha256").update(text, "utf8").diges
 
 /** A document with the members the service reads; the schema is checked where the real worker produced the result. */
 const canned = (verdict = "BLOCKED", extra: Record<string, unknown> = {}): any => ({
-  schema_version: 3, verdict, outcome: verdict === "VERIFIED" ? "VERIFIED" : "NOT_ESTABLISHED",
+  schema_version: VERIFY_RESULT_SCHEMA_VERSION, verdict, outcome: verdict === "VERIFIED" ? "VERIFIED" : "NOT_ESTABLISHED",
   ...(verdict === "VERIFIED" ? {} : { reason: "VERIFIER_NOT_APPROVED", detail: "approval needed" }), exitCode: 3, runs: [], ...extra,
 });
 

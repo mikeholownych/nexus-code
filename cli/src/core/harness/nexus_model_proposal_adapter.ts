@@ -17,7 +17,7 @@ export interface NexusModelProposalOptions {
   credentialOrigin?: string;
   maxSteps?: number;
   temperature?: number;
-  sandbox?: "auto" | "bwrap" | "docker" | "none";
+  sandbox?: "auto" | "bwrap" | "docker" | "seatbelt" | "none";
   network?: boolean;
 }
 

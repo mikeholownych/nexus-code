@@ -419,7 +419,8 @@ async function hardenedRun(calls: Array<{ name: string; args: object }>, hiddenC
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-eval-hardened-"));
   try {
     const config = path.join(root, "config.json");
-    fs.writeFileSync(config, JSON.stringify({ name: "nexus@mock", agent: "nexus", endpoint: gw.url, model: "m", runs: 1, steps: 20, minutes: 5, hardenedChecks: true }));
+    // eval/run.mjs already confines this child. Avoid a nested default engine dependency inside its sandbox.
+    fs.writeFileSync(config, JSON.stringify({ name: "nexus@mock", agent: "nexus", endpoint: gw.url, model: "m", runs: 1, steps: 20, minutes: 5, hardenedChecks: true, args: ["--sandbox", "none"] }));
     let taskArgs: string[] = [];
     if (hiddenCommand) {
       const tasks = path.join(root, "tasks");

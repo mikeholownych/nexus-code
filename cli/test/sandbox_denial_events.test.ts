@@ -24,6 +24,7 @@ after(() => { for (const dir of dirs) fs.rmSync(dir, { recursive: true, force: t
 test("the engine label is profile-agnostic and normalises the config forms", () => {
   assert.equal(sandboxEngineLabel("bwrap"), "bwrap");
   assert.equal(sandboxEngineLabel(" DOCKER "), "docker");
+  assert.equal(sandboxEngineLabel("Seatbelt"), "seatbelt");
   assert.equal(sandboxEngineLabel("none"), "none");
   assert.equal(sandboxEngineLabel(true), "auto");
   assert.equal(sandboxEngineLabel(false), "none");
