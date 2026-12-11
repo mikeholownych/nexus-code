@@ -16,38 +16,38 @@ use ratatui::{
 };
 use serde::Deserialize;
 
-#[path = "nexus_tui/protocol.rs"]
-mod protocol;
-#[path = "nexus_tui/review.rs"]
-mod review;
+#[path = "nexus_tui/cards.rs"]
+pub mod cards;
 #[path = "nexus_tui/composer.rs"]
 mod composer;
-#[path = "nexus_tui/slash.rs"]
-mod slash;
-#[path = "nexus_tui/redact.rs"]
-mod redact;
-#[path = "nexus_tui/sidecar.rs"]
-mod sidecar;
-#[path = "nexus_tui/models.rs"]
-mod models;
-#[path = "nexus_tui/theme.rs"]
-mod theme;
-#[path = "nexus_tui/highlight.rs"]
-mod highlight;
 #[path = "nexus_tui/diff_view.rs"]
 mod diff_view;
+#[path = "nexus_tui/highlight.rs"]
+mod highlight;
 #[path = "nexus_tui/inspector.rs"]
 pub mod inspector;
-#[path = "nexus_tui/markdown.rs"]
-mod markdown;
+#[path = "nexus_tui/live.rs"]
+mod live;
 #[path = "nexus_tui/live_state.rs"]
 mod live_state;
 #[path = "nexus_tui/live_view.rs"]
 mod live_view;
-#[path = "nexus_tui/live.rs"]
-mod live;
-#[path = "nexus_tui/cards.rs"]
-pub mod cards;
+#[path = "nexus_tui/markdown.rs"]
+mod markdown;
+#[path = "nexus_tui/models.rs"]
+mod models;
+#[path = "nexus_tui/protocol.rs"]
+mod protocol;
+#[path = "nexus_tui/redact.rs"]
+mod redact;
+#[path = "nexus_tui/review.rs"]
+mod review;
+#[path = "nexus_tui/sidecar.rs"]
+mod sidecar;
+#[path = "nexus_tui/slash.rs"]
+mod slash;
+#[path = "nexus_tui/theme.rs"]
+mod theme;
 
 const ACCENT: Color = Color::Cyan;
 const MUTED: Color = Color::Reset;
@@ -329,10 +329,7 @@ fn render_header(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
         _ => theme_accent(&data.theme),
     };
     let mut top_spans = vec![
-        Span::styled(
-            " NEXUS ",
-            badge_style(&data.theme),
-        ),
+        Span::styled(" NEXUS ", badge_style(&data.theme)),
         Span::styled(
             "  WORKSPACE  ",
             Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
@@ -462,11 +459,14 @@ fn render_context(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
                 ),
                 Span::styled(
                     diff_view::safe_text(validation),
-                    semantic_style(&data.theme, if validation == "PASSED" {
-                        Color::Green
-                    } else {
-                        Color::Yellow
-                    }),
+                    semantic_style(
+                        &data.theme,
+                        if validation == "PASSED" {
+                            Color::Green
+                        } else {
+                            Color::Yellow
+                        },
+                    ),
                 ),
             ]),
             Line::from(vec![
@@ -615,18 +615,18 @@ fn render_detail(frame: &mut ratatui::Frame, data: &Snapshot, state: &AppState) 
                 .map(|line| Line::from(line.as_str()))
                 .collect::<Vec<_>>(),
         ))
-            .scroll((state.scroll, 0))
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .title(format!(
-                        "  {} · evidence · Esc close · ↑↓ scroll  ",
-                        diff_view::safe_text(&item.title)
-                    ))
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme_accent(&data.theme)))
-                    .style(Style::default().bg(SURFACE)),
-            ),
+        .scroll((state.scroll, 0))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .title(format!(
+                    "  {} · evidence · Esc close · ↑↓ scroll  ",
+                    diff_view::safe_text(&item.title)
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(theme_accent(&data.theme)))
+                .style(Style::default().bg(SURFACE)),
+        ),
         area,
     );
 }
@@ -744,8 +744,14 @@ mod tests {
             .lines()
             .position(|row| row.contains("VALIDATION"))
             .expect("validation summary remains visible");
-        assert!(validation_row >= 9, "short terminals should stack the context below activity: {rows}");
-        assert!(rows.contains("Verify behavior"), "active milestone stays visible: {rows}");
+        assert!(
+            validation_row >= 9,
+            "short terminals should stack the context below activity: {rows}"
+        );
+        assert!(
+            rows.contains("Verify behavior"),
+            "active milestone stays visible: {rows}"
+        );
     }
 
     #[test]
@@ -861,7 +867,10 @@ mod tests {
         ] {
             let style = semantic_style("monochrome", color);
             assert_eq!(style.fg, Some(Color::Reset));
-            assert!(style.add_modifier.contains(modifier), "{color:?}: {style:?}");
+            assert!(
+                style.add_modifier.contains(modifier),
+                "{color:?}: {style:?}"
+            );
         }
         let badge = badge_style("monochrome");
         assert!(badge.fg.is_none() || badge.fg == Some(Color::Reset));
@@ -874,18 +883,32 @@ mod tests {
         let mut state = AppState::default();
         draw_snapshot(&mut terminal, &fixture(), &mut state, theme::Depth::Mono).unwrap();
         let cells = &terminal.backend().buffer().content;
-        assert!(cells.iter().all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset));
-        assert!(cells.iter().any(|cell| cell.symbol() == "N" && cell.modifier.contains(Modifier::REVERSED)));
+        assert!(
+            cells
+                .iter()
+                .all(|cell| cell.fg == Color::Reset && cell.bg == Color::Reset)
+        );
+        assert!(
+            cells
+                .iter()
+                .any(|cell| cell.symbol() == "N" && cell.modifier.contains(Modifier::REVERSED))
+        );
     }
 
     #[test]
     fn compact_labels_fit_terminal_cells_and_show_control_characters_safely() {
         let cjk = one_line("界界界", 4);
-        assert!(unicode_width::UnicodeWidthStr::width(cjk.as_str()) <= 4, "{cjk:?}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(cjk.as_str()) <= 4,
+            "{cjk:?}"
+        );
         assert!(cjk.ends_with('…'), "{cjk:?}");
 
         let emoji = one_line("👩‍👩‍👧‍👦abcd", 5);
-        assert!(unicode_width::UnicodeWidthStr::width(emoji.as_str()) <= 5, "{emoji:?}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(emoji.as_str()) <= 5,
+            "{emoji:?}"
+        );
         assert!(emoji.ends_with('…'), "{emoji:?}");
 
         let control = one_line("safe\u{1b}[31m", 20);

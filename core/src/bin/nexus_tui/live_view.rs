@@ -13,7 +13,9 @@ use crate::cards::{self, CardsState, StatusGroup, StatusPill, ToolCallCard, Tool
 use crate::composer::{ComposerLayout, PREFIX_WIDTH};
 use crate::diff_view::approval_safe_text;
 use crate::diff_view::{self, CardContext, Fit, Geometry, Palette};
-use crate::inspector::{self, Action as InspectorAction, InspectorData, InspectorState, ModifiedFile, PlanItem};
+use crate::inspector::{
+    self, Action as InspectorAction, InspectorData, InspectorState, ModifiedFile, PlanItem,
+};
 use crate::live_state::{
     Approval, Detail, DiffReview, DiffViewMode, Entry, Focus, Link, LiveLayout, LiveState, Loaded,
     Overlay, ReceiptPanel, ReviewFocus, ReviewScope, SessionScope, SteerState, Tone, ToolRecord,
@@ -450,7 +452,11 @@ fn render_live_inner(
     let expanded_chrome = presentation.is_some() && state.overlay.is_none();
     let composer_index = if expanded_chrome { 3 } else { 2 };
     let mut constraints = if expanded_chrome {
-        vec![Constraint::Length(2), Constraint::Min(1), Constraint::Length(1)]
+        vec![
+            Constraint::Length(2),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ]
     } else {
         vec![Constraint::Length(1), Constraint::Min(1)]
     };
@@ -460,15 +466,16 @@ fn render_live_inner(
         .constraints(constraints)
         .split(area);
     if expanded_chrome {
-        let status_rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[0]);
+        let status_rows =
+            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[0]);
         render_status(frame, status_rows[0], state);
         render_status_details(frame, status_rows[1], state);
     } else {
         render_status_legacy(frame, rows[0], state);
     }
-    let inspector_visible = presentation.as_deref().is_some_and(|p| {
-        p.inspector_visible(area.width) && state.overlay.is_none()
-    });
+    let inspector_visible = presentation
+        .as_deref()
+        .is_some_and(|p| p.inspector_visible(area.width) && state.overlay.is_none());
     let content = if inspector_visible {
         let drawer_width = inspector::DRAWER_WIDTH.min(rows[1].width);
         Layout::horizontal([Constraint::Min(1), Constraint::Length(drawer_width)]).split(rows[1])
@@ -488,7 +495,12 @@ fn render_live_inner(
         } => render_crash(frame, transcript_area, *code, reason, stderr),
         _ if state.transcript.is_empty() => render_empty(frame, transcript_area),
         _ => {
-            let drawn = render_transcript(frame, transcript_area, state, presentation.as_deref().map(|p| &p.cards));
+            let drawn = render_transcript(
+                frame,
+                transcript_area,
+                state,
+                presentation.as_deref().map(|p| &p.cards),
+            );
             layout.scroll_limit = drawn.limit;
             layout.followed = state.follow.then_some(drawn.back);
             layout.top = drawn.top;
@@ -500,7 +512,10 @@ fn render_live_inner(
     if inspector_visible {
         if let Some(presentation) = presentation.as_deref() {
             let files = inspector_files(state);
-            let plan = [PlanItem { text: "No plan reported", complete: false }];
+            let plan = [PlanItem {
+                text: "No plan reported",
+                complete: false,
+            }];
             let data = InspectorData {
                 plan: &plan,
                 files: &files,
@@ -511,7 +526,12 @@ fn render_live_inner(
         }
     }
     if expanded_chrome {
-        render_turn_strip(frame, rows[2], state, presentation.as_deref().and_then(|p| p.usage.as_deref()));
+        render_turn_strip(
+            frame,
+            rows[2],
+            state,
+            presentation.as_deref().and_then(|p| p.usage.as_deref()),
+        );
     }
     let max_hint = usize::from(area.width.saturating_sub(4));
     let raw_hint = if expanded_chrome {
@@ -568,7 +588,8 @@ fn render_live_inner(
         Some(Overlay::CheckpointChoice {
             message, selected, ..
         }) => {
-            layout.overlay_rows = render_checkpoint_choice(frame, transcript_area, message, *selected);
+            layout.overlay_rows =
+                render_checkpoint_choice(frame, transcript_area, message, *selected);
         }
         Some(Overlay::Help { scroll }) => {
             (layout.overlay_rows, layout.overlay_limit) = render_help(
@@ -581,10 +602,12 @@ fn render_live_inner(
             );
         }
         Some(Overlay::Detail(detail)) => {
-            (layout.overlay_rows, layout.overlay_limit) = render_detail(frame, transcript_area, detail);
+            (layout.overlay_rows, layout.overlay_limit) =
+                render_detail(frame, transcript_area, detail);
         }
         Some(Overlay::Receipt(panel)) => {
-            (layout.overlay_rows, layout.overlay_limit) = render_receipt(frame, transcript_area, panel);
+            (layout.overlay_rows, layout.overlay_limit) =
+                render_receipt(frame, transcript_area, panel);
         }
         Some(Overlay::Models(picker)) => render_models(frame, transcript_area, picker),
         Some(Overlay::Connect(flow)) => render_connect(frame, transcript_area, flow),
@@ -2549,7 +2572,11 @@ fn render_status_details(frame: &mut Frame, area: Rect, state: &LiveState) {
         return;
     };
     let percent = used.saturating_mul(100) / limit;
-    let gauge_width = if area.width >= 160 { 40 } else { area.width.clamp(1, 24) };
+    let gauge_width = if area.width >= 160 {
+        40
+    } else {
+        area.width.clamp(1, 24)
+    };
     let columns =
         Layout::horizontal([Constraint::Min(1), Constraint::Length(gauge_width)]).split(area);
     cards::render_status_groups(frame, columns[0], &groups);
@@ -2627,7 +2654,6 @@ fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, usage: Op
         area,
     );
 }
-
 
 fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
     let session = &state.session;
@@ -2846,7 +2872,12 @@ struct TranscriptFrame {
 /// Only the entries needed to fill the window are laid out, so the cost follows the window, not the transcript.
 /// The exception is the anchored entry while scrolled back: it is laid out once per frame and wrapped from the
 /// anchored line to its end to find the distance to the bottom, so that frame costs O(that entry plus the entries below it).
-fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState, cards: Option<&CardsState>) -> TranscriptFrame {
+fn render_transcript(
+    frame: &mut Frame,
+    area: Rect,
+    state: &LiveState,
+    cards: Option<&CardsState>,
+) -> TranscriptFrame {
     let transcript = &state.transcript;
     let selected = state.selected.filter(|_| state.focus == Focus::Transcript);
     let height = usize::from(area.height);
@@ -2877,7 +2908,10 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState, cards: Op
             },
         );
         if let (Some(cards), Entry::Tool { call_id, .. }) = (cards, &transcript[index])
-            && let Some(card_index) = cards.cards().iter().position(|card| card.call_id == *call_id)
+            && let Some(card_index) = cards
+                .cards()
+                .iter()
+                .position(|card| card.call_id == *call_id)
         {
             let separator = usize::from(index > 0 && transcript[index - 1].card().is_some());
             let height = usize::from(cards.card_height(card_index).unwrap_or(1));
@@ -3003,19 +3037,37 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState, cards: Op
     );
     if let Some(cards) = cards {
         for (index, entry) in transcript.iter().enumerate() {
-            let Entry::Tool { call_id, .. } = entry else { continue; };
-            let Some(card_index) = cards.cards().iter().position(|card| card.call_id == *call_id) else { continue; };
-            let Some(first) = row_entries.iter().position(|row_entry| *row_entry == index) else { continue; };
-            let visible_rows = row_entries[first..].iter().take_while(|row_entry| **row_entry == index).count();
+            let Entry::Tool { call_id, .. } = entry else {
+                continue;
+            };
+            let Some(card_index) = cards
+                .cards()
+                .iter()
+                .position(|card| card.call_id == *call_id)
+            else {
+                continue;
+            };
+            let Some(first) = row_entries.iter().position(|row_entry| *row_entry == index) else {
+                continue;
+            };
+            let visible_rows = row_entries[first..]
+                .iter()
+                .take_while(|row_entry| **row_entry == index)
+                .count();
             let separator = usize::from(index > 0 && transcript[index - 1].card().is_some());
             let card_row = first.saturating_add(separator);
             let card_visible_rows = visible_rows.saturating_sub(separator);
-            if card_visible_rows == 0 || card_row >= usize::from(area.height) { continue; }
+            if card_visible_rows == 0 || card_row >= usize::from(area.height) {
+                continue;
+            }
             let rect = Rect::new(
                 area.x,
-                area.y.saturating_add(u16::try_from(card_row).unwrap_or(area.height)),
+                area.y
+                    .saturating_add(u16::try_from(card_row).unwrap_or(area.height)),
                 area.width,
-                u16::try_from(card_visible_rows).unwrap_or(area.height).min(area.height),
+                u16::try_from(card_visible_rows)
+                    .unwrap_or(area.height)
+                    .min(area.height),
             );
             cards::render_tool_card(frame, rect, cards, card_index);
         }
@@ -4197,11 +4249,23 @@ mod tests {
         for (width, height) in [(80u16, 24u16), (120, 40), (160, 50)] {
             let rendered = draw_with_presentation(&state, &mut presentation, width, height);
             let rows = rendered.lines().collect::<Vec<_>>();
-            assert!(rows[0].contains("app") && rows[0].contains("main"), "{width}x{height}: {rendered}");
-            assert!(rows[1].contains("review") && rows[1].contains("off") && rows[1].contains("17%"), "{width}x{height}: {rendered}");
+            assert!(
+                rows[0].contains("app") && rows[0].contains("main"),
+                "{width}x{height}: {rendered}"
+            );
+            assert!(
+                rows[1].contains("review") && rows[1].contains("off") && rows[1].contains("17%"),
+                "{width}x{height}: {rendered}"
+            );
             let strip = rows[usize::from(height) - 3];
-            assert!(strip.contains("1:05") && strip.contains("step 7") && strip.contains("cargo test"), "{width}x{height}: {rendered}");
-            assert!(strip.contains("tab cards") && strip.contains("enter expand"), "{width}x{height}: {rendered}");
+            assert!(
+                strip.contains("1:05") && strip.contains("step 7") && strip.contains("cargo test"),
+                "{width}x{height}: {rendered}"
+            );
+            assert!(
+                strip.contains("tab cards") && strip.contains("enter expand"),
+                "{width}x{height}: {rendered}"
+            );
         }
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
@@ -4229,7 +4293,10 @@ mod tests {
 
         presentation.record_turn(None, None, &serde_json::json!({"execution": "FAILED"}));
         let no_receipt = draw_with_presentation(&state, &mut presentation, 160, 50);
-        assert!(!no_receipt.contains("receipt-42"), "receipt ids never go stale");
+        assert!(
+            !no_receipt.contains("receipt-42"),
+            "receipt ids never go stale"
+        );
         assert!(no_receipt.contains("FAILED"));
     }
 
@@ -4247,12 +4314,34 @@ mod tests {
         );
         let mut presentation = LivePresentation::default();
         let narrow = draw_with_presentation(&state, &mut presentation, 80, 24);
-        assert_shows(&narrow, &["▶ Read src/main.rs", "line one", "│ Answer", "code"]);
+        assert_shows(
+            &narrow,
+            &["▶ Read src/main.rs", "line one", "│ Answer", "code"],
+        );
 
-        assert_eq!(state.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)), None);
+        assert_eq!(
+            state.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+            None
+        );
         assert_eq!(state.focus, Focus::Transcript);
-        assert!(presentation.on_key(&mut state, 80, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).0);
-        assert!(presentation.on_key(&mut state, 80, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)).0);
+        assert!(
+            presentation
+                .on_key(
+                    &mut state,
+                    80,
+                    KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)
+                )
+                .0
+        );
+        assert!(
+            presentation
+                .on_key(
+                    &mut state,
+                    80,
+                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+                )
+                .0
+        );
         let expanded = draw_with_presentation(&state, &mut presentation, 80, 24);
         assert_shows(&expanded, &["▼ Read src/main.rs", "line two"]);
 
@@ -4280,8 +4369,15 @@ mod tests {
             120,
             KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
         );
-        assert!(handled && action.is_none(), "first Ctrl+B focuses the auto-visible drawer");
-        let (handled, action) = presentation.on_key(&mut state, 120, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            handled && action.is_none(),
+            "first Ctrl+B focuses the auto-visible drawer"
+        );
+        let (handled, action) = presentation.on_key(
+            &mut state,
+            120,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
         assert!(handled && action.is_none());
         assert!(matches!(state.overlay, Some(Overlay::Review(_))));
 
@@ -4293,7 +4389,10 @@ mod tests {
             KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
         );
         assert!(handled);
-        assert!(draw_with_presentation(&small_state, &mut small_presentation, 80, 24).contains("Inspector"));
+        assert!(
+            draw_with_presentation(&small_state, &mut small_presentation, 80, 24)
+                .contains("Inspector")
+        );
     }
 
     #[test]

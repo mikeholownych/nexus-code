@@ -13,17 +13,17 @@ use std::{
 
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event as TermEvent, KeyCode, KeyEvent,
-        KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event as TermEvent,
+        KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+        MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, terminal,
 };
 
 use crate::live_state::{Action, Link, LiveLayout, LiveState};
-use crate::live_view::{FRAME, LivePresentation, render_live_with_presentation};
 #[cfg(test)]
 use crate::live_view::render_live;
+use crate::live_view::{FRAME, LivePresentation, render_live_with_presentation};
 use crate::protocol::{Command, Event};
 use crate::sidecar::{Sidecar, SidecarMsg, SidecarSpec};
 
@@ -168,7 +168,11 @@ pub fn resolve_spec(
                 if tried.len() > 1 {
                     return Err(format!(
                         "sidecar not found; tried: {}; run `make build` or pass --sidecar PATH",
-                        tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                        tried
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 } else if let Some(single) = tried.first() {
                     return Err(format!(
@@ -176,7 +180,9 @@ pub fn resolve_spec(
                         single.display()
                     ));
                 } else {
-                    return Err("cannot locate cli/dist/sidecar.js; pass --sidecar PATH".to_string());
+                    return Err(
+                        "cannot locate cli/dist/sidecar.js; pass --sidecar PATH".to_string()
+                    );
                 }
             }
         }
@@ -240,7 +246,12 @@ impl LiveApp {
                 SidecarMsg::Event(event) => {
                     let ended = matches!(*event, Event::TurnResult { .. });
                     match event.as_ref() {
-                        Event::TurnResult { receipt_id, usage, turn, .. } => self.presentation.record_turn(
+                        Event::TurnResult {
+                            receipt_id,
+                            usage,
+                            turn,
+                            ..
+                        } => self.presentation.record_turn(
                             receipt_id.as_deref(),
                             usage.as_ref(),
                             turn,
@@ -277,13 +288,16 @@ impl LiveApp {
         if let Some(mut sidecar) = self.sidecar.take() {
             let code = sidecar.reap(grace);
             let reason = match (code, sidecar.signal()) {
-                (None, Some(signal)) => format!("{reason} It was ended by signal {signal}{}.", match signal {
-                    9 => " (SIGKILL)",
-                    15 => " (SIGTERM)",
-                    11 => " (SIGSEGV)",
-                    6 => " (SIGABRT)",
-                    _ => "",
-                }),
+                (None, Some(signal)) => format!(
+                    "{reason} It was ended by signal {signal}{}.",
+                    match signal {
+                        9 => " (SIGKILL)",
+                        15 => " (SIGTERM)",
+                        11 => " (SIGSEGV)",
+                        6 => " (SIGABRT)",
+                        _ => "",
+                    }
+                ),
                 _ => reason.to_string(),
             };
             self.state.fail(reason, code, sidecar.stderr_tail());
@@ -333,7 +347,10 @@ fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (16 - 8 * i)));
         for i in 0..4 {
             if i <= chunk.len() {
                 out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
@@ -370,7 +387,12 @@ static PASTE_ON: AtomicBool = AtomicBool::new(false);
 
 /// Whether mouse capture is wanted: on unless `NEXUS_TUI_MOUSE` is `off` (also `0`, `false`, `no`, `none`).
 pub(crate) fn mouse_enabled(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no" | "none"))
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no" | "none"
+        )
+    })
 }
 
 /// Asks the terminal for button presses and the wheel in SGR form (modes 1000 and 1006), and nothing else: no drag or
@@ -448,7 +470,12 @@ struct TerminalGuard;
 const DRAIN_BUDGET: Duration = Duration::from_millis(300);
 
 /// Reads and drops input until nothing arrives for `quiet` (at most `limit` events and `budget`); returns how many were dropped.
-fn drain_input(mut next: impl FnMut(Duration) -> io::Result<Option<TermEvent>>, quiet: Duration, limit: usize, budget: Duration) -> usize {
+fn drain_input(
+    mut next: impl FnMut(Duration) -> io::Result<Option<TermEvent>>,
+    quiet: Duration,
+    limit: usize,
+    budget: Duration,
+) -> usize {
     let deadline = Instant::now() + budget;
     let mut dropped = 0;
     while dropped < limit && Instant::now() < deadline && matches!(next(quiet), Ok(Some(_))) {
@@ -459,7 +486,18 @@ fn drain_input(mut next: impl FnMut(Duration) -> io::Result<Option<TermEvent>>, 
 
 /// Drops what the terminal sent that nothing will read (mouse reports still in flight when capture was turned off).
 fn drain_terminal_input() {
-    drain_input(|wait| Ok(if event::poll(wait)? { Some(event::read()?) } else { None }), Duration::from_millis(30), 4096, DRAIN_BUDGET);
+    drain_input(
+        |wait| {
+            Ok(if event::poll(wait)? {
+                Some(event::read()?)
+            } else {
+                None
+            })
+        },
+        Duration::from_millis(30),
+        4096,
+        DRAIN_BUDGET,
+    );
 }
 
 /// Discards unread bytes in the tty input queue, so none reaches the shell as typed text once cooked mode is back.
@@ -488,7 +526,8 @@ impl Drop for TerminalGuard {
     }
 }
 
-type LiveTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<crate::theme::SgrWriter<io::Stdout>>>;
+type LiveTerminal =
+    ratatui::Terminal<ratatui::backend::CrosstermBackend<crate::theme::SgrWriter<io::Stdout>>>;
 
 pub fn run_live(spec: SidecarSpec) -> Result<(), Box<dyn std::error::Error>> {
     install_stop_signals();
@@ -499,10 +538,9 @@ pub fn run_live(spec: SidecarSpec) -> Result<(), Box<dyn std::error::Error>> {
     // `try_init` enters raw mode and the alternate screen and installs ratatui's restoring panic hook; its terminal
     // writes plain stdout, so it is replaced by one whose writer turns 256-colour SGR into 16-colour SGR when needed.
     drop(ratatui::try_init()?);
-    let mut terminal = LiveTerminal::new(ratatui::backend::CrosstermBackend::new(crate::theme::SgrWriter::new(
-        io::stdout(),
-        depth == crate::theme::Depth::Ansi16,
-    )))?;
+    let mut terminal = LiveTerminal::new(ratatui::backend::CrosstermBackend::new(
+        crate::theme::SgrWriter::new(io::stdout(), depth == crate::theme::Depth::Ansi16),
+    ))?;
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().name() == Some("main") {
@@ -548,7 +586,11 @@ pub fn run_live(spec: SidecarSpec) -> Result<(), Box<dyn std::error::Error>> {
 
 pub fn maybe_format_exit_breadcrumb(state: &LiveState) -> Option<String> {
     if state.session_saved {
-        state.session.session_id.as_deref().map(format_exit_breadcrumb)
+        state
+            .session
+            .session_id
+            .as_deref()
+            .map(format_exit_breadcrumb)
     } else {
         None
     }
@@ -561,7 +603,9 @@ pub fn format_exit_breadcrumb(session_id: &str) -> String {
 fn draw(terminal: &mut LiveTerminal, app: &mut LiveApp) -> io::Result<()> {
     app.state.set_now(Instant::now());
     let mut layout = LiveLayout::default();
-    terminal.draw(|frame| layout = render_live_with_presentation(frame, &app.state, &mut app.presentation))?;
+    terminal.draw(|frame| {
+        layout = render_live_with_presentation(frame, &app.state, &mut app.presentation)
+    })?;
     app.state.note_layout(layout);
     Ok(())
 }
@@ -572,10 +616,16 @@ fn draw(terminal: &mut LiveTerminal, app: &mut LiveApp) -> io::Result<()> {
 fn pump_guarding_approvals(app: &mut LiveApp, pending: &mut Option<TermEvent>) -> (bool, bool) {
     let before = app.state.approval_id().map(str::to_string);
     let mut changed = app.pump();
-    let opened = app.state.approval_id().is_some_and(|id| before.as_deref() != Some(id));
+    let opened = app
+        .state
+        .approval_id()
+        .is_some_and(|id| before.as_deref() != Some(id));
     if opened {
         let mut typed = false;
-        if pending.as_ref().is_some_and(|event| !matches!(event, TermEvent::Resize(..))) {
+        if pending
+            .as_ref()
+            .is_some_and(|event| !matches!(event, TermEvent::Resize(..)))
+        {
             typed = pending.as_ref().is_some_and(is_typing);
             *pending = None;
         }
@@ -597,17 +647,27 @@ fn pump_guarding_approvals(app: &mut LiveApp, pending: &mut Option<TermEvent>) -
 /// and whether keys or a paste were (the panel says a key was ignored).
 // `fold`, not `any`: every queued event must be read and dropped; `any` would stop at a resize and leave keys queued.
 fn discard_queued_input(queued: impl Iterator<Item = TermEvent>) -> (bool, bool) {
-    queued.fold((false, false), |(resized, typed), event| (resized || matches!(event, TermEvent::Resize(..)), typed || is_typing(&event)))
+    queued.fold((false, false), |(resized, typed), event| {
+        (
+            resized || matches!(event, TermEvent::Resize(..)),
+            typed || is_typing(&event),
+        )
+    })
 }
 
 /// A key press or a paste (input the operator typed), as opposed to a resize, mouse or focus event.
 fn is_typing(event: &TermEvent) -> bool {
-    matches!(event, TermEvent::Key(key) if key.kind == KeyEventKind::Press) || matches!(event, TermEvent::Paste(_))
+    matches!(event, TermEvent::Key(key) if key.kind == KeyEventKind::Press)
+        || matches!(event, TermEvent::Paste(_))
 }
 
 /// The key presses queued behind `first`, read until something else arrives (kept in `pending`). Several presses of
 /// any kind arriving together are typed faster than anyone decides, or pasted by a terminal without bracketed paste.
-fn drain_key_presses(first: KeyEvent, mut next: impl FnMut() -> io::Result<Option<TermEvent>>, pending: &mut Option<TermEvent>) -> io::Result<Vec<KeyEvent>> {
+fn drain_key_presses(
+    first: KeyEvent,
+    mut next: impl FnMut() -> io::Result<Option<TermEvent>>,
+    pending: &mut Option<TermEvent>,
+) -> io::Result<Vec<KeyEvent>> {
     let mut keys = vec![first];
     while let Some(event) = next()? {
         match event {
@@ -624,7 +684,9 @@ fn drain_key_presses(first: KeyEvent, mut next: impl FnMut() -> io::Result<Optio
 
 fn pasteable(key: &KeyEvent) -> bool {
     key.kind == KeyEventKind::Press
-        && !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         && matches!(key.code, KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab)
 }
 
@@ -652,12 +714,20 @@ fn burst_text(keys: &[KeyEvent]) -> Option<String> {
 }
 
 fn is_wheel(mouse: &MouseEvent) -> bool {
-    matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+    matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    )
 }
 
 /// A wheel notch and the wheel notches queued right behind it: every one scrolls, but the screen is drawn once (a
 /// trackpad flings hundreds). The first other event is kept in `pending`.
-fn apply_wheel_run(state: &mut LiveState, first: MouseEvent, mut next: impl FnMut() -> io::Result<Option<TermEvent>>, pending: &mut Option<TermEvent>) -> io::Result<Option<Action>> {
+fn apply_wheel_run(
+    state: &mut LiveState,
+    first: MouseEvent,
+    mut next: impl FnMut() -> io::Result<Option<TermEvent>>,
+    pending: &mut Option<TermEvent>,
+) -> io::Result<Option<Action>> {
     let action = state.on_mouse(first);
     for _ in 0..512 {
         match next()? {
@@ -693,10 +763,12 @@ fn event_loop(
         redraw |= changed;
         // Between frames, on this thread, through the writer the frames use: never inside a draw.
         write_clipboard(terminal.backend_mut(), &mut app.state)?;
-        let frame = app
-            .state
-            .animating()
-            .then(|| app.state.turn_started.map(|t| t.elapsed().as_millis() / FRAME.as_millis()).unwrap_or(0));
+        let frame = app.state.animating().then(|| {
+            app.state
+                .turn_started
+                .map(|t| t.elapsed().as_millis() / FRAME.as_millis())
+                .unwrap_or(0)
+        });
         if frame.is_some() && frame != drawn_frame {
             redraw = true;
         }
@@ -708,7 +780,11 @@ fn event_loop(
         let event = match pending.take() {
             Some(event) => event,
             None => {
-                let wait = if frame.is_some() { INPUT_POLL.min(FRAME) } else { INPUT_POLL };
+                let wait = if frame.is_some() {
+                    INPUT_POLL.min(FRAME)
+                } else {
+                    INPUT_POLL
+                };
                 if !event::poll(wait)? {
                     continue;
                 }
@@ -728,8 +804,22 @@ fn event_loop(
         };
         let action = match event {
             // Several presses at an open approval (a `Left` then a `y` at machine speed included) never answer it.
-            TermEvent::Key(key) if key.kind == KeyEventKind::Press && app.state.approval_id().is_some() && event::poll(Duration::ZERO)? => {
-                let keys = drain_key_presses(key, || Ok(if event::poll(Duration::ZERO)? { Some(event::read()?) } else { None }), &mut pending)?;
+            TermEvent::Key(key)
+                if key.kind == KeyEventKind::Press
+                    && app.state.approval_id().is_some()
+                    && event::poll(Duration::ZERO)? =>
+            {
+                let keys = drain_key_presses(
+                    key,
+                    || {
+                        Ok(if event::poll(Duration::ZERO)? {
+                            Some(event::read()?)
+                        } else {
+                            None
+                        })
+                    },
+                    &mut pending,
+                )?;
                 app.state.on_key_burst(keys)
             }
             TermEvent::Key(key) if pasteable(&key) && event::poll(Duration::ZERO)? => {
@@ -767,7 +857,11 @@ fn event_loop(
             TermEvent::Key(key) if key.kind == KeyEventKind::Press => {
                 let width = terminal.size()?.width;
                 let (handled, action) = app.presentation.on_key(&mut app.state, width, key);
-                if handled { action } else { app.state.on_key(key) }
+                if handled {
+                    action
+                } else {
+                    app.state.on_key(key)
+                }
             }
             TermEvent::Paste(text) => {
                 app.state.on_paste(&text);
@@ -775,8 +869,21 @@ fn event_loop(
             }
             TermEvent::Resize(_, _) => None,
             // Wheel and left button only: releases and anything else neither act nor redraw.
-            TermEvent::Mouse(mouse) if is_wheel(&mouse) => apply_wheel_run(&mut app.state, mouse, || Ok(if event::poll(Duration::ZERO)? { Some(event::read()?) } else { None }), &mut pending)?,
-            TermEvent::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => app.state.on_mouse(mouse),
+            TermEvent::Mouse(mouse) if is_wheel(&mouse) => apply_wheel_run(
+                &mut app.state,
+                mouse,
+                || {
+                    Ok(if event::poll(Duration::ZERO)? {
+                        Some(event::read()?)
+                    } else {
+                        None
+                    })
+                },
+                &mut pending,
+            )?,
+            TermEvent::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                app.state.on_mouse(mouse)
+            }
             _ => continue,
         };
         redraw = true;
@@ -798,7 +905,15 @@ mod tests {
 
     #[test]
     fn base64_matches_the_rfc_4648_vectors() {
-        for (plain, encoded) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+        for (plain, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
             assert_eq!(base64(plain.as_bytes()), encoded, "{plain:?}");
         }
         assert_eq!(base64(&[0xff, 0xfe, 0xfd, 0x00]), "//79AA==");
@@ -810,12 +925,28 @@ mod tests {
         let sequence = osc52_sequence(hostile).unwrap();
         assert!(sequence.starts_with("\u{1b}]52;c;") && sequence.ends_with('\u{7}'));
         let payload = &sequence["\u{1b}]52;c;".len()..sequence.len() - 1];
-        assert!(payload.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')), "{payload:?}");
-        assert_eq!(sequence.matches('\u{1b}').count(), 1, "the only ESC is the framing one");
-        assert_eq!(sequence.matches('\u{7}').count(), 1, "the only BEL is the terminator");
+        assert!(
+            payload
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')),
+            "{payload:?}"
+        );
+        assert_eq!(
+            sequence.matches('\u{1b}').count(),
+            1,
+            "the only ESC is the framing one"
+        );
+        assert_eq!(
+            sequence.matches('\u{7}').count(),
+            1,
+            "the only BEL is the terminator"
+        );
         assert!(osc52_sequence(&"a".repeat(OSC52_MAX_BYTES)).is_some());
         assert!(osc52_sequence(&"a".repeat(OSC52_MAX_BYTES + 1)).is_none());
-        assert!(osc52_sequence(&"é".repeat(OSC52_MAX_BYTES / 2 + 1)).is_none(), "the limit is in bytes");
+        assert!(
+            osc52_sequence(&"é".repeat(OSC52_MAX_BYTES / 2 + 1)).is_none(),
+            "the limit is in bytes"
+        );
         assert!(osc52_enabled(None) && osc52_enabled(Some("on")));
         for off in ["off", "0", "false", "no", "none", " OFF "] {
             assert!(!osc52_enabled(Some(off)), "{off}");
@@ -833,7 +964,13 @@ mod tests {
         );
         write_clipboard(&mut out, &mut state).unwrap();
         let written = String::from_utf8(out.clone()).unwrap();
-        assert_eq!(written, format!("\u{1b}]52;c;{}\u{7}", base64("line\u{1b}]52;c;AAAA\u{7}".as_bytes())));
+        assert_eq!(
+            written,
+            format!(
+                "\u{1b}]52;c;{}\u{7}",
+                base64("line\u{1b}]52;c;AAAA\u{7}".as_bytes())
+            )
+        );
         write_clipboard(&mut out, &mut state).unwrap();
         assert_eq!(out.len(), written.len(), "written once");
     }
@@ -847,23 +984,43 @@ mod tests {
             // fails under a parallel test run on CI; this test needs only the bytes the backend writes.
             let mut terminal = Terminal::with_options(
                 CrosstermBackend::new(crate::theme::SgrWriter::new(&mut raw, true)),
-                ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)) },
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 80, 24)),
+                },
             )
             .unwrap();
             let mut state = LiveState::new();
             state.depth = crate::theme::Depth::Ansi16;
             state.apply(crate::protocol::parse_event(r#"{"v":1,"type":"slash.result","id":"s","command":"copy","success":true,"output":"a","clipboard":"hi"}"#).unwrap());
-            terminal.draw(|frame| { render_live(frame, &state); }).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_live(frame, &state);
+                })
+                .unwrap();
             write_clipboard(terminal.backend_mut(), &mut state).unwrap();
         }
         let text = String::from_utf8_lossy(&raw).into_owned();
         assert!(text.contains("\u{1b}]52;c;aGk=\u{7}"), "{text:?}");
-        assert!(!text.contains("38;5;") && !text.contains("38;2;"), "{text:?}");
-        assert!(text.ends_with("\u{1b}]52;c;aGk=\u{7}"), "the request follows the frame, never inside it: {text:?}");
+        assert!(
+            !text.contains("38;5;") && !text.contains("38;2;"),
+            "{text:?}"
+        );
+        assert!(
+            text.ends_with("\u{1b}]52;c;aGk=\u{7}"),
+            "the request follows the frame, never inside it: {text:?}"
+        );
     }
     #[test]
     fn mouse_capture_is_on_unless_the_operator_turns_it_off() {
-        for on in [None, Some(""), Some("on"), Some("1"), Some("true"), Some("auto"), Some("garbage")] {
+        for on in [
+            None,
+            Some(""),
+            Some("on"),
+            Some("1"),
+            Some("true"),
+            Some("auto"),
+            Some("garbage"),
+        ] {
             assert!(mouse_enabled(on), "{on:?}");
         }
         for off in ["off", "OFF", "Off", "0", "false", "no", "none", " off "] {
@@ -876,11 +1033,17 @@ mod tests {
     fn capture_asks_for_buttons_and_wheel_in_sgr_form_and_no_motion() {
         let mut out = String::new();
         crossterm::Command::write_ansi(&WheelAndClick, &mut out).unwrap();
-        assert_eq!(out, "\x1b[?1000h\x1b[?1006h", "press/release and wheel only: no drag or motion floods");
+        assert_eq!(
+            out, "\x1b[?1000h\x1b[?1006h",
+            "press/release and wheel only: no drag or motion floods"
+        );
         let mut off = String::new();
         crossterm::Command::write_ansi(&DisableMouseCapture, &mut off).unwrap();
         for mode in ["1000", "1002", "1003", "1006"] {
-            assert!(off.contains(&format!("?{mode}l")), "the restore turns {mode} off: {off:?}");
+            assert!(
+                off.contains(&format!("?{mode}l")),
+                "the restore turns {mode} off: {off:?}"
+            );
         }
     }
 
@@ -893,15 +1056,38 @@ mod tests {
             TermEvent::Paste("y\n".into()),
         ];
         let mut source = queued.into_iter();
-        assert_eq!(discard_queued_input(&mut source), (false, true), "no resize among the queued input; keys were");
-        assert!(source.next().is_none(), "everything queued was consumed, none of it handled");
-        let with_resize = vec![TermEvent::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)), TermEvent::Resize(80, 24)];
-        assert_eq!(discard_queued_input(with_resize.into_iter()), (true, true), "a queued resize still redraws");
-        assert_eq!(discard_queued_input(std::iter::once(TermEvent::Resize(80, 24))), (true, false), "a resize alone is not typing");
+        assert_eq!(
+            discard_queued_input(&mut source),
+            (false, true),
+            "no resize among the queued input; keys were"
+        );
+        assert!(
+            source.next().is_none(),
+            "everything queued was consumed, none of it handled"
+        );
+        let with_resize = vec![
+            TermEvent::Key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)),
+            TermEvent::Resize(80, 24),
+        ];
+        assert_eq!(
+            discard_queued_input(with_resize.into_iter()),
+            (true, true),
+            "a queued resize still redraws"
+        );
+        assert_eq!(
+            discard_queued_input(std::iter::once(TermEvent::Resize(80, 24))),
+            (true, false),
+            "a resize alone is not typing"
+        );
     }
 
     fn wheel(kind: MouseEventKind) -> MouseEvent {
-        MouseEvent { kind, column: 3, row: 3, modifiers: KeyModifiers::NONE }
+        MouseEvent {
+            kind,
+            column: 3,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        }
     }
 
     #[test]
@@ -909,12 +1095,33 @@ mod tests {
         let mut state = LiveState::new();
         let mut queue = vec![TermEvent::Mouse(wheel(MouseEventKind::ScrollUp)); 4].into_iter();
         let mut pending = None;
-        let action = apply_wheel_run(&mut state, wheel(MouseEventKind::ScrollUp), || Ok(queue.next()), &mut pending).unwrap();
-        assert_eq!((action, state.scroll_back), (None, 15), "five notches of three rows, in one call");
+        let action = apply_wheel_run(
+            &mut state,
+            wheel(MouseEventKind::ScrollUp),
+            || Ok(queue.next()),
+            &mut pending,
+        )
+        .unwrap();
+        assert_eq!(
+            (action, state.scroll_back),
+            (None, 15),
+            "five notches of three rows, in one call"
+        );
         assert!(pending.is_none() && queue.next().is_none());
         // Another kind of event ends the run and is kept for the loop.
-        let mut queue = vec![TermEvent::Mouse(wheel(MouseEventKind::ScrollDown)), TermEvent::Resize(80, 24), TermEvent::Mouse(wheel(MouseEventKind::ScrollDown))].into_iter();
-        apply_wheel_run(&mut state, wheel(MouseEventKind::ScrollDown), || Ok(queue.next()), &mut pending).unwrap();
+        let mut queue = vec![
+            TermEvent::Mouse(wheel(MouseEventKind::ScrollDown)),
+            TermEvent::Resize(80, 24),
+            TermEvent::Mouse(wheel(MouseEventKind::ScrollDown)),
+        ]
+        .into_iter();
+        apply_wheel_run(
+            &mut state,
+            wheel(MouseEventKind::ScrollDown),
+            || Ok(queue.next()),
+            &mut pending,
+        )
+        .unwrap();
         assert_eq!(state.scroll_back, 9);
         assert!(matches!(pending, Some(TermEvent::Resize(80, 24))));
         assert_eq!(queue.len(), 1, "the notch behind the resize was not read");
@@ -923,20 +1130,63 @@ mod tests {
     #[test]
     fn input_in_flight_is_drained_until_quiet_and_never_forever() {
         let mut left = 5;
-        let dropped = drain_input(|_| Ok((left > 0).then(|| { left -= 1; TermEvent::Resize(1, 1) })), Duration::from_millis(1), 100, Duration::from_secs(5));
+        let dropped = drain_input(
+            |_| {
+                Ok((left > 0).then(|| {
+                    left -= 1;
+                    TermEvent::Resize(1, 1)
+                }))
+            },
+            Duration::from_millis(1),
+            100,
+            Duration::from_secs(5),
+        );
         assert_eq!((dropped, left), (5, 0));
-        assert_eq!(drain_input(|_| Ok(Some(TermEvent::Resize(1, 1))), Duration::from_millis(1), 100, Duration::from_secs(5)), 100, "a flood is bounded by count");
+        assert_eq!(
+            drain_input(
+                |_| Ok(Some(TermEvent::Resize(1, 1))),
+                Duration::from_millis(1),
+                100,
+                Duration::from_secs(5)
+            ),
+            100,
+            "a flood is bounded by count"
+        );
         let started = Instant::now();
-        let slow = drain_input(|_| { std::thread::sleep(Duration::from_millis(20)); Ok(Some(TermEvent::Resize(1, 1))) }, Duration::from_millis(1), usize::MAX, Duration::from_millis(100));
-        assert!(slow < 20 && started.elapsed() < Duration::from_secs(2), "a slow flood is bounded by time: {slow}");
-        assert_eq!(drain_input(|_| Err(io::Error::other("gone")), Duration::from_millis(1), 100, Duration::from_secs(5)), 0, "an error stops it");
+        let slow = drain_input(
+            |_| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok(Some(TermEvent::Resize(1, 1)))
+            },
+            Duration::from_millis(1),
+            usize::MAX,
+            Duration::from_millis(100),
+        );
+        assert!(
+            slow < 20 && started.elapsed() < Duration::from_secs(2),
+            "a slow flood is bounded by time: {slow}"
+        );
+        assert_eq!(
+            drain_input(
+                |_| Err(io::Error::other("gone")),
+                Duration::from_millis(1),
+                100,
+                Duration::from_secs(5)
+            ),
+            0,
+            "an error stops it"
+        );
     }
 
     #[test]
     fn the_session_ends_modes_off_then_drain_then_shutdown_then_drain_again() {
         use std::cell::RefCell;
         let log = RefCell::new(Vec::new());
-        end_session(|| log.borrow_mut().push("modes off"), || log.borrow_mut().push("drain"), || log.borrow_mut().push("shutdown"));
+        end_session(
+            || log.borrow_mut().push("modes off"),
+            || log.borrow_mut().push("drain"),
+            || log.borrow_mut().push("shutdown"),
+        );
         assert_eq!(*log.borrow(), ["modes off", "drain", "shutdown", "drain"]);
     }
 
@@ -944,29 +1194,63 @@ mod tests {
     fn a_mouse_event_is_not_typing_and_does_not_split_a_burst() {
         use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyModifiers, MouseEvent};
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        let wheel = TermEvent::Mouse(MouseEvent { kind: MouseEventKind::ScrollUp, column: 3, row: 3, modifiers: KeyModifiers::NONE });
-        let click = TermEvent::Mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 3, row: 3, modifiers: KeyModifiers::NONE });
-        assert!(!is_typing(&wheel) && !is_typing(&click), "a mouse event is never typing");
+        let wheel = TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 3,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        let click = TermEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 3,
+            row: 3,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(
+            !is_typing(&wheel) && !is_typing(&click),
+            "a mouse event is never typing"
+        );
         // Input queued as an approval opens: mouse events are dropped with it and do not make the panel say a key was ignored.
-        assert_eq!(discard_queued_input(vec![wheel.clone(), click.clone()].into_iter()), (false, false));
+        assert_eq!(
+            discard_queued_input(vec![wheel.clone(), click.clone()].into_iter()),
+            (false, false)
+        );
         // `y`, a wheel notch, then Enter at an approval is still one burst of two key presses.
         let mut queue = vec![wheel, TermEvent::Key(press(KeyCode::Enter))].into_iter();
         let mut pending = None;
-        let keys = drain_key_presses(press(KeyCode::Char('y')), || Ok(queue.next()), &mut pending).unwrap();
+        let keys = drain_key_presses(press(KeyCode::Char('y')), || Ok(queue.next()), &mut pending)
+            .unwrap();
         assert_eq!(keys, vec![press(KeyCode::Char('y')), press(KeyCode::Enter)]);
         assert!(pending.is_none());
     }
 
     #[test]
     fn every_press_queued_at_an_open_approval_counts_toward_the_burst() {
-        use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+        use crossterm::event::{
+            Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
+        };
         let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        let release = KeyEvent { kind: KeyEventKind::Release, state: KeyEventState::NONE, ..press(KeyCode::Char('y')) };
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            state: KeyEventState::NONE,
+            ..press(KeyCode::Char('y'))
+        };
         // `Left` was read first and `y` is queued behind it: both count, and the `y` is text, not an answer.
-        let mut queue = vec![TermEvent::Key(press(KeyCode::Char('y'))), TermEvent::Key(release), TermEvent::Resize(80, 24), TermEvent::Key(press(KeyCode::Char('n')))].into_iter();
+        let mut queue = vec![
+            TermEvent::Key(press(KeyCode::Char('y'))),
+            TermEvent::Key(release),
+            TermEvent::Resize(80, 24),
+            TermEvent::Key(press(KeyCode::Char('n'))),
+        ]
+        .into_iter();
         let mut pending = None;
-        let keys = drain_key_presses(press(KeyCode::Left), || Ok(queue.next()), &mut pending).unwrap();
-        assert_eq!(keys, vec![press(KeyCode::Left), press(KeyCode::Char('y'))], "a release is skipped; the drain stops at the resize");
+        let keys =
+            drain_key_presses(press(KeyCode::Left), || Ok(queue.next()), &mut pending).unwrap();
+        assert_eq!(
+            keys,
+            vec![press(KeyCode::Left), press(KeyCode::Char('y'))],
+            "a release is skipped; the drain stops at the resize"
+        );
         assert!(matches!(pending, Some(TermEvent::Resize(80, 24))));
     }
 
@@ -1071,11 +1355,20 @@ exit 0"#
             matches!(s.overlay, Some(Overlay::Approval(_)))
         });
         // No decision before the panel is on screen: the first frame marks it shown.
-        assert_eq!(app.state.on_key_at(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), Instant::now()), None);
+        assert_eq!(
+            app.state.on_key_at(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                Instant::now()
+            ),
+            None
+        );
         // Drawn a moment after the operator last typed: one `y` approves.
         let shown = Instant::now() + crate::live_state::APPROVAL_IN_FLIGHT;
         app.state.note_approval_shown_and_read(shown);
-        let approve = app.state.on_key_at(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), shown).unwrap();
+        let approve = app
+            .state
+            .on_key_at(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), shown)
+            .unwrap();
         assert!(app.handle(approve));
         pump_until(&mut app, |s| {
             !s.session.busy
@@ -1199,12 +1492,23 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
         let k = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(burst_text(&[k('a'), enter, k('b')]), Some("a\nb".into()));
-        assert_eq!(burst_text(&[k('o'), k('k'), enter]), None, "a typed line then Enter still sends");
+        assert_eq!(
+            burst_text(&[k('o'), k('k'), enter]),
+            None,
+            "a typed line then Enter still sends"
+        );
         assert_eq!(burst_text(&[k('x'), k('y')]), None);
         let mut typed: Vec<KeyEvent> = "a long line sent by a script".chars().map(k).collect();
         typed.push(enter);
-        assert_eq!(burst_text(&typed), None, "a quickly sent line still submits on its trailing Enter");
-        assert!(!pasteable(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert_eq!(
+            burst_text(&typed),
+            None,
+            "a quickly sent line still submits on its trailing Enter"
+        );
+        assert!(!pasteable(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
     }
 
     #[test]
@@ -1235,18 +1539,33 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
     #[test]
     fn a_restarted_sidecar_has_saved_nothing_so_the_breadcrumb_stays_silent_until_it_does() {
         let ev = |line: &str| crate::protocol::parse_event(line).unwrap();
-        let session = |id: &str| format!(r#"{{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"auto","git":null,"busy":false,"session":"{id}"}}"#);
+        let session = |id: &str| {
+            format!(
+                r#"{{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"auto","git":null,"busy":false,"session":"{id}"}}"#
+            )
+        };
         let mut state = LiveState::new();
         state.apply(ev(&session("sess-1")));
-        state.apply(ev(r#"{"v":1,"type":"turn.result","id":"t1","heading":"Done","line":"ok","turn":{}}"#));
+        state.apply(ev(
+            r#"{"v":1,"type":"turn.result","id":"t1","heading":"Done","line":"ok","turn":{}}"#,
+        ));
         assert!(maybe_format_exit_breadcrumb(&state).is_some());
         // `r` after a crash: the new sidecar generates a fresh id and has persisted nothing under it.
         state.restarted();
         state.apply(ev(&session("sess-2")));
-        assert_eq!(maybe_format_exit_breadcrumb(&state), None, "sess-2 was never saved");
+        assert_eq!(
+            maybe_format_exit_breadcrumb(&state),
+            None,
+            "sess-2 was never saved"
+        );
         // Its first completed turn saves it, and then the breadcrumb names the new id.
-        state.apply(ev(r#"{"v":1,"type":"turn.result","id":"t2","heading":"Done","line":"ok","turn":{}}"#));
-        assert_eq!(maybe_format_exit_breadcrumb(&state), Some(format_exit_breadcrumb("sess-2")));
+        state.apply(ev(
+            r#"{"v":1,"type":"turn.result","id":"t2","heading":"Done","line":"ok","turn":{}}"#,
+        ));
+        assert_eq!(
+            maybe_format_exit_breadcrumb(&state),
+            Some(format_exit_breadcrumb("sess-2"))
+        );
     }
 
     #[test]
