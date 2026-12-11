@@ -1162,7 +1162,8 @@ export function wrapSandboxedCommand(
   options: SandboxOptions = {}
 ): SandboxedCommandResult {
   const mode = options.mode || (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto");
-  const absWorkspace = mode === "seatbelt" ? resolveSeatbeltWorkspace(workspace) : path.resolve(workspace);
+  const usesSeatbelt = mode === "seatbelt" || (mode === "auto" && process.platform === "darwin");
+  const absWorkspace = usesSeatbelt ? resolveSeatbeltWorkspace(workspace) : path.resolve(workspace);
   const shell = options.shell || "bash";
 
   if (mode === "none") {

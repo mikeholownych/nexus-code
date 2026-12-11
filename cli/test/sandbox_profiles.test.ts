@@ -449,7 +449,7 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
       'printf "workspace-ok\\n" > workspace-probe',
       'cat workspace-probe',
     ].join("; ");
-    const wrapped = wrapSandboxedCommand(command, workspaceAlias, { mode: "seatbelt", network: false });
+    const wrapped = wrapSandboxedCommand(command, workspaceAlias, { network: false });
     assert.equal(wrapped.sandboxed, true, wrapped.warning);
     assert.equal(wrapped.engine, "seatbelt");
     const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath "(\/private\/tmp\/nexus-sandbox-[^"]+)"\)\)/)?.[1];
