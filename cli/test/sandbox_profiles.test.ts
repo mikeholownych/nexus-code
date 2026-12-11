@@ -286,6 +286,29 @@ test("Seatbelt can re-admit read-only dependency directories below a masked chec
   }
 });
 
+test("Seatbelt does not re-admit a hard mask nested inside a verifier dependency exception", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-nested-hard-mask-"));
+  const checkout = path.join(root, "checkout");
+  const dependency = path.join(checkout, "node_modules", "dep");
+  const hiddenToken = path.join(dependency, ".nexus", "sidecar-token");
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(hiddenToken, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  hideDirectoryFromSandbox(hiddenToken);
+  try {
+    const profile = seatbeltCommand("true", workspace, {
+      network: false,
+      hideDirectories: [checkout],
+      readOnlyDirectories: [dependency],
+    })[2];
+    const dependencyGrant = `(allow file-read* (subpath "${fs.realpathSync(dependency)}"))`;
+    const hiddenDeny = `(deny file-read* (subpath "${fs.realpathSync(hiddenToken)}"))`;
+    assert.ok(profile.lastIndexOf(hiddenDeny) > profile.lastIndexOf(dependencyGrant), "nested registered secrets stay denied after a verifier subtree grant");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Seatbelt keeps explicitly hidden paths denied after read-only HOME mounts", () => {
   const previousHome = process.env.HOME;
   const previousState = process.env.NEXUS_STATE_DIR;

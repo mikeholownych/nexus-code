@@ -559,7 +559,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   // Registered hidden directories and the Nexus state root are hard masks and never receive this exception.
   for (const directory of readOnlyDirectories) {
     const isVerifierException = [...verifierMasks].some((mask) => isPathWithin(directory, mask));
-    const crossesHardMask = [...hardVisibilityMasks].some((mask) => isPathWithin(directory, mask));
+    const crossesHardMask = [...hardVisibilityMasks].some((mask) => isPathWithin(directory, mask) || isPathWithin(mask, directory));
     if (isVerifierException && !crossesHardMask) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(directory)}))`);
     }
