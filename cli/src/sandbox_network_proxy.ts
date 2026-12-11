@@ -1,0 +1,280 @@
+import { domainToASCII } from "node:url";
+import net, { type Socket } from "node:net";
+
+const MAX_CONNECT_HEADER = 16 * 1024;
+const MAX_CLIENT_HELLO = 64 * 1024;
+const DEFAULT_TIMEOUT_MS = 5_000;
+
+export interface ConnectTarget { host: string; port: 443 }
+export interface ProxyAddress { host: string; port: number }
+export interface SandboxEgressProxyOptions {
+  /** Required Nexus-owned policy callback. It must return false on errors or ambiguity. */
+  allowHost: (normalizedHost: string) => boolean | Promise<boolean>;
+  /** Required resolver abstraction; DNS is performed by the proxy, never by the client. */
+  resolve: (host: string) => Promise<readonly string[]>;
+  /** Optional dial hook. Production defaults to a direct connection to the pinned numeric IP. */
+  connect?: (address: string, port: number, family: 4 | 6) => Promise<Socket>;
+  host?: string;
+  port?: number;
+  timeoutMs?: number;
+}
+
+export interface SandboxEgressProxy {
+  listen(): Promise<ProxyAddress>;
+  address(): ProxyAddress | undefined;
+  close(): Promise<void>;
+}
+
+function normalizeDomain(host: string): string {
+  if (!host || /[\s\x00-\x20\x7f%/@\\]/.test(host) || net.isIP(host) !== 0) throw new Error("invalid DNS hostname");
+  const ascii = domainToASCII(host.replace(/\.$/, "")).toLowerCase();
+  if (!ascii || ascii.length > 253 || ascii.split(".").some((label) => !label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label))) throw new Error("invalid DNS hostname");
+  return ascii;
+}
+
+export function parseConnectRequest(input: Buffer): ConnectTarget {
+  if (input.length > MAX_CONNECT_HEADER) throw new Error("CONNECT headers too large");
+  const text = input.toString("latin1");
+  if (!text.endsWith("\r\n\r\n") || /[^\x09\x0a\x0d\x20-\x7e]/.test(text)) throw new Error("malformed CONNECT headers");
+  const lines = text.slice(0, -4).split("\r\n");
+  const match = /^CONNECT ([^ ]+) HTTP\/1\.[01]$/.exec(lines.shift() ?? "");
+  if (!match) throw new Error("invalid CONNECT request line");
+  const authority = /^([A-Za-z0-9.-]+):([0-9]{1,5})$/.exec(match[1]!);
+  if (!authority) throw new Error("invalid CONNECT authority");
+  const host = normalizeDomain(authority[1]!);
+  const port = Number(authority[2]);
+  if (port !== 443) throw new Error("only HTTPS CONNECT port 443 is allowed");
+  const headers = new Map<string, string[]>();
+  for (const line of lines) {
+    if (!line || /^[ \t]/.test(line)) throw new Error("ambiguous CONNECT header");
+    const colon = line.indexOf(":");
+    if (colon < 1 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(line.slice(0, colon))) throw new Error("malformed CONNECT header");
+    const key = line.slice(0, colon).toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    headers.set(key, [...(headers.get(key) ?? []), value]);
+  }
+  if ([...headers.values()].some((values) => values.length !== 1)) throw new Error("duplicate CONNECT header");
+  if (headers.has("content-length") || headers.has("transfer-encoding") || headers.has("expect")) throw new Error("CONNECT request body is forbidden");
+  const hostHeader = headers.get("host")?.[0];
+  if (!hostHeader || hostHeader !== `${authority[1]}:${port}`) throw new Error("CONNECT Host must exactly match authority");
+  return { host, port: 443 };
+}
+
+function readU16(b: Buffer, o: number, end: number): number {
+  if (o + 2 > end) throw new Error("truncated TLS vector");
+  return b.readUInt16BE(o);
+}
+
+/** Parses exactly one complete TLS record containing one complete ClientHello. */
+export function parseClientHelloSni(record: Buffer): string {
+  if (record.length < 9 || record.length > MAX_CLIENT_HELLO || record[0] !== 0x16 || record[1] !== 3) throw new Error("invalid TLS handshake record");
+  const recordLength = readU16(record, 3, record.length);
+  if (recordLength !== record.length - 5 || recordLength < 4 || record[5] !== 1) throw new Error("invalid TLS ClientHello framing");
+  const helloLength = (record[6]! << 16) | (record[7]! << 8) | record[8]!;
+  if (helloLength !== recordLength - 4) throw new Error("incomplete or ambiguous TLS ClientHello");
+  let o = 9;
+  const end = record.length;
+  if (o + 34 > end) throw new Error("truncated TLS ClientHello");
+  o += 34;
+  const sessionLen = record[o++]!;
+  if (o + sessionLen > end) throw new Error("truncated TLS session id");
+  o += sessionLen;
+  const cipherLen = readU16(record, o, end); o += 2;
+  if (cipherLen < 2 || cipherLen % 2 !== 0 || o + cipherLen + 1 > end) throw new Error("invalid TLS cipher vector");
+  o += cipherLen;
+  const compressionLen = record[o++]!;
+  if (compressionLen < 1 || o + compressionLen > end) throw new Error("invalid TLS compression vector");
+  o += compressionLen;
+  if (o === end) throw new Error("missing TLS extensions and SNI");
+  const extensionsLength = readU16(record, o, end); o += 2;
+  if (o + extensionsLength !== end) throw new Error("invalid TLS extension length");
+  const extensionsEnd = end;
+  let sni: string | undefined;
+  const seen = new Set<number>();
+  while (o < extensionsEnd) {
+    const type = readU16(record, o, extensionsEnd); o += 2;
+    const length = readU16(record, o, extensionsEnd); o += 2;
+    if (o + length > extensionsEnd || seen.has(type)) throw new Error("malformed or duplicate TLS extension");
+    seen.add(type);
+    const extEnd = o + length;
+    if (type === 0xfe0d) throw new Error("Encrypted ClientHello is unsupported");
+    if (type === 0) {
+      const listLength = readU16(record, o, extEnd); o += 2;
+      if (o + listLength !== extEnd) throw new Error("invalid TLS SNI list length");
+      let names = 0;
+      while (o < extEnd) {
+        if (o + 3 > extEnd) throw new Error("truncated TLS SNI entry");
+        const nameType = record[o++]!;
+        const nameLength = readU16(record, o, extEnd); o += 2;
+        if (o + nameLength > extEnd || nameLength === 0) throw new Error("invalid TLS SNI hostname length");
+        const nameBytes = record.subarray(o, o + nameLength);
+        if (nameBytes.some((byte) => byte > 0x7f)) throw new Error("TLS SNI must be ASCII");
+        const value = nameBytes.toString("ascii");
+        o += nameLength;
+        if (nameType !== 0 || ++names !== 1) throw new Error("ambiguous TLS SNI entries");
+        sni = normalizeDomain(value);
+      }
+      if (names !== 1) throw new Error("missing TLS DNS SNI");
+    }
+    o = extEnd;
+  }
+  if (!sni) throw new Error("missing TLS SNI");
+  return sni;
+}
+
+function parseIPv4(address: string): bigint | undefined {
+  const parts = address.split(".");
+  if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return;
+  return parts.reduce((n, part) => (n << 8n) | BigInt(Number(part)), 0n);
+}
+
+function parseIPv6(address: string): bigint | undefined {
+  if (address.includes("%")) return;
+  let input = address.toLowerCase().split("%", 1)[0]!;
+  if (input.includes(".")) {
+    const split = input.lastIndexOf(":");
+    const v4 = parseIPv4(input.slice(split + 1));
+    if (v4 === undefined) return;
+    input = `${input.slice(0, split)}:${Number((v4 >> 16n) & 0xffffn).toString(16)}:${Number(v4 & 0xffffn).toString(16)}`;
+  }
+  if ((input.match(/::/g) ?? []).length > 1) return;
+  const sides = input.split("::");
+  const left = sides[0] ? sides[0]!.split(":") : [];
+  const right = sides.length > 1 && sides[1] ? sides[1]!.split(":") : [];
+  if (sides.length === 1 && left.length !== 8) return;
+  const zeros = sides.length === 2 ? 8 - left.length - right.length : 0;
+  if (zeros < (sides.length === 2 ? 1 : 0)) return;
+  const words = [...left, ...Array(zeros).fill("0"), ...right];
+  if (words.length !== 8 || words.some((word) => !/^[0-9a-f]{1,4}$/.test(word))) return;
+  return words.reduce((n, word) => (n << 16n) | BigInt(`0x${word}`), 0n);
+}
+
+function isSafePublicAddress(address: string): boolean {
+  const family = net.isIP(address);
+  if (family === 4) {
+    const n = parseIPv4(address);
+    if (n === undefined) return false;
+    const blocked: Array<[bigint, number]> = [[0x00000000n,8],[0x0a000000n,8],[0x64400000n,10],[0x7f000000n,8],[0xa9fe0000n,16],[0xac100000n,12],[0xc0000000n,24],[0xc0000200n,24],[0xc0586300n,24],[0xc0a80000n,16],[0xc6120000n,15],[0xc6336400n,24],[0xcb007100n,24],[0xe0000000n,4],[0xf0000000n,4]];
+    return !blocked.some(([base, bits]) => (n >> BigInt(32 - bits)) === (base >> BigInt(32 - bits)));
+  }
+  if (family === 6) {
+    const n = parseIPv6(address);
+    if (n === undefined) return false;
+    if ((n >> 32n) === 0xffffn) return isSafePublicAddress(`${Number((n >> 24n) & 255n)}.${Number((n >> 16n) & 255n)}.${Number((n >> 8n) & 255n)}.${Number(n & 255n)}`);
+    const blocked: Array<[bigint, number]> = [[0n,128],[1n,128],[0xfc000000000000000000000000000000n,7],[0xfe800000000000000000000000000000n,10],[0xff000000000000000000000000000000n,8],[0x20010db8000000000000000000000000n,32],[0x20010000000000000000000000000000n,23],[0x20020000000000000000000000000000n,16],[0x0064ff9b000000000000000000000000n,96],[0x0064ff9b000100000000000000000000n,48]];
+    return !blocked.some(([base, bits]) => (n >> BigInt(128 - bits)) === (base >> BigInt(128 - bits)));
+  }
+  return false;
+}
+
+function defaultConnect(address: string, port: number, family: 4 | 6): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: address, port, family });
+    socket.once("connect", () => resolve(socket));
+    socket.once("error", reject);
+  });
+}
+
+async function connectWithTimeout(connect: SandboxEgressProxyOptions["connect"], address: string, port: number, family: 4 | 6, timeoutMs: number): Promise<Socket> {
+  const connecting = (connect ?? defaultConnect)(address, port, family);
+  let timeout: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timeout = setTimeout(() => reject(new Error("proxy upstream connect timed out")), timeoutMs);
+    timeout.unref();
+  });
+  try {
+    const socket = await Promise.race([connecting, deadline]);
+    return socket;
+  } catch (error) {
+    void connecting.then((socket) => socket.destroy(), () => undefined);
+    throw error;
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): SandboxEgressProxy {
+  if (typeof options.allowHost !== "function" || typeof options.resolve !== "function") throw new Error("host policy and resolver are required");
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const clients = new Set<Socket>();
+  const server = net.createServer((client) => {
+    clients.add(client);
+    client.once("close", () => clients.delete(client));
+    let stage: "headers" | "resolving" | "hello" | "tunnel" = "headers";
+    let buffer = Buffer.alloc(0);
+    let upstream: Socket | undefined;
+    const timer = setTimeout(() => client.destroy(), timeoutMs);
+    timer.unref();
+    const fail = (code = 400) => { if (!client.destroyed) client.end(`HTTP/1.1 ${code} ${code === 403 ? "Forbidden" : code === 502 ? "Bad Gateway" : "Bad Request"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`); upstream?.destroy(); };
+    client.on("close", () => { clearTimeout(timer); upstream?.destroy(); });
+    client.on("error", () => upstream?.destroy());
+    client.on("data", async (rawChunk) => {
+      const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk) : rawChunk;
+      if (stage === "tunnel") return;
+      if (stage === "resolving") return fail();
+      buffer = Buffer.concat([buffer, chunk]);
+      if (stage === "headers") {
+        if (buffer.length > MAX_CONNECT_HEADER) return fail();
+        const marker = buffer.indexOf("\r\n\r\n");
+        if (marker < 0) return;
+        const request = buffer.subarray(0, marker + 4);
+        const tail = buffer.subarray(marker + 4);
+        if (tail.length) return fail();
+        let target: ConnectTarget;
+        try { target = parseConnectRequest(request); } catch { return fail(); }
+        stage = "resolving";
+        try {
+          if (!await options.allowHost(target.host)) return fail(403);
+          const addresses = await options.resolve(target.host);
+          if (client.destroyed) return;
+          if (!addresses.length || addresses.some((address) => !isSafePublicAddress(address))) return fail(502);
+          const pinned = addresses[0]!;
+          const family = net.isIP(pinned);
+          if (family !== 4 && family !== 6) return fail(502);
+          client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+          stage = "hello";
+          buffer = Buffer.alloc(0);
+          (client as Socket & { __nexusPinned?: { address: string; family: 4 | 6; target: ConnectTarget } }).__nexusPinned = { address: pinned, family, target };
+        } catch { fail(502); }
+        return;
+      }
+      if (stage === "hello") {
+        if (buffer.length > MAX_CLIENT_HELLO) return fail();
+        try {
+          const sni = parseClientHelloSni(buffer);
+          const pinned = (client as Socket & { __nexusPinned?: { address: string; family: 4 | 6; target: ConnectTarget } }).__nexusPinned;
+          if (!pinned || sni !== pinned.target.host) return fail(403);
+          stage = "tunnel";
+          upstream = await connectWithTimeout(options.connect, pinned.address, pinned.target.port, pinned.family, timeoutMs);
+          if (client.destroyed) { upstream.destroy(); return; }
+          clearTimeout(timer);
+          upstream.on("error", () => client.destroy());
+          client.on("error", () => upstream?.destroy());
+          upstream.write(buffer);
+          client.pipe(upstream).pipe(client);
+        } catch {
+          // An incomplete ClientHello may arrive over multiple TCP segments; retain it until bounded timeout.
+          if (buffer.length < MAX_CLIENT_HELLO) return;
+          fail();
+        }
+      }
+    });
+  });
+  return {
+    listen: () => new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(options.port ?? 0, options.host ?? "127.0.0.1", () => {
+        server.removeListener("error", reject);
+        const address = server.address();
+        if (!address || typeof address === "string") return reject(new Error("proxy listener did not bind TCP"));
+        resolve({ host: address.address, port: address.port });
+      });
+    }),
+    address: () => { const address = server.address(); return address && typeof address !== "string" ? { host: address.address, port: address.port } : undefined; },
+    close: () => new Promise((resolve, reject) => {
+      for (const client of clients) client.destroy();
+      if (!server.listening) return resolve();
+      server.close((error) => error ? reject(error) : resolve());
+    }),
+  };
+}
