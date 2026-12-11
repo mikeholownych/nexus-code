@@ -130,6 +130,8 @@ export interface SandboxedCommandResult {
   warning?: string;
   /** Set when sandboxed is false because confinement was refused or unavailable. */
   denial?: SandboxDenialReason;
+  /** Host-side cleanup for resources that cannot rely on a shell trap after SIGKILL. */
+  cleanup?: () => void;
 }
 
 /**
@@ -828,6 +830,8 @@ export interface SandboxedWorkerLaunch {
   engine: SandboxedCommandResult["engine"];
   warning?: string;
   denial?: SandboxDenialReason;
+  /** Host-side cleanup for resources owned by this worker launch. */
+  cleanup?: () => void;
 }
 
 export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network"> {
@@ -838,7 +842,7 @@ export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network"> 
 /**
  * CS-10: launches a long-lived worker (the native core) inside the sandbox a command would get: a read-only root, the
  * workspace the only writable path, $HOME masked, a scrubbed environment, no network unless the operator allowed it, and
- * the worker ends with its parent. The worker's commands then run in the same box, so the per-command wrap is not
+ * the worker ends with its parent. The worker's commands then run in the same box, so the per-invocation wrap is not
  * applied a second time.
  *
  * The first engine in `options.engines` that can build the box is used; with none, the result is unsandboxed with the
@@ -875,7 +879,7 @@ function wrapSeatbeltWorker(workerPath: string, workerArgs: readonly string[], w
     const warning = wrapped.warning ?? "The Seatbelt profile could not be built for the worker.";
     return { sandboxed: false, engine: "none", warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
   }
-  return { command: wrapped.argv[0], args: wrapped.argv.slice(1), sandboxed: true, engine: "seatbelt" };
+  return { command: wrapped.argv[0], args: wrapped.argv.slice(1), sandboxed: true, engine: "seatbelt", cleanup: wrapped.cleanup };
 }
 
 /** The worker's own directory is bound read-only because it may live under the masked $HOME (a checkout or a per-user install). */
@@ -1148,7 +1152,7 @@ export function wrapSandboxedCommand(
       if (tempDirectory) fs.rmSync(tempDirectory, { recursive: true, force: true });
       throw error;
     }
-    return { command: argv[0], argv, sandboxed: true, engine: "seatbelt" };
+    return { command: argv[0], argv, sandboxed: true, engine: "seatbelt", cleanup: tempDirectory ? () => fs.rmSync(tempDirectory, { recursive: true, force: true }) : undefined };
   }
 
   // 1. Try Bubblewrap (bwrap)

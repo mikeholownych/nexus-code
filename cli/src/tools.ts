@@ -835,6 +835,7 @@ interface WorkerChannel {
   handshakeError: Error | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
+  cleanupSandbox?: () => void;
 }
 
 interface FallbackWorker {
@@ -964,7 +965,7 @@ export class RustCoreBridge {
    *
    * A `files` worker is started with `--files-only` and is never given a network, whatever the operator allowed commands.
    */
-  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none" } | { refused: string } {
+  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void } | { refused: string } {
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
     const coreArgs = ["--workspace", this.workspace, ...(role === "files" ? ["--files-only"] : []), ...workerArgs];
@@ -974,7 +975,7 @@ export class RustCoreBridge {
         network: role === "files" ? false : undefined,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
-        return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine };
+        return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine, cleanup: launch.cleanup };
       }
       // A files-only worker is a capability boundary, not a best-effort optimization. If its
       // sandbox disappears after the command worker was selected, never fall back to a worker
@@ -1008,6 +1009,7 @@ export class RustCoreBridge {
     if (this.workerBoxCache?.key !== key) {
       const launch = this.workerLaunch(["rpc"]);
       this.workerBoxCache = { key, engine: "refused" in launch ? "none" : launch.engine };
+      if (!("refused" in launch)) launch.cleanup?.();
     }
     return this.workerBoxCache.engine;
   }
@@ -1059,6 +1061,7 @@ export class RustCoreBridge {
     channel.refusal = undefined;
     const command = launch.command;
     const spawnArgs = launch.args;
+    channel.cleanupSandbox = launch.cleanup;
 
     try {
       const child = spawn(command, spawnArgs, {
@@ -1086,7 +1089,11 @@ export class RustCoreBridge {
         if (channel.process === child && channel.retiring !== child) this.cleanupChannel(channel);
       });
 
-      child.on("exit", () => {
+      child.on("close", () => {
+        if (channel.cleanupSandbox) {
+          try { channel.cleanupSandbox(); } catch { /* best effort after worker exit */ }
+          channel.cleanupSandbox = undefined;
+        }
         if (channel.process === child) this.cleanupChannel(channel);
       });
 
@@ -1107,13 +1114,26 @@ export class RustCoreBridge {
     if (channel.retireTimer) clearTimeout(channel.retireTimer);
     channel.retireTimer = null;
     if (channel.process) {
+      const worker = channel.process;
+      const cleanupSandbox = channel.cleanupSandbox;
+      channel.cleanupSandbox = undefined;
+      if (cleanupSandbox) {
+        const cleanup = () => {
+          try { cleanupSandbox(); } catch { /* best effort after worker exit */ }
+        };
+        if (worker.exitCode !== null || worker.signalCode !== null) cleanup();
+        else worker.once("close", cleanup);
+      }
       try {
-        channel.process.stdin?.end();
-        channel.process.stdout?.destroy();
-        channel.process.stderr?.destroy();
-        channel.process.kill("SIGTERM");
+        worker.stdin?.end();
+        worker.stdout?.destroy();
+        worker.stderr?.destroy();
+        worker.kill("SIGTERM");
       } catch {}
       channel.process = null;
+    } else if (channel.cleanupSandbox) {
+      try { channel.cleanupSandbox(); } catch { /* best effort after worker exit */ }
+      channel.cleanupSandbox = undefined;
     }
     channel.retiring = null;
     for (const [_, pending] of channel.pending.entries()) {
@@ -1476,7 +1496,10 @@ export class RustCoreBridge {
     const spawnArgs = launch.args;
 
     const signal = this.turnSignal;
-    if (signal?.aborted) return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+    if (signal?.aborted) {
+      launch.cleanup?.();
+      return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+    }
     const timeoutMs = rpcDeadlines(toolName, args).bridgeMs;
     return new Promise<ExecutionResult>((resolve) => {
       let cancelFallback: () => void = () => {};
@@ -1495,6 +1518,7 @@ export class RustCoreBridge {
       } catch (err: any) {
         this.fallbackWorkers.delete(tracked);
         resolveStopped();
+        launch.cleanup?.();
         resolve({ success: false, output: "", error: `Failed to execute core engine: ${err?.message ?? String(err)}` });
         return;
       }
@@ -1532,6 +1556,7 @@ export class RustCoreBridge {
           return;
         }
         settled = true;
+        launch.cleanup?.();
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
         signal?.removeEventListener("abort", onAbort);

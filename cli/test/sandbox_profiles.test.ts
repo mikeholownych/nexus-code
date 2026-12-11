@@ -6,7 +6,7 @@
 import "./helpers/leak_guard.js";
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -321,7 +321,7 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
     assert.equal(wrapped.sandboxed, true, wrapped.warning);
     assert.equal(wrapped.engine, "seatbelt");
     const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath "(\/private\/tmp\/nexus-sandbox-[^"]+)"\)\)/)?.[1];
-    assert.ok(privateTemp, "the profile grants access to one per-command directory only");
+    assert.ok(privateTemp, "the profile grants access to one private temporary directory");
     const result = spawnSync(wrapped.command, wrapped.argv!.slice(1), {
       cwd: workspace,
       encoding: "utf8",
@@ -336,6 +336,31 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(hostTemp, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt temp directory is removed by the host after forced worker termination", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+}, async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-kill-workspace-"));
+  const wrapped = wrapSandboxedCommand("exec /bin/sleep 30", workspace, { mode: "seatbelt", network: false });
+  assert.equal(wrapped.sandboxed, true, wrapped.warning);
+  const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath \"(\/private\/tmp\/nexus-sandbox-[^\"]+)\"\)\)/)?.[1];
+  assert.ok(privateTemp, "the profile grants one private temp directory");
+  const child = spawn(wrapped.command, wrapped.argv!.slice(1), { cwd: workspace, detached: true, stdio: "ignore" });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", resolve);
+      child.once("error", reject);
+    });
+    assert.equal(fs.existsSync(privateTemp), true);
+    if (child.pid) process.kill(-child.pid, "SIGKILL");
+    await new Promise<void>((resolve) => child.once("close", () => resolve()));
+    wrapped.cleanup?.();
+    assert.equal(fs.existsSync(privateTemp), false, "host cleanup removes the directory even when shell traps cannot run");
+  } finally {
+    wrapped.cleanup?.();
+    fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
 
