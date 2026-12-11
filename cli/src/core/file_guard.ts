@@ -73,8 +73,9 @@ export function acquireFileGuard(guardPath: string, options: FileGuardOptions = 
         lock(fd, flags);
         validateGuardIdentity(guardPath, fd, label);
         return { path: guardPath, fd };
-      } catch (error: any) {
-        if (error?.code !== "EWOULDBLOCK" && error?.code !== "EAGAIN") {
+      } catch (error: unknown) {
+        const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+        if (code !== "EWOULDBLOCK" && code !== "EAGAIN") {
           throw new Error(`${label} acquisition failed: ${error instanceof Error ? error.message : String(error)}`);
         }
         const remaining = deadline - Date.now();
