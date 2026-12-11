@@ -30,6 +30,7 @@ import {
   type ProviderClassification,
 } from "./core/provider_recovery.js";
 import { redactSecrets } from "./ui.js";
+import { readApiKey } from "./keychain.js";
 import { classifyLocality, setLocalityAuthorityResolver } from "./core/egress.js";
 import { connectionFor, disclosureClass, promptCacheEnabled, operatorSettingKeyForAuth, type ResolvedConnection } from "./providers.js";
 import { ProviderStreamError, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
@@ -156,24 +157,29 @@ export function shellCredentialSetting(key: string): string | undefined {
 setLocalityAuthorityResolver(operatorSetting);
 
 /** Origins that stored credentials belong to, and the operator-environment key with its own origin. */
-function storedCredentialHomes(): { gateway?: string; listed: Set<string>; envKey?: string; envKeyOrigin?: string } {
+function storedCredentialHomes(): { gateway?: string; listed: Set<string>; envKey?: string; envKeyOrigin?: string; configuredKey?: string } {
   const file = readConfigEnv();
   // When a legacy config.env key was present before the endpoint changed, the setup writer records its original
   // origin explicitly. Apply that binding to the merged operator key too: loadEnvironment() intentionally combines
   // shell and config.env values, so deriving the key origin from the new endpoint would silently rebind the old key.
   const configuredCredentialOrigin = authoritySetting("LOCAL_LLM_CREDENTIAL_ORIGIN") ?? file.LOCAL_LLM_CREDENTIAL_ORIGIN;
   const invalidCredentialOrigin = Boolean(configuredCredentialOrigin && !originOf(configuredCredentialOrigin));
+  const envKey = shellCredentialSetting("LOCAL_LLM_API_KEY");
+  const configuredKey = readApiKey("LOCAL_LLM_API_KEY", { home: credentialStorageHome() })?.value;
+  const shellKeyUsesSavedOrigin = Boolean(envKey && envKey === configuredKey);
   // A malformed explicit binding is not equivalent to an absent binding. Do not fall back to the currently
   // selected endpoint, which could silently attach a legacy key to a different gateway.
-  const envKeyOrigin = invalidCredentialOrigin ? undefined : originOf(configuredCredentialOrigin)
+  const envKeyOrigin = invalidCredentialOrigin ? undefined : (shellKeyUsesSavedOrigin
+    ? originOf(configuredCredentialOrigin) ?? originOf(shellCredentialSetting("LOCAL_LLM_ENDPOINT"))
+    : originOf(shellCredentialSetting("LOCAL_LLM_ENDPOINT")) ?? originOf(configuredCredentialOrigin))
     ?? originOf(authoritySetting("LOCAL_LLM_ENDPOINT"));
   const gateway = invalidCredentialOrigin ? undefined : originOf(configuredCredentialOrigin)
     ?? originOf(file.LOCAL_LLM_ENDPOINT)
-    ?? envKeyOrigin;
+    ?? originOf(authoritySetting("LOCAL_LLM_ENDPOINT"));
   const listed = new Set(
     (authoritySetting("LOCAL_LLM_CREDENTIAL_ORIGINS") ?? "").split(",").map((o) => originOf(o)).filter((o): o is string => Boolean(o)),
   );
-  return { gateway, listed, envKey: authoritySetting("LOCAL_LLM_API_KEY"), envKeyOrigin };
+  return { gateway, listed, envKey, envKeyOrigin, configuredKey };
 }
 
 /**
@@ -190,7 +196,7 @@ export function storedCredentialFor(endpoint: string): string | null {
   if (!target) return null;
   const homes = storedCredentialHomes();
   if (target === homes.gateway || homes.listed.has(target)) {
-    const token = readGatewayTokenFile() || readConfigEnv().LOCAL_LLM_API_KEY;
+    const token = readGatewayTokenFile() || homes.configuredKey;
     if (token) return token;
   }
   const endpointCredential = localEndpointCredential(target);
@@ -202,7 +208,7 @@ export function storedCredentialFor(endpoint: string): string | null {
 /** True when `value` is one of the locally stored credentials (token file, config.env key, operator env key). */
 function isStoredCredential(value: string): boolean {
   const homes = storedCredentialHomes();
-  return [readGatewayTokenFile(), readConfigEnv().LOCAL_LLM_API_KEY, homes.envKey, ...localEndpointCredentials().map((credential) => credential.key)]
+  return [readGatewayTokenFile(), homes.configuredKey, homes.envKey, ...localEndpointCredentials().map((credential) => credential.key)]
     .some((stored) => stored && stored === value);
 }
 
@@ -219,16 +225,18 @@ export function mayBindCredential(key: string | undefined, endpoint: string): bo
   if (!isStoredCredential(value)) return true;
   const homes = storedCredentialHomes();
   const endpointCredential = localEndpointCredentials().find((credential) => credential.key === value);
-  return target === homes.gateway || homes.listed.has(target) || (target === homes.envKeyOrigin && value === homes.envKey) || endpointCredential?.origin === target;
+  const gatewayCredential = readGatewayTokenFile() === value || homes.configuredKey === value;
+  return (target === homes.gateway && gatewayCredential) || homes.listed.has(target) ||
+    (target === homes.envKeyOrigin && value === homes.envKey) || endpointCredential?.origin === target;
 }
 
 /**
- * $LOCAL_LLM_API_KEY and the origin it is bound to. The operator's key belongs to the operator's endpoint (or, when
- * the operator configured none, `operatorEndpoint`: the command-line endpoint or the built-in default). A key that a
- * project .env supplied belongs to the endpoint that configuration selects; it is that project's credential.
+ * An explicit shell `$LOCAL_LLM_API_KEY` and the origin it is bound to. The operator's shell key belongs to the
+ * operator's endpoint (or, when the operator configured none, `operatorEndpoint`: the command-line endpoint or the
+ * built-in default). A key in config.env is resolved separately through the keychain-backed stored-credential path.
  */
 export function environmentCredential(operatorEndpoint: string): { apiKey: string; origin: string | undefined } | undefined {
-  const apiKey = process.env.LOCAL_LLM_API_KEY?.trim();
+  const apiKey = shellCredentialSetting("LOCAL_LLM_API_KEY");
   if (!apiKey) return undefined;
   const operatorKey = authoritySetting("LOCAL_LLM_API_KEY");
   const configuredCredentialOrigin = authoritySetting("LOCAL_LLM_CREDENTIAL_ORIGIN") ?? readConfigEnv().LOCAL_LLM_CREDENTIAL_ORIGIN;
@@ -236,9 +244,13 @@ export function environmentCredential(operatorEndpoint: string): { apiKey: strin
     return undefined;
   }
   if (operatorKey === apiKey) {
+    const homes = storedCredentialHomes();
+    const shellEndpoint = shellCredentialSetting("LOCAL_LLM_ENDPOINT");
     return {
       apiKey,
-      origin: originOf(configuredCredentialOrigin ?? authoritySetting("LOCAL_LLM_ENDPOINT") ?? operatorEndpoint),
+      origin: originOf(homes.configuredKey === apiKey
+        ? configuredCredentialOrigin ?? shellEndpoint ?? authoritySetting("LOCAL_LLM_ENDPOINT") ?? operatorEndpoint
+        : shellEndpoint ?? configuredCredentialOrigin ?? authoritySetting("LOCAL_LLM_ENDPOINT") ?? operatorEndpoint),
     };
   }
   if (isStoredCredential(apiKey)) return undefined;
