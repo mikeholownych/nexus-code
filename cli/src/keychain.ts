@@ -647,19 +647,47 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
   } catch {
     return undefined;
   }
-  if (Object.hasOwn(fileValues, marker)) {
-    if (fileValues[marker] !== "1") return undefined;
-    const fallback = fileValues[key]?.trim();
-    return fallback ? { value: fallback, storage: "config.env", file } : undefined;
+  const markedFallback = Object.hasOwn(fileValues, marker);
+  if (markedFallback && fileValues[marker] !== "1") return undefined;
+  const fallback = fileValues[key]?.trim();
+  if (markedFallback) {
+    if (!fallback) return undefined;
+    if (!detectKeychainBackend(resolved).available) return { value: fallback, storage: "config.env", file };
+    try {
+      // A fallback marker makes the file value authoritative over any orphaned keychain item.
+      const stored = storeApiKey(key, fallback, resolved);
+      return stored.storage === "keychain"
+        ? { value: fallback, storage: "keychain", backend: stored.backend }
+        : { value: fallback, storage: "config.env", file: stored.file };
+    } catch {
+      // An available but failing keychain must not cause plaintext fallback credentials to be used.
+      return undefined;
+    }
   }
   const account = keychainAccountFor(resolved.home, key);
   const read = getKeychainSecret(account, resolved);
   if (read.status === "found" && read.value) {
+    if (fallback) {
+      try {
+        removeConfigEnvSecret(key, resolved.home);
+      } catch {
+        return undefined;
+      }
+    }
     return { value: read.value, storage: "keychain", backend: read.backend };
   }
   if (read.status === "error") return undefined;
-  const fallback = fileValues[key]?.trim();
   if (fallback) {
+    if (read.status === "not_found") {
+      try {
+        const stored = storeApiKey(key, fallback, resolved);
+        return stored.storage === "keychain"
+          ? { value: fallback, storage: "keychain", backend: stored.backend }
+          : { value: fallback, storage: "config.env", file: stored.file };
+      } catch {
+        return undefined;
+      }
+    }
     return { value: fallback, storage: "config.env", file };
   }
   return undefined;

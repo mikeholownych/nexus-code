@@ -14,8 +14,10 @@ import {
   KEYCHAIN_COMMAND_TIMEOUT_MS,
   keychainAccountFor,
   readApiKey,
+  readConfigEnvSecret,
   setKeychainSecret,
   storeApiKey,
+  writeConfigEnvSecret,
   type KeychainCommandInput,
   type KeychainCommandResult,
   type KeychainCommandRunner,
@@ -151,6 +153,18 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
     const deletion = deleteApiKey(variable, options);
     assert.equal(deletion.removedFromKeychain, true);
     assert.equal(readApiKey(variable, options), undefined);
+
+    const legacySecret = `legacy-platform-test-${randomBytes(24).toString("hex")}`;
+    writeConfigEnvSecret(variable, legacySecret, home);
+    assert.deepEqual(readApiKey(variable, options), {
+      value: legacySecret,
+      storage: "keychain",
+      backend: expectedBackend,
+    }, "a legacy plaintext API key migrates through the native service");
+    assert.equal(readConfigEnvSecret(variable, home), undefined, "successful migration removes the plaintext API key");
+    assert.equal(readConfigEnvSecret(`NEXUS_KEYCHAIN_FALLBACK_${variable}`, home), undefined, "successful migration removes the fallback marker");
+    assert.deepEqual(getKeychainSecret(account, options), { status: "found", value: legacySecret, backend: expectedBackend });
+    assert.equal(deleteApiKey(variable, options).removedFromKeychain, true);
   } finally {
     // The test account is scoped to an isolated Nexus config home and unique service. Remove
     // it even after assertion failures and confirm the ephemeral runner retains no test credential.
