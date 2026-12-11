@@ -6,8 +6,12 @@ name: lane-check
 # .github/contribution-lanes.json from the base commit and read the PR only through the GitHub API.
 #
 # The `check` job (pull_request) shows annotations on the PR, but a PR can edit this workflow file and so change what
-# that job runs. The `enforce` job (pull_request_target) always runs the base branch's definition; it sets the commit
-# status "lane-check / ownership" on the PR head. Require that status, not the `check` job, in a ruleset.
+# that job runs. The `enforce` job (pull_request_target) sets the commit status "lane-check / ownership" on the PR
+# head. Require that status, not the `check` job, in a ruleset.
+#
+# GitHub runs pull_request_target from the default branch's copy of this file whatever the PR's base branch, so the
+# `enforce` job exists only once this file is on the default branch, and edits to it take effect only when they reach
+# that branch. The script and lane config still come from the PR's base commit (the checkout below pins base.sha).
 
 on:
   pull_request:
