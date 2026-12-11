@@ -226,6 +226,37 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
   }
 });
 
+test("Seatbelt can launch with the generated profile on the hosted macOS runner", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+}, () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-profile-probe-"));
+  const run = (profile: string) => spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/usr/bin/true"], {
+    cwd: workspace,
+    encoding: "utf8",
+    timeout: 10_000,
+    env: buildCommandEnvironment(),
+  });
+  try {
+    const minimal = [
+      "(version 1)",
+      "(deny default)",
+      "(allow process*)",
+      '(allow file-read* (subpath "/usr/bin"))',
+      '(allow file-read* (subpath "/usr/lib"))',
+      '(allow file-read* (subpath "/System/Library"))',
+      '(allow file-read* (subpath "/dev"))',
+    ].join("\n");
+    const minimalResult = run(minimal);
+    assert.equal(minimalResult.status, 0, `minimal profile result=${JSON.stringify({ error: minimalResult.error?.message, signal: minimalResult.signal, stdout: minimalResult.stdout, stderr: minimalResult.stderr })}`);
+
+    const profile = seatbeltCommand("true", workspace, { network: false })[2];
+    const generatedResult = run(profile);
+    assert.equal(generatedResult.status, 0, `generated profile result=${JSON.stringify({ error: generatedResult.error?.message, signal: generatedResult.signal, stdout: generatedResult.stdout, stderr: generatedResult.stderr })}; profile=${profile}`);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
 test("Seatbelt enforces workspace access and denies receipt-key and state paths at runtime", {
   skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
 }, () => {
