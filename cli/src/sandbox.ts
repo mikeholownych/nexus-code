@@ -132,6 +132,8 @@ export interface SandboxedCommandResult {
   denial?: SandboxDenialReason;
   /** Host-side cleanup for resources that cannot rely on a shell trap after SIGKILL. */
   cleanup?: () => void;
+  /** Private host directory backing a Seatbelt launch; supervisors that outlive their caller must remove it on exit. */
+  cleanupPath?: string;
 }
 
 /**
@@ -1152,7 +1154,7 @@ export function wrapSandboxedCommand(
       if (tempDirectory) fs.rmSync(tempDirectory, { recursive: true, force: true });
       throw error;
     }
-    return { command: argv[0], argv, sandboxed: true, engine: "seatbelt", cleanup: tempDirectory ? () => fs.rmSync(tempDirectory, { recursive: true, force: true }) : undefined };
+    return { command: argv[0], argv, sandboxed: true, engine: "seatbelt", cleanupPath: tempDirectory, cleanup: tempDirectory ? () => fs.rmSync(tempDirectory, { recursive: true, force: true }) : undefined };
   }
 
   // 1. Try Bubblewrap (bwrap)

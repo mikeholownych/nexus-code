@@ -253,6 +253,9 @@ function finalize(exitCode, signal) {
     outputSha256: hash.digest("hex"),
     ...(truncatedBytes > 0 ? { truncatedBytes } : {}),
   });
+  if (cfg.sandboxCleanupPath) {
+    try { fs.rmSync(cfg.sandboxCleanupPath, { recursive: true, force: true }); } catch {}
+  }
   try { fs.unlinkSync(process.argv[1]); } catch {}
   process.exit(0);
 }
@@ -454,6 +457,8 @@ export class ValidationCommandManager {
           : "none";
     const sandboxRequested = sandboxMode !== "none";
     let executionCommand = options.command;
+    let sandboxCleanupPath: string | undefined;
+    let sandboxCleanup: (() => void) | undefined;
     let sandboxRefusal: string | undefined = rawSandboxMode && rawSandboxMode !== "off" && !validSandboxModes.includes(rawSandboxMode)
       ? `Unsupported sandbox mode '${rawSandboxMode}'.`
       : undefined;
@@ -467,6 +472,8 @@ export class ValidationCommandManager {
         ? options.command
         : `cd -- ${quoteForShell(cwd)} && ${options.command}`;
       const wrapped = wrapSandboxedCommand(commandFromCwd, workspace, { mode: sandboxMode, shell });
+      sandboxCleanupPath = wrapped.cleanupPath;
+      sandboxCleanup = wrapped.cleanup;
       if (!wrapped.sandboxed) {
         sandboxRefusal = wrapped.denial?.reason ?? wrapped.warning ?? `Requested ${sandboxMode} sandbox could not be applied.`;
         effectiveSandbox = `${sandboxMode}:denied`;
@@ -482,9 +489,11 @@ export class ValidationCommandManager {
     });
 
     // 2. Mandatory ExecutionSpine / Policy / Approval / Read-Only authorization BEFORE spawn.
-    const auth = sandboxRefusal
-      ? { allowed: false, reason: sandboxRefusal }
-      : await options.authorize({
+    let auth: CommandAuthorizationDecision;
+    try {
+      auth = sandboxRefusal
+        ? { allowed: false, reason: sandboxRefusal }
+        : await options.authorize({
           command: options.command,
           cwd,
           workspace,
@@ -492,7 +501,12 @@ export class ValidationCommandManager {
           timeoutSecs,
           required,
         });
+    } catch (error) {
+      sandboxCleanup?.();
+      throw error;
+    }
     if (!auth.allowed) {
+      sandboxCleanup?.();
       const deniedRecord: ValidationCheckRecord = {
         checkId,
         ...(options.plannedCheckId ? { plannedCheckId: options.plannedCheckId } : {}),
@@ -568,16 +582,23 @@ export class ValidationCommandManager {
         readyPath,
         exitReceiptPath,
         maxLogBytes: MAX_LOG_BYTES,
+        ...(sandboxCleanupPath ? { sandboxCleanupPath } : {}),
       }),
     );
 
     const scrubbedEnv = buildCommandEnvironment();
-    const child = spawn(process.execPath, ["-e", SUPERVISOR_SCRIPT, cfgPath], {
-      cwd,
-      detached: true,
-      stdio: "ignore",
-      env: scrubbedEnv,
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(process.execPath, ["-e", SUPERVISOR_SCRIPT, cfgPath], {
+        cwd,
+        detached: true,
+        stdio: "ignore",
+        env: scrubbedEnv,
+      });
+    } catch (error) {
+      sandboxCleanup?.();
+      throw error;
+    }
     child.unref();
 
     // Wait briefly for supervisor ready handshake (or immediate exit) to capture ProcessIdentity.

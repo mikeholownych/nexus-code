@@ -836,6 +836,7 @@ interface WorkerChannel {
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
   cleanupSandbox?: () => void;
+  cleanupAfterExit: Array<() => void>;
 }
 
 interface FallbackWorker {
@@ -843,7 +844,7 @@ interface FallbackWorker {
   stopped: Promise<void>;
 }
 
-const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null });
+const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null, cleanupAfterExit: [] });
 
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
@@ -1094,6 +1095,9 @@ export class RustCoreBridge {
           try { channel.cleanupSandbox(); } catch { /* best effort after worker exit */ }
           channel.cleanupSandbox = undefined;
         }
+        for (const cleanup of channel.cleanupAfterExit.splice(0)) {
+          try { cleanup(); } catch { /* best effort after worker exit */ }
+        }
         if (channel.process === child) this.cleanupChannel(channel);
       });
 
@@ -1111,6 +1115,7 @@ export class RustCoreBridge {
   }
 
   private cleanupChannel(channel: WorkerChannel): void {
+    const workerWasRunning = channel.process !== null;
     if (channel.retireTimer) clearTimeout(channel.retireTimer);
     channel.retireTimer = null;
     if (channel.process) {
@@ -1134,6 +1139,11 @@ export class RustCoreBridge {
     } else if (channel.cleanupSandbox) {
       try { channel.cleanupSandbox(); } catch { /* best effort after worker exit */ }
       channel.cleanupSandbox = undefined;
+    }
+    if (!workerWasRunning) {
+      for (const cleanup of channel.cleanupAfterExit.splice(0)) {
+        try { cleanup(); } catch { /* best effort after worker exit */ }
+      }
     }
     channel.retiring = null;
     for (const [_, pending] of channel.pending.entries()) {
@@ -1997,6 +2007,7 @@ export class RustCoreBridge {
     // For run_command, path protection is advisory because shell commands (e.g. cat, grep)
     // execute through the host shell environment.
     let clampedNotice = "";
+    let commandSandboxCleanup: (() => void) | undefined;
     if (toolName === "run_command") {
       const maxSecs = maxToolTimeoutSecs(toolName);
       if (typeof args.timeout_secs === "number" && args.timeout_secs > maxSecs) {
@@ -2056,7 +2067,10 @@ export class RustCoreBridge {
               workspaceFd,
               network: false,
             });
+            commandSandboxCleanup = sandboxed.cleanup;
             if (!sandboxed.sandboxed || !supportsReadOnlySandboxEngine(sandboxed.engine) || !sandboxed.argv) {
+              commandSandboxCleanup?.();
+              commandSandboxCleanup = undefined;
               return {
                 success: false,
                 output: "",
@@ -2092,15 +2106,18 @@ export class RustCoreBridge {
         // A containerised worker runs the command with the image's `sh`, as the per-command Docker wrap did (`sh -c`).
         if (workerEngine === "docker") args.shell = "sh";
         const sandboxed = inWorkerBox
-          ? { command: args.command || "", sandboxed: true, engine: workerEngine, argv: undefined as string[] | undefined, warning: undefined as string | undefined }
+          ? { command: args.command || "", sandboxed: true, engine: workerEngine, argv: undefined as string[] | undefined, warning: undefined as string | undefined, cleanup: undefined as (() => void) | undefined }
           : wrapSandboxedCommand(args.command || "", this.workspace, {
               mode,
               shell: args.shell,
               readOnlyHost: this.readOnly,
               network: this.readOnly ? false : undefined,
             });
+        commandSandboxCleanup = sandboxed.cleanup;
         const explicitlyRequestedSandbox = Boolean(this.sandbox) && configuredMode !== "none";
         if ((this.readOnly || this.requireSandbox || explicitlyRequestedSandbox) && !sandboxed.sandboxed) {
+          commandSandboxCleanup?.();
+          commandSandboxCleanup = undefined;
           const authority = this.readOnly
             ? "Read-only mode"
             : this.requireSandbox
@@ -2184,6 +2201,12 @@ export class RustCoreBridge {
         rawResult = await this.executeViaSpawn(toolName, dispatchArgs);
       }
     } finally {
+      if (commandSandboxCleanup) {
+        const channel = this.channelFor(toolName);
+        if (rawResult?.outcomeUnknown && channel.process && channel.retiring === channel.process) {
+          channel.cleanupAfterExit.push(commandSandboxCleanup);
+        } else commandSandboxCleanup();
+      }
       if (isFileMutation && mutationTarget) {
         this.concurrency.releasePath(mutationTarget);
       }

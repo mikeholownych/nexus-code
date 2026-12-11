@@ -34,6 +34,7 @@ export class RealProbeAdapter implements ProbeAdapter {
       if (cmd) {
         const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
         const useSandbox = sandboxed.sandboxed && !!sandboxed.argv?.length && (sandboxed.engine === "bwrap" || sandboxed.engine === "docker");
+        if (!useSandbox) sandboxed.cleanup?.();
         if (!useSandbox && !this.opts.allowUnsandboxed) {
           const blocked: ProbeResult = {
             schemaVersion: 1,
@@ -71,6 +72,7 @@ export class RealProbeAdapter implements ProbeAdapter {
           ...(sandboxedInput ? { stdinScript: sandboxedInput.stdinScript } : !useSandbox ? { stdinScript: cmd } : {}),
           ...(containerName ? { dockerContainerName: containerName } : {}),
         });
+        sandboxed.cleanup?.();
         stdout = r.stdout;
         stderr = r.stderr;
         verifierPass = r.cancelled || r.timedOut || r.error ? null : r.status === 0;

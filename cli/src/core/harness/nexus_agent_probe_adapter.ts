@@ -168,6 +168,7 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
       if (turnOk && cmd && !probeSignal.aborted) {
         const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
         if (!sandboxed.sandboxed || !sandboxed.argv?.length || (sandboxed.engine !== "bwrap" && sandboxed.engine !== "docker")) {
+          sandboxed.cleanup?.();
           status = "BLOCKED";
           verifierPass = null;
           toolErrors = 0;
