@@ -1,0 +1,87 @@
+name: Keychain platform integration
+
+on:
+  pull_request:
+    paths:
+      - "cli/src/keychain.ts"
+      - "cli/test/keychain.platform.test.ts"
+      - "cli/package-lock.json"
+      - ".github/workflows/keychain-platform.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  native-keychain:
+    name: native-keychain (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cli/package-lock.json
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes dbus-x11 gnome-keyring libsecret-tools
+      - run: npm ci --ignore-scripts
+        working-directory: cli
+      - name: Exercise the real Linux Secret Service
+        if: runner.os == 'Linux'
+        working-directory: cli
+        env:
+          NEXUS_KEYCHAIN_PLATFORM_TEST: "1"
+        run: |
+          set -euo pipefail
+          RUN_HOME="$(mktemp -d)"
+          chmod 700 "$RUN_HOME"
+          export HOME="$RUN_HOME"
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          export XDG_RUNTIME_DIR
+          chmod 700 "$XDG_RUNTIME_DIR"
+          cleanup() {
+            python3 -c 'import shutil,sys; [shutil.rmtree(p, ignore_errors=True) for p in sys.argv[1:]]' "$RUN_HOME" "$XDG_RUNTIME_DIR"
+          }
+          trap cleanup EXIT
+          dbus-run-session -- bash -euo pipefail -c '
+            printf "%s" "nexus-platform-test" | gnome-keyring-daemon --unlock --components=secrets --daemonize
+            node --import tsx --test test/keychain.platform.test.ts
+          '
+      - name: Exercise the real macOS Keychain
+        if: runner.os == 'macOS'
+        working-directory: cli
+        env:
+          NEXUS_KEYCHAIN_PLATFORM_TEST: "1"
+        run: |
+          set -euo pipefail
+          RUN_HOME="$(mktemp -d)"
+          KEYCHAIN_PATH="$RUN_HOME/nexus-test.keychain-db"
+          ORIGINAL_KEYCHAINS_FILE="$(mktemp)"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          chmod 700 "$RUN_HOME"
+          export HOME="$RUN_HOME"
+          security list-keychains -d user > "$ORIGINAL_KEYCHAINS_FILE"
+          cleanup() {
+            python3 - "$ORIGINAL_KEYCHAINS_FILE" <<'PY'
+          import subprocess, sys
+          with open(sys.argv[1], encoding="utf-8") as source:
+              keychains = [line.strip().strip('"') for line in source if line.strip()]
+          if keychains:
+              subprocess.run(["security", "list-keychains", "-d", "user", "-s", *keychains], check=False)
+          PY
+            security delete-keychain "$KEYCHAIN_PATH" || true
+            python3 -c 'import os,sys; os.unlink(sys.argv[1])' "$ORIGINAL_KEYCHAINS_FILE"
+            python3 -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$RUN_HOME"
+          }
+          trap cleanup EXIT
+          mkdir -p "$RUN_HOME/Library/Keychains"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          node --import tsx --test test/keychain.platform.test.ts
