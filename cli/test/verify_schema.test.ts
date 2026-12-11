@@ -1,5 +1,5 @@
 /**
- * VR-1: the published schema of the `nexus verify --json` document (docs/protocol/verify-result-v3.schema.json) and its
+ * VR-1: the published schema of the `nexus verify --json` document (docs/protocol/verify-result-v4.schema.json) and its
  * version ledger. The documents themselves are validated where they are produced: every result in
  * test/verify_command.test.ts and test/verify_typecheck_guard.test.ts goes through the schema (helpers/verify_fixture.ts).
  */
@@ -11,6 +11,22 @@ import { generateVerifyResultSchema, verifyResultLedgerProblem, VERIFY_RESULT_LE
 import { VERIFY_REASONS, VERIFY_RESULT_SCHEMA_VERSION, type VerifyJsonError } from "../src/verify_contract.js";
 import { validate } from "./helpers/json_schema.js";
 import { VERIFY_SCHEMA as schema, VERIFY_SCHEMA_TEXT as checkedIn } from "./helpers/verify_fixture.js";
+
+test("verify documentation names the current result schema version", () => {
+  const schemaFile = `verify-result-v${VERIFY_RESULT_SCHEMA_VERSION}.schema.json`;
+  const sources = [
+    "../../docs/protocol/README.md",
+    "../../docs/VERIFY_IN_CI.md",
+    "../../docs/USER_MANUAL.md",
+    "../src/verify_contract.ts",
+  ];
+  for (const source of sources) {
+    const text = fs.readFileSync(new URL(source, import.meta.url), "utf8");
+    assert.ok(text.includes(schemaFile), `${source} should name ${schemaFile}`);
+  }
+  const manual = fs.readFileSync(new URL("../../docs/USER_MANUAL.md", import.meta.url), "utf8");
+  assert.ok(manual.includes(`schema_version\` (now \`${VERIFY_RESULT_SCHEMA_VERSION}\`)`));
+});
 
 test("the checked-in verify-result schema equals a fresh generation from src/verify_contract.ts", () => {
   const generated = generateVerifyResultSchema();
