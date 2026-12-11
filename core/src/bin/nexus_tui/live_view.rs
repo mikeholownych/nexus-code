@@ -501,7 +501,13 @@ fn render_live_inner(
     } else {
         Layout::horizontal([Constraint::Percentage(100), Constraint::Length(0)]).split(rows[1])
     };
-    let transcript_area = content[0];
+    // The drawer floats over the right edge instead of shrinking transcript wrapping. This preserves
+    // readable message blocks at the 120-column auto-show breakpoint.
+    let transcript_area = if inspector_visible {
+        rows[1]
+    } else {
+        content[0]
+    };
     let mut layout = LiveLayout {
         transcript_rows: usize::from(transcript_area.height),
         ..LiveLayout::default()
