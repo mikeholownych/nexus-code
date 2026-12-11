@@ -83,6 +83,10 @@ test("S-4 stores and retrieves an API key through the native OS credential servi
 
     assert.deepEqual(getKeychainSecret(account, options), { status: "not_found", backend: expectedBackend });
     const nativeWrite = setKeychainSecret(account, secret, options);
+    if (!nativeWrite.stored) {
+      const afterFailedWrite = getKeychainSecret(account, options);
+      commandDiagnostics.push(`post-write lookup: ${afterFailedWrite.status}`);
+    }
     assert.equal(nativeWrite.stored, true, `Native keychain write failed: ${"error" in nativeWrite ? nativeWrite.error ?? nativeWrite.reason : "unknown"} ${commandDiagnostics.join(" ")}`);
     assert.deepEqual(getKeychainSecret(account, options), { status: "found", value: secret, backend: expectedBackend });
     assert.equal(deleteKeychainSecret(account, options).deleted, true);
