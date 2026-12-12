@@ -32,8 +32,10 @@ test("the compatibility table matches the newest ledger entries and records Q6 a
 
 test("sandbox documentation describes the enforced all-or-nothing network behavior", () => {
   assert.match(doc, /Sandboxed commands have no network by default/);
-  assert.match(doc, /current `--sandbox-network` and `NEXUS_SANDBOX_NETWORK` options enable unrestricted network access/);
-  assert.match(doc, /runtime does not yet enforce a registry-host allowlist/);
+  assert.match(doc, /Linux Bubblewrap's allowlisted network profile routes traffic through the host proxy/);
+  assert.match(doc, /Docker and Seatbelt network opt-ins fail closed/);
+  assert.match(doc, /`--sandbox-network` and `NEXUS_SANDBOX_NETWORK` remain explicit unrestricted-network escape hatches/);
+  assert.match(doc, /authenticated upload or publish to an allowed registry host can send data to that host/);
   assert.equal(doc.includes("Default network allowlist hosts"), false);
   assert.equal(doc.includes("overrides domain allowlisting"), false);
 });
