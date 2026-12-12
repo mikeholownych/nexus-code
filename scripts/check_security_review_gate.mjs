@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 export const CODERABBIT_APP_ID = 347564;
 export const MAX_COMPARE_FILES = 300;
 
-const skippedReview = /review\s+(?:skipped|paused|rate[- ]limited|not run|not started)|automatic reviews are disabled|reviews are disabled/i;
+const skippedReview = /review\s+(?:skipped|paused|rate[- ]limited|not run|not started)|no files (?:are )?(?:available )?to review|no files (?:were )?reviewed|no files selected for review|automatic reviews are disabled|reviews are disabled/i;
 const completedReview = /^review\s+(?:complete|completed|finished)\b/i;
 
 export function isSecuritySensitivePath(path) {
@@ -20,7 +20,9 @@ export function isSecuritySensitivePath(path) {
   if (normalized === "scripts/check_npm_publish_guard.mjs"
     || normalized === "cli/scripts/check-publish-guard.mjs"
     || normalized === "cli/test/lib_entry.test.ts") return true;
-  if (normalized.startsWith("scripts/check_security_review_gate.") || normalized === "cli/test/security_review_gate.test.ts") return true;
+  if (normalized.startsWith("scripts/check_security_review_gate.")
+    || normalized === "cli/test/security_review_gate.test.mjs"
+    || normalized === "cli/test/security_review_gate.test.ts") return true;
 
   return segments.length === 3
     && segments[0] === ".github"
