@@ -5,8 +5,6 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseSandboxNetworkAllowlist, isSandboxNetworkHostAllowed } from "./sandbox_network_allowlist.js";
-import { startSandboxEgressProxy } from "./sandbox_network_proxy.js";
 
 export interface SandboxProxyBridge {
   address: { host: string; port: number };
@@ -55,6 +53,9 @@ export function proxyEnvironment(_source: NodeJS.ProcessEnv, address: { host: st
 
 /** Host-side proxy factory used by the wrapper process before Bubblewrap enters its isolated network namespace. */
 export async function startSandboxNetworkProxy(socketPath: string, configuredHosts: unknown = []): Promise<{ close(): Promise<void> }> {
+  // Only the host loads policy code. Inside Bubblewrap this module runs alone with Node built-ins.
+  const { parseSandboxNetworkAllowlist, isSandboxNetworkHostAllowed } = await import("./sandbox_network_allowlist.js");
+  const { startSandboxEgressProxy } = await import("./sandbox_network_proxy.js");
   const policy = parseSandboxNetworkAllowlist(configuredHosts);
   const upstreamHttpProxy = process.env.HTTP_PROXY || process.env.http_proxy;
   const upstreamHttpsProxy = process.env.HTTPS_PROXY || process.env.https_proxy || upstreamHttpProxy;
