@@ -243,14 +243,14 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
   const server = net.createServer((client) => {
     clients.add(client);
     client.once("close", () => clients.delete(client));
-    let stage: "headers" | "resolving" | "hello" | "tunnel" = "headers";
+    let stage: "headers" | "resolving" | "hello" | "connecting" | "tunnel" = "headers";
     let buffer = Buffer.alloc(0);
     let upstream: Socket | undefined;
     const timer = setTimeout(() => client.destroy(), timeoutMs);
     timer.unref();
     const fail = (code = 400) => {
       if (!client.destroyed) {
-        if (stage === "hello" || stage === "tunnel") client.destroy();
+        if (stage === "hello" || stage === "connecting" || stage === "tunnel") client.destroy();
         else client.end(`HTTP/1.1 ${code} ${code === 403 ? "Forbidden" : code === 502 ? "Bad Gateway" : "Bad Request"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       }
       upstream?.destroy();
@@ -260,6 +260,11 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
     client.on("data", async (rawChunk) => {
       const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk) : rawChunk;
       if (stage === "tunnel") return;
+      if (stage === "connecting") {
+        if (buffer.length + chunk.length > MAX_CLIENT_HELLO) return fail();
+        buffer = Buffer.concat([buffer, chunk]);
+        return;
+      }
       if (stage === "resolving") return fail();
       buffer = Buffer.concat([buffer, chunk]);
       if (stage === "headers") {
@@ -289,23 +294,31 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
       }
       if (stage === "hello") {
         if (buffer.length > MAX_CLIENT_HELLO) return fail();
-        try {
-          const sni = parseClientHelloSni(buffer);
-          const pinned = (client as Socket & { __nexusPinned?: { address: string; family: 4 | 6; target: ConnectTarget } }).__nexusPinned;
-          if (!pinned || sni !== pinned.target.host) return fail(403);
-          stage = "tunnel";
-          upstream = await connectWithTimeout(options.connect, pinned.address, pinned.target.port, pinned.family, timeoutMs);
-          if (client.destroyed) { upstream.destroy(); return; }
-          clearTimeout(timer);
-          upstream.on("error", () => client.destroy());
-          client.on("error", () => upstream?.destroy());
-          upstream.write(buffer);
-          client.pipe(upstream).pipe(client);
-        } catch {
-          // An incomplete ClientHello may arrive over multiple TCP segments; retain it until bounded timeout.
-          if (buffer.length < MAX_CLIENT_HELLO) return;
-          fail();
-        }
+        // Fail immediately on an invalid TLS record prefix, but retain a valid partial
+        // record while TCP delivers the remainder of the ClientHello.
+        if (buffer.length >= 1 && buffer[0] !== 0x16) return fail();
+        if (buffer.length >= 2 && buffer[1] !== 3) return fail();
+        if (buffer.length < 5) return;
+        const recordLength = readU16(buffer, 3, buffer.length);
+        const recordEnd = 5 + recordLength;
+        if (recordLength < 4 || recordEnd > MAX_CLIENT_HELLO) return fail();
+        if (buffer.length < recordEnd) return;
+
+        let sni: string;
+        try { sni = parseClientHelloSni(buffer.subarray(0, recordEnd)); }
+        catch { return fail(); }
+        const pinned = (client as Socket & { __nexusPinned?: { address: string; family: 4 | 6; target: ConnectTarget } }).__nexusPinned;
+        if (!pinned || sni !== pinned.target.host) return fail(403);
+        stage = "connecting";
+        try { upstream = await connectWithTimeout(options.connect, pinned.address, pinned.target.port, pinned.family, timeoutMs); }
+        catch { return fail(502); }
+        if (client.destroyed) { upstream.destroy(); return; }
+        stage = "tunnel";
+        clearTimeout(timer);
+        upstream.on("error", () => client.destroy());
+        client.on("error", () => upstream?.destroy());
+        upstream.write(buffer);
+        client.pipe(upstream).pipe(client);
       }
     });
   });
