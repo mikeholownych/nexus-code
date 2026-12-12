@@ -15,6 +15,10 @@ import { RustCoreBridge, coreBinaryCandidates, resolveCoreBinary } from "../src/
 import { isBwrapAvailable, isDockerAvailable, setSandboxNetworkFlag, wrapSandboxedWorker, workerRuntimeFiles, DOCKER_WORKER_LABEL } from "../src/sandbox.js";
 import { getBuildIdentity } from "../src/build_identity.js";
 
+// The private proxy listens on 127.0.0.1 inside a different namespace. If both
+// kernels pick the same ephemeral port, a TCP handshake there proves nothing
+// about host reachability. Use a distinct Linux loopback address for the host.
+const hostListener = "127.0.0.2";
 const core = resolveCoreBinary();
 const SKIP = !isBwrapAvailable() ? "bwrap is not installed on this host" : !core ? "the Rust core is not built" : false;
 const DOCKER_SKIP = process.platform !== "linux"
@@ -143,9 +147,9 @@ describe("the native worker inside the sandbox", { skip: SKIP }, () => {
 
   test("network: direct routes remain refused with proxy opt-in", async () => {
     const server = net.createServer((s) => s.end());
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => server.listen(0, hostListener, r));
     const port = (server.address() as net.AddressInfo).port;
-    const probe = `(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo CONNECTED || echo REFUSED`;
+    const probe = `(exec 3<>/dev/tcp/${hostListener}/${port}) 2>/dev/null && echo CONNECTED || echo REFUSED`;
     try {
       assert.match((await sh(bridge(false), probe)).stdout, /CONNECTED/, "baseline: the listener is reachable");
       assert.match((await sh(bridge("bwrap"), probe)).stdout, /REFUSED/, "direct routes are denied in the box by default");
@@ -261,9 +265,9 @@ describe("CS-10 phase 2: file tools go to a separate files-only worker that neve
 
   test("with proxy access allowed for commands, the files worker still has no bridge and direct routes stay blocked", async () => {
     const server = net.createServer((s) => s.end());
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => server.listen(0, hostListener, r));
     const port = (server.address() as net.AddressInfo).port;
-    const probe = `(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo CONNECTED || echo REFUSED`;
+    const probe = `(exec 3<>/dev/tcp/${hostListener}/${port}) 2>/dev/null && echo CONNECTED || echo REFUSED`;
     setSandboxNetworkFlag(true);
     try {
       const b = bridge("bwrap");
