@@ -1516,7 +1516,12 @@ export function wrapSandboxedCommand(
     const configuredNetworkHosts = (operatorSetting("NEXUS_SANDBOX_NETWORK_ALLOWLIST") ?? "")
       .split(",").map((host) => host.trim()).filter(Boolean);
     if (networkAllowed && networkProxySocket) {
-      bwrapArgs.push(process.execPath, bridgePath, "--inside", "/tmp/nexus-network-proxy/proxy.sock", shell, "--", "-c", cmd);
+      // Both Node and the installed CLI may be under the masked home directory.
+      // Expose only these files. The .mjs suffix preserves ESM without mounting package.json.
+      const runtime = "/tmp/nexus-bridge-node";
+      const helper = "/tmp/nexus-network-bridge.mjs";
+      bwrapArgs.push("--ro-bind", process.execPath, runtime, "--ro-bind", bridgePath, helper);
+      bwrapArgs.push(runtime, helper, "--inside", "/tmp/nexus-network-proxy/proxy.sock", shell, "--", "-c", cmd);
     } else {
       bwrapArgs.push(shell, "-c", cmd);
     }
