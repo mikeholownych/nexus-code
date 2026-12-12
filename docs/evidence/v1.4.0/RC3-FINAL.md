@@ -29,3 +29,9 @@ Direct TCP, IPv6 and UDP returned ENETUNREACH. DNS returned EAI_AGAIN. Direct cu
 E-1 through E-5, E-7 through E-9 and E-11 retain their [RC2 evidence](RC2-FINAL.md). E-10 remains closed under the [owner decision](../../v1.4.0/SECURITY_SCOPE.md). The external eight-ecosystem lockfile, T4 fault-injection and multi-distro matrices move to v1.4.1. ACP remains experimental pending Zed and JetBrains AI Assistant. npm stays private.
 
 Verify the official RC3 archive and its inner manifest, installed version, proxy-enabled launch, network isolation and SDK behavior before accepting the candidate. Record post-tag results on the promotion PR to preserve the version-only stable commit.
+
+## Worker test correction during preparation
+
+[CI run 49035365572, attempt 1](https://github.com/mikeholownych/nexus-code/actions/runs/49035365572/attempts/1) failed the Node 24 worker assertion. The loopback probe printed CONNECTED with proxy access enabled. The log did not identify the responding listener. A controlled same-port replay in separate namespaces reproduced CONNECTED with HTTP 400 from the bridge, zero host accepts and a successful direct host control. The original failure's cause remains unconfirmed.
+
+The Linux tests now use a different host loopback address from the bridge and retain the unconfined positive control. An initial local run with an RC2 core and RC3 CLI was invalid setup (empty baseline). With a matching locked RC3 core build, all three focused cases passed. The full worker isolation, network bridge and release workflow parity files passed 45 tests with zero failures and one live registry skip. The change affects tests only.
