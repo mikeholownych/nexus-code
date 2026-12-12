@@ -5292,7 +5292,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     if (!this.worktreeManager.isGitRepo()) {
       throw new Error(`Cannot start worktree-isolated task: ${this.config.workspace} is not a valid git repository.`);
     }
-    const configuredSandbox = this.config.sandbox === "bwrap" || this.config.sandbox === "docker"
+    const configuredSandbox = this.config.sandbox === "bwrap" || this.config.sandbox === "docker" || this.config.sandbox === "seatbelt"
       ? this.config.sandbox
       : "auto";
     if (!isSandboxAvailable(configuredSandbox)) {

@@ -117,10 +117,17 @@ function verifyDescriptor(fd: number, root: string, target: string, expect?: Pic
 }
 
 /** Opens `target` without following a final link and proves it is the expected object. Caller closes the descriptor. */
-export function openVerified(root: string, target: string, kind: "dir" | "file", expect?: Pick<Identity, "dev" | "ino">): number {
+export function openVerified(
+  root: string,
+  target: string,
+  kind: "dir" | "file",
+  expect?: Pick<Identity, "dev" | "ino">,
+  options: { nonBlocking?: boolean } = {},
+): number {
   const problem = ancestryProblem(root, target);
   if (problem) throw new SafePathError(problem);
-  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (kind === "dir" ? fs.constants.O_DIRECTORY : 0);
+  const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (kind === "dir" ? fs.constants.O_DIRECTORY : 0) |
+    (options.nonBlocking ? fs.constants.O_NONBLOCK ?? 0 : 0);
   const fd = fs.openSync(target, flags);
   try {
     verifyDescriptor(fd, root, target, expect);

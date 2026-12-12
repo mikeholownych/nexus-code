@@ -514,6 +514,29 @@ fn is_binary_file_descriptor(mut file: &File) -> io::Result<bool> {
     Ok(buffer[..bytes_read].contains(&0))
 }
 
+/// Reads at most `cap` bytes from the current position. More than `cap` bytes is an error:
+/// callers must not map or buffer an unbounded file.
+fn read_bounded(file: &File, cap: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read file: {e}"))?;
+    if buf.len() > cap {
+        return Err(format!("File exceeds the {cap} byte read limit"));
+    }
+    Ok(buf)
+}
+
+fn bounded_line_count(file: &File, opened_size: u64) -> Result<Option<usize>, String> {
+    if opened_size > MAX_READ_BYTES as u64 {
+        return Ok(None);
+    }
+    let bytes = read_bounded(file, MAX_READ_BYTES)?;
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let has_trailing = bytes.last().map(|&b| b != b'\n').unwrap_or(false);
+    Ok(Some(if has_trailing { newlines + 1 } else { newlines }))
+}
+
 /// Helper to verify a file is not binary
 #[allow(dead_code)]
 fn is_binary_file(path: &Path) -> io::Result<bool> {
@@ -587,53 +610,27 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
     }
 
     let (total, start, end, numbered_content) = if file_size > 0 {
-        // High-performance Memory-Mapped I/O (Candidate #07)
-        if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-            let text = String::from_utf8_lossy(&mmap);
-            let lines: Vec<&str> = text.lines().collect();
-            let total = lines.len();
-            let start = args.start_line.unwrap_or(1).max(1);
-            let end = args.end_line.unwrap_or(total).min(total);
+        let bytes = read_bounded(&file, MAX_READ_BYTES)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        let start = args.start_line.unwrap_or(1).max(1);
+        let end = args.end_line.unwrap_or(total).min(total);
 
-            if start > total && total > 0 {
-                return Err(format!(
-                    "start_line ({start}) exceeds total lines ({total})"
-                ));
-            }
-
-            let mut numbered_content = String::new();
-            if total > 0 && start <= end {
-                for (idx, line) in lines[start - 1..end].iter().enumerate() {
-                    let line_num = start + idx;
-                    numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
-                }
-            }
-            (total, start, end, numbered_content)
-        } else {
-            let reader = BufReader::new(file);
-            let all_lines: Vec<String> = reader
-                .lines()
-                .collect::<Result<_, _>>()
-                .map_err(|e| format!("Failed to read lines: {e}"))?;
-            let total = all_lines.len();
-            let start = args.start_line.unwrap_or(1).max(1);
-            let end = args.end_line.unwrap_or(total).min(total);
-
-            if start > total && total > 0 {
-                return Err(format!(
-                    "start_line ({start}) exceeds total lines ({total})"
-                ));
-            }
-
-            let mut numbered_content = String::new();
-            if total > 0 && start <= end {
-                for (idx, line) in all_lines[start - 1..end].iter().enumerate() {
-                    let line_num = start + idx;
-                    numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
-                }
-            }
-            (total, start, end, numbered_content)
+        if start > total && total > 0 {
+            return Err(format!(
+                "start_line ({start}) exceeds total lines ({total})"
+            ));
         }
+
+        let mut numbered_content = String::new();
+        if total > 0 && start <= end {
+            for (idx, line) in lines[start - 1..end].iter().enumerate() {
+                let line_num = start + idx;
+                numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
+            }
+        }
+        (total, start, end, numbered_content)
     } else {
         (0, 1, 0, String::new())
     };
@@ -1619,15 +1616,8 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
                 // Count lines only within the read tool's limit. Use the opened descriptor's size, not the path
                 // metadata read earlier: the file may have grown or been replaced since.
                 let opened_size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-                if !is_bin && opened_size <= MAX_READ_BYTES as u64 {
-                    if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-                        let newlines = mmap.iter().filter(|&&b| b == b'\n').count();
-                        let has_trailing = mmap.last().map(|&b| b != b'\n').unwrap_or(false);
-                        line_count = Some(if has_trailing { newlines + 1 } else { newlines });
-                    } else {
-                        let reader = BufReader::new(file);
-                        line_count = Some(reader.lines().count());
-                    }
+                if !is_bin {
+                    line_count = bounded_line_count(&file, opened_size)?;
                 }
             }
         }
@@ -2100,6 +2090,7 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::io::Write;
 
     struct FailsAfterFirstRead(bool);
@@ -2131,6 +2122,51 @@ mod tests {
         let reader = BufReader::new(std::io::Cursor::new(bytes));
         let lines = read_all_lines(reader).unwrap();
         assert_eq!(lines, ["valid prefix", "invalid: \u{fffd}", "last line"]);
+    }
+
+    #[test]
+    fn read_bounded_rejects_growth_after_open_and_accepts_exact_cap() {
+        let path = std::env::temp_dir().join(format!("nexus-read-bounded-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"1234").unwrap();
+        let exact = File::open(&path).unwrap();
+        assert_eq!(read_bounded(&exact, 4).unwrap(), b"1234");
+
+        let opened_before_growth = File::open(&path).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"5")
+            .unwrap();
+        assert!(
+            read_bounded(&opened_before_growth, 4)
+                .unwrap_err()
+                .contains("4 byte read limit")
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn bounded_line_count_propagates_growth_after_the_size_gate() {
+        let path =
+            std::env::temp_dir().join(format!("nexus-line-count-growth-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"small\n").unwrap();
+        let opened = File::open(&path).unwrap();
+        let opened_size = opened.metadata().unwrap().len();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&vec![b'x'; MAX_READ_BYTES])
+            .unwrap();
+        assert!(
+            bounded_line_count(&opened, opened_size)
+                .unwrap_err()
+                .contains("read limit")
+        );
+        let _ = fs::remove_file(path);
     }
 
     #[test]

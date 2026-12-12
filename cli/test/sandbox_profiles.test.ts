@@ -4,9 +4,12 @@
  * (helpers/policy_enforcement.ts); the machine's own policy files are never read.
  */
 import "./helpers/leak_guard.js";
-import { test, describe } from "node:test";
+import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import { buildConfigWithPolicy, isProjectEnvKey } from "../src/config.js";
 import { ApplicationCore } from "../src/core/app.js";
@@ -15,7 +18,12 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { sandboxNetworkEnabled, sandboxPostureInputFromConfig, setSandboxNetworkFlag } from "../src/sandbox.js";
+import { hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
+import { once } from "node:events";
+import { WorktreeManager } from "../src/worktree.js";
+import { runWorktreeCommand } from "../src/worktrunk/command.js";
+import { RustCoreBridge, readOnlyWorkspaceDescriptorPath, supportsReadOnlySandboxEngine } from "../src/tools.js";
+import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkProfile } from "../src/sandbox_network.js";
 import { clampSandbox, clampSandboxNetwork, mergePolicies, type EffectivePolicy } from "../src/core/managed_policy.js";
 import {
@@ -30,9 +38,27 @@ import {
   type ProfileLabel,
   type SandboxProfileName,
 } from "../src/sandbox_profile.js";
+import { defaultSandboxEngineForPlatform } from "../src/sandbox_profile.js";
+import { buildCommandEnvironment } from "../src/command_env.js";
+import { ValidationCommandManager, cleanupSandboxFromLaunchConfig } from "../src/core/validation_commands.js";
 import { FAKE_SYSTEM, policyWorld, toml } from "./helpers/policy_enforcement.js";
 
-const ENGINES = [undefined, "auto", "bwrap", "docker"] as const;
+// Profile construction may create state even in pure command-builder tests.
+const previousEnvironment = { HOME: process.env.HOME, NEXUS_STATE_DIR: process.env.NEXUS_STATE_DIR };
+let suiteHome: string;
+before(() => {
+  suiteHome = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-profile-home-"));
+  process.env.HOME = suiteHome;
+  process.env.NEXUS_STATE_DIR = path.join(suiteHome, ".nexus");
+});
+after(() => {
+  for (const [key, value] of Object.entries(previousEnvironment)) {
+    if (value === undefined) delete process.env[key]; else process.env[key] = value;
+  }
+  fs.rmSync(suiteHome, { recursive: true, force: true });
+});
+
+const ENGINES = [undefined, "auto", "bwrap", "docker", "seatbelt"] as const;
 const TAG = (key: string): string => `[policy: system ${FAKE_SYSTEM} ${key}]`;
 const systemPolicy = (...lines: string[]): EffectivePolicy => policyWorld({ system: toml("[sandbox]", ...lines) }).host.managed().effective;
 const POLICIES: Array<{ name: string; policy: EffectivePolicy; required: boolean; forbidNetwork: boolean }> = [
@@ -43,18 +69,29 @@ const POLICIES: Array<{ name: string; policy: EffectivePolicy; required: boolean
 ];
 
 describe("grammar of --sandbox [engine]:profile", () => {
+  test("sandbox defaults to the native enforcing engine and has no implicit unconfined platform", () => {
+    assert.equal(defaultSandboxEngineForPlatform("linux"), "bwrap");
+    assert.equal(defaultSandboxEngineForPlatform("darwin"), "seatbelt");
+    assert.equal(defaultSandboxEngineForPlatform("win32"), undefined);
+  });
+
   test("every valid form parses to its engine and profile; legacy values set no profile", () => {
     assert.deepEqual(parseSandboxValue(undefined), {});
     assert.deepEqual(parseSandboxValue(true), { engine: "auto" });
     assert.deepEqual(parseSandboxValue("none"), { engine: "none" });
-    for (const engine of ["auto", "bwrap", "docker"] as const) assert.deepEqual(parseSandboxValue(engine), { engine });
+    for (const engine of ["auto", "bwrap", "docker", "seatbelt"] as const) assert.deepEqual(parseSandboxValue(engine), { engine });
     for (const profile of SANDBOX_PROFILE_NAMES) {
       assert.deepEqual(parseSandboxValue(profile), { profile });
-      for (const engine of ["auto", "bwrap", "docker"] as const) {
+      for (const engine of ["auto", "bwrap", "docker", "seatbelt"] as const) {
         if (engine === "docker" && profile === ":read-only") continue;
         assert.deepEqual(parseSandboxValue(`${engine}${profile}`), { engine, profile });
       }
     }
+  });
+
+  test("Seatbelt engine spelling is normalized before selecting the sandbox", () => {
+    const expanded = expandSandboxProfile({ sandbox: " Seatbelt " }, false);
+    assert.equal(expanded.options.sandbox, "seatbelt");
   });
 
   test("hostile and malformed values are refused, never read as an engine or as unconfined", () => {
@@ -72,9 +109,9 @@ describe("grammar of --sandbox [engine]:profile", () => {
     }
     // The refusal lists what is valid and never echoes an oversized value in full.
     const message = (() => { try { parseSandboxValue(`:${"a".repeat(4096)}`); return ""; } catch (error) { return (error as Error).message; } })();
-    assert.match(message, /Valid values: auto, bwrap, docker, none, or /);
+    assert.match(message, /Valid values: auto, bwrap, docker, seatbelt, none, or /);
     assert.ok(message.length < 400, `message is ${message.length} chars`);
-    assert.match((() => { try { parseSandboxValue("docker:read-only"); return ""; } catch (error) { return (error as Error).message; } })(), /read-only confinement needs Bubblewrap/);
+    assert.match((() => { try { parseSandboxValue("docker:read-only"); return ""; } catch (error) { return (error as Error).message; } })(), /Docker does not provide Nexus read-only command confinement/);
   });
 });
 
@@ -110,6 +147,944 @@ test("sandbox posture input is derived once from resolved config and doctor over
   } finally {
     setSandboxNetworkFlag(previousFlag);
     setSandboxNetworkProfile(previousProfile);
+  }
+});
+
+test("resolved configuration enables its native sandbox by default and preserves explicit opt-out", () => {
+  const base = { endpoint: "http://127.0.0.1:1/v1", model: "fixture" };
+  const config = buildConfigWithPolicy(base, mergePolicies());
+  assert.equal(config.sandbox, defaultSandboxEngineForPlatform(process.platform));
+  assert.equal(buildConfigWithPolicy({ ...base, sandbox: "none" }, mergePolicies()).sandbox, "none");
+});
+
+test("Seatbelt builds a bounded platform invocation and defaults to no network", () => {
+  const argv = seatbeltCommand("echo ok", "/tmp/workspace", { network: false });
+  assert.equal(argv[0], "/usr/bin/sandbox-exec");
+  assert.equal(argv[1], "-p");
+  assert.match(argv[2], /\(deny file-write\*\)/);
+  assert.doesNotMatch(argv[2], /\(allow file-read\*\)/, "read access is granted only to explicit roots");
+  assert.match(argv[2], /\(allow file-read\* \(literal "\/"\)\)/, "macOS process startup may inspect only the root directory vnode");
+  assert.doesNotMatch(argv[2], /\(allow file-read\* \(subpath "\/"\)\)/, "root metadata permission must not grant recursive host reads");
+  assert.ok(argv[2].includes(`(allow file-read* (literal "${fs.realpathSync("/bin/sh")}"))`), "only the selected shell binary gets a canonical startup read grant");
+  assert.ok(argv[2].includes('(allow file-read* (literal "/bin/sh"))'), "the selected shell pathname itself is readable when it is a platform symlink");
+  assert.match(argv[2], /\(allow file-write\* \(literal "\/dev\/null"\)\)/, "shell redirection may write only to the null device outside the workspace");
+  assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath "\/dev"\)\)/, "device write access must remain limited to /dev/null");
+  assert.match(argv[2], /\(allow file-read\* \(subpath "\/tmp\/workspace"\)\)/);
+  assert.match(argv[2], /\(allow file-read\* \(subpath "\/usr\/bin"\)\)/);
+  assert.match(argv[2], /\(allow file-write\* \(subpath "\/tmp\/workspace"\)\)/);
+  assert.doesNotMatch(argv[2], /\(allow network\*/);
+  assert.equal(argv[3], "/bin/sh");
+  assert.deepEqual(argv.slice(4), ["-c", "echo ok"]);
+});
+
+test("Seatbelt does not grant access to shared host temporary directories", () => {
+  const profile = seatbeltCommand("echo ok", "/tmp/workspace", { network: false })[2];
+  for (const sharedTemp of ["/private/tmp", "/private/var/tmp", "/private/var/folders"]) {
+    assert.equal(profile.includes(`(allow file-read* (subpath "${sharedTemp}"))`), false, `${sharedTemp} is not readable`);
+    assert.equal(profile.includes(`(allow file-write* (subpath "${sharedTemp}"))`), false, `${sharedTemp} is not writable`);
+  }
+});
+
+test("Bubblewrap availability never executes a PATH-supplied binary", () => {
+  const previousPath = process.env.PATH;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-bwrap-path-probe-"));
+  const bin = path.join(root, "bin");
+  const workspace = path.join(root, "workspace");
+  const marker = path.join(root, "executed");
+  const fakeBwrap = path.join(bin, "bwrap");
+  fs.mkdirSync(bin);
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(fakeBwrap, "#!/bin/sh\nprintf invoked > \"$NEXUS_TEST_BWRAP_MARKER\"\nexit 0\n", { mode: 0o700 });
+  process.env.PATH = bin;
+  process.env.NEXUS_TEST_BWRAP_MARKER = marker;
+  try {
+    isBwrapAvailable();
+    const wrapped = wrapSandboxedCommand("true", workspace, { mode: "bwrap" });
+    assert.equal(fs.existsSync(marker), false, "sandbox startup must not run a workspace or PATH-controlled bwrap");
+    if (wrapped.sandboxed) {
+      assert.equal(fs.realpathSync(wrapped.argv![0]), wrapped.argv![0]);
+      assert.equal(fs.statSync(wrapped.argv![0]).uid, 0, "the sandbox launcher must come from a root-owned system path");
+    }
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
+    delete process.env.NEXUS_TEST_BWRAP_MARKER;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Docker availability never executes a PATH-supplied binary", () => {
+  const priorPath = process.env.PATH;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-fake-docker-path-"));
+  const marker = path.join(directory, "executed");
+  fs.writeFileSync(path.join(directory, "docker"), `#!/bin/sh\nprintf executed > ${JSON.stringify(marker)}\nexit 0\n`, { mode: 0o700 });
+  try {
+    process.env.PATH = directory;
+    isDockerAvailable();
+    assert.equal(fs.existsSync(marker), false, "availability must not execute a Docker binary selected from PATH");
+  } finally {
+    if (priorPath === undefined) delete process.env.PATH; else process.env.PATH = priorPath;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt resolves workspace symlinks before granting the workspace subtree", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-canonical-workspace-")));
+  const target = path.join(root, "target");
+  const alias = path.join(root, "alias");
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, alias, "dir");
+  try {
+    const profile = seatbeltCommand("true", alias, { network: false })[2];
+    const canonicalTarget = fs.realpathSync(target);
+    assert.ok(profile.includes(`(allow file-read* (subpath "${canonicalTarget}"))`));
+    assert.equal(profile.includes(`(allow file-read* (subpath "${alias}"))`), false);
+    for (const protectedPath of [canonicalTarget, fs.realpathSync("/bin/sh")]) {
+      let parent = path.dirname(protectedPath);
+      while (parent !== path.dirname(parent)) {
+        assert.ok(profile.includes(`(allow file-read-metadata (literal "${parent}"))`), `${parent} metadata is needed to traverse the selected path`);
+        parent = path.dirname(parent);
+      }
+    }
+    assert.doesNotMatch(profile, /\(allow file-read-metadata\s+\(vnode-type DIRECTORY\)\)/, "directory metadata grants remain path-specific");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt limits writable device access to /dev/null", () => {
+  const writable = seatbeltCommand("echo ok", "/tmp/workspace", { network: false })[2];
+  assert.ok(writable.includes('(allow file-write* (literal "/dev/null"))'));
+  assert.doesNotMatch(writable, /\(allow file-write\* \(subpath "\/dev"\)\)/);
+
+  const readOnly = seatbeltCommand("cat README.md", "/tmp/workspace", { readOnlyHost: true, workspaceFd: 9 })[2];
+  assert.equal(readOnly.includes('(allow file-write* (literal "/dev/null"))'), false);
+});
+
+test("Seatbelt can admit an installed worker executable without reopening its home directory", () => {
+  const previousHome = process.env.HOME;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-worker-profile-"));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  const workerPath = path.join(home, ".local", "lib", "nexus", "1.4.0", "lib", "core", "harness-core");
+  fs.mkdirSync(path.dirname(workerPath), { recursive: true });
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(workerPath, "worker", { mode: 0o700 });
+  process.env.HOME = home;
+  try {
+    const profile = seatbeltCommand("true", workspace, { network: false, readOnlyPaths: [workerPath] })[2];
+    const resolvedWorker = fs.realpathSync(workerPath);
+    assert.ok(profile.includes(`(allow file-read* (literal "${resolvedWorker}"))`));
+    assert.ok(profile.includes(`(allow file-read-metadata (literal "${path.dirname(resolvedWorker)}"))`));
+    assert.equal(profile.includes(`(allow file-read* (subpath "${path.join(home, ".local")}"))`), false);
+    assert.equal(profile.includes(`(allow file-write* (literal "${resolvedWorker}"))`), false);
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt can re-admit read-only dependency directories below a masked checkout", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-readonly-dependency-"));
+  const checkout = path.join(root, "checkout");
+  const dependency = path.join(checkout, "node_modules", "dep");
+  const workspace = path.join(root, "scratch", "head");
+  fs.mkdirSync(dependency, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  try {
+    const profile = seatbeltCommand("true", workspace, { network: false, hideDirectories: [checkout], readOnlyDirectories: [dependency] })[2];
+    const denied = `(deny file-read* (subpath "${fs.realpathSync(checkout)}"))`;
+    const canonicalDependency = fs.realpathSync(dependency);
+    const writeDenied = `(deny file-write* (subpath "${canonicalDependency}"))`;
+    const readAllowed = `(allow file-read* (subpath "${canonicalDependency}"))`;
+    assert.ok(profile.includes(denied), "the source checkout stays hidden");
+    assert.ok(profile.includes(writeDenied), "the dependency write denial exists");
+    assert.ok(profile.indexOf(writeDenied) < profile.indexOf(readAllowed), "read-only dependency access follows a write denial");
+    assert.ok(profile.includes(readAllowed), "only the linked dependency subtree is re-admitted for reads");
+    assert.ok(profile.lastIndexOf(readAllowed) > profile.lastIndexOf(denied), "the verified dependency exception remains after the checkout mask");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt does not re-admit a hard mask nested inside a verifier dependency exception", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-nested-hard-mask-"));
+  const checkout = path.join(root, "checkout");
+  const dependency = path.join(checkout, "node_modules", "dep");
+  const hiddenToken = path.join(dependency, ".nexus", "sidecar-token");
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(hiddenToken, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  hideDirectoryFromSandbox(hiddenToken);
+  try {
+    const profile = seatbeltCommand("true", workspace, {
+      network: false,
+      hideDirectories: [checkout],
+      readOnlyDirectories: [dependency],
+    })[2];
+    const dependencyGrant = `(allow file-read* (subpath "${fs.realpathSync(dependency)}"))`;
+    const hiddenDeny = `(deny file-read* (subpath "${fs.realpathSync(hiddenToken)}"))`;
+    assert.ok(profile.lastIndexOf(hiddenDeny) > profile.lastIndexOf(dependencyGrant), "nested registered secrets stay denied after a verifier subtree grant");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt keeps explicitly hidden paths denied after read-only HOME mounts", () => {
+  const previousHome = process.env.HOME;
+  const previousState = process.env.NEXUS_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-hidden-home-path-"));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  const hidden = path.join(home, ".cargo", "private-token-cache");
+  fs.mkdirSync(hidden, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  process.env.HOME = home;
+  process.env.NEXUS_STATE_DIR = path.join(root, "state");
+  try {
+    const profile = seatbeltCommand("true", workspace, { network: false, hideDirectories: [hidden] })[2];
+    const homeGrant = `(allow file-read* (subpath "${path.join(home, ".cargo")}"))`;
+    const hiddenReadDeny = `(deny file-read* (subpath "${fs.realpathSync(hidden)}"))`;
+    const hiddenWriteDeny = `(deny file-write* (subpath "${fs.realpathSync(hidden)}"))`;
+    assert.ok(profile.indexOf(homeGrant) >= 0, "the Cargo toolchain remains available");
+    assert.ok(profile.lastIndexOf(hiddenReadDeny) > profile.lastIndexOf(homeGrant), "hidden reads stay denied after Cargo is admitted");
+    assert.ok(profile.lastIndexOf(hiddenWriteDeny) > profile.lastIndexOf(homeGrant), "hidden writes stay denied after Cargo is admitted");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt worker executes the canonical installed path admitted by its profile", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-worker path-"));
+  const installed = path.join(root, "installed");
+  const alias = path.join(root, "alias");
+  const workspace = path.join(root, "workspace");
+  const workerPath = path.join(alias, "harness-core");
+  fs.mkdirSync(installed);
+  fs.mkdirSync(workspace);
+  const lexicalWorker = path.join(installed, "harness-core");
+  fs.writeFileSync(lexicalWorker, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const canonicalWorker = fs.realpathSync(lexicalWorker);
+  fs.symlinkSync(installed, alias, "dir");
+  let launch: ReturnType<typeof wrapSandboxedWorker> | undefined;
+  try {
+    launch = wrapSandboxedWorker(workerPath, [], workspace, {
+      engines: ["seatbelt"],
+      network: false,
+      sandboxDependencies: {
+        seatbeltAvailable: () => true,
+        createSeatbeltTempDirectory: () => fs.mkdtempSync(path.join(root, "sandbox-temp-")),
+      },
+    });
+    assert.equal(launch.sandboxed, true, launch.warning);
+    assert.equal(launch.engine, "seatbelt");
+    assert.ok(launch.args);
+    assert.ok(launch.args[1]?.includes(`(allow file-read* (literal "${canonicalWorker}"))`), "the profile admits the canonical worker path");
+    assert.ok(launch.args.at(-1)?.includes(canonicalWorker), "the shell executes the same canonical worker path");
+    assert.ok(!launch.args.at(-1)?.includes(workerPath), "the shell does not execute the unadmitted alias");
+  } finally {
+    launch?.cleanup?.();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("auto command selection falls back to Docker when Bubblewrap cannot confine a process", {
+  skip: process.platform !== "linux",
+}, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-auto-fallback-"));
+  try {
+    const wrapped = wrapSandboxedCommand("true", root, { mode: "auto", network: false }, {
+      bwrapSandboxAvailable: () => false,
+      dockerSandboxAvailable: () => true,
+      dockerAvailable: () => true,
+      resolveTrustedSystemTool: (name) => name === "docker" ? "/usr/bin/docker" : undefined,
+    });
+    assert.equal(wrapped.sandboxed, true, wrapped.warning);
+    assert.equal(wrapped.engine, "docker");
+    assert.equal(wrapped.argv?.[0], "/usr/bin/docker");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a Bubblewrap probe setup failure is treated as unavailable so auto can continue to Docker", () => {
+  let allocationAttempted = false;
+  const availableBwrap = {
+    resolveTrustedBwrap: () => "/usr/bin/bwrap",
+    bwrapAvailable: () => true,
+    createProbeRoot: () => {
+      allocationAttempted = true;
+      throw new Error("no writable probe directory");
+    },
+  };
+  assert.equal(probeBwrapSandbox(availableBwrap), false);
+  assert.equal(allocationAttempted, true, "the injected usable Bubblewrap reaches the failing setup step");
+});
+
+test("Seatbelt shell command encodes its complete literal invocation", () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-argv-"));
+  try {
+    const wrapped = wrapSandboxedCommand("printf '%s' value", workspace, { mode: "seatbelt" }, {
+      seatbeltAvailable: () => true,
+      createSeatbeltTempDirectory: () => fs.mkdtempSync(path.join(workspace, "temp-")),
+    });
+    try {
+      assert.ok(wrapped.argv, wrapped.warning);
+      // Use the shell only to parse the vector. The sandbox and its payload remain arguments to printf.
+      const parsed = spawnSync("/bin/sh", ["-c", `set -- ${wrapped.command}; printf '%s\\0' "$@"`], { encoding: "utf8" });
+      assert.ifError(parsed.error);
+      assert.equal(parsed.status, 0, parsed.stderr);
+      assert.deepEqual(parsed.stdout.split("\0"), [...wrapped.argv, ""]);
+    } finally { wrapped.cleanup?.(); }
+  } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+});
+
+test("Seatbelt temporary-directory allocation failures refuse commands and workers", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-temp-failure-"));
+  const dependencies = {
+    seatbeltAvailable: () => true,
+    createSeatbeltTempDirectory: () => { throw new Error("temp directory unavailable"); },
+  };
+  try {
+    const command = wrapSandboxedCommand("true", root, { mode: "seatbelt" }, dependencies);
+    assert.equal(command.sandboxed, false);
+    assert.match(command.warning ?? "", /could not allocate its temporary policy directory/);
+    assert.equal(command.denial?.category, "engine");
+
+    const worker = wrapSandboxedWorker(process.execPath, [], root, {
+      engines: ["seatbelt"],
+      network: false,
+      sandboxDependencies: dependencies,
+    });
+    assert.equal(worker.sandboxed, false);
+    assert.match(worker.warning ?? "", /could not allocate its temporary policy directory/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("trusted inspection reports the active managed worktree HEAD without revealing the repository config", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-managed-")));
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+  const repo = path.join(root, "repository");
+  const operatorHome = path.join(root, "operator");
+  fs.mkdirSync(repo);
+  fs.mkdirSync(operatorHome);
+  try {
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "config", "user.name", "Fixture");
+    git(repo, "config", "user.email", "fixture@example.test");
+    git(repo, "config", "commit.gpgsign", "false");
+    git(repo, "commit", "--allow-empty", "-qm", "start");
+    const managed = new WorktreeManager(repo).createWorktree("linked-check");
+    git(repo, "config", "nexus.privateFixture", "config-sentinel");
+    fs.writeFileSync(path.join(managed.worktreePath, "task.txt"), "linked change");
+    git(managed.worktreePath, "add", "task.txt");
+    git(managed.worktreePath, "commit", "-qm", "linked change");
+    const expected = git(managed.worktreePath, "rev-parse", "--verify", "HEAD");
+    assert.notEqual(expected, git(repo, "rev-parse", "HEAD"));
+    const listed = runWorktreeCommand(["list", "--json"], { cwd: managed.worktreePath, home: operatorHome, readOnly: true });
+    assert.equal(listed.success, true, listed.output);
+    const active = JSON.parse(listed.output).items.find((item: { current: boolean }) => item.current);
+    assert.equal(active.branch, managed.branch);
+    assert.equal(active.head, expected);
+    assert.doesNotMatch(listed.output, /config-sentinel/);
+    if (process.platform === "darwin") {
+      const config = path.join(repo, ".git", "config");
+      const launch = wrapSandboxedCommand(`cat task.txt && cat ${quoteForShell(config)}`, managed.worktreePath, { mode: "seatbelt" });
+      try {
+        assert.equal(launch.sandboxed, true, launch.warning);
+        assert.ok(launch.argv);
+        const attempt = spawnSync(launch.argv[0], launch.argv.slice(1), {
+          cwd: managed.worktreePath, encoding: "utf8", timeout: 5000,
+        });
+        assert.ifError(attempt.error);
+        assert.equal(attempt.stdout, "linked change");
+        assert.notEqual(attempt.status, 0);
+        assert.match(attempt.stderr, /not permitted|permission denied/i);
+        assert.doesNotMatch(attempt.stdout, /config-sentinel/);
+      } finally { launch.cleanup?.(); }
+    }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("retiring a native Seatbelt worker stops the core behind the shell and removes its private temp", {
+  skip: process.platform !== "darwin", timeout: 15_000,
+}, async (t) => {
+  const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-retirement-")));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const pidFile = path.join(workspace, "seatbelt-worker.pid");
+  const tempFile = path.join(workspace, "seatbelt-worker.temp");
+  const coreFixture = path.join(workspace, "seatbelt-core");
+  fs.writeFileSync(coreFixture, [
+    "#!/bin/sh", 'trap "" TERM', 'echo "$$" > seatbelt-worker.pid',
+    'echo "$TMPDIR" > seatbelt-worker.tmp && mv seatbelt-worker.tmp seatbelt-worker.temp', 'while read -r unused; do :; done', 'exec /bin/sleep 60',
+  ].join("\n"), { mode: 0o700 });
+  const bridge = new RustCoreBridge(workspace, "/bin/sh", coreFixture, false, false, "seatbelt");
+  try {
+    const worker = bridge as unknown as {
+      channels: { primary: { refusal?: string } };
+      ensureRpcDaemon(channel: { refusal?: string }): import("node:child_process").ChildProcess | null;
+      retireRpcWorker(channel: { refusal?: string }, child: import("node:child_process").ChildProcess, reason: string): void;
+    };
+    const channel = worker.channels.primary;
+    const child = worker.ensureRpcDaemon(channel);
+    assert.ok(child, channel.refusal);
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(tempFile) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+    const corePid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    const tempDir = fs.readFileSync(tempFile, "utf8").trim();
+    assert.ok(Number.isSafeInteger(corePid) && corePid > 0);
+    assert.ok(fs.existsSync(tempDir));
+    const closed = once(child, "close");
+    worker.retireRpcWorker(channel, child, "fixture retirement");
+    await closed;
+    const state = spawnSync("ps", ["-o", "stat=", "-p", String(corePid)], { encoding: "utf8" });
+    assert.ifError(state.error);
+    assert.ok(state.status === 1 || state.stdout.trim().startsWith("Z"), "retired core is no longer running");
+    assert.equal(fs.existsSync(tempDir), false);
+  } finally { await bridge.shutdown(); }
+});
+
+test("Seatbelt worker can launch from an installed path outside the workspace on macOS", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+  timeout: 10_000,
+}, () => {
+  const previousHome = process.env.HOME;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-installed-worker-"));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  const workerPath = path.join(home, ".local", "lib", "nexus", "1.4.0", "lib", "core", "harness-core");
+  fs.mkdirSync(path.dirname(workerPath), { recursive: true });
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(workerPath, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  process.env.HOME = home;
+  let launch: ReturnType<typeof wrapSandboxedWorker> | undefined;
+  try {
+    launch = wrapSandboxedWorker(workerPath, [], workspace, { engines: ["seatbelt"], network: false });
+    assert.equal(launch.sandboxed, true, launch.warning);
+    assert.ok(launch.command && launch.args);
+    const result = spawnSync(launch.command, launch.args, { cwd: workspace, encoding: "utf8", timeout: 8_000 });
+    assert.equal(result.status, 0, result.stderr || result.error?.message);
+  } finally {
+    launch?.cleanup?.();
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt masks canonical credential paths when HOME is a symlink workspace", () => {
+  const previousHome = process.env.HOME;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-symlink-home-"));
+  const canonicalHome = path.join(root, "real-home");
+  const homeAlias = path.join(root, "home-alias");
+  fs.mkdirSync(canonicalHome);
+  fs.symlinkSync(canonicalHome, homeAlias, "dir");
+  process.env.HOME = homeAlias;
+  try {
+    const profile = seatbeltCommand("true", homeAlias, { network: false })[2];
+    const resolvedHome = fs.realpathSync(homeAlias);
+    const credentialRoots = [homeAlias, resolvedHome];
+    for (const protectedPath of credentialRoots.flatMap((home) => [path.join(home, ".config"), path.join(home, ".config", "nexus")])) {
+      assert.ok(profile.includes(`(deny file-read* (subpath "${protectedPath}"))`), `${protectedPath} stays unreadable`);
+      assert.ok(profile.includes(`(deny file-write* (subpath "${protectedPath}"))`), `${protectedPath} stays unwritable`);
+    }
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt read-only host mode grants no filesystem writes", () => {
+  const argv = seatbeltCommand("touch marker", "/tmp/workspace", { network: true, readOnlyHost: true, workspaceFd: 9 });
+  assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath/);
+  assert.doesNotMatch(argv[2], /\(allow file-write\* \(subpath "\/private\/tmp"\)/);
+  assert.doesNotMatch(argv[2], /\(allow network\*/);
+  assert.match(argv[2], /\(deny file-write\*\)/);
+});
+
+test("Seatbelt read-only host mode allows reads only from the workspace and system runtime", () => {
+  assert.throws(() => seatbeltCommand("cat README.md", "/tmp/workspace", { readOnlyHost: true }), /inherited pinned workspace descriptor/);
+  const argv = seatbeltCommand("cat README.md", "/tmp/workspace with space", { readOnlyHost: true, workspaceFd: 9 });
+  const profile = argv[2];
+  assert.deepEqual(argv.slice(4), ["-c", "cd /dev/fd/3 && cat README.md"]);
+  assert.doesNotMatch(profile, /\(allow file-read\*\)/);
+  const allowedReadRoots = [...profile.matchAll(/\(allow file-read\* \(subpath "([^"]+)"\)\)/g)].map((match) => match[1]);
+  assert.deepEqual(allowedReadRoots, ["/System/Library", "/usr/bin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/dev", "/dev/fd/3"]);
+  assert.equal(allowedReadRoots.includes(process.env.HOME || os.homedir()), false);
+});
+
+test("Seatbelt masks Nexus state, registered token directories, and credentials inside the workspace", () => {
+  const previousHome = process.env.HOME;
+  const previousState = process.env.NEXUS_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-mask-"));
+  const home = path.join(root, "home");
+  const state = path.join(home, ".nexus");
+  const socket = path.join(root, "runtime", "nexus-socket");
+  fs.mkdirSync(path.join(home, ".ssh"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".local", "share", "keyrings"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".local", "bin"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".cache"), { recursive: true });
+  fs.mkdirSync(path.join(home, ".cache", "pip"), { recursive: true });
+  const nexusConfig = path.join(home, ".config", "nexus");
+  fs.mkdirSync(path.join(home, ".cargo"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".cargo", "credentials.toml"), "token = 'workspace-secret'");
+  fs.mkdirSync(state, { recursive: true });
+  fs.mkdirSync(socket, { recursive: true });
+  process.env.HOME = home;
+  process.env.NEXUS_STATE_DIR = state;
+  hideDirectoryFromSandbox(socket);
+  try {
+    const profile = seatbeltCommand("true", home, { network: true })[2];
+    for (const hiddenPath of [
+      state,
+      socket,
+      path.join(home, ".ssh"),
+      nexusConfig,
+      path.join(home, ".local"),
+      path.join(home, ".cache"),
+      path.join(home, ".cargo", "credentials.toml"),
+    ]) {
+      const pathCandidates = [hiddenPath];
+      try { pathCandidates.push(fs.realpathSync(hiddenPath)); } catch { /* absent protected paths remain lexical masks */ }
+      const profilePath = pathCandidates.find((candidate) => profile.includes(`(deny file-read* (subpath "${candidate}"))`));
+      assert.ok(profilePath, `${hiddenPath} is unreadable`);
+      assert.ok(profile.includes(`(deny file-write* (subpath "${profilePath}"))`), `${profilePath} is unwritable`);
+      assert.ok(profile.indexOf(`(deny file-read* (subpath "${profilePath}"))`) > profile.indexOf(`(allow file-read* (subpath "${home}"))`), `${profilePath} denial follows the workspace read grant`);
+      assert.ok(profile.indexOf(`(deny file-write* (subpath "${profilePath}"))`) > profile.indexOf(`(allow file-write* (subpath "${home}"))`), `${profilePath} denial follows the workspace write grant`);
+    }
+    for (const safePath of [path.join(home, ".local", "bin"), path.join(home, ".cache", "pip")]) {
+      assert.ok(profile.lastIndexOf(`(allow file-read* (subpath "${safePath}"))`) > profile.lastIndexOf(`(deny file-read* (subpath "${path.dirname(safePath)}"))`), `${safePath} remains readable after the broader deny`);
+    }
+    const cargoAllow = `(allow file-read* (subpath "${path.join(home, ".cargo")}"))`;
+    const cargoCredentialDeny = `(deny file-read* (subpath "${path.join(home, ".cargo", "credentials.toml")}"))`;
+    assert.ok(profile.lastIndexOf(cargoCredentialDeny) > profile.lastIndexOf(cargoAllow), "Cargo credentials stay denied after its admitted toolchain root");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt can launch with the generated profile on the hosted macOS runner", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+}, () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-profile-probe-"));
+  const run = (profile: string) => spawnSync("/usr/bin/sandbox-exec", ["-p", profile, "/usr/bin/true"], {
+    cwd: workspace,
+    encoding: "utf8",
+    timeout: 10_000,
+    env: buildCommandEnvironment(),
+  });
+  try {
+    const plainResult = spawnSync("/usr/bin/true", [], { cwd: workspace, encoding: "utf8", timeout: 10_000, env: buildCommandEnvironment() });
+    const allowDefaultResult = run("(version 1)\n(allow default)");
+    const minimal = [
+      "(version 1)",
+      "(deny default)",
+      "(allow process*)",
+      '(allow file-read* (subpath "/usr/bin"))',
+      '(allow file-read* (subpath "/usr/lib"))',
+      '(allow file-read* (subpath "/System/Library"))',
+      '(allow file-read* (subpath "/dev"))',
+    ].join("\n");
+    const minimalResult = run(minimal);
+    const profile = seatbeltCommand("true", workspace, { network: false })[2];
+    const generatedResult = run(profile);
+    const describe = (result: ReturnType<typeof spawnSync>) => ({
+      status: result.status,
+      error: result.error?.message,
+      signal: result.signal,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    });
+    const profileVariants = [
+      ["deny-default", "(version 1)\n(deny default)"],
+      ["deny-default-process-star", "(version 1)\n(deny default)\n(allow process*)"],
+      ["deny-default-process-exec", "(version 1)\n(deny default)\n(allow process-exec)"],
+      ["deny-default-process-fork", "(version 1)\n(deny default)\n(allow process-fork)"],
+      ["process-exec-and-usr-bin-read", '(version 1)\n(deny default)\n(allow process-exec)\n(allow file-read* (subpath "/usr/bin"))'],
+      ["process-exec-and-usr-bin-usr-lib-read", '(version 1)\n(deny default)\n(allow process-exec)\n(allow file-read* (subpath "/usr/bin"))\n(allow file-read* (subpath "/usr/lib"))'],
+      ["process-exec-and-all-system-reads", minimal.replace("(allow process*)", "(allow process-exec)")],
+      ["process-exec-fork-system-reads-root-literal", `${minimal.replace("(allow process*)", "(allow process-exec)\n(allow process-fork)")}\n(allow file-read* (literal "/"))`],
+      ["process-exec-fork-system-reads-root-literal-loader-sysctls", `${minimal.replace("(allow process*)", "(allow process-exec)\n(allow process-fork)")}\n(allow file-read* (literal "/"))\n(allow sysctl-read (sysctl-name "security.mac.lockdown_mode_state"))\n(allow sysctl-read (sysctl-name "kern.bootargs"))`],
+      ["process-exec-fork-system-reads-root-literal-workspace", `${minimal.replace("(allow process*)", "(allow process-exec)\n(allow process-fork)")}\n(allow file-read* (literal "/"))\n(allow file-read* (subpath "${workspace}"))`],
+    ] as const;
+    const variantResults = profileVariants.map(([name, value]) => ({ name, ...describe(run(value)) }));
+    const results = {
+      plain: describe(plainResult),
+      allowDefault: describe(allowDefaultResult),
+      minimal: describe(minimalResult),
+      generated: describe(generatedResult),
+      variants: variantResults,
+    };
+    assert.deepEqual(
+      [plainResult.status, allowDefaultResult.status, generatedResult.status],
+      [0, 0, 0],
+      `plain, allow-default, and generated profile launch results: ${JSON.stringify(results)}`,
+    );
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt enforces workspace access and denies receipt-key and state paths at runtime", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+}, () => {
+  const previousHome = process.env.HOME;
+  const previousState = process.env.NEXUS_STATE_DIR;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-runtime-"));
+  const home = path.join(root, "home");
+  const state = path.join(home, ".nexus");
+  const receiptKey = path.join(home, ".config", "nexus", "receipt.key");
+  const configEnv = path.join(home, ".config", "nexus", "config.env");
+  const cargoCredentials = path.join(home, ".cargo", "credentials.toml");
+  const tokenDirectory = path.join(home, ".cargo", "sidecar-token");
+  const keyringFile = path.join(home, ".local", "share", "keyrings", "login.keyring");
+  const cacheCredential = path.join(home, ".cache", "credential-cache");
+  const localTool = path.join(home, ".local", "bin", "safe-tool");
+  const pipCache = path.join(home, ".cache", "pip", "safe-cache");
+  fs.mkdirSync(home);
+  fs.mkdirSync(state);
+  fs.writeFileSync(path.join(state, "sentinel"), "state-secret");
+  fs.mkdirSync(path.dirname(configEnv), { recursive: true });
+  fs.writeFileSync(configEnv, "API_KEY=cloud-secret\n");
+  fs.mkdirSync(path.dirname(cargoCredentials), { recursive: true });
+  fs.writeFileSync(cargoCredentials, "token = 'cargo-secret'\n");
+  fs.mkdirSync(tokenDirectory, { recursive: true });
+  fs.writeFileSync(path.join(tokenDirectory, "token"), "sidecar-token-secret");
+  hideDirectoryFromSandbox(tokenDirectory);
+  fs.mkdirSync(path.dirname(keyringFile), { recursive: true });
+  fs.writeFileSync(keyringFile, "keyring-secret");
+  fs.mkdirSync(path.dirname(cacheCredential), { recursive: true });
+  fs.writeFileSync(cacheCredential, "cached-credential");
+  fs.mkdirSync(path.dirname(localTool), { recursive: true });
+  fs.writeFileSync(localTool, "safe-tool");
+  fs.mkdirSync(path.dirname(pipCache), { recursive: true });
+  fs.writeFileSync(pipCache, "safe-cache");
+  process.env.HOME = home;
+  process.env.NEXUS_STATE_DIR = state;
+  const run = (command: string) => {
+    const argv = seatbeltCommand(command, home, { network: false });
+    return spawnSync(argv[0]!, argv.slice(1), {
+      cwd: home,
+      encoding: "utf8",
+      timeout: 10_000,
+      env: buildCommandEnvironment(),
+    });
+  };
+  try {
+    const createKey = run('if mkdir -p "$HOME/.config/nexus" 2>/dev/null && printf forged > "$HOME/.config/nexus/receipt.key" 2>/dev/null; then exit 42; else exit 0; fi');
+    assert.equal(createKey.status, 0, JSON.stringify({ error: createKey.error?.message, signal: createKey.signal, stdout: createKey.stdout, stderr: createKey.stderr }));
+    assert.equal(fs.existsSync(receiptKey), false, "the sandbox cannot create the host receipt key");
+
+    const workspaceWrite = run('printf workspace-ok > allowed.txt && cat allowed.txt');
+    assert.equal(workspaceWrite.status, 0, JSON.stringify({ error: workspaceWrite.error?.message, signal: workspaceWrite.signal, stdout: workspaceWrite.stdout, stderr: workspaceWrite.stderr }));
+    assert.equal(workspaceWrite.stdout.trim(), "workspace-ok");
+    assert.equal(fs.readFileSync(path.join(home, "allowed.txt"), "utf8"), "workspace-ok");
+
+    fs.mkdirSync(path.dirname(receiptKey), { recursive: true });
+    fs.writeFileSync(receiptKey, "receipt-secret");
+    const protectedRead = run([
+      'if cat "$HOME/.config/nexus/receipt.key" >/dev/null 2>&1; then echo KEY_READ; else echo KEY_DENIED; fi',
+      'if cat "$HOME/.config/nexus/config.env" >/dev/null 2>&1; then echo CONFIG_ENV_READ; else echo CONFIG_ENV_DENIED; fi',
+      'if cat "$HOME/.cargo/credentials.toml" >/dev/null 2>&1; then echo CARGO_CREDENTIAL_READ; else echo CARGO_CREDENTIAL_DENIED; fi',
+      'if cat "$HOME/.cargo/sidecar-token/token" >/dev/null 2>&1; then echo TOKEN_READ; else echo TOKEN_DENIED; fi',
+      'if cat "$HOME/.local/share/keyrings/login.keyring" >/dev/null 2>&1; then echo KEYRING_READ; else echo KEYRING_DENIED; fi',
+      'if cat "$HOME/.cache/credential-cache" >/dev/null 2>&1; then echo CACHE_CREDENTIAL_READ; else echo CACHE_CREDENTIAL_DENIED; fi',
+      'if printf forged > "$HOME/.local/share/keyrings/login.keyring" 2>/dev/null; then echo KEYRING_WRITE; else echo KEYRING_WRITE_DENIED; fi',
+      'if printf forged > "$HOME/.cache/credential-cache" 2>/dev/null; then echo CACHE_CREDENTIAL_WRITE; else echo CACHE_CREDENTIAL_WRITE_DENIED; fi',
+      'if cat "$HOME/.local/bin/safe-tool" >/dev/null 2>&1; then echo LOCAL_TOOL_READ; else echo LOCAL_TOOL_READ_DENIED; fi',
+      'if cat "$HOME/.cache/pip/safe-cache" >/dev/null 2>&1; then echo PIP_CACHE_READ; else echo PIP_CACHE_READ_DENIED; fi',
+      'if cat "$NEXUS_STATE_DIR/sentinel" >/dev/null 2>&1; then echo STATE_READ; else echo STATE_READ_DENIED; fi',
+      'if printf forged > "$NEXUS_STATE_DIR/sentinel" 2>/dev/null; then echo STATE_WRITE; else echo STATE_WRITE_DENIED; fi',
+    ].join("; "));
+    assert.equal(protectedRead.status, 0, protectedRead.stderr);
+    assert.match(protectedRead.stdout, /KEY_DENIED/);
+    assert.match(protectedRead.stdout, /CONFIG_ENV_DENIED/);
+    assert.match(protectedRead.stdout, /CARGO_CREDENTIAL_DENIED/);
+    assert.match(protectedRead.stdout, /TOKEN_DENIED/);
+    assert.match(protectedRead.stdout, /KEYRING_DENIED/);
+    assert.match(protectedRead.stdout, /CACHE_CREDENTIAL_DENIED/);
+    assert.match(protectedRead.stdout, /KEYRING_WRITE_DENIED/);
+    assert.match(protectedRead.stdout, /CACHE_CREDENTIAL_WRITE_DENIED/);
+    assert.match(protectedRead.stdout, /LOCAL_TOOL_READ/);
+    assert.match(protectedRead.stdout, /PIP_CACHE_READ/);
+    assert.match(protectedRead.stdout, /STATE_READ_DENIED/);
+    assert.match(protectedRead.stdout, /STATE_WRITE_DENIED/);
+    assert.equal(fs.readFileSync(receiptKey, "utf8"), "receipt-secret");
+    assert.equal(fs.readFileSync(configEnv, "utf8"), "API_KEY=cloud-secret\n");
+    assert.equal(fs.readFileSync(cargoCredentials, "utf8"), "token = 'cargo-secret'\n");
+    assert.equal(fs.readFileSync(path.join(tokenDirectory, "token"), "utf8"), "sidecar-token-secret");
+    assert.equal(fs.readFileSync(keyringFile, "utf8"), "keyring-secret");
+    assert.equal(fs.readFileSync(cacheCredential, "utf8"), "cached-credential");
+    assert.equal(fs.readFileSync(path.join(state, "sentinel"), "utf8"), "state-secret");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt gives commands a private temporary directory without exposing shared host temp", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+}, () => {
+  const previousHome = process.env.HOME;
+  const previousState = process.env.NEXUS_STATE_DIR;
+  let workspaceRoot: string | undefined;
+  let hostTemp: string | undefined;
+  try {
+    workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-private-temp-workspace-"));
+    const workspace = path.join(workspaceRoot, "real-home");
+    const workspaceAlias = path.join(workspaceRoot, "home-alias");
+    fs.mkdirSync(workspace);
+    fs.symlinkSync(workspace, workspaceAlias, "dir");
+    process.env.HOME = workspaceAlias;
+    process.env.NEXUS_STATE_DIR = path.join(workspaceAlias, ".nexus");
+    hostTemp = fs.mkdtempSync("/private/tmp/nexus-seatbelt-host-temp-");
+    const hostSecret = path.join(hostTemp, "other-session-secret");
+    fs.writeFileSync(hostSecret, "other-session-temp-secret");
+    const command = [
+      'printf "TMPDIR=%s TMP=%s TEMP=%s\\n" "$TMPDIR" "$TMP" "$TEMP"',
+      'printf private-temp-ok > "$TMPDIR/nexus-temp-probe"',
+      `if cat ${quoteForShell(hostSecret)} >/dev/null 2>&1; then echo HOST_TEMP_READ; exit 43; fi`,
+      `if printf leaked > ${quoteForShell(hostSecret)} 2>/dev/null; then echo HOST_TEMP_WRITE; exit 44; fi`,
+      'printf "workspace-ok\\n" > workspace-probe',
+      'cat workspace-probe',
+    ].join("; ");
+    const wrapped = wrapSandboxedCommand(command, workspaceAlias, { mode: "auto", network: false });
+    assert.equal(wrapped.sandboxed, true, wrapped.warning);
+    assert.equal(wrapped.engine, "seatbelt");
+    const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath "(\/private\/tmp\/nexus-sandbox-[^"]+)"\)\)/)?.[1];
+    assert.ok(privateTemp, "the profile grants access to one private temporary directory");
+    const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), {
+      cwd: workspaceAlias,
+      encoding: "utf8",
+      timeout: 10_000,
+      env: buildCommandEnvironment(),
+    });
+    assert.equal(result.status, 0, JSON.stringify({ error: result.error?.message, signal: result.signal, stdout: result.stdout, stderr: result.stderr }));
+    assert.ok(result.stdout.includes(`TMPDIR=${privateTemp} TMP=${privateTemp} TEMP=${privateTemp}`));
+    assert.match(result.stdout, /workspace-ok/);
+    assert.equal(fs.existsSync(privateTemp), false, "the temporary directory is removed after the command exits");
+    assert.equal(fs.readFileSync(hostSecret, "utf8"), "other-session-temp-secret");
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousState === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previousState;
+    if (workspaceRoot) fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    if (hostTemp) fs.rmSync(hostTemp, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt temp directory is removed by the host after forced worker termination", {
+  skip: process.platform !== "darwin" || !fs.existsSync("/usr/bin/sandbox-exec"),
+}, async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-kill-workspace-"));
+  const wrapped = wrapSandboxedCommand("exec /bin/sleep 30", workspace, { mode: "seatbelt", network: false });
+  assert.equal(wrapped.sandboxed, true, wrapped.warning);
+  const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath \"(\/private\/tmp\/nexus-sandbox-[^\"]+)\"\)\)/)?.[1];
+  assert.ok(privateTemp, "the profile grants one private temp directory");
+  const child = spawn(wrapped.argv![0], wrapped.argv!.slice(1), { cwd: workspace, detached: true, stdio: "ignore" });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", resolve);
+      child.once("error", reject);
+    });
+    assert.equal(fs.existsSync(privateTemp), true);
+    if (child.pid) process.kill(-child.pid, "SIGKILL");
+    await new Promise<void>((resolve) => child.once("close", () => resolve()));
+    wrapped.cleanup?.();
+    assert.equal(fs.existsSync(privateTemp), false, "host cleanup removes the directory even when shell traps cannot run");
+  } finally {
+    wrapped.cleanup?.();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("durable validation cleanup accepts only canonical private Seatbelt temp directories", () => {
+  const config = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-recovery-config-")), "launch-config.json");
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-not-private-"));
+  try {
+    fs.writeFileSync(config, JSON.stringify({ sandboxCleanupPath: outside }));
+    assert.equal(cleanupSandboxFromLaunchConfig(config), false);
+    assert.equal(fs.existsSync(outside), true, "a path outside the generated Seatbelt directory cannot be removed");
+    if (process.platform === "darwin" && fs.existsSync("/private/tmp")) {
+      const temp = fs.mkdtempSync("/private/tmp/nexus-sandbox-recovery-");
+      fs.chmodSync(temp, 0o700);
+      fs.writeFileSync(config, JSON.stringify({ sandboxCleanupPath: temp }));
+      assert.equal(cleanupSandboxFromLaunchConfig(config), true);
+      assert.equal(fs.existsSync(temp), false);
+    }
+  } finally {
+    fs.rmSync(path.dirname(config), { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("durable recovery retries pending cleanup when an exit receipt has been recorded", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-terminal-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const checkDir = path.join(root, "checks", "task", "check");
+  fs.mkdirSync(checkDir, { recursive: true });
+  const config = path.join(checkDir, "launch-config.json");
+  const exitReceiptPath = path.join(checkDir, "exit.json");
+  const logRef = path.join(checkDir, "output.log");
+  fs.writeFileSync(config, "{}");
+  fs.writeFileSync(exitReceiptPath, JSON.stringify({ exitCode: 1, durationMs: 10, endedAt: new Date().toISOString() }));
+  const manager = new ValidationCommandManager({ baseDir: path.join(root, "checks") });
+  const reader = t.mock.method(fs, "readFileSync");
+  syncBuiltinESMExports();
+  t.after(() => { reader.mock.restore(); syncBuiltinESMExports(); });
+  for (const outcome of ["running", "failed"]) {
+    fs.writeFileSync(path.join(checkDir, "record.json"), JSON.stringify({
+      checkId: "check", worktreePath: workspace, startedAt: new Date().toISOString(),
+      diffFingerprint: "fixture", command: "false", outcome, logRef, exitReceiptPath,
+    }));
+    reader.mock.resetCalls();
+    const report = await manager.recoverChecks("task", workspace);
+    assert.equal(report.checks[0]?.outcome, "failed");
+    assert.ok(reader.mock.calls.some((call) => call.arguments[0] === config), `${outcome} should retry cleanup from durable config`);
+  }
+});
+
+test("workspace overlays protect credential paths that do not exist yet", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-absent-credential-overlay-"));
+  const home = path.join(root, "home");
+  fs.mkdirSync(home);
+  try {
+    const config = path.join(home, ".config");
+    const nexusConfig = path.join(config, "nexus");
+    const overlays = sandboxWorkspaceOverlays(home, { HOME: home });
+    assert.equal(fs.existsSync(nexusConfig), false, "the receipt-key directory remains absent on the host");
+    assert.ok(overlays.dirs.includes(config), "the absent parent credential directory is overlaid");
+    assert.ok(overlays.dirs.includes(nexusConfig), "the absent Nexus credential directory is overlaid");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("read-only command dispatch accepts Seatbelt as an enforcing engine", () => {
+  assert.equal(supportsReadOnlySandboxEngine("bwrap"), true);
+  assert.equal(supportsReadOnlySandboxEngine("seatbelt"), true);
+  assert.equal(supportsReadOnlySandboxEngine("none"), false);
+});
+
+test("read-only workspace pin uses a macOS descriptor path and preserves symlink checks", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-readonly-fd-"));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(path.join(workspace, "inside.txt"), "safe\n");
+  fs.writeFileSync(path.join(root, "outside.txt"), "secret\n");
+  fs.symlinkSync(path.join(root, "outside.txt"), path.join(workspace, "escape"));
+  const fd = fs.openSync(workspace, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
+  try {
+    assert.equal(readOnlyWorkspaceDescriptorPath(fd, 42, "darwin"), `/dev/fd/${fd}`);
+    assert.equal(readOnlyWorkspaceDescriptorPath(fd, 42, "linux"), `/proc/42/fd/${fd}`);
+    const pinned = readOnlyWorkspaceDescriptorPath(fd, process.pid, process.platform);
+    assert.ok(pinned);
+    const openedWorkspace = fs.realpathSync(workspace);
+    const alias = path.join(root, "workspace-alias");
+    fs.symlinkSync(workspace, alias, "dir");
+    assert.equal(isSafeReadOnlyCommand(`cat ${path.join(alias, "inside.txt")}`, undefined, alias, openedWorkspace), true);
+    assert.equal(isSafeReadOnlyCommand("cat inside.txt", undefined, alias, root), false);
+    assert.equal(isSafeReadOnlyCommand(`cat ${path.join(alias, "escape")}`, undefined, alias), false);
+    const unrelatedAlias = path.join(root, "unrelated-alias");
+    fs.symlinkSync(workspace, unrelatedAlias, "dir");
+    assert.equal(isSafeReadOnlyCommand(`cat ${path.join(unrelatedAlias, "inside.txt")}`, undefined, alias), false);
+    assert.equal(isSafeReadOnlyCommand("cat inside.txt", undefined, openedWorkspace), true);
+    assert.equal(isSafeReadOnlyCommand("cat escape", undefined, openedWorkspace), false);
+  } finally {
+    fs.closeSync(fd);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Seatbelt read-only command stays bound to the opened workspace after its pathname is replaced", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-fd-race-"));
+  const workspace = path.join(root, "workspace");
+  const moved = path.join(root, "workspace-opened");
+  const replacement = path.join(root, "replacement");
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(replacement);
+  fs.writeFileSync(path.join(workspace, "inside.txt"), "original\n");
+  fs.writeFileSync(path.join(replacement, "inside.txt"), "replacement\n");
+  const fd = fs.openSync(workspace, fs.constants.O_RDONLY | (fs.constants.O_DIRECTORY ?? 0));
+  try {
+    fs.renameSync(workspace, moved);
+    fs.symlinkSync(replacement, workspace);
+    const argv = seatbeltCommand("cat inside.txt", workspace, { readOnlyHost: true, workspaceFd: fd });
+    const profile = argv[2];
+    const command = argv.slice(4).join(" ");
+    assert.match(profile, /\(allow file-read\* \(subpath "\/dev\/fd\/3"\)\)/);
+    assert.match(command, /cd \/dev\/fd\/3 && cat inside\.txt/);
+    assert.doesNotMatch(profile, new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    assert.doesNotMatch(command, new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  } finally {
+    fs.closeSync(fd);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("session startup refuses a missing enforcing engine unless none was explicit", () => {
+  assert.match(sandboxStartupRefusal("bwrap", false) ?? "", /--sandbox none/);
+  assert.equal(sandboxStartupRefusal("none", false), undefined);
+  assert.equal(sandboxStartupRefusal("seatbelt", true), undefined);
+});
+
+test("automatic sandbox selection uses Seatbelt on macOS and bwrap on Linux", () => {
+  assert.deepEqual(sandboxModesForAuto("darwin"), ["seatbelt"]);
+  assert.deepEqual(sandboxModesForAuto("linux"), ["bwrap", "docker"]);
+  assert.deepEqual(sandboxModesForAuto("win32"), []);
+});
+
+test("worker sandbox defaults use Seatbelt on macOS and never prefer an unconfined worker", () => {
+  assert.deepEqual(sandboxWorkerEngines("auto", "darwin"), ["seatbelt"]);
+  assert.deepEqual(sandboxWorkerEngines("auto", "linux", () => true), ["bwrap", "docker"]);
+  assert.deepEqual(sandboxWorkerEngines("auto", "win32"), []);
+  assert.deepEqual(sandboxWorkerEngines("none", "darwin"), []);
+});
+
+test("auto worker engine selection does not probe fallback engines after a usable engine", () => {
+  const probed: string[] = [];
+  const engines = sandboxWorkerEngines("auto", "linux", (engine) => {
+    probed.push(engine);
+    return engine === "bwrap";
+  });
+  assert.deepEqual(engines, ["bwrap", "docker"], "keep Docker available for a launch-time fallback");
+  assert.deepEqual(probed, ["bwrap"], "avoid readiness probes for fallback engines until they are needed");
+});
+
+test("auto worker engine selection skips unavailable Bubblewrap and falls back to Docker", () => {
+  assert.deepEqual(
+    sandboxWorkerEngines("auto", "linux", (engine) => engine === "docker"),
+    ["docker"],
+    "selection must match the availability probe that allowed session startup",
+  );
+});
+
+test("an unavailable requested Docker engine refuses and supplies no launch arguments", () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-workspace-"));
+  try {
+    for (const [available, warning] of [
+      [false, /Docker is requested but not available/],
+      [true, /no trusted system executable/],
+    ] as const) {
+      const result = wrapSandboxedCommand("touch should-not-run", workspace, { mode: "docker" }, {
+        dockerAvailable: () => available,
+        resolveTrustedSystemTool: () => undefined,
+      });
+      assert.equal(result.sandboxed, false);
+      assert.equal(result.engine, "none");
+      assert.equal(result.denial?.kind, "unavailable");
+      assert.match(result.warning ?? "", warning);
+      assert.equal(result.argv, undefined);
+      assert.equal(fs.existsSync(path.join(workspace, "should-not-run")), false);
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
 
@@ -171,12 +1146,15 @@ describe("named profile network enforcement", () => {
 });
 
 describe("a profile expands to flags that already exist", () => {
-  test("no profile: the options object is returned untouched, for every legacy value", () => {
-    for (const sandbox of [undefined, false, true, null, "auto", "bwrap", "docker", "none", " NONE ", "Auto"]) {
+  test("no profile: legacy engine spelling is canonicalized and other options stay untouched", () => {
+    for (const sandbox of [undefined, false, true, null, "auto", "bwrap", "docker", "seatbelt", "none", " seatbelt ", "Seatbelt", " NONE ", "Auto"]) {
       for (const extra of [{}, { readOnly: true }, { sandboxNetwork: true }, { yes: true, mode: "auto" }]) {
         const options = { sandbox, ...extra };
         const result = expandSandboxProfile(options, true);
-        assert.equal(result.options, options, `options were rewritten for ${JSON.stringify(sandbox)}`);
+        const normalized = typeof sandbox === "string" && /^\s*(auto|bwrap|docker|seatbelt|none)\s*$/i.test(sandbox)
+          ? sandbox.trim().toLowerCase()
+          : sandbox;
+        assert.deepEqual(result.options, { ...options, sandbox: normalized }, `unexpected options for ${JSON.stringify(sandbox)}`);
         assert.equal(result.profile, undefined);
         assert.deepEqual(result.notices, []);
       }
@@ -285,7 +1263,7 @@ describe("profile × engine × managed policy: the stricter of the two applies",
         }
       }
     }
-    assert.equal(cases, 4 * 11);
+    assert.equal(cases, 4 * 14);
   });
 
   test("with no profile the policy floor still applies, and no legacy value composes into something looser", () => {
@@ -326,6 +1304,8 @@ describe("the posture describer", () => {
       [true, false, false, ":workspace", "auto", false],
       ["auto", false, false, ":workspace", "auto", false],
       ["bwrap", false, false, ":workspace", "bwrap", false],
+      ["seatbelt", false, false, ":workspace", "seatbelt", false],
+      ["seatbelt", false, true, ":network", "seatbelt", true],
       ["docker", false, false, ":workspace", "docker", false],
       [true, false, true, ":network", "auto", true],
       ["bwrap", false, true, ":network", "bwrap", true],
@@ -339,8 +1319,9 @@ describe("the posture describer", () => {
     for (const [sandbox, readOnly, network, label, engine, effectiveNetwork] of rows) {
       const posture = describeSandboxPosture({ sandbox, readOnly, network });
       const where = JSON.stringify({ sandbox, readOnly, network });
+      const platformEngine = readOnly && engine === "bwrap" && process.platform === "darwin" ? "seatbelt" : engine;
       assert.equal(posture.profile, label, where);
-      assert.equal(posture.engine, engine, where);
+      assert.equal(posture.engine, platformEngine, where);
       assert.equal(posture.network, effectiveNetwork, where);
       assert.equal(posture.readOnly, readOnly, where);
       assert.equal(posture.explicit, false, where);
@@ -365,7 +1346,7 @@ describe("the posture describer", () => {
         assert.equal(posture.explicit, true);
         assert.equal(posture.source, `--sandbox ${profile}`);
         assert.deepEqual(posture.residual, [...spec.residual]);
-        const shownEngine = spec.readOnly ? "bwrap" : engine ?? "auto";
+        const shownEngine = spec.readOnly ? process.platform === "darwin" ? "seatbelt" : "bwrap" : engine ?? "auto";
         assert.equal(sandboxPostureText(input), `${profile} (${shownEngine}, network ${spec.network ? "on" : "off"}, --sandbox ${profile})`);
       }
     }
@@ -394,14 +1375,18 @@ describe("the posture describer", () => {
 
   test("every profile documents its residual holes", () => {
     const all = (name: SandboxProfileName) => PROFILE_SPECS[name].residual.join("\n");
+    const allProfiles = SANDBOX_PROFILE_NAMES.map(all).join("\n");
+    assert.doesNotMatch(allProfiles, /engine auto with no engine available.*worker runs unconfined/i);
+    assert.match(allProfiles, /Bubblewrap uses namespaces without an additional Nexus seccomp filter/i);
+    assert.match(allProfiles, /macOS uses Seatbelt policy/i);
     assert.match(all(":workspace"), /broad host reads/);
     assert.match(all(":workspace"), /node_modules/);
-    assert.match(all(":workspace"), /operator's own user/);
+    assert.match(all(":workspace"), /operator's user/);
     assert.match(all(":network"), /unrestricted egress/);
     assert.match(all(":network"), /broad host reads/);
-    assert.match(all(":read-only"), /operator's own user/);
+    assert.match(all(":read-only"), /operator's user/);
     assert.doesNotMatch(all(":read-only"), /broad host reads/);
-    for (const name of SANDBOX_PROFILE_NAMES) assert.match(all(name), /no seccomp/);
+    for (const name of SANDBOX_PROFILE_NAMES) assert.match(all(name), /without an additional Nexus seccomp filter/);
   });
 });
 

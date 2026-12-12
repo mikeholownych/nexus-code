@@ -14,16 +14,16 @@ const PROBE_PATH = process.platform === "win32"
 // parent environment and would make the verifier process working directory environment-controlled.
 export const PROBE_TEMP_ROOT = process.platform === "win32" ? "C:\\Windows\\Temp" : "/tmp";
 
-export type ProbeProcessExecutable = "bash" | "bwrap" | "docker" | "node";
+export type ProbeProcessExecutable = "bash" | "bwrap" | "docker" | "seatbelt" | "node";
 
 /** Move the shell program from sandbox argv into stdin while preserving the engine's command shape. */
 export function prepareSandboxedProbeCommand(
-  engine: "bwrap" | "docker",
+  engine: "bwrap" | "docker" | "seatbelt",
   sandboxArgv: readonly string[],
 ): { args: string[]; stdinScript: string } {
   const args = sandboxArgv.slice(1);
   const shellIndex = args.length - 3;
-  const expectedShell = engine === "bwrap" ? "bash" : "sh";
+  const expectedShell = engine === "bwrap" ? "bash" : engine === "seatbelt" ? "/bin/sh" : "sh";
   if (args[shellIndex] !== expectedShell || args[shellIndex + 1] !== "-c" || typeof args[shellIndex + 2] !== "string") {
     throw new Error(`sandboxed ${engine} command must end with ${expectedShell} -c <script>`);
   }
@@ -42,6 +42,7 @@ function resolveProbeProcessExecutable(executable: ProbeProcessExecutable): stri
     case "bash": return process.platform === "win32" ? trustedSystemTool("bash") : "/bin/bash";
     case "bwrap": return trustedSystemTool("bwrap");
     case "docker": return trustedSystemTool("docker");
+    case "seatbelt": return trustedSystemTool("sandbox-exec");
     case "node": return process.execPath;
     default: throw new Error("unsupported probe process executable");
   }
@@ -178,6 +179,7 @@ export function runProbeProcess(
 
     let termination: "timeout" | "cancelled" | undefined;
     let killTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
     let settled = false;
     let timer: NodeJS.Timeout;
 
@@ -196,11 +198,11 @@ export function runProbeProcess(
     const finish = (result: { status: number | null; signal: NodeJS.Signals | null; error?: string }) => {
       if (settled) return;
       settled = true;
-      // A shell can exit on SIGTERM while leaving descendants alive. Sweep the owned tree
-      // before settling, even when the leader closed before the grace timer fired.
-      if (termination) signalProcessTree(child, "SIGKILL");
+      // Spawn errors may arrive without an exit event.
+      if (result.error && !drainTimer) signalProcessTree(child, "SIGKILL");
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
+      if (drainTimer) clearTimeout(drainTimer);
       options.signal?.removeEventListener("abort", onAbort);
       if (options.dockerContainerName && (termination || result.error || result.status === null)) {
         // Killing the Docker CLI does not stop its container. Name it at launch and remove it on abort/deadline.
@@ -221,6 +223,20 @@ export function runProbeProcess(
     };
 
     child.once("error", (error) => finish({ status: null, signal: null, error: error.message }));
+    child.once("exit", () => {
+      if (settled) return;
+      // A descendant can keep the pipes open after the leader exited. Sweep the owned group
+      // immediately, then allow already-buffered output to reach the normal close handler.
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      signalProcessTree(child, "SIGKILL");
+      drainTimer = setTimeout(() => {
+        outputTruncated = true;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, KILL_GRACE_MS);
+      drainTimer.unref?.();
+    });
     child.once("close", (status, signal) => finish({ status, signal }));
     // Close the abort race between the initial check and listener registration.
     if (options.signal?.aborted) onAbort();

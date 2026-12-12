@@ -85,7 +85,7 @@ export function assertVerifyResult(doc: any): void {
   }
   // The sandbox record is always written, and every run says the same as it: a run is never outside a sandbox that was used.
   assert.equal(typeof doc.sandbox?.requested, "boolean");
-  assert.ok(["none", "bwrap", "docker"].includes(doc.sandbox.engine), `sandbox.engine ${doc.sandbox.engine}`);
+  assert.ok(["none", "bwrap", "docker", "seatbelt"].includes(doc.sandbox.engine), `sandbox.engine ${doc.sandbox.engine}`);
   if (doc.sandbox.engine === "none") assert.equal(doc.sandbox.network, false);
   for (const ran of doc.runs) assert.equal(ran.sandboxed, doc.sandbox.engine !== "none", `the ${ran.phase} run's sandboxed flag agrees with sandbox.engine`);
   if (doc.reason === "SANDBOX_UNAVAILABLE") {

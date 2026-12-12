@@ -1289,7 +1289,7 @@ export class OperationGit {
   /** One verifier command in the merged tree or an isolated candidate worktree, using the session's sandbox policy. */
   private async verifyMerged(command: string, definition?: OperationVerificationCheck, signal?: AbortSignal,
     root = this.plan.integrationWorktree, verificationTarget = "merged tree"): Promise<{
-    ok: boolean; reason?: string; status: MergedCheck["status"]; sandbox?: "bwrap" | "docker"; outputTruncated?: true; run?: MergedCheckRun;
+    ok: boolean; reason?: string; status: MergedCheck["status"]; sandbox?: "bwrap" | "docker" | "seatbelt"; outputTruncated?: true; run?: MergedCheckRun;
   }> {
     if (signal?.aborted) return { ok: false, status: "CANCELLED", reason: `verification was cancelled on the ${verificationTarget}` };
     const verificationKind = verificationTarget === "merged tree" ? "integration verification" : "candidate verification";
@@ -1300,10 +1300,11 @@ export class OperationGit {
     const verifierEnvironment = { ...buildVerifierEnvironment(), GIT_NO_REPLACE_OBJECTS: "1" };
     const asked = this.options.sandbox === true ? "auto" : this.options.sandbox;
     let line = command;
-    let engine: "bwrap" | "docker" | undefined;
+    let engine: "bwrap" | "docker" | "seatbelt" | undefined;
     let containerName: string | undefined;
+    let cleanupSandbox: (() => void) | undefined;
     if (asked && asked !== "none") {
-      engine = asked === "auto" || asked === "bwrap" || asked === "docker" ? usableSandboxEngine(asked) : undefined;
+      engine = asked === "auto" || asked === "bwrap" || asked === "docker" || asked === "seatbelt" ? usableSandboxEngine(asked) : undefined;
       const unavailable = (why: string) => ({
         ok: false,
         status: "ENVIRONMENT" as const,
@@ -1319,12 +1320,18 @@ export class OperationGit {
       );
       if ("unavailable" in confined) return unavailable(`the ${engine} sandbox could not be built (${confined.unavailable})`);
       line = confined.command;
+      cleanupSandbox = confined.cleanup;
     }
     const startedAt = new Date().toISOString();
-    const process = await runCancellableVerifierShell(line, {
-      cwd: directory, timeoutMs: deadlineMs, env: verifierEnvironment, signal, dockerContainerName: containerName,
-      maxCombinedOutputBytes: 4 * 1024 * 1024,
-    });
+    let process: Awaited<ReturnType<typeof runCancellableVerifierShell>>;
+    try {
+      process = await runCancellableVerifierShell(line, {
+        cwd: directory, timeoutMs: deadlineMs, env: verifierEnvironment, signal, dockerContainerName: containerName,
+        maxCombinedOutputBytes: 4 * 1024 * 1024,
+      });
+    } finally {
+      cleanupSandbox?.();
+    }
     const output = [process.error, process.stdout, process.stderr].filter(Boolean).join("\n");
     const rendered = formatDiagnosticForOutput(output).trim();
     const run: MergedCheckRun = {

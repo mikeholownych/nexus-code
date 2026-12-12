@@ -28,7 +28,7 @@ import { allProviders, providerSource } from "./providers.js";
 import { effortLevels, snapshotModel } from "./core/models_snapshot.js";
 import { resolveLimits } from "./core/provider_capabilities.js";
 import { mcpConfigFiles } from "./mcp.js";
-import { isBwrapAvailable, sandboxHomeMounts, sandboxPostureInputFromConfig, sandboxWorkspaceOverlays } from "./sandbox.js";
+import { isSandboxAvailable, sandboxHomeMounts, sandboxPostureInputFromConfig, sandboxWorkspaceOverlays, type SandboxMode } from "./sandbox.js";
 import { describeSandboxPosture, parseSandboxValue, sandboxPostureText } from "./sandbox_profile.js";
 import { pluginDirs, skippedOperatorDirs } from "./plugins.js";
 import { policyFindings, processPolicyReport } from "./policy_cli.js";
@@ -121,6 +121,8 @@ export interface DoctorOptions {
   timeoutMs?: number;
   /** Home directory for state checks; defaults to the operator's home. */
   home?: string;
+  /** Test seam for deterministic diagnostics when the host has a native sandbox installed. */
+  sandboxAvailability?: (engine: SandboxMode) => boolean;
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -182,6 +184,7 @@ interface CheckContext {
   /** An absent /models entry is advisory; --deep can independently verify it. */
   unlistedModel?: string;
   deepModelVerified?: boolean;
+  sandboxAvailability?: (engine: SandboxMode) => boolean;
 }
 
 const f = (
@@ -623,25 +626,28 @@ const sandboxCheck: Check = async (ctx) => {
   const sandbox = ctx.config ? ctx.config.sandbox : flagEngine(ctx.flags.sandbox);
   const postureInput = sandboxPostureInputFromConfig(ctx.config, { sandboxFallback: sandbox, readOnly: Boolean(ctx.flags.readOnly), source: "configured setting" });
   const posture = describeSandboxPosture(postureInput);
+  const available = ctx.sandboxAvailability ?? isSandboxAvailable;
   if (posture.profile === "unconfined") {
-    const available = isBwrapAvailable();
+    const nativeEngine = process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto";
+    const engineAvailable = available(nativeEngine);
+    const nativeEngineLabel = nativeEngine === "bwrap" ? "bubblewrap (bwrap)" : nativeEngine;
     return f(
       "sandbox.confinement",
       "runtime",
       "skip",
       `Effective sandbox profile: unconfined (${posture.source}). run_command runs on the host with the scrubbed environment only.`,
-      [`bubblewrap (bwrap): ${available ? "available" : "not available"}`, `workspace: ${ctx.config?.workspace ?? "(none)"}`, "residual holes:", ...posture.residual.map((r) => `  - ${r}`)],
-      available ? "Run with --sandbox :workspace (or --sandbox bwrap) to confine commands and the native worker; use :read-only or :network for other named profiles." : "Install bubblewrap and run with --sandbox :workspace to confine commands and the native worker.",
+      [`${nativeEngineLabel}: ${engineAvailable ? "available" : "not available"}`, `workspace: ${ctx.config?.workspace ?? "(none)"}`, "residual holes:", ...posture.residual.map((r) => `  - ${r}`)],
+      engineAvailable ? "Run with --sandbox :workspace to confine commands and the native worker; use :read-only or :network for other named profiles." : `Install the platform sandbox engine (${nativeEngine}) or explicitly pass --sandbox none to run unconfined.`,
     );
   }
   if (posture.engine === "docker" && !posture.readOnly && process.platform !== "linux") {
     // docker confines commands on non-Linux hosts but the worker is not inside the container there.
   }
-  if (posture.engine !== "none" && posture.engine !== "docker" && !isBwrapAvailable()) {
-    return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but bubblewrap (bwrap) is not available.`, [`source: ${posture.source}`], "Install bubblewrap, or run without --sandbox.");
+  if (posture.engine !== "none" && !available(posture.engine)) {
+    return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but ${posture.engine} is not available.`, [`source: ${posture.source}`], `Install or enable ${posture.engine}, or explicitly pass --sandbox none to run unconfined.`);
   }
   const m = sandboxHomeMounts();
-  // Read-only mode confines each command in Bubblewrap whether or not --sandbox names an engine; the native worker and
+  // Read-only mode confines each command with Bubblewrap on Linux or Seatbelt on macOS whether or not --sandbox names an engine; the native worker and
   // the HOME mounts below belong to --sandbox itself, so with no engine set they are not in force.
   const engineSet = Boolean(sandbox) && String(sandbox).trim().toLowerCase() !== "none";
   const workerInBox = engineSet && (posture.engine !== "docker" || process.platform === "linux");
@@ -1463,6 +1469,7 @@ export async function runDoctor(optionsOrConfig: DoctorOptions | HarnessConfig |
     home: options.home ?? credentialStorageHome(),
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     timeoutOverride: options.timeoutMs !== undefined,
+    sandboxAvailability: options.sandboxAvailability,
   };
   let results: DoctorFinding[][];
   try {

@@ -166,7 +166,7 @@ while [ $# -gt 0 ]; do
     --verify-attestation=*) NEXUS_VERIFY_ATTESTATION=${1#--verify-attestation=}; shift ;;
     --no-color) NEXUS_COLOR=never; shift ;;
     --color) NEXUS_COLOR=always; shift ;;
-    *) printf '%snexus installer:%s warning: unknown option %s ignored\n' "$C_YELLOW" "$C_RESET" "$1" >&2; shift ;;
+    *) fail "unknown option: $1" ;;
   esac
 done
 

@@ -7,8 +7,11 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const MAX_PREVIEW_LINES: usize = 4;
+const SOURCE_PREVIEW_LINES: usize = 6;
 const MAX_DETAIL_LINES: usize = 12;
 
 /// A tool call with stable identity and bounded collapsed and expanded content.
@@ -18,6 +21,7 @@ pub struct ToolCallCard {
     pub tool_name: String,
     pub result: String,
     pub metadata: ToolCallMetadata,
+    pub preview_note: Option<String>,
     pub detail: String,
 }
 
@@ -38,12 +42,43 @@ impl ToolCallCard {
         detail: impl Into<String>,
     ) -> Self {
         let detail = detail.into();
+        let mut preview_note = None;
         metadata.preview = if metadata.preview.is_empty() {
             detail
                 .lines()
                 .take(MAX_PREVIEW_LINES)
                 .map(str::to_owned)
                 .collect()
+        } else if metadata.preview.len() > MAX_PREVIEW_LINES {
+            let source_note = metadata
+                .preview
+                .first()
+                .filter(|line| line.starts_with("… ") && line.contains(" earlier lines"))
+                .cloned();
+            let lines = metadata
+                .preview
+                .into_iter()
+                .skip(usize::from(source_note.is_some()))
+                .collect::<Vec<_>>();
+            let omitted = source_note
+                .as_deref()
+                .and_then(|note| note.split_whitespace().nth(1))
+                .and_then(|count| count.parse::<usize>().ok())
+                .unwrap_or_else(|| metadata.total_lines.saturating_sub(SOURCE_PREVIEW_LINES));
+            if let Some(note) = source_note {
+                preview_note = Some(format!("{note} · output preview abbreviated"));
+            } else if omitted > 0 {
+                preview_note = Some(format!(
+                    "… {omitted} earlier lines · output preview abbreviated"
+                ));
+            }
+            let mut tail = lines
+                .into_iter()
+                .rev()
+                .take(MAX_PREVIEW_LINES - 1)
+                .collect::<Vec<_>>();
+            tail.reverse();
+            tail
         } else {
             metadata
                 .preview
@@ -56,6 +91,7 @@ impl ToolCallCard {
             tool_name: tool_name.into(),
             result: result.into(),
             metadata,
+            preview_note,
             detail,
         }
     }
@@ -123,7 +159,7 @@ impl CardsState {
         let content_lines = if self.is_expanded(index) {
             card.detail.lines().count().clamp(1, MAX_DETAIL_LINES)
         } else {
-            card.metadata.preview.len()
+            card.metadata.preview.len() + usize::from(card.preview_note.is_some())
         };
         Some((content_lines as u16).saturating_add(3))
     }
@@ -196,17 +232,41 @@ pub fn render_tool_card(
         .exit_status
         .map_or_else(|| "running".to_owned(), |code| format!("exit {code}"));
     let duration = format_duration(card.metadata.duration_ms);
-    let header = Line::from(vec![
-        Span::styled(format!("{marker} {}", card.tool_name), style),
-        Span::raw(format!(
-            " · {} · {exit} · {duration} · {} lines",
-            card.result, card.metadata.total_lines
-        )),
-    ]);
     let block = Block::default().borders(Borders::ALL);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let header_area = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
+    let full_metadata = format!(
+        " · {} · {exit} · {} lines · {duration}",
+        card.result, card.metadata.total_lines
+    );
+    let metadata = if usize::from(inner.width)
+        < UnicodeWidthStr::width(full_metadata.as_str()).saturating_add(6)
+    {
+        let result = match card.result.as_str() {
+            "completed" | "success" => "ok",
+            "failed" => "fail",
+            other => other,
+        };
+        let short_exit = card
+            .metadata
+            .exit_status
+            .map_or_else(|| "…".to_owned(), |code| code.to_string());
+        format!(
+            " · {result} {short_exit} {duration} {}L",
+            card.metadata.total_lines
+        )
+    } else {
+        full_metadata
+    };
+    let name_width = usize::from(inner.width)
+        .saturating_sub(UnicodeWidthStr::width(metadata.as_str()))
+        .saturating_sub(2);
+    let name = truncate_label(&card.tool_name, name_width);
+    let header = Line::from(vec![
+        Span::styled(format!("{marker} {name}"), style),
+        Span::raw(metadata),
+    ]);
     frame.render_widget(Paragraph::new(header), header_area);
     if inner.height > 1 {
         let body = Rect::new(
@@ -221,7 +281,7 @@ pub fn render_tool_card(
                 body,
             );
         } else {
-            let preview = card
+            let mut preview = card
                 .metadata
                 .preview
                 .iter()
@@ -232,10 +292,40 @@ pub fn render_tool_card(
                     ))
                 })
                 .collect::<Vec<_>>();
+            if let Some(note) = &card.preview_note {
+                preview.insert(
+                    0,
+                    Line::from(Span::styled(
+                        note.as_str(),
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                );
+            }
             frame.render_widget(Paragraph::new(preview).wrap(Wrap { trim: false }), body);
         }
     }
     true
+}
+
+fn truncate_label(label: &str, width: usize) -> String {
+    if UnicodeWidthStr::width(label) <= width {
+        return label.to_owned();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let mut result = String::new();
+    let mut used = 0usize;
+    for grapheme in label.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if used.saturating_add(grapheme_width) > width.saturating_sub(1) {
+            break;
+        }
+        result.push_str(grapheme);
+        used += grapheme_width;
+    }
+    result.push('…');
+    result
 }
 
 fn format_duration(duration_ms: u64) -> String {
@@ -421,6 +511,66 @@ mod tests {
             .draw(|frame| render_tool_cards(frame, frame.area(), &state))
             .unwrap();
         assert_eq!(state.cards()[0].call_id, "call-ユニコード");
+    }
+
+    #[test]
+    fn long_tool_labels_leave_exit_duration_and_line_count_visible_at_86_columns() {
+        let state = CardsState::new(vec![ToolCallCard::new(
+            "call-long",
+            "Run seq 1 120; printf 'esc:'\\033]52;c;SGk=\\007 end\\n'",
+            "success",
+            ToolCallMetadata {
+                exit_status: Some(0),
+                duration_ms: 50,
+                total_lines: 121,
+                preview: vec!["114".into(), "115".into(), "116".into(), "117".into()],
+            },
+            "114\n115\n116\n117",
+        )]);
+        let backend = TestBackend::new(86, 8);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_tool_cards(frame, frame.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("exit 0 · 121 lines · 50ms"), "{text:?}");
+        assert!(text.contains("Run seq"), "{text:?}");
+    }
+
+    #[test]
+    fn long_output_cards_show_omission_count_and_tail_within_four_preview_rows() {
+        let preview = (113..=120)
+            .map(|line| line.to_string())
+            .chain(std::iter::once("esc:end".to_owned()))
+            .collect::<Vec<_>>();
+        let state = CardsState::new(vec![ToolCallCard::new(
+            "call-output",
+            "Run seq 1 120",
+            "success",
+            ToolCallMetadata {
+                exit_status: Some(0),
+                duration_ms: 50,
+                total_lines: 121,
+                preview: preview.clone(),
+            },
+            preview.join("\n"),
+        )]);
+        let backend = TestBackend::new(86, 9);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_tool_cards(frame, frame.area(), &state))
+            .unwrap();
+        let text = buffer_text(terminal.backend());
+        assert!(text.contains("… 115 earlier lines"), "{text:?}");
+        assert!(
+            text.contains("119") && text.contains("120") && text.contains("esc:end"),
+            "{text:?}"
+        );
+        assert!(
+            !text.lines().any(|line| line.trim() == "116"),
+            "the collapsed preview should show the tail: {text:?}"
+        );
+        assert_eq!(state.card_height(0), Some(7));
     }
 
     #[test]

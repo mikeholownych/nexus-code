@@ -47,6 +47,7 @@ import { RUN_RESULT_SCHEMA_VERSION, resolveRunTask, runExitCode, runJsonResult }
 import { VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, type VerifyJsonError } from "./verify_contract.js";
 import { VerifyInterrupted, VerifyUsageError, renderVerifyText, verifyChange, type VerifySandboxRequest } from "./core/verify.js";
 import { parseSandboxValue, SandboxProfileError } from "./sandbox_profile.js";
+import { sandboxStartupRefusal } from "./sandbox.js";
 import { acpStartupRefusal, runAcpStdio } from "./acp_stdio.js";
 
 function collectAnswer(value: string, previous: string[] = []): string[] {
@@ -286,8 +287,14 @@ async function startRepl(options: any): Promise<void> {
   await maybeRunFirstRunOnboarding(options);
   const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
   if (trustDecision === "exit") return;
-  triggerBackgroundGc();
   const config = buildConfig(options);
+  const sandboxRefusal = sandboxStartupRefusal(config.sandbox ?? "auto");
+  if (sandboxRefusal) {
+    console.error(sandboxRefusal);
+    exitAfterFlush(2);
+    return;
+  }
+  triggerBackgroundGc();
   // A resumed or forked start takes the model from the session record (or detects it after the resumed wait): no request now.
   if (config.model === "local-model" && !options.resume && options.forkSession === undefined) {
     try {
@@ -346,6 +353,12 @@ async function runDefault(options: any): Promise<void> {
     await maybeRunFirstRunOnboarding(options);
     const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
     if (trustDecision === "exit") return;
+    const sandboxRefusal = sandboxStartupRefusal(buildConfig(options).sandbox ?? "auto");
+    if (sandboxRefusal) {
+      console.error(sandboxRefusal);
+      exitAfterFlush(2);
+      return;
+    }
     triggerBackgroundGc();
     spawnTui(tuiBin, sidecarScript);
     return;
@@ -356,6 +369,12 @@ async function runDefault(options: any): Promise<void> {
     await maybeRunFirstRunOnboarding(options);
     const trustDecision = await promptWorkspaceTrust(options.workspace ? path.resolve(options.workspace) : process.cwd());
     if (trustDecision === "exit") return;
+    const sandboxRefusal = sandboxStartupRefusal(buildConfig(options).sandbox ?? "auto");
+    if (sandboxRefusal) {
+      console.error(sandboxRefusal);
+      exitAfterFlush(2);
+      return;
+    }
     triggerBackgroundGc();
     spawnTui(tuiBin, sidecarScript);
     return;
@@ -429,7 +448,7 @@ program
   .option("--fallback <urls>", "Comma-separated fallback LLM endpoints if primary is unavailable")
   .option("--context-limit <tokens>", "Context window limit in tokens; below the provider's advertised capacity it is kept, above it the advertised capacity applies (default: advertised capacity, else 65536)")
   .option("--dry-run", "Simulate file modifications without writing changes to disk")
-  .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|none or [engine]:workspace|:read-only|:network; default: auto)")
+  .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|seatbelt|none or [engine]:workspace|:read-only|:network; default: bwrap on Linux, seatbelt on macOS)")
   .option("--sandbox-network", "With --sandbox: let sandboxed commands and the sandboxed native worker use the network (off by default; also NEXUS_SANDBOX_NETWORK=1 in the operator environment)")
   .option("--worktree", "Isolate execution inside an ephemeral git worktree under .nexus/worktrees/<task-id>")
   .option("--worktree-branch <name>", "Run inside the named git worktree for this branch (created if missing); kept after the run, merge it with `nexus worktree merge`")
@@ -471,7 +490,7 @@ program
   .option("--context-limit <tokens>", "Context window limit in tokens; below the provider's advertised capacity it is kept, above it the advertised capacity applies (default: advertised capacity, else 65536)")
   .option("--dry-run", "Simulate file modifications without writing changes to disk")
   .option("--read-only", "Reject all mutating tool executions and commands")
-  .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|none or [engine]:workspace|:read-only|:network; default: auto)")
+  .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|seatbelt|none or [engine]:workspace|:read-only|:network; default: bwrap on Linux, seatbelt on macOS)")
   .option("--sandbox-network", "With --sandbox: let sandboxed commands and the sandboxed native worker use the network (off by default; also NEXUS_SANDBOX_NETWORK=1 in the operator environment)")
   .option("--worktree", "Isolate execution inside an ephemeral git worktree under .nexus/worktrees/<task-id>")
   .option("--worktree-branch <name>", "Run inside the named git worktree for this branch (created if missing); kept after the run, merge it with `nexus worktree merge`")
@@ -521,7 +540,7 @@ program
   .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
   .option("--approve", "Require human approval before destructive actions (forces review mode)")
   .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
-  .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|none or [engine]:workspace|:read-only|:network; default: auto)")
+  .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|seatbelt|none or [engine]:workspace|:read-only|:network; default: bwrap on Linux, seatbelt on macOS)")
   .option("--sandbox-network", "With --sandbox: let sandboxed commands and the sandboxed native worker use the network (off by default; also NEXUS_SANDBOX_NETWORK=1 in the operator environment)")
   .option("--worktree", "Isolate execution inside an ephemeral git worktree under .nexus/worktrees/<task-id>")
   .option("--worktree-branch <name>", "Run inside the named git worktree for this branch (created if missing); kept after the run, merge it with `nexus worktree merge`")
@@ -549,6 +568,12 @@ program
     const options = commandOptions(cmd);
     let prompt = promptParts.join(" ").trim();
     const config = buildConfig(options);
+    const sandboxRefusal = sandboxStartupRefusal(config.sandbox ?? "auto");
+    if (sandboxRefusal) {
+      console.error(sandboxRefusal);
+      exitAfterFlush(2);
+      return;
+    }
     config.surface = "headless";
     let answers: ReturnType<typeof parseOperatorAnswers> | undefined;
     if ((options.answer ?? []).length) {
@@ -727,7 +752,7 @@ program
   .option("--approve-verifier <sha256>", "Approve the discovered verifier with exactly this digest (printed when approval is needed)")
   .option("--approve-verification-edit <path>", "Approve the change's edit to this verification file (a weakened test, CI, build or test configuration); it lifts BLOCKED and never makes the change VERIFIED (repeatable)", collectDeliverableFile, [])
   .option("--timeout-secs <n>", "Deadline of each verifier run, and of each side's type-checks, in seconds (default: NEXUS_VERIFIER_TIMEOUT_SECS, else 300)")
-  .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap, docker, none, or [engine]:workspace|:read-only|:network (default: auto)")
+  .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap, docker, seatbelt, none, or [engine]:workspace|:read-only|:network (default: auto)")
   .option("--sandbox-network", "Let sandboxed verification processes use the network (off by default; incompatible with --sandbox none)")
   .option("--receipt <file>", "Also write the result document (the receipt) to this file")
   .option("-j, --json", "Print the result as one JSON document on stdout (see the manual: nexus verify)")
@@ -1682,6 +1707,11 @@ program
   .description("Serve the Agent Client Protocol over stdio")
   .action(() => {
     const config = buildConfig(program.opts());
+    const sandboxRefusal = sandboxStartupRefusal(config.sandbox ?? "auto");
+    if (sandboxRefusal) {
+      console.error(sandboxRefusal);
+      process.exit(2);
+    }
     // D-AC-3: an ACP client is untrusted, and under auto approval no tool call would ask it or anyone else. Whatever
     // selected auto (--yes, --mode auto, NEXUS_APPROVAL_MODE), the adapter does not start.
     const refusal = acpStartupRefusal(config);

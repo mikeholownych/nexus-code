@@ -7,6 +7,7 @@ import { AcpStdioServer } from "../src/acp_stdio.js";
 import { encodeMessage } from "../src/acp/jsonrpc.js";
 import { encodeEvent } from "../src/protocol.js";
 import { mergePolicies } from "../src/core/managed_policy.js";
+import { VERIFY_RESULT_SCHEMA_VERSION } from "../src/verify_contract.js";
 import { startGateway, makeRepo, makeHome } from "./helpers/fixtures.js";
 
 function messages(output: string[]): any[] { return output.flatMap((line) => line.trim() ? [JSON.parse(line)] : []); }
@@ -137,7 +138,7 @@ test("ACP verification uses operator settings, pins its base, names what it cove
       policy: () => mergePolicies(),
       run: async (job) => {
         jobs.push(job);
-        return { result: { schema_version: 3, verdict: "VERIFIED", outcome: "VERIFIED" } as any };
+        return { result: { schema_version: VERIFY_RESULT_SCHEMA_VERSION, verdict: "VERIFIED", outcome: "VERIFIED" } as any };
       },
     },
     createSidecar: (_config, _resume, write) => ({

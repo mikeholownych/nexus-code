@@ -68,7 +68,8 @@ test("versioned dataset candidate receives stimulus without oracle sentinels", {
     fs.writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
 
     const config = path.join(root, "config.json");
-    fs.writeFileSync(config, JSON.stringify({ name: "versioned-core", agent: "nexus", endpoint: gateway.url, model: "m", runs: 1, steps: 20, minutes: 1 }));
+    // eval/run.mjs provides the actual candidate sandbox. The CLI's explicit opt-out avoids requiring nested bwrap.
+    fs.writeFileSync(config, JSON.stringify({ name: "versioned-core", agent: "nexus", endpoint: gateway.url, model: "m", runs: 1, steps: 20, minutes: 1, args: ["--sandbox", "none"] }));
     const out = path.join(root, "out");
     const result = await runNode([path.join(ROOT, "eval/run.mjs"), "--config", config, "--out", out, "--dataset", dataset, "--split", "regression"]);
     assert.equal(result.timedOut, false, `gatewayModelRequests=${gateway.modelRequests} gatewayChatRequests=${gateway.requests.length}\n${result.stdout}\n${result.stderr}`);

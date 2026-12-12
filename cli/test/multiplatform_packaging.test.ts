@@ -11,6 +11,7 @@ const rendererScript = path.join(root, "scripts/render-homebrew-formula.mjs");
 const installScript = path.join(root, "install.sh");
 const packageMacosScript = path.join(root, "scripts/package-macos.sh");
 const packageLinuxScript = path.join(root, "scripts/package-linux.sh");
+const packageLicenseScript = path.join(root, "scripts/stage-package-license.sh");
 const releaseWorkflowPath = path.join(root, ".github/workflows/release.yml");
 
 const MACOS_SHA = "a".repeat(64);
@@ -108,7 +109,7 @@ test("render-homebrew-formula.mjs rejects malformed SHA-256 hashes and invalid v
 });
 
 test("packaging and installer scripts pass shell syntax checks and executable permissions", () => {
-  for (const script of [installScript, packageLinuxScript, packageMacosScript]) {
+  for (const script of [installScript, packageLinuxScript, packageMacosScript, packageLicenseScript]) {
     const res = spawnSync("bash", ["-n", script], { encoding: "utf8" });
     assert.equal(res.status, 0, `bash -n failed for ${script}: ${res.stderr}`);
   }
@@ -117,6 +118,27 @@ test("packaging and installer scripts pass shell syntax checks and executable pe
 
   const stat = fs.statSync(packageMacosScript);
   assert.notEqual(stat.mode & 0o111, 0, "scripts/package-macos.sh must be executable");
+});
+
+test("Linux and macOS package staging includes the exact Apache license", () => {
+  assert.deepEqual(
+    fs.readFileSync(path.join(root, "LICENSE-APACHE")),
+    fs.readFileSync(path.join(root, "core/LICENSE-APACHE")),
+  );
+  for (const script of [packageLinuxScript, packageMacosScript]) {
+    assert.ok(fs.readFileSync(script, "utf8").includes('bash "$ROOT/scripts/stage-package-license.sh" "$ROOT" "$PKG"'));
+  }
+  const staged = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-package-license-"));
+  try {
+    const result = spawnSync("bash", [packageLicenseScript, root, path.join(staged, "nexus")], { encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(
+      fs.readFileSync(path.join(staged, "nexus", "LICENSE-APACHE")),
+      fs.readFileSync(path.join(root, "core/LICENSE-APACHE")),
+    );
+  } finally {
+    fs.rmSync(staged, { recursive: true, force: true });
+  }
 });
 
 test("install.sh platform detection and shasum fallback handle supported and unsupported targets", () => {

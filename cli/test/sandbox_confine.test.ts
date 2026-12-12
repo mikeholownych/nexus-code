@@ -218,6 +218,15 @@ describe("a workspace that is, contains or sits under HOME does not re-expose cr
     assert.equal(fs.readFileSync(path.join(home, ".ssh/id_test"), "utf8"), "SENTINEL-SSH");
   });
 
+  test("workspace = HOME cannot create a receipt key in an absent config directory on the host", () => {
+    const { home } = throwawayHome();
+    const receiptKey = path.join(home, ".config", "nexus", "receipt.key");
+    assert.equal(fs.existsSync(path.dirname(receiptKey)), false);
+    const r = sandboxRun('mkdir -p "$HOME/.config/nexus" && printf forged > "$HOME/.config/nexus/receipt.key"', home);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(fs.existsSync(receiptKey), false, "writes are confined to the sandbox's temporary config overlay");
+  });
+
   test("workspace = HOME/proj behaves as before", () => {
     const { home } = throwawayHome();
     seed(home);
@@ -238,13 +247,14 @@ describe("a workspace that is, contains or sits under HOME does not re-expose cr
     assert.ok(sandboxWorkspaceOverlays(parent).dirs.includes(path.join(home, ".ssh")));
   });
 
-  test("the overlay set is a pure function: only existing denied paths inside the workspace", () => {
+  test("the overlay set is a pure function and protects absent credential directories", () => {
     const { home } = throwawayHome();
     seed(home);
     const o = sandboxWorkspaceOverlays(home);
     assert.ok(o.dirs.includes(path.join(home, ".ssh")) && o.dirs.includes(path.join(home, ".aws")) && o.dirs.includes(path.join(home, ".config/nexus")));
     assert.ok(o.files.includes(path.join(home, ".netrc")) && o.files.includes(path.join(home, ".cargo/credentials.toml")));
-    assert.ok(!o.dirs.includes(path.join(home, ".gnupg")), "absent paths are not overlaid");
+    assert.ok(o.dirs.includes(path.join(home, ".gnupg")), "absent credential directories are overlaid before a command can create them");
+    assert.ok(!o.dirs.includes(path.join(home, ".local")), "broad toolchain parents remain available when only safe children are mounted");
     assert.deepEqual(sandboxWorkspaceOverlays("/var/tmp/definitely-not-home-xyz"), { dirs: [], files: [] });
   });
 });

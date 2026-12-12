@@ -128,8 +128,15 @@ describe("doctor findings name the actual failure", () => {
     const finding = find(await doctor({ config: cfg() }), "sandbox.confinement")!;
     assert.equal(finding.status, "skip");
     assert.match(finding.explanation, /Effective sandbox profile: unconfined/);
-    assert.ok(finding.evidence.some((e) => /^bubblewrap \(bwrap\): (available|not available)$/.test(e)));
-    assert.match(finding.action ?? "", /--sandbox bwrap/);
+    const expectedEngine = process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bubblewrap (bwrap)" : "auto";
+    const engineAvailable = finding.evidence.some((e) => e === `${expectedEngine}: available`);
+    assert.ok(engineAvailable || finding.evidence.some((e) => e === `${expectedEngine}: not available`));
+    assert.match(finding.action ?? "", engineAvailable ? /--sandbox :workspace/ : /--sandbox none/);
+  });
+
+  test("sandbox.confinement names the explicit opt-out when no enforcing engine is available", async () => {
+    const finding = find(await doctor({ config: cfg(), sandboxAvailability: () => false }), "sandbox.confinement")!;
+    assert.match(finding.action ?? "", /Install the platform sandbox engine .* explicitly pass --sandbox none/);
   });
 
   test("sandbox.confinement follows the resolved configuration, not the raw flag, for every way to ask for a sandbox (#795)", async () => {
@@ -146,7 +153,7 @@ describe("doctor findings name the actual failure", () => {
       // buildConfig records a profile's network posture in module state; doctor reads it from there.
       setSandboxNetworkProfile(c.config.sandboxProfile === undefined ? undefined : c.config.sandboxProfile === ":network");
       // Both a configuration and the flags that produced it, as the CLI passes them.
-      const finding = find(await doctor({ config: cfg(c.config), flags: c.flag ? { sandbox: c.flag } : {} } as any), "sandbox.confinement")!;
+      const finding = find(await doctor({ config: cfg(c.config), flags: c.flag ? { sandbox: c.flag } : {}, sandboxAvailability: () => true } as any), "sandbox.confinement")!;
       const text = `${finding.explanation}\n${finding.evidence.join("\n")}`;
       assert.match(finding.explanation, new RegExp(`Effective sandbox profile: ${c.profile}`), c.name);
       if (c.profile === "unconfined") continue;
@@ -158,32 +165,17 @@ describe("doctor findings name the actual failure", () => {
   });
 
   describe("sandbox.confinement for read-only mode with no --sandbox engine (SB-1)", () => {
-    /** Runs the doctor with `bwrap` either a stub that succeeds or absent from PATH, whatever the host has installed. */
-    async function withBwrap<T>(available: boolean, run: () => Promise<T>): Promise<T> {
-      const bin = tmp("nexus-doctor-bin-");
-      const previous = process.env.PATH;
-      if (available) {
-        fs.writeFileSync(path.join(bin, "bwrap"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-      }
-      process.env.PATH = bin;
-      try {
-        return await run();
-      } finally {
-        process.env.PATH = previous;
-        fs.rmSync(bin, { recursive: true, force: true });
-      }
-    }
     const readOnly = (o: Partial<HarnessConfig> = {}) => cfg({ approvalMode: "read-only", readOnly: true, ...o });
 
-    test("bare read-only without bwrap warns instead of passing", async () => {
-      const finding = find(await withBwrap(false, () => doctor({ config: readOnly() })), "sandbox.confinement")!;
+    test("bare read-only warns when its native sandbox is unavailable", async () => {
+      const finding = find(await doctor({ config: readOnly(), sandboxAvailability: () => false }), "sandbox.confinement")!;
       assert.equal(finding.status, "warn");
       assert.match(finding.explanation, /:read-only/);
-      assert.match(finding.explanation, /bubblewrap \(bwrap\) is not available/);
+      assert.match(finding.explanation, /is not available/i);
     });
 
-    test("bare :read-only profile without bwrap warns too", async () => {
-      const finding = find(await withBwrap(false, () => doctor({ config: readOnly({ sandboxProfile: ":read-only" }) })), "sandbox.confinement")!;
+    test("bare :read-only profile warns when its native sandbox is unavailable", async () => {
+      const finding = find(await doctor({ config: readOnly({ sandboxProfile: ":read-only" }), sandboxAvailability: () => false }), "sandbox.confinement")!;
       assert.equal(finding.status, "warn");
     });
   });

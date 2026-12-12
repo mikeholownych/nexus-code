@@ -156,6 +156,9 @@ async function runStartupPermissionCase(surface: "tui" | "repl", trusted: boolea
       : { kind: "tools", calls: [{ name: "run_command", args: { command: "echo x > ../outside" } }] };
   });
   const args = surface === "repl" ? ["repl"] : [];
+  // This test covers approval/trust independence. The process is explicitly unconfined so the test does not depend on
+  // whichever native sandbox engine happens to be installed on the test host.
+  args.push("--sandbox", "none");
   if (mode) args.push("--mode", mode);
   args.push("-w", repo, "-e", gw.url, "-m", "m");
   const plan = {

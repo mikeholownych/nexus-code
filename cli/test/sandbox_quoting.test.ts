@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execSync } from "node:child_process";
+import { execSync, execFileSync } from "node:child_process";
 import { RustCoreBridge } from "../src/tools.js";
-import { wrapSandboxedCommand, isBwrapAvailable } from "../src/sandbox.js";
+import { wrapSandboxedCommand, wrapSandboxedWorker, isBwrapAvailable } from "../src/sandbox.js";
 
 describe("ACC-SAFE-05 & REQ-SEC-108: Sandbox execution with complex workspace paths containing spaces and quotes", () => {
   test("Sandbox with workspace path containing spaces and quotes prints path via pwd", async () => {
@@ -76,22 +76,35 @@ describe("ACC-SAFE-05 & REQ-SEC-108: Sandbox execution with complex workspace pa
     process.env.NEXUS_DOCKER_ARGV_LOG = argvLog;
 
     try {
-      const sandboxed = wrapSandboxedCommand("true", ws, { mode: "docker" });
+      const fakeDockerDependencies = {
+        resolveTrustedSystemTool: (name: string) => name === "docker" ? fakeDocker : undefined,
+        dockerAvailable: () => true,
+        dockerSandboxAvailable: () => true,
+      };
+      const sandboxed = wrapSandboxedCommand("true", ws, { mode: "docker" }, fakeDockerDependencies);
       assert.equal(sandboxed.sandboxed, true);
       assert.equal(sandboxed.engine, "docker");
       assert.ok(sandboxed.argv, "Docker commands must be executed with argv, not shell parsing");
       assert.ok(sandboxed.argv.includes(`${ws}:${ws}`), "mount path must remain one literal argument");
 
-      const bridge = new RustCoreBridge(ws, "bash", undefined, false, false, "docker");
-      try {
-        // CS-10: on Linux the worker itself is launched through Docker, and this stand-in `docker` only records its
-        // arguments and exits, so no worker answers. What is under test is the launch: the path reaches Docker as one
-        // literal argument and nothing in it runs as host shell syntax. Elsewhere the command is wrapped as before.
-        const res = await bridge.executeTool("run_command", { command: "true" });
-        if (process.platform === "linux") assert.equal(res.success, false, "a stand-in docker cannot serve the worker protocol");
-        else assert.equal(res.success, true, res.error);
-      } finally {
-        bridge.shutdown();
+      execFileSync(sandboxed.argv[0], sandboxed.argv.slice(1));
+      const direct = fs.readFileSync(argvLog, "utf8").split("\n");
+      assert.ok(direct.includes(`${ws}:${ws}`));
+      assert.ok(direct.includes(ws));
+      if (process.platform === "linux") {
+        fs.unlinkSync(argvLog);
+        const bridge = new RustCoreBridge(ws, "bash", undefined, false, false, "docker", false, { command: fakeDockerDependencies });
+        try {
+          // The stand-in Docker records literal argv and exits, so no worker answers; this tests launch argument integrity.
+          const res = await bridge.executeTool("run_command", { command: "true" });
+          assert.equal(res.success, false, `a stand-in docker cannot serve the worker protocol: ${res.error ?? res.output}`);
+        } finally {
+          bridge.shutdown();
+        }
+      } else {
+        const worker = wrapSandboxedWorker("/bin/sh", [], ws, { engines: ["docker"], network: false });
+        assert.equal(worker.sandboxed, false);
+        assert.match(worker.warning ?? "", /Linux/);
       }
 
       assert.equal(fs.existsSync(canary), false, "workspace path must not execute as host shell syntax");

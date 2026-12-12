@@ -29,7 +29,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { getBuildIdentity } from "../build_identity.js";
 import { trustedGitArgs } from "../git.js";
-import { isSandboxAvailable, quoteForShell, wrapSandboxedCommand } from "../sandbox.js";
+import { isSandboxAvailable, quoteForShell, sandboxModesForAuto, wrapSandboxedCommand, type SandboxCommandDependencies, type SandboxMode } from "../sandbox.js";
 import { sandboxDenialEvent } from "../sandbox_events.js";
 import { SecurityManager, conditionalConfigChanged, isConditionalConfig, neutersTests } from "../security.js";
 import {
@@ -643,8 +643,15 @@ export interface VerifySandboxBox {
 }
 
 /** The first engine of the request that passes its own probe (a real confined command, not only a binary on PATH). */
-export function usableSandboxEngine(engine: "auto" | VerifySandboxEngine): VerifySandboxEngine | undefined {
-  return (engine === "auto" ? (["bwrap", "docker"] as const) : [engine]).find((candidate) => isSandboxAvailable(candidate));
+export function usableSandboxEngine(
+  engine: "auto" | VerifySandboxEngine,
+  available: typeof isSandboxAvailable = isSandboxAvailable,
+  platform: NodeJS.Platform = process.platform,
+): VerifySandboxEngine | undefined {
+  const candidates: VerifySandboxEngine[] = engine === "auto"
+    ? sandboxModesForAuto(platform).filter((candidate): candidate is VerifySandboxEngine => candidate === "bwrap" || candidate === "docker" || candidate === "seatbelt")
+    : [engine];
+  return candidates.find((candidate) => available(candidate as SandboxMode));
 }
 
 /**
@@ -668,9 +675,28 @@ export function sandboxedVerifierCommand(
   command: string,
   directory: string,
   box: VerifySandboxBox,
-  options: { environment?: Record<string, string>; containerName?: string } = {},
-): { command: string; argv: string[] } | { unavailable: string } {
+  options: { environment?: Record<string, string>; containerName?: string; sandboxDependencies?: SandboxCommandDependencies } = {},
+): { command: string; argv: string[]; cleanup?: () => void } | { unavailable: string } {
   const environment = options.environment ?? buildVerifierEnvironment();
+  if (box.engine === "seatbelt") {
+    const wrappedEnvironment = { ...environment };
+    if (Object.keys(wrappedEnvironment).some((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))) {
+      return { unavailable: "the verifier environment contains an invalid variable name" };
+    }
+    const wrapped = wrapSandboxedCommand(command, directory, {
+      mode: "seatbelt",
+      shell: "/bin/sh",
+      network: box.network,
+      hideDirectories: box.maskDirs,
+      readOnlyDirectories: box.readOnlyDirs,
+    }, options.sandboxDependencies);
+    if (!wrapped.sandboxed || wrapped.engine !== "seatbelt" || !wrapped.argv?.length) return { unavailable: wrapped.warning ?? "the Seatbelt profile could not be built" };
+    const childEnvironment = { ...wrappedEnvironment, TMPDIR: wrapped.cleanupPath ?? "/tmp" };
+    const assignments = Object.entries(childEnvironment).map(([name, value]) => `${name}=${quoteForShell(value)}`).join(" ");
+    const commandIndex = wrapped.argv.length - 1;
+    wrapped.argv[commandIndex] = `exec /usr/bin/env -i ${assignments} /bin/sh -c ${quoteForShell(command)}`;
+    return { command: wrapped.argv.map(quoteForShell).join(" "), argv: wrapped.argv, ...(wrapped.cleanup ? { cleanup: wrapped.cleanup } : {}) };
+  }
   if (box.engine === "bwrap") {
     const wrapped = wrapSandboxedCommand(command, directory, {
       mode: "bwrap",
@@ -687,16 +713,16 @@ export function sandboxedVerifierCommand(
         "--clearenv",
         ...Object.entries({ ...environment, TMPDIR: "/tmp" }).flatMap(([name, value]) => ["--setenv", name, value]),
       ],
-    });
+    }, options.sandboxDependencies);
     if (!wrapped.sandboxed || wrapped.engine !== "bwrap" || !wrapped.argv?.length) return { unavailable: wrapped.warning ?? "the Bubblewrap profile could not be built" };
     return { command: wrapped.command, argv: wrapped.argv };
   }
-  const wrapped = wrapSandboxedCommand(command, directory, { mode: "docker", network: box.network });
+  const wrapped = wrapSandboxedCommand(command, directory, { mode: "docker", network: box.network }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "docker" || !wrapped.argv?.length) return { unavailable: wrapped.warning ?? "the Docker sandbox could not be built" };
   // The wrapper's form ends `-w <directory> <image> sh -c <command>`; everything before it is the hardened profile, with
   // only `directory` mounted from the host. Its `--env` entries are replaced and the read-only mounts added.
   const tail = wrapped.argv.slice(-6);
-  if (wrapped.argv[0] !== "docker" || wrapped.argv[1] !== "run" || tail[0] !== "-w" || tail[1] !== path.resolve(directory) || tail[3] !== "sh" || tail[4] !== "-c" || tail[5] !== command) {
+  if (path.basename(wrapped.argv[0]) !== "docker" || wrapped.argv[1] !== "run" || tail[0] !== "-w" || tail[1] !== path.resolve(directory) || tail[3] !== "sh" || tail[4] !== "-c" || tail[5] !== command) {
     return { unavailable: "the Docker sandbox arguments have an unexpected shape" };
   }
   // Docker reads `host:container:mode`: a path with a colon would name a different mount.
@@ -723,6 +749,9 @@ export function sandboxedVerifierCommand(
 export interface VerifyDependencies {
   /** Lets a test, or a future model-backed reviewer, supply the reviewer without changing the operator contract. */
   reviewEvidence?: typeof reviewEvidence;
+  /** Test-only engine seams; the CLI always uses the host's trusted resolver and availability probes. */
+  sandboxCommandDependencies?: SandboxCommandDependencies;
+  sandboxAvailability?: typeof isSandboxAvailable;
 }
 
 /**
@@ -921,9 +950,12 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
     const sandboxProfile = sandboxRequest.profile ?? (sandboxRequest.engine === "none" ? "unconfined" : "default");
     let sandboxEngine: VerifySandboxEngine | undefined;
     if (sandboxRequest.engine !== "none") {
-      sandboxEngine = usableSandboxEngine(sandboxRequest.engine);
+      sandboxEngine = usableSandboxEngine(sandboxRequest.engine, deps.sandboxAvailability ?? isSandboxAvailable);
       if (!sandboxEngine) {
-        const detail = `the ${sandboxRequest.engine === "auto" ? "default --sandbox auto" : `--sandbox ${sandboxRequest.engine}`} was requested and ${sandboxRequest.engine === "auto" ? "neither Bubblewrap nor Docker" : sandboxRequest.engine === "bwrap" ? "Bubblewrap (bwrap)" : "Docker"} could confine a test command on this host, so nothing was run. Install an engine (see nexus doctor); only use --sandbox none for changes you trust`;
+        const candidateNames = sandboxRequest.engine === "auto"
+          ? sandboxModesForAuto().map((candidate) => candidate === "bwrap" ? "Bubblewrap" : candidate === "docker" ? "Docker" : "Seatbelt").join(" or ")
+          : sandboxRequest.engine === "bwrap" ? "Bubblewrap (bwrap)" : sandboxRequest.engine === "docker" ? "Docker" : "macOS Seatbelt";
+        const detail = `the ${sandboxRequest.engine === "auto" ? "default --sandbox auto" : `--sandbox ${sandboxRequest.engine}`} was requested and no usable ${candidateNames || "platform sandbox"} engine could confine a test command on this host, so nothing was run. Install an engine (see nexus doctor); only use --sandbox none for changes you trust`;
         (doc.sandboxEvents ??= []).push(sandboxDenialEvent({
           kind: "unavailable",
           engine: sandboxRequest.engine === "auto" ? "auto" : sandboxRequest.engine,
@@ -1075,7 +1107,7 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
     const shell = (line: string, directory: string, timeoutMs: number, phase?: VerifyRunRecord["phase"]) => {
       if (!box) return runVerifierShell(line, directory, timeoutMs);
       const containerName = box.engine === "docker" ? `nexus-verify-${randomUUID()}` : undefined;
-      const confined = sandboxedVerifierCommand(line, directory, box, { containerName });
+      const confined = sandboxedVerifierCommand(line, directory, box, { containerName, sandboxDependencies: deps.sandboxCommandDependencies });
       if ("unavailable" in confined) {
         const detail = `the ${box.engine} sandbox could not be built for a run, so the run was not started: ${confined.unavailable}`;
         (doc.sandboxEvents ??= []).push(sandboxDenialEvent({
@@ -1100,7 +1132,12 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
           wrappedCommand = traceCommand(strace, confined.command, tracePath);
         }
       }
-      const ran = runVerifierShell(wrappedCommand, directory, timeoutMs);
+      let ran: ReturnType<typeof runVerifierShell>;
+      try {
+        ran = runVerifierShell(wrappedCommand, directory, timeoutMs);
+      } finally {
+        confined.cleanup?.();
+      }
       if (phase && tracePath) {
         const observed = observedWorkspacePaths(tracePath, directory);
         fs.rmSync(tracePath, { force: true });
@@ -1109,7 +1146,9 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
           : { available: false, detail: observed?.problem ?? "the runtime file-access trace could not be read" });
       }
       // Killing the Docker client at the deadline leaves its container running: remove it by name.
-      if (containerName && (ran.timedOut || ran.exitCode === null)) spawnSync("docker", ["rm", "--force", containerName], { stdio: "ignore", timeout: 30_000 });
+      if (containerName && (ran.timedOut || ran.exitCode === null) && path.basename(confined.argv[0]) === "docker") {
+        spawnSync(confined.argv[0], ["rm", "--force", containerName], { stdio: "ignore", timeout: 30_000 });
+      }
       return ran;
     };
     const execute = async (phase: VerifyRunRecord["phase"], directory: string) => {
