@@ -7,6 +7,46 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync as spawnCompiler } from "node:child_process";
 import { wrapSandboxedCommand } from "../src/sandbox.js";
+import { ValidationCommandManager } from "../src/core/validation_commands.js";
+
+function evaluateFilter(program: Buffer, arch: number, syscall: number): number {
+  let accumulator = 0;
+  for (let pc = 0, steps = 0; pc < program.length / 8 && steps++ < 10_000;) {
+    const offset = pc * 8;
+    const code = program.readUInt16LE(offset);
+    const jt = program[offset + 2];
+    const jf = program[offset + 3];
+    const k = program.readUInt32LE(offset + 4);
+    if (code === 0x20) {
+      accumulator = k === 0 ? syscall : k === 4 ? arch : 0;
+      pc++;
+    } else if (code === 0x15) {
+      pc += 1 + (accumulator === k ? jt : jf);
+    } else if (code === 0x45) {
+      pc += 1 + ((accumulator & k) !== 0 ? jt : jf);
+    } else if (code === 0x06) {
+      return k;
+    } else {
+      throw new Error(`unexpected BPF opcode 0x${code.toString(16)} at instruction ${pc}`);
+    }
+  }
+  throw new Error("BPF filter did not return within its instruction bound");
+}
+
+function filterInstructionCount(program: Buffer): number {
+  assert.equal(program.length % 8, 0);
+  const count = program.length / 8;
+  for (let pc = 0; pc < count; pc++) {
+    const offset = pc * 8;
+    const code = program.readUInt16LE(offset);
+    if (code === 0x15 || code === 0x45) {
+      for (const jump of [program[offset + 2], program[offset + 3]]) {
+        assert.ok(pc + 1 + jump < count, `jump from ${pc} leaves the filter`);
+      }
+    }
+  }
+  return count;
+}
 
 test("seccomp BPF validates architecture and has architecture-specific syscall dispatch", () => {
   const x64 = seccompRulesForArchitecture("x86_64");
@@ -18,6 +58,17 @@ test("seccomp BPF validates architecture and has architecture-specific syscall d
     const bytes = compileSeccompFilter(arch);
     assert.ok(bytes.length >= 16);
     assert.equal(bytes.length % 8, 0);
+    assert.ok(filterInstructionCount(bytes) > 1);
+    const abi = arch === "x86_64" ? 0xc000003e : 0xc00000b7;
+    const ptrace = arch === "x86_64" ? 101 : 117;
+    const getpid = arch === "x86_64" ? 39 : 172;
+    const clone = arch === "x86_64" ? 56 : 220;
+    assert.equal(evaluateFilter(bytes, abi, ptrace), 0x00050001, `${arch} ptrace should return ERRNO(EPERM)`);
+    assert.equal(evaluateFilter(bytes, abi, 435), 0x00050026, `${arch} clone3 should return ERRNO(ENOSYS)`);
+    assert.equal(evaluateFilter(bytes, abi, getpid), 0x7fff0000, `${arch} getpid should be allowed`);
+    assert.equal(evaluateFilter(bytes, abi, clone), 0x7fff0000, `${arch} ordinary clone should remain allowed`);
+    if (arch === "x86_64") assert.equal(evaluateFilter(bytes, abi, 57), 0x7fff0000, "x86_64 fork should remain allowed");
+    assert.equal(evaluateFilter(bytes, abi === 0xc000003e ? 0xc00000b7 : 0xc000003e, ptrace), 0x80000000, `${arch} must kill a mismatched syscall ABI`);
   }
   assert.throws(() => compileSeccompFilter("riscv64" as never), /unsupported architecture/);
 });
@@ -72,5 +123,43 @@ int main(void) { errno=0; long r=ptrace(PTRACE_TRACEME,0,0,0); printf("%ld %d\n"
     });
     assert.equal(probe.status, 0, `${probe.stderr}\n${probe.stdout}`);
     assert.match(probe.stdout, /-1 1/);
+    const benign = wrapSandboxedCommand("printf benign-ok", workspace, { mode: "bwrap", network: false });
+    try {
+      assert.equal(benign.sandboxed, true, benign.warning);
+      const allowed = spawnSync(benign.argv![0], benign.argv!.slice(1), {
+        cwd: workspace, stdio: ["ignore", "pipe", "pipe", benign.seccompFd!], encoding: "utf8",
+      });
+      assert.equal(allowed.status, 0, `${allowed.stderr}\n${allowed.stdout}`);
+      assert.equal(allowed.stdout, "benign-ok");
+    } finally { benign.cleanup?.(); }
   } finally { wrapped?.cleanup?.(); fs.rmSync(workspace, { recursive: true, force: true }); }
+});
+
+test("detached validation supervisor does not retain the parent's seccomp filter FD", { skip: !fs.existsSync("/usr/bin/bwrap") || os.platform() !== "linux", timeout: 15_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seccomp-supervisor-"));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const filterFds = () => fs.readdirSync("/proc/self/fd").flatMap((entry) => {
+    try {
+      const target = fs.readlinkSync(`/proc/self/fd/${entry}`);
+      return target.includes("nexus-seccomp-") ? [target] : [];
+    } catch { return []; }
+  });
+  const before = filterFds();
+  const manager = new ValidationCommandManager({ baseDir: path.join(root, "validation") });
+  const started = await manager.startCheck({
+    taskId: "seccomp-fd-lifecycle",
+    workspace,
+    command: "sleep 10",
+    sandbox: "bwrap",
+    waitMs: 20,
+    authorize: async () => ({ allowed: true }),
+  });
+  try {
+    assert.equal(started.record.outcome, "running");
+    assert.deepEqual(filterFds(), before, "the descriptor inherited by the detached supervisor must be closed in its parent");
+  } finally {
+    await manager.cancelCheck("seccomp-fd-lifecycle", started.record.checkId, { workspace, graceMs: 100 });
+  }
 });

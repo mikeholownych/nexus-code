@@ -18,6 +18,8 @@ const COMMON = [
   ["bpf", 321, EPERM], ["perf_event_open", 298, EPERM], ["userfaultfd", 323, EPERM],
   ["open_by_handle_at", 304, EPERM], ["name_to_handle_at", 303, EPERM], ["setns", 308, EPERM], ["unshare", 272, EPERM],
   ["io_uring_setup", 425, EPERM], ["io_uring_enter", 426, EPERM], ["io_uring_register", 427, EPERM],
+  // clone remains allowed so worker runtimes can create threads and ordinary child processes. clone3 is
+  // unconditional ENOSYS because classic seccomp cannot safely inspect its pointed-to flags structure; libc falls back.
   ["pidfd_getfd", 438, EPERM], ["clone3", 435, ENOSYS],
 ] as const;
 const ARM64_OVERRIDES: Record<string, number> = {

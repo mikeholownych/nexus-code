@@ -633,6 +633,12 @@ export class ValidationCommandManager {
       sandboxCleanup?.();
       throw error;
     }
+    // spawn() has synchronously inherited this descriptor into the supervisor. Release the manager's copy now;
+    // bwrap cleanupPath is a separate durable resource and remains recorded in the launch config for the supervisor.
+    if (seccompFd !== undefined) {
+      sandboxCleanup?.();
+      sandboxCleanup = undefined;
+    }
     child.unref();
 
     // Wait briefly for supervisor ready handshake (or immediate exit) to capture ProcessIdentity.
