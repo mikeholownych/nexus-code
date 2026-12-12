@@ -76,15 +76,17 @@ describe("docker sandbox argv is hardened (hardening S5)", { skip: HAVE_DOCKER ?
     }
   });
 
-  test("the network opt-in (flag or NEXUS_SANDBOX_NETWORK) removes --network none; the default and network:false keep it", () => {
+  test("the network opt-in refuses Docker until proxy-only enforcement is available", () => {
     throwaway();
-    assert.equal(flagValue(forceDockerArgv().argv!, "--network"), "none");
-    setSandboxNetworkFlag(true);
-    assert.equal(forceDockerArgv().argv!.includes("--network"), false);
-    assert.equal(flagValue(forceDockerArgv("true", "/work/space", { network: false }).argv!, "--network"), "none");
-    setSandboxNetworkFlag(false);
+    const explicit = forceDockerArgv("true", "/work/space", { network: true });
+    assert.equal(explicit.sandboxed, false);
+    assert.equal(explicit.denial?.category, "network");
+    assert.match(explicit.warning ?? "", /Proxy-only network access/);
     process.env.NEXUS_SANDBOX_NETWORK = "1";
-    assert.equal(forceDockerArgv().argv!.includes("--network"), false);
+    const configured = forceDockerArgv();
+    assert.equal(configured.sandboxed, false);
+    assert.equal(configured.denial?.category, "network");
+    assert.match(configured.warning ?? "", /Proxy-only network access/);
   });
 
   test("operator image must be digest-pinned; an unpinned override fails closed", () => {
