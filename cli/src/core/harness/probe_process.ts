@@ -120,7 +120,7 @@ function signalProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
 export function runProbeProcess(
   executable: ProbeProcessExecutable,
   args: string[],
-  options: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; dockerContainerName?: string; maxCombinedOutputBytes?: number; stdinScript?: string },
+  options: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; dockerContainerName?: string; maxCombinedOutputBytes?: number; stdinScript?: string; seccompFd?: number },
 ): Promise<ProbeProcessResult> {
   if (options.signal?.aborted) {
     return Promise.resolve({ status: null, signal: null, timedOut: false, cancelled: true, stdout: "", stderr: "" });
@@ -140,7 +140,9 @@ export function runProbeProcess(
         cwd: options.cwd,
         detached: process.platform !== "win32",
         env: scrubProbeEnv(options.env, privateTemp),
-        stdio: [options.stdinScript === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+        stdio: options.seccompFd === undefined
+          ? [options.stdinScript === undefined ? "ignore" : "pipe", "pipe", "pipe"]
+          : [options.stdinScript === undefined ? "ignore" : "pipe", "pipe", "pipe", options.seccompFd],
         // The executable is an explicit allowlist and args stay an argv vector. Never ask Node to quote them into a
         // shell command; verifier source is provided separately through stdin after sandbox policy succeeds.
         shell: false,

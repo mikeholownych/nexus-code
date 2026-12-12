@@ -676,7 +676,7 @@ export function sandboxedVerifierCommand(
   directory: string,
   box: VerifySandboxBox,
   options: { environment?: Record<string, string>; containerName?: string; sandboxDependencies?: SandboxCommandDependencies } = {},
-): { command: string; argv: string[]; cleanup?: () => void } | { unavailable: string } {
+): { command: string; argv: string[]; cleanup?: () => void; seccompFd?: number } | { unavailable: string } {
   const environment = options.environment ?? buildVerifierEnvironment();
   if (box.engine === "seatbelt") {
     const wrappedEnvironment = { ...environment };
@@ -715,7 +715,7 @@ export function sandboxedVerifierCommand(
       ],
     }, options.sandboxDependencies);
     if (!wrapped.sandboxed || wrapped.engine !== "bwrap" || !wrapped.argv?.length) return { unavailable: wrapped.warning ?? "the Bubblewrap profile could not be built" };
-    return { command: wrapped.command, argv: wrapped.argv };
+    return { command: wrapped.command, argv: wrapped.argv, cleanup: wrapped.cleanup, seccompFd: wrapped.seccompFd };
   }
   const wrapped = wrapSandboxedCommand(command, directory, { mode: "docker", network: box.network }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "docker" || !wrapped.argv?.length) return { unavailable: wrapped.warning ?? "the Docker sandbox could not be built" };
@@ -1134,7 +1134,7 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
       }
       let ran: ReturnType<typeof runVerifierShell>;
       try {
-        ran = runVerifierShell(wrappedCommand, directory, timeoutMs);
+        ran = runVerifierShell(wrappedCommand, directory, timeoutMs, confined.seccompFd);
       } finally {
         confined.cleanup?.();
       }

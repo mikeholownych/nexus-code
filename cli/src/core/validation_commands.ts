@@ -204,7 +204,7 @@ function writeAtomicJson(targetPath, obj) {
 const child = spawn(cfg.shell, ["-c", cfg.command], {
   cwd: cfg.cwd,
   detached: true,
-  stdio: ["ignore", "pipe", "pipe"],
+  stdio: cfg.seccompFd ? ["ignore", "pipe", "pipe", 3] : ["ignore", "pipe", "pipe"],
   env: process.env,
 });
 
@@ -490,6 +490,7 @@ export class ValidationCommandManager {
     let executionCommand = options.command;
     let sandboxCleanupPath: string | undefined;
     let sandboxCleanup: (() => void) | undefined;
+    let seccompFd: number | undefined;
     let sandboxRefusal: string | undefined = rawSandboxMode && rawSandboxMode !== "off" && !validSandboxModes.includes(rawSandboxMode)
       ? `Unsupported sandbox mode '${rawSandboxMode}'.`
       : undefined;
@@ -505,6 +506,7 @@ export class ValidationCommandManager {
       const wrapped = wrapSandboxedCommand(commandFromCwd, workspace, { mode: sandboxMode, shell });
       sandboxCleanupPath = wrapped.cleanupPath;
       sandboxCleanup = wrapped.cleanup;
+      seccompFd = wrapped.seccompFd;
       if (!wrapped.sandboxed) {
         sandboxRefusal = wrapped.denial?.reason ?? wrapped.warning ?? `Requested ${sandboxMode} sandbox could not be applied.`;
         effectiveSandbox = `${sandboxMode}:denied`;
@@ -614,6 +616,7 @@ export class ValidationCommandManager {
         exitReceiptPath,
         maxLogBytes: MAX_LOG_BYTES,
         ...(sandboxCleanupPath ? { sandboxCleanupPath } : {}),
+        ...(seccompFd === undefined ? {} : { seccompFd: true }),
       }),
     ));
 
@@ -623,7 +626,7 @@ export class ValidationCommandManager {
       child = spawn(process.execPath, ["-e", SUPERVISOR_SCRIPT, cfgPath], {
         cwd,
         detached: true,
-        stdio: "ignore",
+        stdio: seccompFd === undefined ? "ignore" : ["ignore", "ignore", "ignore", seccompFd],
         env: scrubbedEnv,
       });
     } catch (error) {

@@ -732,6 +732,7 @@ function runReadOnlySandbox(
   command: string,
   args: string[],
   workspaceFd: number,
+  seccompFd: number | undefined,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<ExecutionResult> {
@@ -748,7 +749,7 @@ function runReadOnlySandbox(
         // Do not let a read-only command recover the agent's credentials or runtime
         // configuration through /proc/self/environ after a workspace-entry race.
         env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" },
-        stdio: ["ignore", "pipe", "pipe", workspaceFd],
+        stdio: seccompFd === undefined ? ["ignore", "pipe", "pipe", workspaceFd] : ["ignore", "pipe", "pipe", workspaceFd, seccompFd],
       });
     } catch (err: any) {
       resolve({ success: false, output: "", error: `Failed to execute read-only command: ${err?.message ?? String(err)}` });
@@ -1007,7 +1008,7 @@ export class RustCoreBridge {
    *
    * A `files` worker is started with `--files-only` and is never given a network, whatever the operator allowed commands.
    */
-  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void } | { refused: string } {
+  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number } | { refused: string } {
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
     const coreArgs = ["--workspace", this.workspace, ...(role === "files" ? ["--files-only"] : []), ...workerArgs];
@@ -1018,7 +1019,7 @@ export class RustCoreBridge {
         sandboxDependencies: this.sandboxCommandDependencies,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
-        return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine, cleanup: launch.cleanup };
+        return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine, cleanup: launch.cleanup, seccompFd: launch.seccompFd };
       }
       // A files-only worker is a capability boundary, not a best-effort optimization. If its
       // sandbox disappears after the command worker was selected, never fall back to a worker
@@ -1116,7 +1117,7 @@ export class RustCoreBridge {
         // The engine's commands inherit its environment: keep the operator's credentials out of it (command_env.ts).
         env: buildCommandEnvironment(),
         detached: process.platform !== "win32",
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: launch.seccompFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", launch.seccompFd],
       });
       channel.process = child;
       channel.cleanupByProcess.set(child, { cleanupSandbox: launch.cleanup, afterExit: [] });
@@ -1564,7 +1565,7 @@ export class RustCoreBridge {
           cwd: this.workspace,
           env: buildCommandEnvironment(),
           detached: process.platform !== "win32",
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: launch.seccompFd === undefined ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", launch.seccompFd],
         });
       } catch (err: any) {
         this.fallbackWorkers.delete(tracked);
@@ -2145,6 +2146,7 @@ export class RustCoreBridge {
               sandboxed.argv[0],
               sandboxed.argv.slice(1),
               workspaceFd,
+              sandboxed.seccompFd,
               timeoutSecs * 1000,
               this.turnSignal,
             );
