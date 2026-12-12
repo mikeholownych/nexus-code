@@ -1008,7 +1008,7 @@ export class RustCoreBridge {
    *
    * A `files` worker is started with `--files-only` and is never given a network, whatever the operator allowed commands.
    */
-  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number } | { refused: string } {
+  private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number; hostProxyEnvironment?: Record<string, string> } | { refused: string } {
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
     const coreArgs = ["--workspace", this.workspace, ...(role === "files" ? ["--files-only"] : []), ...workerArgs];
@@ -1019,7 +1019,7 @@ export class RustCoreBridge {
         sandboxDependencies: this.sandboxCommandDependencies,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
-        return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine, cleanup: launch.cleanup, seccompFd: launch.seccompFd };
+        return { command: launch.command, args: launch.args, sandboxed: true, engine: launch.engine, cleanup: launch.cleanup, seccompFd: launch.seccompFd, hostProxyEnvironment: launch.hostProxyEnvironment };
       }
       // A files-only worker is a capability boundary, not a best-effort optimization. If its
       // sandbox disappears after the command worker was selected, never fall back to a worker
@@ -1115,7 +1115,7 @@ export class RustCoreBridge {
       const child = spawn(command, spawnArgs, {
         cwd: this.workspace,
         // The engine's commands inherit its environment: keep the operator's credentials out of it (command_env.ts).
-        env: buildCommandEnvironment(),
+        env: { ...buildCommandEnvironment(), ...launch.hostProxyEnvironment },
         detached: process.platform !== "win32",
         stdio: launch.seccompFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", launch.seccompFd],
       });
@@ -1563,7 +1563,7 @@ export class RustCoreBridge {
       try {
         child = spawn(command, spawnArgs, {
           cwd: this.workspace,
-          env: buildCommandEnvironment(),
+          env: { ...buildCommandEnvironment(), ...launch.hostProxyEnvironment },
           detached: process.platform !== "win32",
           stdio: launch.seccompFd === undefined ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", launch.seccompFd],
         });

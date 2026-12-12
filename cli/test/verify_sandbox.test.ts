@@ -35,7 +35,7 @@ const HOSTILE_NAME = "dep dir; $(touch INJECTED) `touch INJECTED` 'q' \"d\"\nlin
 
 // ---- 1. The command line ----
 
-test("bwrap composition: only the run's own tree is writable, the scratch directory is covered, dependency directories are bound read-only, the environment is the verifier's, and the network is off unless asked", () => {
+test("bwrap composition: only the run's own tree is writable, dependencies are read-only, and opted-in traffic uses the bridge", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verify-box-"));
   try {
     const scratch = path.join(root, "scratch");
@@ -78,10 +78,12 @@ test("bwrap composition: only the run's own tree is writable, the scratch direct
     assert.ok(cleared > cover);
     assert.deepEqual(flagged(argv.slice(cleared), "--setenv", 2), [["PATH", "/usr/bin:/bin"], ["HOME", "/home/someone"], ["LANG", "C"], ["TMPDIR", "/tmp"]]);
 
-    // The network: off by default, on only when the box says so.
+    // Proxy opt-in keeps the namespace isolated and routes through the bridge.
     assert.ok(argv.includes("--unshare-net"));
     const open = sandboxedVerifierCommand(command, directory, { ...box, network: true }, { environment, sandboxDependencies });
-    assert.ok("argv" in open && !open.argv.includes("--unshare-net"));
+    assert.ok("argv" in open, JSON.stringify(open));
+    assert.ok(open.argv.includes("--unshare-net"));
+    assert.match(open.argv.join(" "), /sandbox_network_bridge/);
 
     // The shell line is those arguments, each quoted. Parse it without running the sandboxed verifier command.
     const ran = spawnSync("bash", ["-n", "-c", built.command], { cwd: root, encoding: "utf8" });
@@ -199,7 +201,7 @@ test("docker composition: the wrapper's hardened profile with only the run's own
     assert.doesNotMatch(env.PATH, /host/);
 
     const open = sandboxedVerifierCommand("make test", directory, { ...box, network: true }, { environment, sandboxDependencies });
-    assert.ok("argv" in open && !open.argv.includes("--network"));
+    assert.ok("unavailable" in open && /Proxy-only network access/.test(open.unavailable), JSON.stringify(open));
 
     assert.equal(argv[0], path.join(engines.dir, "docker"), "the injected trusted resolver is used only for this test");
     assert.match(built.command, /make test/);

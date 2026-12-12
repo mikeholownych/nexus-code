@@ -8,6 +8,7 @@ import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFla
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
 import { createSeccompFilterFd, type SeccompArchitecture } from "./seccomp.js";
+import { fileURLToPath } from "node:url";
 
 export type SandboxMode = "auto" | "bwrap" | "docker" | "seatbelt" | "none";
 
@@ -152,6 +153,8 @@ export interface SandboxedCommandResult {
   cleanupPath?: string;
   /** Open filter descriptor to map to the descriptor named by Bubblewrap's --seccomp argument. */
   seccompFd?: number;
+  /** Operator proxy settings needed only by the host-side bridge; never inherited by sandboxed commands. */
+  hostProxyEnvironment?: Record<string, string>;
 }
 
 /**
@@ -947,6 +950,7 @@ export interface SandboxedWorkerLaunch {
   /** Host-side cleanup for resources owned by this worker launch. */
   cleanup?: () => void;
   seccompFd?: number;
+  hostProxyEnvironment?: Record<string, string>;
 }
 
 export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network"> {
@@ -1025,7 +1029,7 @@ function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], work
     const warning = wrapped.warning ?? "The Bubblewrap profile could not be built for the worker.";
     return { sandboxed: false, engine: wrapped.engine, warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
   }
-  return { command: wrapped.argv[0], args: wrapped.argv.slice(1), sandboxed: true, engine: "bwrap", cleanup: wrapped.cleanup, seccompFd: wrapped.seccompFd };
+  return { command: wrapped.argv[0], args: wrapped.argv.slice(1), sandboxed: true, engine: "bwrap", cleanup: wrapped.cleanup, seccompFd: wrapped.seccompFd, hostProxyEnvironment: wrapped.hostProxyEnvironment };
 }
 
 /** Where the worker and the libraries it was linked against are mounted in the container; nothing in the image is replaced. */
@@ -1268,6 +1272,7 @@ export function wrapSandboxedCommand(
   const seatbeltAvailable = dependencies.seatbeltAvailable ?? isSeatbeltAvailable;
   const mode = options.mode || (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto");
   const usesSeatbelt = mode === "seatbelt" || (mode === "auto" && process.platform === "darwin");
+  const networkRequested = options.network !== false && (options.network === true || sandboxNetworkEnabled());
   const absWorkspace = usesSeatbelt ? resolveSeatbeltWorkspace(workspace) : path.resolve(workspace);
   const shell = options.shell || "bash";
 
@@ -1281,6 +1286,10 @@ export function wrapSandboxedCommand(
   const state = stateRootPlan(absWorkspace);
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
   if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && seatbeltAvailable())) {
+    if (networkRequested) {
+      const reason = "Proxy-only network access is currently available only with Bubblewrap; Seatbelt network opt-in is refused.";
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "network", reason } };
+    }
     if (!seatbeltAvailable()) {
       const reason = "macOS Seatbelt requires /usr/bin/sandbox-exec; no command was run. Install or restore the platform sandbox, or explicitly pass --sandbox none to run unconfined.";
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
@@ -1326,6 +1335,19 @@ export function wrapSandboxedCommand(
     const seccompFd = options.readOnlyHost ? 4 : 3;
     const bwrapArgs: string[] = [bwrapExecutable];
     const networkAllowed = !options.readOnlyHost && options.network !== false && (options.network === true || sandboxNetworkEnabled());
+    let networkProxyDirectory: string | undefined;
+    let networkProxySocket: string | undefined;
+    if (networkAllowed) {
+      try {
+        networkProxyDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-proxy-"));
+        fs.chmodSync(networkProxyDirectory, 0o700);
+        networkProxySocket = path.join(networkProxyDirectory, "proxy.sock");
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const reason = `Bubblewrap proxy socket setup failed; no command was run: ${detail}`;
+        return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "network", reason } };
+      }
+    }
 
     if (options.readOnlyHost) {
       if (!Number.isInteger(options.workspaceFd) || options.workspaceFd! < 3) {
@@ -1452,6 +1474,10 @@ export function wrapSandboxedCommand(
       }
     }
 
+    if (networkAllowed && networkProxyDirectory) {
+      bwrapArgs.push("--dir", "/tmp/nexus-network-proxy", "--ro-bind", networkProxyDirectory, "/tmp/nexus-network-proxy");
+    }
+
     // --die-with-parent: every descendant dies with the runner. --unshare-pid plus the fresh /proc mounted above
     // keep host processes, and their /proc/<pid>/environ, out of sight.
     // Deliberately NOT --new-session: it makes bwrap its own session leader (pgid = sid = pid), so the runner's
@@ -1461,14 +1487,16 @@ export function wrapSandboxedCommand(
     // /dev/tty works as before.
     bwrapArgs.push("--chdir", absWorkspace, "--unshare-pid", "--die-with-parent");
 
-    // No network unless the operator opted in explicitly (read-only mode always passes network: false).
-    if (!networkAllowed) {
-      bwrapArgs.push("--unshare-net");
-    }
-
     if (!options.readOnlyHost && options.customBwrapArgs && options.customBwrapArgs.length > 0) {
+      if (networkAllowed && options.customBwrapArgs.includes("--share-net")) {
+        if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+        const reason = "Custom Bubblewrap network namespace arguments are incompatible with proxy-only network access.";
+        return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "denied", category: "network", reason } };
+      }
       bwrapArgs.push(...options.customBwrapArgs);
     }
+    // Network opt-in remains isolated; only the mounted socket connects to the host proxy.
+    bwrapArgs.push("--unshare-net");
 
     let seccomp: ReturnType<typeof createSeccompFilterFd>;
     try {
@@ -1476,25 +1504,55 @@ export function wrapSandboxedCommand(
     } catch (error) {
       const detail = String(error instanceof Error ? error.message : error).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 240);
       const reason = `Bubblewrap seccomp filter setup failed; no command was run: ${detail}`;
+      if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
     }
     bwrapArgs.push("--seccomp", String(seccompFd));
 
-    // Format final execution - for argv array, raw strings are used without extra quotes
-    bwrapArgs.push(shell, "-c", cmd);
+    const bridgeModulePath = fileURLToPath(new URL("./sandbox_network_bridge.js", import.meta.url));
+    const bridgePath = fs.existsSync(bridgeModulePath)
+      ? bridgeModulePath
+      : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/sandbox_network_bridge.js");
+    const configuredNetworkHosts = (operatorSetting("NEXUS_SANDBOX_NETWORK_ALLOWLIST") ?? "")
+      .split(",").map((host) => host.trim()).filter(Boolean);
+    if (networkAllowed && networkProxySocket) {
+      bwrapArgs.push(process.execPath, bridgePath, "--inside", "/tmp/nexus-network-proxy/proxy.sock", shell, "--", "-c", cmd);
+    } else {
+      bwrapArgs.push(shell, "-c", cmd);
+    }
+    const launchArgs = networkAllowed && networkProxySocket
+      ? [process.execPath, bridgePath, "--host", networkProxySocket, JSON.stringify(configuredNetworkHosts), bwrapExecutable, "--", ...bwrapArgs.slice(1)]
+      : bwrapArgs;
+    const cleanup = () => {
+      try { seccomp.close(); } finally {
+        if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+      }
+    };
+    const hostProxyEnvironment: Record<string, string> = {};
+    if (networkAllowed) {
+      for (const name of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]) {
+        const value = operatorSetting(name);
+        if (value) hostProxyEnvironment[name] = value;
+      }
+    }
 
     return {
-      command: bwrapArgs.map(quoteForShell).join(" "),
-      argv: [...bwrapArgs],
+      command: launchArgs.map(quoteForShell).join(" "),
+      argv: [...launchArgs],
       sandboxed: true,
       engine: "bwrap",
       seccompFd: seccomp.fd,
-      cleanup: seccomp.close,
+      cleanup,
+      ...(Object.keys(hostProxyEnvironment).length ? { hostProxyEnvironment } : {}),
     };
   }
 
   // 2. Try Docker container isolation
   if (mode === "docker" || (mode === "auto" && sandboxModesForAuto().includes("docker") && dockerSandboxAvailable())) {
+    if (networkRequested) {
+      const reason = "Proxy-only network access is currently available only with Bubblewrap; Docker network opt-in is refused.";
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "network", reason } };
+    }
     if (options.readOnlyHost) {
       return {
         command: cmd,

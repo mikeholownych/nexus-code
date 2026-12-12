@@ -1092,6 +1092,57 @@ test("an unavailable requested Docker engine refuses and supplies no launch argu
 });
 
 describe("named profile network enforcement", () => {
+  test("engines without the proxy bridge refuse network opt-in", () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-engine-network-"));
+    try {
+      for (const [mode, dependencies] of [
+        ["docker", { dockerAvailable: () => true, resolveTrustedSystemTool: () => "/usr/bin/docker" }],
+        ["seatbelt", { seatbeltAvailable: () => true, createSeatbeltTempDirectory: () => fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-network-")) }],
+      ] as const) {
+        const result = wrapSandboxedCommand("true", workspace, { mode, network: true }, dependencies);
+        assert.equal(result.sandboxed, false, `${mode} cannot provide direct network access`);
+        assert.equal(result.denial?.category, "network");
+        assert.match(result.warning ?? "", /Proxy-only network access/);
+      }
+    } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+  });
+
+  test("operator proxy allowlist is carried only to the host-side proxy launcher", (t) => {
+    const previous = process.env.NEXUS_SANDBOX_NETWORK_ALLOWLIST;
+    process.env.NEXUS_SANDBOX_NETWORK_ALLOWLIST = "mirror.example,*.packages.example";
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-network-allowlist-"));
+    const launch = wrapSandboxedCommand("true", workspace, { mode: "bwrap", network: true }, {
+      // This test only inspects the constructed command. Keep it independent of
+      // whether the host has Bubblewrap or Linux's /proc/self/fd available.
+      resolveTrustedSystemTool: (name) => name === "bwrap" ? "/usr/bin/bwrap" : undefined,
+      createSeccompFilter: () => ({ fd: 3, size: 1, close: () => undefined }),
+    });
+    t.after(() => {
+      launch.cleanup?.();
+      fs.rmSync(workspace, { recursive: true, force: true });
+      if (previous === undefined) delete process.env.NEXUS_SANDBOX_NETWORK_ALLOWLIST;
+      else process.env.NEXUS_SANDBOX_NETWORK_ALLOWLIST = previous;
+    });
+    assert.equal(launch.sandboxed, true, launch.warning);
+    assert.deepEqual(JSON.parse(launch.argv![4]!), ["mirror.example", "*.packages.example"]);
+  });
+
+  test("network opt-in keeps the Bubblewrap network namespace isolated and runs the proxy bridge", { skip: !isBwrapAvailable() }, (t) => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-network-bridge-"));
+    let wrapped: ReturnType<typeof wrapSandboxedCommand> | undefined;
+    t.after(() => {
+      wrapped?.cleanup?.();
+      fs.rmSync(workspace, { recursive: true, force: true });
+    });
+
+    wrapped = wrapSandboxedCommand("true", workspace, { mode: "bwrap", network: true });
+    assert.equal(wrapped.sandboxed, true, wrapped.warning);
+    assert.ok(wrapped.argv?.includes("--unshare-net"), "network opt-in must not restore a direct route");
+    assert.ok(wrapped.argv?.includes("--ro-bind"), "the isolated proxy bridge must receive only the read-only Unix socket mount");
+    assert.equal(fs.statSync(path.dirname(wrapped.argv![3]!)).mode & 0o777, 0o700, "host socket directory must be owner-only");
+    assert.match(wrapped.argv?.join(" ") ?? "", /sandbox_network_bridge/);
+  });
+
   test("buildConfig applies profiles to runtime network access and managed policy", () => {
     const previous = process.env.NEXUS_SANDBOX_NETWORK;
     process.env.NEXUS_SANDBOX_NETWORK = "1";

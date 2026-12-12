@@ -1,8 +1,11 @@
 import { domainToASCII } from "node:url";
 import net, { type Socket } from "node:net";
+import fs from "node:fs";
+import tls from "node:tls";
 
 const MAX_CONNECT_HEADER = 16 * 1024;
 const MAX_CLIENT_HELLO = 64 * 1024;
+const MAX_HTTP_PENDING = 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 5_000;
 
 export interface ConnectTarget { host: string; port: 443 }
@@ -17,10 +20,15 @@ export interface SandboxEgressProxyOptions {
   host?: string;
   port?: number;
   timeoutMs?: number;
+  /** Fallback proxy used for either protocol when protocol-specific settings are absent. */
+  upstreamProxy?: string;
+  upstreamHttpProxy?: string;
+  upstreamHttpsProxy?: string;
 }
 
 export interface SandboxEgressProxy {
   listen(): Promise<ProxyAddress>;
+  listenUnix(socketPath: string): Promise<void>;
   address(): ProxyAddress | undefined;
   close(): Promise<void>;
 }
@@ -58,6 +66,42 @@ export function parseConnectRequest(input: Buffer): ConnectTarget {
   const hostHeader = headers.get("host")?.[0];
   if (!hostHeader || hostHeader !== `${authority[1]}:${port}`) throw new Error("CONNECT Host must exactly match authority");
   return { host, port: 443 };
+}
+
+function parseAbsoluteHttpRequest(input: Buffer): { host: string; port: 80; header: Buffer; body: Buffer } {
+  if (input.length > MAX_CONNECT_HEADER + MAX_HTTP_PENDING) throw new Error("HTTP proxy request too large");
+  const marker = input.indexOf("\r\n\r\n");
+  if (marker < 0 || marker > MAX_CONNECT_HEADER) throw new Error("incomplete or oversized HTTP proxy headers");
+  const text = input.subarray(0, marker).toString("latin1");
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error("invalid HTTP proxy header bytes");
+  const lines = text.split("\r\n");
+  const request = /^([A-Z]+) (http:\/\/[^ ]+) HTTP\/1\.[01]$/.exec(lines.shift() ?? "");
+  if (!request) throw new Error("only absolute-form HTTP requests are accepted");
+  let url: URL;
+  try { url = new URL(request[2]!); } catch { throw new Error("invalid HTTP proxy URL"); }
+  if (url.protocol !== "http:" || url.username || url.password || url.hash || (url.port && url.port !== "80")) throw new Error("unsupported HTTP proxy target");
+  const host = normalizeDomain(url.hostname);
+  const headers = new Map<string, string[]>();
+  for (const line of lines) {
+    if (!line || /^[ \t]/.test(line)) throw new Error("ambiguous HTTP proxy header");
+    const colon = line.indexOf(":");
+    if (colon < 1 || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(line.slice(0, colon))) throw new Error("malformed HTTP proxy header");
+    const name = line.slice(0, colon).toLowerCase();
+    headers.set(name, [...(headers.get(name) ?? []), line.slice(colon + 1).trim()]);
+  }
+  if ([...headers.values()].some((values) => values.length !== 1) || headers.has("transfer-encoding") || headers.has("expect")) throw new Error("ambiguous HTTP proxy headers");
+  const hostHeader = headers.get("host")?.[0];
+  if (!hostHeader || hostHeader.toLowerCase() !== host.toLowerCase()) throw new Error("HTTP Host must match target");
+  const connectionTokens = (headers.get("connection")?.[0] ?? "").split(",").map((token) => token.trim().toLowerCase()).filter(Boolean);
+  if (connectionTokens.some((token) => !/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(token))) throw new Error("invalid Connection header token");
+  const hopByHop = new Set(["connection", "proxy-connection", "proxy-authorization", "keep-alive", "upgrade", "te", "trailer", ...connectionTokens]);
+  const output = [`${request[1]} ${url.pathname || "/"}${url.search} HTTP/1.1`];
+  for (const [name, values] of headers) {
+    if (hopByHop.has(name) || name === "host") continue;
+    output.push(`${name}: ${values[0]}`);
+  }
+  output.push(`Host: ${host}`, "Connection: close", "", "");
+  return { host, port: 80, header: Buffer.from(output.join("\r\n"), "latin1"), body: input.subarray(marker + 4) };
 }
 
 function readU16(b: Buffer, o: number, end: number): number {
@@ -236,16 +280,57 @@ async function connectWithTimeout(connect: SandboxEgressProxyOptions["connect"],
   }
 }
 
+async function connectPinnedThroughProxy(options: SandboxEgressProxyOptions, address: string, port: number, family: 4 | 6, timeoutMs: number): Promise<Socket> {
+  const upstreamProxy = (port === 80 ? options.upstreamHttpProxy : options.upstreamHttpsProxy) ?? options.upstreamProxy;
+  if (!upstreamProxy) return connectWithTimeout(options.connect, address, port, family, timeoutMs);
+  let proxy: URL;
+  try { proxy = new URL(upstreamProxy); } catch { throw new Error("invalid upstream proxy URL"); }
+  if (!["http:", "https:"].includes(proxy.protocol) || !proxy.hostname) throw new Error("unsupported upstream proxy URL");
+  const proxyPort = Number(proxy.port || (proxy.protocol === "https:" ? 443 : 80));
+  if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) throw new Error("invalid upstream proxy port");
+  let socket = await connectWithTimeout(options.connect, proxy.hostname, proxyPort, net.isIP(proxy.hostname) === 6 ? 6 : 4, timeoutMs);
+  try {
+    if (proxy.protocol === "https:") {
+      const secure = tls.connect({ socket, servername: net.isIP(proxy.hostname) ? undefined : proxy.hostname });
+      await new Promise<void>((resolve, reject) => { secure.once("secureConnect", resolve); secure.once("error", reject); });
+      socket = secure;
+    }
+    await new Promise<void>((resolve, reject) => {
+      let response = Buffer.alloc(0);
+      const timer = setTimeout(() => reject(new Error("upstream proxy timed out")), timeoutMs);
+      timer.unref();
+      const fail = (error: Error) => { clearTimeout(timer); socket.removeListener("data", onData); reject(error); };
+      const onData = (chunk: Buffer) => {
+        response = Buffer.concat([response, chunk]);
+        if (response.length > MAX_CONNECT_HEADER) return fail(new Error("upstream proxy response too large"));
+        const end = response.indexOf("\r\n\r\n");
+        if (end < 0) return;
+        clearTimeout(timer);
+        socket.removeListener("data", onData);
+        if (!/^HTTP\/1\.[01] 200(?: |\r)/.test(response.subarray(0, end).toString("latin1")) || end + 4 !== response.length) return reject(new Error("upstream proxy refused CONNECT"));
+        resolve();
+      };
+      socket.once("error", fail);
+      socket.on("data", onData);
+      const headers = [`CONNECT ${address}:${port} HTTP/1.1`, `Host: ${address}:${port}`, "Proxy-Connection: keep-alive"];
+      if (proxy.username || proxy.password) headers.push(`Proxy-Authorization: Basic ${Buffer.from(`${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`).toString("base64")}`);
+      socket.write(`${headers.join("\r\n")}\r\n\r\n`);
+    });
+    return socket;
+  } catch (error) { socket.destroy(); throw error; }
+}
+
 export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): SandboxEgressProxy {
   if (typeof options.allowHost !== "function" || typeof options.resolve !== "function") throw new Error("host policy and resolver are required");
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const clients = new Set<Socket>();
-  const server = net.createServer((client) => {
+  const server = net.createServer({ allowHalfOpen: true }, (client) => {
     clients.add(client);
     client.once("close", () => clients.delete(client));
-    let stage: "headers" | "resolving" | "hello" | "connecting" | "tunnel" = "headers";
+    let stage: "headers" | "resolving" | "http-resolving" | "hello" | "connecting" | "tunnel" = "headers";
     let buffer = Buffer.alloc(0);
     let upstream: Socket | undefined;
+    let httpTunnel = false;
     const timer = setTimeout(() => client.destroy(), timeoutMs);
     timer.unref();
     const fail = (code = 400) => {
@@ -259,23 +344,62 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
     client.on("error", () => upstream?.destroy());
     client.on("data", async (rawChunk) => {
       const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk) : rawChunk;
-      if (stage === "tunnel") return;
+      if (stage === "tunnel") {
+        if (httpTunnel) upstream?.write(chunk);
+        return;
+      }
       if (stage === "connecting") {
         if (buffer.length + chunk.length > MAX_CLIENT_HELLO) return fail();
+        buffer = Buffer.concat([buffer, chunk]);
+        return;
+      }
+      if (stage === "http-resolving") {
+        if (buffer.length + chunk.length > MAX_HTTP_PENDING) return fail();
         buffer = Buffer.concat([buffer, chunk]);
         return;
       }
       if (stage === "resolving") return fail();
       buffer = Buffer.concat([buffer, chunk]);
       if (stage === "headers") {
-        if (buffer.length > MAX_CONNECT_HEADER) return fail();
         const marker = buffer.indexOf("\r\n\r\n");
-        if (marker < 0) return;
+        if (marker < 0) { if (buffer.length > MAX_CONNECT_HEADER) return fail(); return; }
+        if (marker > MAX_CONNECT_HEADER) return fail();
         const request = buffer.subarray(0, marker + 4);
         const tail = buffer.subarray(marker + 4);
-        if (tail.length) return fail();
+        const firstLine = request.subarray(0, request.indexOf("\r\n")).toString("latin1");
         let target: ConnectTarget;
-        try { target = parseConnectRequest(request); } catch { return fail(); }
+        if (firstLine.startsWith("CONNECT ")) {
+          if (tail.length) return fail();
+          try { target = parseConnectRequest(request); } catch { return fail(); }
+        } else {
+          let http: ReturnType<typeof parseAbsoluteHttpRequest>;
+          try { http = parseAbsoluteHttpRequest(request); } catch { return fail(); }
+          stage = "http-resolving";
+          buffer = tail;
+          void (async () => {
+            try {
+              if (!await options.allowHost(http.host)) return fail(403);
+              const addresses = await options.resolve(http.host);
+              if (client.destroyed) return;
+              if (!addresses.length || addresses.some((address) => !isSafePublicAddress(address))) return fail(502);
+              const pinned = addresses[0]!;
+              if (net.isIP(pinned) !== 4 && net.isIP(pinned) !== 6) return fail(502);
+              upstream = await connectPinnedThroughProxy(options, pinned, http.port, net.isIP(pinned) as 4 | 6, timeoutMs);
+              if (client.destroyed) { upstream.destroy(); return; }
+              stage = "tunnel";
+              httpTunnel = true;
+              clearTimeout(timer);
+              upstream.on("error", () => client.destroy());
+              upstream.on("data", (response) => { if (!client.destroyed) client.write(response); });
+              upstream.once("end", () => { if (!client.destroyed) client.end(); });
+              upstream.write(http.header);
+              if (buffer.length) upstream.write(buffer);
+              if (client.readableEnded) upstream.end();
+              else client.once("end", () => upstream?.end());
+            } catch { fail(502); }
+          })();
+          return;
+        }
         stage = "resolving";
         try {
           if (!await options.allowHost(target.host)) return fail(403);
@@ -310,7 +434,7 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
         const pinned = (client as Socket & { __nexusPinned?: { address: string; family: 4 | 6; target: ConnectTarget } }).__nexusPinned;
         if (!pinned || sni !== pinned.target.host) return fail(403);
         stage = "connecting";
-        try { upstream = await connectWithTimeout(options.connect, pinned.address, pinned.target.port, pinned.family, timeoutMs); }
+        try { upstream = await connectPinnedThroughProxy(options, pinned.address, pinned.target.port, pinned.family, timeoutMs); }
         catch { return fail(502); }
         if (client.destroyed) { upstream.destroy(); return; }
         stage = "tunnel";
@@ -323,6 +447,14 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
     });
   });
   return {
+    listenUnix: (socketPath: string) => new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, () => {
+        server.removeListener("error", reject);
+        try { fs.chmodSync(socketPath, 0o600); resolve(); }
+        catch (error) { server.close(() => undefined); reject(error); }
+      });
+    }),
     listen: () => new Promise((resolve, reject) => {
       server.once("error", reject);
       server.listen(options.port ?? 0, options.host ?? "127.0.0.1", () => {

@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import fs from "node:fs";
 import net from "node:net";
+import path from "node:path";
+import os from "node:os";
 import test from "node:test";
 import { parseConnectRequest, parseClientHelloSni, startSandboxEgressProxy } from "../src/sandbox_network_proxy.js";
 import { isSandboxNetworkHostAllowed, parseSandboxNetworkAllowlist } from "../src/sandbox_network_allowlist.js";
@@ -99,6 +102,130 @@ test("HTTPS redirect follow-up CONNECT remains subject to exact and wildcard all
 test("proxy fails closed without host policy or resolver", async () => {
   assert.throws(() => startSandboxEgressProxy({ resolve: async () => ["93.184.216.34"] }));
   assert.throws(() => startSandboxEgressProxy({ allowHost: () => true }));
+});
+
+test("proxy accepts CONNECT traffic over a Unix socket for the isolated network bridge", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-proxy-uds-"));
+  const socketPath = path.join(root, "proxy.sock");
+  const proxy = startSandboxEgressProxy({
+    allowHost: (host) => host === "allowed.example",
+    resolve: async () => ["93.184.216.34"],
+    connect: async () => { throw new Error("TLS bytes must be validated before upstream dial"); },
+  });
+  t.after(async () => {
+    await proxy.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  await proxy.listenUnix(socketPath);
+  assert.equal(fs.statSync(socketPath).mode & 0o777, 0o600, "proxy socket must be owner-only");
+  const client = net.createConnection({ path: socketPath });
+  await once(client, "connect");
+  client.write("CONNECT denied.example:443 HTTP/1.1\r\nHost: denied.example:443\r\n\r\n");
+  const [response] = await once(client, "data");
+  assert.match(String(response), /^HTTP\/1\.1 403/);
+  client.destroy();
+});
+
+test("Unix listener does not unlink a pre-existing path", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-proxy-uds-existing-"));
+  const socketPath = path.join(root, "proxy.sock");
+  fs.writeFileSync(socketPath, "preserve");
+  const proxy = startSandboxEgressProxy({ allowHost: () => false, resolve: async () => [] });
+  t.after(async () => { await proxy.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  await assert.rejects(proxy.listenUnix(socketPath));
+  assert.equal(fs.readFileSync(socketPath, "utf8"), "preserve");
+});
+
+test("proxy forwards allowlisted absolute-form HTTP through a pinned address", async (t) => {
+  let request = "";
+  const upstream = net.createServer((socket) => {
+    socket.on("data", (chunk) => {
+      request += chunk.toString("latin1");
+      if (request.includes("\r\n\r\n")) socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const port = (upstream.address() as net.AddressInfo).port;
+  const proxy = startSandboxEgressProxy({
+    allowHost: (host) => host === "allowed.example",
+    resolve: async () => ["93.184.216.34"],
+    connect: async () => {
+      const socket = net.connect(port, "127.0.0.1");
+      await once(socket, "connect");
+      return socket;
+    },
+  });
+  t.after(async () => {
+    await proxy.close();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  });
+  await proxy.listen();
+  const client = net.createConnection(proxy.address()!.port, proxy.address()!.host);
+  await once(client, "connect");
+  const response = once(client, "data");
+  client.end("GET http://allowed.example/pkg HTTP/1.1\r\nHost: allowed.example\r\nConnection: close, X-Hop\r\nX-Hop: remove-me\r\n\r\n");
+  const [chunk] = await Promise.race([response, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error(`HTTP response timed out; upstreamRequest=${request}`)), 3000))]);
+  assert.match(String(chunk), /^HTTP\/1\.1 200/);
+  assert.match(request, /^GET \/pkg HTTP\/1\.1\r\n/m);
+  assert.match(request, /Host: allowed\.example\r\n/i);
+  assert.doesNotMatch(request, /X-Hop/i, "hop-by-hop headers named by Connection must not reach the origin");
+});
+
+test("proxy rejects non-allowlisted absolute-form HTTP before DNS resolution", async (t) => {
+  let resolutions = 0;
+  const proxy = startSandboxEgressProxy({ allowHost: () => false, resolve: async () => { resolutions++; return ["93.184.216.34"]; } });
+  t.after(() => proxy.close());
+  await proxy.listen();
+  const client = net.createConnection(proxy.address()!.port, proxy.address()!.host);
+  await once(client, "connect");
+  const response = once(client, "data");
+  client.end("GET http://blocked.example/path HTTP/1.1\r\nHost: blocked.example\r\n\r\n");
+  const [chunk] = await response;
+  assert.match(String(chunk), /^HTTP\/1\.1 403 Forbidden/);
+  assert.equal(resolutions, 0);
+});
+
+test("proxy chains allowlisted HTTP through the configured corporate proxy after DNS pinning", async (t) => {
+  let corporateRequest = "";
+  let phase: "connect" | "request" = "connect";
+  const corporate = net.createServer((socket) => socket.on("data", (chunk) => {
+    const text = chunk.toString("latin1");
+    if (phase === "connect") {
+      corporateRequest += text;
+      if (!corporateRequest.includes("\r\n\r\n")) return;
+      phase = "request";
+      socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+    } else if (text.includes("\r\n\r\n")) {
+      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    }
+  }));
+  corporate.listen(0, "127.0.0.1");
+  await once(corporate, "listening");
+  const corporatePort = (corporate.address() as net.AddressInfo).port;
+  const proxy = startSandboxEgressProxy({
+    allowHost: () => true,
+    resolve: async () => ["93.184.216.34"],
+    upstreamHttpProxy: `http://127.0.0.1:${corporatePort}`,
+    connect: async (address, port) => {
+      const socket = net.connect(port, address);
+      await once(socket, "connect");
+      return socket;
+    },
+  });
+  t.after(async () => {
+    await proxy.close();
+    await new Promise<void>((resolve) => corporate.close(() => resolve()));
+  });
+  await proxy.listen();
+  const client = net.createConnection(proxy.address()!.port, proxy.address()!.host);
+  await once(client, "connect");
+  const response = once(client, "data");
+  client.end("GET http://allowed.example/pkg HTTP/1.1\r\nHost: allowed.example\r\n\r\n");
+  const [chunk] = await Promise.race([response, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("corporate HTTP response timed out")), 3000))]);
+  assert.match(String(chunk), /^HTTP\/1\.1 200 OK/);
+  assert.match(corporateRequest, /^CONNECT 93\.184\.216\.34:80 HTTP\/1\.1\r\n/m);
 });
 
 test("proxy validates CONNECT policy and pins only safe DNS answers before SNI", async (t) => {
@@ -284,5 +411,51 @@ test("proxy accepts an IPv6 global-unicast DNS answer", async (t) => {
   client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
   const response = await once(client, "data");
   assert.match(String(response[0]), /^HTTP\/1\.1 200/);
+  client.destroy();
+});
+
+test("proxy chains allowlisted CONNECT tunnels through the configured corporate proxy", async (t) => {
+  let corporateRequest = "";
+  let tunnel = false;
+  const corporate = net.createServer((socket) => {
+    let header = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      if (tunnel) return socket.write(chunk);
+      header = Buffer.concat([header, chunk]);
+      const marker = header.indexOf("\r\n\r\n");
+      if (marker < 0) return;
+      corporateRequest = header.subarray(0, marker + 4).toString("latin1");
+      tunnel = true;
+      socket.write("HTTP/1.1 200 Connection established\r\n\r\n");
+      const tail = header.subarray(marker + 4);
+      if (tail.length) socket.write(tail);
+    });
+  });
+  corporate.listen(0, "127.0.0.1");
+  await once(corporate, "listening");
+  const corporatePort = (corporate.address() as net.AddressInfo).port;
+  const proxy = startSandboxEgressProxy({
+    allowHost: (host) => host === "allowed.example",
+    resolve: async () => ["93.184.216.34"],
+    upstreamProxy: `http://user:secret@127.0.0.1:${corporatePort}`,
+  });
+  t.after(async () => {
+    await proxy.close();
+    await new Promise<void>((resolve) => corporate.close(() => resolve()));
+  });
+  await proxy.listen();
+
+  const client = net.createConnection(proxy.address()!.port, proxy.address()!.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  const [connected] = await once(client, "data");
+  assert.match(String(connected), /^HTTP\/1\.1 200/);
+  const hello = clientHello("allowed.example");
+  const echoed = once(client, "data");
+  client.write(hello);
+  const [echo] = await echoed;
+  assert.deepEqual(echo, hello);
+  assert.match(corporateRequest, /^CONNECT 93\.184\.216\.34:443 HTTP\/1\.1\r\n/m);
+  assert.match(corporateRequest, /Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=/i);
   client.destroy();
 });

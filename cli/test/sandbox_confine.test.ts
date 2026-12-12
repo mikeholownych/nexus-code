@@ -87,7 +87,7 @@ describe("write-mode --sandbox confines the host (hardening S2)", { skip: SKIP }
     assert.ok(effective.refused.some((r) => /\.aws$/.test(r.path)));
   });
 
-  test("the network is off by default and on only with the explicit opt-in", async (t) => {
+  test("direct network stays off with or without the proxy opt-in", async () => {
     const { workspace } = throwawayHome();
     const probe = `python3 - <<'PY'
 import socket,sys
@@ -100,13 +100,16 @@ PY`;
     const off = sandboxRun(probe, workspace);
     assert.match(off.stdout, /NOCONN/);
     assert.ok(off.argv.includes("--unshare-net"));
-    // The opt-in, through the operator setting and through the flag.
+    // Proxy opt-in does not restore direct routes; requests must use the bridge.
     process.env.NEXUS_SANDBOX_NETWORK = "1";
-    assert.ok(!sandboxRun("true", workspace).argv.includes("--unshare-net"));
+    const operatorOptIn = sandboxRun(probe, workspace);
+    assert.match(operatorOptIn.stdout, /NOCONN/);
+    assert.ok(operatorOptIn.argv.includes("--unshare-net"));
     delete process.env.NEXUS_SANDBOX_NETWORK;
-    assert.ok(sandboxRun("true", workspace).argv.includes("--unshare-net"));
     setSandboxNetworkFlag(true);
-    assert.ok(!sandboxRun("true", workspace).argv.includes("--unshare-net"));
+    const flagOptIn = sandboxRun(probe, workspace);
+    assert.match(flagOptIn.stdout, /NOCONN/);
+    assert.ok(flagOptIn.argv.includes("--unshare-net"));
     setSandboxNetworkFlag(false);
     // Read-only confinement never gets the network, opt-in or not.
     process.env.NEXUS_SANDBOX_NETWORK = "1";
@@ -114,8 +117,7 @@ PY`;
     assert.ok(ro.argv?.includes("--unshare-net"));
     // Reachability with the opt-in depends on the host having a route.
     const on = sandboxRun(probe, workspace);
-    if (!/CONNECTED/.test(on.stdout)) t.diagnostic("host has no route to 1.1.1.1:53; the opt-in reachability assertion was skipped");
-    else assert.match(on.stdout, /CONNECTED/);
+    assert.match(on.stdout, /NOCONN/);
   });
 
   test("the approval prompt says what the network will do", () => {
