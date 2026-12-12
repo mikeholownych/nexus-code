@@ -30,6 +30,10 @@ For Bubblewrap's proxy-only network profile, `NEXUS_SANDBOX_NETWORK_ALLOWLIST` a
 
 ## Qualification and release gates
 
-The SDK gates E-1 through E-11 remain exactly as specified in `SDK.md`; this addendum supplements them with S-1 through S-4, F-1, Q-1, CI-1, SEC-1 and GOV-1. A v1.4.0 candidate is not complete until the package status and evidence above are reconciled on the exact release head, the S-2 bypass/ecosystem/platform matrix passes, and unresolved gates are explicitly recorded as BLOCKED. No package publication, tag, or release is authorized by this addendum.
+### Owner disposition for E-10 (RC2)
 
-The sandbox and allowlist tests must include hostile cases: missing/malformed settings, engine and proxy startup failures, raw/direct connections, DNS tunnelling, private-address rebinding, CONNECT/SNI mismatch, redirects, wildcard boundaries, failed registry authentication, and worker/restart/cancellation cleanup. Record exact commands, platform, version, outcome, and any skipped case.
+The owner accepted Linux Bubblewrap proxy-only enforcement (#1306, #1309) and the seccomp deny-list (#1307) for v1.4.0 on the strength of the [focused qualification](../evidence/v1.4.0/S2_PROXY_QUALIFICATION.md) and release checks. E-10 is closed by scope decision. The external lockfile matrix for npm, pnpm, yarn, pip, uv, poetry, Cargo and Go, T4 fault injection and the multi-distro OS matrix move to v1.4.1. The S-2 qualification row above remains the follow-up test plan.
+
+G-7 remains **ledger closed, qualification pending**. The deferral permits no fail-open fallback or partial public surface. Engines without the required proxy isolation must refuse network opt-in. An authenticated upload to an allowed registry can still send readable data to that host.
+
+All other SDK gates remain in force. The owner-authorized merge of #1309 does not supply the second review required by §11.1.6 under E-6. See the [final replay](../evidence/v1.4.0/RC2-FINAL.md) for the evidence and remaining promotion constraints.

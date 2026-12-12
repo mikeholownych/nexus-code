@@ -39,6 +39,12 @@ checks and remaining gate status are recorded in
 - Documented SDK compatibility, security boundaries, protocol behavior, and
   the accepted v1.4.0 scope.
 
+### Qualification deferred to v1.4.1
+
+- The owner deferred the external eight-ecosystem lockfile matrix, T4 fault
+  injection and multi-distro OS qualification. Linux Bubblewrap proxy-only
+  networking and seccomp remain in scope. See the [RC2 replay](docs/evidence/v1.4.0/RC2-FINAL.md).
+
 ### Deferred to v1.4.x
 
 - Structured output and image protocol support; real-client ACP AC-2
