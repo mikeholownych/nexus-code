@@ -6,6 +6,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Detailed per-release documentation is maintained in [`docs/releases/`](docs/releases/).
 
+## [Unreleased]
+
+This section records the v1.4.0 release-candidate scope. The candidate is not
+qualified for stable promotion; see
+[`v1.4.0 readiness`](docs/releases/v1.4.0-READINESS.md).
+
+### Added
+
+- Versioned SDK protocol schemas, TypeScript and Rust client surfaces, protocol
+  and API ledgers, and runnable embedding examples.
+- Experimental ACP integration and verification metadata. ACP remains
+  experimental until AC-2 passes against both Zed and JetBrains AI Assistant.
+- Default-enforcing sandbox behavior, network policy controls, OS keychain
+  support, parser fuzz targets, static quality gates, and macOS CI coverage.
+- A redesigned Rust TUI with a structured header, active-turn status strip,
+  collapsible tool cards, plan and requirement indicators, an inspector drawer,
+  and styled assistant markdown.
+
+### Changed
+
+- Documented SDK compatibility, security boundaries, protocol behavior, and
+  the accepted v1.4.0 scope.
+
+### Deferred to v1.4.x
+
+- Structured output and image protocol support; real-client ACP AC-2
+  qualification; package naming, licensing and any publication; the HOL Guard
+  guide and gate-status API; compatibility and integrator quality-bar work;
+  session listing and forking; and the remaining internal migrations listed in
+  the SDK specification (including REPL/run, ACP in-process, GitHub Actions,
+  stream-json, batch/team, background runner, schedules, MCP and audit).
+- Promotion of macOS or any additional platform to supported status.
+
 ## [v1.3.1] - 2026-12-05
 
 Stable v1.3.1 release. Candidate and release scope: [`docs/releases/v1.3.1-rc.6.md`](docs/releases/v1.3.1-rc.6.md). Exact-artifact T4 fault injection passed 45/45 cases; held-out T2/T3 and external E5 provider checks remain deferred and unqualified. See [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) for evidence and limits. This release does not claim G6 completion, independent human review, or frontier-grade performance.
