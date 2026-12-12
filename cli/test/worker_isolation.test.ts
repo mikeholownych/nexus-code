@@ -141,16 +141,16 @@ describe("the native worker inside the sandbox", { skip: SKIP }, () => {
     assert.match((await b.executeTool("search_code", { query: "alpha" })).output, /a\.txt/);
   });
 
-  test("network: reachable from an unsandboxed worker, refused in the box, allowed only when the operator opts in", async () => {
+  test("network: direct routes remain refused with proxy opt-in", async () => {
     const server = net.createServer((s) => s.end());
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const port = (server.address() as net.AddressInfo).port;
     const probe = `(exec 3<>/dev/tcp/127.0.0.1/${port}) 2>/dev/null && echo CONNECTED || echo REFUSED`;
     try {
       assert.match((await sh(bridge(false), probe)).stdout, /CONNECTED/, "baseline: the listener is reachable");
-      assert.match((await sh(bridge("bwrap"), probe)).stdout, /REFUSED/, "no network in the box by default");
+      assert.match((await sh(bridge("bwrap"), probe)).stdout, /REFUSED/, "direct routes are denied in the box by default");
       setSandboxNetworkFlag(true);
-      assert.match((await sh(bridge("bwrap"), probe)).stdout, /CONNECTED/, "the one network switch covers the worker and its commands");
+      assert.match((await sh(bridge("bwrap"), probe)).stdout, /REFUSED/, "proxy opt-in does not restore direct routes");
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
     }
@@ -259,7 +259,7 @@ describe("CS-10 phase 2: file tools go to a separate files-only worker that neve
     assert.equal(fs.existsSync(path.join(workspace, "ran.txt")), true);
   });
 
-  test("with the network allowed for commands, the files worker's box still has none", async () => {
+  test("with proxy access allowed for commands, the files worker still has no bridge and direct routes stay blocked", async () => {
     const server = net.createServer((s) => s.end());
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
     const port = (server.address() as net.AddressInfo).port;
@@ -270,7 +270,9 @@ describe("CS-10 phase 2: file tools go to a separate files-only worker that neve
       const filesLaunch = (b as any).workerLaunch(["rpc"], "files");
       const commandLaunch = (b as any).workerLaunch(["rpc"], "commands");
       assert.ok(filesLaunch.args.includes("--unshare-net"), "the files worker's box unshares the network");
-      assert.equal(commandLaunch.args.includes("--unshare-net"), false, "the command worker's box has the network the operator allowed");
+      assert.ok(commandLaunch.args.includes("--unshare-net"), "the command worker's box also stays in an isolated network namespace");
+      assert.equal(filesLaunch.args.some((arg: string) => arg.includes("sandbox_network_bridge")), false, "the files worker receives no proxy bridge");
+      assert.ok(commandLaunch.args.some((arg: string) => arg.includes("sandbox_network_bridge")), "the command worker receives the proxy bridge");
       // The files worker cannot run a probe (it refuses commands), so the probe runs as the process in each box.
       // A stand-in "worker" in its own directory (the profile binds the worker's directory read-only).
       const probeDir = fs.mkdtempSync(path.join(root, "probe-"));
@@ -284,7 +286,7 @@ describe("CS-10 phase 2: file tools go to a separate files-only worker that neve
         return `${run.stdout}${run.stderr}`;
       };
       assert.match(inBox(false), /REFUSED/, "the box a files worker gets");
-      assert.match(inBox(undefined), /CONNECTED/, "baseline: the box a command worker gets reaches the listener");
+      assert.match(inBox(undefined), /REFUSED/, "direct routes stay blocked in a command worker with proxy access");
     } finally {
       await new Promise<void>((r) => server.close(() => r()));
     }
@@ -402,14 +404,16 @@ describe("CS-10: the worker inside a Docker container", { skip: DOCKER_SKIP }, (
     assert.deepEqual(sent.map((a) => [a.command, a.shell, a.argv]), [["echo from-container; cat /proc/1/comm", "sh", undefined]], "sent as is, not wrapped in a second docker run");
   });
 
-  test("network: none in the container by default, present when the operator opts in, never for the files worker", async () => {
+  test("network: Docker opt-in is refused until proxy-only enforcement exists; files worker stays networkless", async () => {
     const interfaces = "ls /sys/class/net | tr '\\n' ' '";
     assert.equal((await sh(bridge("docker"), interfaces, { shell: "sh" })).stdout.trim(), "lo", "only loopback by default");
     setSandboxNetworkFlag(true);
     const b = bridge("docker");
-    assert.match((await sh(b, interfaces, { shell: "sh" })).stdout, /eth0/, "the one network switch covers the worker's container");
-    assert.ok((b as any).workerLaunch(["rpc"], "files").args.join(" ").includes("--network none"), "the files worker's container has no network even then");
-    assert.equal((b as any).workerLaunch(["rpc"], "commands").args.join(" ").includes("--network none"), false);
+    const filesLaunch = (b as any).workerLaunch(["rpc"], "files");
+    const commandLaunch = (b as any).workerLaunch(["rpc"], "commands");
+    assert.equal("refused" in filesLaunch, false, "files worker remains sandboxed");
+    assert.ok(filesLaunch.args.join(" ").includes("--network none"), "the files worker's container stays networkless");
+    assert.ok("refused" in commandLaunch && /Proxy-only network access/.test(commandLaunch.refused), "Docker does not fall back to direct networking");
   });
 
   test("no worker container survives shutdown, including one with a background command", async () => {
