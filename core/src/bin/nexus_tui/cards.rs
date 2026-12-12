@@ -11,6 +11,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const MAX_PREVIEW_LINES: usize = 4;
+const SOURCE_PREVIEW_LINES: usize = 6;
 const MAX_DETAIL_LINES: usize = 12;
 
 /// A tool call with stable identity and bounded collapsed and expanded content.
@@ -63,7 +64,7 @@ impl ToolCallCard {
                 .as_deref()
                 .and_then(|note| note.split_whitespace().nth(1))
                 .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or_else(|| metadata.total_lines.saturating_sub(lines.len()));
+                .unwrap_or_else(|| metadata.total_lines.saturating_sub(SOURCE_PREVIEW_LINES));
             if let Some(note) = source_note {
                 preview_note = Some(format!("{note} · output preview abbreviated"));
             } else if omitted > 0 {
@@ -236,7 +237,7 @@ pub fn render_tool_card(
     frame.render_widget(block, area);
     let header_area = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
     let full_metadata = format!(
-        " · {} · {exit} · {duration} · {} lines",
+        " · {} · {exit} · {} lines · {duration}",
         card.result, card.metadata.total_lines
     );
     let metadata = if usize::from(inner.width)
@@ -532,18 +533,15 @@ mod tests {
             .draw(|frame| render_tool_cards(frame, frame.area(), &state))
             .unwrap();
         let text = buffer_text(terminal.backend());
-        assert!(text.contains("exit 0 · 50ms · 121 lines"), "{text:?}");
+        assert!(text.contains("exit 0 · 121 lines · 50ms"), "{text:?}");
         assert!(text.contains("Run seq"), "{text:?}");
     }
 
     #[test]
     fn long_output_cards_show_omission_count_and_tail_within_four_preview_rows() {
-        let preview = std::iter::once("… 115 earlier lines".to_owned())
-            .chain(
-                (116..=120)
-                    .map(|line| line.to_string())
-                    .chain(std::iter::once("esc:end".to_owned())),
-            )
+        let preview = (113..=120)
+            .map(|line| line.to_string())
+            .chain(std::iter::once("esc:end".to_owned()))
             .collect::<Vec<_>>();
         let state = CardsState::new(vec![ToolCallCard::new(
             "call-output",

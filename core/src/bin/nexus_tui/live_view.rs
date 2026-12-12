@@ -479,7 +479,9 @@ fn render_live_inner(
     } else {
         vec![Constraint::Length(1), Constraint::Min(1)]
     };
-    constraints.push(Constraint::Length(composer_rows + 1));
+    constraints.push(Constraint::Length(
+        composer_rows + u16::from(!expanded_chrome),
+    ));
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
@@ -587,10 +589,14 @@ fn render_live_inner(
     } else {
         raw_hint
     };
-    let mut block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::default().fg(MUTED))
-        .title(Span::styled(hint_text, Style::default().fg(MUTED)));
+    let mut block = if expanded_chrome {
+        Block::default()
+    } else {
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(MUTED))
+            .title(Span::styled(hint_text, Style::default().fg(MUTED)))
+    };
     if composer.rows.len() > usize::from(MAX_COMPOSER_ROWS) {
         // A draft taller than the composer: where the cursor is, so hidden lines are not a surprise.
         block = block.title(
@@ -2635,16 +2641,26 @@ fn render_status_details(frame: &mut Frame, area: Rect, state: &LiveState) {
 }
 
 fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, usage: Option<&str>) {
-    let hint = if state.session.busy {
-        if area.width >= 120 {
-            "  tab cards · enter expand · ctrl+b inspector"
+    let navigation = if area.width >= 120 {
+        if state.session.busy {
+            " · tab cards · enter expand · ctrl+b inspector"
         } else {
-            "  tab cards · enter expand"
+            " · tab cards · enter expand · shift+tab composer · ctrl+b inspector"
         }
+    } else if state.session.busy {
+        " · esc · tab cards · enter expand"
     } else {
-        "  tab cards · enter expand · shift+tab composer · ctrl+b inspector"
+        " · ↵ send · tab cards · enter expand"
     };
-    let hint_width = UnicodeWidthStr::width(hint).min(usize::from(area.width));
+    let actions = if state.session.busy && area.width < 120 {
+        Cow::Borrowed("  steer")
+    } else if state.session.busy {
+        Cow::Borrowed("  enter steers · esc cancels")
+    } else {
+        composer_hint(state, usize::from(area.width.saturating_sub(4)))
+    };
+    let hint = format!("{}{}", actions, navigation);
+    let hint_width = UnicodeWidthStr::width(hint.as_str()).min(usize::from(area.width));
     let activity_width = usize::from(area.width).saturating_sub(hint_width);
     let activity = if state.session.busy {
         let line = fit_activity_line(state, activity_width);
@@ -2684,11 +2700,11 @@ fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, usage: Op
     }
     if state.session.busy {
         spans.push(Span::styled(
-            hint,
+            hint.as_str(),
             Style::default().fg(Color::Black).bg(Color::LightCyan),
         ));
     } else {
-        spans.push(Span::styled(hint, Style::default().fg(MUTED)));
+        spans.push(Span::styled(hint.as_str(), Style::default().fg(MUTED)));
     }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(Style::default().bg(SURFACE)),
@@ -3883,7 +3899,9 @@ fn composer_hint(state: &LiveState, max_hint: usize) -> Cow<'static, str> {
         (_, true) if !state.composer.is_empty() => {
             return Cow::Borrowed(" enter steers · esc cancels · ? help ");
         }
-        (_, true) => return Cow::Borrowed(" enter sends · esc cancels · ? help "),
+        (_, true) => {
+            return Cow::Borrowed(" type · enter steers · esc ");
+        }
         // Only the newline key this terminal can really send is advertised: Shift+Enter arrives as plain enter (and
         // sends the draft) unless the terminal speaks the kitty keyboard protocol.
         (_, false) if state.shift_enter => {
@@ -4298,7 +4316,7 @@ mod tests {
                 rows[1].contains("review") && rows[1].contains("off") && rows[1].contains("17%"),
                 "{width}x{height}: {rendered}"
             );
-            let strip = rows[usize::from(height) - 3];
+            let strip = rows[usize::from(height) - 2];
             assert!(
                 strip.contains("1:05") && strip.contains("step 7") && strip.contains("cargo test"),
                 "{width}x{height}: {rendered}"
@@ -4328,7 +4346,7 @@ mod tests {
             &serde_json::json!({"outcome": "VERIFIED"}),
         );
         let completed = draw_with_presentation(&state, &mut presentation, 160, 50);
-        let completed_strip = completed.lines().nth(47).unwrap();
+        let completed_strip = completed.lines().nth(48).unwrap();
         assert!(completed_strip.contains("123 in / 45 out") && completed_strip.contains("$0.0123"));
         assert!(completed.contains("receipt-42") && completed.contains("VERIFIED"));
 
@@ -8802,13 +8820,60 @@ mod surface_tests {
             outcome,
             Outcome {
                 title: "Done · not verified".into(),
-                cause: Some(
-                    "Files changed, and no test command was found for this workspace.".into()
-                ),
+                cause: Some("Files changed; no test command is available.".into()),
                 next: Some("check the changes yourself (/diff), or run /test <command>".into()),
                 items: vec![],
             }
         );
+    }
+
+    #[test]
+    fn unverified_cause_stays_on_one_row_beside_the_auto_visible_inspector() {
+        let mut state = state(false);
+        let outcome = crate::live_state::outcome_for(
+            &serde_json::json!({"execution":"COMPLETED","outcome":"UNVERIFIED","reason":"NO_APPLICABLE_VERIFIER"}),
+        );
+        state.transcript.push(Entry::Banner {
+            heading: "Done".into(),
+            line: String::new(),
+            outcome: Box::new(outcome),
+            tone: Tone::Caution,
+            failure: None,
+            summary: None,
+            notes: None,
+        });
+
+        let mut presentation = LivePresentation::default();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_live_with_presentation(frame, &state, &mut presentation);
+            })
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+        let rows = rendered.lines().map(str::to_owned).collect::<Vec<_>>();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Files changed; no test command is available.")),
+            "the outcome cause should fit on one transcript row at the inspector breakpoint:\n{}",
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn busy_empty_composer_hint_cannot_match_the_idle_send_hint() {
+        let state = state(true);
+        let mut presentation = LivePresentation::default();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_live_with_presentation(frame, &state, &mut presentation);
+            })
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+
+        assert!(rendered.contains("enter steers"), "{rendered}");
+        assert!(!rendered.contains("enter send"), "{rendered}");
     }
 
     #[test]

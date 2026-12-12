@@ -3916,7 +3916,7 @@ pub fn outcome_for(turn: &Value) -> Outcome {
         }
         ("COMPLETED", "UNVERIFIED", "NO_APPLICABLE_VERIFIER") => (
             "Done · not verified".to_string(),
-            text("Files changed, and no test command was found for this workspace."),
+            text("Files changed; no test command is available."),
             text("check the changes yourself (/diff), or run /test <command>"),
         ),
         ("COMPLETED", "UNVERIFIED", _) => (
