@@ -31,7 +31,8 @@ describe("ACC-SAFE-05 & REQ-SEC-108: Sandbox execution with complex workspace pa
       );
 
       // Verify shell string fallback properly escaped quotes
-      const stdoutShell = execSync(sandboxed.command, { encoding: "utf8" }).trim();
+      const stdoutShell = execSync(sandboxed.command, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe", sandboxed.seccompFd!] }).trim();
+      sandboxed.cleanup?.();
       assert.ok(
         stdoutShell.endsWith("'q") && stdoutShell.includes("a b"),
         `Expected shell execution to print path ending in 'q with a b, got: ${stdoutShell}`

@@ -33,7 +33,8 @@ test("a workspace nested under an external custom state root keeps task state ma
 
   const wrapped = wrapSandboxedCommand(`cat ${sentinel} 2>&1 || true; echo WORKSPACE_WRITABLE`, workspace, { mode: "bwrap" });
   assert.equal(wrapped.sandboxed, true, wrapped.warning);
-  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", env: buildCommandEnvironment(), timeout: 20_000 });
+  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", env: buildCommandEnvironment(), timeout: 20_000, stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!] });
+  wrapped.cleanup?.();
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /WORKSPACE_WRITABLE/);
   assert.doesNotMatch(result.stdout + result.stderr, /SENTINEL-GOAL-STATE/);
@@ -77,7 +78,8 @@ test("an operator HOME mount cannot re-expose state beside a worktree nested bel
 
   const wrapped = wrapSandboxedCommand(`cat ${sentinel} 2>&1 || true; echo COMMAND_DONE`, workspace, { mode: "bwrap" });
   assert.equal(wrapped.sandboxed, true, wrapped.warning);
-  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", env: buildCommandEnvironment(), timeout: 20_000 });
+  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", env: buildCommandEnvironment(), timeout: 20_000, stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!] });
+  wrapped.cleanup?.();
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /COMMAND_DONE/);
   assert.doesNotMatch(result.stdout + result.stderr, /SENTINEL-GOAL-STATE/);

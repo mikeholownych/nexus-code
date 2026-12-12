@@ -29,9 +29,14 @@ const ARM64_OVERRIDES: Record<string, number> = {
   bpf: 280, perf_event_open: 241, userfaultfd: 282, open_by_handle_at: 265, name_to_handle_at: 264,
   setns: 268, unshare: 97,
 };
+const X86_64_OVERRIDES: Record<string, number> = { add_key: 248, request_key: 249, keyctl: 250 };
 export function seccompRulesForArchitecture(architecture: SeccompArchitecture): SeccompRule[] {
   if (architecture !== "x86_64" && architecture !== "aarch64") throw new Error(`unsupported architecture: ${String(architecture)}`);
-  return COMMON.map(([name, number, errno]) => ({ name, number: architecture === "aarch64" ? (ARM64_OVERRIDES[name] ?? number) : number, errno }));
+  return COMMON.map(([name, number, errno]) => ({
+    name,
+    number: architecture === "aarch64" ? (ARM64_OVERRIDES[name] ?? number) : (X86_64_OVERRIDES[name] ?? number),
+    errno,
+  }));
 }
 
 // struct sock_filter: u16 code, u8 jt, u8 jf, u32 k. Linux hosts supported here are little-endian.

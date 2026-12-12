@@ -54,6 +54,8 @@ test("seccomp BPF validates architecture and has architecture-specific syscall d
   assert.notDeepEqual(x64, arm64);
   assert.ok(x64.some((rule) => rule.name === "ptrace" && rule.number === 101));
   assert.ok(arm64.some((rule) => rule.name === "ptrace" && rule.number === 117));
+  assert.ok(x64.some((rule) => rule.name === "add_key" && rule.number === 248));
+  assert.ok(arm64.some((rule) => rule.name === "add_key" && rule.number === 217));
   for (const arch of ["x86_64", "aarch64"] as const) {
     const bytes = compileSeccompFilter(arch);
     assert.ok(bytes.length >= 16);
@@ -67,6 +69,7 @@ test("seccomp BPF validates architecture and has architecture-specific syscall d
     assert.equal(evaluateFilter(bytes, abi, 435), 0x00050026, `${arch} clone3 should return ERRNO(ENOSYS)`);
     assert.equal(evaluateFilter(bytes, abi, getpid), 0x7fff0000, `${arch} getpid should be allowed`);
     assert.equal(evaluateFilter(bytes, abi, clone), 0x7fff0000, `${arch} ordinary clone should remain allowed`);
+    if (arch === "x86_64") assert.equal(evaluateFilter(bytes, abi, 217), 0x7fff0000, "x86_64 getdents64 should remain allowed");
     if (arch === "x86_64") assert.equal(evaluateFilter(bytes, abi, 57), 0x7fff0000, "x86_64 fork should remain allowed");
     assert.equal(evaluateFilter(bytes, abi === 0xc000003e ? 0xc00000b7 : 0xc000003e, ptrace), 0x80000000, `${arch} must kill a mismatched syscall ABI`);
   }

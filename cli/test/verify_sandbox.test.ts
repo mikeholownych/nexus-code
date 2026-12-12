@@ -372,7 +372,8 @@ describe("the real Bubblewrap box", { skip: BWRAP_SKIP }, () => {
       ].join("\n");
       const built = sandboxedVerifierCommand(script, own, { engine: "bwrap", network: false, scratch, readOnlyDirs: [dependency], maskDirs: [checkout] });
       assert.ok("command" in built, JSON.stringify(built));
-      const ran = runVerifierShell(built.command, own, 60_000);
+      const ran = runVerifierShell(built.command, own, 60_000, built.seccompFd);
+      built.cleanup?.();
       assert.equal(ran.exitCode, 0, ran.output);
       const said = (line: string) => assert.ok(ran.output.split("\n").includes(line), `expected "${line}" in:\n${ran.output}`);
       said("WROTE own tree");
