@@ -3,6 +3,7 @@ import { once } from "node:events";
 import net from "node:net";
 import test from "node:test";
 import { parseConnectRequest, parseClientHelloSni, startSandboxEgressProxy } from "../src/sandbox_network_proxy.js";
+import { isSandboxNetworkHostAllowed, parseSandboxNetworkAllowlist } from "../src/sandbox_network_allowlist.js";
 
 function clientHello(host?: string, options: { malformedSni?: boolean; ech?: boolean } = {}): Buffer {
   const extensions: Buffer[] = [];
@@ -40,6 +41,54 @@ test("ClientHello parser accepts one DNS SNI and rejects absent, malformed, and 
   const badLength = clientHello("registry.example");
   badLength[7] = 0xff;
   assert.throws(() => parseClientHelloSni(badLength));
+});
+
+test("proxy rejects unreadable TLS and missing SNI promptly without dialing", async (t) => {
+  let dialed = false;
+  const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => ["93.184.216.34"], timeoutMs: 2_000, connect: async () => { dialed = true; throw new Error("unexpected dial"); } });
+  t.after(() => proxy.close());
+  await proxy.listen();
+  const addr = proxy.address()!;
+  for (const invalidHello of [Buffer.from([0x17, 3, 1, 0, 4, 1, 0, 0, 0]), clientHello()]) {
+    const client = net.connect(addr.port, addr.host);
+    await once(client, "connect");
+    client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+    await once(client, "data");
+    client.write(invalidHello);
+    const closed = await Promise.race([
+      once(client, "close").then(() => true),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 200)),
+    ]);
+    client.destroy();
+    assert.equal(closed, true, "invalid ClientHello should not be retained until the tunnel timeout");
+  }
+  assert.equal(dialed, false);
+});
+
+test("HTTPS redirect follow-up CONNECT remains subject to exact and wildcard allowlist boundaries", async (t) => {
+  const policy = parseSandboxNetworkAllowlist(["allowed.example", "*.mirror.example"]);
+  const proxy = startSandboxEgressProxy({
+    allowHost: (host) => isSandboxNetworkHostAllowed(host, policy),
+    resolve: async () => ["93.184.216.34"],
+    connect: async () => { throw new Error("SNI must be checked before dialing"); },
+  });
+  t.after(() => proxy.close());
+  await proxy.listen();
+  const addr = proxy.address()!;
+  for (const [host, expectedStatus] of [
+    ["allowed.example", 200],
+    ["cdn.mirror.example", 200],
+    ["mirror.example", 403],
+    ["cdn.evil-mirror.example", 403],
+    ["evil.example", 403],
+  ] as const) {
+    const client = net.connect(addr.port, addr.host);
+    await once(client, "connect");
+    client.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`);
+    const [response] = await once(client, "data");
+    assert.match(String(response), new RegExp(`^HTTP/1\\.1 ${expectedStatus}`), host);
+    client.destroy();
+  }
 });
 
 test("proxy fails closed without host policy or resolver", async () => {
@@ -103,8 +152,14 @@ test("proxy connects to the checked numeric DNS answer after matching SNI", asyn
   await once(client, "connect");
   client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
   await once(client, "data");
-  client.write(clientHello("allowed.example"));
-  await once(client, "data");
+  const hello = clientHello("allowed.example");
+  const firstFragment = Math.floor(hello.length / 2);
+  client.write(hello.subarray(0, firstFragment));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(dialed, undefined, "proxy must wait for the complete ClientHello before dialing");
+  client.write(hello.subarray(firstFragment));
+  const [echoedHello] = await once(client, "data");
+  assert.deepEqual(echoedHello, hello, "inspected ClientHello bytes must be forwarded unchanged");
   client.destroy();
   assert.deepEqual(dialed, ["93.184.216.34", 443, 4]);
 });

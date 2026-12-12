@@ -289,23 +289,29 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
       }
       if (stage === "hello") {
         if (buffer.length > MAX_CLIENT_HELLO) return fail();
-        try {
-          const sni = parseClientHelloSni(buffer);
-          const pinned = (client as Socket & { __nexusPinned?: { address: string; family: 4 | 6; target: ConnectTarget } }).__nexusPinned;
-          if (!pinned || sni !== pinned.target.host) return fail(403);
-          stage = "tunnel";
-          upstream = await connectWithTimeout(options.connect, pinned.address, pinned.target.port, pinned.family, timeoutMs);
-          if (client.destroyed) { upstream.destroy(); return; }
-          clearTimeout(timer);
-          upstream.on("error", () => client.destroy());
-          client.on("error", () => upstream?.destroy());
-          upstream.write(buffer);
-          client.pipe(upstream).pipe(client);
-        } catch {
-          // An incomplete ClientHello may arrive over multiple TCP segments; retain it until bounded timeout.
-          if (buffer.length < MAX_CLIENT_HELLO) return;
-          fail();
-        }
+        // Fail immediately on an invalid TLS record prefix, but retain a valid partial
+        // record while TCP delivers the remainder of the ClientHello.
+        if (buffer.length >= 1 && buffer[0] !== 0x16) return fail();
+        if (buffer.length >= 2 && buffer[1] !== 3) return fail();
+        if (buffer.length < 5) return;
+        const recordLength = readU16(buffer, 3, buffer.length);
+        const recordEnd = 5 + recordLength;
+        if (recordLength < 4 || recordEnd > MAX_CLIENT_HELLO) return fail();
+        if (buffer.length < recordEnd) return;
+
+        let sni: string;
+        try { sni = parseClientHelloSni(buffer.subarray(0, recordEnd)); }
+        catch { return fail(); }
+        const pinned = (client as Socket & { __nexusPinned?: { address: string; family: 4 | 6; target: ConnectTarget } }).__nexusPinned;
+        if (!pinned || sni !== pinned.target.host) return fail(403);
+        stage = "tunnel";
+        upstream = await connectWithTimeout(options.connect, pinned.address, pinned.target.port, pinned.family, timeoutMs);
+        if (client.destroyed) { upstream.destroy(); return; }
+        clearTimeout(timer);
+        upstream.on("error", () => client.destroy());
+        client.on("error", () => upstream?.destroy());
+        upstream.write(buffer);
+        client.pipe(upstream).pipe(client);
       }
     });
   });
