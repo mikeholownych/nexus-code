@@ -75,19 +75,24 @@ test("HTTPS redirect follow-up CONNECT remains subject to exact and wildcard all
   t.after(() => proxy.close());
   await proxy.listen();
   const addr = proxy.address()!;
-  for (const [host, expectedStatus] of [
-    ["allowed.example", 200],
-    ["cdn.mirror.example", 200],
-    ["mirror.example", 403],
-    ["cdn.evil-mirror.example", 403],
-    ["evil.example", 403],
-  ] as const) {
+  const connectStatus = async (host: string): Promise<number> => {
     const client = net.connect(addr.port, addr.host);
     await once(client, "connect");
     client.write(`CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`);
     const [response] = await once(client, "data");
-    assert.match(String(response), new RegExp(`^HTTP/1\\.1 ${expectedStatus}`), host);
+    const status = /^HTTP\/1\.1 (\d{3})/.exec(String(response))?.[1];
     client.destroy();
+    assert.ok(status, host);
+    return Number(status);
+  };
+  assert.equal(await connectStatus("allowed.example"), 200, "initial HTTPS CONNECT is allowed");
+  assert.equal(await connectStatus("evil.example"), 403, "off-list HTTPS redirect target is denied when the client follows it with another CONNECT");
+  for (const [host, expectedStatus] of [
+    ["cdn.mirror.example", 200],
+    ["mirror.example", 403],
+    ["cdn.evil-mirror.example", 403],
+  ] as const) {
+    assert.equal(await connectStatus(host), expectedStatus, host);
   }
 });
 
