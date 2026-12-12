@@ -1113,8 +1113,9 @@ describe("named profile network enforcement", () => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sandbox-network-allowlist-"));
     const launch = wrapSandboxedCommand("true", workspace, { mode: "bwrap", network: true }, {
       // This test only inspects the constructed command. Keep it independent of
-      // whether the host has a trusted Bubblewrap installation available.
+      // whether the host has Bubblewrap or Linux's /proc/self/fd available.
       resolveTrustedSystemTool: (name) => name === "bwrap" ? "/usr/bin/bwrap" : undefined,
+      createSeccompFilter: () => ({ fd: 3, size: 1, close: () => undefined }),
     });
     t.after(() => {
       launch.cleanup?.();
