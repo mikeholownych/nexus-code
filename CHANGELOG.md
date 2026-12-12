@@ -10,7 +10,10 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 This section records the v1.4.0 release-candidate scope. The candidate is not
 qualified for stable promotion; S-2/S-3 implementation is present, while
-artifact-bound and external qualification remains pending. See
+artifact-bound and external qualification remains pending. RC2 was tagged on
+`main` and its GitHub release workflow passed (run `49013817596`); artifact
+checks and remaining gate status are recorded in
+[`RC2 readiness evidence`](docs/evidence/v1.4.0/RC2-READINESS.md) and
 [`v1.4.0 readiness`](docs/releases/v1.4.0-READINESS.md).
 
 ### Added
