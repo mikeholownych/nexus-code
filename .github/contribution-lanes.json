@@ -51,6 +51,7 @@
     "cli/src/providers.pins.json",
     "cli/test/fixtures/ceri/**",
     "core/.gitignore",
+    "core/LICENSE",
     "core/LICENSE-APACHE",
     "core/Cargo.toml",
     "core/Cargo.lock",

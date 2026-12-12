@@ -22,10 +22,10 @@ Or pass `--modify-path` to have the installer add it to your shell profile for y
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh -s -- --modify-path
 ```
 
-Without `NEXUS_VERSION`, the installer follows the latest stable release. To pin a version or install a prerelease, set `NEXUS_VERSION` to a tag already published on [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases). The `v1.3.1` examples below use the current stable tag; replace it with another published tag if you need a different version:
+Without `NEXUS_VERSION`, the installer follows the latest stable release. To pin a version or install a prerelease, set `NEXUS_VERSION` to a tag already published on [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases). The `v1.3.2` examples below use the current stable tag; replace it with another published tag if you need a different version:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.1 sh
+curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.2 sh
 ```
 
 For inspect-before-running, download [install.sh](https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh), read it, then run `sh install.sh`.
@@ -58,10 +58,10 @@ Examples:
 
 ```sh
 # Pin a version and install into a custom prefix
-curl -fsSL .../install.sh | sh -s -- --version v1.3.1 --prefix "$HOME/.local-nexus"
+curl -fsSL .../install.sh | sh -s -- --version v1.3.2 --prefix "$HOME/.local-nexus"
 
 # Offline install from an archive you already downloaded and verified
-sh install.sh --binary ./nexus-linux-x86_64-v1.3.1.tar.gz
+sh install.sh --binary ./nexus-linux-x86_64-v1.3.2.tar.gz
 ```
 
 The installer refuses to overwrite a package-manager-managed install (use that package manager instead) and warns when run from inside a Nexus source checkout (use `git pull && make build`). Pass `--force` to override either.
@@ -135,7 +135,7 @@ Inside the interactive live TUI, run `/upgrade` or `/upgrade --check`. An upgrad
 Alternatively, run the installer pipeline to reinstall or upgrade:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.1 sh
+curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.2 sh
 ```
 
 Removal is manual and limited to Nexus-owned paths:

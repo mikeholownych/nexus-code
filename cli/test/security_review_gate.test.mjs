@@ -17,7 +17,7 @@ const coderabbit = {
   app: { id: 347564, slug: "coderabbitai" },
 };
 
-test("the gate uses only the trusted base checker and fails closed when it is absent", () => {
+test("the gate uses only the trusted default-branch checker and fails closed when it is absent", () => {
   const workflow = readFileSync(new URL("../../.github/workflows/security-review-gate.yml", import.meta.url), "utf8");
   const command = workflow.match(/^        run: (.+)$/m)?.[1];
   assert.equal(command, "node scripts/check_security_review_gate.mjs");
@@ -34,7 +34,7 @@ test("the gate uses only the trusted base checker and fails closed when it is ab
     assert.match(workflow, /^  pull_request_review:/m);
     assert.doesNotMatch(workflow, /^  pull_request:/m);
     const refs = [...workflow.matchAll(/^          ref: (.+)$/gm)].map((match) => match[1]);
-    assert.deepEqual(refs, ["${{ github.event.pull_request.base.sha }}"]);
+    assert.deepEqual(refs, ["${{ github.event.repository.default_branch }}"]);
     assert.equal([...workflow.matchAll(/persist-credentials: false/g)].length, refs.length);
   } finally { rmSync(fixture, { recursive: true, force: true }); }
 });
@@ -80,6 +80,7 @@ test("marks the v1.4.0 security-sensitive paths", () => {
     "cli/src/sandbox_profile.ts",
     "cli/src/worktrunk/merge.ts",
     "core/src/file_ops.rs",
+    "cli/test/security_review_gate.test.mjs",
     ".github/CODEOWNERS",
     ".github/workflows/release.yml",
     ".github/workflows/npm-publish.yml",
@@ -299,7 +300,7 @@ test("does not accept a rate-limited CodeRabbit check as review evidence", () =>
   assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
-test("accepts the repository owner's exact-head approval when CodeRabbit is disabled for the base branch", () => {
+test("does not accept owner approval when CodeRabbit is disabled for the base branch", () => {
   const ownerApproval = {
     commit_id: headSha,
     user: { login: "nexus-owner" },
@@ -322,11 +323,11 @@ test("accepts the repository owner's exact-head approval when CodeRabbit is disa
     statuses: [disabledStatus],
     reviews: [ownerApproval],
   });
-  assert.equal(result.passed, true);
-  assert.match(result.reason, /repository owner.*approved.*current head.*CodeRabbit.*unavailable/i);
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
-test("accepts the repository owner's exact-head approval when CodeRabbit is rate limited", () => {
+test("does not accept owner approval when CodeRabbit is rate limited", () => {
   const ownerApproval = {
     commit_id: headSha,
     user: { login: "nexus-owner" },
@@ -346,11 +347,11 @@ test("accepts the repository owner's exact-head approval when CodeRabbit is rate
     checkRuns: [rateLimitedCheck],
     reviews: [ownerApproval],
   });
-  assert.equal(result.passed, true);
-  assert.match(result.reason, /repository owner.*approved.*current head.*CodeRabbit.*unavailable/i);
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
-test("owner approval is not a fallback without explicit CodeRabbit rate-limit or disabled evidence", () => {
+test("owner approval is not treated as a CodeRabbit review", () => {
   const result = evaluateSecurityReviewGate({
     changedFiles: ["core/src/file_ops.rs"],
     headSha,
@@ -361,7 +362,7 @@ test("owner approval is not a fallback without explicit CodeRabbit rate-limit or
   assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
-test("owner fallback does not apply outside release branches", () => {
+test("owner approval does not satisfy the main-branch review requirement", () => {
   const result = evaluateSecurityReviewGate({
     changedFiles: ["core/src/file_ops.rs"],
     headSha,
@@ -379,7 +380,7 @@ test("owner fallback does not apply outside release branches", () => {
   assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
-test("owner fallback rejects non-owner, stale-head, and superseded approvals", () => {
+test("owner and stale approvals are not CodeRabbit review evidence", () => {
   const disabledStatus = {
     context: "CodeRabbit",
     state: "success",
@@ -403,7 +404,7 @@ test("owner fallback rejects non-owner, stale-head, and superseded approvals", (
   assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
-test("loads the repository owner and accepts that owner's approval for the API-reported head", async (t) => {
+test("does not accept owner approval for an API-reported head without CodeRabbit review", async (t) => {
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
   globalThis.fetch = async (url) => {
@@ -433,8 +434,8 @@ test("loads the repository owner and accepts that owner's approval for the API-r
     repository: "nexus-owner/example-repo",
     token: "test-token",
   });
-  assert.equal(result.passed, true);
-  assert.match(result.reason, /repository owner.*approved.*current head.*CodeRabbit.*unavailable/i);
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /actual CodeRabbit review/i);
 });
 
 test("does not accept a CodeRabbit review from an earlier head", () => {
