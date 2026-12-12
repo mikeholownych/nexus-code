@@ -9,7 +9,8 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 ## [Unreleased]
 
 This section records the v1.4.0 release-candidate scope. The candidate is not
-qualified for stable promotion; see
+qualified for stable promotion; S-2/S-3 implementation is present, while
+artifact-bound and external qualification remains pending. See
 [`v1.4.0 readiness`](docs/releases/v1.4.0-READINESS.md).
 
 ### Added
@@ -20,6 +21,12 @@ qualified for stable promotion; see
   experimental until AC-2 passes against both Zed and JetBrains AI Assistant.
 - Default-enforcing sandbox behavior, network policy controls, OS keychain
   support, parser fuzz targets, static quality gates, and macOS CI coverage.
+- Linux Bubblewrap network allowlisting now uses an unshared network namespace
+  and a loopback-to-private-Unix-socket proxy bridge; S-2 focused bypass checks
+  pass. The full ecosystem and cross-distro qualification matrix remains
+  pending. Bubblewrap also applies the baseline seccomp deny-list (S-3); neither
+  control is claimed for Docker or Seatbelt beyond their fail-closed network
+  behavior.
 - A redesigned Rust TUI with a structured header, active-turn status strip,
   collapsible tool cards, plan and requirement indicators, an inspector drawer,
   and styled assistant markdown.
