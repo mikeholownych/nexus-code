@@ -47,6 +47,40 @@ pub struct ModelSummary {
     pub notes: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ChainLink {
+    pub seq: u64,
+    pub prev: String,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainProblem {
+    Edited,
+    OutOfOrder,
+    Unlinked,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum ChainVerdict {
+    Intact {
+        records: u64,
+        #[serde(default)]
+        head: Option<ChainLink>,
+    },
+    Unchained {
+        records: u64,
+    },
+    Broken {
+        records: u64,
+        at: u64,
+        problem: ChainProblem,
+        detail: String,
+    },
+}
+
 /// One entry of the slash-command catalogue the sidecar announces in `hello`.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct SlashSpec {
@@ -213,6 +247,11 @@ pub enum Event {
         #[serde(default)]
         experimental: Vec<String>,
     },
+    /// A protocol client explicitly resumed this saved session; the following history event carries its transcript.
+    #[serde(rename = "session.resumed")]
+    SessionResumed { id: String, session: String },
+    #[serde(rename = "receipt.verify.result")]
+    ReceiptVerifyResult { id: String, verdict: ChainVerdict },
     #[serde(rename = "session.state")]
     SessionState {
         workspace_name: String,
@@ -346,6 +385,10 @@ pub enum Event {
         line: String,
         turn: Value,
         model_summary: Option<ModelSummary>,
+        #[serde(default)]
+        receipt_id: Option<String>,
+        #[serde(default)]
+        usage: Option<Value>,
         /// False when the sidecar could not write the session record for this turn. Older sidecars omit it.
         #[serde(default = "turn_saved_by_default")]
         saved: bool,
@@ -813,7 +856,10 @@ mod tests {
             line,
             turn,
             model_summary,
+            receipt_id,
+            usage,
             saved,
+            ..
         } = event
         else {
             panic!("expected turn.result");
@@ -823,6 +869,8 @@ mod tests {
         assert_eq!(turn["execution"], "INTERRUPTED");
         assert_eq!(turn["outcome"], "NOT_ESTABLISHED");
         assert_eq!(model_summary, None);
+        assert_eq!(receipt_id, None);
+        assert_eq!(usage, None);
         assert!(saved, "a sidecar that does not say is taken to have saved");
         let unsaved = parse_event(r#"{"v":1,"type":"turn.result","turn_id":"t3","heading":"H","line":"L","turn":{},"model_summary":null,"saved":false}"#).unwrap();
         assert!(matches!(unsaved, Event::TurnResult { saved: false, .. }));
@@ -831,6 +879,15 @@ mod tests {
             with_summary,
             Event::TurnResult { model_summary: Some(ModelSummary { ref summary, ref notes }), .. }
                 if summary == "Fixed it." && notes.as_deref() == Some("n")
+        ));
+        let with_usage = parse_event(
+            r#"{"v":1,"type":"turn.result","turn_id":"t4","heading":"H","line":"L","turn":{},"model_summary":null,"receipt_id":"rcpt-1","usage":{"inputTokens":12,"outputTokens":3,"costUsd":0.01}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            with_usage,
+            Event::TurnResult { receipt_id: Some(ref id), usage: Some(ref usage), .. }
+                if id == "rcpt-1" && usage["inputTokens"] == 12 && usage["outputTokens"] == 3 && usage["costUsd"] == 0.01
         ));
     }
 
@@ -1496,6 +1553,10 @@ mod tests {
     const COMMANDS_NOT_SENT: &[&str] = &[
         // The live view answers a blocked turn at its approval prompt (`approve` / `deny`), not with `answer`.
         "answer",
+        // Experimental flight-recorder integrity verification is exposed to protocol clients, but the TUI does not send it.
+        "receipt.verify",
+        // Experimental resume is exposed to protocol clients, but the TUI does not send it.
+        "session.resume",
     ];
 
     /// One of every `Command` variant, with each optional field both absent and present.

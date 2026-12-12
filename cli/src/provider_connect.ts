@@ -222,7 +222,16 @@ export async function startSignIn(base: HarnessConfig, providerId: string, metho
 export function disconnect(providerId: string): { ok: boolean; message: string } {
   const def = providerDefinition(providerId);
   if (!def) return { ok: false, message: `Unknown provider '${providerId}'.` };
-  const removed = removeCredential(providerId);
+  let removed: boolean;
+  try {
+    removed = removeCredential(providerId);
+  } catch (error) {
+    const still = resolveCredential(providerId, def.credentialEnv);
+    const stillConnected = still
+      ? ` ${def.label} is still connected via ${still.source}; Nexus does not change ${still.kind === "env" ? "your environment" : "other clients' sign-ins"}.`
+      : " Nexus could not confirm that no keychain copy remains; retry after the OS keychain is available.";
+    return { ok: false, message: `Could not fully disconnect ${def.label}: ${describe(error)}.${stillConnected}` };
+  }
   const still = resolveCredential(providerId, def.credentialEnv);
   if (still) {
     return {

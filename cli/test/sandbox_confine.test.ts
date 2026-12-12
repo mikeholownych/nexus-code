@@ -34,7 +34,8 @@ function throwawayHome(): { home: string; workspace: string } {
 function sandboxRun(command: string, workspace: string, extra: Record<string, unknown> = {}, timeout = 20_000) {
   const wrapped = wrapSandboxedCommand(command, workspace, { mode: "bwrap", ...extra });
   assert.equal(wrapped.sandboxed, true, wrapped.warning);
-  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout, env: buildCommandEnvironment() });
+  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!] });
+  wrapped.cleanup?.();
   return { ...result, argv: wrapped.argv! };
 }
 
@@ -86,7 +87,7 @@ describe("write-mode --sandbox confines the host (hardening S2)", { skip: SKIP }
     assert.ok(effective.refused.some((r) => /\.aws$/.test(r.path)));
   });
 
-  test("the network is off by default and on only with the explicit opt-in", async (t) => {
+  test("direct network stays off with or without the proxy opt-in", async () => {
     const { workspace } = throwawayHome();
     const probe = `python3 - <<'PY'
 import socket,sys
@@ -99,13 +100,16 @@ PY`;
     const off = sandboxRun(probe, workspace);
     assert.match(off.stdout, /NOCONN/);
     assert.ok(off.argv.includes("--unshare-net"));
-    // The opt-in, through the operator setting and through the flag.
+    // Proxy opt-in does not restore direct routes; requests must use the bridge.
     process.env.NEXUS_SANDBOX_NETWORK = "1";
-    assert.ok(!sandboxRun("true", workspace).argv.includes("--unshare-net"));
+    const operatorOptIn = sandboxRun(probe, workspace);
+    assert.match(operatorOptIn.stdout, /NOCONN/);
+    assert.ok(operatorOptIn.argv.includes("--unshare-net"));
     delete process.env.NEXUS_SANDBOX_NETWORK;
-    assert.ok(sandboxRun("true", workspace).argv.includes("--unshare-net"));
     setSandboxNetworkFlag(true);
-    assert.ok(!sandboxRun("true", workspace).argv.includes("--unshare-net"));
+    const flagOptIn = sandboxRun(probe, workspace);
+    assert.match(flagOptIn.stdout, /NOCONN/);
+    assert.ok(flagOptIn.argv.includes("--unshare-net"));
     setSandboxNetworkFlag(false);
     // Read-only confinement never gets the network, opt-in or not.
     process.env.NEXUS_SANDBOX_NETWORK = "1";
@@ -113,8 +117,7 @@ PY`;
     assert.ok(ro.argv?.includes("--unshare-net"));
     // Reachability with the opt-in depends on the host having a route.
     const on = sandboxRun(probe, workspace);
-    if (!/CONNECTED/.test(on.stdout)) t.diagnostic("host has no route to 1.1.1.1:53; the opt-in reachability assertion was skipped");
-    else assert.match(on.stdout, /CONNECTED/);
+    assert.match(on.stdout, /NOCONN/);
   });
 
   test("the approval prompt says what the network will do", () => {
@@ -143,7 +146,7 @@ PY`;
     const SLEEP = `3${process.pid}.${Date.now() % 1000}`; // unique, so only this test's child is matched
     const wrapped = wrapSandboxedCommand(`sleep ${SLEEP} & echo $! > ${marker}; wait`, workspace, { mode: "bwrap" });
     // Not detached: killing the bwrap process alone (no process-group kill) must still take the child with it.
-    const parent = spawn(wrapped.argv![0], wrapped.argv!.slice(1), { stdio: "ignore" });
+    const parent = spawn(wrapped.argv![0], wrapped.argv!.slice(1), { stdio: ["ignore", "ignore", "ignore", wrapped.seccompFd!] });
     for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((r) => setTimeout(r, 50));
     assert.ok(fs.existsSync(marker), "the command started");
     const innerPid = Number(fs.readFileSync(marker, "utf8").trim());
@@ -152,6 +155,7 @@ PY`;
     const before = hostSleepPids(SLEEP);
     parent.kill("SIGKILL");
     await new Promise((r) => parent.once("exit", r));
+    wrapped.cleanup?.();
     let alive = before;
     for (let i = 0; i < 50 && alive.length; i++) {
       await new Promise((r) => setTimeout(r, 100));
@@ -177,12 +181,14 @@ PY`;
       const fs = require("node:fs");
       if (!fs.readFileSync("/proc/self/environ", "utf8").includes(${JSON.stringify(secret)})) { console.log("SETUP-FAILED"); process.exit(0); }
       const a = JSON.parse(process.env.ARGV_JSON), e = JSON.parse(process.env.CHILD_ENV_JSON);
-      const r = spawnSync(a[0], a.slice(1), { encoding: "utf8", env: e });
+      const r = spawnSync(a[0], a.slice(1), { encoding: "utf8", env: e, stdio: ["ignore", "pipe", "pipe", 3] });
       process.stdout.write(r.stdout + r.stderr);`;
     const r = spawnSync(process.execPath, ["-e", stand], {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!],
       env: { ...process.env, NEXUS_TEST_FAKE_PARENT_SECRET: secret, ARGV_JSON: JSON.stringify(wrapped.argv), CHILD_ENV_JSON: JSON.stringify(scrubbed) },
     });
+    wrapped.cleanup?.();
     assert.doesNotMatch(r.stdout, /SETUP-FAILED/);
     const [leaks, procs] = r.stdout.trim().split("\n");
     assert.equal(leaks, "0", `a sandboxed process read the parent's environ: ${r.stdout} ${r.stderr}`);
@@ -218,6 +224,15 @@ describe("a workspace that is, contains or sits under HOME does not re-expose cr
     assert.equal(fs.readFileSync(path.join(home, ".ssh/id_test"), "utf8"), "SENTINEL-SSH");
   });
 
+  test("workspace = HOME cannot create a receipt key in an absent config directory on the host", () => {
+    const { home } = throwawayHome();
+    const receiptKey = path.join(home, ".config", "nexus", "receipt.key");
+    assert.equal(fs.existsSync(path.dirname(receiptKey)), false);
+    const r = sandboxRun('mkdir -p "$HOME/.config/nexus" && printf forged > "$HOME/.config/nexus/receipt.key"', home);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(fs.existsSync(receiptKey), false, "writes are confined to the sandbox's temporary config overlay");
+  });
+
   test("workspace = HOME/proj behaves as before", () => {
     const { home } = throwawayHome();
     seed(home);
@@ -232,19 +247,21 @@ describe("a workspace that is, contains or sits under HOME does not re-expose cr
     seed(home);
     const parent = path.dirname(home);
     const wrapped = wrapSandboxedCommand(`cat ${home}/.ssh/id_test ${home}/.config/nexus/config.env ${home}/.cargo/credentials.toml 2>&1; cat ${home}/proj/a.txt`, parent, { mode: "bwrap" });
-    const r = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment() });
+    const r = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!] });
+    wrapped.cleanup?.();
     assert.doesNotMatch(r.stdout + r.stderr, /SENTINEL/);
     assert.match(r.stdout, /ordinary/);
     assert.ok(sandboxWorkspaceOverlays(parent).dirs.includes(path.join(home, ".ssh")));
   });
 
-  test("the overlay set is a pure function: only existing denied paths inside the workspace", () => {
+  test("the overlay set is a pure function and protects absent credential directories", () => {
     const { home } = throwawayHome();
     seed(home);
     const o = sandboxWorkspaceOverlays(home);
     assert.ok(o.dirs.includes(path.join(home, ".ssh")) && o.dirs.includes(path.join(home, ".aws")) && o.dirs.includes(path.join(home, ".config/nexus")));
     assert.ok(o.files.includes(path.join(home, ".netrc")) && o.files.includes(path.join(home, ".cargo/credentials.toml")));
-    assert.ok(!o.dirs.includes(path.join(home, ".gnupg")), "absent paths are not overlaid");
+    assert.ok(o.dirs.includes(path.join(home, ".gnupg")), "absent credential directories are overlaid before a command can create them");
+    assert.ok(!o.dirs.includes(path.join(home, ".local")), "broad toolchain parents remain available when only safe children are mounted");
     assert.deepEqual(sandboxWorkspaceOverlays("/var/tmp/definitely-not-home-xyz"), { dirs: [], files: [] });
   });
 });
@@ -343,11 +360,12 @@ describe("the state root is hidden from --sandbox commands and workers (PA-3)", 
   /** The read-only profile as the product runs it: the workspace descriptor is inherited as fd 3. */
   const readOnlyRun = (command: string, workspace: string) => {
     const fd = fs.openSync(workspace, "r");
+    let wrapped: ReturnType<typeof wrapSandboxedCommand> | undefined;
     try {
-      const wrapped = wrapSandboxedCommand(command, workspace, { mode: "bwrap", readOnlyHost: true, workspaceFd: 3, network: false });
+      wrapped = wrapSandboxedCommand(command, workspace, { mode: "bwrap", readOnlyHost: true, workspaceFd: 3, network: false });
       assert.equal(wrapped.sandboxed, true, wrapped.warning);
-      return spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", fd] });
-    } finally { fs.closeSync(fd); }
+      return spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", fd, wrapped.seccompFd!] });
+    } finally { wrapped?.cleanup?.(); fs.closeSync(fd); }
   };
 
   test("workspace = $HOME: a command can neither read, rewrite nor rename ~/.nexus", { skip: SKIP }, () => {

@@ -32,7 +32,7 @@ test("duplicate release cannot close an unrelated reused descriptor", () => fixt
   finally { fs.closeSync(unrelated); }
 }));
 
-test("unsafe guards and missing lock utility fail closed", () => fixture(root => {
+test("unsafe guards and a failed native lock provider fail closed", () => fixture(root => {
   const target = path.join(root, "target");
   fs.writeFileSync(target, "unchanged", { mode: 0o600 });
   const link = path.join(root, "link"); fs.symlinkSync(target, link);
@@ -42,7 +42,9 @@ test("unsafe guards and missing lock utility fail closed", () => fixture(root =>
   fs.chmodSync(target, 0o600);
   fs.linkSync(target, path.join(root, "hardlink"));
   assert.throws(() => acquireFileGuard(target), /hard links/);
-  assert.throws(() => acquireFileGuard(path.join(root, "missing"), { utility: path.join(root, "absent") }), /unavailable/);
+  assert.throws(() => acquireFileGuard(path.join(root, "missing"), {
+    lock: () => { throw new Error("native lock provider unavailable"); },
+  }), /unavailable/);
   assert.equal(fs.readFileSync(target, "utf8"), "unchanged");
 }));
 
@@ -64,8 +66,8 @@ test("background collection skips an externally held store", () => fixture(root 
 test("kernel ownership is released when the owning process is killed", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-guard-kill-"));
   const file = path.join(root, "guard");
-  const code = `const fs=require('node:fs'); const {spawnSync}=require('node:child_process'); const fd=fs.openSync(${JSON.stringify(file)},'w',0o600); const r=spawnSync('/usr/bin/flock',['-n','3'],{stdio:['ignore','ignore','ignore',fd]}); if(r.status!==0)process.exit(2); console.log('READY'); setInterval(()=>{},1000);`;
-  const child = spawn(process.execPath, ["-e", code], { stdio: ["ignore", "pipe", "pipe"] });
+  const code = `import * as fs from 'node:fs'; import { flockSync } from 'fs-ext-extra-prebuilt'; const fd=fs.openSync(${JSON.stringify(file)},'w',0o600); flockSync(fd,'exnb'); console.log('READY'); setInterval(()=>{},1000);`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
   try {
     await new Promise<void>((resolve, reject) => {

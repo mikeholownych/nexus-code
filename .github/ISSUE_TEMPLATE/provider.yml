@@ -1,0 +1,55 @@
+name: Provider catalog entry
+description: Propose a new cloud provider for the shipped catalog, or correct an existing entry.
+title: "[provider] "
+labels:
+  - enhancement
+  - lane:provider
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The catalog holds OpenAI-compatible providers that authenticate with a key. Never paste a key, token or account identifier.
+        Account- or region-specific endpoints carry no URL in the catalog; the operator supplies it.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request
+      options:
+        - New provider
+        - Correction to an existing entry
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider name and proposed id
+      placeholder: Example Cloud (example-cloud)
+    validations:
+      required: true
+  - type: input
+    id: docs
+    attributes:
+      label: Public API documentation
+      description: A public page that documents the endpoint and authentication.
+      placeholder: https://
+    validations:
+      required: true
+  - type: input
+    id: base_url
+    attributes:
+      label: Base URL (HTTPS)
+      description: Leave blank if each account or region has its own endpoint.
+  - type: input
+    id: credential_env
+    attributes:
+      label: Credential environment variable
+      placeholder: EXAMPLE_API_KEY
+    validations:
+      required: true
+  - type: textarea
+    id: models
+    attributes:
+      label: Model ids and how you verified them
+      description: Model ids, and how you confirmed the endpoint and ids without sharing a key.
+    validations:
+      required: true

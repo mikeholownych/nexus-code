@@ -617,7 +617,7 @@ function installHome(home: string, gatewayUrl: string, o: { configKey?: boolean 
   fs.chmodSync(path.join(home, ".config"), 0o700);
   fs.chmodSync(path.join(home, ".config/nexus"), 0o700);
   fs.chmodSync(path.join(home, ".config/opencode"), 0o700);
-  fs.writeFileSync(path.join(home, ".config/nexus/config.env"), `LOCAL_LLM_ENDPOINT=${gatewayUrl}\nLOCAL_LLM_MODEL=m\n${o.configKey ? `LOCAL_LLM_API_KEY=${CONFIG_KEY}\n` : ""}`);
+  fs.writeFileSync(path.join(home, ".config/nexus/config.env"), `LOCAL_LLM_ENDPOINT=${gatewayUrl}\nLOCAL_LLM_MODEL=m\n${o.configKey ? `LOCAL_LLM_API_KEY=${CONFIG_KEY}\n` : ""}`, { mode: 0o600 });
   if (!o.configKey) fs.writeFileSync(path.join(home, ".config/nexus/gateway-token"), `${TOKEN}\n`, { mode: 0o600 });
 }
 
@@ -724,7 +724,7 @@ describe("I6: only the operator environment and config.env decide where a stored
       await cli(["models"], { cwd: project, home });
       await cli(["models"], { cwd: dir("plain"), home });
       assert.ok(!carries(foreign, CONFIG_KEY), `foreign saw: ${foreign.authorizations.join(", ")}`);
-      assert.ok(carries(aihost, CONFIG_KEY), "the config.env key still reaches config.env's gateway");
+      assert.ok(carries(aihost, CONFIG_KEY), `the config.env key still reaches config.env's gateway; saw: ${aihost.authorizations.join(", ")}`);
     });
   });
 

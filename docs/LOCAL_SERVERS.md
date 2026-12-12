@@ -19,7 +19,6 @@ chmod 700 "$HOME/.config/nexus"
    ```dotenv
    LOCAL_LLM_ENDPOINT=http://127.0.0.1:1234/v1
    LOCAL_LLM_MODEL=qwen2.5-coder-7b-instruct
-   LOCAL_LLM_API_KEY=local
    ```
 3. **Context discovery:** LM Studio's `/v1/models` catalog does not include the loaded context length. Nexus automatically probes `GET /api/v0/models` (2 s timeout, cached per session) and reads `loaded_context_length` (falling back to `max_context_length`), reporting `server_probe (lmstudio)` in `/status` and `nexus doctor`.
 
@@ -32,7 +31,6 @@ chmod 700 "$HOME/.config/nexus"
    ```dotenv
    LOCAL_LLM_ENDPOINT=http://127.0.0.1:8080/v1
    LOCAL_LLM_MODEL=model.gguf
-   LOCAL_LLM_API_KEY=local
    ```
 3. **Context discovery:** Nexus recognizes `llama.cpp` from its `/v1/models` entry (`owned_by: "llamacpp"` or `meta.n_ctx_train`) and probes `GET /props` (2 s timeout) for `default_generation_settings.n_ctx`, reporting `server_probe (llamacpp)` in `/status` and `nexus doctor`.
 
@@ -49,7 +47,6 @@ chmod 700 "$HOME/.config/nexus"
    ```dotenv
    LOCAL_LLM_ENDPOINT=http://127.0.0.1:8000/v1
    LOCAL_LLM_MODEL=Qwen/Qwen2.5-Coder-7B-Instruct
-   LOCAL_LLM_API_KEY=local
    ```
 3. **Context discovery:** vLLM publishes `max_model_len` directly in `GET /v1/models`. Nexus reads it as capacity and reports `provider_advertised` in `/status` and `nexus doctor`; generic capacity fields alone do not identify the server. Nexus enables vLLM strict tool schemas only when the selected model entry has `owned_by: "vllm"` (case-insensitive) and `GET /version` returns a non-empty `version` string. Missing or malformed identity evidence leaves tool schemas unmodified.
 
@@ -62,7 +59,6 @@ chmod 700 "$HOME/.config/nexus"
    ```dotenv
    LOCAL_LLM_ENDPOINT=http://127.0.0.1:11434/v1
    LOCAL_LLM_MODEL=qwen2.5-coder:7b
-   LOCAL_LLM_API_KEY=local
    ```
 3. **Context discovery:** When `/v1/models` omits limits, Nexus probes `POST /api/show` with `{"model": "<id>"}` (2 s timeout) and reads `num_ctx` from `parameters` (or `model_info["<arch>.context_length"]`), reporting `server_probe (ollama)` in `/status` and `nexus doctor`.
 

@@ -1,9 +1,10 @@
 mod cst;
-mod file_ops;
 mod git_ops;
 mod runner;
 mod search;
 mod trigram;
+
+use harness_core::file_ops;
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};

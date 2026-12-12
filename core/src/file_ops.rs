@@ -244,12 +244,68 @@ pub fn verify_descriptor_confinement<F: AsRawFd>(
             }
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        // macOS PATH_MAX. F_GETPATH writes one NUL-terminated absolute path and does not keep the pointer.
+        let mut buf = vec![0u8; 1024];
+        // SAFETY: `buf` is writable for its whole length, and F_GETPATH writes at most PATH_MAX bytes including the NUL.
+        let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return Err(format!(
+                "Security Violation: Failed to verify descriptor confinement (F_GETPATH): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let end = buf.iter().position(|&b| b == 0).ok_or_else(|| {
+            "Security Violation: F_GETPATH returned an unterminated descriptor path".to_owned()
+        })?;
+        let opened = Path::new(OsStr::from_bytes(&buf[..end]));
+        let canon = opened.canonicalize().map_err(|e| {
+            format!("Security Violation: Failed to canonicalize descriptor path: {e}")
+        })?;
+        if !canon.starts_with(base_canon) {
+            return Err(format!(
+                "Security Violation: File descriptor points outside workspace jail: {}",
+                canon.display()
+            ));
+        }
+        let same_object = descriptor_matches_path(file, &canon).map_err(|e| {
+            format!("Security Violation: Failed to verify descriptor path identity: {e}")
+        })?;
+        if !same_object {
+            return Err(format!(
+                "Security Violation: Descriptor path changed while verifying confinement: {}",
+                canon.display()
+            ));
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = file;
         let _ = base_canon;
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn descriptor_matches_path<F: AsRawFd>(file: &F, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut opened = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `opened` points to writable storage for a libc stat structure.
+    if unsafe { libc::fstat(file.as_raw_fd(), opened.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstat initialized the structure after returning success.
+    let opened = unsafe { opened.assume_init() };
+    let named = fs::metadata(path)?;
+    #[cfg(target_os = "macos")]
+    let identity_matches = opened.st_dev as u64 == named.dev() && opened.st_ino == named.ino();
+    #[cfg(target_os = "linux")]
+    let identity_matches = opened.st_dev == named.dev() && opened.st_ino == named.ino();
+    Ok(identity_matches)
 }
 
 static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -458,6 +514,29 @@ fn is_binary_file_descriptor(mut file: &File) -> io::Result<bool> {
     Ok(buffer[..bytes_read].contains(&0))
 }
 
+/// Reads at most `cap` bytes from the current position. More than `cap` bytes is an error:
+/// callers must not map or buffer an unbounded file.
+fn read_bounded(file: &File, cap: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    file.take((cap as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read file: {e}"))?;
+    if buf.len() > cap {
+        return Err(format!("File exceeds the {cap} byte read limit"));
+    }
+    Ok(buf)
+}
+
+fn bounded_line_count(file: &File, opened_size: u64) -> Result<Option<usize>, String> {
+    if opened_size > MAX_READ_BYTES as u64 {
+        return Ok(None);
+    }
+    let bytes = read_bounded(file, MAX_READ_BYTES)?;
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    let has_trailing = bytes.last().map(|&b| b != b'\n').unwrap_or(false);
+    Ok(Some(if has_trailing { newlines + 1 } else { newlines }))
+}
+
 /// Helper to verify a file is not binary
 #[allow(dead_code)]
 fn is_binary_file(path: &Path) -> io::Result<bool> {
@@ -531,53 +610,27 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
     }
 
     let (total, start, end, numbered_content) = if file_size > 0 {
-        // High-performance Memory-Mapped I/O (Candidate #07)
-        if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-            let text = String::from_utf8_lossy(&mmap);
-            let lines: Vec<&str> = text.lines().collect();
-            let total = lines.len();
-            let start = args.start_line.unwrap_or(1).max(1);
-            let end = args.end_line.unwrap_or(total).min(total);
+        let bytes = read_bounded(&file, MAX_READ_BYTES)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let total = lines.len();
+        let start = args.start_line.unwrap_or(1).max(1);
+        let end = args.end_line.unwrap_or(total).min(total);
 
-            if start > total && total > 0 {
-                return Err(format!(
-                    "start_line ({start}) exceeds total lines ({total})"
-                ));
-            }
-
-            let mut numbered_content = String::new();
-            if total > 0 && start <= end {
-                for (idx, line) in lines[start - 1..end].iter().enumerate() {
-                    let line_num = start + idx;
-                    numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
-                }
-            }
-            (total, start, end, numbered_content)
-        } else {
-            let reader = BufReader::new(file);
-            let all_lines: Vec<String> = reader
-                .lines()
-                .collect::<Result<_, _>>()
-                .map_err(|e| format!("Failed to read lines: {e}"))?;
-            let total = all_lines.len();
-            let start = args.start_line.unwrap_or(1).max(1);
-            let end = args.end_line.unwrap_or(total).min(total);
-
-            if start > total && total > 0 {
-                return Err(format!(
-                    "start_line ({start}) exceeds total lines ({total})"
-                ));
-            }
-
-            let mut numbered_content = String::new();
-            if total > 0 && start <= end {
-                for (idx, line) in all_lines[start - 1..end].iter().enumerate() {
-                    let line_num = start + idx;
-                    numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
-                }
-            }
-            (total, start, end, numbered_content)
+        if start > total && total > 0 {
+            return Err(format!(
+                "start_line ({start}) exceeds total lines ({total})"
+            ));
         }
+
+        let mut numbered_content = String::new();
+        if total > 0 && start <= end {
+            for (idx, line) in lines[start - 1..end].iter().enumerate() {
+                let line_num = start + idx;
+                numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
+            }
+        }
+        (total, start, end, numbered_content)
     } else {
         (0, 1, 0, String::new())
     };
@@ -1419,6 +1472,9 @@ pub fn delete_file(args: DeleteFileArgs, base_dir: &Path) -> Result<DeleteFileRe
 }
 
 pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::PathBuf, String> {
+    if rel_path.contains('\0') {
+        return Err("Security Violation: Path contains NUL byte".to_string());
+    }
     // Cross-platform path normalization (Candidate #50)
     let clean_rel = rel_path.trim().replace('\\', "/");
     let base_canon = base_dir
@@ -1560,15 +1616,8 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
                 // Count lines only within the read tool's limit. Use the opened descriptor's size, not the path
                 // metadata read earlier: the file may have grown or been replaced since.
                 let opened_size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-                if !is_bin && opened_size <= MAX_READ_BYTES as u64 {
-                    if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-                        let newlines = mmap.iter().filter(|&&b| b == b'\n').count();
-                        let has_trailing = mmap.last().map(|&b| b != b'\n').unwrap_or(false);
-                        line_count = Some(if has_trailing { newlines + 1 } else { newlines });
-                    } else {
-                        let reader = BufReader::new(file);
-                        line_count = Some(reader.lines().count());
-                    }
+                if !is_bin {
+                    line_count = bounded_line_count(&file, opened_size)?;
                 }
             }
         }
@@ -2041,6 +2090,7 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::io::Write;
 
     struct FailsAfterFirstRead(bool);
@@ -2072,6 +2122,51 @@ mod tests {
         let reader = BufReader::new(std::io::Cursor::new(bytes));
         let lines = read_all_lines(reader).unwrap();
         assert_eq!(lines, ["valid prefix", "invalid: \u{fffd}", "last line"]);
+    }
+
+    #[test]
+    fn read_bounded_rejects_growth_after_open_and_accepts_exact_cap() {
+        let path = std::env::temp_dir().join(format!("nexus-read-bounded-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"1234").unwrap();
+        let exact = File::open(&path).unwrap();
+        assert_eq!(read_bounded(&exact, 4).unwrap(), b"1234");
+
+        let opened_before_growth = File::open(&path).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"5")
+            .unwrap();
+        assert!(
+            read_bounded(&opened_before_growth, 4)
+                .unwrap_err()
+                .contains("4 byte read limit")
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn bounded_line_count_propagates_growth_after_the_size_gate() {
+        let path =
+            std::env::temp_dir().join(format!("nexus-line-count-growth-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, b"small\n").unwrap();
+        let opened = File::open(&path).unwrap();
+        let opened_size = opened.metadata().unwrap().len();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&vec![b'x'; MAX_READ_BYTES])
+            .unwrap();
+        assert!(
+            bounded_line_count(&opened, opened_size)
+                .unwrap_err()
+                .contains("read limit")
+        );
+        let _ = fs::remove_file(path);
     }
 
     #[test]
@@ -2516,7 +2611,45 @@ mod tests {
         // 2. Direct descriptor verification on escaping symlink descriptor
         let sym_f = File::open(&sym_file).unwrap();
         let res = verify_descriptor_confinement(&sym_f, &ws_canon);
-        assert!(res.is_err());
+        #[cfg(target_os = "macos")]
+        let descriptor_diagnostic = |file: &File| {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::MetadataExt;
+            let mut path_buf = vec![0u8; 1024];
+            // SAFETY: F_GETPATH writes a NUL-terminated path into the writable buffer.
+            let rc =
+                unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path_buf.as_mut_ptr()) };
+            let raw = if rc == -1 {
+                format!("F_GETPATH failed: {}", std::io::Error::last_os_error())
+            } else {
+                let end = path_buf
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(path_buf.len());
+                let raw = Path::new(std::ffi::OsStr::from_bytes(&path_buf[..end]));
+                let canonical = raw.canonicalize().map(|path| path.display().to_string());
+                let fd = file.metadata().map(|meta| (meta.dev(), meta.ino()));
+                let path_identity = fs::metadata(raw).map(|meta| (meta.dev(), meta.ino()));
+                format!(
+                    "raw={raw:?} canonical={canonical:?} workspace={ws_canon:?} fd={fd:?} path={path_identity:?}"
+                )
+            };
+            raw
+        };
+        assert!(
+            res.is_err(),
+            "external symlink descriptor was accepted: {}",
+            {
+                #[cfg(target_os = "macos")]
+                {
+                    descriptor_diagnostic(&sym_f)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    String::new()
+                }
+            }
+        );
         assert!(
             res.unwrap_err()
                 .contains("File descriptor points outside workspace jail")
@@ -2548,6 +2681,30 @@ mod tests {
         assert!(write_res.is_err());
         // Verify external file was NOT overwritten
         assert_eq!(fs::read_to_string(&ext_file).unwrap(), "external secret");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_descriptor_path_identity_rejects_replaced_file() {
+        let root =
+            std::env::temp_dir().join(format!("test_descriptor_identity_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let opened_path = root.join("opened.txt");
+        let replacement_path = root.join("replacement.txt");
+        fs::write(&opened_path, "opened object").unwrap();
+        fs::write(&replacement_path, "replacement object").unwrap();
+        let opened = File::open(&opened_path).unwrap();
+
+        assert!(descriptor_matches_path(&opened, &opened_path).unwrap());
+        fs::rename(&opened_path, root.join("moved.txt")).unwrap();
+        fs::rename(&replacement_path, &opened_path).unwrap();
+        assert!(
+            !descriptor_matches_path(&opened, &opened_path).unwrap(),
+            "a replacement at F_GETPATH's returned path must not be trusted for the open descriptor"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

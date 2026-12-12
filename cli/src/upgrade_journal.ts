@@ -11,7 +11,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { acquireFileGuard, releaseFileGuard, type FileGuard } from "./core/file_guard.js";
+import { acquireFileGuard, releaseFileGuard, type FileGuard, type FileLockProvider } from "./core/file_guard.js";
 import { withStateStoreGuard, STATE_RESTORE_PENDING_FILE, STATE_STORE_GUARD_FILE } from "./core/state_store_guard.js";
 import { restoreFromSources, stateRoot } from "./core/state_restore.js";
 import { verifyInstalledRuntime } from "./upgrade_health.js";
@@ -441,17 +441,15 @@ export interface RecoveryOutcome {
  */
 export type ReclaimGuard = FileGuard;
 
-const FLOCK_UTILITY = "/usr/bin/flock";
-
 /**
  * Acquires the reclaim guard. Returns null on contention (another live
  * reclaimer holds the kernel lock) and throws on any unsupported or failed
  * prerequisite so callers fail closed instead of proceeding unserialized.
- * The utility path is injectable so tests can demonstrate fail-closed
- * behavior without modifying the real system utility.
+ * The lock provider is injectable so tests can demonstrate fail-closed
+ * behavior without modifying the host.
  */
-export function acquireReclaimGuard(guardPath: string, flockUtility: string = FLOCK_UTILITY): ReclaimGuard | null {
-  return acquireFileGuard(guardPath, { utility: flockUtility, label: "Reclaim guard" });
+export function acquireReclaimGuard(guardPath: string, lock?: FileLockProvider): ReclaimGuard | null {
+  return acquireFileGuard(guardPath, { lock, label: "Reclaim guard" });
 }
 
 export function releaseReclaimGuard(guard: ReclaimGuard | null): void {

@@ -396,7 +396,7 @@ export class FlightRecorder {
 }
 
 /** The records of a flight log in file order; `null` marks a non-empty line that is not a JSON object. */
-function parseFlightLines(text: string): Array<FlightEvent | null> {
+export function parseFlightLines(text: string): Array<FlightEvent | null> {
   const records: Array<FlightEvent | null> = [];
   for (const line of text.split("\n")) {
     if (line.trim().length === 0) continue;
@@ -408,6 +408,15 @@ function parseFlightLines(text: string): Array<FlightEvent | null> {
     }
   }
   return records;
+}
+
+/** Verify one explicitly selected flight log. Missing, unreadable, empty and ambiguous selection are caller errors. */
+export function verifyFlightLog(logPath: string): ChainVerdict {
+  if (fs.statSync(logPath).size > HARD_MAX_FLIGHT_LOG_BYTES) throw new Error("flight log exceeds the supported size limit");
+  const text = fs.readFileSync(logPath, "utf-8");
+  const records = parseFlightLines(text);
+  if (records.length === 0) throw new Error("flight log contains no records");
+  return verifyChain(records);
 }
 
 /**

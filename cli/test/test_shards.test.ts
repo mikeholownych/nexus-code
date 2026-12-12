@@ -5,6 +5,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { MAX_SHARDS, allShardsPassed, durationKey, listCliTestFiles, loadTestDurations, mergeDurationMaps, parseShardSpec, partitionTestFiles, runShards, selectShardFiles } from "../scripts/test_shards.mjs";
+import { UNIT_FILES } from "../scripts/test_tiers.mjs";
+
+test("sandbox network policy tests run in the unit coverage tier", () => {
+  assert.ok(UNIT_FILES.includes("test/sandbox_network_allowlist.test.ts"));
+});
 
 test("CLI test sharding assigns every file once and keeps shared evaluator mount tests together", () => {
   const files = [
@@ -52,6 +57,9 @@ test("shard K of N covers every file exactly once for N = 1, 2, 4 and 8, whateve
 test("the real suite file list is covered exactly once by 4 and by 8 shards", () => {
   const files = listCliTestFiles();
   assert.ok(files.length > 100, "the real list is the whole suite");
+  assert.ok(files.includes("test/security_review_gate.test.mjs"), "standalone GOV-1 tests are in the maintained shard list");
+  const defaultRunner = fs.readFileSync(path.resolve(import.meta.dirname, "../scripts/run_tests.mjs"), "utf8");
+  assert.match(defaultRunner, /listCliTestFiles/, "the default test runner uses the same maintained file list");
   for (const total of [4, 8]) {
     const shards = Array.from({ length: total }, (_, i) => selectShardFiles(files, { index: i + 1, total }));
     assert.equal(shards.flat().length, files.length, `${total} shards hold as many entries as there are files`);
@@ -117,7 +125,11 @@ test("both CLI shards execute every file once with separate throwaway homes", as
       else process.env.NEXUS_TEST_DURATIONS_OUT = previousDurationsOut;
     }
     const measured = JSON.parse(fs.readFileSync(durationsOut, "utf8"));
-    assert.equal(Object.keys(measured).length, 4, "both concurrent processes' durations land in the one output file");
+    assert.equal(
+      Object.keys(measured).length,
+      4,
+      `both concurrent processes should record one duration per fixture file: ${JSON.stringify(measured)}`,
+    );
     assert.ok(Object.values(measured).every((seconds) => typeof seconds === "number" && seconds >= 0));
     assert.deepEqual(fs.readdirSync(path.dirname(durationsOut)), ["test-durations.json"], "the per-process parts are removed");
     const observed = fs.readdirSync(markers);

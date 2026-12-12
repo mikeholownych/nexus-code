@@ -64,15 +64,9 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
       `git status --porcelain must be completely clean; found:\n${status}`
     );
 
-    // Verify .git/info/exclude contains .nexus/
-    const excludePath = execFileSync("git", ["rev-parse", "--git-path", "info/exclude"], {
-      cwd: gitRepoDir,
-      encoding: "utf-8",
-    }).trim();
-    const resolvedExclude = path.isAbsolute(excludePath) ? excludePath : path.resolve(gitRepoDir, excludePath);
-    assert.strictEqual(fs.existsSync(resolvedExclude), true, "info/exclude must exist");
-    const excludeContent = fs.readFileSync(resolvedExclude, "utf-8");
-    assert.ok(excludeContent.includes(".nexus/"), "info/exclude must contain .nexus/");
+    // The self-contained rule is authoritative; writing Git metadata is best effort on unusual Git directories.
+    const selfIgnorePath = path.join(gitRepoDir, ".nexus", ".gitignore");
+    assert.strictEqual(fs.readFileSync(selfIgnorePath, "utf-8").trim(), "*");
   });
 
   test("WorktreeManager defers .nexus exclusion until it creates workspace state", () => {
@@ -94,7 +88,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     assert.equal(wm.discardWorktree("exclude-test").success, true);
   });
 
-  test("unavailable exclude metadata does not prevent startup or expose flight state", () => {
+  test("unavailable exclude metadata does not prevent startup or expose flight state", { skip: process.getuid?.() === 0 ? "mode 0444 does not deny the root user" : false }, () => {
     const excludePath = path.resolve(gitRepoDir, ".git", "info", "exclude");
     fs.writeFileSync(excludePath, "");
     fs.chmodSync(excludePath, 0o444);
@@ -154,7 +148,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     assert.equal(fs.existsSync(path.join(linkedNestedWorkspace, ".nexus", "flights")), false);
   });
 
-  test("a subdirectory workspace protects root worktree state when Git metadata is unavailable", () => {
+  test("a subdirectory workspace protects root worktree state when Git metadata is unavailable", { skip: process.getuid?.() === 0 ? "mode 0444 does not deny the root user" : false }, () => {
     const workspace = path.join(gitRepoDir, "packages", "app");
     fs.mkdirSync(workspace, { recursive: true });
     const excludePath = path.resolve(gitRepoDir, ".git", "info", "exclude");
@@ -179,7 +173,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     }
   });
 
-  test("an ineffective read-only self-ignore rule blocks flight state writes", () => {
+  test("an ineffective read-only self-ignore rule blocks flight state writes", { skip: process.getuid?.() === 0 ? "mode 0444 does not deny the root user" : false }, () => {
     const nexusDir = path.join(gitRepoDir, ".nexus");
     fs.mkdirSync(nexusDir);
     const selfIgnorePath = path.join(nexusDir, ".gitignore");
@@ -195,10 +189,11 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     ensureGitExclude(gitRepoDir);
     ensureGitExclude(gitRepoDir);
 
-    const excludePath = path.resolve(gitRepoDir, ".git", "info", "exclude");
-    const content = fs.readFileSync(excludePath, "utf-8");
-    const matches = content.match(/\.nexus\//g);
-    // .nexus/, .nexus/worktrees/, .nexus/flights/ each contain .nexus/ once
-    assert.ok(matches && matches.length === 3, "Idempotent exclude calls must not duplicate entries");
+    const selfIgnorePath = path.join(gitRepoDir, ".nexus", ".gitignore");
+    assert.strictEqual(fs.readFileSync(selfIgnorePath, "utf-8").trim(), "*");
+    assert.doesNotThrow(() => execFileSync("git", ["check-ignore", "--quiet", "--no-index", "--", ".nexus/__probe__"], {
+      cwd: gitRepoDir,
+      stdio: "ignore",
+    }));
   });
 });

@@ -24,6 +24,48 @@ import { countDiffLines, previewDiff, visibleControls } from "./file_diff.js";
 import type { ChatMessage, ApprovalMode } from "./types.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { STEERING_PREFIX } from "./core/objective.js";
+import type { ValidationReceipt } from "./core/candidate.js";
+import { UsageLedger, type InferenceReceipt } from "./usage.js";
+import type { TurnUsage } from "./protocol.js";
+
+/** A receipt is attributable only to this turn's own passing verification and still-valid candidate. */
+export function bindTurnReceiptId(receipt: ValidationReceipt | null, turn: TurnResult): string | undefined {
+  if (
+    !receipt ||
+    receipt.status !== "PASSED" ||
+    typeof receipt.receiptId !== "string" ||
+    receipt.receiptId.length === 0 ||
+    receipt.invalidationReason !== undefined ||
+    receipt.invalidatedAt !== undefined ||
+    turn.outcome !== "VERIFIED" ||
+    turn.verification?.status !== "PASSED" ||
+    !turn.verification.candidateId ||
+    receipt.candidateId !== turn.verification.candidateId
+  ) return undefined;
+  return receipt.receiptId;
+}
+
+/** Sum complete provider-reported fields for one turn; ambiguous requests suppress the aggregate. */
+export function sumTurnUsage(receipts: readonly InferenceReceipt[]): TurnUsage | undefined {
+  if (receipts.length === 0 || receipts.some((receipt) => receipt.usageConfidence !== "provider" || receipt.usage === undefined)) {
+    return undefined;
+  }
+  const reports = receipts.map((receipt) => receipt.usage!);
+  const result: TurnUsage = {};
+  for (const field of ["inputTokens", "outputTokens"] as const) {
+    const values = reports.map((report) => report[field]);
+    if (values.every((value): value is number => typeof value === "number" && Number.isFinite(value))) {
+      result[field] = values.reduce((sum, value) => sum + value, 0);
+    }
+  }
+  if (receipts.every((receipt) => receipt.costConfidence === "provider-reported")) {
+    const values = reports.map((report) => report.costUsd);
+    if (values.every((value): value is number => typeof value === "number" && Number.isFinite(value))) {
+      result.costUsd = values.reduce((sum, value) => sum + value, 0);
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
 
 /** Bounded ACP history replay: pages stay small and complete transcripts never exceed this connection budget. */
 const HISTORY_PAGE_TARGET_BYTES = 32 * 1024;
@@ -93,9 +135,11 @@ import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
+import { AmbiguousSessionResumeError, type SessionData } from "./session.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
-import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig } from "./sandbox.js";
+import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig, sandboxStartupRefusal } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
+import { verifyFlightLog } from "./flight.js";
 
 export interface SidecarOptions {
   app: ApplicationCore;
@@ -160,6 +204,8 @@ export class SidecarServer {
   private negotiated?: { protocol: number; experimental: readonly string[] };
   /** A valid initialize request found no common version; block commands until a compatible retry or shutdown. */
   private unsupportedProtocol?: string;
+  /** A protocol resume failed after restoration began; refuse new turns until a complete resume succeeds. */
+  private resumeRecoveryRequired = false;
 
   constructor(options: SidecarOptions) {
     this.app = options.app;
@@ -254,9 +300,39 @@ export class SidecarServer {
         this.initialize(command.id, command.protocol_min ?? PROTOCOL_VERSION, command.protocol_max ?? PROTOCOL_VERSION, command.experimental === true);
         return;
       case "prompt.submit":
+        if (this.resumeRecoveryRequired) {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
+          return;
+        }
         this.submit(command.id, command.text);
         return;
+      case "session.resume":
+        if (!this.requireExperimental("session.resume", command.id)) return;
+        if (this.activeTurn) {
+          this.emit({ type: "error", id: command.id, code: "BUSY", message: "A turn is active; session.resume is unavailable until it finishes." });
+          return;
+        }
+        this.resumeProtocolSession(command.id, command.session);
+        return;
+      case "receipt.verify":
+        if (!this.requireExperimental("receipt.verify", command.id)) return;
+        if (this.activeTurn) {
+          this.emit({ type: "error", id: command.id, code: "BUSY", message: "A turn is active; receipt.verify is unavailable until it finishes." });
+          return;
+        }
+        try {
+          const recorder = this.app.getAgent().getFlightRecorder();
+          if (!recorder) throw new Error("current session has no flight recorder");
+          this.emit({ type: "receipt.verify.result", id: command.id, verdict: verifyFlightLog(recorder.getLogPath()) });
+        } catch {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "The current session flight log is missing or unreadable; its integrity was not verified." });
+        }
+        return;
       case "steer":
+        if (this.resumeRecoveryRequired) {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
+          return;
+        }
         this.steer(command.id, command.text);
         return;
       case "cancel":
@@ -278,6 +354,10 @@ export class SidecarServer {
         this.resolveCheckpointChoice(command.id, command.choice);
         return;
       case "slash":
+        if (this.resumeRecoveryRequired) {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
+          return;
+        }
         this.slash(command.id, command.command, command.args);
         return;
       case "tool.detail":
@@ -854,6 +934,7 @@ export class SidecarServer {
     this.sessionTitle = label;
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     agent.setProgressListener(() => this.saveSession(label));
+    const usageStart = UsageLedger.global().all().length;
     let turn: TurnResult;
     try {
       turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
@@ -874,6 +955,13 @@ export class SidecarServer {
     const projected = projectTurn(turn);
     this.lastTurn = { heading, turn: projected };
     const summary = turn.execution === "COMPLETED" ? agent.getCompletionSummary() : undefined;
+    let receiptId: string | undefined;
+    try {
+      receiptId = bindTurnReceiptId(this.app.getActiveValidationReceipt(), turn);
+    } catch {
+      // A receipt lookup failure must not stop or mislabel a completed turn.
+    }
+    const usage = sumTurnUsage(UsageLedger.global().all().slice(usageStart));
     this.emit({
       type: "turn.result",
       turn_id: turnId,
@@ -884,6 +972,8 @@ export class SidecarServer {
         ? { summary: summary.summary, ...(summary.notes ? { notes: summary.notes } : {}) }
         : null,
       saved,
+      ...(receiptId !== undefined ? { receipt_id: receiptId } : {}),
+      ...(usage !== undefined ? { usage } : {}),
     });
   }
 
@@ -1226,16 +1316,19 @@ export class SidecarServer {
     return true;
   }
 
-  private resumeSession(id?: string): { ok: boolean; message: string } {
+  private resumeSession(id?: string, protocolRequestId?: string, preloadedSession?: SessionData): { ok: boolean; message: string } {
     const manager = this.app.getSessionManager();
-    let session;
+    let session: SessionData | null;
     try {
-      session = !id || id === "latest" ? manager.getLatestSession() : manager.loadSession(id);
+      session = preloadedSession ?? (!id || id === "latest" ? manager.getLatestSession() : manager.loadSession(id));
     } catch (err: any) {
       return { ok: false, message: err.message };
     }
     if (!session) return { ok: false, message: `Session not found: ${id || "latest"}` };
     if (!Array.isArray(session.messages)) return { ok: false, message: `Session ${session.id} is unreadable: it has no message list.` };
+    if (protocolRequestId && session.workspace && path.resolve(session.workspace) !== path.resolve(this.app.getConfig().workspace ?? process.cwd())) {
+      return { ok: false, message: "The requested session belongs to a different workspace." };
+    }
     if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
     this.sessionId = session.id;
@@ -1267,16 +1360,54 @@ export class SidecarServer {
         ? expectedArchived !== archive.messages.length
         : archive.messages.length > 0;
       if (archive.unreadableLines || archive.missingCompactions.length || invalidCommitted || unboundArchive || archiveCountMismatch) {
+        if (protocolRequestId) this.emit({ type: "session.resumed", id: protocolRequestId, session: session.id });
         this.emit({ type: "history", session: session.id, total: 0, page: 0, pages: 0, messages: [], error: "Retained session history is incomplete or failed integrity checks." });
       } else {
         const transcript = fullTranscript(this.app.getAgent().getMessages(), audit.trustedArchive);
+        if (protocolRequestId) this.emit({ type: "session.resumed", id: protocolRequestId, session: session.id });
         this.emitHistory(session.id, withHarnessProvenance(transcript), session.lastTurn, true);
       }
     } else {
+      if (protocolRequestId) this.emit({ type: "session.resumed", id: protocolRequestId, session: session.id });
       this.emitHistory(session.id, withHarnessProvenance(session.messages), session.lastTurn);
     }
     // The count of the conversation is in the history header shown just before; this names the session.
     return { ok: true, message: `Resumed session ${session.id}.` };
+  }
+
+  private resumeProtocolSession(requestId: string, sessionId: string): void {
+    const manager = this.app.getSessionManager();
+    let session: SessionData | null;
+    try {
+      session = manager.loadSession(sessionId);
+    } catch (err) {
+      if (err instanceof AmbiguousSessionResumeError) {
+        this.emit({ type: "error", id: requestId, code: "NOT_FOUND", message: `Session id is ambiguous: ${sessionId}` });
+      } else {
+        this.emit({ type: "error", id: requestId, code: "INTERNAL", message: `Could not read session ${sessionId}: ${errorText(err)}` });
+      }
+      return;
+    }
+    if (!session) {
+      this.emit({ type: "error", id: requestId, code: "NOT_FOUND", message: `Session not found: ${sessionId}` });
+      return;
+    }
+    if (session.id !== sessionId || !Array.isArray(session.messages)) {
+      this.emit({ type: "error", id: requestId, code: session.id !== sessionId ? "NOT_FOUND" : "INTERNAL", message: "The requested session record is invalid or unreadable." });
+      return;
+    }
+    try {
+      const result = this.resumeSession(sessionId, requestId, session);
+      if (!result.ok) {
+        this.emit({ type: "error", id: requestId, code: /different workspace/.test(result.message) ? "NOT_PERMITTED" : "INTERNAL", message: result.message });
+        return;
+      }
+      this.resumeRecoveryRequired = false;
+      this.emitSessionState();
+    } catch (err) {
+      this.resumeRecoveryRequired = true;
+      this.emit({ type: "error", id: requestId, code: "INTERNAL", message: errorText(err) });
+    }
   }
 
   /**
@@ -1489,6 +1620,7 @@ const PATH_FIELDS: Partial<Record<SidecarEvent["type"], readonly string[]>> = {
  * test/sidecar_projection.test.ts classifies every protocol event type.
  */
 export const FIELD_LIMITS: Partial<Record<SidecarEvent["type"], Readonly<Record<string, number>>>> = {
+  "session.resumed": { id: 160, session: 160 },
   "assistant.delta": { text: 64_000 },
   "steer.ack": { message: MAX_TEXT_FIELD, text: 64_000 },
   "file.diff": { path: 400, preview: 2 * DIFF_PREVIEW_CHARS, note: MAX_TEXT_FIELD },
@@ -1673,7 +1805,10 @@ async function main(argv: string[]): Promise<void> {
   const configLoadError = operatorConfigLoadError();
   if (configLoadError) throw new Error(`Configuration error: ${configLoadError.message}`);
   const options = program.opts();
-  const config = await autoDetectModel(buildConfig(options), { resuming: Boolean(options.resume) });
+  const configured = buildConfig(options);
+  const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
+  if (sandboxRefusal) throw new Error(sandboxRefusal);
+  const config = await autoDetectModel(configured, { resuming: Boolean(options.resume) });
   config.surface = "tui";
   const app = createAdmittedApplicationCore(config, { homeDir: home });
   let hub: SessionSocketServer | undefined;

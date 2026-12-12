@@ -8,12 +8,19 @@
 export const SANDBOX_PROFILE_NAMES = [":workspace", ":read-only", ":network"] as const;
 export type SandboxProfileName = (typeof SANDBOX_PROFILE_NAMES)[number];
 export type ProfileLabel = SandboxProfileName | "unconfined";
-export type SandboxProfileEngine = "auto" | "bwrap" | "docker" | "none";
+export type SandboxProfileEngine = "auto" | "bwrap" | "docker" | "seatbelt" | "none";
 
 export class SandboxProfileError extends Error {}
 
-const VALID_VALUES = "auto, bwrap, docker, none, or [auto|bwrap|docker]:workspace, [auto|bwrap]:read-only, [auto|bwrap|docker]:network";
-const GRAMMAR = /^(auto|bwrap|docker)?(:workspace|:read-only|:network)?$/;
+const VALID_VALUES = "auto, bwrap, docker, seatbelt, none, or [auto|bwrap|docker|seatbelt]:workspace, [auto|bwrap|seatbelt]:read-only, [auto|bwrap|docker|seatbelt]:network";
+const GRAMMAR = /^(auto|bwrap|docker|seatbelt)?(:workspace|:read-only|:network)?$/;
+
+/** Select only the native enforcing backend for a platform; unsupported hosts have no implicit fallback. */
+export function defaultSandboxEngineForPlatform(platform: string): "bwrap" | "seatbelt" | undefined {
+  if (platform === "linux") return "bwrap";
+  if (platform === "darwin") return "seatbelt";
+  return undefined;
+}
 
 function shown(raw: string): string {
   // The value is echoed in an error: keep it short and printable.
@@ -32,17 +39,17 @@ export function parseSandboxValue(raw: string | true | undefined): { engine?: Sa
   // The anchored grammar bounds the length; the empty string matches it and is refused here.
   const match = raw.length > 0 ? GRAMMAR.exec(raw) : null;
   if (!match) throw new SandboxProfileError(`--sandbox ${shown(raw)} is not a sandbox setting. Valid values: ${VALID_VALUES}.`);
-  const engine = match[1] as "auto" | "bwrap" | "docker" | undefined;
+  const engine = match[1] as "auto" | "bwrap" | "docker" | "seatbelt" | undefined;
   const profile = match[2] as SandboxProfileName | undefined;
   if (engine === "docker" && profile === ":read-only") {
-    throw new SandboxProfileError("--sandbox docker:read-only is refused: read-only confinement needs Bubblewrap (use :read-only or bwrap:read-only).");
+    throw new SandboxProfileError("--sandbox docker:read-only is refused: Docker does not provide Nexus read-only command confinement (use :read-only, bwrap:read-only on Linux, or seatbelt:read-only on macOS).");
   }
   return { ...(engine ? { engine } : {}), ...(profile ? { profile } : {}) };
 }
 
 const SHARED_RESIDUAL = [
-  "no seccomp filter under Bubblewrap: every system call the kernel offers an unprivileged process stays reachable",
-  "commands run as the operator's own user: the sandbox is a mount and network namespace, not a second account",
+  "Bubblewrap uses namespaces without an additional Nexus seccomp filter; macOS uses Seatbelt policy",
+  "sandboxed commands still run as the operator's user, not a separate account",
   "MCP servers and plugins are not sandboxed",
 ] as const;
 
@@ -50,7 +57,7 @@ const WRITE_RESIDUAL = [
   "broad host reads: / is bound read-only, so /etc, /usr and every other world-readable file outside HOME can be read",
   "the writable workspace includes .git (hooks, config) and ignored trees such as node_modules, which tools run later on the host may execute",
   "toolchain directories under HOME (PATH entries and the fixed list) are readable",
-  "under engine auto with no engine available the native worker runs unconfined, while commands are still refused",
+  "if the default sandbox engine is unavailable, session startup is refused unless the operator explicitly passes --sandbox none",
 ] as const;
 
 /** What each profile is, in terms of today's settings, and what it does not protect against. */
@@ -98,7 +105,7 @@ export interface SandboxPosture {
 }
 
 function engineOf(sandbox: boolean | string | undefined): SandboxProfileEngine {
-  if (sandbox === "bwrap" || sandbox === "docker" || sandbox === "none") return sandbox;
+  if (sandbox === "bwrap" || sandbox === "docker" || sandbox === "seatbelt" || sandbox === "none") return sandbox;
   return sandbox ? "auto" : "none";
 }
 
@@ -127,7 +134,7 @@ export function describeSandboxPosture(i: { sandbox: boolean | string | undefine
     profile,
     explicit,
     // Read-only confinement is Bubblewrap only; a Docker setting is shown as it is (its commands are refused).
-    engine: i.readOnly ? (engine === "docker" ? "docker" : "bwrap") : engine,
+    engine: i.readOnly ? (engine === "docker" ? "docker" : process.platform === "darwin" ? "seatbelt" : "bwrap") : engine,
     // An unconfined command has the host's network.
     network: i.readOnly ? false : on ? i.network : true,
     readOnly: i.readOnly,
@@ -146,8 +153,8 @@ export function sandboxPostureText(i: Parameters<typeof describeSandboxPosture>[
   return `${posture.profile} (${posture.engine}, network ${posture.network ? "on" : "off"}, ${posture.source})`;
 }
 
-// Spellings of the engine names that were accepted before profiles existed (` NONE `): they keep their old handling.
-const LEGACY_ENGINE_WORD = /^\s*(auto|bwrap|docker|none)\s*$/i;
+// Bare engine words keep their old handling (` NONE `, and Seatbelt the same way): no profile expansion.
+const LEGACY_ENGINE_WORD = /^\s*(auto|bwrap|docker|seatbelt|none)\s*$/i;
 
 /**
  * Rewrites command-line options that name a profile into the flags the profile stands for, so the existing precedence
@@ -157,7 +164,10 @@ const LEGACY_ENGINE_WORD = /^\s*(auto|bwrap|docker|none)\s*$/i;
 export function expandSandboxProfile<T extends { sandbox?: unknown; readOnly?: unknown; sandboxNetwork?: unknown }>(options: T, networkEnv: boolean): { options: T; profile?: SandboxProfileName; notices: string[] } {
   const raw = options?.sandbox;
   if (raw === undefined || raw === null || raw === false || raw === true) return { options, notices: [] };
-  if (typeof raw === "string" && LEGACY_ENGINE_WORD.test(raw)) return { options, notices: [] };
+  if (typeof raw === "string" && LEGACY_ENGINE_WORD.test(raw)) {
+    const engine = raw.trim().toLowerCase() as SandboxProfileEngine;
+    return engine === raw ? { options, notices: [] } : { options: { ...options, sandbox: engine }, notices: [] };
+  }
   const parsed = parseSandboxValue(raw as string);
   const profile = parsed.profile;
   // Unreachable: a value with no profile is a legacy engine word, returned above. Kept so a grammar change fails closed.

@@ -181,7 +181,7 @@ export function resolveMergeContext(ctx: WorktreeContext, options: MergeOptions 
   const gateState = workingState(source.path, state.total > 0);
   const registry = readRegistry(repo.commonDir).registry;
   let waiver: string | undefined;
-  if (!hasVerification(registry, branch, gateState)) {
+  if (!hasVerification(registry, branch, gateState, ctx.home)) {
     if (!options.noVerifyReceipt) {
       throw new WorktreeError(
         `no recorded passing verification for ${shownBranch(branch)} at ${gateState.head.slice(0, 12)}${gateState.dirty ? " plus uncommitted changes" : ""}. ` +

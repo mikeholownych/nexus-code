@@ -49,6 +49,18 @@ const DEFAULT_CANCEL_GRACE_MS = 3_000;
 const DEFAULT_START_READY_WAIT_MS = 2_000;
 const SAFE_ID = /^[A-Za-z0-9._-]{1,96}$/;
 
+export function runWithSandboxCleanupOnFailure<T>(cleanup: (() => void) | undefined, operation: () => T): T {
+  try { return operation(); } catch (error) {
+    try { cleanup?.(); } catch { /* preserve the setup error */ }
+    throw error;
+  }
+}
+
+export function shellCommandForSandboxArgv(argv: readonly string[]): string {
+  if (argv.length === 0) throw new Error("A sandbox launch requires an executable argument.");
+  return argv.map(quoteForShell).join(" ");
+}
+
 export interface CommandAuthorizationRequest {
   command: string;
   cwd: string;
@@ -192,7 +204,7 @@ function writeAtomicJson(targetPath, obj) {
 const child = spawn(cfg.shell, ["-c", cfg.command], {
   cwd: cfg.cwd,
   detached: true,
-  stdio: ["ignore", "pipe", "pipe"],
+  stdio: cfg.seccompFd ? ["ignore", "pipe", "pipe", 3] : ["ignore", "pipe", "pipe"],
   env: process.env,
 });
 
@@ -253,6 +265,9 @@ function finalize(exitCode, signal) {
     outputSha256: hash.digest("hex"),
     ...(truncatedBytes > 0 ? { truncatedBytes } : {}),
   });
+  if (cfg.sandboxCleanupPath) {
+    try { fs.rmSync(cfg.sandboxCleanupPath, { recursive: true, force: true }); } catch {}
+  }
   try { fs.unlinkSync(process.argv[1]); } catch {}
   process.exit(0);
 }
@@ -280,6 +295,25 @@ function readJsonIfExists<T>(filePath: string): T | undefined {
     return undefined;
   }
 }
+
+/** Recover a generated Seatbelt temp directory when its durable supervisor was SIGKILLed. */
+export function cleanupSandboxFromLaunchConfig(configPath: string): boolean {
+  const config = readJsonIfExists<{ sandboxCleanupPath?: unknown }>(configPath);
+  const candidate = config?.sandboxCleanupPath;
+  if (typeof candidate !== "string" || !candidate.startsWith("/private/tmp/nexus-sandbox-")) return false;
+  try {
+    const absolute = path.resolve(candidate);
+    if (absolute !== candidate || path.dirname(absolute) !== "/private/tmp") return false;
+    const stat = fs.lstatSync(absolute);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) return false;
+    if (fs.realpathSync(absolute) !== absolute) return false;
+    fs.rmSync(absolute, { recursive: true, force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 
 function isTerminalOutcome(outcome: ValidationCheckRecord["outcome"]): boolean {
   return outcome !== "planned" && outcome !== "starting" && outcome !== "running";
@@ -444,7 +478,7 @@ export class ValidationCommandManager {
     const startedAt = this.now().toISOString();
 
     const rawSandboxMode = typeof options.sandbox === "string" ? options.sandbox.trim().toLowerCase() : undefined;
-    const validSandboxModes: readonly string[] = ["auto", "bwrap", "docker", "none"];
+    const validSandboxModes: readonly string[] = ["auto", "bwrap", "docker", "seatbelt", "none"];
     const sandboxMode: SandboxMode = options.sandbox === true
       ? "auto"
       : rawSandboxMode === "off"
@@ -454,6 +488,9 @@ export class ValidationCommandManager {
           : "none";
     const sandboxRequested = sandboxMode !== "none";
     let executionCommand = options.command;
+    let sandboxCleanupPath: string | undefined;
+    let sandboxCleanup: (() => void) | undefined;
+    let seccompFd: number | undefined;
     let sandboxRefusal: string | undefined = rawSandboxMode && rawSandboxMode !== "off" && !validSandboxModes.includes(rawSandboxMode)
       ? `Unsupported sandbox mode '${rawSandboxMode}'.`
       : undefined;
@@ -467,24 +504,29 @@ export class ValidationCommandManager {
         ? options.command
         : `cd -- ${quoteForShell(cwd)} && ${options.command}`;
       const wrapped = wrapSandboxedCommand(commandFromCwd, workspace, { mode: sandboxMode, shell });
+      sandboxCleanupPath = wrapped.cleanupPath;
+      sandboxCleanup = wrapped.cleanup;
+      seccompFd = wrapped.seccompFd;
       if (!wrapped.sandboxed) {
         sandboxRefusal = wrapped.denial?.reason ?? wrapped.warning ?? `Requested ${sandboxMode} sandbox could not be applied.`;
         effectiveSandbox = `${sandboxMode}:denied`;
       } else {
-        executionCommand = wrapped.command;
+        executionCommand = runWithSandboxCleanupOnFailure(sandboxCleanup, () => wrapped.argv?.length ? shellCommandForSandboxArgv(wrapped.argv) : wrapped.command);
         effectiveSandbox = wrapped.engine;
       }
     }
-    const effectiveEnvironmentProfile = buildEnvironmentProfile({
+    const effectiveEnvironmentProfile = runWithSandboxCleanupOnFailure(sandboxCleanup, () => buildEnvironmentProfile({
       shell,
       sandbox: effectiveSandbox,
       externalFingerprint: fingerprint.externalFingerprint,
-    });
+    }));
 
     // 2. Mandatory ExecutionSpine / Policy / Approval / Read-Only authorization BEFORE spawn.
-    const auth = sandboxRefusal
-      ? { allowed: false, reason: sandboxRefusal }
-      : await options.authorize({
+    let auth: CommandAuthorizationDecision;
+    try {
+      auth = sandboxRefusal
+        ? { allowed: false, reason: sandboxRefusal }
+        : await options.authorize({
           command: options.command,
           cwd,
           workspace,
@@ -492,7 +534,12 @@ export class ValidationCommandManager {
           timeoutSecs,
           required,
         });
+    } catch (error) {
+      sandboxCleanup?.();
+      throw error;
+    }
     if (!auth.allowed) {
+      sandboxCleanup?.();
       const deniedRecord: ValidationCheckRecord = {
         checkId,
         ...(options.plannedCheckId ? { plannedCheckId: options.plannedCheckId } : {}),
@@ -553,10 +600,10 @@ export class ValidationCommandManager {
       attemptNumber: matchingChecks.length + 1,
       ...(latestMatch ? { retryOf: latestMatch.checkId } : {}),
     };
-    this.persistRecord(options.taskId, initialRecord, options.ledger);
+    runWithSandboxCleanupOnFailure(sandboxCleanup, () => this.persistRecord(options.taskId, initialRecord, options.ledger));
 
     // 4. Write private launch config & spawn detached supervisor with scrubbed environment.
-    writePrivateFile(
+    runWithSandboxCleanupOnFailure(sandboxCleanup, () => writePrivateFile(
       cfgPath,
       JSON.stringify({
         checkId,
@@ -568,16 +615,30 @@ export class ValidationCommandManager {
         readyPath,
         exitReceiptPath,
         maxLogBytes: MAX_LOG_BYTES,
+        ...(sandboxCleanupPath ? { sandboxCleanupPath } : {}),
+        ...(seccompFd === undefined ? {} : { seccompFd: true }),
       }),
-    );
+    ));
 
     const scrubbedEnv = buildCommandEnvironment();
-    const child = spawn(process.execPath, ["-e", SUPERVISOR_SCRIPT, cfgPath], {
-      cwd,
-      detached: true,
-      stdio: "ignore",
-      env: scrubbedEnv,
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(process.execPath, ["-e", SUPERVISOR_SCRIPT, cfgPath], {
+        cwd,
+        detached: true,
+        stdio: seccompFd === undefined ? "ignore" : ["ignore", "ignore", "ignore", seccompFd],
+        env: scrubbedEnv,
+      });
+    } catch (error) {
+      sandboxCleanup?.();
+      throw error;
+    }
+    // spawn() has synchronously inherited this descriptor into the supervisor. Release the manager's copy now;
+    // bwrap cleanupPath is a separate durable resource and remains recorded in the launch config for the supervisor.
+    if (seccompFd !== undefined) {
+      sandboxCleanup?.();
+      sandboxCleanup = undefined;
+    }
     child.unref();
 
     // Wait briefly for supervisor ready handshake (or immediate exit) to capture ProcessIdentity.
@@ -760,6 +821,9 @@ export class ValidationCommandManager {
     const exitReceipt = reconciled.exitReceiptPath
       ? readJsonIfExists<ValidationCommandExitReceipt>(reconciled.exitReceiptPath)
       : undefined;
+    if (reconciled.logRef) {
+      cleanupSandboxFromLaunchConfig(path.join(path.dirname(reconciled.logRef), "launch-config.json"));
+    }
     const rawLog = this.readRedactedLogTail(reconciled.logRef);
     reconciled.outcome = "cancelled";
     reconciled.failureClassification = "cancelled";
@@ -876,6 +940,12 @@ export class ValidationCommandManager {
           dirty = true;
         }
       }
+    }
+
+    // If the supervisor died after recording the result it may have left its sandbox
+    // directory behind. Retry even when a prior reconciliation saved the terminal outcome.
+    if (isTerminalOutcome(record.outcome) && record.logRef) {
+      cleanupSandboxFromLaunchConfig(path.join(this.checkDir(taskId, record.checkId), "launch-config.json"));
     }
 
     // Reconcile staleness for already-passed checks against current workspace diff.

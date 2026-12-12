@@ -136,7 +136,7 @@ function verdictOf(response: any): any {
   assert.equal(response.result.isError, false, response.result.content?.[0]?.text);
   const summary = JSON.parse(response.result.content[0].text);
   assert.equal(summary.service_version, 1);
-  assert.equal(summary.verify_schema_version, 3);
+  assert.equal(summary.verify_schema_version, 4);
   assert.match(summary.receipt_id, /^vr-[0-9a-f]{32}$/);
   assert.equal(summary.receipt_uri, `nexus://verify-receipt/${summary.receipt_id}`);
   return summary;
@@ -324,7 +324,7 @@ test("SIGTERM to the server stops a verifier that ignores SIGTERM and removes th
 test("read-only mode, a managed policy that requires a person, and a workspace with no commit refuse with an error and no receipt", { timeout: 180_000 }, async () => {
   const refused = async (client: Client, pattern: RegExp) => {
     const doc = refusalOf(await client.call({}));
-    assert.deepEqual([doc.schema_version, doc.exitCode], [3, 2]);
+    assert.deepEqual([doc.schema_version, doc.exitCode], [4, 2]);
     assert.match(doc.error, pattern);
     assert.deepEqual(await client.resources(), STATIC_RESOURCES);
     assert.ok(!processes().some((entry) => entry.ppid === client.pid && entry.args.includes("verify_worker")));

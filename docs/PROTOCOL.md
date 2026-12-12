@@ -11,8 +11,8 @@ A client starts the sidecar as a child process and talks to it over the child's 
 Not part of this protocol today:
 
 - No network transport: no TCP, HTTP or WebSocket listener exists. The one other transport is the opt-in unix socket (see Socket transport).
-- No library entry point. The sidecar is a process, not an importable API (planned as PF-4).
-- No Agent Client Protocol (ACP). This is Nexus's own protocol (ACP is planned as AC-1).
+- The TypeScript library entry point is `cli/src/lib.ts` (`NEXUS_LIB_API_VERSION`). It spawns this sidecar and speaks this protocol. It is not a second protocol and not an in-process API. Its ledger is [`protocol/LIB_API_VERSIONS.json`](protocol/LIB_API_VERSIONS.json).
+- Agent Client Protocol (ACP) is a separate transport (`nexus acp`), not this protocol. It has existed since AC-1 (v1.3.0) and stays experimental until AC-2 passes. See [`ACP.md`](ACP.md).
 
 The sidecar projects the agent's state. It never asks the client to decide an outcome: whether a turn succeeded, whether a change is verified and whether a tool call is allowed are decided in the sidecar and reported. The one thing a client is asked for is a human's answer: yes or no to an `approval.request`, and a choice for a `checkpoint.choice.request`. An approval request is raised by the sidecar, when the agent's own approval policy wants a person to confirm a tool call. The client supplies the person's answer and nothing else: it cannot widen what the policy allows.
 
@@ -94,7 +94,7 @@ Experimental, and off by default. `sidecar.js --listen` binds a unix domain sock
 - `protocol`: the default version.
 - `protocol_min`, `protocol_max`: the range. A sidecar older than negotiation sends neither; it speaks exactly `protocol`.
 - `capabilities`: the stable features this sidecar supports (see Capabilities). Absent from an older sidecar.
-- `experimental`: experimental features this sidecar offers. Each is off until the client asks. No experimental feature exists today, so the list is empty.
+- `experimental`: experimental features this sidecar offers. Each is off until the client asks. The current experimental methods are `session.resume` and `receipt.verify`.
 
 A client that can work with the announced range may simply start sending commands. `initialize` is optional: a client that never sends it gets protocol 1 as first published.
 
@@ -116,6 +116,8 @@ Client to sidecar. A command that expects an answer carries `id`, a non-empty st
 | Type | Required fields | Meaning |
 |---|---|---|
 | `initialize` | `client`, `id` | Negotiation, which a client may skip: who the client is, the version range it speaks, and whether it wants experimental features. Answered with `initialized`, or `error` (`UNSUPPORTED_PROTOCOL`, `BAD_REQUEST`). Optional: `protocol_min`, `protocol_max`, `experimental`. |
+| `session.resume` | `id`, `session` | Experimental. Requires `initialize` with `experimental: true`; `id` and `session` are at most 160 characters. Resume this exact saved session id; unknown ids return `NOT_FOUND`, and the operation never starts a fresh session. A different-workspace record is refused with `NOT_PERMITTED`. On success, `session.resumed` is followed by `history` and current `session.state`. |
+| `receipt.verify` | `id` | Experimental. Requires `initialize` with `experimental: true`; while a turn is active returns `BUSY`. Verifies only the flight-recorder log owned by this sidecar session and returns `receipt.verify.result` with its `ChainVerdict`. Missing or unreadable logs return `INTERNAL`; the server never searches for another log. `intact` means only that the links currently present are internally consistent. It is not a signature and cannot detect whole-file rewriting or truncation of the tail without a trusted external head anchor. |
 | `prompt.submit` | `id`, `text` | Start a turn with `text`. `id` becomes the `turn_id` of every event of that turn. Refused with `BUSY` while a turn or command runs, and with `NO_PROVIDER` when no model is reachable. |
 | `steer` | `id`, `text` | Guidance for the work in progress. Answered with `steer.ack`; when nothing is running it starts a turn. |
 | `cancel` | none | Interrupt the running turn or command. No answer of its own: the turn ends with its `turn.result`. With nothing running it does nothing. |
@@ -144,6 +146,8 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 |---|---|---|
 | `hello` | `commands`, `pid`, `protocol` | First line of every connection: the default protocol version, the sidecar's pid and the slash-command catalogue. Optional (absent from sidecars older than negotiation): `protocol_min`, `protocol_max`, `capabilities`, `experimental`. |
 | `initialized` | `capabilities`, `experimental`, `id`, `protocol` | Answer to `initialize`: the negotiated version, the stable capabilities, and the experimental features now enabled. |
+| `session.resumed` | `id`, `session` | A successful experimental `session.resume`, followed by the saved conversation as `history` and the current `session.state`. |
+| `receipt.verify.result` | `id`, `verdict` | The `ChainVerdict` for this sidecar session's flight-recorder log: `intact`, `unchained`, or `broken`. An `intact` chain is internal link consistency only; it does not authenticate the log or detect a rewritten file or removed tail. |
 | `session.state` | `busy`, `git`, `mode`, `model`, `workspace`, `workspace_name` | The session as the client should show it: workspace, model, approval mode, git branch and dirty count (or `null`), and whether work is running. Sent at start-up and again when the state changes, for example when a turn starts and when it ends. |
 | `assistant.delta` | `text`, `turn_id` | A piece of the model's text for the running turn. Concatenate in order. |
 | `stream.stall` | `silent_secs`, `stalled`, `turn_id` | The provider's stream has been silent for `silent_secs` (`stalled: true`), or has resumed (`false`). |
@@ -154,7 +158,7 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `tool.end` | `call_id`, `evidence`, `lines`, `success`, `summary`, `tool`, `turn_id` | The tool call ended: success, a one-line summary and the count of output lines. Optional: `preview`, `exit_code`, `duration_ms`, `timed_out`, `denied`. |
 | `approval.request` | `id`, `preview`, `review`, `subject`, `tool`, `turn_id` | A tool call waits for the operator's yes or no. Answer with `approve` or `deny` and this `id`. `review` describes what is being approved. |
 | `checkpoint.choice.request` | `id`, `message`, `turn_id` | The turn's checkpoint needs the operator's choice; `message` says what happened and what the choices are. Answer with `checkpoint.choice` and this `id`. |
-| `turn.result` | `heading`, `line`, `model_summary`, `saved`, `turn`, `turn_id` | The turn ended. `turn` is the full result record (execution, outcome, verification, ...); `heading` and `line` are its one-line forms; `saved` is false when the session record could not be written. |
+| `turn.result` | `heading`, `line`, `model_summary`, `saved`, `turn`, `turn_id` | The turn ended. `turn` is the full result record (execution, outcome, verification, ...); `heading` and `line` are its one-line forms; `saved` is false when the session record could not be written. Optional: `receipt_id`, `usage`. |
 | `slash.result` | `command`, `id`, `output`, `success` | Outcome of a `slash` command. Optional: `format`, `composer`, `clipboard`, `prompt` (the command started a turn whose events follow under the same id). |
 | `notice` | `text` | A message for the operator. A later notice with the same `key` replaces the earlier one. Optional: `key`, `detail`. |
 | `history` | `messages`, `session`, `total` | After a resume: the recent conversation, oldest first; `total` counts all of it. |
@@ -168,6 +172,8 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 
 A turn started by `prompt.submit` with id `t1` looks like this on the wire: `session.state` with `busy: true`; then `activity`, `tool.start`, `tool.end`, `file.diff`, `assistant.delta` and `approval.request` events carrying `turn_id: "t1"` as the work proceeds; then one `turn.result`; then `session.state` with `busy: false`.
 
+`turn.result.receipt_id` is present only when that turn ended `VERIFIED`, its verification passed, and the active validation receipt is still `PASSED`, not invalidated, and bound to the same candidate. Otherwise the field is omitted. `turn.result.usage` contains provider-reported `inputTokens`, `outputTokens`, and `costUsd` summed over inference receipts added during that turn (including subagent and auxiliary requests). If any request in that window has non-provider usage confidence, usage is omitted rather than presented as an undercount. A numeric field is omitted unless every provider usage report in the window contains it; cost is included only when every receipt reports provider cost. Usage is omitted when no receipt was recorded, including when `NEXUS_RECEIPTS=0`; omission means unknown, not zero. Costs are never estimated.
+
 ## Error codes
 
 The `code` of an `error` event:
@@ -177,14 +183,14 @@ The `code` of an `error` event:
 | `BAD_REQUEST` | The line is not a command the sidecar accepts: not JSON, not an object, a `v` outside the range, an unknown `type`, a missing or invalid field, or a second `initialize`. |
 | `BUSY` | The command cannot run now: a turn or command is running, the sidecar is shutting down, or the session is read-only. |
 | `NO_PENDING_APPROVAL` | `approve` or `deny` named an approval that is not open. |
-| `NOT_FOUND` | The thing asked for does not exist: a tool-call record, or a pending checkpoint choice. |
+| `NOT_FOUND` | The thing asked for does not exist: a session, tool-call record, or pending checkpoint choice. |
 | `INTERNAL` | The sidecar failed while handling the command. The message is redacted. |
 | `NO_PROVIDER` | No model provider is reachable, so the prompt was not sent. |
 | `UNSUPPORTED_PROTOCOL` | `initialize` named a range that shares no version with the sidecar's, or a command arrived after such an `initialize`. |
 | `EXPERIMENTAL_DISABLED` | An experimental feature was used on a connection that did not enable it. |
 | `UNAUTHORIZED` | Socket transport only: the attach was refused. The message never says why (token, role, order or timing); the connection then ends. |
 | `NOT_CONTROLLER` | Socket transport only: an observer sent a command other than `initialize`. |
-| `NOT_PERMITTED` | Socket transport only: the controller sent a command a socket client may not send (allow-always, a slash command, `answer`, `checkpoint.choice`, a provider or model change, `shutdown`), or `prompt.submit` or `steer` while the session approves everything. |
+| `NOT_PERMITTED` | The action is outside this interface's authority: a protocol resume targeted a different workspace, or a socket client sent a command it may not send (allow-always, a slash command, `answer`, `checkpoint.choice`, a provider or model change, `shutdown`), or `prompt.submit` or `steer` while the session approves everything. |
 
 ## Capabilities
 
@@ -218,7 +224,7 @@ A real session, replayed by the test suite from `cli/test/fixtures/wire/turn.jso
 
 <!-- example: turn -->
 ```text
-S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":[]}
+S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
 C: {"v":1,"type":"prompt.submit","id":"t1","text":"what is here?"}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":true,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}

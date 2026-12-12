@@ -3,10 +3,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { config as loadDotenv, parse as parseDotenv } from "dotenv";
-import { credentialOriginOf, credentialStorageHome, environmentCredential, LocalLlmClient, operatorSetting, setCredentialAuthority } from "./client.js";
+import { credentialOriginOf, credentialStorageHome, environmentCredential, LocalLlmClient, operatorSetting, setCredentialAuthority, shellCredentialSetting } from "./client.js";
 import { vertexOrigin } from "./protocols/gcp_adc.js";
 import { baseUrlSetting, originOf, parseOriginList, providerDefinition, providerIds, setOperatorProviders } from "./providers.js";
 import { readProvidersFile } from "./provider_file.js";
+import { readApiKey } from "./keychain.js";
 import { parseLocalOrigins } from "./core/egress.js";
 import { providerApiKey } from "./credentials.js";
 import { validateBranchName } from "./worktrunk/paths.js";
@@ -18,7 +19,7 @@ import { clampApprovalRequest, clampSandbox, clampSandboxNetwork, type Effective
 import { managedPolicy } from "./core/policy_runtime.js";
 import { readSmallFile } from "./core/checkout_trust.js";
 import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
-import { expandSandboxProfile } from "./sandbox_profile.js";
+import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
 import { ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, DEFAULT_MAX_INFERENCE_SUBMISSIONS, DEFAULT_MAX_TOOL_INVOCATIONS, MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode } from "./types.js";
 
 /** A project `.env` larger than this is ignored (it is repository-controlled). */
@@ -131,7 +132,7 @@ export function loadEnvironment(): void {
   }
   // Credential bindings are decided by the operator environment and config.env only (see setCredentialAuthority).
   if (operatorEnvironment) {
-    setCredentialAuthority({ ...operatorEnvironment, ...userConfigFile }, operatorHome);
+    setCredentialAuthority({ ...operatorEnvironment, ...userConfigFile }, operatorHome, operatorEnvironment);
     credentialAuthorityRecorded = true;
   }
   // 3. Current working directory overrides (skipped when cwd is the install directory: that file is the
@@ -460,11 +461,18 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const model = provider ? options.model || operatorSetting("NEXUS_MODEL") || "" : options.model || (options.appliance ? applianceEndpointOverride?.model : undefined) || effectiveSetting("LOCAL_LLM_MODEL") || "local-model";
   // Stored gateway credentials are not baked in here: the client attaches them only to the gateway they belong to.
   const provisionalKey = options.appliance ? pendingApplianceEndpointKey(endpoint) : undefined;
-  const operatorKey = operatorSetting("LOCAL_LLM_API_KEY");
-  const projectApiKey = effectiveSetting("LOCAL_LLM_API_KEY");
+  const operatorKey = shellCredentialSetting("LOCAL_LLM_API_KEY");
+  const effectiveApiKey = effectiveSetting("LOCAL_LLM_API_KEY");
+  const configuredApiKey = operatorSetting("LOCAL_LLM_API_KEY");
+  // A config.env API key is stored via readApiKey()/storedCredentialFor(), not copied into HarnessConfig as plaintext.
+  const projectApiKey = effectiveApiKey === configuredApiKey ? projectSetting("LOCAL_LLM_API_KEY") : effectiveApiKey;
   const configuredCredentialOrigin = operatorSetting("LOCAL_LLM_CREDENTIAL_ORIGIN");
-  const operatorOrigin = credentialOriginOf(configuredCredentialOrigin ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT);
-  const invalidOperatorBinding = Boolean(operatorKey && configuredCredentialOrigin && !operatorOrigin);
+  const configuredKey = readApiKey("LOCAL_LLM_API_KEY", { home: credentialStorageHome() })?.value;
+  const shellKeyUsesSavedOrigin = Boolean(operatorKey && operatorKey === configuredKey);
+  const operatorOrigin = credentialOriginOf(shellKeyUsesSavedOrigin
+    ? configuredCredentialOrigin ?? shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT
+    : shellCredentialSetting("LOCAL_LLM_ENDPOINT") ?? configuredCredentialOrigin ?? operatorSetting("LOCAL_LLM_ENDPOINT") ?? options.endpoint ?? DEFAULT_ENDPOINT);
+  const invalidOperatorBinding = Boolean(operatorKey && configuredCredentialOrigin && !credentialOriginOf(configuredCredentialOrigin));
   const projectCredential = projectSetting("LOCAL_LLM_API_KEY");
   const invalidFallback = projectCredential !== undefined ? (projectCredential === operatorKey ? undefined : projectCredential) : (projectApiKey === operatorKey ? undefined : projectApiKey);
   const envCredential = options.apiKey || provider ? undefined : environmentCredential(options.endpoint || DEFAULT_ENDPOINT);
@@ -533,15 +541,19 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     approvalMode = "read-only";
     fullAccess = false;
   }
-  let sandbox = expanded.options.sandbox ? (typeof expanded.options.sandbox === "string" ? expanded.options.sandbox : true) : undefined;
-  // GV-1: under `sandbox.required` an explicit opt-out is refused and an unset sandbox becomes `auto`, which the tool
-  // executor treats as a configured sandbox: a command is refused when no sandbox engine can run it.
+  let sandbox = expanded.options.sandbox
+    ? (typeof expanded.options.sandbox === "string" ? expanded.options.sandbox : true)
+    : defaultSandboxEngineForPlatform(process.platform);
+  if (sandbox === undefined) {
+    throw new Error("No enforcing sandbox engine is supported on this platform. Install a supported engine or explicitly pass --sandbox none to run without sandboxing.");
+  }
+  // GV-1: `sandbox.required` refuses an explicit `none`. The platform engine above is already set, so the policy
+  // does not rewrite an unset sandbox to `auto`.
   const sandboxAsked = typeof sandbox === "string" ? (sandbox.trim().toLowerCase() === "none" ? "none" : sandbox) : sandbox ? "auto" : undefined;
   const sandboxOrigin = expanded.profile ? `--sandbox ${String(options.sandbox)}` : `--sandbox ${String(sandbox)}`;
   const sandboxDecision = clampSandbox(policy, { mode: sandboxAsked, origin: sandboxOrigin });
   if (!sandboxDecision.allowed) throw new Error(sandboxDecision.message);
   if (sandboxDecision.notice) warnOnce(sandboxDecision.notice);
-  if (sandbox === undefined && sandboxDecision.value.mode !== undefined) sandbox = sandboxDecision.value.mode;
   // A named profile is an explicit effective setting: :network asks for network, while :workspace and :read-only
   // override an environment opt-in. Without a profile preserve the legacy flag/environment behavior.
   const profileNetwork = expanded.profile === undefined ? undefined : expanded.profile === ":network";

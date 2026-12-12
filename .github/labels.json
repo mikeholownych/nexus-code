@@ -48,5 +48,60 @@
     "name": "release",
     "color": "5319e7",
     "description": "Packaging, qualification, or release engineering"
+  },
+  {
+    "name": "lane:docs",
+    "color": "c5def5",
+    "description": "Docs and examples lane (CONTRIBUTING.md)"
+  },
+  {
+    "name": "lane:tests",
+    "color": "c5def5",
+    "description": "Tests lane (CONTRIBUTING.md)"
+  },
+  {
+    "name": "lane:provider",
+    "color": "c5def5",
+    "description": "Provider catalog lane (CONTRIBUTING.md)"
+  },
+  {
+    "name": "lane:code",
+    "color": "c5def5",
+    "description": "Product code lane (CONTRIBUTING.md)"
+  },
+  {
+    "name": "lane:security-boundary",
+    "color": "b60205",
+    "description": "Security-boundary lane; accepted proposal required"
+  },
+  {
+    "name": "lane:integrator",
+    "color": "c5def5",
+    "description": "Integrator lane; lives in the integrator's own repository"
+  },
+  {
+    "name": "needs-proposal",
+    "color": "fbca04",
+    "description": "Requires an accepted proposal before review"
+  },
+  {
+    "name": "status:accepted",
+    "color": "0e8a16",
+    "description": "Proposal accepted; implementation may proceed"
+  },
+  {
+    "name": "status:needs-info",
+    "color": "fbca04",
+    "description": "Waiting on information from the author"
+  },
+  {
+    "name": "status:declined",
+    "color": "cccccc",
+    "description": "Proposal declined; reason given in the issue"
+  },
+  {
+    "name": "false-denial",
+    "color": "d93f0b",
+    "description": "A Nexus control refused an action reported as safe"
   }
 ]

@@ -19,25 +19,23 @@ describe("harness real probe sandbox policy", () => {
     const orch = new HarnessOrchestrator(store);
     const run = await orch.init({ taskSuitePath: suite, basePath: base, store });
 
-    // Force unsandboxable command path by stubbing wrapSandboxedCommand behavior through adapter option is not available;
-    // instead run adapter directly with a fake candidate case where bwrap/docker are absent by using an impossible PATH? Not reliable.
-    // This test asserts the adapter blocks when run in an environment where sandbox is unavailable by invoking with empty PATH.
-    const oldPath = process.env.PATH;
-    process.env.PATH = "/nonexistent";
-    try {
-      const done = await orch.run(run.id, { store, real: true });
-      assert.equal(done.status, "BLOCKED");
-      assert.equal(store.loadReport(done.id), undefined, "a blocked probe cannot produce a promotion report");
-      // The failed sandbox prerequisite remains visible as a probe result.
-      const probeDir = path.join(store.rootDir, "probes");
-      const probeFiles = fs.readdirSync(probeDir).filter(f => f.endsWith(".json") || fs.statSync(path.join(probeDir,f)).isDirectory());
-      assert.ok(probeFiles.length >= 1);
-      const first = probeFiles.find(f => fs.existsSync(path.join(probeDir,f,"result.json")));
-      const probe = JSON.parse(fs.readFileSync(path.join(probeDir, first!, "result.json"), "utf8"));
-      assert.equal(probe.status, "BLOCKED");
-      assert.ok(probe.observations.some((o: string) => o.includes("OS sandbox required")));
-    } finally {
-      process.env.PATH = oldPath;
-    }
+    const adapter = new RealProbeAdapter({
+      sandboxDependencies: {
+        bwrapSandboxAvailable: () => false,
+        dockerSandboxAvailable: () => false,
+        seatbeltAvailable: () => false,
+      },
+    });
+    const done = await orch.run(run.id, { store, adapter });
+    assert.equal(done.status, "BLOCKED");
+    assert.equal(store.loadReport(done.id), undefined, "a blocked probe cannot produce a promotion report");
+    // The failed sandbox prerequisite remains visible as a probe result.
+    const probeDir = path.join(store.rootDir, "probes");
+    const probeFiles = fs.readdirSync(probeDir).filter(f => f.endsWith(".json") || fs.statSync(path.join(probeDir,f)).isDirectory());
+    assert.ok(probeFiles.length >= 1);
+    const first = probeFiles.find(f => fs.existsSync(path.join(probeDir, f, "result.json")));
+    const probe = JSON.parse(fs.readFileSync(path.join(probeDir, first!, "result.json"), "utf8"));
+    assert.equal(probe.status, "BLOCKED");
+    assert.ok(probe.observations.some((o: string) => o.includes("OS sandbox required")));
   });
 });

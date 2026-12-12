@@ -440,7 +440,7 @@ export interface MergedCheck {
   /** The bounded output capture was incomplete. */
   outputTruncated?: true;
   /** The engine that confined the run; absent when the session has no sandbox configured. */
-  sandbox?: "bwrap" | "docker";
+  sandbox?: "bwrap" | "docker" | "seatbelt";
 }
 
 export const MAX_VERIFICATION_OUTPUT_PREVIEW = 2048;

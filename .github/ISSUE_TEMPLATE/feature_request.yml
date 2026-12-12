@@ -1,6 +1,20 @@
 name: Feature proposal
-description: Propose a concrete improvement and its acceptance criteria.
+description: Propose a concrete improvement and its acceptance criteria. Required before non-trivial product-code and all security-boundary work.
+labels:
+  - enhancement
 body:
+  - type: dropdown
+    id: lane
+    attributes:
+      label: Contribution lane
+      description: See "Choose the contribution lane" in CONTRIBUTING.md.
+      options:
+        - Product code
+        - Security boundary
+        - Integrator
+        - Docs, tests or provider (a draft PR can serve as the proposal instead)
+    validations:
+      required: true
   - type: textarea
     id: problem
     attributes:
@@ -25,3 +39,15 @@ body:
       description: How would a contributor demonstrate this is complete?
     validations:
       required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and migration
+      description: Configuration, persistence, CLI or protocol impact for existing users.
+    validations:
+      required: true
+  - type: textarea
+    id: threat
+    attributes:
+      label: Threat statement (security boundary only)
+      description: What an attacker controls, what the change permits or forbids, and how it fails when an input is hostile, malformed or missing.

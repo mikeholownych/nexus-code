@@ -1,0 +1,57 @@
+{
+  "base": "fe9d993d1211af931bdffa138bef48b9283876f6",
+  "baseRequested": "fe9d993d1211af931bdffa138bef48b9283876f6",
+  "baseUnavailableReason": null,
+  "lcov": "cli/coverage/unit-lcov.info",
+  "threshold": 0,
+  "baseAvailable": true,
+  "complete": true,
+  "unmeasuredFiles": [],
+  "eligible": 660,
+  "covered": 42,
+  "percent": 6.36,
+  "files": [
+    {
+      "file": "cli/src/acp/mapping.ts",
+      "added": 1,
+      "measured": true,
+      "coverable": 1,
+      "covered": 0
+    },
+    {
+      "file": "cli/src/nexus_client.ts",
+      "added": 450,
+      "measured": true,
+      "coverable": 450,
+      "covered": 0
+    },
+    {
+      "file": "cli/src/protocol.ts",
+      "added": 33,
+      "measured": true,
+      "coverable": 33,
+      "covered": 25
+    },
+    {
+      "file": "cli/src/session.ts",
+      "added": 2,
+      "measured": true,
+      "coverable": 2,
+      "covered": 1
+    },
+    {
+      "file": "cli/src/sidecar.ts",
+      "added": 120,
+      "measured": true,
+      "coverable": 120,
+      "covered": 16
+    },
+    {
+      "file": "cli/src/sidecar_client.ts",
+      "added": 54,
+      "measured": true,
+      "coverable": 54,
+      "covered": 0
+    }
+  ]
+}

@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { checkPublishGuard } from "../../scripts/check_npm_publish_guard.mjs";
 import { fileURLToPath } from "node:url";
 
 // The release job runs the same CLI suite as CI, including evaluator tests that need the
@@ -109,9 +111,16 @@ test("the CI shard legs and the gates job together run what `npm --prefix cli te
     "- run: node scripts/check_requirements.mjs --enforce",
     "- run: node scripts/check_invariants.mjs",
     'node scripts/check_deprecated_lock.mjs "$lockfile"',
+    'node cli/scripts/check_no_new_any.mjs --base "$NEXUS_CHANGED_BASE"',
     "make lint",
     "- run: cargo test --locked --manifest-path core/Cargo.toml",
   ]) assert.ok(gates.includes(gate), `the gates job still runs: ${gate}`);
+  for (const [jobName, job] of [["test-gates", gates], ["diff coverage", jobSection(ci, "diff-coverage")]] as const) {
+    assert.match(job, /if \[ -z "\$base" \]; then[\s\S]*exit 1/m, `${jobName} fails closed when its changed-file base is unavailable`);
+    assert.doesNotMatch(job, /base="\$\(git rev-parse --verify HEAD\^\{commit\}\)"/, `${jobName} does not substitute HEAD when the event has no base`);
+    assert.match(job, /'HEAD\^2\^\{commit\}'/, `${jobName} quotes the merge-parent revision expression`);
+    assert.match(job, /'HEAD\^1\^\{commit\}'/, `${jobName} quotes the base-parent revision expression`);
+  }
   assert.ok(shard.includes("- run: cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core --bin nexus-tui"), "every leg builds the release core the suite drives");
 });
 
@@ -154,20 +163,40 @@ test("the shard legs reuse a core build that only a push run can write, and stil
   assert.doesNotMatch(read("release.yml"), /core\/target\n|actions\/cache\/restore/, "nor is the published one");
 });
 
+test("macOS unit tests launch the release core built in the isolated Cargo target directory", () => {
+  const macos = jobSection(read("ci.yml"), "macos-arm64");
+  const runUnit = macos.indexOf("npm --prefix cli run test:unit");
+  assert.ok(runUnit >= 0, "the macOS job runs the unit tier");
+  assert.match(
+    macos,
+    /run: NEXUS_CORE_BIN="\$CARGO_TARGET_DIR\/release\/harness-core" npm --prefix cli run test:unit/,
+    "the bridge uses the core binary built under CARGO_TARGET_DIR instead of silently falling back to cargo run",
+  );
+});
+
 test("the required test-matrix checks fail unless every gate and every shard leg succeeded", () => {
   const ci = read("ci.yml");
   const aggregate = jobSection(ci, "test-matrix");
   // Check names `test-matrix (22)` and `test-matrix (24)` come from the job id and this matrix; a `name:` would change them.
   assert.match(aggregate, /^ {8}node: \[22, 24\]$/m);
   assert.doesNotMatch(aggregate, /^ {4}name:/m);
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64\]$/m);
   // A skipped required check counts as passing, so the job must run whatever happened to the jobs it needs.
   assert.match(aggregate, /^ {4}if: \$\{\{ always\(\) \}\}$/m);
   assert.doesNotMatch(aggregate, /continue-on-error/);
   assert.match(aggregate, /GATES_RESULT: \$\{\{ needs\.test-gates\.result \}\}/);
   assert.match(aggregate, /SHARDS_RESULT: \$\{\{ needs\.test-shard\.result \}\}/);
+  assert.match(aggregate, /COVERAGE_RESULT: \$\{\{ needs\.diff-coverage\.result \}\}/);
+  assert.match(aggregate, /MACOS_RESULT: \$\{\{ needs\.macos-arm64\.result \}\}/);
   assert.match(aggregate, /^ {10}test "\$GATES_RESULT" = success$/m);
   assert.match(aggregate, /^ {10}test "\$SHARDS_RESULT" = success$/m);
+  assert.match(aggregate, /^ {10}test "\$COVERAGE_RESULT" = success$/m);
+  assert.match(aggregate, /^ {10}test "\$MACOS_RESULT" = success$/m);
+  const coverage = jobSection(ci, "diff-coverage");
+  assert.match(coverage, /^ {4}name: diff coverage$/m, "changed-line coverage is a named required job");
+  assert.match(coverage, /diff_coverage\.mjs --lcov cli\/coverage\/unit-lcov\.info --base "\$NEXUS_CHANGED_BASE" --min 6\.37/);
+  assert.match(coverage, /Cannot resolve changed-file base for event \$GITHUB_EVENT_NAME/);
+  assert.doesNotMatch(coverage, /base="\$\(git rev-parse --verify HEAD/ , "manual runs cannot substitute HEAD for a missing event base");
   assert.match(ci, /^ {2}linux-x86_64:$/m, "the packaging check keeps its name");
 });
 
@@ -175,10 +204,18 @@ test("superseded pull-request runs are cancelled, push runs never are, and every
   const ci = read("ci.yml");
   assert.match(ci, /^concurrency:\n {2}group: ci-\$\{\{ github\.event_name == 'pull_request' && format\('pr-\{0\}', github\.event\.pull_request\.number\) \|\| format\('run-\{0\}', github\.run_id\) \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
   const names = [...ci.slice(ci.indexOf("\njobs:")).matchAll(/^ {2}([a-zA-Z0-9_-]+):$/gm)].map((match) => match[1]);
-  assert.deepEqual(names, ["test-gates", "test-shard", "test-matrix", "linux-x86_64", "diff-coverage"]);
+  assert.deepEqual(names, ["test-gates", "test-shard", "macos-arm64", "test-matrix", "linux-x86_64", "diff-coverage"]);
   for (const name of names) assert.match(jobSection(ci, name), /^ {4}timeout-minutes: \d+$/m, `${name} has a job timeout`);
-  const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*\n {10}persist-credentials: false/g) ?? [];
+  const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*(?:\n {10}ref: [^\n]+)?\n {10}persist-credentials: false/g) ?? [];
   assert.equal(checkouts.length, (ci.match(/uses: actions\/checkout@/g) ?? []).length, "no checkout leaves the token in the clone");
+});
+
+test("CI compiles each standalone Rust fuzz target", () => {
+  const ci = read("ci.yml");
+  const packaging = jobSection(ci, "linux-x86_64");
+  assert.match(packaging, /cargo \+nightly-2026-12-10 install cargo-fuzz[^\n]*--version 0\.13\.2/);
+  assert.ok(packaging.includes("for target in unified_diff safe_path patch_file; do"), "CI names every fuzz target");
+  assert.ok(packaging.includes('cargo +nightly-2026-12-10 fuzz build "$target"'), "CI compiles each fuzz target");
 });
 
 test("npm publish targets the CLI package directory rather than the repository root", () => {
@@ -210,6 +247,93 @@ test("npm publication is manual and accepts stable tags only", () => {
   }
   assert.match(workflow, /git merge-base --is-ancestor "refs\/tags\/\$PUBLISH_TAG" origin\/main/, "publish target is already in main");
   assert.match(workflow, /node scripts\/sync-version\.mjs --tag "\$PUBLISH_TAG" --check/, "package versions must match the stable tag");
+});
+
+test("the release check rejects npm publish --ignore-scripts and publish-job script bypasses", () => {
+  assert.deepEqual(checkPublishGuard(root), []);
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-publish-guard-"));
+  try {
+    fs.mkdirSync(path.join(fixture, ".github", "workflows"), { recursive: true });
+    fs.mkdirSync(path.join(fixture, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(fixture, "cli"), { recursive: true });
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish --dry-run --ignore-scripts\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm --ignore-scripts publish --dry-run\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish --ignore-scripts=\${{ vars.SKIP_SCRIPTS }}\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/, "dynamic values after publish fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm --ignore-scripts=\${{ vars.SKIP_SCRIPTS }} publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/, "dynamic values before publish fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: eval \"npm publish --ignore-scripts\"\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /wrapper/, "opaque eval wrappers fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: bash -c \"npm --ignore-scripts publish\"\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /wrapper/, "opaque shell -c wrappers fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: bash -ec \"npm publish --ignore-scripts\"\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /wrapper/, "combined shell options do not hide opaque commands");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: node --input-type=module -e \"npm publish --ignore-scripts\"\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /wrapper/, "options before node eval do not hide opaque commands");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    env:\n      PUBLISH_FLAGS: --ignore-scripts\n    steps:\n      - run: npm publish $PUBLISH_FLAGS\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /variable|dynamic/, "unresolved publish arguments fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: |\n          npm config set ignore-scripts true\n          npm publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /config/, "runtime npm config mutation fails closed");
+
+    fs.writeFileSync(path.join(fixture, "scripts", "set-npm-config.sh"), "npm config set ignore-scripts true\n");
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: bash scripts/set-npm-config.sh\n      - run: npm publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /config/, "helper scripts cannot mutate npm publish configuration");
+    fs.rmSync(path.join(fixture, "scripts", "set-npm-config.sh"));
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: >-\n          npm publish\n          --ignore-scripts --dry-run\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: |\n          npm publish \\\n            --ignore-scripts --dry-run\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, "cli", "package.json"), JSON.stringify({ scripts: { publish: "npm --ignore-scripts publish" } }));
+    assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, "cli", "package.json"), JSON.stringify({ scripts: {} }));
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: |\n          npm ci --ignore-scripts\n          npm publish\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "ignore-scripts on npm ci does not bypass the separate npm publish lifecycle");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish --ignore-scripts=false\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "an explicit false does not disable lifecycle scripts");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish --ignore-scripts=\"false\"\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "a quoted explicit false keeps lifecycle scripts enabled");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    env:\n      npm_config_ignore_scripts: true\n    steps:\n      - run: npm publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /ignore-scripts/);
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish\n  test:\n    env:\n      NPM_CONFIG_IGNORE_SCRIPTS: true\n    steps:\n      - run: npm test\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "an unrelated job's environment does not affect publication");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    env:\n      NPM_CONFIG_IGNORE_SCRIPTS: \${{ vars.SKIP_SCRIPTS }}\n    steps:\n      - run: npm publish\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /ignore-scripts/, "dynamic values fail closed");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    env:\n      NPM_CONFIG_IGNORE_SCRIPTS: false\n    steps:\n      - run: npm publish\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "an explicit false environment value keeps lifecycle scripts enabled");
+
+    fs.writeFileSync(path.join(fixture, ".github", "workflows", "publish.yml"), "jobs:\n  publish:\n    steps:\n      - run: npm publish\n");
+    fs.writeFileSync(path.join(fixture, "cli", ".npmrc"), "ignore-scripts=true\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /\.npmrc/);
+
+    fs.writeFileSync(path.join(fixture, "cli", ".npmrc"), "ignore-scripts=${NPM_IGNORE_SCRIPTS}\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /\.npmrc/, "dynamic npmrc values fail closed");
+
+    fs.writeFileSync(path.join(fixture, "cli", ".npmrc"), "ignore-scripts=false\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "an explicit false in npmrc leaves lifecycle scripts enabled");
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test("the npm package exposes the documented nexus command and preserves the harness alias", () => {

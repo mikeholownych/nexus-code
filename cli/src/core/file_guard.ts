@@ -1,15 +1,17 @@
 /** Kernel-owned file guard shared by upgrade recovery and multi-file state transactions. */
 import * as fs from "node:fs";
-import { spawnSync } from "node:child_process";
+import { flockSync } from "fs-ext-extra-prebuilt";
 
 export interface FileGuard { path: string; fd: number }
+export type FileLockProvider = typeof flockSync;
 const released = new WeakSet<FileGuard>();
 
 export interface FileGuardOptions {
-  utility?: string;
   label?: string;
   waitMs?: number;
   mode?: "exclusive" | "shared";
+  /** Test seam for lock-provider failures; production uses the native kernel flock binding. */
+  lock?: FileLockProvider;
 }
 
 /** Rejects a guard we do not solely own: wrong type, foreign owner, or permissive mode. */
@@ -53,23 +55,34 @@ function openGuardFile(guardPath: string, label: string): number {
 
 /**
  * Returns null on contention; every unsuccessful path closes its descriptor.
- * The utility exits immediately after acquiring a lock on the shared open file
- * description. The caller retains that descriptor through its critical section.
- * Never unlink or replace a guard: SIGKILL releases ownership in the kernel.
+ * The caller retains the descriptor that owns the kernel flock through its
+ * critical section. Never unlink or replace a guard: process exit releases the
+ * lock in the kernel.
  */
 export function acquireFileGuard(guardPath: string, options: FileGuardOptions = {}): FileGuard | null {
   const label = options.label ?? "File guard";
-  const utility = options.utility ?? "/usr/bin/flock";
   const waitMs = options.waitMs ?? 0;
   if (!Number.isSafeInteger(waitMs) || waitMs < 0) throw new Error("Invalid file-guard wait bound");
   const fd = openGuardFile(guardPath, label);
+  const lock = options.lock ?? flockSync;
+  const flags = options.mode === "shared" ? "shnb" : "exnb";
+  const deadline = Date.now() + waitMs;
   try {
-    const args = [...(options.mode === "shared" ? ["--shared"] : []), ...(waitMs ? ["-w", String(waitMs / 1000)] : ["-n"]), "-E", "75", "3"];
-    const probe = spawnSync(utility, args, { stdio: ["ignore", "ignore", "ignore", fd], timeout: Math.max(2000, waitMs + 1000) });
-    if (probe.error) throw new Error(`${label} utility ${utility} is unavailable: ${probe.error.message}`);
-    if (probe.status === 0) { validateGuardIdentity(guardPath, fd, label); return { path: guardPath, fd }; }
-    if (probe.status === 75) { fs.closeSync(fd); return null; }
-    throw new Error(`${label} acquisition failed (exit ${probe.status})`);
+    while (true) {
+      try {
+        lock(fd, flags);
+        validateGuardIdentity(guardPath, fd, label);
+        return { path: guardPath, fd };
+      } catch (error: unknown) {
+        const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+        if (code !== "EWOULDBLOCK" && code !== "EAGAIN") {
+          throw new Error(`${label} acquisition failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) { fs.closeSync(fd); return null; }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, remaining));
+      }
+    }
   } catch (error) {
     try { fs.closeSync(fd); } catch {}
     throw error;

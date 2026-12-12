@@ -135,10 +135,14 @@ export function writePrivateFile(
     try {
       fs.chmodSync(temp, mode);
     } catch {}
-    if (typeof data === "string") {
-      fs.writeSync(fd, data, undefined, options?.encoding ?? "utf8");
-    } else {
-      fs.writeSync(fd, data);
+    const bytes = typeof data === "string"
+      ? Buffer.from(data, options?.encoding ?? "utf8")
+      : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    let offset = 0;
+    while (offset < bytes.byteLength) {
+      const written = fs.writeSync(fd, bytes, offset, bytes.byteLength - offset, null);
+      if (written <= 0) throw new Error("Could not write the complete private file before rename.");
+      offset += written;
     }
     if (sync) fs.fsyncSync(fd);
     fs.closeSync(fd);

@@ -55,8 +55,8 @@ export interface HirRunOptions {
   rubricRequest?: HirRubricRequest;
   allowUnsandboxedRealProbe?: boolean;
   signal?: AbortSignal;
-  nexusAgentConfig?: { model: string; endpoint: string; apiKey?: string; maxSteps?: number; temperature?: number; sandbox?: "auto" | "bwrap" | "docker" | "none"; network?: boolean };
-  nexusProposalConfig?: { model: string; endpoint: string; apiKey?: string; maxSteps?: number; temperature?: number; sandbox?: "auto" | "bwrap" | "docker" | "none"; network?: boolean };
+  nexusAgentConfig?: { model: string; endpoint: string; apiKey?: string; maxSteps?: number; temperature?: number; sandbox?: "auto" | "bwrap" | "docker" | "seatbelt" | "none"; network?: boolean };
+  nexusProposalConfig?: { model: string; endpoint: string; apiKey?: string; maxSteps?: number; temperature?: number; sandbox?: "auto" | "bwrap" | "docker" | "seatbelt" | "none"; network?: boolean };
 }
 
 function nowIso() { return new Date().toISOString(); }

@@ -9,7 +9,7 @@ import { spec } from "node:test/reporters";
 import { timeoutSecondsForTestFile } from "./test_file_timeout_policy.mjs";
 
 const files = process.argv.slice(2);
-const cwd = process.cwd();
+const cwd = fs.realpathSync(process.cwd());
 const configuredTimeoutSecs = Number(process.env.NEXUS_TEST_FILE_TIMEOUT_SECS);
 const hasExplicitTimeout = configuredTimeoutSecs > 0;
 const defaultTimeoutSecs = hasExplicitTimeout ? configuredTimeoutSecs : 300;
@@ -33,7 +33,8 @@ let startedAt = 0;
 const secondsSinceStart = () => (Date.now() - startedAt) / 1000;
 const reportDuration = (file) => {
   if (!file || !startedAt) return;
-  report({ duration: { file: path.relative(cwd, file).split(path.sep).join("/"), secs: Math.round(secondsSinceStart() * 100) / 100 } });
+  const canonicalFile = fs.realpathSync(file);
+  report({ duration: { file: path.relative(cwd, canonicalFile).split(path.sep).join("/"), secs: Math.round(secondsSinceStart() * 100) / 100 } });
 };
 stream.on("test:dequeue", (e) => {
   if (e.file) {

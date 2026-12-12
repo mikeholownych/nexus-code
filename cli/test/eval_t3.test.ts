@@ -262,7 +262,8 @@ test("a T3 run drives the real sidecar through the sandbox: steering applied, pr
     fs.writeFileSync(path.join(repo, "keep.txt"), "keep\n");
     fs.writeFileSync(path.join(tasks, TASK.id, "task.json"), JSON.stringify(TASK));
     const config = path.join(root, "config.json");
-    fs.writeFileSync(config, JSON.stringify({ name: "nexus@mock", agent: "nexus", endpoint: gw.url, model: "m", runs: 1, steps: 60, minutes: 5 }));
+    // The evaluator has already confined this process; keep the nested sidecar's host-engine choice explicit.
+    fs.writeFileSync(config, JSON.stringify({ name: "nexus@mock", agent: "nexus", endpoint: gw.url, model: "m", runs: 1, steps: 60, minutes: 5, args: ["--sandbox", "none"] }));
     const out = path.join(root, "out");
     const run = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(process.execPath, [path.join(ROOT, "eval/run.mjs"), "--config", config, "--tasks", tasks, "--out", out], { stdio: ["ignore", "pipe", "pipe"] });
@@ -325,7 +326,8 @@ test("the real T3 runner fails closed when a candidate-created fact path symlink
     fs.writeFileSync(path.join(repo, "keep.txt"), "keep\n");
     fs.writeFileSync(path.join(tasks, task.id, "task.json"), JSON.stringify(task));
     const config = path.join(root, "config.json");
-    fs.writeFileSync(config, JSON.stringify({ name: "nexus@mock", agent: "nexus", endpoint: gw.url, model: "m", runs: 1, steps: 60, minutes: 5 }));
+    // The evaluator has already confined this process; keep the nested sidecar's host-engine choice explicit.
+    fs.writeFileSync(config, JSON.stringify({ name: "nexus@mock", agent: "nexus", endpoint: gw.url, model: "m", runs: 1, steps: 60, minutes: 5, args: ["--sandbox", "none"] }));
     const out = path.join(root, "out");
     const run = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
       const child = spawn(process.execPath, [path.join(ROOT, "eval/run.mjs"), "--config", config, "--tasks", tasks, "--out", out], { stdio: ["ignore", "pipe", "pipe"] });

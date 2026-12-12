@@ -373,14 +373,14 @@ grep -q 'Usage:' "$TMP/help.out" || { echo "--help missing usage block" >&2; exi
 grep -q 'NEXUS_VERSION' "$TMP/help.out" || { echo "--help missing env var documentation" >&2; exit 1; }
 grep -q -- '--modify-path' "$TMP/help.out" || { echo "--help missing new flags" >&2; exit 1; }
 
-# Unknown flag is a non-fatal warning (documented policy) and still installs.
-if ! NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/unknown-prefix" \
+# Unknown flag fails closed and does not install.
+if NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/unknown-prefix" \
    NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
    sh "$INSTALLER" --bogus > "$TMP/unknown.out" 2>&1; then
-  echo "unknown flag aborted the install" >&2; cat "$TMP/unknown.out" >&2; exit 1
+  echo "unknown flag did not abort the install" >&2; cat "$TMP/unknown.out" >&2; exit 1
 fi
-grep -q 'unknown option --bogus ignored' "$TMP/unknown.out" || { echo "unknown flag warning missing" >&2; exit 1; }
-[ -L "$TMP/unknown-prefix/bin/nexus" ] || { echo "unknown flag did not install" >&2; exit 1; }
+grep -q 'unknown option: --bogus' "$TMP/unknown.out" || { echo "unknown flag message missing" >&2; exit 1; }
+[ ! -e "$TMP/unknown-prefix/bin/nexus" ] || { echo "unknown flag installed anyway" >&2; exit 1; }
 
 # --version behaves like NEXUS_VERSION (a bad tag is rejected).
 if sh "$INSTALLER" --version not-a-tag > "$TMP/flag-bad.out" 2>&1; then

@@ -216,7 +216,7 @@ describe("durable same-version transaction recovery",()=>{
     const guardPath=path.join(libRoot,".upgrade.lock.guard"), held=path.join(prefix,"guard-held");
     fs.writeFileSync(guardPath,"",{mode:0o600});
     const cwd=path.resolve(import.meta.dirname || path.dirname(new URL(import.meta.url).pathname),"..");
-    const code=`import * as fs from 'node:fs'; import { spawnSync } from 'node:child_process'; const g=${JSON.stringify(guardPath)}; const m=${JSON.stringify(held)}; const fd=fs.openSync(g,'r+'); const r=spawnSync('/usr/bin/flock',['-n','-E','75','3'],{stdio:['ignore','ignore','ignore',fd]}); if(r.status!==0){process.exit(3);} fs.writeFileSync(m,'held'); setInterval(()=>{},1000);`;
+    const code=`import * as fs from 'node:fs'; import { flockSync } from 'fs-ext-extra-prebuilt'; const g=${JSON.stringify(guardPath)}; const m=${JSON.stringify(held)}; const fd=fs.openSync(g,'r+'); flockSync(fd,'exnb'); fs.writeFileSync(m,'held'); setInterval(()=>{},1000);`;
     const child=spawn(process.execPath,["--import","tsx","--input-type=module","-e",code],{cwd,env:{...process.env,HOME:prefix},stdio:["ignore","ignore","pipe"]});
     const failTimer=setTimeout(()=>child.kill("SIGKILL"),10000);
     try {
@@ -237,7 +237,7 @@ describe("durable same-version transaction recovery",()=>{
     const guardPath=path.join(libRoot,".upgrade.lock.guard"), held=path.join(prefix,"guard-held-2");
     fs.writeFileSync(guardPath,"",{mode:0o600});
     const cwd=path.resolve(import.meta.dirname || path.dirname(new URL(import.meta.url).pathname),"..");
-    const code=`import * as fs from 'node:fs'; import { spawnSync } from 'node:child_process'; const g=${JSON.stringify(guardPath)}; const m=${JSON.stringify(held)}; const fd=fs.openSync(g,'r+'); const r=spawnSync('/usr/bin/flock',['-n','-E','75','3'],{stdio:['ignore','ignore','ignore',fd]}); if(r.status!==0){process.exit(3);} fs.writeFileSync(m,'held'); setInterval(()=>{},1000);`;
+    const code=`import * as fs from 'node:fs'; import { flockSync } from 'fs-ext-extra-prebuilt'; const g=${JSON.stringify(guardPath)}; const m=${JSON.stringify(held)}; const fd=fs.openSync(g,'r+'); flockSync(fd,'exnb'); fs.writeFileSync(m,'held'); setInterval(()=>{},1000);`;
     const child=spawn(process.execPath,["--import","tsx","--input-type=module","-e",code],{cwd,env:{...process.env,HOME:prefix},stdio:["ignore","ignore","pipe"]});
     try {
       const end=Date.now()+5000;
@@ -258,7 +258,7 @@ describe("durable same-version transaction recovery",()=>{
     const guardPath=path.join(libRoot,".upgrade.lock.guard"), held=path.join(prefix,"guard-held-3");
     fs.writeFileSync(guardPath,"",{mode:0o600});
     const cwd=path.resolve(import.meta.dirname || path.dirname(new URL(import.meta.url).pathname),"..");
-    const code=`import * as fs from 'node:fs'; import { spawnSync } from 'node:child_process'; const g=${JSON.stringify(guardPath)}; const m=${JSON.stringify(held)}; const fd=fs.openSync(g,'r+'); const r=spawnSync('/usr/bin/flock',['-n','-E','75','3'],{stdio:['ignore','ignore','ignore',fd]}); if(r.status!==0){process.exit(3);} fs.writeFileSync(m,'held'); setInterval(()=>{},1000);`;
+    const code=`import * as fs from 'node:fs'; import { flockSync } from 'fs-ext-extra-prebuilt'; const g=${JSON.stringify(guardPath)}; const m=${JSON.stringify(held)}; const fd=fs.openSync(g,'r+'); flockSync(fd,'exnb'); fs.writeFileSync(m,'held'); setInterval(()=>{},1000);`;
     const child=spawn(process.execPath,["--import","tsx","--input-type=module","-e",code],{cwd,env:{...process.env,HOME:prefix},stdio:["ignore","ignore","pipe"]});
     const failTimer=setTimeout(()=>child.kill("SIGKILL"),10000);
     try {
@@ -271,10 +271,10 @@ describe("durable same-version transaction recovery",()=>{
       assert.equal(count(),before,`descriptor count changed ${before} -> ${count()}`);
     } finally { clearTimeout(failTimer); child.kill("SIGKILL"); await new Promise<void>(r=>child.on("exit",()=>r())); }
   });
-  it("fails closed when the flock utility is unavailable",()=>{
+  it("fails closed when the native flock provider is unavailable",()=>{
     const guardPath=path.join(prefix,"lib/nexus",".upgrade.lock.guard");
     fs.writeFileSync(guardPath,"",{mode:0o600});
-    assert.throws(()=>acquireReclaimGuard(guardPath,"/nonexistent/nexus-flock-probe"),/unavailable/i);
+    assert.throws(()=>acquireReclaimGuard(guardPath,()=>{throw new Error("native flock provider unavailable");}),/unavailable/i);
   });
   it("rejects a symlinked reclaim guard",()=>{
     const guardPath=path.join(prefix,"lib/nexus",".upgrade.lock.guard");

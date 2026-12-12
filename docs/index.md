@@ -35,7 +35,6 @@ mkdir -p "$HOME/.config/nexus" && chmod 700 "$HOME/.config/nexus"
 cat > "$HOME/.config/nexus/config.env" <<'EOF'
 LOCAL_LLM_ENDPOINT=http://localhost:1234/v1
 LOCAL_LLM_MODEL=your-loaded-model
-LOCAL_LLM_API_KEY=local
 EOF
 chmod 600 "$HOME/.config/nexus/config.env"
 ```

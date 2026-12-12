@@ -697,7 +697,7 @@ export function runCancellableVerifierShell(
  * a hard deadline. The supervisor starts bash in a new process group and kills that group at the deadline, so
  * background children cannot outlive the verifier. Output goes to a file and the LAST bytes are kept.
  */
-export function runVerifierShell(command: string, cwd: string, timeoutMs: number): VerifierShellResult {
+export function runVerifierShell(command: string, cwd: string, timeoutMs: number, seccompFd?: number): VerifierShellResult {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verifier-"));
   const file = path.join(dir, "out");
   const fd = fs.openSync(file, "w+");
@@ -708,7 +708,7 @@ export function runVerifierShell(command: string, cwd: string, timeoutMs: number
       const command = process.argv[1];
       const cwd = process.argv[2];
       const timeoutMs = Number(process.argv[3]);
-      const child = spawn("bash", ["-c", command], { cwd, env: process.env, detached: true, stdio: "inherit" });
+      const child = spawn("bash", ["-c", command], { cwd, env: process.env, detached: true, stdio: process.argv[4] === "1" ? ["inherit", "inherit", "inherit", 3] : "inherit" });
       let timedOut = false;
       let interrupted = false;
       let settled = false;
@@ -738,8 +738,8 @@ export function runVerifierShell(command: string, cwd: string, timeoutMs: number
     `;
     const ran = spawnSync(
       process.execPath,
-      ["-e", supervisor, command, cwd, String(Math.max(timeoutMs, 1))],
-      { cwd, env: buildVerifierEnvironment(), stdio: ["ignore", fd, fd], timeout: timeoutMs + 5000, killSignal: "SIGKILL" },
+      ["-e", supervisor, command, cwd, String(Math.max(timeoutMs, 1)), ...(seccompFd === undefined ? [] : ["1"])],
+      { cwd, env: buildVerifierEnvironment(), stdio: seccompFd === undefined ? ["ignore", fd, fd] : ["ignore", fd, fd, seccompFd], timeout: timeoutMs + 5000, killSignal: "SIGKILL" },
     );
     const size = fs.fstatSync(fd).size;
     const length = Math.min(size, VERIFIER_OUTPUT_TAIL_BYTES);

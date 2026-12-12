@@ -43,5 +43,15 @@
     "schema_version": 4,
     "schemaSha256": "d000f51879e0e7bc7216830f0268658eda63ade0a87bde1b597bd50bd5ab6cd5",
     "note": "Add VERIFICATION_DEFERRED_TO_OPERATION to ACP turn results for recovered isolated units verified by the parent operation gate. The new result reason is additive; adapter schema version remains 4."
+  },
+  {
+    "schema_version": 4,
+    "schemaSha256": "b3737067d830d61439d3f1827e8e00d9c858fce3003b9318e6684206832eb8f9",
+    "note": "Add `seatbelt` to the `_nexus/verify` sandbox engine enum for the macOS sandbox backend. This adds an engine value without changing the ACP message shape; schema_version remains 4 and earlier v4 results remain valid."
+  },
+  {
+    "schema_version": 4,
+    "schemaSha256": "6c03156cf486984ba67af5a72cdfc2ba0e94b06bc6d9bc59a0811b9fcad968d8",
+    "note": "ACP v4 verification receipts accept both historical verify-result schema v3 documents and current v4 documents, preserving earlier receipts while adding the Seatbelt engine."
   }
 ]

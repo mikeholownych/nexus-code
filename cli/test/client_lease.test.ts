@@ -4,10 +4,24 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { acquireActiveAcpSessionLease, acquireActiveSessionLease, acquireClientLease, releaseClientLease } from "../src/core/client_lease.js";
+import { acquireActiveAcpSessionLease, acquireActiveSessionLease, acquireClientLease, clientLeasePathForPlatform, releaseClientLease } from "../src/core/client_lease.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const testRoot = fs.mkdtempSync(path.join("/var/tmp", "nexus-client-admission-"));
+
+describe("platform client lease paths", () => {
+  it("supports a canonical private lease directory on macOS", () => {
+    const targetHome = home("darwin-client-lease-home");
+    const canonicalTmp = path.join(testRoot, "private", "tmp");
+    fs.mkdirSync(canonicalTmp, { recursive: true, mode: 0o700 });
+    const leasePath = clientLeasePathForPlatform(targetHome, "darwin", canonicalTmp);
+    assert.equal(path.dirname(path.dirname(leasePath)), canonicalTmp);
+    assert.match(path.basename(path.dirname(leasePath)), /^nexus-client-leases-\d+$/);
+    const directory = fs.statSync(path.dirname(leasePath));
+    assert.equal(directory.uid, process.getuid?.());
+    assert.equal(directory.mode & 0o077, 0);
+  });
+});
 
 function home(name: string): string {
   const result = path.join(testRoot, name);
@@ -90,7 +104,7 @@ function acpSessionProbe(targetHome: string, maxActiveAcpSessions: number, relea
 
 after(() => fs.rmSync(testRoot, { recursive: true, force: true }));
 
-describe("cross-process client admission", { skip: process.platform !== "linux" || typeof process.getuid !== "function" }, () => {
+describe("cross-process client admission", { skip: !["linux", "darwin"].includes(process.platform) || typeof process.getuid !== "function" }, () => {
   it("denies another same-home client at the configured limit and reopens admission on release", () => {
     const targetHome = home("same-home");
     const lease = acquireClientLease(targetHome, { maxActiveClients: 1 });
@@ -160,7 +174,7 @@ describe("cross-process client admission", { skip: process.platform !== "linux" 
   });
 });
 
-describe("cross-process ACP session admission", { skip: process.platform !== "linux" || typeof process.getuid !== "function" }, () => {
+describe("cross-process ACP session admission", { skip: !["linux", "darwin"].includes(process.platform) || typeof process.getuid !== "function" }, () => {
   it("shares the global agent-session pool with non-ACP adapters", () => {
     const targetHome = home("shared-agent-session-capacity");
     const cliSession = acquireActiveSessionLease(targetHome, 1);

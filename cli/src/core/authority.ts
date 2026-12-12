@@ -307,7 +307,8 @@ function pathWordIndexes(base: string, words: string[], separator: number): Set<
 export function isSafeReadOnlyCommand(
   command: string,
   customRegex?: RegExp,
-  workspace?: string
+  workspace?: string,
+  pinnedRoot?: string,
 ): boolean {
   if (!command || typeof command !== "string") return false;
   if (command.length > MAX_SAFE_READONLY_COMMAND_LENGTH) return false;
@@ -371,13 +372,14 @@ export function isSafeReadOnlyCommand(
   if (resolvedWs) {
     try {
       realWs = fs.realpathSync(resolvedWs);
+      if (pinnedRoot && realWs !== pinnedRoot) return false;
     } catch {
       // A workspace was supplied but cannot be resolved: fail closed rather than skip confinement.
       return false;
     }
   }
   const withinWorkspace = (target: string): boolean =>
-    Boolean(resolvedWs) && (target === resolvedWs || target.startsWith(resolvedWs + path.sep));
+    Boolean(realWs) && (target === realWs || target.startsWith(realWs + path.sep));
   const pathIndexes = pathWordIndexes(baseCommand, words, separator);
   const resolveWords = REALPATH_COMMANDS.has(baseCommand);
   for (let i = 1; i < words.length; i++) {
@@ -389,10 +391,15 @@ export function isSafeReadOnlyCommand(
     const candidatePath = words[i];
     if (!candidatePath) continue;
     if (candidatePath.startsWith("/") && !withinWorkspace(path.resolve(candidatePath))) {
-      return false;
+      // A workspace can be entered through a symlink, including /tmp on macOS.
+      const absolute = path.resolve(candidatePath);
+      if (!resolvedWs || (absolute !== resolvedWs && !absolute.startsWith(resolvedWs + path.sep))) return false;
+      try {
+        if (!withinWorkspace(fs.realpathSync(candidatePath))) return false;
+      } catch { return false; }
     }
     if (candidatePath.includes("..")) {
-      const target = resolvedWs ? path.resolve(resolvedWs, candidatePath) : path.resolve(candidatePath);
+      const target = realWs ? path.resolve(realWs, candidatePath) : path.resolve(candidatePath);
       if (!withinWorkspace(target)) {
         return false;
       }
@@ -402,7 +409,7 @@ export function isSafeReadOnlyCommand(
     // that read contents or traverse the tree; listing/text commands keep working.
     if (realWs && resolveWords) {
       try {
-        const realTarget = fs.realpathSync(path.resolve(resolvedWs!, candidatePath));
+        const realTarget = fs.realpathSync(path.resolve(realWs!, candidatePath));
         if (realTarget !== realWs && !realTarget.startsWith(realWs + path.sep)) {
           return false;
         }

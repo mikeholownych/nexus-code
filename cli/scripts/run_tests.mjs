@@ -1,6 +1,6 @@
 // Runs the CLI test suite with a throwaway HOME so no test (or anything it spawns: the sidecar, the TUI, PTY drivers)
 // can read or write the operator's ~/.nexus or ~/.config/nexus. The real home is passed as NEXUS_TEST_REAL_HOME so the
-// guard test can prove the isolation held. Arguments are test files; none means every test/*.test.ts.
+// guard test can prove the isolation held. Arguments are test files; with none, every maintained CLI test is selected.
 // NEXUS_KEEP_TEST_HOME=1 keeps the temporary home for inspection.
 // One node:test run (run_tests_driver.mjs, in its own process group, files one at a time as before) with a per-file
 // watchdog: a file still running after NEXUS_TEST_FILE_TIMEOUT_SECS (default 300) is named with its last output, the
@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { listCliTestFiles } from "./test_shards.mjs";
 
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const realHome = os.homedir();
@@ -17,14 +18,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-test-home-"));
 
 const files = process.argv.length > 2
   ? process.argv.slice(2)
-  : [
-      ...fs.readdirSync(path.join(cli, "test")).filter((f) => f.endsWith(".test.ts")).sort().map((f) => path.join("test", f)),
-      path.resolve(cli, "../eval/dataset.test.mjs"),
-      path.resolve(cli, "../eval/package_runtime.test.mjs"),
-      path.resolve(cli, "../eval/resources.test.mjs"),
-      path.resolve(cli, "../eval/run_as_access.test.mjs"),
-      path.resolve(cli, "../eval/t4_fixtures.test.mjs"),
-    ];
+  : listCliTestFiles(cli);
 
 const env = {
   ...process.env,

@@ -20,7 +20,7 @@ export interface NexusAgentProbeOptions {
   credentialOrigin?: string;
   maxSteps?: number;
   temperature?: number;
-  sandbox?: "auto" | "bwrap" | "docker" | "none";
+  sandbox?: "auto" | "bwrap" | "docker" | "seatbelt" | "none";
   network?: boolean;
 }
 
@@ -167,7 +167,8 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
       const cmd = input.case.expected?.verifierCommand;
       if (turnOk && cmd && !probeSignal.aborted) {
         const sandboxed = wrapSandboxedCommand(cmd, candidateWork, { mode: "auto", network: false });
-        if (!sandboxed.sandboxed || !sandboxed.argv?.length || (sandboxed.engine !== "bwrap" && sandboxed.engine !== "docker")) {
+        if (!sandboxed.sandboxed || !sandboxed.argv?.length || (sandboxed.engine !== "bwrap" && sandboxed.engine !== "docker" && sandboxed.engine !== "seatbelt")) {
+          sandboxed.cleanup?.();
           status = "BLOCKED";
           verifierPass = null;
           toolErrors = 0;
@@ -183,8 +184,10 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
           const r = await runProbeProcess(sandboxed.engine, args, {
             cwd: candidateWork, timeoutMs: input.timeoutMs, signal: probeSignal, env: scrubProbeEnv(),
             stdinScript: sandboxedInput.stdinScript,
+            ...(sandboxed.engine === "bwrap" && sandboxed.seccompFd !== undefined ? { seccompFd: sandboxed.seccompFd } : {}),
             ...(containerName ? { dockerContainerName: containerName } : {}),
           });
+          sandboxed.cleanup?.();
           stdout = r.stdout;
           stderr = r.stderr;
           verifierPass = r.cancelled || r.timedOut || r.error ? null : r.status === 0;

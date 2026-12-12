@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
-import { recordVerification, captureVerificationState, recordVerificationIfEligible } from "../src/worktrunk/verification.js";
+import { recordVerification, captureVerificationState, recordVerificationIfEligible, hasVerification, readReceiptKey } from "../src/worktrunk/verification.js";
 import { readRegistry, writeRegistry } from "../src/worktrunk/registry.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -53,25 +53,151 @@ test("merge without a recorded verification or a waiver is refused and changes n
 test("a recorded passing verification for the exact head lets the merge through", () => {
   const f = fixture();
   try {
-    assert.equal(recordVerification(f.dir, "npm test"), true);
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
     const reg = readRegistry(path.join(f.repo, ".git")).registry;
     assert.equal(reg.verifications?.[0].branch, "feat/r");
     assert.equal(reg.verifications?.[0].head, git(f.dir, "rev-parse", "HEAD"));
     const r = f.wt(f.dir, ["merge"]);
     assert.equal(r.success, true, r.output);
     assert.ok(fs.existsSync(path.join(f.repo, "b.txt")));
+    const key = path.join(f.home, ".config", "nexus", "receipt.key");
+    assert.equal(fs.statSync(key).mode & 0o077, 0, "the receipt key is not group- or world-readable");
+    assert.equal(key.startsWith(f.repo), false);
+  } finally { f.cleanup(); }
+});
+
+test("receipt key rejects a FIFO without blocking", { skip: process.platform === "win32" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtreceipt-fifo-"));
+  const home = path.join(root, "home");
+  const file = path.join(home, ".config", "nexus", "receipt.key");
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  execFileSync("mkfifo", [file]);
+  try {
+    const script = `import { readReceiptKey } from './src/worktrunk/verification.ts'; readReceiptKey(${JSON.stringify(home)});`;
+    const result = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 5_000,
+      env: { ...process.env, HOME: home },
+    });
+    assert.notEqual(result.error?.code, "ETIMEDOUT", "opening an attacker-controlled FIFO must not block");
+    assert.notEqual(result.status, 0, "a FIFO is not a valid receipt key");
+    assert.match(result.stderr, /receipt key must be a regular file/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("receipt key rejects oversized files before reading their contents", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtreceipt-large-"));
+  const home = path.join(root, "home");
+  const file = path.join(home, ".config", "nexus", "receipt.key");
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(file, Buffer.alloc(1024 * 1024, 0x61), { mode: 0o600 });
+  try {
+    assert.throws(() => readReceiptKey(home), /receipt key file is too large/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("failed receipt-key writes never publish an empty final key", { skip: process.platform !== "linux" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtreceipt-write-failure-"));
+  const key = path.join(root, ".config", "nexus", "receipt.key");
+  try {
+    const available = spawnSync("prlimit", ["--version"], { encoding: "utf8" });
+    assert.equal(available.error?.code, undefined, "prlimit is required to run this fault-injection test");
+    assert.equal(available.status, 0, available.stderr);
+    const script = `import { ensureReceiptKey } from './src/worktrunk/verification.ts'; try { ensureReceiptKey(process.env.HOME); process.exit(2); } catch { process.exit(0); }`;
+    const result = spawnSync("prlimit", ["--fsize=0", "--", process.execPath, "--import", "tsx", "--input-type=module", "-e", script], {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      timeout: 10_000,
+      env: { ...process.env, HOME: root },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.existsSync(key), false, "a partial key is never visible at the final path");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("hostile receipt keys fail closed for recording and merge", { skip: process.platform === "win32" }, () => {
+  const cases = ["symlink", "insecure mode", "malformed", "oversized"] as const;
+  for (const kind of cases) {
+    const f = fixture();
+    try {
+      const keyDir = path.join(f.home, ".config", "nexus");
+      fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+      const key = path.join(keyDir, "receipt.key");
+      if (kind === "symlink") {
+        const planted = path.join(f.root, "planted.key");
+        fs.writeFileSync(planted, `${"ab".repeat(32)}\n`, { mode: 0o600 });
+        fs.symlinkSync(planted, key);
+      } else if (kind === "insecure mode") {
+        fs.writeFileSync(key, `${"ab".repeat(32)}\n`, { mode: 0o644 });
+      } else if (kind === "malformed") {
+        fs.writeFileSync(key, "not-a-key\n", { mode: 0o600 });
+      } else {
+        fs.writeFileSync(key, Buffer.alloc(1024 * 1024, 0x61), { mode: 0o600 });
+      }
+      const before = git(f.repo, "rev-parse", "HEAD");
+      const diagnostics: string[] = [];
+      const originalError = console.error;
+      console.error = (...args: unknown[]) => diagnostics.push(args.join(" "));
+      try {
+        assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, `${kind}: recording is refused`);
+      } finally {
+        console.error = originalError;
+      }
+      assert.match(diagnostics.join(" "), /receipt\.key is invalid or unavailable/);
+      const merge = f.wt(f.dir, ["merge"]);
+      assert.equal(merge.success, false, `${kind}: merge is refused`);
+      assert.match(merge.output, /receipt\.key is invalid or unavailable/);
+      assert.equal(git(f.repo, "rev-parse", "HEAD"), before, `${kind}: target remains unchanged`);
+    } finally { f.cleanup(); }
+  }
+});
+
+test("a registry row with no mac or the wrong mac does not authorise a merge", () => {
+  const f = fixture();
+  try {
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
+    const common = path.join(f.repo, ".git");
+    const reg = readRegistry(common).registry;
+    const row = reg.verifications?.[0];
+    assert.ok(row?.mac && /^[0-9a-f]{64}$/.test(row.mac));
+    const { mac: _mac, ...unsigned } = row;
+    writeRegistry(common, { ...reg, verifications: [unsigned] });
+    assert.equal(f.wt(f.dir, ["merge"]).success, false, "an unsigned row is not a receipt");
+    writeRegistry(common, { ...reg, verifications: [{ ...row, mac: "ab".repeat(32) }] });
+    assert.equal(f.wt(f.dir, ["merge"]).success, false, "a forged mac is not a receipt");
+    writeRegistry(common, reg);
+    assert.equal(f.wt(f.dir, ["merge"]).success, true, "the recorded mac still matches");
+  } finally { f.cleanup(); }
+});
+
+test("a dirty verification receipt is still bound to the exact HEAD", () => {
+  const f = fixture();
+  try {
+    fs.writeFileSync(path.join(f.dir, "uncommitted.txt"), "verified work\n");
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
+    const reg = readRegistry(path.join(f.repo, ".git")).registry;
+    const verified = captureVerificationState(f.dir);
+    assert.ok(verified?.dirty);
+    assert.ok(reg.verifications?.[0]);
+    assert.equal(hasVerification(reg, "feat/r", { ...verified, head: "0".repeat(40) }, f.home), false,
+      "a matching working tree must not authorize a different HEAD");
   } finally { f.cleanup(); }
 });
 
 test("a verification does not cover a later commit or later uncommitted edits", () => {
   const f = fixture();
   try {
-    recordVerification(f.dir, "npm test");
+    recordVerification(f.dir, "npm test", undefined, f.home);
     fs.writeFileSync(path.join(f.dir, "c.txt"), "c\n");
     git(f.dir, "add", "c.txt");
     git(f.dir, "commit", "-q", "-m", "add c");
     assert.equal(f.wt(f.dir, ["merge"]).success, false);
-    recordVerification(f.dir, "npm test");
+    recordVerification(f.dir, "npm test", undefined, f.home);
     fs.writeFileSync(path.join(f.dir, "d.txt"), "unverified\n");
     const r = f.wt(f.dir, ["merge"]);
     assert.equal(r.success, false);
@@ -83,7 +209,7 @@ test("a verification recorded over uncommitted work covers exactly that work", (
   const f = fixture();
   try {
     fs.writeFileSync(path.join(f.dir, "d.txt"), "verified while dirty\n");
-    recordVerification(f.dir, "npm test");
+    recordVerification(f.dir, "npm test", undefined, f.home);
     const r = f.wt(f.dir, ["merge"]);
     assert.equal(r.success, true, r.output);
     assert.ok(fs.existsSync(path.join(f.repo, "d.txt")));
@@ -93,8 +219,8 @@ test("a verification recorded over uncommitted work covers exactly that work", (
 test("recording is a no-op for the main checkout and for a directory outside a repository", () => {
   const f = fixture();
   try {
-    assert.equal(recordVerification(f.repo, "npm test"), false);
-    assert.equal(recordVerification(f.root, "npm test"), false);
+    assert.equal(recordVerification(f.repo, "npm test", undefined, f.home), false);
+    assert.equal(recordVerification(f.root, "npm test", undefined, f.home), false);
     assert.equal(readRegistry(path.join(f.repo, ".git")).registry.verifications?.length ?? 0, 0);
   } finally { f.cleanup(); }
 });
@@ -137,7 +263,7 @@ test("staged ignored file with git add -f is preserved in working state and inva
     git(f.dir, "add", ".gitignore");
     git(f.dir, "commit", "-q", "-m", "ignore file");
     // Verify current clean state
-    assert.equal(recordVerification(f.dir, "npm test"), true);
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
     // Now stage an ignored file using git add -f
     fs.writeFileSync(path.join(f.dir, "ignored.txt"), "secret edit\n");
     git(f.dir, "add", "-f", "ignored.txt");
@@ -223,13 +349,13 @@ test("the agent's recording step writes a receipt only for a passing, deliverabl
       unrecordableWorktree: { unrecordableWorktree: true }, dryRun: { dryRun: true }, failed: { verifierSucceeded: false },
       noTests: { hasExecuted: false }, notDeliverableBound: { deliverableBound: false }, notConfiguredOrIndependent: { verified: false },
     })) {
-      assert.equal(recordVerificationIfEligible(dir, { ...eligible, ...override, before }), false, name);
+      assert.equal(recordVerificationIfEligible(dir, { ...eligible, ...override, before, home: f.home }), false, name);
       assert.equal(count(), 0, `${name}: nothing recorded`);
     }
-    assert.equal(recordVerificationIfEligible(f.repo, { ...eligible, before: captureVerificationState(f.repo) }), false, "the main checkout is never recorded");
+    assert.equal(recordVerificationIfEligible(f.repo, { ...eligible, before: captureVerificationState(f.repo), home: f.home }), false, "the main checkout is never recorded");
     assert.equal(count(), 0);
 
-    assert.equal(recordVerificationIfEligible(dir, { ...eligible, before }), true);
+    assert.equal(recordVerificationIfEligible(dir, { ...eligible, before, home: f.home }), true);
     const [record] = readRegistry(common).registry.verifications ?? [];
     assert.equal(record.branch, "feat/hook");
     assert.equal(record.head, git(dir, "rev-parse", "HEAD"));
@@ -246,11 +372,11 @@ test("an operator edit made while the verifier ran is not covered by the receipt
     fs.writeFileSync(path.join(dir, "tested.txt"), "what the verifier saw\n");
     const before = captureVerificationState(dir); // taken before the verifier starts
     fs.writeFileSync(path.join(dir, "tested.txt"), "edited by the operator while the verifier ran\n");
-    assert.equal(recordVerificationIfEligible(dir, { ...eligible, before }), false, "the state changed: no receipt");
+    assert.equal(recordVerificationIfEligible(dir, { ...eligible, before, home: f.home }), false, "the state changed: no receipt");
     assert.equal((readRegistry(common).registry.verifications ?? []).length, 0);
     // an unchanged state still records
     const again = captureVerificationState(dir);
-    assert.equal(recordVerificationIfEligible(dir, { ...eligible, before: again }), true);
+    assert.equal(recordVerificationIfEligible(dir, { ...eligible, before: again, home: f.home }), true);
   } finally { f.cleanup(); }
 });
 
@@ -259,7 +385,7 @@ test("an edit saved after the receipt check but before the commit is not merged 
   try {
     const { mergeSeams } = await import("../src/worktrunk/merge.js") as any;
     fs.writeFileSync(path.join(f.dir, "c.txt"), "verified content\n"); // dirty source
-    assert.equal(recordVerification(f.dir, "npm test"), true);
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
     const mainBefore = git(f.repo, "rev-parse", "refs/heads/main");
     mergeSeams.preMerge = () => { fs.writeFileSync(path.join(f.dir, "c.txt"), "an unverified edit saved by an editor\n"); };
     let r;
@@ -280,7 +406,7 @@ test("a worktree with a branch name longer than 400 chars does not corrupt the r
     const longBranch = "feat/" + Array.from({ length: 45 }, (_, i) => `subpath${i}`).join("/") + "/branch";
     assert.ok(longBranch.length > 400, `branch length ${longBranch.length} should be > 400`);
     git(f.dir, "checkout", "-b", longBranch);
-    assert.equal(recordVerification(f.dir, "npm test"), true);
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
     const reg = readRegistry(common);
     assert.equal(reg.warning, undefined);
     assert.equal(reg.registry.verifications?.length, 1);
@@ -296,7 +422,7 @@ test("a branch name exceeding MAX_BRANCH_LENGTH is rejected before writing to re
     const tooLongBranch = "feat/" + Array.from({ length: 120 }, (_, i) => `subpath${i}`).join("/") + "/branch";
     assert.ok(tooLongBranch.length > 1024, `branch length ${tooLongBranch.length} should be > 1024`);
     git(f.dir, "checkout", "-b", tooLongBranch);
-    assert.equal(recordVerification(f.dir, "npm test"), false, "recordVerification must reject branch > MAX_BRANCH_LENGTH");
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, "recordVerification must reject branch > MAX_BRANCH_LENGTH");
     const reg = readRegistry(common);
     assert.equal(reg.warning, undefined);
     assert.equal(reg.registry.verifications, undefined);
@@ -330,10 +456,10 @@ test("no receipt is captured or recorded while a submodule (nested too) holds un
     assert.ok(captureVerificationState(f.dir), "a clean submodule tree can be captured");
     fs.writeFileSync(path.join(f.dir, "sub", "inner", "i.txt"), "uncommitted fix inside a nested submodule\n");
     assert.equal(captureVerificationState(f.dir), undefined, "dirty nested submodule: no state to record");
-    assert.equal(recordVerification(f.dir, "npm test"), false, "dirty nested submodule: no receipt");
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, "dirty nested submodule: no receipt");
     git(path.join(f.dir, "sub", "inner"), "checkout", "--", "i.txt");
     fs.writeFileSync(path.join(f.dir, "sub", "untracked.txt"), "x\n");
-    assert.equal(recordVerification(f.dir, "npm test"), false, "an untracked file in a submodule is untested content too");
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, "an untracked file in a submodule is untested content too");
   } finally { f.cleanup(); }
 });
 
@@ -357,7 +483,7 @@ test("an untracked submodule file still blocks the receipt when status.showUntra
     git(path.join(f.dir, "sub"), "config", "status.showUntrackedFiles", "no");
     fs.writeFileSync(path.join(f.dir, "sub", "untracked-fix.txt"), "a verifier passed thanks to this\n");
     assert.equal(captureVerificationState(f.dir), undefined, "untracked submodule content: no state to record");
-    assert.equal(recordVerification(f.dir, "npm test"), false, "untracked submodule content: no receipt");
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, "untracked submodule content: no receipt");
   } finally {
     if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = previous;
     f.cleanup();
@@ -372,13 +498,13 @@ test("an edit hidden by assume-unchanged or skip-worktree blocks the receipt; an
     assert.ok(captureVerificationState(f.dir), "a flagged file that equals its recorded blob is fine");
     fs.writeFileSync(path.join(f.dir, "a.txt"), "a verifier passed thanks to this hidden edit\n");
     assert.equal(captureVerificationState(f.dir), undefined, "assume-unchanged hides the edit from status: no state to record");
-    assert.equal(recordVerification(f.dir, "npm test"), false, "assume-unchanged: no receipt");
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, "assume-unchanged: no receipt");
     git(f.dir, "update-index", "--no-assume-unchanged", "a.txt");
     git(f.dir, "checkout", "--", "a.txt");
     git(f.dir, "update-index", "--skip-worktree", "b.txt");
     assert.ok(captureVerificationState(f.dir), "skip-worktree and unmodified: fine");
     fs.writeFileSync(path.join(f.dir, "b.txt"), "hidden skip-worktree edit\n");
-    assert.equal(recordVerification(f.dir, "npm test"), false, "skip-worktree: no receipt");
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false, "skip-worktree: no receipt");
   } finally { f.cleanup(); }
 });
 
@@ -390,7 +516,7 @@ test("an unchanged tracked symlink flagged assume-unchanged does not block the r
     git(f.dir, "commit", "-q", "-m", "add link");
     git(f.dir, "update-index", "--assume-unchanged", "link");
     assert.ok(captureVerificationState(f.dir), "the link equals its recorded blob (its target text)");
-    assert.equal(recordVerification(f.dir, "npm test"), true);
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
     fs.rmSync(path.join(f.dir, "link"));
     fs.symlinkSync("b.txt", path.join(f.dir, "link"));
     assert.equal(captureVerificationState(f.dir), undefined, "a retargeted flagged link is a hidden edit");
@@ -409,7 +535,7 @@ test("no configuration or index flag hides an edit from the receipt: mode bits, 
     git(f.dir, "update-index", "--assume-unchanged", "b.txt");
     fs.chmodSync(path.join(f.dir, "b.txt"), 0o755);
     assert.equal(captureVerificationState(f.dir), undefined, "assume-unchanged + chmod +x");
-    assert.equal(recordVerification(f.dir, "npm test"), false);
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), false);
     git(f.dir, "update-index", "--no-assume-unchanged", "b.txt");
 
     // core.fileMode=false makes status blind to the executable bit.
@@ -433,7 +559,7 @@ test("the strict snapshot keeps what the merge keeps: an ignored file staged wit
     git(f.dir, "add", "-f", "forced.log");
     const withForced = captureVerificationState(f.dir);
     assert.ok(withForced, "an explicitly staged ignored file does not block the receipt");
-    assert.equal(recordVerification(f.dir, "npm test"), true);
+    assert.equal(recordVerification(f.dir, "npm test", undefined, f.home), true);
     assert.match(git(f.dir, "ls-tree", "-r", "--name-only", withForced.tree), /forced\.log/, "and it is in the certified tree");
     git(f.dir, "commit", "-q", "-m", "commit forced");
 

@@ -1,0 +1,48 @@
+name: Refresh security review after CodeRabbit completes
+
+# These notifications run on the default branch. Rerun the original PR gate so its
+# conclusion belongs to the PR head, even when the review finished after the wait.
+on:
+  status:
+  check_run:
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  refresh:
+    if: >-
+      (github.event_name == 'status' && github.event.context == 'CodeRabbit' &&
+       github.event.state == 'success' && github.event.sender.login == 'coderabbitai[bot]') ||
+      (github.event_name == 'check_run' && github.event.check_run.name == 'CodeRabbit' &&
+       github.event.check_run.app.id == 347564 && github.event.check_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      actions: write
+    concurrency:
+      group: security-review-refresh-${{ github.event.check_run.head_sha || github.event.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Re-evaluate failed PR checks for this head
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REVIEW_HEAD: ${{ github.event.check_run.head_sha || github.event.sha }}
+        run: |
+          [[ "$REVIEW_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          runs=$(gh api "repos/$GH_REPO/actions/workflows/security-review-gate.yml/runs" --method GET \
+            -f event=pull_request_target -f head_sha="$REVIEW_HEAD" -F per_page=100 --paginate \
+            --jq '.workflow_runs[].id')
+          for id in $runs; do
+            # A review can arrive while the original job is recording its failure.
+            while true; do
+              conclusion=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.conclusion // "pending"')
+              if [[ "$conclusion" != pending ]]; then break; fi
+              sleep 15
+            done
+            if [[ "$conclusion" == failure || "$conclusion" == timed_out ]]; then
+              gh api "repos/$GH_REPO/actions/runs/$id/rerun-failed-jobs" --method POST
+            fi
+          done

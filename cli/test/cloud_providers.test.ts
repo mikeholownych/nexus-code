@@ -787,7 +787,7 @@ describe("agent journeys over cloud providers", () => {
 describe("operation resources naming a provider", () => {
   test("configFor binds the provider's own key and origin, authorizes that destination, and never inherits the appliance key", async () => {
     const { AgentWorkUnitExecutor, resourcesFromConfig } = await import("../src/core/operation_runner.js");
-    process.env.ANTHROPIC_API_KEY = "sk-ant-UNIT-0001";
+    operator({ ANTHROPIC_API_KEY: "sk-ant-UNIT-0001" });
     const base = cfg(undefined, "https://10.0.8.5:8443/v1", { apiKey: "tok-APPLIANCE", credentialOrigin: "https://10.0.8.5:8443", authorizedDisclosureOrigins: ["https://10.0.8.5:8443"] });
     const exec = new AgentWorkUnitExecutor({ baseConfig: base });
     const c = exec.configFor({ id: "cloud", provider: "anthropic", providerId: "anthropic", endpoint: "https://api.anthropic.com/v1", model: "claude-x", capabilities: ["tools"] });

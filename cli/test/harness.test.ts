@@ -1242,7 +1242,14 @@ error[E0308]: mismatched types
       "",
     ].join("\n"));
 
-    const unavailableSandbox = new RustCoreBridge(workspace, "bash", coreBinary, false, false, "bwrap");
+    const unavailableSandbox = new RustCoreBridge(workspace, "bash", coreBinary, false, false, "bwrap", false, {
+      availability: () => false,
+      command: {
+        bwrapSandboxAvailable: () => false,
+        dockerSandboxAvailable: () => false,
+        seatbeltAvailable: () => false,
+      },
+    });
     const noSandbox = new RustCoreBridge(workspace, "bash", coreBinary);
     try {
       const commandResult = await unavailableSandbox.executeTool("run_command", {
@@ -2861,7 +2868,7 @@ error[E0308]: mismatched types
     }
   });
 
-  test("RustCoreBridge reads files via zero-copy memmap2 and counts lines (Candidate #07)", async () => {
+  test("RustCoreBridge reads files within the 8 MB cap and counts lines (Candidate #07)", async () => {
     const repoRoot = fs.existsSync(path.join(process.cwd(), "core")) ? process.cwd() : path.resolve(process.cwd(), "..");
     const bridge = new RustCoreBridge(repoRoot);
     try {

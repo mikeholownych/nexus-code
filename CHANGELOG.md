@@ -6,6 +6,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Detailed per-release documentation is maintained in [`docs/releases/`](docs/releases/).
 
+## [Unreleased]
+
+This section records the v1.4.0 release-candidate scope. The candidate is not
+qualified for stable promotion; S-2/S-3 implementation is present, while
+artifact-bound and external qualification remains pending. See
+[`v1.4.0 readiness`](docs/releases/v1.4.0-READINESS.md).
+
+### Added
+
+- Versioned SDK protocol schemas, TypeScript and Rust client surfaces, protocol
+  and API ledgers, and runnable embedding examples.
+- Experimental ACP integration and verification metadata. ACP remains
+  experimental until AC-2 passes against both Zed and JetBrains AI Assistant.
+- Default-enforcing sandbox behavior, network policy controls, OS keychain
+  support, parser fuzz targets, static quality gates, and macOS CI coverage.
+- Linux Bubblewrap network allowlisting now uses an unshared network namespace
+  and a loopback-to-private-Unix-socket proxy bridge; S-2 focused bypass checks
+  pass. The full ecosystem and cross-distro qualification matrix remains
+  pending. Bubblewrap also applies the baseline seccomp deny-list (S-3); neither
+  control is claimed for Docker or Seatbelt beyond their fail-closed network
+  behavior.
+- A redesigned Rust TUI with a structured header, active-turn status strip,
+  collapsible tool cards, plan and requirement indicators, an inspector drawer,
+  and styled assistant markdown.
+
+### Changed
+
+- Documented SDK compatibility, security boundaries, protocol behavior, and
+  the accepted v1.4.0 scope.
+
+### Deferred to v1.4.x
+
+- Structured output and image protocol support; real-client ACP AC-2
+  qualification; package naming, licensing and any publication; the HOL Guard
+  guide and gate-status API; compatibility and integrator quality-bar work;
+  session listing and forking; and the remaining internal migrations listed in
+  the SDK specification (including REPL/run, ACP in-process, GitHub Actions,
+  stream-json, batch/team, background runner, schedules, MCP and audit).
+- Promotion of macOS or any additional platform to supported status.
+
 ## [v1.3.2] - 2026-12-09
 
 Stable v1.3.2 release. See [`docs/releases/v1.3.2.md`](docs/releases/v1.3.2.md) for qualification evidence and known limits.

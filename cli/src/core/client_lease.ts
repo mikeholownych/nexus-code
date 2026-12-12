@@ -156,12 +156,14 @@ export class ClientLeaseBusyError extends Error {
 }
 
 /** Independent of TMPDIR so cooperating clients for the same canonical home always meet at one inode. */
-export function clientLeasePath(homeDir: string): string {
-  if (process.platform !== "linux" || typeof process.getuid !== "function") {
-    throw new Error("Managed Nexus maintenance requires Linux kernel client leases");
+export function clientLeasePathForPlatform(homeDir: string, platform: NodeJS.Platform, temporaryRoot: string): string {
+  if ((platform !== "linux" && platform !== "darwin") || typeof process.getuid !== "function") {
+    throw new Error("Managed Nexus maintenance requires POSIX kernel file locks");
   }
   const uid = process.getuid();
-  const directory = path.join("/tmp", `nexus-client-leases-${uid}`);
+  const root = fs.realpathSync(temporaryRoot);
+  if (!fs.statSync(root).isDirectory()) throw new Error("Nexus client lease root must be a directory");
+  const directory = path.join(root, `nexus-client-leases-${uid}`);
   try { fs.mkdirSync(directory, { mode: 0o700 }); }
   catch (error: any) { if (error.code !== "EEXIST") throw error; }
   const stat = fs.lstatSync(directory);
@@ -173,6 +175,11 @@ export function clientLeasePath(homeDir: string): string {
   if (!fs.statSync(home).isDirectory()) throw new Error("Nexus client home must be a directory");
   const identity = createHash("sha256").update(home).digest("hex");
   return path.join(directory, `${identity}.guard`);
+}
+
+/** Use the canonical system temp directory; macOS exposes it through the `/tmp` symlink. */
+export function clientLeasePath(homeDir: string): string {
+  return clientLeasePathForPlatform(homeDir, process.platform, fs.realpathSync("/tmp"));
 }
 
 /** Retain the returned descriptor until the client has finished every use of loaded configuration/state. */

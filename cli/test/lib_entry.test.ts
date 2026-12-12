@@ -1,7 +1,7 @@
 /**
  * PF-4: the library entry point (src/lib.ts). Importing it does nothing (no command parsing, exit, output, HOME, listener
- * or timer), its runtime module graph is the sidecar client and the line reader only, and its export list is the one
- * recorded in docs/protocol/LIB_API_VERSIONS.json. The CLI entry (src/index.ts) is unchanged by it.
+ * or timer); its runtime graph is limited to the sidecar/Nexus clients and ACP protocol modules. Its export list is the
+ * one recorded in docs/protocol/LIB_API_VERSIONS.json. The CLI entry (src/index.ts) is unchanged by it.
  */
 import "./helpers/leak_guard.js";
 import { test } from "node:test";
@@ -112,12 +112,26 @@ export async function resolve(specifier, context, next) {
     const urls = [...new Set(fs.readFileSync(log, "utf8").split("\n").filter(Boolean))];
     const src = pathToFileURL(path.join(CLI_DIR, "src")).href + "/";
     const sources = urls.filter((url) => url.startsWith(src)).map((url) => url.slice(src.length)).sort();
-    assert.deepEqual(sources, ["acp/jsonrpc.ts", "acp/types.ts", "lib.ts", "sidecar_client.ts"]);
+    assert.deepEqual(sources, ["acp/jsonrpc.ts", "acp/types.ts", "lib.ts", "nexus_client.ts", "sidecar_client.ts"]);
     const others = urls.filter((url) => !url.startsWith(src) && !url.startsWith("node:"));
     assert.deepEqual(others, [], "nothing from node_modules (no commander, dotenv or ora) and nothing outside src");
   } finally {
     fs.rmSync(at.base, { recursive: true, force: true });
   }
+});
+
+test("the v1.4 NexusClient ships as API version 2 with the old ledger entry preserved", () => {
+  const ledger = JSON.parse(fs.readFileSync(path.join(ROOT, "docs", "protocol", "LIB_API_VERSIONS.json"), "utf8")) as Array<{ api_version: number; exports: string[]; type_exports: string[]; note: string }>;
+  assert.equal(lib.NEXUS_LIB_API_VERSION, 2);
+  assert.equal(typeof lib.NexusClient, "function");
+  assert.equal(typeof lib.NexusClientError, "function");
+  assert.deepEqual(ledger.map((entry) => entry.api_version), [1, 2], "public API changes add a new monotonically numbered ledger entry");
+  assert.deepEqual(ledger[0], {
+    api_version: 1,
+    exports: ["NEXUS_LIB_API_VERSION", "SidecarClient", "SidecarClientError", "spawnSidecar"],
+    type_exports: ["ApprovalDecision", "ApprovalHandler", "ApprovalRequest", "EngineeringOutcome", "ErrorCode", "ExecutionState", "PromptOptions", "SidecarChild", "SidecarClientErrorCode", "SidecarCommand", "SidecarEvent", "SidecarExit", "SpawnSidecarOptions", "TurnResult"],
+    note: "First library entry point (PF-4): cli/src/lib.ts, the only `exports` target of cli/package.json. Out of process only: it spawns the sidecar and speaks sidecar protocol 1. No export sends allow-always and ApplicationCore is not exported.",
+  }, "published API history is immutable");
 });
 
 test("runtime and type exports match the ledger's newest entry, and the version constants agree", () => {
@@ -143,9 +157,67 @@ test("package.json: the lib is the only export, with types, and the CLI uses the
   assert.equal(pkg.types, "dist/types/lib.d.ts");
   assert.deepEqual(pkg.bin, { nexus: "./bin/nexus.js", harness: "./bin/nexus.js" });
   assert.equal(pkg.name, "@nexus-code-ai/nexus-code");
-  assert.equal(pkg.private, false, "the scoped package is intentionally publishable");
-  // The package's prepublish hook builds the public library artifacts.
+  assert.equal(pkg.private, true, "the package stays private until a publish decision is recorded");
+  // The hook must fail closed unless the owner explicitly authorizes publication.
+  assert.match(pkg.scripts.prepublishOnly, /check-publish-guard\.mjs/);
+  assert.ok(pkg.scripts.prepublishOnly.indexOf("check-publish-guard.mjs") < pkg.scripts.prepublishOnly.indexOf("npm run build"), "publication is authorized before build side effects");
   assert.match(pkg.scripts.prepublishOnly, /npm run build/);
+});
+
+test("the publish guard denies by default and requires an owner marker with private=false", async () => {
+  const script = path.join(CLI_DIR, "scripts", "check-publish-guard.mjs");
+  const at = sandbox();
+  fs.mkdirSync(at.home);
+  const fixtureCli = path.join(at.base, "cli");
+  const fixtureScripts = path.join(fixtureCli, "scripts");
+  fs.mkdirSync(fixtureScripts, { recursive: true });
+  fs.copyFileSync(script, path.join(fixtureScripts, "check-publish-guard.mjs"));
+  const fixturePackage = path.join(fixtureCli, "package.json");
+  const writePackage = (isPrivate: boolean) => fs.writeFileSync(fixturePackage, JSON.stringify({ private: isPrivate }));
+  try {
+    writePackage(true);
+    const fixtureScript = path.join(fixtureScripts, "check-publish-guard.mjs");
+    const denied = await runNode([fixtureScript], at);
+    assert.notEqual(denied.code, 0, "no marker cannot publish");
+    assert.match(`${denied.out}${denied.err}`, /publishing is disabled|private/);
+
+    const markerCannotOverridePrivate = await runNode([fixtureScript], at, { NEXUS_NPM_PUBLISH_AUTHORIZED: "1" });
+    assert.notEqual(markerCannotOverridePrivate.code, 0, "the marker alone cannot override private=true");
+    assert.match(`${markerCannotOverridePrivate.out}${markerCannotOverridePrivate.err}`, /private/);
+
+    writePackage(false);
+    const authorized = await runNode([fixtureScript], at, { NEXUS_NPM_PUBLISH_AUTHORIZED: "1" });
+    assert.equal(authorized.code, 0, `${authorized.out}${authorized.err}`);
+
+    const missingMarker = await runNode([fixtureScript], at);
+    assert.notEqual(missingMarker.code, 0, "private=false alone cannot publish");
+    assert.match(`${missingMarker.out}${missingMarker.err}`, /owner-set NEXUS_NPM_PUBLISH_AUTHORIZED/);
+  } finally {
+    fs.rmSync(at.base, { recursive: true, force: true });
+  }
+});
+
+test("npm publish --dry-run fails in the repository before packaging while the guard is closed", { timeout: 120_000 }, async () => {
+  const at = sandbox();
+  fs.mkdirSync(at.home);
+  const clean: NodeJS.ProcessEnv = { ...process.env, HOME: at.home, XDG_CONFIG_HOME: path.join(at.home, ".config") };
+  for (const key of Object.keys(clean)) if (/^NEXUS_NPM_PUBLISH_AUTHORIZED$/i.test(key)) delete clean[key];
+  const child = spawn("npm", ["publish", "--dry-run", "--json"], { cwd: CLI_DIR, env: clean, stdio: ["ignore", "pipe", "pipe"] });
+  let out = "";
+  let err = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  child.stderr.on("data", (chunk) => (err += chunk));
+  try {
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", resolve);
+    });
+    assert.notEqual(code, 0, `${out}${err}`);
+    assert.match(`${out}${err}`, /publishing is disabled|owner-set NEXUS_NPM_PUBLISH_AUTHORIZED/);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    fs.rmSync(at.base, { recursive: true, force: true });
+  }
 });
 
 test("the CLI entry still works: --version, --help and a command", { timeout: 360_000 }, async () => {

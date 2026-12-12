@@ -52,7 +52,9 @@ async function evaluate(content: string, extra: Record<string, unknown> = {}): P
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-eval-out-"));
   const out = path.join(root, "run");
   const config = path.join(root, "config.json");
-  fs.writeFileSync(config, JSON.stringify({ name: "nexus@mock", agent: "nexus", endpoint: gw.url, model: "m", runs: 1, steps: 20, minutes: 5, ...extra }));
+  // eval/run.mjs already wraps the candidate in its evaluator-owned sandbox. Keep the nested CLI's opt-out explicit so
+  // the integration test exercises that boundary without depending on a second host sandbox engine.
+  fs.writeFileSync(config, JSON.stringify({ name: "nexus@mock", agent: "nexus", endpoint: gw.url, model: "m", runs: 1, steps: 20, minutes: 5, args: ["--sandbox", "none"], ...extra }));
   try {
     const run = await runNode([path.join(ROOT, "eval/run.mjs"), "--config", config, "--out", out, "--only", "selftest-add"]);
     assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
