@@ -243,14 +243,14 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
   const server = net.createServer((client) => {
     clients.add(client);
     client.once("close", () => clients.delete(client));
-    let stage: "headers" | "resolving" | "hello" | "tunnel" = "headers";
+    let stage: "headers" | "resolving" | "hello" | "connecting" | "tunnel" = "headers";
     let buffer = Buffer.alloc(0);
     let upstream: Socket | undefined;
     const timer = setTimeout(() => client.destroy(), timeoutMs);
     timer.unref();
     const fail = (code = 400) => {
       if (!client.destroyed) {
-        if (stage === "hello" || stage === "tunnel") client.destroy();
+        if (stage === "hello" || stage === "connecting" || stage === "tunnel") client.destroy();
         else client.end(`HTTP/1.1 ${code} ${code === 403 ? "Forbidden" : code === 502 ? "Bad Gateway" : "Bad Request"}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
       }
       upstream?.destroy();
@@ -260,6 +260,11 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
     client.on("data", async (rawChunk) => {
       const chunk = typeof rawChunk === "string" ? Buffer.from(rawChunk) : rawChunk;
       if (stage === "tunnel") return;
+      if (stage === "connecting") {
+        if (buffer.length + chunk.length > MAX_CLIENT_HELLO) return fail();
+        buffer = Buffer.concat([buffer, chunk]);
+        return;
+      }
       if (stage === "resolving") return fail();
       buffer = Buffer.concat([buffer, chunk]);
       if (stage === "headers") {
@@ -304,9 +309,11 @@ export function startSandboxEgressProxy(options: SandboxEgressProxyOptions): San
         catch { return fail(); }
         const pinned = (client as Socket & { __nexusPinned?: { address: string; family: 4 | 6; target: ConnectTarget } }).__nexusPinned;
         if (!pinned || sni !== pinned.target.host) return fail(403);
-        stage = "tunnel";
-        upstream = await connectWithTimeout(options.connect, pinned.address, pinned.target.port, pinned.family, timeoutMs);
+        stage = "connecting";
+        try { upstream = await connectWithTimeout(options.connect, pinned.address, pinned.target.port, pinned.family, timeoutMs); }
+        catch { return fail(502); }
         if (client.destroyed) { upstream.destroy(); return; }
+        stage = "tunnel";
         clearTimeout(timer);
         upstream.on("error", () => client.destroy());
         client.on("error", () => upstream?.destroy());

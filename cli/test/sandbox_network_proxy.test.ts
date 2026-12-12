@@ -169,6 +169,70 @@ test("proxy connects to the checked numeric DNS answer after matching SNI", asyn
   assert.deepEqual(dialed, ["93.184.216.34", 443, 4]);
 });
 
+test("proxy closes cleanly when the upstream dial rejects", async (t) => {
+  const proxy = startSandboxEgressProxy({
+    allowHost: () => true,
+    resolve: async () => ["93.184.216.34"],
+    timeoutMs: 2_000,
+    connect: async () => { throw new Error("simulated upstream dial failure"); },
+  });
+  t.after(() => proxy.close());
+  await proxy.listen();
+  const addr = proxy.address()!;
+  const client = net.connect(addr.port, addr.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  await once(client, "data");
+  client.write(clientHello("allowed.example"));
+  const closed = await Promise.race([
+    once(client, "close").then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 250)),
+  ]);
+  client.destroy();
+  assert.equal(closed, true, "a failed upstream dial should close the client promptly");
+});
+
+test("proxy preserves client payload arriving while the upstream dial is pending", async (t) => {
+  const upstream = net.createServer((socket) => socket.on("data", (data) => socket.write(data)));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  let allowDial!: () => void;
+  const dialGate = new Promise<void>((resolve) => { allowDial = resolve; });
+  let dialStarted!: () => void;
+  const dialStartedPromise = new Promise<void>((resolve) => { dialStarted = resolve; });
+  const proxy = startSandboxEgressProxy({
+    allowHost: () => true,
+    resolve: async () => ["93.184.216.34"],
+    connect: async () => {
+      dialStarted();
+      await dialGate;
+      return net.connect((upstream.address() as net.AddressInfo).port, "127.0.0.1");
+    },
+  });
+  t.after(async () => { await proxy.close(); await new Promise<void>((resolve) => upstream.close(() => resolve())); });
+  await proxy.listen();
+  const addr = proxy.address()!;
+  const client = net.connect(addr.port, addr.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  await once(client, "data");
+  const echoed: Buffer[] = [];
+  client.on("data", (chunk) => echoed.push(chunk));
+  const hello = clientHello("allowed.example");
+  const payload = Buffer.from("pipelined TLS record bytes");
+  client.write(hello);
+  await dialStartedPromise;
+  client.write(payload);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  allowDial();
+  const deadline = Date.now() + 500;
+  while (Buffer.concat(echoed).length < hello.length + payload.length && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  client.destroy();
+  assert.deepEqual(Buffer.concat(echoed), Buffer.concat([hello, payload]));
+});
+
 test("proxy cancels a client that disconnects before ClientHello without dialing", async (t) => {
   let dialed = false;
   const proxy = startSandboxEgressProxy({ allowHost: () => true, resolve: async () => ["93.184.216.34"], connect: async () => { dialed = true; throw new Error("unexpected dial"); } });
