@@ -1303,6 +1303,7 @@ export class OperationGit {
     let engine: "bwrap" | "docker" | "seatbelt" | undefined;
     let containerName: string | undefined;
     let cleanupSandbox: (() => void) | undefined;
+    let seccompFd: number | undefined;
     if (asked && asked !== "none") {
       engine = asked === "auto" || asked === "bwrap" || asked === "docker" || asked === "seatbelt" ? usableSandboxEngine(asked) : undefined;
       const unavailable = (why: string) => ({
@@ -1321,6 +1322,7 @@ export class OperationGit {
       if ("unavailable" in confined) return unavailable(`the ${engine} sandbox could not be built (${confined.unavailable})`);
       line = confined.command;
       cleanupSandbox = confined.cleanup;
+      seccompFd = confined.seccompFd;
     }
     const startedAt = new Date().toISOString();
     let process: Awaited<ReturnType<typeof runCancellableVerifierShell>>;
@@ -1328,6 +1330,7 @@ export class OperationGit {
       process = await runCancellableVerifierShell(line, {
         cwd: directory, timeoutMs: deadlineMs, env: verifierEnvironment, signal, dockerContainerName: containerName,
         maxCombinedOutputBytes: 4 * 1024 * 1024,
+        ...(seccompFd === undefined ? {} : { seccompFd }),
       });
     } finally {
       cleanupSandbox?.();
