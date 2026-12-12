@@ -24,7 +24,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.1
-      - run: sudo apt-get update && sudo apt-get install --yes make build-essential pkg-config libcap-dev
+      - run: sudo apt-get update && sudo apt-get install --yes make bubblewrap build-essential meson ninja-build pkg-config libcap-dev
+      - run: bash scripts/ensure-ci-bubblewrap.sh
       # System-wide: the smoke runs the CLI with a throwaway HOME, so a --user install would not be importable by the verifier.
       - run: sudo python3 -m pip install pytest==9.0.3
       - run: npm ci --prefix cli
