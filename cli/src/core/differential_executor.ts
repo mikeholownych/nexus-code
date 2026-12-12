@@ -24,7 +24,7 @@ export function sandboxedExecutor(workspace: string): DifferentialExecutor {
     }
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(w.argv[0], w.argv.slice(1), { cwd: workspace, env: differentialCommandEnvironment(), stdio: ["pipe", "pipe", "pipe"] });
+      child = spawn(w.argv[0], w.argv.slice(1), { cwd: workspace, env: differentialCommandEnvironment(), stdio: w.seccompFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", w.seccompFd] });
     } catch (error) {
       cleanup();
       return resolve({ exit: null, output: "", error: String(error) });

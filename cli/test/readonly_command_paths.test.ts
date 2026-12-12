@@ -18,12 +18,15 @@ function openWorkspaceFd(workspace: string): number {
 
 function runPinnedSandbox(wrapped: ReturnType<typeof wrapSandboxedCommand>, workspaceFd: number) {
   assert.ok(wrapped.argv);
-  return spawnSync(wrapped.argv[0], wrapped.argv.slice(1), {
-    cwd: "/",
-    encoding: "utf8",
-    timeout: 5_000,
-    stdio: ["ignore", "pipe", "pipe", workspaceFd],
-  });
+  const filterFd = fs.openSync(`/proc/self/fd/${wrapped.seccompFd}`, fs.constants.O_RDONLY);
+  try {
+    return spawnSync(wrapped.argv[0], wrapped.argv.slice(1), {
+      cwd: "/",
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "pipe", workspaceFd, filterFd],
+    });
+  } finally { fs.closeSync(filterFd); }
 }
 
 describe("read-only command path confinement", () => {

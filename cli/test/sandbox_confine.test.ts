@@ -34,7 +34,8 @@ function throwawayHome(): { home: string; workspace: string } {
 function sandboxRun(command: string, workspace: string, extra: Record<string, unknown> = {}, timeout = 20_000) {
   const wrapped = wrapSandboxedCommand(command, workspace, { mode: "bwrap", ...extra });
   assert.equal(wrapped.sandboxed, true, wrapped.warning);
-  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout, env: buildCommandEnvironment() });
+  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!] });
+  wrapped.cleanup?.();
   return { ...result, argv: wrapped.argv! };
 }
 
@@ -143,7 +144,7 @@ PY`;
     const SLEEP = `3${process.pid}.${Date.now() % 1000}`; // unique, so only this test's child is matched
     const wrapped = wrapSandboxedCommand(`sleep ${SLEEP} & echo $! > ${marker}; wait`, workspace, { mode: "bwrap" });
     // Not detached: killing the bwrap process alone (no process-group kill) must still take the child with it.
-    const parent = spawn(wrapped.argv![0], wrapped.argv!.slice(1), { stdio: "ignore" });
+    const parent = spawn(wrapped.argv![0], wrapped.argv!.slice(1), { stdio: ["ignore", "ignore", "ignore", wrapped.seccompFd!] });
     for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((r) => setTimeout(r, 50));
     assert.ok(fs.existsSync(marker), "the command started");
     const innerPid = Number(fs.readFileSync(marker, "utf8").trim());
@@ -152,6 +153,7 @@ PY`;
     const before = hostSleepPids(SLEEP);
     parent.kill("SIGKILL");
     await new Promise((r) => parent.once("exit", r));
+    wrapped.cleanup?.();
     let alive = before;
     for (let i = 0; i < 50 && alive.length; i++) {
       await new Promise((r) => setTimeout(r, 100));
@@ -177,12 +179,14 @@ PY`;
       const fs = require("node:fs");
       if (!fs.readFileSync("/proc/self/environ", "utf8").includes(${JSON.stringify(secret)})) { console.log("SETUP-FAILED"); process.exit(0); }
       const a = JSON.parse(process.env.ARGV_JSON), e = JSON.parse(process.env.CHILD_ENV_JSON);
-      const r = spawnSync(a[0], a.slice(1), { encoding: "utf8", env: e });
+      const r = spawnSync(a[0], a.slice(1), { encoding: "utf8", env: e, stdio: ["ignore", "pipe", "pipe", 3] });
       process.stdout.write(r.stdout + r.stderr);`;
     const r = spawnSync(process.execPath, ["-e", stand], {
       encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!],
       env: { ...process.env, NEXUS_TEST_FAKE_PARENT_SECRET: secret, ARGV_JSON: JSON.stringify(wrapped.argv), CHILD_ENV_JSON: JSON.stringify(scrubbed) },
     });
+    wrapped.cleanup?.();
     assert.doesNotMatch(r.stdout, /SETUP-FAILED/);
     const [leaks, procs] = r.stdout.trim().split("\n");
     assert.equal(leaks, "0", `a sandboxed process read the parent's environ: ${r.stdout} ${r.stderr}`);
@@ -241,7 +245,8 @@ describe("a workspace that is, contains or sits under HOME does not re-expose cr
     seed(home);
     const parent = path.dirname(home);
     const wrapped = wrapSandboxedCommand(`cat ${home}/.ssh/id_test ${home}/.config/nexus/config.env ${home}/.cargo/credentials.toml 2>&1; cat ${home}/proj/a.txt`, parent, { mode: "bwrap" });
-    const r = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment() });
+    const r = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!] });
+    wrapped.cleanup?.();
     assert.doesNotMatch(r.stdout + r.stderr, /SENTINEL/);
     assert.match(r.stdout, /ordinary/);
     assert.ok(sandboxWorkspaceOverlays(parent).dirs.includes(path.join(home, ".ssh")));
@@ -353,11 +358,12 @@ describe("the state root is hidden from --sandbox commands and workers (PA-3)", 
   /** The read-only profile as the product runs it: the workspace descriptor is inherited as fd 3. */
   const readOnlyRun = (command: string, workspace: string) => {
     const fd = fs.openSync(workspace, "r");
+    let wrapped: ReturnType<typeof wrapSandboxedCommand> | undefined;
     try {
-      const wrapped = wrapSandboxedCommand(command, workspace, { mode: "bwrap", readOnlyHost: true, workspaceFd: 3, network: false });
+      wrapped = wrapSandboxedCommand(command, workspace, { mode: "bwrap", readOnlyHost: true, workspaceFd: 3, network: false });
       assert.equal(wrapped.sandboxed, true, wrapped.warning);
-      return spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", fd] });
-    } finally { fs.closeSync(fd); }
+      return spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", fd, wrapped.seccompFd!] });
+    } finally { wrapped?.cleanup?.(); fs.closeSync(fd); }
   };
 
   test("workspace = $HOME: a command can neither read, rewrite nor rename ~/.nexus", { skip: SKIP }, () => {

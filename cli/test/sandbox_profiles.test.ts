@@ -197,15 +197,17 @@ test("Bubblewrap availability never executes a PATH-supplied binary", () => {
   fs.writeFileSync(fakeBwrap, "#!/bin/sh\nprintf invoked > \"$NEXUS_TEST_BWRAP_MARKER\"\nexit 0\n", { mode: 0o700 });
   process.env.PATH = bin;
   process.env.NEXUS_TEST_BWRAP_MARKER = marker;
+  let wrapped: ReturnType<typeof wrapSandboxedCommand> | undefined;
   try {
     isBwrapAvailable();
-    const wrapped = wrapSandboxedCommand("true", workspace, { mode: "bwrap" });
+    wrapped = wrapSandboxedCommand("true", workspace, { mode: "bwrap" });
     assert.equal(fs.existsSync(marker), false, "sandbox startup must not run a workspace or PATH-controlled bwrap");
     if (wrapped.sandboxed) {
       assert.equal(fs.realpathSync(wrapped.argv![0]), wrapped.argv![0]);
       assert.equal(fs.statSync(wrapped.argv![0]).uid, 0, "the sandbox launcher must come from a root-owned system path");
     }
   } finally {
+    wrapped?.cleanup?.();
     if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath;
     delete process.env.NEXUS_TEST_BWRAP_MARKER;
     fs.rmSync(root, { recursive: true, force: true });
@@ -863,6 +865,7 @@ test("Seatbelt gives commands a private temporary directory without exposing sha
       encoding: "utf8",
       timeout: 10_000,
       env: buildCommandEnvironment(),
+      ...(wrapped.seccompFd === undefined ? {} : { stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd] }),
     });
     assert.equal(result.status, 0, JSON.stringify({ error: result.error?.message, signal: result.signal, stdout: result.stdout, stderr: result.stderr }));
     assert.ok(result.stdout.includes(`TMPDIR=${privateTemp} TMP=${privateTemp} TEMP=${privateTemp}`));
@@ -885,7 +888,7 @@ test("Seatbelt temp directory is removed by the host after forced worker termina
   assert.equal(wrapped.sandboxed, true, wrapped.warning);
   const privateTemp = wrapped.argv?.[2].match(/\(allow file-write\* \(subpath \"(\/private\/tmp\/nexus-sandbox-[^\"]+)\"\)\)/)?.[1];
   assert.ok(privateTemp, "the profile grants one private temp directory");
-  const child = spawn(wrapped.argv![0], wrapped.argv!.slice(1), { cwd: workspace, detached: true, stdio: "ignore" });
+  const child = spawn(wrapped.argv![0], wrapped.argv!.slice(1), { cwd: workspace, detached: true, stdio: wrapped.seccompFd === undefined ? "ignore" : ["ignore", "ignore", "ignore", wrapped.seccompFd] });
   try {
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", resolve);

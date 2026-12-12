@@ -184,8 +184,10 @@ export class NexusAgentProbeAdapter implements ProbeAdapter {
           const r = await runProbeProcess(sandboxed.engine, args, {
             cwd: candidateWork, timeoutMs: input.timeoutMs, signal: probeSignal, env: scrubProbeEnv(),
             stdinScript: sandboxedInput.stdinScript,
+            ...(sandboxed.engine === "bwrap" && sandboxed.seccompFd !== undefined ? { seccompFd: sandboxed.seccompFd } : {}),
             ...(containerName ? { dockerContainerName: containerName } : {}),
           });
+          sandboxed.cleanup?.();
           stdout = r.stdout;
           stderr = r.stderr;
           verifierPass = r.cancelled || r.timedOut || r.error ? null : r.status === 0;

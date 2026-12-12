@@ -72,6 +72,7 @@ export class RealProbeAdapter implements ProbeAdapter {
           signal: input.signal,
           env: scrubProbeEnv(),
           ...(sandboxedInput ? { stdinScript: sandboxedInput.stdinScript } : !useSandbox ? { stdinScript: cmd } : {}),
+          ...(useSandbox && sandboxed.engine === "bwrap" && sandboxed.seccompFd !== undefined ? { seccompFd: sandboxed.seccompFd } : {}),
           ...(containerName ? { dockerContainerName: containerName } : {}),
         });
         sandboxed.cleanup?.();

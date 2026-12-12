@@ -279,7 +279,8 @@ describe("CS-10 phase 2: file tools go to a separate files-only worker that neve
       const inBox = (network: false | undefined) => {
         const launch = wrapSandboxedWorker(probeScript, [], workspace, { engines: ["bwrap"], network });
         assert.equal(launch.sandboxed, true, launch.warning);
-        const run = spawnSync(launch.command!, launch.args!, { encoding: "utf8" });
+        const run = spawnSync(launch.command!, launch.args!, { encoding: "utf8", stdio: launch.seccompFd === undefined ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", launch.seccompFd] });
+        launch.cleanup?.();
         return `${run.stdout}${run.stderr}`;
       };
       assert.match(inBox(false), /REFUSED/, "the box a files worker gets");

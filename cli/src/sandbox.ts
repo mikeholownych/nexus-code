@@ -7,6 +7,7 @@ import { operatorSetting } from "./client.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFlag } from "./sandbox_network.js";
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
+import { createSeccompFilterFd, type SeccompArchitecture } from "./seccomp.js";
 
 export type SandboxMode = "auto" | "bwrap" | "docker" | "seatbelt" | "none";
 
@@ -34,6 +35,7 @@ export interface SandboxCommandDependencies {
   dockerSandboxAvailable?: () => boolean;
   seatbeltAvailable?: () => boolean;
   createSeatbeltTempDirectory?: () => string;
+  createSeccompFilter?: (architecture: SeccompArchitecture) => { fd: number; size: number; close(): void };
 }
 
 const hiddenDirectories = new Set<string>();
@@ -148,6 +150,8 @@ export interface SandboxedCommandResult {
   cleanup?: () => void;
   /** Private host directory backing a Seatbelt launch; supervisors that outlive their caller must remove it on exit. */
   cleanupPath?: string;
+  /** Open filter descriptor to map to the descriptor named by Bubblewrap's --seccomp argument. */
+  seccompFd?: number;
 }
 
 /**
@@ -887,6 +891,7 @@ export function probeBwrapSandbox(dependencies: {
   const bwrapAvailable = dependencies.bwrapAvailable ?? isBwrapAvailable;
   if (!resolveTrustedBwrap() || !bwrapAvailable()) return false;
   let root: string | undefined;
+  let probe: SandboxedCommandResult | undefined;
   try {
     const createProbeRoot = dependencies.createProbeRoot ?? (() => fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-")));
     root = createProbeRoot();
@@ -894,15 +899,16 @@ export function probeBwrapSandbox(dependencies: {
     const outside = path.join(root, "outside.txt");
     fs.mkdirSync(workspace);
     fs.writeFileSync(outside, "protected");
-    const probe = wrapSandboxedCommand(`printf escaped > ${JSON.stringify(outside)}; printf writable > probe.txt`, workspace, { mode: "bwrap" });
+    probe = wrapSandboxedCommand(`printf escaped > ${JSON.stringify(outside)}; printf writable > probe.txt`, workspace, { mode: "bwrap" });
     if (!probe.sandboxed) return false;
     if (!probe.argv?.length) return false;
-    execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: "ignore", timeout: 5000 });
+    execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: probe.seccompFd === undefined ? "ignore" : ["ignore", "ignore", "ignore", probe.seccompFd], timeout: 5000 });
     return fs.readFileSync(outside, "utf8") === "protected"
       && fs.readFileSync(path.join(workspace, "probe.txt"), "utf8") === "writable";
   } catch {
     return false;
   } finally {
+    try { probe?.cleanup?.(); } catch { /* best-effort probe cleanup */ }
     if (root) fs.rmSync(root, { recursive: true, force: true });
   }
 }
@@ -940,6 +946,7 @@ export interface SandboxedWorkerLaunch {
   denial?: SandboxDenialReason;
   /** Host-side cleanup for resources owned by this worker launch. */
   cleanup?: () => void;
+  seccompFd?: number;
 }
 
 export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network"> {
@@ -1018,7 +1025,7 @@ function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], work
     const warning = wrapped.warning ?? "The Bubblewrap profile could not be built for the worker.";
     return { sandboxed: false, engine: wrapped.engine, warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
   }
-  return { command: wrapped.argv[0], args: wrapped.argv.slice(1), sandboxed: true, engine: "bwrap" };
+  return { command: wrapped.argv[0], args: wrapped.argv.slice(1), sandboxed: true, engine: "bwrap", cleanup: wrapped.cleanup, seccompFd: wrapped.seccompFd };
 }
 
 /** Where the worker and the libraries it was linked against are mounted in the container; nothing in the image is replaced. */
@@ -1311,6 +1318,12 @@ export function wrapSandboxedCommand(
     }
 
     const userHome = path.resolve(process.env.HOME || os.homedir());
+    const architecture: SeccompArchitecture | undefined = process.arch === "x64" ? "x86_64" : process.arch === "arm64" ? "aarch64" : undefined;
+    if (!architecture) {
+      const reason = `Bubblewrap seccomp has no reviewed syscall table for ${process.arch}; no command was run.`;
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
+    }
+    const seccompFd = options.readOnlyHost ? 4 : 3;
     const bwrapArgs: string[] = [bwrapExecutable];
     const networkAllowed = !options.readOnlyHost && options.network !== false && (options.network === true || sandboxNetworkEnabled());
 
@@ -1457,6 +1470,16 @@ export function wrapSandboxedCommand(
       bwrapArgs.push(...options.customBwrapArgs);
     }
 
+    let seccomp: ReturnType<typeof createSeccompFilterFd>;
+    try {
+      seccomp = (dependencies.createSeccompFilter ?? createSeccompFilterFd)(architecture);
+    } catch (error) {
+      const detail = String(error instanceof Error ? error.message : error).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 240);
+      const reason = `Bubblewrap seccomp filter setup failed; no command was run: ${detail}`;
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
+    }
+    bwrapArgs.push("--seccomp", String(seccompFd));
+
     // Format final execution - for argv array, raw strings are used without extra quotes
     bwrapArgs.push(shell, "-c", cmd);
 
@@ -1465,6 +1488,8 @@ export function wrapSandboxedCommand(
       argv: [...bwrapArgs],
       sandboxed: true,
       engine: "bwrap",
+      seccompFd: seccomp.fd,
+      cleanup: seccomp.close,
     };
   }
 

@@ -59,8 +59,10 @@ export class MockProbeAdapter implements ProbeAdapter {
             signal: input.signal,
             env: scrubProbeEnv(),
             stdinScript: sandboxedInput.stdinScript,
+            ...(sandboxed.engine === "bwrap" && sandboxed.seccompFd !== undefined ? { seccompFd: sandboxed.seccompFd } : {}),
             ...(containerName ? { dockerContainerName: containerName } : {}),
           });
+          sandboxed.cleanup?.();
           stdout = r.stdout;
           stderr = r.stderr;
           verifierPass = r.cancelled || r.timedOut || r.error ? null : r.status === 0;
