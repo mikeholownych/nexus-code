@@ -1,3 +1,4 @@
+import { InformationFlowBoundary } from "./core/egress.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -938,6 +939,7 @@ export class SidecarServer {
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     agent.setProgressListener(() => this.saveSession(label));
     const usageStart = UsageLedger.global().all().length;
+    const droppedStart = agent.integratorEventsDropped();
     let turn: TurnResult;
     try {
       turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
@@ -965,6 +967,8 @@ export class SidecarServer {
       // A receipt lookup failure must not stop or mislabel a completed turn.
     }
     const usage = sumTurnUsage(UsageLedger.global().all().slice(usageStart));
+    const dropped = agent.integratorEventsDropped() - droppedStart;
+    agent.observeIntegrator({ kind: "turn.result", turn_id: turnId, heading, line, execution: projected.execution });
     this.emit({
       type: "turn.result",
       turn_id: turnId,
@@ -977,6 +981,7 @@ export class SidecarServer {
       saved,
       ...(receiptId !== undefined ? { receipt_id: receiptId } : {}),
       ...(usage !== undefined ? { usage } : {}),
+      ...(dropped > 0 ? { integrator_events_dropped: dropped } : {}),
     });
   }
 
@@ -1229,6 +1234,7 @@ export class SidecarServer {
         diff = fs.readFileSync(kept, "utf8").replace(/\n$/, "");
       } catch {}
       if (diff) {
+        this.observeDetail(evidence, "", "succeeded", "", "");
         this.emit({
           type: "tool.detail",
           id,
@@ -1251,6 +1257,7 @@ export class SidecarServer {
       this.emit({ type: "error", id, code: "NOT_FOUND", message });
       return;
     }
+    this.observeDetail(evidence, record.tool, record.status, record.args, record.output);
     this.emit({
       type: "tool.detail",
       id,
@@ -1264,6 +1271,12 @@ export class SidecarServer {
       ...(record.diff ? { diff: record.diff, diff_chars: record.diffChars ?? record.diff.length } : {}),
       ...(record.diffPath ? { diff_path: record.diffPath } : {}),
     });
+  }
+
+  /** N12: the same evidence a client asked to see, capped at 4 KiB per field. The integrator redacts nothing itself. */
+  private observeDetail(evidence: string, tool: string, status: string, args: string, output: string): void {
+    const cap = (text: string) => InformationFlowBoundary.getGlobalInstance().redactForTelemetry(text).slice(0, 4096);
+    this.app.getAgent().observeIntegrator({ kind: "tool.detail", evidence, tool, status, args: cap(args), output: cap(output) });
   }
 
   private receipt(): ReceiptSection[] {

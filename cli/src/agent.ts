@@ -11,7 +11,7 @@ import { CapabilityRegistry, changesWorkspace, type EffectClass } from "./core/c
 import { fenceSuspected, scanForInjection } from "./core/injection_scanner.js";
 import { ApprovalPolicy, defaultApprovalPolicy, ApprovalMode } from "./core/approval_policy.js";
 import { ExecutionSpine, ExecutionReceipt } from "./core/spine.js";
-import { createContextAdmission, IntegratorClient } from "./core/context_admission.js";
+import { createContextAdmission, createEvidenceEmission, IntegratorClient } from "./core/context_admission.js";
 import { HookLifecycleDeniedError, HookRegistry, type HookEvent } from "./core/hooks.js";
 import { extensionCapability } from "./core/extension_capabilities.js";
 import { SkillActivationRegistry } from "./core/skill_activation.js";
@@ -724,11 +724,12 @@ export class AutonomousAgent {
     this.commandHooks = commandHooks;
     this.integrator = new IntegratorClient({
       kind: depth ? "subagent" : "agent",
+      workspace: () => this.config.workspace,
       mode: () => this.getApprovalMode(),
       notify: text => this.observer?.onNotice ? this.observer.onNotice(text) : console.warn(pc.yellow(text)),
     });
     this.spine.setHook("contextAdmission", createContextAdmission({ hooks: commandHooks, integrator: this.integrator }));
-    this.spine.setHook("evidenceEmission", commandHooks.postToolEmission);
+    this.spine.setHook("evidenceEmission", createEvidenceEmission({ emit: commandHooks.postToolEmission, integrator: this.integrator }));
     if (depth === 0 || this.role === "implementer" || this.role === "tester") {
       this.toolRegistry.register({ spec: REQUIREMENTS_CAPABILITY, binding: { kind: "native" }, offer: "requirements" });
       this.toolRegistry.register({ spec: READ_OBJECTIVE_CAPABILITY, binding: { kind: "native" }, offer: "objective" });
@@ -1467,6 +1468,15 @@ export class AutonomousAgent {
 
   public setIntegratorSessionKind(kind: "sidecar" | "acp"): void {
     this.integrator.setSessionKind(kind);
+  }
+
+  /** N12: observe-only events handed to the integrator and lost, for the sidecar's turn receipt. */
+  public integratorEventsDropped(): number {
+    return this.integrator.droppedEvents();
+  }
+
+  public observeIntegrator(event: Record<string, unknown>): void {
+    this.integrator.observe(event);
   }
 
   public shutdown(): void {

@@ -29,7 +29,7 @@ v1.4.1 completes the integrator surface that v1.4.0 deliberately left out (E-11)
 | N7 | Gate status: CLI and SDK, read-only (F-16) | §4.7 | Should |
 | F-18 | Integrator provenance in receipts; identity grants nothing | §4.8 | Must |
 | N8 | Conformance suite, published schemas and ledgers | §4.8 | Must |
-| N9 | Integrator receipts as untrusted annotations | SDK.md §8 (GV-2) | Could; may move to a later v1.4.x |
+| N9 | Integrator receipts as untrusted annotations | SDK.md §8 (GV-2), GUARD_INTEGRATION §4.5 | Must [DEC 2026-12-13: owner moved it from Could] |
 | N10 | `nexus integrators list`, plus doctor checks including the double-registration warning | §4.8 | Should |
 | N11 | serve-mcp consults the integrator; SDK migration row 10 | §4.9 | Must |
 | N12 | Observe-only event streaming with a bounded queue and a drop count | §4.9 | Must |
@@ -80,7 +80,7 @@ Each package is one branch and one PR against `release/v1.4.1`. Packages that to
 | WP8 | N11: serve-mcp through the factory; `nexus_verify` through the contract; bypass inventory row 10 becomes `contract` | security boundary | WP6, WP7 | A required integrator denies a serve-mcp call in a test; the SDK-11 bypass check passes |
 | WP9 | N12: event streaming, bounded queue, `integrator_events_dropped` | security boundary | WP6 | Slow-integrator and dead-integrator fixtures: no call delayed past its own decision; drops counted |
 | WP10 | N8: schemas, ledgers, wire fixtures, generators with `--check` in CI; full conformance suite incl. one case per `session_kind`; N10 doctor checks | protocol, tests | WP6–WP9 | Schemas committed; the ledger check is green; doctor tests pass |
-| WP11 | N9 annotations (optional for v1.4.1) | security boundary | WP6 | Annotation is stored as untrusted and never read by a gate |
+| WP11 | N9 annotations (required for v1.4.1) | security boundary | WP6 | Annotations are stored as untrusted, by id and hash, and no gate reads them; malformed ones are dropped without ending the session |
 | WP12 | User docs: `docs/SDK.md`, `docs/HOOKS.md` (integrator section), `docs/WORKTREES.md`, `CHANGELOG.md`, `docs/releases/v1.4.1.md`; SDK-6 integration guide | docs | WP1–WP10 | Every user-visible change is documented in the PR that makes it, this package reconciles them, and the SDK-6 guide's examples run in a throwaway `HOME` |
 | WP-X1 | X-1 conformance: the N8 vectors, plus one live Linux run in which a fixture integrator denies a model-chosen call before any effect, with the physical outcome checked independently | maintainer | WP10, WP12 | Evidence under `docs/evidence/v1.4.1/` with exact versions, platform and date; no private prompts or keys |
 | WP-S2 | Deferred S-2 qualification (§2.1), per the S-2 row in `SECURITY_SCOPE.md` | maintainer | WP0 | Each row recorded PASS, FAIL or NOT RUN with evidence; G-7 status stated as measured |
@@ -114,7 +114,7 @@ The longest dependency chain is WP0 → WP5 → WP6 → WP8 / WP9 → WP10 → W
 
 ## 7. Agent task list (TOON)
 
-Start a task only after every dependency has merged on `release/v1.4.1` with green required checks. Independent packages may proceed in parallel as described in §3. WP11 is optional and outside the required task list.
+Start a task only after every dependency has merged on `release/v1.4.1` with green required checks. Independent packages may proceed in parallel as described in §3. WP11 is required (owner decision 2026-12-13).
 
 ```text
 release: nexus-code v1.4.1
@@ -139,7 +139,7 @@ constraints[12]:
   Fixtures and PR text use invented names; scan outgoing text for paths, hosts, users, tokens
   No support level is raised; Linux supported, WSL via Linux, macOS best-effort, Windows planned
   Stop and report if code contradicts a finding (W1-W3, G1-G6) in the specs
-tasks[16]{id,wp,deps,action,done_when}:
+tasks[17]{id,wp,deps,action,done_when}:
   T0,WP0,-,"owner review of plan and specs; answer or defer WH-Q1, GI-Q1..Q6, PL-Q1..Q2","PR merged; answers recorded in the specs"
   T1,WP1,T0,"P1 interactiveWaiver callback from CLI only; TTY + typed waive; slash path unchanged","worktree_merge_waiver_tty tests pass; WORKTREES.md + CHANGELOG updated"
   T2,WP1,T0,"P2 canonical(sub,{exactCase}) on CLI path; slash keeps lowercasing; update L53 comment","worktree_subcommand_case tests pass"
@@ -152,7 +152,8 @@ tasks[16]{id,wp,deps,action,done_when}:
   T9,WP8,T7|T8,"serve-mcp via factory (escalate = deny); nexus_verify via contract; bypass inventory row 10 -> contract","required integrator denies serve-mcp call; SDK-11 check green"
   T10,WP9,T7,"N12 event stream: bounded queue, decisions first, integrator_events_dropped in turn receipt","slow and dead integrator fixtures pass; no call delayed"
   T11,WP10,T7|T8|T9|T10,"schemas + ledgers (integrators-v1, integrator-v1, VERSIONS, LIB_API_VERSIONS) with --check generators; per-session_kind conformance; doctor checks incl. double registration","ledger check and conformance green"
-  T12,WP12,T1|T2|T3|T4|T5|T9|T10|T11,"reconcile SDK.md guide, HOOKS.md integrator section, WORKTREES.md, CHANGELOG, docs/releases/v1.4.1.md; write SDK-6 integration guide","every user-visible change documented; guide examples run in throwaway HOME"
+  T16,WP11,T7,"N9 annotation message: id and sha256 only, stored untrusted on the receipt, never read by a gate; malformed dropped","annotation fixtures pass; a gate never reads the field"
+  T12,WP12,T1|T2|T3|T4|T5|T9|T10|T11|T16,"reconcile SDK.md guide, HOOKS.md integrator section, WORKTREES.md, CHANGELOG, docs/releases/v1.4.1.md; write SDK-6 integration guide","every user-visible change documented; guide examples run in throwaway HOME"
   T14,WP-X1,T11|T12,"X-1: N8 vectors + one live Linux run where a fixture integrator denies a model-chosen call before any effect; outcome checked independently","evidence in docs/evidence/v1.4.1 with versions, platform, date; no prompts or keys"
   T15,WP-S2,T0,"run deferred S-2 rows per SECURITY_SCOPE.md S-2 test plan","each row PASS/FAIL/NOT RUN with evidence; G-7 stated as measured"
   T13,WP13,T12|T14|T15,"RC, version-only stable commit, merge to main, tag v1.4.1; installed checks Linux + WSL2","tag exists; installed results recorded with versions and dates"

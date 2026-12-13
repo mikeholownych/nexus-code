@@ -229,6 +229,8 @@ export type SidecarEvent =
       receipt_id?: string;
       /** Provider-reported usage for this turn's request window; omitted when incomplete. */
       usage?: TurnUsage;
+      /** Observe-only events the registered integrator missed this turn (full queue or unreachable). Absent means none. */
+      integrator_events_dropped?: number;
     }
   | {
       type: "slash.result";

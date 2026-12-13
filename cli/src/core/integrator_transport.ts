@@ -11,6 +11,10 @@ export type SessionKind = "agent" | "subagent" | "operation_unit" | "sidecar" | 
 export type Failure = "UNAVAILABLE" | "TIMEOUT" | "MALFORMED" | "CANCELLED";
 export type Answer = { decision: "none" | "deny" | "escalate"; reason: string } | { failure: Failure };
 const LIMIT = 1024 * 1024;
+export const EVENT_QUEUE_LIMIT = 1024;
+export const ANNOTATIONS_PER_CALL = 16;
+/** What an integrator may hand back about a call. Nexus stores it by id and hash and never reads it again. */
+export interface Annotation { call_id: string; id: string; sha256: string }
 const active = new Set<IntegratorTransport>();
 let listening = false;
 
@@ -20,8 +24,13 @@ export class IntegratorTransport {
   private readonly pending = new Map<string, { line: string; resolve: (reply: Answer) => void }>();
   private partial = Buffer.alloc(0);
   private stderr = Buffer.alloc(0);
+  private readonly events: string[] = [];
+  private accepted: string[] = [];
   version = "";
   closed = false;
+  /** Observe-only events lost to a full queue, a closed process or a peer that does not take events. */
+  dropped = 0;
+  onAnnotation?: (annotation: Annotation) => void;
 
   constructor(private readonly loaded: Registration, cwd: string, kind: SessionKind) {
     const env = buildMcpEnvironment();
@@ -42,6 +51,7 @@ export class IntegratorTransport {
     child.on("error", () => this.close());
     child.on("close", () => this.close());
     child.stdout.on("end", () => this.close());
+    child.stdin.on("drain", () => this.flush());
     child.stderr.on("data", (chunk: Buffer) => {
       const space = 65536 - this.stderr.length;
       if (space > 0) this.stderr = Buffer.concat([this.stderr, chunk.subarray(0, space)]);
@@ -57,6 +67,8 @@ export class IntegratorTransport {
     active.delete(this);
     for (const item of this.pending.values()) item.resolve({ failure });
     this.pending.clear();
+    this.dropped += this.events.length;
+    this.events.length = 0;
     const child = this.child;
     try {
       // Never signal a recycled process group after observing the child exit.
@@ -90,6 +102,23 @@ export class IntegratorTransport {
     });
   }
 
+  /**
+   * Queue one observe-only event. It never waits and never fails the caller: a full queue drops the oldest event and
+   * counts it. Events are written only while the pipe has room, so a decision request is never stuck behind them.
+   */
+  observe(line: string): void {
+    if (this.closed) { this.dropped++; return; }
+    if (this.events.length >= EVENT_QUEUE_LIMIT) { this.events.shift(); this.dropped++; }
+    this.events.push(line);
+    this.flush();
+  }
+
+  private flush(): void {
+    if (this.closed || !this.version) return;
+    if (!this.accepted.includes("event")) { this.dropped += this.events.length; this.events.length = 0; return; }
+    while (this.events.length && !this.child.stdin.writableNeedDrain) this.child.stdin.write(this.events.shift()!);
+  }
+
   private receive(chunk: Buffer): void {
     while (chunk.length && !this.closed) {
       const end = chunk.indexOf(10);
@@ -108,12 +137,15 @@ export class IntegratorTransport {
   private accept(value: unknown): void {
     if (!value || typeof value !== "object") throw new Error("Invalid response");
     const reply = value as Record<string, unknown>;
+    if (this.version && reply.type === "annotation") return this.annotate(reply);
     if (!this.version) {
       if (reply.type !== "hello" || reply.schema_version !== 1 || reply.name !== this.loaded.registration.name ||
           typeof reply.version !== "string" || !/^[\w.+-]{1,64}$/.test(reply.version) ||
           !Array.isArray(reply.accepts) || !reply.accepts.includes("decide")) return this.close();
       this.version = reply.version;
+      this.accepted = reply.accepts.filter((item): item is string => typeof item === "string");
       for (const request of this.pending.values()) this.child.stdin.write(request.line);
+      this.flush();
       return;
     }
     const { call_id, decision, reason } = reply;
@@ -121,5 +153,14 @@ export class IntegratorTransport {
     if (!request || reply.type !== "decision" || typeof reason !== "string" || reason.length > 500 ||
         (decision !== "none" && decision !== "deny" && decision !== "escalate")) return this.close("MALFORMED");
     request.resolve({ decision, reason });
+  }
+
+  /** An annotation is untrusted data about a call. A malformed one is dropped; it never ends the session or alters a decision. */
+  private annotate(reply: Record<string, unknown>): void {
+    const { call_id, id, sha256 } = reply;
+    if (Object.keys(reply).some(key => !["type", "call_id", "id", "sha256"].includes(key))) return;
+    if (typeof call_id !== "string" || typeof id !== "string" || typeof sha256 !== "string") return;
+    if (!/^[\w.:-]{1,128}$/.test(id) || !/^[0-9a-f]{64}$/.test(sha256) || call_id.length > 128) return;
+    this.onAnnotation?.({ call_id, id, sha256 });
   }
 }
