@@ -1,6 +1,6 @@
 # Nexus Code v1.4.1: plan
 
-**Status:** proposed; owner review on the PR that adds it. No implementation has started.<br>
+**Status** — Owner decisions recorded on 2026-12-13. Implementation and qualification remain pending.<br>
 **Base:** `release/v1.4.1` at `5986c1e2` (2026-12-13). It contains the `v1.4.0` tag (`83c62d7a`); the code under `cli/src` and `core/src` is identical between the two.<br>
 **Specs:** [`WORKTREE_HARDENING_SPEC.md`](WORKTREE_HARDENING_SPEC.md) (P1–P4), [`GUARD_INTEGRATION_SPEC.md`](GUARD_INTEGRATION_SPEC.md) (SDK-8: F-16 to F-18, N1–N12)<br>
 **Previous release spec:** [`../v1.4.0/SDK.md`](../v1.4.0/SDK.md)
@@ -9,7 +9,7 @@
 
 v1.4.1 completes the integrator surface that v1.4.0 deliberately left out (E-11). It also closes two weaknesses in Nexus's own worktree merge control. A security layer such as HOL Guard can then protect every Nexus session through the SDK rather than through hooks, while Nexus remains the only authority on verification, approvals and merge. v1.4.1 also carries the S-2 network qualification that v1.4.0 deferred (§2.1).
 
-[DEC 2026-12-13] Every item below ships in v1.4.1. Development lands on `release/v1.4.1`, branch by branch, under the release-branch rules in `AGENTS.md`.
+[DEC 2026-12-13] Every required item below ships in v1.4.1. Development lands on `release/v1.4.1`, branch by branch, under the release-branch rules in `AGENTS.md`.
 
 ## 2. Scope
 
@@ -65,7 +65,7 @@ Only row 10 (serve-mcp) is in this plan, as N11.
 
 ## 3. Work packages and order
 
-Each package is one branch and one PR against `release/v1.4.1`. Packages that touch the same subsystem merge one at a time, each followed by the CI run on the release branch (`AGENTS.md`, "Merging and releasing"). Every package in the security-boundary lane gets a CodeRabbit review of its final head before merge.
+Each package is one branch and one PR against `release/v1.4.1`. Packages that touch the same subsystem merge one at a time, each followed by the CI run on the release branch (`AGENTS.md`, "Merging and releasing"). Per #1335, reserve manual CodeRabbit review for the release-landing PR into `main`. Record the deferral on each slice.
 
 | WP | Content | Lane | Depends on | Done when |
 | --- | --- | --- | --- | --- |
@@ -103,27 +103,18 @@ The longest dependency chain is WP0 → WP5 → WP6 → WP8 / WP9 → WP10 → W
 
 `AGENTS.md` ("Release branches") and `CONTRIBUTING.md` (compare-URL example) still name `release/v1.4.0` as the current release branch. Update both to `release/v1.4.1` in a maintainer PR, so that external contributors and agents branch from the right base. This plan does not change them.
 
-## 6. Open questions
+## 6. Owner decisions (2026-12-13)
 
-Owner decisions are needed before the work packages they block:
-
-| ID | Question | Blocks |
-| --- | --- | --- |
-| WH-Q1 | Is there a supported unattended use of the merge waiver (CI)? If so, it needs an operator-held credential, not a flag. | WP1 |
-| GI-Q1 | Name of the registration file (`integrators.json` proposed) | WP5 |
-| GI-Q2 | Redacted or full `tool_input` for the integrator | WP6 |
-| GI-Q3 | Deadline default and upper bound (30 s and 600 s proposed) | WP6 |
-| GI-Q4 | Restart limit and event queue size (3 per 60 s and 1024 proposed) | WP6, WP9 |
-| GI-Q5 | Meaning of serve-mcp migration row 10 | WP8 |
-| GI-Q6 | Keep optional (`required: false`) registrations at all | WP6 |
-| PL-Q1 | Which of the v1.4.x items in §2.2, if any, also go into v1.4.1 | WP0 |
-| PL-Q2 | Does WP-S2 gate the v1.4.1 tag, or may rows stay NOT RUN with G-7 still "qualification pending" | WP13 |
+- WH-Q1 excludes unattended waivers. See WORKTREE_HARDENING §2.
+- GI-Q1 through GI-Q6 are decided in GUARD_INTEGRATION §9.
+- PL-Q1 adds no items from §2.2.
+- PL-Q2 is deferred to WP13. The owner must decide whether outstanding S-2 rows block tagging before any tag. G-7 remains ledger closed, qualification pending until measured.
 
 **Unverified, and to be settled by tests in WP1:** whether an agent in a sandboxed v1.4.0 session can reach the main repository's git common directory and merge at all. The sandbox refuses to bind `.config/nexus`, so `receipt.key` is unavailable there, and `hasVerification` cannot succeed inside the sandbox. That leaves the waiver as the only way such a session could merge.
 
 ## 7. Agent task list (TOON)
 
-A coding agent runs these tasks in order. A task starts only after every task in its `deps` field is merged on `release/v1.4.1` with green required checks.
+Start a task only after every dependency has merged on `release/v1.4.1` with green required checks. Independent packages may proceed in parallel as described in §3. WP11 is optional and outside the required task list.
 
 ```text
 release: nexus-code v1.4.1
@@ -144,7 +135,7 @@ constraints[12]:
   One branch and PR per WP against release/v1.4.1; never rebase or force-push a pushed branch; sign off every commit
   Throwaway HOME for every test and probe; never touch the real ~/.config/nexus
   Never weaken a test to pass; record known gaps in the PR
-  Security-boundary PRs: threat statement, fail-closed tests, CodeRabbit review of final head before merge
+  Security-boundary PRs require a threat statement and fail-closed tests. Defer CodeRabbit to release landing per #1335.
   Fixtures and PR text use invented names; scan outgoing text for paths, hosts, users, tokens
   No support level is raised; Linux supported, WSL via Linux, macOS best-effort, Windows planned
   Stop and report if code contradicts a finding (W1-W3, G1-G6) in the specs

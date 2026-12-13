@@ -1497,7 +1497,25 @@ program
     const options = commandOptions(cmd);
     const { runWorktreeCommandAsync } = await import("./worktrunk/command.js");
     const cwd = options.workspace ? path.resolve(options.workspace) : process.cwd();
-    const result = await runWorktreeCommandAsync(args, { cwd, readOnly: Boolean(options.readOnly) }, {
+    const result = await runWorktreeCommandAsync(args, {
+      cwd, readOnly: Boolean(options.readOnly), caseSensitive: true,
+      async interactiveWaiver(prompt) {
+        if (!process.stdin.isTTY || !process.stderr.isTTY) {
+          throw new Error("Confirm the merge waiver from an interactive terminal.");
+        }
+        const { createInterface } = await import("node:readline");
+        const terminal = createInterface({ input: process.stdin, output: process.stderr });
+        try {
+          return await new Promise<string>((resolve) => {
+            terminal.once("close", () => resolve(""));
+            terminal.once("SIGINT", () => resolve(""));
+            terminal.question(prompt + " ", resolve);
+          });
+        } finally {
+          terminal.close();
+        }
+      },
+    }, {
       completer: lazyProviderCompleter(() => withoutProjectEnvironment(() => buildConfigOrThrow({ ...options, workspace: cwd }))), // the worktree's .env is the agent's: it must not choose where a diff goes
     });
     (result.success ? console.log : console.error)(result.output);

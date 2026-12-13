@@ -8,7 +8,7 @@ import { createNexusClientWithSpawner, NexusClient, NexusClientError } from "../
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-function fixture() {
+function fixture(initialized: Record<string, unknown> = {}) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -34,7 +34,7 @@ function fixture() {
     commandText += chunk.toString();
     for (const line of commandText.split("\n").slice(0, -1)) {
       const command = JSON.parse(line);
-      if (command.type === "initialize") void say({ type: "initialized", id: command.id, protocol: 1, capabilities: [], experimental: [] });
+      if (command.type === "initialize") void say({ type: "initialized", id: command.id, protocol: 1, capabilities: [], experimental: [], ...initialized });
       if (command.type === "shutdown") setImmediate(() => process_.emit("exit", 0, null));
     }
     commandText = commandText.slice(commandText.lastIndexOf("\n") + 1);
@@ -284,4 +284,40 @@ test("streamTurns propagates sidecar failure, removes its listener, and releases
   assert.equal((f.client as unknown as { activeTurn: boolean }).activeTurn, false);
   await assert.rejects(f.client.runTask("after exit"),
     (error: unknown) => error instanceof NexusClientError && error.code === "CHILD_EXITED");
+});
+
+test("connect fails closed on a missing, non-integer or out-of-range protocol and on a malformed experimental list", async (t) => {
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ["missing protocol", { protocol: undefined }],
+    ["null protocol", { protocol: null }],
+    ["string protocol", { protocol: "1" }],
+    ["fractional protocol", { protocol: 1.5 }],
+    ["out-of-range protocol", { protocol: 99 }],
+    ["string experimental", { experimental: "abc" }],
+    ["non-string experimental entry", { experimental: [1] }],
+  ];
+  for (const [name, initialized] of cases) {
+    await t.test(name, async () => {
+      const f = fixture(initialized);
+      await assert.rejects(f.client.connect(), (error: unknown) => error instanceof NexusClientError && error.code === "PROTOCOL_ERROR");
+    });
+  }
+});
+
+test("a stream read to completion frees the turn slot before the loop returns", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const drained = (async () => { for await (const event of f.client.streamTurns("first")) void event; })();
+  await tick();
+  const first = f.commands().find((command) => command.type === "prompt.submit");
+  assert.ok(first);
+  await f.say(resultEvent(first.id));
+  await drained;
+  const second = f.client.runTask("second");
+  await tick();
+  const submits = f.commands().filter((command) => command.type === "prompt.submit");
+  assert.equal(submits.length, 2, "the follow-up turn must be submitted, not rejected as BUSY");
+  await f.say(resultEvent(submits[1].id));
+  assert.equal((await second).execution, "INTERRUPTED");
+  await f.client.close();
 });

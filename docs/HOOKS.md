@@ -335,3 +335,19 @@ not run. It exits 2 when the hooks deny the call.
 
 The JSON Schema of the file, the input, the answer and the approval store is
 [`docs/protocol/hooks-v1.schema.json`](protocol/hooks-v1.schema.json).
+
+## Operator integrator registration (v1.4.1 development)
+
+Run `nexus integrators list --json` from the project directory to inspect
+`~/.config/nexus/integrators.json`. It reports the name, required mode,
+deadline, event setting and whether the program resolves. It never starts the
+program or prints its arguments. Invalid files and unavailable commands
+return exit status 1. A missing file or empty list registers nothing.
+
+The [registration format](v1.4.1/GUARD_INTEGRATION_SPEC.md#41-registration-n1)
+allows one program. Specify `required` explicitly. Events default to off and
+the decision deadline defaults to 30000 ms. The file must be outside the
+project, owned by the operator or root and closed to group and other writes.
+An invalid registration blocks tool calls. Command resolution alone provides
+no protection. Until the decision client is connected, required registrations
+block tool calls as unavailable.
