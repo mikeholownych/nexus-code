@@ -292,7 +292,12 @@ async function connectPinnedThroughProxy(options: SandboxEgressProxyOptions, add
   try {
     if (proxy.protocol === "https:") {
       const secure = tls.connect({ socket, servername: net.isIP(proxy.hostname) ? undefined : proxy.hostname });
-      await new Promise<void>((resolve, reject) => { secure.once("secureConnect", resolve); secure.once("error", reject); });
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("upstream proxy TLS handshake timed out")), timeoutMs);
+        timer.unref();
+        secure.once("secureConnect", () => { clearTimeout(timer); resolve(); });
+        secure.once("error", (error) => { clearTimeout(timer); reject(error); });
+      });
       socket = secure;
     }
     await new Promise<void>((resolve, reject) => {
