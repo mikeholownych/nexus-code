@@ -14,6 +14,8 @@
 {"direction":"event","name":"error","shape":"full","json":"{\"code\":\"BAD_REQUEST\",\"id\":\"s\",\"message\":\"s\",\"type\":\"error\",\"v\":1}"}
 {"direction":"event","name":"file.diff","shape":"minimal","json":"{\"added\":1,\"call_id\":\"s\",\"diff_lines\":1,\"evidence\":\"s\",\"hunks\":1,\"kind\":\"added\",\"path\":\"s\",\"preview\":\"s\",\"removed\":1,\"total_lines\":1,\"truncated\":true,\"turn_id\":\"s\",\"type\":\"file.diff\",\"v\":1}"}
 {"direction":"event","name":"file.diff","shape":"full","json":"{\"added\":1,\"call_id\":\"s\",\"diff_lines\":1,\"evidence\":\"s\",\"full_path\":\"s\",\"hunks\":1,\"kind\":\"added\",\"note\":\"s\",\"path\":\"s\",\"preview\":\"s\",\"removed\":1,\"total_lines\":1,\"truncated\":true,\"turn_id\":\"s\",\"type\":\"file.diff\",\"v\":1}"}
+{"direction":"event","name":"gate.status.result","shape":"minimal","json":"{\"id\":\"s\",\"status\":{\"branch\":null,\"checked_at\":\"s\",\"head\":null,\"reason\":\"absent\",\"schema_version\":1,\"tree\":null,\"valid\":true},\"type\":\"gate.status.result\",\"v\":1}"}
+{"direction":"event","name":"gate.status.result","shape":"full","json":"{\"id\":\"s\",\"status\":{\"branch\":\"s\",\"checked_at\":\"s\",\"head\":\"s\",\"reason\":\"absent\",\"schema_version\":1,\"tree\":\"s\",\"valid\":true},\"type\":\"gate.status.result\",\"v\":1}"}
 {"direction":"event","name":"hello","shape":"minimal","json":"{\"commands\":[],\"pid\":1,\"protocol\":1,\"type\":\"hello\",\"v\":1}"}
 {"direction":"event","name":"hello","shape":"full","json":"{\"capabilities\":[\"s\"],\"commands\":[{\"name\":\"s\",\"summary\":\"s\",\"usage\":\"s\"}],\"experimental\":[\"s\"],\"pid\":1,\"protocol\":1,\"protocol_max\":1,\"protocol_min\":1,\"type\":\"hello\",\"v\":1}"}
 {"direction":"event","name":"history","shape":"minimal","json":"{\"messages\":[],\"session\":\"s\",\"total\":1,\"type\":\"history\",\"v\":1}"}
@@ -64,6 +66,8 @@
 {"direction":"command","name":"checkpoint.choice","shape":"full","json":"{\"choice\":\"allow_sensitive\",\"id\":\"s\",\"type\":\"checkpoint.choice\",\"v\":1}"}
 {"direction":"command","name":"deny","shape":"minimal","json":"{\"id\":\"s\",\"type\":\"deny\",\"v\":1}"}
 {"direction":"command","name":"deny","shape":"full","json":"{\"id\":\"s\",\"type\":\"deny\",\"v\":1}"}
+{"direction":"command","name":"gate.status","shape":"minimal","json":"{\"cwd\":\"s\",\"id\":\"s\",\"type\":\"gate.status\",\"v\":1}"}
+{"direction":"command","name":"gate.status","shape":"full","json":"{\"branch\":\"s\",\"cwd\":\"s\",\"id\":\"s\",\"type\":\"gate.status\",\"v\":1}"}
 {"direction":"command","name":"initialize","shape":"minimal","json":"{\"client\":{\"name\":\"s\",\"version\":\"s\"},\"id\":\"s\",\"type\":\"initialize\",\"v\":1}"}
 {"direction":"command","name":"initialize","shape":"full","json":"{\"client\":{\"name\":\"s\",\"version\":\"s\"},\"experimental\":true,\"id\":\"s\",\"protocol_max\":1,\"protocol_min\":1,\"type\":\"initialize\",\"v\":1}"}
 {"direction":"command","name":"model.select","shape":"minimal","json":"{\"id\":\"s\",\"model\":\"s\",\"provider\":\"s\",\"type\":\"model.select\",\"v\":1}"}
