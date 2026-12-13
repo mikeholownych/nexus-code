@@ -9,7 +9,6 @@
 
   <p>
     <a href="https://github.com/mikeholownych/nexus-code/releases"><img src="https://img.shields.io/github/v/release/mikeholownych/nexus-code?include_prereleases&style=flat-square&color=blue" alt="GitHub Release" /></a>
-    <a href="https://www.npmjs.com/package/@nexus-code-ai/nexus-code"><img src="https://img.shields.io/npm/v/@nexus-code-ai/nexus-code?style=flat-square&color=cb3837" alt="npm" /></a>
     <a href="https://github.com/mikeholownych/nexus-code/actions"><img src="https://img.shields.io/github/actions/workflow/status/mikeholownych/nexus-code/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
     <a href="https://github.com/mikeholownych/nexus-code/discussions"><img src="https://img.shields.io/github/discussions/mikeholownych/nexus-code?style=flat-square&color=8957e5&label=Discussions" alt="GitHub Discussions" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-yellow.svg?style=flat-square" alt="License" /></a>
@@ -25,7 +24,7 @@
 
 ![Nexus Code Ratatui TUI 展示实时内联差异审查与回合控制](docs/reviews/evidence/tui_diff/screens/01-first-edit-wide-active.png)
 
-> **发布状态：** 最新稳定版本为 [v1.3.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.1)。查看 [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) 了解实测验证证据、延后检查项与已知限制。
+> **发布状态：** 最新稳定版本为 [v1.4.0](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0)。查看 [`docs/releases/v1.4.0.md`](docs/releases/v1.4.0.md) 了解实测验证证据、延后检查项与已知限制。
 
 <details>
 <summary><strong>目录</strong></summary>
@@ -89,11 +88,7 @@ Nexus 为受支持的工作流提供三项核心承诺：
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
-或通过 npm 安装 CLI 包：
-
-```sh
-npm install -g @nexus-code-ai/nexus-code
-```
+请使用发布安装脚本安装 v1.4.0。npm 仓库中的包仍是更早的版本。
 
 发布安装脚本会校验 SHA-256 摘要，将程序安装至 `~/.local/lib/nexus`，并在 `~/.local/bin/nexus` 创建符号链接。请确保 `~/.local/bin` 已加入 `PATH`：
 
@@ -111,7 +106,7 @@ export PATH="$HOME/.local/bin:$PATH"
 > [!NOTE]
 > 如需固定版本或安装预发布版，可将 `NEXUS_VERSION` 设为 [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases) 中的标签：
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.1 sh
+> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.4.0 sh
 > ```
 
 ### 2. 配置推理端点
@@ -205,7 +200,7 @@ nexus run "Add unit tests for the token bucket rate limiter in src/rate_limiter.
 通过 [`action/action.yml`](action/action.yml) 在 GitHub Actions 中直接运行受验证的 Nexus 任务——除非任务完成且通过你指定的 `authoritative-verifier`，否则工作流步骤将失败：
 
 ```yaml
-- uses: mikeholownych/nexus-code/action@v1.3.1
+- uses: mikeholownych/nexus-code/action@v1.4.0
   with:
     prompt: Fix the failing tests without changing the tests.
     authoritative-verifier: npm test

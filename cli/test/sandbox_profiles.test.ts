@@ -1509,3 +1509,37 @@ describe("the profile is visible on every surface through the one describer", ()
     assert.equal(readOnly.report.posture?.profile, ":read-only");
   });
 });
+
+test("durable recovery removes a Bubblewrap proxy directory only under the temp dir with the proxy prefix", () => {
+  const config = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-proxy-recovery-cfg-")), "launch-config.json");
+  const proxy = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "nexus-sandbox-proxy-"));
+  const lookalike = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "nexus-other-"));
+  try {
+    fs.chmodSync(proxy, 0o700);
+    fs.chmodSync(lookalike, 0o700);
+    fs.writeFileSync(config, JSON.stringify({ sandboxCleanupPath: lookalike }));
+    assert.equal(cleanupSandboxFromLaunchConfig(config), false);
+    assert.equal(fs.existsSync(lookalike), true);
+    fs.writeFileSync(config, JSON.stringify({ sandboxCleanupPath: proxy }));
+    assert.equal(cleanupSandboxFromLaunchConfig(config), true);
+    assert.equal(fs.existsSync(proxy), false);
+  } finally {
+    fs.rmSync(path.dirname(config), { recursive: true, force: true });
+    fs.rmSync(proxy, { recursive: true, force: true });
+    fs.rmSync(lookalike, { recursive: true, force: true });
+  }
+});
+
+test("Bubblewrap releases the seccomp fd without deleting the network proxy directory a supervisor still needs", { skip: !fs.existsSync("/usr/bin/bwrap") || os.platform() !== "linux" }, () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-proxy-release-"));
+  try {
+    const wrapped = wrapSandboxedCommand("true", workspace, { mode: "bwrap", network: true });
+    assert.equal(wrapped.sandboxed, true, wrapped.warning);
+    assert.ok(wrapped.networkProxyDirectory && fs.existsSync(wrapped.networkProxyDirectory));
+    assert.equal(wrapped.cleanupPath, undefined, "cleanupPath stays Seatbelt-only: verify.ts uses it as TMPDIR");
+    wrapped.releaseSeccompFd!();
+    assert.equal(fs.existsSync(wrapped.networkProxyDirectory!), true, "releasing the fd must not remove the proxy directory");
+    wrapped.cleanup!();
+    assert.equal(fs.existsSync(wrapped.networkProxyDirectory!), false);
+  } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+});
