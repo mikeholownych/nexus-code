@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
+import { createContextAdmission, IntegratorClient } from "../src/core/context_admission.js";
 import { HookRegistry, loadIntegrator } from "../src/core/hooks.js";
 import { createDefaultRegistry } from "../src/core/capabilities.js";
 import { ExecutionSpine } from "../src/core/spine.js";
@@ -30,7 +31,8 @@ test("new invalid registration blocks every tool before execution, removal resto
   const hooks = new HookRegistry({ workspace: () => workspace, readOnly: () => false, permissionMode: () => "auto", sessionId: () => "session" });
   const registry = createDefaultRegistry();
   registry.register({ ...registry.getByToolName("read_file")!, id: "example.inspect", modelToolName: "mcp__example__inspect" });
-  const spine = new ExecutionSpine({ registry, hooks: { contextAdmission: hooks.preToolAdmission } });
+  const integrator = new IntegratorClient({ kind: "agent", mode: () => "auto", notify: () => {} });
+  const spine = new ExecutionSpine({ registry, hooks: { contextAdmission: createContextAdmission({ hooks, integrator }) } });
   let calls = 0;
   for (const name of ["read_file", "mcp__example__inspect"]) {
     spine.registerHandler(name, async () => { calls++; return { success: true, output: "done" }; });

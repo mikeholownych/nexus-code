@@ -296,7 +296,7 @@ export class AcpStdioServer {
     let session: Session;
     const sink = (line: string) => session ? this.onSidecarLine(session, line) : early.push(line);
     const sidecar = this.options.createSidecar?.(config, resume, sink)
-      ?? new SidecarServer({ app: new ApplicationCore(config), resume, fullHistoryReplay: resume !== undefined, write: sink });
+      ?? new SidecarServer({ sessionKind: "acp", app: new ApplicationCore(config), resume, fullHistoryReplay: resume !== undefined, write: sink });
     session = { id: "", cwd, mcp, sidecar, events, tools: [], verifyBase };
     try {
       sidecar.start();

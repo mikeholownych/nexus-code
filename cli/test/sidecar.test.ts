@@ -253,6 +253,27 @@ describe("SidecarServer: approvals", () => {
     });
   });
 
+  test("a required operator decision ignores allow-always and cannot store it", async () => {
+    await withSidecar(readOnlyTurn, "review", async ({ server, events, send }) => {
+      const internal = server as any;
+      const confirm = internal.confirmFor("turn", new AbortController().signal);
+      internal.alwaysApprove = true;
+      const first = confirm("read_file", { path: "a" }, undefined, { requireOperatorDecision: true });
+      await new Promise(resolve => setImmediate(resolve));
+      const prompt = events.find(e => e.type === "approval.request");
+      assert.ok(prompt);
+      await send({ type: "deny", id: prompt.id });
+      assert.equal(await first, false);
+      internal.alwaysApprove = false;
+      const second = confirm("read_file", { path: "a" }, undefined, { requireOperatorDecision: true });
+      await new Promise(resolve => setImmediate(resolve));
+      const next = events.find(e => e.type === "approval.request" && e.id !== prompt.id);
+      await send({ type: "approve", id: next.id, always: true });
+      assert.equal(await second, true);
+      assert.equal(internal.alwaysApprove, false);
+    });
+  });
+
   test("approve with always=true stops asking for the rest of the session", async () => {
     const script = (n: number): Reply => n === 1
       ? { kind: "tools", calls: [{ name: "write_file", args: { path: "a.txt", content: "a" } }] }
