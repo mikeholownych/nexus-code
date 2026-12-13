@@ -29,6 +29,19 @@ branch that was active before the last `switch`. A worktree path is accepted too
 into the default branch (`--delete-unmerged` overrides), the main checkout, the worktree you are standing in, a locked
 worktree and a speculative task worktree (unless `--force`).
 
+For a merge, all four placements below select worktree `D`. You can replace
+`-w` with `--workspace` in any of them. Policy matchers should handle all eight forms.
+
+```text
+nexus -w D worktree merge
+nexus worktree -w D merge
+nexus worktree merge -w D
+nexus worktree merge --no-verify-receipt -w D --reason r
+```
+
+The last line illustrates parsing only. Its one-character reason fails the
+three-character minimum before confirmation.
+
 ## Running a task in a named worktree
 
 `nexus run --worktree-branch feature/login "task"` (also on `nexus repl` and `nexus live`) runs the task inside the named worktree
@@ -61,6 +74,12 @@ ignored file and can therefore carry secrets such as `.env` into each worktree; 
 
 ## Merge and prune
 
+Use lowercase CLI subcommands and aliases, including `merge` and `rm`. The interactive `/worktree` command still accepts mixed case.
+
+When verification is missing, the CLI requires both stdin and stderr to be terminals for a waiver. Check the displayed branch, commit and target, then type exactly `waive`. Redirected input, EOF or any other answer stops the merge. A matching receipt takes precedence and skips the prompt. For unattended merges, record a passing verification through a Nexus session in the worktree. Plain Git outside Nexus records no Nexus waiver.
+
+A terminal check cannot establish who typed the answer. A harness with a pseudo-terminal can supply input, and a process with the operator's rights can create a terminal.
+
 `merge [target]` (default: the default branch) commits uncommitted changes with a deterministic message (or `-m`), squashes
 the branch to one commit (`--no-squash` keeps them), rebases onto the target (`--no-rebase` skips it), fast-forwards the
 target (never a merge commit) and removes the worktree and branch (`--no-remove` keeps them). The target's worktree must be
@@ -83,6 +102,14 @@ and the command says so. When `merge` removes the worktree an interactive sessio
 same tree or patch-id equivalent), that have no changes or untracked files, and that were last touched longer ago than
 `--min-age` (default `1d`). It never touches the main checkout, the worktree you are in, locked worktrees or speculative
 task worktrees; worktrees holding ignored files are kept unless `--discard-ignored`; `--limit` bounds one run (default 100). `--discard-ignored` removes ignored files only: tracked, staged and untracked changes are checked again under the removal lock, so an edit made while prune waited keeps the worktree. Worktrees whose directory was deleted by hand are judged too: a detached one is cleared only if its HEAD is integrated and old enough (its administrative HEAD may be the only reference to its commits), a branch one always (the branch stays), and only the selected entries are cleared, never every stale one at once.
+
+## Reviews by other tools
+
+Nexus alone decides whether a merge is eligible. An external security layer
+such as HOL Guard can require an additional human review before the waiver.
+Its approval cannot substitute for a passing verification or the interactive
+CLI waiver. A pseudo-terminal can supply confirmation input, so tools that
+control a terminal should review waiver requests too.
 
 ## Where worktrees go
 
@@ -163,3 +190,14 @@ can never change it:
   (`git init --separate-git-dir`) is refused by `nexus worktree`: Git records no path from that directory back to the main
   checkout, so the anchor cannot be found from a linked worktree. `nexus run --worktree` there stores its task worktrees
   under the checkout it runs in.
+
+## Inspect a verification record
+
+Run `nexus worktree gate-status --json` inside a linked worktree, or
+`nexus worktree gate-status feature/example --json` from the main checkout.
+The command is available in read-only mode. It checks the branch, current
+commit, working tree and signature without creating a receipt key. A successful
+query can report `valid: false`. Check the JSON result before relying on it.
+
+A match establishes that the receipt gate passes at the time of the check.
+Other merge checks still apply, and merge checks the state again.

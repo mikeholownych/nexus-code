@@ -8,7 +8,7 @@ import type { Command } from "commander";
 import pc from "picocolors";
 import { createDefaultRegistry } from "./core/capabilities.js";
 import { approveExtension, extensionTrustStorePath, revokeExtension } from "./core/content_trust.js";
-import { HOOK_DEFAULT_TIMEOUT_SECS, HOOK_EVENTS, HookRegistry, inspectHookSources, type HookDeclaration, type HookEvent, type HooksFile, type HookSources, type LoadedHooksFile } from "./core/hooks.js";
+import { HOOK_DEFAULT_TIMEOUT_SECS, HOOK_EVENTS, HookRegistry, inspectHookSources, loadIntegrator, type HookDeclaration, type HookEvent, type HooksFile, type HookSources, type LoadedHooksFile } from "./core/hooks.js";
 import { hookLine } from "./core/hook_runner.js";
 import { parseStrictJson } from "./core/strict_json.js";
 import { printable } from "./core/printable.js";
@@ -104,6 +104,22 @@ export function isInteractiveTerminal(stdin: { isTTY?: boolean } = process.stdin
 export function registerHookCommands(program: Command, deps: HookCliDeps = {}): void {
   const confirm = deps.confirm ?? confirmOnTerminal;
   const interactive = deps.interactive ?? (() => isInteractiveTerminal());
+  program.command("integrators").description("Operator integrations")
+    .command("list").description("Inspect registration and command resolution without starting a process")
+    .option("-j, --json", "Print the listing as JSON")
+    .action((options: { json?: boolean }) => {
+      const loaded = loadIntegrator(process.cwd());
+      const registration = "registration" in loaded ? loaded.registration : undefined;
+      const resolved = loaded.state === "registered";
+      const integrators = registration ? [{
+        name: registration.name, required: registration.required, events: registration.events,
+        decision_deadline_ms: registration.decision_deadline_ms, resolved,
+      }] : [];
+      if (options.json) console.log(JSON.stringify({ version: 1, state: loaded.state, integrators }));
+      else console.log(registration ? `${registration.name} (${registration.required ? "required" : "optional"}, ${loaded.state})` : `Registration: ${loaded.state}`);
+      if (loaded.state === "invalid" || loaded.state === "unavailable") process.exitCode = 1;
+    });
+
   const hooks = program.command("hooks").description("Command hooks that run before and after tool calls (they can deny a call, never approve one)");
 
   hooks
