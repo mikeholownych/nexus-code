@@ -75,3 +75,35 @@ test("allowlisted HTTPS and HTTP requests work through proxy-only Bubblewrap", {
   const output = execFileSync(launch.argv![0]!, launch.argv!.slice(1), { encoding: "utf8", timeout: 45_000, stdio: ["ignore", "pipe", "pipe", launch.seccompFd!] });
   assert.match(output, /allowlisted HTTP and HTTPS passed/);
 });
+
+test("installed bridge starts under masked HOME without exposing its installation directory", {
+  skip: !isBwrapAvailable() || !fs.existsSync(new URL("../dist/sandbox.js", import.meta.url)),
+}, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-installed-"));
+  const previous = process.env.HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  const installed = path.join(home, ".local/lib/nexus/example/lib/cli");
+  const workspace = path.join(home, "project");
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(installed, { recursive: true });
+  fs.cpSync(new URL("../dist/", import.meta.url), path.join(installed, "dist"), { recursive: true });
+  fs.copyFileSync(new URL("../package.json", import.meta.url), path.join(installed, "package.json"));
+  fs.symlinkSync(fs.realpathSync(new URL("../node_modules", import.meta.url)), path.join(installed, "node_modules"));
+  const sentinel = path.join(installed, "dist/private-sibling");
+  fs.writeFileSync(sentinel, "hidden");
+  const api: typeof import("../src/sandbox.js") = await import(path.join(installed, "dist/sandbox.js"));
+  const launch = api.wrapSandboxedCommand(
+    `test ! -e ${quoteForShell(sentinel)} && printf %s "$HTTPS_PROXY"`, workspace, { mode: "bwrap", network: true },
+  );
+  t.after(() => launch.cleanup?.());
+  assert.ok(launch.sandboxed && launch.argv, launch.warning);
+  const output = execFileSync(launch.argv[0]!, launch.argv.slice(1), {
+    encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
+  });
+  assert.match(output, /^http:\/\/127\.0\.0\.1:\d+$/);
+});

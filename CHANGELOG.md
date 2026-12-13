@@ -10,7 +10,10 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 This section records the v1.4.0 release-candidate scope. The candidate is not
 qualified for stable promotion; S-2/S-3 implementation is present, while
-artifact-bound and external qualification remains pending. See
+artifact-bound and external qualification remains pending. RC2 was tagged on
+`main` and its GitHub release workflow passed (run `49013817596`); artifact
+checks and remaining gate status are recorded in
+[`RC2 readiness evidence`](docs/evidence/v1.4.0/RC2-READINESS.md) and
 [`v1.4.0 readiness`](docs/releases/v1.4.0-READINESS.md).
 
 ### Added
@@ -35,6 +38,14 @@ artifact-bound and external qualification remains pending. See
 
 - Documented SDK compatibility, security boundaries, protocol behavior, and
   the accepted v1.4.0 scope.
+
+### Qualification deferred to v1.4.1
+
+- The owner deferred the external eight-ecosystem lockfile matrix, T4 fault
+  injection, multi-distro OS qualification and all remaining external S-2 checks
+  under E-6, including corporate and private-registry installs, evaluator runs
+  and per-install overhead. See the [RC3 scope decision](docs/v1.4.0/SECURITY_SCOPE.md#rc3-owner-disposition). Linux Bubblewrap proxy-only
+  networking and seccomp remain in scope. See the [RC2 replay](docs/evidence/v1.4.0/RC2-FINAL.md).
 
 ### Deferred to v1.4.x
 
