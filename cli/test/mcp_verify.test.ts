@@ -179,6 +179,8 @@ test("a client gets a verdict and a receipt id, reads the receipt, and no reques
   client.write([100, 101].map((id) => `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: TOOL, arguments: {} } })}\n`).join(""));
   assert.match(refusalOf(await client.response(101)).error, /already running/);
   const good = verdictOf(await client.response(100));
+  assert.equal(good.gate_status.valid, false);
+  assert.equal(good.gate_status.reason, "not_a_worktree");
   assert.deepEqual([good.verdict, good.outcome, good.reason], ["VERIFIED", "VERIFIED", undefined], JSON.stringify(good));
   assert.deepEqual([good.base.commit, good.head.workingTree, good.verifier.command, good.verifier.approval], [base, true, "npm test", "operator_command"]);
   const { receipt, text } = await readReceipt(client, good);
@@ -381,3 +383,28 @@ test("serve-mcp refuses to start with operator settings it cannot use", { timeou
     }
   }
 });
+
+for (const mode of ["deny", "escalate"]) {
+  test("required integrator covers serve-mcp verification and reads: " + mode, { timeout: 120000 }, async () => {
+    let log = "";
+    await withServer(BASE_FILES, OPERATOR, async client => {
+      const failure = refusalOf(await client.call({}));
+      assert.match(failure.error, mode === "deny" ? /INTEGRATOR_DENIED/ : /INTEGRATOR_ESCALATION_NO_OPERATOR/);
+      const read = await client.request("tools/call", { name: "read_file", arguments: { path: "src/math.js" } });
+      assert.equal(read.result.isError, true);
+      const messages = fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(messages.map(m => m.session_kind), ["serve_mcp", "serve_mcp", "serve_mcp"]);
+      assert.deepEqual(messages.slice(1).map(m => m.tool_name), [TOOL, "read_file"]);
+      assert.equal(messages[1].known_tool, true);
+      assert.deepEqual(await client.resources(), STATIC_RESOURCES);
+    }, home => {
+      const dir = path.join(home, ".config/nexus");
+      fs.mkdirSync(dir, { recursive: true });
+      log = path.join(home, "events");
+      const command = ["python3", "-I", path.join(CLI_DIR, "test/fixtures/integrator/peer.py"), mode, log, "test-peer"];
+      fs.writeFileSync(path.join(dir, "integrators.json"), JSON.stringify({
+        version: 1, integrators: [{ name: "test-peer", command, required: true }],
+      }), { mode: 0o600 });
+    });
+  });
+}
