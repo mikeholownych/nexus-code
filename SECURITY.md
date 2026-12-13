@@ -7,7 +7,7 @@ Consult [published releases](https://github.com/mikeholownych/nexus-code/release
 | Version | Status | Security fixes |
 |---|---|---|
 | v1.4.0 | Current stable release, supported | Upgrade to the latest patch release when available. |
-| v1.3.2 | Previous stable release, supported | Upgrade to v1.4.0 using the GitHub release installer. |
+| v1.3.2 | Previous stable release, not backported | Fixes land in v1.4.0 and later. A backport to v1.3.2 is not promised; upgrade to v1.4.0 using the GitHub release installer. |
 | Earlier versions and prereleases | Not listed as supported | Upgrade to the current stable release. Backports are not promised. |
 
 No fixed support period is promised in advance. When a later stable release replaces the current one, this table will be updated to show whether the older line remains supported.
