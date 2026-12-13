@@ -178,7 +178,11 @@ export class NexusClient implements AsyncDisposable {
       sidecar.off("event", onEvent);
       if (!resultSeen) sidecar.cancel();
       // The prompt owns the single-turn slot until the sidecar settles it, even if the consumer stopped early.
-      void promptPromise.finally(() => { this.activeTurn = false; });
+      // After a completed turn, wait for that settlement so `for await (...) {}` followed by runTask() is not BUSY.
+      // promptPromise never rejects: both outcomes are handled where it is created.
+      const release = (): void => { this.activeTurn = false; };
+      if (resultSeen) await promptPromise.then(release);
+      else void promptPromise.then(release);
     }
   }
 
@@ -349,15 +353,21 @@ export class NexusClient implements AsyncDisposable {
         this.cleanupUserSignal();
         throw new NexusClientError(code, "the client closed before initialization finished");
       }
-      if (initialized.protocol < NEXUS_PROTOCOL_MIN || initialized.protocol > NEXUS_PROTOCOL_MAX) {
+      // Fail closed on a malformed payload: a missing or non-integer protocol compares false against both bounds.
+      const { protocol, experimental } = initialized as { protocol: unknown; experimental: unknown };
+      const protocolOk = Number.isInteger(protocol) && (protocol as number) >= NEXUS_PROTOCOL_MIN && (protocol as number) <= NEXUS_PROTOCOL_MAX;
+      const experimentalOk = experimental === undefined || (Array.isArray(experimental) && experimental.every((name) => typeof name === "string"));
+      if (!protocolOk || !experimentalOk) {
         await this.shutdownSidecar();
         this.cleanupUserSignal();
         throw new NexusClientError(
           "PROTOCOL_ERROR",
-          `the sidecar negotiated protocol ${initialized.protocol}, which this client does not speak`,
+          protocolOk
+            ? "the sidecar reported a malformed experimental feature list"
+            : `the sidecar negotiated protocol ${String(protocol)}, which this client does not speak`,
         );
       }
-      this.negotiatedExperimental = new Set(initialized.experimental ?? []);
+      this.negotiatedExperimental = new Set((experimental as string[] | undefined) ?? []);
       this.phase = "connected";
     } catch (error) {
       if (error instanceof NexusClientError) throw error;

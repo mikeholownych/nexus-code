@@ -19,6 +19,7 @@ import { managedPolicy } from "./policy_runtime.js";
 import { isWorkspaceTrusted } from "../workspace_trust.js";
 import { inspectWorkspaceManifestPlugins, type WorkspaceManifestPlugin } from "./workspace_plugins.js";
 import { printable } from "./printable.js";
+import { parseRegistration, type IntegratorRegistration } from "./integrator_registration.js";
 import { decodeStrictUtf8, fileStamp, parseStrictJson, readHardenedFile, type KeyPositions } from "./strict_json.js";
 
 export const HOOKS_SCHEMA_VERSION = 1;
@@ -287,6 +288,32 @@ export function loadHooksFile(file: string, operatorOwned: boolean): LoadedHooks
     return { state: "ok", file: parseHooksFile(decodeStrictUtf8(read.bytes)), sha256: read.sha256, stamp: read.stamp };
   } catch (error) {
     return { state: "invalid", problem: error instanceof Error ? error.message : String(error), sha256: read.sha256, stamp: read.stamp };
+  }
+}
+
+export type IntegratorLoad =
+  | { state: "absent" }
+  | { state: "invalid" }
+  | { state: "unavailable"; registration: IntegratorRegistration }
+  | { state: "registered"; registration: IntegratorRegistration; program: string; stamp: string };
+
+/** Resolve afresh at admission so a replacement or permission change applies to the next call. */
+export function loadIntegrator(workspace: string): IntegratorLoad {
+  const hooks = operatorHooksPath();
+  const file = path.join(path.dirname(hooks), "integrators.json");
+  try {
+    const read = readHardenedFile(file, { maxBytes: HOOKS_FILE_LIMIT, forbiddenMode: 0o022 });
+    if (!read) return { state: "absent" };
+    if (operatorFileInWorkspace(file, workspace)) return { state: "invalid" };
+    const registration = parseRegistration(read.bytes);
+    if (!registration) return { state: "absent" };
+    const operator = loadOperatorHooks(hooks, workspace);
+    const operatorDirs = operator.state === "ok" ? operator.file.trusted_program_dirs : undefined;
+    const program = trustedProgram(registration.command[0], workspace, { operatorDirs });
+    if ("problem" in program) return { state: "unavailable", registration };
+    return { state: "registered", registration, program: program.path, stamp: read.stamp };
+  } catch {
+    return { state: "invalid" };
   }
 }
 
@@ -1116,6 +1143,14 @@ export class HookRegistry {
 
   /** The spine's context admission stage. It can only refuse: `{ admitted: true }` is "no hook objected". */
   readonly preToolAdmission: ContextAdmissionHook = async (request, context) => {
+    const loaded = loadIntegrator(this.options.workspace());
+    if (loaded.state === "invalid") {
+      return { admitted: false, reason: "Invalid operator integrators.json", denialReason: "INTEGRATOR_CONFIG_INVALID" };
+    }
+    // Until the decision client is connected, no required registration can provide a decision.
+    if ("registration" in loaded && loaded.registration.required) {
+      return { admitted: false, reason: "Required integrator unavailable", denialReason: "INTEGRATOR_UNAVAILABLE" };
+    }
     const resolved = this.resolve();
     if (resolved.invalid) return { admitted: false, reason: `[hooks] ${resolved.invalid}`, denialReason: "HOOKS_CONFIG_INVALID" satisfies HookDenialReason };
 
