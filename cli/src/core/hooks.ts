@@ -1143,14 +1143,6 @@ export class HookRegistry {
 
   /** The spine's context admission stage. It can only refuse: `{ admitted: true }` is "no hook objected". */
   readonly preToolAdmission: ContextAdmissionHook = async (request, context) => {
-    const loaded = loadIntegrator(this.options.workspace());
-    if (loaded.state === "invalid") {
-      return { admitted: false, reason: "Invalid operator integrators.json", denialReason: "INTEGRATOR_CONFIG_INVALID" };
-    }
-    // Until the decision client is connected, no required registration can provide a decision.
-    if ("registration" in loaded && loaded.registration.required) {
-      return { admitted: false, reason: "Required integrator unavailable", denialReason: "INTEGRATOR_UNAVAILABLE" };
-    }
     const resolved = this.resolve();
     if (resolved.invalid) return { admitted: false, reason: `[hooks] ${resolved.invalid}`, denialReason: "HOOKS_CONFIG_INVALID" satisfies HookDenialReason };
 
@@ -1161,7 +1153,7 @@ export class HookRegistry {
     const metadata: Record<string, any> = (context.metadata ??= {});
     const callId = request.invocationId ?? "";
     const hooks = resolved.sources.flatMap(({ source, file }) => hooksFor(file, "pre-tool", toolName).map((hook) => ({ source, hook })));
-    const runs: HookRunSummary[] = [];
+    const runs: HookRunSummary[] = request.rewrite && Array.isArray(metadata.hookRuns) ? metadata.hookRuns : [];
     if (hooks.length) metadata.hookRuns = runs;
     const input: HookInput = { session_id: sessionId, cwd: workspace, hook_event_name: "PreToolUse", nexus_event: "pre-tool", permission_mode: this.options.permissionMode(), tool_name: toolName, tool_input: args };
     const budget = { leftMs: this.options.totalBudgetMs ?? HOOK_TOTAL_BUDGET_MS };
