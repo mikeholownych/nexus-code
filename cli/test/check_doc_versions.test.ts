@@ -8,7 +8,7 @@ import path from "node:path";
 const script = path.resolve(import.meta.dirname, "..", "..", "scripts", "check_doc_versions.mjs");
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-docver-home-"));
 
-function tree(over: { readme?: string; changelog?: string; latest?: string; pkg?: string; quickstart?: string; guide?: string } = {}): string {
+function tree(over: { readme?: string; changelog?: string; latest?: string; pkg?: string; quickstart?: string; guide?: string; zh?: string } = {}): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-docver-"));
   fs.mkdirSync(path.join(dir, "docs", "releases"), { recursive: true });
   fs.writeFileSync(path.join(dir, "docs/releases/LATEST"), over.latest ?? "v1.1.4\n");
@@ -19,6 +19,7 @@ function tree(over: { readme?: string; changelog?: string; latest?: string; pkg?
   fs.writeFileSync(path.join(dir, "CHANGELOG.md"), over.changelog ??
     "## [v1.2.0] - Unreleased\n\n## [v1.1.4] - 2026-11-14\n\n## [v1.1.3] - 2026-11-05\n");
   if (over.quickstart !== undefined) fs.writeFileSync(path.join(dir, "quickstart.md"), over.quickstart);
+  if (over.zh !== undefined) fs.writeFileSync(path.join(dir, "README.zh-CN.md"), over.zh);
   if (over.guide !== undefined) fs.writeFileSync(path.join(dir, "docs/GUIDE.md"), over.guide);
   return dir;
 }
@@ -74,4 +75,14 @@ test("stale stable pins in quickstart.md and docs/*.md fail; rc pins and docs/re
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /quickstart\.md install pin NEXUS_VERSION=v1\.0\.0/);
   assert.match(bad.stderr, /docs\/GUIDE\.md install pin NEXUS_VERSION=v1\.1\.3/);
+});
+
+test("a stale zh-CN README status line, install pin or action pin fails; a current one passes", () => {
+  const ok = run(tree({ zh: "最新稳定版本为 [v1.1.4](x)\nNEXUS_VERSION=v1.1.4 sh\nuses: o/r/action@v1.1.4\n" }));
+  assert.equal(ok.status, 0, ok.stderr);
+  const bad = run(tree({ zh: "最新稳定版本为 [v1.1.3](x)\nNEXUS_VERSION=v1.1.3 sh\nuses: o/r/action@v1.1.3\n" }));
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /README\.zh-CN\.md names v1\.1\.3 as the latest stable/);
+  assert.match(bad.stderr, /README\.zh-CN\.md install pin NEXUS_VERSION=v1\.1\.3/);
+  assert.match(bad.stderr, /README\.zh-CN\.md action pin @v1\.1\.3/);
 });
