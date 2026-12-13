@@ -61,6 +61,12 @@ ignored file and can therefore carry secrets such as `.env` into each worktree; 
 
 ## Merge and prune
 
+Use lowercase CLI subcommands and aliases, including `merge` and `rm`. The interactive `/worktree` command still accepts mixed case.
+
+When verification is missing, the CLI requires both stdin and stderr to be terminals for a waiver. Check the displayed branch, commit and target, then type exactly `waive`. Redirected input, EOF or any other answer stops the merge. A matching receipt takes precedence and skips the prompt. For unattended merges, record a passing verification through a Nexus session in the worktree. Plain Git outside Nexus records no Nexus waiver.
+
+A terminal check cannot establish who typed the answer. A harness with a pseudo-terminal can supply input, and a process with the operator's rights can create a terminal.
+
 `merge [target]` (default: the default branch) commits uncommitted changes with a deterministic message (or `-m`), squashes
 the branch to one commit (`--no-squash` keeps them), rebases onto the target (`--no-rebase` skips it), fast-forwards the
 target (never a merge commit) and removes the worktree and branch (`--no-remove` keeps them). The target's worktree must be
