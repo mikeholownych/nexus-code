@@ -5,6 +5,7 @@
  */
 import type { EngineeringOutcome, ExecutionState } from "./core/turn.js";
 import type { ErrorCode, SidecarEvent, TurnUsage } from "./protocol.js";
+import type { GateStatus } from "./worktrunk/verification.js";
 import type { ChainVerdict } from "./core/hash_chain.js";
 import {
   SidecarClient,
@@ -189,6 +190,19 @@ export class NexusClient implements AsyncDisposable {
   /** Cancels the currently running turn, if any. */
   cancel(): void {
     if (this.activeTurn) this.sidecar?.cancel();
+  }
+
+  /** Inspect the current workspace's verification gate without recording a verification. */
+  async gateStatus({ cwd, branch }: { cwd: string; branch?: string }): Promise<GateStatus> {
+    if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    if (!this.hello?.capabilities?.includes("gate.status")) {
+      throw new NexusClientError("UNSUPPORTED_PROTOCOL", "The sidecar does not support gate.status");
+    }
+    try {
+      return (await this.sidecar.gateStatus(cwd, branch)).status;
+    } catch (error) {
+      throw this.fromTurn(error);
+    }
   }
 
   /** Returns the sidecar's evidence receipt unchanged. */

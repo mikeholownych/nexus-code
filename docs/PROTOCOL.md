@@ -117,6 +117,7 @@ Client to sidecar. A command that expects an answer carries `id`, a non-empty st
 |---|---|---|
 | `initialize` | `client`, `id` | Negotiation, which a client may skip: who the client is, the version range it speaks, and whether it wants experimental features. Answered with `initialized`, or `error` (`UNSUPPORTED_PROTOCOL`, `BAD_REQUEST`). Optional: `protocol_min`, `protocol_max`, `experimental`. |
 | `session.resume` | `id`, `session` | Experimental. Requires `initialize` with `experimental: true`; `id` and `session` are at most 160 characters. Resume this exact saved session id; unknown ids return `NOT_FOUND`, and the operation never starts a fresh session. A different-workspace record is refused with `NOT_PERMITTED`. On success, `session.resumed` is followed by `history` and current `session.state`. |
+| `gate.status` | `cwd`, `id` | Inspect the active workspace receipt gate. A different workspace returns `NOT_PERMITTED`. Optional: `branch`. |
 | `receipt.verify` | `id` | Experimental. Requires `initialize` with `experimental: true`; while a turn is active returns `BUSY`. Verifies only the flight-recorder log owned by this sidecar session and returns `receipt.verify.result` with its `ChainVerdict`. Missing or unreadable logs return `INTERNAL`; the server never searches for another log. `intact` means only that the links currently present are internally consistent. It is not a signature and cannot detect whole-file rewriting or truncation of the tail without a trusted external head anchor. |
 | `prompt.submit` | `id`, `text` | Start a turn with `text`. `id` becomes the `turn_id` of every event of that turn. Refused with `BUSY` while a turn or command runs, and with `NO_PROVIDER` when no model is reachable. |
 | `steer` | `id`, `text` | Guidance for the work in progress. Answered with `steer.ack`; when nothing is running it starts a turn. |
@@ -147,6 +148,7 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `hello` | `commands`, `pid`, `protocol` | First line of every connection: the default protocol version, the sidecar's pid and the slash-command catalogue. Optional (absent from sidecars older than negotiation): `protocol_min`, `protocol_max`, `capabilities`, `experimental`. |
 | `initialized` | `capabilities`, `experimental`, `id`, `protocol` | Answer to `initialize`: the negotiated version, the stable capabilities, and the experimental features now enabled. |
 | `session.resumed` | `id`, `session` | A successful experimental `session.resume`, followed by the saved conversation as `history` and the current `session.state`. |
+| `gate.status.result` | `id`, `status` | Read-only gate status with validity, reason, branch, head, tree and time checked. |
 | `receipt.verify.result` | `id`, `verdict` | The `ChainVerdict` for this sidecar session's flight-recorder log: `intact`, `unchained`, or `broken`. An `intact` chain is internal link consistency only; it does not authenticate the log or detect a rewritten file or removed tail. |
 | `session.state` | `busy`, `git`, `mode`, `model`, `workspace`, `workspace_name` | The session as the client should show it: workspace, model, approval mode, git branch and dirty count (or `null`), and whether work is running. Sent at start-up and again when the state changes, for example when a turn starts and when it ends. |
 | `assistant.delta` | `text`, `turn_id` | A piece of the model's text for the running turn. Concatenate in order. |
@@ -200,6 +202,7 @@ Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown
 |---|---|
 | `answer` | `answer` |
 | `checkpoint.choice` | `checkpoint.choice`, the reply to `checkpoint.choice.request` |
+| `gate.status` | `gate.status` |
 | `model.select` | `model.select`, answered with `model.result` |
 | `models.list` | `models.list`, answered with `models.catalog` |
 | `provider.connect` | `provider.connect`, with `provider.cancel` and `provider.local-cancel` for the same request |
@@ -224,7 +227,7 @@ A real session, replayed by the test suite from `cli/test/fixtures/wire/turn.jso
 
 <!-- example: turn -->
 ```text
-S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
+S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","gate.status","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
 C: {"v":1,"type":"prompt.submit","id":"t1","text":"what is here?"}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":true,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
