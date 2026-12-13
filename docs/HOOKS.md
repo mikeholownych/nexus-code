@@ -348,6 +348,17 @@ The [registration format](v1.4.1/GUARD_INTEGRATION_SPEC.md#41-registration-n1)
 allows one program. Specify `required` explicitly. Events default to off and
 the decision deadline defaults to 30000 ms. The file must be outside the
 project, owned by the operator or root and closed to group and other writes.
-An invalid registration blocks tool calls. Command resolution alone provides
-no protection. Until the decision client is connected, required registrations
-block tool calls as unavailable.
+An invalid registration blocks tool calls. Use an absolute path outside the
+workspace for any script passed to an interpreter.
+
+After pre-tool hooks pass, the agent and serve-mcp send a redacted decision
+request to the registered program. A middleware rewrite repeats both checks.
+The program can return `none` to continue to the remaining Nexus gates,
+`deny` to refuse, or `escalate` to require an operator decision for this call.
+Escalation without an operator refuses the call. The program cannot approve a
+call. Even an `allow` answer is malformed.
+
+With `required: true`, a failed handshake, crash, malformed answer or expired
+deadline refuses the call. With `required: false`, those failures produce a
+warning and Nexus continues its own checks. Explicit denials and escalations
+apply in either mode. Cancellation stops the call in either mode.

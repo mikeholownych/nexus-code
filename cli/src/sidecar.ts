@@ -143,6 +143,7 @@ import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js
 import { verifyFlightLog } from "./flight.js";
 
 export interface SidecarOptions {
+  sessionKind?: "sidecar" | "acp";
   app: ApplicationCore;
   /** Receives complete protocol lines (each ends with "\n"). */
   write: (line: string) => void;
@@ -168,7 +169,7 @@ export class SidecarServer {
   private activeTurn?: Promise<void>;
   private turnAbort?: AbortController;
   private sideQuestionAbort?: AbortController;
-  private pendingApproval?: { id: string; tool: string; settle: (approved: boolean) => void; event: SidecarEvent };
+  private pendingApproval?: { requireOperatorDecision: boolean; id: string; tool: string; settle: (approved: boolean) => void; event: SidecarEvent };
   /** Approvals are asked one at a time: a second request waits for the open one instead of replacing it. */
   private approvalTail: Promise<unknown> = Promise.resolve();
   /** The last approval was settled by the operator's Deny, not by a cancel or a shutdown. */
@@ -213,6 +214,7 @@ export class SidecarServer {
     this.write = options.write;
     const config = this.app.getConfig();
     this.mode = options.mode ?? config.approvalMode ?? (config.readOnly ? "read-only" : config.fullAccess ? "auto" : "review");
+    this.app.getAgent().setIntegratorSessionKind?.(options.sessionKind ?? "sidecar");
     this.app.getAgent().setApprovalMode(this.mode);
     this.onShutdown = options.onShutdown ?? (() => {});
     this.resume = options.resume;
@@ -861,9 +863,10 @@ export class SidecarServer {
   }
 
   private confirmFor(turnId: string, signal: AbortSignal) {
-    return (tool: string, args: Record<string, any>, question?: AbortSignal) => {
-      if (this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
-      return this.requestApproval(turnId, question ? AbortSignal.any([signal, question]) : signal, tool, args);
+    return (tool: string, args: Record<string, unknown>, question?: AbortSignal, options?: { requireOperatorDecision?: boolean }) => {
+      const requireOperatorDecision = options?.requireOperatorDecision === true;
+      if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
+      return this.requestApproval(turnId, question ? AbortSignal.any([signal, question]) : signal, tool, args, requireOperatorDecision);
     };
   }
 
@@ -991,16 +994,16 @@ export class SidecarServer {
     });
   }
 
-  private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, any>): Promise<boolean> {
-    if (this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
-    const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args));
+  private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
+    if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
+    const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision));
     this.approvalTail = queued.catch(() => {});
     return queued;
   }
 
-  private openApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, any>): Promise<boolean> {
+  private openApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
     if (tool !== DELIBERATE_APPROVAL) this.operatorDeclined = false;
-    if (this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
+    if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
     if (signal.aborted) return Promise.resolve(false);
     const id = `approval-${++this.approvalSeq}`;
     return new Promise<boolean>((resolve) => {
@@ -1020,7 +1023,7 @@ export class SidecarServer {
         preview: redactedJson(args),
         review: approvalReview(tool, args, this.app.getConfig().workspace),
       };
-      this.pendingApproval = { id, tool, settle, event: request };
+      this.pendingApproval = { requireOperatorDecision, id, tool, settle, event: request };
       this.emit(request);
     });
   }
@@ -1032,6 +1035,7 @@ export class SidecarServer {
       return;
     }
     if (approved && always && pending.tool !== DELIBERATE_APPROVAL && !this.mayRememberAlways()) always = false;
+    if (pending.requireOperatorDecision) always = false;
     if (approved && always && pending.tool !== DELIBERATE_APPROVAL) {
       this.alwaysApprove = true;
       this.mode = "auto";
