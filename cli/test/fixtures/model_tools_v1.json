@@ -1443,8 +1443,8 @@
     "serveMcpTools": {
       "count": 24,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,file_info,batch_read,file_tree,patch_file,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,manage_knowledge,nexus_verify",
-      "bytes": 11236,
-      "sha256": "3500cf6ef6b4201007919155395db714afad4e6191d9317109ecc419c696777e"
+      "bytes": 11241,
+      "sha256": "2fd383a48839cbd46b8e129849647068c6c6d3985d88e5120c3e313aa5eb2bc6"
     },
     "acpToolKinds": {
       "read_file": "read",
