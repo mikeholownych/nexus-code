@@ -250,7 +250,7 @@ Consequences worth knowing:
 - The hooks stage is part of every tool call, including a command you run yourself with `!cmd` in a session.
 - Subagents run the same hooks. An operation unit runs your (operator) hooks; a unit that works in its own git
   worktree is in a different directory, so the project's hooks are not approved there and do not run in it.
-- `nexus serve-mcp` does not run hooks.
+- `nexus serve-mcp` runs operator `pre-tool` hooks for tools dispatched through the execution spine. A denial stops the call before the tool runs.
 
 ## Using hook scripts written for Claude Code
 
@@ -325,7 +325,7 @@ not run. It exits 2 when the hooks deny the call.
 - Hooks see the full arguments of every tool call they name.
 - The approval store and the operator's hooks file are protected by file permissions only: another process running as
   you can change them.
-- `nexus serve-mcp` has no hooks.
+- Operator `pre-tool` hooks can see arguments supplied by an MCP client through `nexus serve-mcp`. Treat those arguments as untrusted data.
 - Lifecycle events include `pre-verify` and `post-verify` around the completion verifier, `session-start` on the
   first turn, `session-end` during shutdown, and `stop` when cancellation is requested. Lifecycle hook selectors
   match the context tool name (`verify` or `session`). These hooks can refuse a pending verifier or session start;
