@@ -42,7 +42,9 @@ checks and remaining gate status are recorded in
 ### Qualification deferred to v1.4.1
 
 - The owner deferred the external eight-ecosystem lockfile matrix, T4 fault
-  injection and multi-distro OS qualification. Linux Bubblewrap proxy-only
+  injection, multi-distro OS qualification and all remaining external S-2 checks
+  under E-6, including corporate and private-registry installs, evaluator runs
+  and per-install overhead. See the [RC3 scope decision](docs/v1.4.0/SECURITY_SCOPE.md#rc3-owner-disposition). Linux Bubblewrap proxy-only
   networking and seccomp remain in scope. See the [RC2 replay](docs/evidence/v1.4.0/RC2-FINAL.md).
 
 ### Deferred to v1.4.x

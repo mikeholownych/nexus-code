@@ -24,7 +24,7 @@
 | Q-1 | Enforced static quality gates | Block newly introduced `any`; require changed-line coverage at or above 6.37%; demonstrate full baseline source and changed-line accounting | PR #1275 merged; verify current release gate and baseline artifact at final qualification. |
 | CI-1 | macOS CI coverage | macOS arm64 job runs `cargo test` and the CLI unit tier; include the Seatbelt and keychain tests that the job can support | PR #1284 merged; verify exact workflow execution at final release head. |
 | SEC-1 | Update `SECURITY.md` | Supported-version table reflects stable releases; advisory intake and response process is current; verify GitHub private vulnerability reporting is enabled and record evidence. Do not claim the repository setting without checking it. | PR #1269 merged; repository setting and final document need live confirmation. |
-| GOV-1 | Second reviewer on security-sensitive paths | Require a second reviewer for `sandbox*`, `worktrunk/`, `file_ops.rs` and release workflows; a manually triggered CodeRabbit review can count only when completed for current head | PR #1309's CodeRabbit check reported reviews disabled on `release/v1.4.0`; its security-review workflow runs ended in `startup_failure`, and GitHub rejected owner self-approval. The owner explicitly authorized an admin merge. This exception is recorded but is not independent second-review evidence; GOV-1 remains unresolved for release qualification. |
+| GOV-1 | Second reviewer on security-sensitive paths | Require a second reviewer for `sandbox*`, `worktrunk/`, `file_ops.rs` and release workflows; a manually triggered CodeRabbit review can count only when completed for current head | PR #1309's CodeRabbit check reported reviews disabled on `release/v1.4.0`; its security-review workflow runs ended in `startup_failure`, and GitHub rejected owner self-approval. The owner explicitly authorized an admin merge. This exception is recorded but is not independent second-review evidence; GOV-1 was unresolved at RC2. See the [RC3 disposition](#rc3-owner-disposition). |
 
 For Bubblewrap's proxy-only network profile, `NEXUS_SANDBOX_NETWORK_ALLOWLIST` accepts comma-separated exact DNS names and explicit `*.suffix` entries. A wildcard matches subdomains and does not match its apex; IP literals, ports and malformed names are rejected. These entries are passed only to the host-side proxy process and are not exposed to the sandboxed command.
 
@@ -37,3 +37,11 @@ The owner accepted Linux Bubblewrap proxy-only enforcement (#1306, #1309) and th
 G-7 remains **ledger closed, qualification pending**. The deferral permits no fail-open fallback or partial public surface. Engines without the required proxy isolation must refuse network opt-in. An authenticated upload to an allowed registry can still send readable data to that host.
 
 All other SDK gates remain in force. The owner-authorized merge of #1309 does not supply the second review required by §11.1.6 under E-6. See the [final replay](../evidence/v1.4.0/RC2-FINAL.md) for the evidence and remaining promotion constraints.
+
+### RC3 owner disposition
+
+For v1.4.0 the owner accepts the separate Codex review of #1309 at `95c25716620382b319100d229ac185b94fb17b18` and the manually reviewed fix #1317 under GOV-1. The earlier admin merge remains historical. No human approval is claimed.
+
+The owner extends the E-10 deferral to **all unrun external S-2 rows under E-6** in SDK §11.1.6. The v1.4.1 follow-up includes the eight lockfile ecosystems with default, corporate upstream and private registry configurations, remaining real-project and evaluator suites, T4 fault injection, per-install overhead and multi-distro/platform qualification. The four-project smoke has a separate measured result in [RC3 evidence](../evidence/v1.4.0/RC3-FINAL.md).
+
+E-6 is **PASS (owner-scoped)**. G-7 remains **ledger closed, qualification pending**. No runtime protection, fail-closed requirement or other release gate changes.
