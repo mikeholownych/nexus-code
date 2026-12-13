@@ -1548,7 +1548,8 @@ mod tests {
         // `evidence` is taken from `tool.start`.
         ("tool.end", &["evidence", "turn_id"]),
         ("tool.start", &["turn_id"]),
-        ("turn.result", &["turn_id"]),
+        // The count of observe-only integrator events lost is for the integrator and SDK clients, not this display.
+        ("turn.result", &["integrator_events_dropped", "turn_id"]),
         // The header shows `workspace_name`.
         ("session.state", &["workspace"]),
     ];
