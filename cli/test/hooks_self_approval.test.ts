@@ -57,6 +57,8 @@ test("the approval store and the operator's hooks file are protected paths; a pr
   const config = path.join(home, ".config", "nexus");
   assert.equal(security.isPathProtected(path.join(config, "extension_trust.json")).protected, true, "the approval store is not the agent's to write");
   assert.equal(security.isPathProtected(path.join(config, "hooks.json")).protected, true, "the operator's hooks file is not the agent's to write");
+  assert.equal(security.isPathProtected(path.join(config, "integrators.json")).protected, true);
+  assert.equal(security.isPathProtected(".config/nexus/integrators.json").protected, true);
   assert.match(security.isPathProtected(".config/nexus/hooks.json").reason ?? "", /is protected under security policy \[policy: default\]/);
   assert.equal(security.isPathProtected("sub/extension_trust.json").protected, true);
   // A repository's hooks file is repository content (it runs only when approved), and other files of that name are not Nexus's.
