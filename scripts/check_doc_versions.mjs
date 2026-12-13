@@ -4,7 +4,8 @@
 //   1. LATEST is a stable tag, has docs/releases/<tag>.md, and is not newer than the package.json version.
 //   2. README.md has a "latest stable release is [vX]" status line naming LATEST, and no version at or below LATEST is
 //      described as "in development" (also "still in active development" and similar).
-//      Every stable NEXUS_VERSION=vX pin in README.md, quickstart.md and docs/*.md is LATEST (rc pins are allowed;
+//      README.zh-CN.md's status line and every `action@vX` pin in both READMEs must match too.
+//      Every stable NEXUS_VERSION=vX pin in README.md, README.zh-CN.md, quickstart.md and docs/*.md is LATEST (rc pins are allowed;
 //      docs/releases/* and docs/vX.Y.Z/* are historical and not scanned).
 //   3. CHANGELOG.md: a "## [vX] - Unreleased" heading is allowed only for a version newer than LATEST.
 // `--root <dir>` checks another tree (used by its test).
@@ -38,9 +39,19 @@ for (const m of statusLines) {
 for (const m of readme.matchAll(/(v\d+\.\d+\.\d+)\b[^.\n]{0,40}\bin (?:\w+ ){0,2}development/g)) {
   if (cmp(m[1], latest) <= 0) problems.push(`README.md says ${m[1]} is in development but ${latest} is released`);
 }
-const pinFiles = ["README.md", "quickstart.md"];
+const pinFiles = ["README.md", "README.zh-CN.md", "quickstart.md"];
 const docsDir = path.join(root, "docs");
 if (fs.existsSync(docsDir)) for (const f of fs.readdirSync(docsDir)) if (f.endsWith(".md")) pinFiles.push(`docs/${f}`);
+const zh = fs.existsSync(path.join(root, "README.zh-CN.md")) ? read("README.zh-CN.md") : "";
+for (const m of zh.matchAll(/最新稳定版本为 \[?(v\d+\.\d+\.\d+)/g)) {
+  if (m[1] !== latest) problems.push(`README.zh-CN.md names ${m[1]} as the latest stable release; LATEST is ${latest}`);
+}
+for (const rel of ["README.md", "README.zh-CN.md"]) {
+  if (!fs.existsSync(path.join(root, rel))) continue;
+  for (const m of read(rel).matchAll(/action@(v\d+\.\d+\.\d+)(?![-\w.])/g)) {
+    if (m[1] !== latest) problems.push(`${rel} action pin @${m[1]} is not the latest stable ${latest}`);
+  }
+}
 for (const rel of pinFiles) {
   if (!fs.existsSync(path.join(root, rel))) continue;
   for (const m of read(rel).matchAll(/NEXUS_VERSION=(v\d+\.\d+\.\d+)(?![-\w.])/g)) {

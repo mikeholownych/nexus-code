@@ -6,8 +6,10 @@ This package supplies the Node.js CLI. The complete Linux installation also need
 
 ## Install
 
+Use the [GitHub release installer](https://github.com/mikeholownych/nexus-code#quick-start), which installs the CLI, worker, and TUI together. The npm registry does not serve the current release.
+
 ```bash
-npm install -g @nexus-code-ai/nexus-code
+curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
 ## Usage
