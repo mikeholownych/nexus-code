@@ -156,12 +156,16 @@ function snapshotTree(dir: string, fresh: boolean, isolatedObjects = false): str
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-tree-"));
   try {
     const env: Record<string, string> = { GIT_INDEX_FILE: path.join(scratch, "index") };
+    const readEnv = { ...env };
     if (isolatedObjects) {
       // A private index alone still writes new blobs and trees to the repository.
       const objects = gitOut(dir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]);
       env.GIT_OBJECT_DIRECTORY = path.join(scratch, "objects");
       fs.mkdirSync(env.GIT_OBJECT_DIRECTORY);
-      env.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(objects);
+      // Recent Git can freshen even alternate objects on writes. Expose existing
+      // objects only to commands that read HEAD, never to add or write-tree.
+      readEnv.GIT_OBJECT_DIRECTORY = env.GIT_OBJECT_DIRECTORY;
+      readEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(objects);
     }
     const gitDir = gitOut(dir, ["rev-parse", "--path-format=absolute", "--git-dir"]);
     const realIndex = path.join(gitDir, "index");
@@ -174,12 +178,12 @@ function snapshotTree(dir: string, fresh: boolean, isolatedObjects = false): str
     if (!fresh && fs.existsSync(realIndex)) {
       fs.copyFileSync(realIndex, path.join(scratch, "index"));
     } else {
-      git(dir, [...config, "read-tree", "HEAD"], { env });
+      git(dir, [...config, "read-tree", "HEAD"], { env: readEnv });
     }
     if (fresh) carryIndexIntentions(dir, config, env);
     git(dir, [...config, "add", "-A"], { env });
-    git(dir, ["reset", "-q", "HEAD", "--", NEXUS_STATE_PATH], { env, allowFailure: true }); // internal state is never part of a merge
-    return gitOut(dir, ["write-tree"], { env });
+    git(dir, ["reset", "-q", "HEAD", "--", NEXUS_STATE_PATH], { env: readEnv, allowFailure: !isolatedObjects }); // internal state is never part of a merge
+    return gitOut(dir, isolatedObjects ? ["write-tree", "--missing-ok"] : ["write-tree"], { env });
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }

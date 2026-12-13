@@ -53,6 +53,8 @@ test("read-only gate-status agrees with merge and leaves home, registry and Git 
       assert.equal(status.reason, reason);
       assert.equal(status.valid, reason === "match");
       assert.equal(status.branch, "feat/r");
+      assert.equal(status.head, git(f.dir, "rev-parse", "HEAD"));
+      assert.match(status.tree, /^[0-9a-f]{40,64}$/);
       assert.ok(Number.isFinite(Date.parse(status.checked_at)));
     }
     assert.deepEqual(snapshot(), before);
@@ -64,10 +66,12 @@ test("read-only gate-status agrees with merge and leaves home, registry and Git 
   check("match");
   fs.writeFileSync(path.join(f.dir, "new.txt"), "uncommitted");
   check("wrong_tree", true);
+  assert.ok(recordVerification(f.dir, "npm test", undefined, f.home));
+  check("match", true);
   fs.unlinkSync(path.join(f.dir, "new.txt"));
   const saved = fs.readFileSync(file);
   const json = JSON.parse(saved.toString());
-  json.verifications[0].mac = "0".repeat(64);
+  for (const record of json.verifications) record.mac = "0".repeat(64);
   fs.writeFileSync(file, JSON.stringify(json));
   check("signature_invalid");
   fs.writeFileSync(file, "{");
