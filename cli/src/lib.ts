@@ -5,7 +5,7 @@
  *
  * The export list is recorded in docs/protocol/LIB_API_VERSIONS.json; changing it needs a new entry there.
  */
-export const NEXUS_LIB_API_VERSION = 2;
+export const NEXUS_LIB_API_VERSION = 3;
 export { spawnSidecar, SidecarClient, SidecarClientError } from "./sidecar_client.js";
 export { NEXUS_PROTOCOL_MAX, NEXUS_PROTOCOL_MIN, NexusClient, NexusClientError } from "./nexus_client.js";
 export type {
@@ -30,3 +30,4 @@ export type {
   TaskResult,
   TurnEvent,
 } from "./nexus_client.js";
+export type { GateReason, GateStatus } from "./worktrunk/verification.js";

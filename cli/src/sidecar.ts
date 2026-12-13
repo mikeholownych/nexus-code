@@ -1,6 +1,7 @@
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { gateStatus } from "./worktrunk/verification.js";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { format as formatDiagnostic } from "node:util";
@@ -314,6 +315,19 @@ export class SidecarServer {
         }
         this.resumeProtocolSession(command.id, command.session);
         return;
+      case "gate.status": {
+        const workspace = this.app.getConfig().workspace;
+        if (!workspace || path.resolve(command.cwd) !== path.resolve(workspace)) {
+          this.emit({ type: "error", id: command.id, code: "NOT_PERMITTED", message: "Gate status requires the active workspace." });
+          return;
+        }
+        try {
+          this.emit({ type: "gate.status.result", id: command.id, status: gateStatus(workspace, command.branch) });
+        } catch {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Cannot inspect worktree verification." });
+        }
+        return;
+      }
       case "receipt.verify":
         if (!this.requireExperimental("receipt.verify", command.id)) return;
         if (this.activeTurn) {

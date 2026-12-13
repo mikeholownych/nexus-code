@@ -86,3 +86,30 @@ test("read-only gate-status agrees with merge and leaves home, registry and Git 
   check("stale_head");
   assert.equal(JSON.parse(f.wt(f.repo, ["gate-status", "--json"]).output).reason, "not_a_worktree");
 });
+
+test("gate.status rejects malformed commands and extra authority fields", async () => {
+  const { parseCommand } = await import("../src/protocol.js");
+  const request = { v: 1, type: "gate.status", id: "check", cwd: "/project" };
+  assert.equal(parseCommand(JSON.stringify(request)).type, "gate.status");
+  for (const extra of [{ id: "" }, { cwd: "" }, { branch: 1 }, { branch: "" }, { valid: true }, { home: "/other" }]) {
+    assert.throws(() => parseCommand(JSON.stringify({ ...request, ...extra })));
+  }
+});
+
+test("SDK reads signed status from a real sidecar confined to its workspace", { timeout: 45000 }, async t => {
+  const { NexusClient } = await import("../src/nexus_client.js");
+  const f = fixture();
+  t.after(f.cleanup);
+  assert.ok(recordVerification(f.dir, "npm test", undefined, f.home));
+  const client = new NexusClient({ workspace: f.dir, mode: "read-only", endpoint: "http://127.0.0.1:9", model: "example",
+    env: { ...process.env, HOME: f.home, XDG_CONFIG_HOME: path.join(f.home, ".config") } });
+  try {
+    await client.connect();
+    const result = await client.gateStatus({ cwd: f.dir });
+    assert.equal(result.reason, "match");
+    assert.equal(result.valid, true);
+    await assert.rejects(client.gateStatus({ cwd: f.root }), { code: "NOT_PERMITTED" });
+  } finally {
+    await client.close();
+  }
+});
