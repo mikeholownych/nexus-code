@@ -9,7 +9,6 @@
 
   <p>
     <a href="https://github.com/mikeholownych/nexus-code/releases"><img src="https://img.shields.io/github/v/release/mikeholownych/nexus-code?include_prereleases&style=flat-square&color=blue" alt="GitHub Release" /></a>
-    <a href="https://www.npmjs.com/package/@nexus-code-ai/nexus-code"><img src="https://img.shields.io/npm/v/@nexus-code-ai/nexus-code?style=flat-square&color=cb3837" alt="npm" /></a>
     <a href="https://github.com/mikeholownych/nexus-code/actions"><img src="https://img.shields.io/github/actions/workflow/status/mikeholownych/nexus-code/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status" /></a>
     <a href="https://github.com/mikeholownych/nexus-code/discussions"><img src="https://img.shields.io/github/discussions/mikeholownych/nexus-code?style=flat-square&color=8957e5&label=Discussions" alt="GitHub Discussions" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-yellow.svg?style=flat-square" alt="License" /></a>
@@ -25,7 +24,7 @@ Powered by a native Rust Ratatui terminal UI, sandboxed Rust workspace tools, Gi
 
 ![Nexus Code Ratatui TUI showing live inline diff review and turn steering](docs/reviews/evidence/tui_diff/screens/01-first-edit-wide-active.png)
 
-> **Release status:** the latest stable release is [v1.3.2](https://github.com/mikeholownych/nexus-code/releases/tag/v1.3.2). See [`docs/releases/v1.3.2.md`](docs/releases/v1.3.2.md) for qualification evidence and known limits.
+> **Release status:** the latest stable release is [v1.4.0](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0). See [`docs/releases/v1.4.0.md`](docs/releases/v1.4.0.md) for qualification evidence and known limits.
 
 <details>
 <summary><strong>Table of Contents</strong></summary>
@@ -85,15 +84,11 @@ Nexus makes three commitments for supported workflows:
 On Linux x86-64 (glibc 2.35+ and Node.js 22+):
 
 ```sh
-# Recommended: signed release installer (bundles native Rust TUI + workspace engine)
+# Recommended: GitHub release installer (bundles native Rust TUI + workspace engine)
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
-Or install the CLI package from npm:
-
-```sh
-npm install -g @nexus-code-ai/nexus-code
-```
+Use the release installer for v1.4.0. The npm registry still serves an earlier release.
 
 The release installer verifies SHA-256 checksums, installs the package into `~/.local/lib/nexus`, and creates a symlink at `~/.local/bin/nexus`. Ensure `~/.local/bin` is in your `PATH`:
 
@@ -111,7 +106,7 @@ export PATH="$HOME/.local/bin:$PATH"
 > [!NOTE]
 > To pin a release or install a prerelease, set `NEXUS_VERSION` to a tag from [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases):
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.3.2 sh
+> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.4.0 sh
 > ```
 
 ### 2. Inference Setup
@@ -204,7 +199,7 @@ Approval prompts still apply unless you choose `--mode auto` or `--yes`; see the
 Run a verified Nexus task directly in GitHub Actions using [`action/action.yml`](action/action.yml) — the job fails unless the task completes and passes your `authoritative-verifier`:
 
 ```yaml
-- uses: mikeholownych/nexus-code/action@v1.3.2
+- uses: mikeholownych/nexus-code/action@v1.4.0
   with:
     prompt: Fix the failing tests without changing the tests.
     authoritative-verifier: npm test

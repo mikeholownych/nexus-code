@@ -296,14 +296,19 @@ function readJsonIfExists<T>(filePath: string): T | undefined {
   }
 }
 
-/** Recover a generated Seatbelt temp directory when its durable supervisor was SIGKILLed. */
+/** Recover a generated Seatbelt or Bubblewrap-proxy temp directory when its durable supervisor was SIGKILLed. */
 export function cleanupSandboxFromLaunchConfig(configPath: string): boolean {
   const config = readJsonIfExists<{ sandboxCleanupPath?: unknown }>(configPath);
   const candidate = config?.sandboxCleanupPath;
-  if (typeof candidate !== "string" || !candidate.startsWith("/private/tmp/nexus-sandbox-")) return false;
+  if (typeof candidate !== "string") return false;
+  // Seatbelt: /private/tmp/nexus-sandbox-*. Bubblewrap network proxy: <tmpdir>/nexus-sandbox-proxy-*.
+  const seatbelt = candidate.startsWith("/private/tmp/nexus-sandbox-");
+  const proxy = path.basename(candidate).startsWith("nexus-sandbox-proxy-");
+  if (!seatbelt && !proxy) return false;
   try {
     const absolute = path.resolve(candidate);
-    if (absolute !== candidate || path.dirname(absolute) !== "/private/tmp") return false;
+    if (absolute !== candidate) return false;
+    if (seatbelt ? path.dirname(absolute) !== "/private/tmp" : path.dirname(absolute) !== fs.realpathSync(os.tmpdir())) return false;
     const stat = fs.lstatSync(absolute);
     if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) return false;
     if (fs.realpathSync(absolute) !== absolute) return false;
@@ -491,6 +496,7 @@ export class ValidationCommandManager {
     let sandboxCleanupPath: string | undefined;
     let sandboxCleanup: (() => void) | undefined;
     let seccompFd: number | undefined;
+    let releaseSeccompFd: (() => void) | undefined;
     let sandboxRefusal: string | undefined = rawSandboxMode && rawSandboxMode !== "off" && !validSandboxModes.includes(rawSandboxMode)
       ? `Unsupported sandbox mode '${rawSandboxMode}'.`
       : undefined;
@@ -504,7 +510,9 @@ export class ValidationCommandManager {
         ? options.command
         : `cd -- ${quoteForShell(cwd)} && ${options.command}`;
       const wrapped = wrapSandboxedCommand(commandFromCwd, workspace, { mode: sandboxMode, shell });
-      sandboxCleanupPath = wrapped.cleanupPath;
+      // The Bubblewrap proxy directory must outlive this call: the supervisor binds the proxy socket in it when it launches.
+      sandboxCleanupPath = wrapped.cleanupPath ?? wrapped.networkProxyDirectory;
+      releaseSeccompFd = wrapped.releaseSeccompFd;
       sandboxCleanup = wrapped.cleanup;
       seccompFd = wrapped.seccompFd;
       if (!wrapped.sandboxed) {
@@ -633,10 +641,11 @@ export class ValidationCommandManager {
       sandboxCleanup?.();
       throw error;
     }
-    // spawn() has synchronously inherited this descriptor into the supervisor. Release the manager's copy now;
-    // bwrap cleanupPath is a separate durable resource and remains recorded in the launch config for the supervisor.
+    // spawn() has synchronously inherited this descriptor into the supervisor. Release the manager's copy now.
+    // sandboxCleanupPath (Seatbelt directory, Bubblewrap proxy directory) is a separate durable resource, recorded in the
+    // launch config, that the supervisor removes when the command exits.
     if (seccompFd !== undefined) {
-      sandboxCleanup?.();
+      (releaseSeccompFd ?? sandboxCleanup)?.();
       sandboxCleanup = undefined;
     }
     child.unref();
