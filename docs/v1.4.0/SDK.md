@@ -64,7 +64,7 @@ The SDK is the v1.4.0 realization of PF-4 ("library entry point", landed in v1.3
 - [DEC] A **protocol that is the SDK**: published schema, versioning, ledger, conformance suite. A typed TypeScript client, built on it, that spawns the Nexus sidecar as a child process and exchanges versioned NDJSON events (in-process embedding is deliberately out of scope — see `docs/EMBEDDING.md`).
 - A small, stable, versioned API: create a session, send a prompt, stream turn events, read receipts, cancel, shut down.
 - [INT] **Nexus stays the sole authority** on verification, approvals and merge. The SDK exposes Nexus's decisions; it never lets an integrator make or change one. The same gates as the CLI apply: approvals answered by the integrator (one call at a time, never "always"), sandbox denial, verification receipts, no bypass (G-3). A client turning a refusal into an approval is a bypass; a client supplying a person's one-call yes/no on a request Nexus raised is allowed.
-- [INT] **Guard-integration decision points.** The contract includes a **read-only gate-status query** and a **pre-execution decision point**, so a security layer such as HOL Guard can check and tighten before an action runs, without becoming the authority. This is a requirement *area*; the exact shape, transport and timing are open (Q9).
+- [INT] **Guard-integration decision points.** The contract includes a **read-only gate-status query** and a **pre-execution decision point**, so a security layer such as HOL Guard can check and tighten before an action runs, without becoming the authority. See Q9 for the v1.4.1 design.
 - A transport option for IDEs: Agent Client Protocol (ACP) over stdio, so editors and security tooling can drive Nexus.
 > [DEC] Q14/D14 (2026-12-09): Zed and JetBrains AI Assistant are the two Linux ACP conformance targets; ACP remains experimental unless AC-2 passes against both.
 - Publishable package: `@nexus-code-ai/nexus-sdk` (name and licence to be decided, D13). v1.4.0 ships the package build and docs; external publishing is gated on owner authorisation (see the publish guard in §7).
@@ -92,7 +92,7 @@ Each integrator may **ask, observe, deny or escalate**. None may approve a refus
 
 | Target | What the SDK must provide to it | What stays Nexus-authoritative |
 |--------|--------------------------------|-------------------------------|
-| **HOL Guard** (security layer) | Read-only **gate status** (record present, matches current branch/head/tree); a **pre-execution decision point** that lets Guard review an action before it runs (Q9); turn events and Nexus receipts; a place to attach Guard's own receipts as untrusted annotations; documented failure behaviour (Guard down = Nexus alone decides). | Verification verdicts, the merge decision, all gates. Guard's answer can only **tighten** (deny or escalate); it is never converted into an approval. |
+| **HOL Guard** (security layer) | Read-only **gate status** (record present, matches current branch/head/tree); a **pre-execution decision point** that lets Guard review an action before it runs (Q9); turn events and Nexus receipts; a place to attach Guard's own receipts as untrusted annotations; documented failure behaviour (unavailable required integrators block execution, optional ones leave Nexus gates in force). | Verification verdicts, the merge decision, all gates. Guard's answer can only **tighten** (deny or escalate); it is never converted into an approval. |
 | **IDEs** (via ACP, `nexus acp`) | ACP over stdio: `initialize`, session lifecycle, prompt, cancel, streamed tool calls and diffs, `session/request_permission` with `allow_once`/`reject_once`, `_nexus/receipt/get`, `_nexus/verify`; conformance against the chosen client targets (Q14/D14). | Mode, policy, verifier and deliverables (fixed at `nexus acp` start); permissions (one action at a time); verdicts. An IDE cannot change the operator's mode or policy. |
 | **Desktop clients** (third-party) | A typed, versioned session API (`NexusClient`) over the child-process sidecar; streamed events; cancel and clean shutdown that leaves no orphan process; structured results and receipts; a published compatibility statement (Q6, Q15); a stated platform list (Q8). | Nexus approval and verification decisions cannot be changed through SDK protocol messages. Process configuration, including mode-adjacent flags, sandbox choice, verifier selection and child environment, is the embedder's authority under Q4. |
 | *Other ("etc.")*: CI harnesses, custom dashboards | Same contract as desktop clients; read-only results and receipts. | Same as above. |
@@ -348,9 +348,9 @@ For Nexus, the relevant integration points are:
 - **No new dependency:** integrating with HOL Guard means documenting how its adapter spawns `nexus` (or uses the SDK), not adding `hol-guard` as a runtime dependency.
 
 **Requirement area [INT]:** because the SDK exists to prepare a proper Guard integration, the **gate-status query** and the **pre-execution decision point** are now a stated requirement area (§9, F-16 to F-18), no longer a candidate. Their shape stays open:
-> [DEC/PENDING] Q9 (2026-12-09): gate status and a pre-execution decision point are required areas, with SDK-8 deferred to v1.4.x. Their command/API shape, transport, and timeout/failure details remain open (Q9 a–c).
+> [DEC 2026-12-13] Q9 assigns SDK-8 to v1.4.1. See the [integrator specification](../v1.4.1/GUARD_INTEGRATION_SPEC.md) for registration, wire format, gate status and deadlines.
 
-[INT] The integration guide (SDK-6) is documentation. The gate-status and pre-execution requirement area (F-16 to F-18, unit SDK-8) is code, and its v1.4.0 scope depends on Q9 (d).
+[INT] The integration guide (SDK-6) is documentation. The gate-status and pre-execution requirement area (F-16 to F-18, unit SDK-8) is code planned for v1.4.1.
 
 ## 9. Requirements
 
@@ -373,7 +373,7 @@ Each requirement has a pass/fail check. IDs are unchanged where they existed; ne
 - F-14 [NEW]: If the sidecar exits mid-turn, the pending turn rejects `CHILD_EXITED`, any pending approval is treated as denied, the client becomes `CLOSED`, and nothing restarts it. *Check:* kill the fake sidecar mid-turn.
 - F-15 [NEW]: An unknown event type is passed through as a `TurnEvent` and never answered or treated as an approval. A malformed line emits `protocol-error` and does not crash the client. *Check:* fixtures.
 - F-16 [INT] **Gate status (read-only).** The contract offers a query that reports whether Nexus's verification/merge record for the current worktree is present and matches the current branch, head commit and tree. The query has no side effects and never changes a verdict. Anything that prevents an answer (missing record, unreadable file, mismatch, error) is reported as **not valid**, never as valid. *Check:* fixtures for present-and-matching, absent, stale head, wrong tree, corrupt record; each non-matching case returns not valid.
-- F-17 [INT] **Pre-execution decision point.** Before an action in scope runs, Nexus can pause it and let an integrator (e.g. a Guard adapter) see it. The integrator's answer may only deny or escalate; it cannot turn a refusal into an allow. No answer, a late answer, a thrown error or a malformed answer means the action stays governed by Nexus's own gates and is **never** treated as allowed by the integrator. *Check:* hostile-adapter tests (deny, escalate, allow, timeout, crash, garbage) with wire fixtures; the allow case must not change the outcome of a Nexus refusal.
+- F-17 [INT] **Pre-execution decision point.** Before an action in scope runs, Nexus can pause it and let an integrator (e.g. a Guard adapter) see it. The integrator's answer may only deny or escalate; it cannot turn a refusal into an allow. Required registrations deny on missing, late, failed or malformed answers. Optional registrations leave the decision to Nexus in those cases. Neither mode grants approval. *Check:* hostile-adapter tests (deny, escalate, allow, timeout, crash, garbage) with wire fixtures; the allow case must not change the outcome of a Nexus refusal.
 - F-18 [INT] **Integrator identity is not authority.** Which integrator is connected (Guard, IDE, desktop client) is recorded where receipts record provenance (Q5), and never grants rights. *Check:* the same request from different integrators gets the same gate result.
 
 Scope and shape of F-16 and F-17 are Q9.
@@ -428,7 +428,7 @@ New for v1.4.0: SDK example script runs a verified task through `NexusClient` in
 | SDK-11 [CORE] | Internal-consumer inventory kept as a checked-in bypass list (§16.1); CI check that no new bypass appears; SDK-first check on protocol/ledger changes (NF-11) | S | P1 | SDK-2 |
 | SDK-9 [PAR] | First-class parity test (NF-11): SDK-exposed command/event inventory vs protocol schema, shared ledger/schema check, scenario parity between SDK and the TUI's protocol use | S | P1 | SDK-1 |
 | SDK-10 [PAR] | Quality-bar gap closure for the items marked GAP in §15.1 that Mike accepts: SDK changelog/compatibility table, quickstart and runnable examples per integrator type, error-reference page | S | P1 | SDK-3 |
-| SDK-8 [INT, requirement area; scope Q9 (d)] | Gate-status query (read-only) and pre-execution decision point for integrators, per F-16/F-17 | ? | ? | SDK-1 |
+| SDK-8 [INT, requirement area; v1.4.1 per Q9] | Gate-status query (read-only) and pre-execution decision point for integrators, per F-16/F-17 | ? | ? | SDK-1 |
 | SDK-12 | Session listing and forking over the protocol (`session.list`, `session.fork`) | M | P1 | SDK-1b, SDK-1 |
 
 [DEC] Release sequence: merge the SDK-5 publish guard first, then SDK-0 (this specification and its decisions). After SDK-0 merges, start only units whose owner decisions and dependencies are clear. SDK-1 slices (i) and (ii), SDK-1b, SDK-11, SDK-3 prose and test scaffolding may proceed on their planned branches; SDK-1 slice (iii) waits for SDK-1b, and dependent SDK-2/SDK-3/SDK-7/SDK-9 work follows the dependency table. The D13 package and publishing remainder of SDK-5 stays in v1.4.x after SDK-2.
@@ -454,7 +454,7 @@ Columns: **Release** is the provisional placement. **Decided by** names the open
 | 7 | SDK-5 package name, licence, publishing (rest of SDK-5) | Work unit, part | **v1.4.x** | D13, Q7 | SDK-2 |
 | 8 | SDK-6 HOL Guard integration guide (docs, no code) | Work unit | **v1.4.x** | — | SDK-1 |
 | 9 | SDK-7 gate-bypass suite additions for the SDK | Work unit | **v1.4.0** | — | SDK-1 |
-| 10 | SDK-8 gate-status query and pre-execution decision point | Work unit | **v1.4.x** | Q9 (d) | SDK-1 |
+| 10 | SDK-8 gate-status query and pre-execution decision point | Work unit | **v1.4.1** | Q9 (d) | SDK-1 |
 | 11 | SDK-9 first-class parity test (NF-11) | Work unit | **v1.4.0** | — | SDK-1 |
 | 12 | SDK-10 quality-bar gap closure: changelog/compatibility table, per-integrator examples, error-reference page | Work unit | **v1.4.x** | — | SDK-3 |
 | 13 | SDK-11 checked-in bypass list, CI check for new bypasses, SDK-first check | Work unit | **v1.4.0** | — | SDK-2 |
@@ -473,9 +473,9 @@ Columns: **Release** is the provisional placement. **Decided by** names the open
 | 26 | F-13 ACP deviations (no client MCP servers, batch refused, no `allow_always`/`reject_always`) | Requirement | **v1.4.0** (exists; re-verified) | — | AC-1 (done) |
 | 27 | F-14 sidecar exits mid-turn → `CHILD_EXITED`, pending approval denied, no restart | Requirement | **v1.4.0** | — | SDK-1 |
 | 28 | F-15 unknown event passed through, malformed line → `protocol-error` | Requirement | **v1.4.0** | — | SDK-1 |
-| 29 | F-16 gate status (read-only) | Requirement | **v1.4.x** | Q9 (d) | SDK-8 |
-| 30 | F-17 pre-execution decision point | Requirement | **v1.4.x** | Q9 (d) | SDK-8 |
-| 31 | F-18 integrator identity is not authority | Requirement | **v1.4.x** | Q9 (d), Q5 | SDK-8 |
+| 29 | F-16 gate status (read-only) | Requirement | **v1.4.1** | Q9 (d) | SDK-8 |
+| 30 | F-17 pre-execution decision point | Requirement | **v1.4.1** | Q9 (d) | SDK-8 |
+| 31 | F-18 integrator identity is not authority | Requirement | **v1.4.1** | Q9 (d), Q5 | SDK-8 |
 | 32 | NF-1 no new runtime dependency | Requirement | **v1.4.0** | — | SDK-1 |
 | 33 | NF-2 nothing sent over the protocol bypasses a gate | Requirement | **v1.4.0** | Q4 (options) | SDK-7 |
 | 34 | NF-3 socket/listener mode 0600, token, origin | Requirement | **later** (no such transport in v1.4.0) | — | — |
@@ -496,7 +496,7 @@ Columns: **Release** is the provisional placement. **Decided by** names the open
 | 49 | Migration row 7: batch and team | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
 | 50 | Migration row 8: background runner / jobs | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
 | 51 | Migration row 9: schedules and triggers | Internal consumer | **v1.4.x** (follows row 8) | — | row 8 |
-| 52 | Migration row 10: MCP `serve-mcp` (`nexus_verify`) | Internal consumer | **v1.4.x** | Q9 | SDK-11 (list) |
+| 52 | Migration row 10: MCP `serve-mcp` (`nexus_verify`) | Internal consumer | **v1.4.1** | Q9 | SDK-11 (list) |
 | 53 | Migration row 11: unix-socket attach | Internal consumer | **v1.4.0** (already uses the protocol; add to parity test, no migration) | — | SDK-9 |
 | 54 | Migration row 12: embedding example | Internal consumer | **v1.4.0** (already uses the library entry point; keep as reference) | — | SDK-3 |
 | 55 | Migration row 13: audit export | Internal consumer | **v1.4.x** | — | SDK-11 (list) |
@@ -601,7 +601,7 @@ A v1.4.x release may contain:
 **Decision reconciliation (updated 2026-12-11 against `docs/v1.4.0/PLAN.md`):**
 
 - Closed decisions recorded above: D-SDK-1/D-SDK-2; Q1–Q6 (including Q4's process-option surface and Q6's API-ledger identity), Q8–Q11, Q13–Q14, Q16–Q25, Q28–Q29; the 2026-12-09 platform and Linux-only conformance decisions; SDK-1b and SDK-12 placement; and the SDK-5 publish guard.
-- Open by plan: Q7 (D13 package/licence/publish decision), Q12 (event-trigger wording/target), Q26 (GitHub Actions contract and `-y`), Q27 (`stream-json` contract), plus Q9(a–c).
+- Open by plan: Q7 (D13 package/licence/publish decision), Q12 (event-trigger wording/target), Q26 (GitHub Actions contract and `-y`), Q27 (`stream-json` contract).
 - **R-5 reconciliation:** the plan's header labels Q4, Q6, Q11, Q16 and Q25 closed. Q6's API-ledger identity is one constant, version 2; the recorded owner decisions resolve Q4 (complete process-option surface), Q6/NF-9 (SDK API v2 supports Nexus Code 1.4.x and protocol v1), Q11 (ACP verification update), Q15 (two-release/90-day deprecation floor and major-incompatibility rollback), Q16 (experimental chain-verification call) and Q25 (in-process `SidecarServer` dispatch is allowed). Q18 is resolved only for v1.4.0 scope by the plan's explicit non-goal; no decision is made about later releases.
 - Remaining gates: NF-9 still requires its compatibility test against the supported protocol range; the policy values themselves are decided. Q11, Q16 and Q25 no longer block their corresponding SDK slices. These decisions do not promote any v1.4.x surface into v1.4.0.
 
@@ -616,7 +616,7 @@ A v1.4.x release may contain:
 Questions raised by the review. **Effect of Mike's clarification** ("prepare for a proper integration with HOL Guard, integration with IDEs, desktop clients, etc...") is noted per item.
 
 **Narrowed by the clarification**
-- Q9 — *Narrowed.* Whether a gate-status query and pre-execution decision point belong in the SDK is settled: they are a stated requirement area (F-16 to F-18). Still open, specifics only: (a) command, SDK method or both; (b) how the decision point reaches the integrator; (c) timeout and what an unanswered check means (fail closed either way); (d) v1.4.0 or later (SDK-8). (§8, §9)
+- Q9 — **Decided 2026-12-13.** v1.4.1 exposes read-only gate status via CLI, sidecar and SDK. Nexus launches the operator-registered integrator and exchanges NDJSON over stdio. Decisions default to 30 seconds with a 600-second ceiling. Required registrations fail closed. See [GUARD_INTEGRATION](../v1.4.1/GUARD_INTEGRATION_SPEC.md) §§3–4 and §9.
 - Q14/D14 — **Decided 2026-12-09:** AC-2 targets are Zed and JetBrains AI Assistant on Linux. (§2)
 - Q6 — *Decided.* The API-ledger identity is one `NEXUS_LIB_API_VERSION` constant and `LIB_API_VERSIONS.json`, incremented to v2 for the new exports. SDK API v2 supports Nexus Code 1.4.x and sidecar protocol v1, beginning with Nexus Code 1.4.0. Out-of-range pairing fails closed at `connect()`. (§7)
 - Q15 — *Decided.* Deprecated exports remain available for at least two SDK API releases or 90 days, whichever is longer. Major incompatibility requires rollback to the last compatible release, fail-closed pairing, a deprecation notice and advisory, and an authorized corrected release. (§7, §10)
@@ -696,7 +696,7 @@ Status key. **Met:** the current spec or `main` covers it. **Gap:** the bar is h
 | 4 | Cancellation | `signal` in turn options | `abortController`; `interrupt()` | `cancel()`, `AbortSignal`; early exit of `streamTurns` cancels | **Met** (spec) |
 | 5 | Structured output | `outputSchema` | `outputFormat` (JSON schema) | `outputSchema` per turn, needs sidecar protocol work (SDK-1a, Q3) | **Gap** until SDK-1a |
 | 6 | Error taxonomy | events `turn.failed`, `error` | result subtypes such as `error_max_turns`, `error_during_execution` | `NexusClientError` codes in §6; result `execution`/`outcome` from the sidecar; separate error-reference documentation remains missing (Q13) | **Gap** (error-reference documentation) |
-| 7 | Hooks / permission callbacks | app server recommended for clients handling approvals | `canUseTool`; hook events incl. `PreToolUse` | `onApproval` per turn; checkpoint-choice requests are auto-cancelled by `SidecarClient` (Q20); pre-execution point is F-17 (Q9) | **Deliberate limitation** for checkpoint choices; **Open** for pre-execution (Q9) |
+| 7 | Hooks / permission callbacks | app server recommended for clients handling approvals | `canUseTool`; hook events incl. `PreToolUse` | `onApproval` per turn; checkpoint-choice requests are auto-cancelled by `SidecarClient` (Q20); pre-execution point is F-17 (Q9) | **Deliberate limitation** for checkpoint choices; **Planned for v1.4.1** for pre-execution (Q9) |
 | 8 | Docs / examples | install + usage examples in docs | quickstart, examples, TypeScript reference | `docs/EMBEDDING.md` and `examples/embed/`; SDK docs unit SDK-3 | **Gap**: no SDK quickstart, no per-integrator examples |
 | 9 | Semver / changelog | (not assessed on the pages read) | overview links TypeScript/Python changelogs | `CHANGELOG.md` exists at repo level; ledger `LIB_API_VERSIONS.json`; integrator policy NF-9 (Q6, Q15) | **Gap**: no SDK-specific changelog or compatibility table |
 | 10 | Test coverage | (not assessed) | (not assessed) | `make test`, G-3 suite, `lib_entry.test.ts`; NF-11 parity scenarios (Q19) | **Spec defined**: required scenarios are named; implementation evidence is required by SDK-9. No numeric coverage threshold is set. |
