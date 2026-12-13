@@ -8,13 +8,11 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ## [Unreleased]
 
-This section records the v1.4.0 release-candidate scope. The candidate is not
-qualified for stable promotion; S-2/S-3 implementation is present, while
-artifact-bound and external qualification remains pending. RC2 was tagged on
-`main` and its GitHub release workflow passed (run `49013817596`); artifact
-checks and remaining gate status are recorded in
-[`RC2 readiness evidence`](docs/evidence/v1.4.0/RC2-READINESS.md) and
-[`v1.4.0 readiness`](docs/releases/v1.4.0-READINESS.md).
+## [v1.4.0] - 2026-12-13
+
+Stable v1.4.0 is available through [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0).
+See the [release notes](docs/releases/v1.4.0.md) and [acceptance record](docs/evidence/v1.4.0/ACCEPTANCE.md).
+The npm package remains private.
 
 ### Added
 

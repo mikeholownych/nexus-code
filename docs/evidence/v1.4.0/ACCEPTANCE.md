@@ -77,3 +77,7 @@ bash scripts/installer-smoke.sh "$installer" "$archive"
 ```
 
 Both passed. The first verified 56 documented commands and checked notices for 119 Rust crates and 22 npm packages. The installer exercise included the upgrade path.
+
+## Publication verification
+
+GitHub verified the [signed disposition](https://github.com/mikeholownych/nexus-code/commit/834831a3b97877c6c4809feb1d5fdbd5a4785d0f) before publication. GitHub marked [v1.4.0](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0) latest at 2026-12-13 12:11:43 UTC. The release ID and all 13 asset IDs and digests remained unchanged. Fresh downloads from the public URLs matched the draft files byte for byte. The public installer ran with a fresh home, no version pin and `NEXUS_VERIFY_ATTESTATION=1`. It verified the archive and checksum index provenance and installed `1.4.0 (83c62d7ab7d6)`. No npm publish was run.
