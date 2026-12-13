@@ -18,10 +18,19 @@ const COMMON = [
   ["bpf", 321, EPERM], ["perf_event_open", 298, EPERM], ["userfaultfd", 323, EPERM],
   ["open_by_handle_at", 304, EPERM], ["name_to_handle_at", 303, EPERM], ["setns", 308, EPERM], ["unshare", 272, EPERM],
   ["io_uring_setup", 425, EPERM], ["io_uring_enter", 426, EPERM], ["io_uring_register", 427, EPERM],
-  // clone remains allowed so worker runtimes can create threads and ordinary child processes. clone3 is
-  // unconditional ENOSYS because classic seccomp cannot safely inspect its pointed-to flags structure; libc falls back.
+  // The new mount API shares one syscall number per call on every supported ABI. A namespace-less process cannot use
+  // it, but a child from clone(CLONE_NEWUSER) holds full capabilities, so deny it as defence in depth.
+  ["open_tree", 428, EPERM], ["move_mount", 429, EPERM], ["fsopen", 430, EPERM], ["fsconfig", 431, EPERM],
+  ["fsmount", 432, EPERM], ["fspick", 433, EPERM], ["mount_setattr", 442, EPERM],
+  // clone stays allowed so worker runtimes can create threads and ordinary child processes, but compileSeccompFilter
+  // rejects namespace flags (see CLONE_NAMESPACE_FLAGS). clone3 is unconditional ENOSYS because classic seccomp cannot
+  // inspect its pointed-to flags structure; libc falls back to clone.
   ["pidfd_getfd", 438, EPERM], ["clone3", 435, ENOSYS],
 ] as const;
+// clone(2) flags that create a namespace: NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET, NEWTIME.
+// unshare and setns are already denied; without this check clone(CLONE_NEWUSER) reaches the same capabilities.
+export const CLONE_NAMESPACE_FLAGS = 0x00020000 | 0x02000000 | 0x04000000 | 0x08000000 | 0x10000000 | 0x20000000 | 0x40000000 | 0x00000080;
+const CLONE_SYSCALL: Record<SeccompArchitecture, number> = { x86_64: 56, aarch64: 220 };
 const ARM64_OVERRIDES: Record<string, number> = {
   mount: 40, umount2: 39, pivot_root: 41, chroot: 51, ptrace: 117,
   process_vm_readv: 270, process_vm_writev: 271, kexec_load: 104, init_module: 105, delete_module: 106,
@@ -57,6 +66,12 @@ export function compileSeccompFilter(architecture: SeccompArchitecture): Buffer 
     instructions.push(instruction(0x06, 0, 0, 0x80000000));
   }
   instructions.push(instruction(0x20, 0, 0, 0));
+  // clone(flags, ...): flags is the first argument, seccomp_data.args[0] (low 32 bits, little endian) at offset 16.
+  instructions.push(instruction(0x15, 0, 3, CLONE_SYSCALL[architecture])); // not clone: skip to the table
+  instructions.push(instruction(0x20, 0, 0, 16));
+  instructions.push(instruction(0x45, 0, 1, CLONE_NAMESPACE_FLAGS)); // BPF_JSET: no namespace flag: skip the deny
+  instructions.push(instruction(0x06, 0, 0, 0x00050000 | EPERM));
+  instructions.push(instruction(0x20, 0, 0, 0)); // reload the syscall number for the table
   for (const rule of seccompRulesForArchitecture(architecture)) {
     instructions.push(instruction(0x15, 0, 1, rule.number));
     instructions.push(instruction(0x06, 0, 0, 0x00050000 | rule.errno)); // RET ERRNO | errno

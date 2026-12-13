@@ -124,7 +124,7 @@ function fakeGitHub(opts: { files: Array<{ filename: string }>; author: string; 
       return json({ user: { login: opts.author }, head: { sha }, base: { sha: "b".repeat(40) }, changed_files: opts.changedFiles ?? opts.files.length, commits: opts.commitCount ?? commits.length });
     }
     if (u.pathname.includes("/compare/")) {
-      return json({ files: opts.files, total_commits: commits.length, commits: commits.slice((page - 1) * perPage, page * perPage) });
+      return json({ files: opts.files.slice((page - 1) * perPage, page * perPage), total_commits: commits.length, commits: commits.slice((page - 1) * perPage, page * perPage) });
     }
     // The branch-following PR lists stand for a different head (H2): signed, docs-only. They must never be used.
     if (u.pathname.endsWith("/pulls/7/files")) return json([{ filename: "docs/branch-moved.md" }]);
@@ -205,4 +205,15 @@ test("runCli posts no status when the head moves while it reads the PR", async (
 test("runCli rejects missing arguments and a missing token", async () => {
   await assert.rejects(runCli(["--repo", "example/repo"], { token: "t" }), /required/);
   await assert.rejects(runCli(["--repo", "example/repo", "--pr", "7"], { token: undefined }), /GITHUB_TOKEN/);
+});
+
+test("runCli reads every file page of a PR over 100 files, and accepts a head commit that is not last", async () => {
+  const files = Array.from({ length: 150 }, (_, i) => ({ filename: `docs/f${i}.md` }));
+  const gh = fakeGitHub({ files, author: "example-contributor", commits: [{ sha: "f".repeat(40), commit: { message: signedMessage }, parents: [{}] }] });
+  assert.equal(await runCli(["--repo", "example/repo", "--pr", "7"], { token: "t", fetchImpl: gh.fetchImpl, ...quiet }), 0);
+  assert.deepEqual(gh.calls.filter((c) => c.path.includes("/compare/")).map((c) => c.path.split("page=").at(-1)), ["1", "2"]);
+  const head = "f".repeat(40);
+  const reordered: RawCommit[] = [{ sha: head, commit: { message: signedMessage }, parents: [{}] }, { sha: "a".repeat(40), commit: { message: signedMessage }, parents: [{}] }];
+  const merged = fakeGitHub({ files: [{ filename: "docs/a.md" }], author: "example-contributor", commits: reordered });
+  assert.equal(await runCli(["--repo", "example/repo", "--pr", "7"], { token: "t", fetchImpl: merged.fetchImpl, ...quiet }), 0);
 });
