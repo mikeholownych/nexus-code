@@ -337,7 +337,7 @@ test("docs/SDK.md and examples/README.md document the runnable SDK example and r
   assert.match(sdkDoc, /Linux Bubblewrap's allowlisted network profile routes traffic through the host proxy/);
   assert.match(sdkDoc, /Docker and Seatbelt network opt-ins fail closed/);
   assert.match(sdkDoc, /NEXUS_SANDBOX_NETWORK_ALLOWLIST/);
-  assert.match(sdkDoc, /Off-list destinations remain blocked/);
+  assert.match(sdkDoc, /rejects off-list connection targets/);
   assert.match(sdkDoc, /authenticated upload or publish to an allowed registry host can send data to that host/);
   assert.match(sdkDoc, /full ecosystem and platform matrix remains pending/);
   assert.match(examplesReadme, /\[`sdk\/`\]\(sdk\/\)/);

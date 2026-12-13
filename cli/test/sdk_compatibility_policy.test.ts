@@ -35,7 +35,12 @@ test("sandbox documentation describes the enforced proxy-only network behavior",
   assert.match(doc, /Linux Bubblewrap's allowlisted network profile routes traffic through the host proxy/);
   assert.match(doc, /Docker and Seatbelt network opt-ins fail closed/);
   assert.match(doc, /`--sandbox-network` and `NEXUS_SANDBOX_NETWORK` request allowlisted proxy access/);
-  assert.doesNotMatch(doc, /unrestricted-network escape|arbitrary destinations/);
+  for (const file of ["SDK.md", "v1.4.0/SDK.md", "v1.4.0/SECURITY_SCOPE.md"]) {
+    const text = fs.readFileSync(new URL(`../../docs/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(text, /unrestricted-network escape|arbitrary destinations|Full network remains an explicit escape hatch/i, file);
+    assert.match(text, /first plain HTTP request/, file);
+    assert.match(text, /pinned destination/, file);
+  }
   assert.match(doc, /authenticated upload or publish to an allowed registry host can send data to that host/);
   assert.equal(doc.includes("Default network allowlist hosts"), false);
   assert.equal(doc.includes("overrides domain allowlisting"), false);
