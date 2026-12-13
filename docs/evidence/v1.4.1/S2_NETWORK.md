@@ -20,8 +20,8 @@ They are single observations. They do not establish overhead.
 | pip | PASS | Pinned requirements with idna 3.10, no dependencies, workspace target, 7117 ms | NOT RUN | NOT RUN |
 | uv | PASS | Python 3.12, idna 3.10, lock then frozen sync without installing the project, 973 ms | NOT RUN | NOT RUN |
 | Poetry | PASS | Same Python fixture, lock then install without the root package, 10646 ms | NOT RUN | NOT RUN |
-| Cargo | NOT RUN | Full install outstanding. Initial rustup invocation lacked a default compiler. Explicit compiler and workspace cache passed locked fetch of core dependencies for Linux x86_64 in 3215 ms. | NOT RUN | NOT RUN |
-| Go | NOT RUN | Full install outstanding. Explicit Go executable downloaded and verified rsc.io/quote v1.5.2 dependencies in 3042 ms. | NOT RUN | NOT RUN |
+| Cargo | PASS | Generated a lock for itoa 1.0.15, installed with `cargo install --path . --locked` and ran the executable in 1200 ms. Initial rustup invocation lacked a default compiler. Explicit compiler and workspace cache passed locked fetch of core dependencies for Linux x86_64 in 3215 ms. | NOT RUN | NOT RUN |
+| Go | PASS | Initial read-only install required indirect dependencies and tidy rejected a nested module cache. With a separate module directory, tidy and `go install -mod=readonly .` passed in 11392 ms. Explicit Go executable downloaded and verified rsc.io/quote v1.5.2 dependencies in 3042 ms. | NOT RUN | NOT RUN |
 
 The standalone JS managers used a private fixture with is-number 7.0.0 and
 scripts disabled. Tool provisioning first failed on a read-only npm cache.
