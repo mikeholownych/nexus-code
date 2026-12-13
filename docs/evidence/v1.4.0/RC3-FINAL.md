@@ -1,6 +1,6 @@
 # v1.4.0-rc.3 qualification record
 
-**E-6 PASS** under the owner's independent review disposition. This closes the outstanding review row in the [RC2 replay](RC2-FINAL.md). The RC3 archive still needs verification after tagging. G-7 remains **ledger closed, qualification pending**.
+**E-6 PASS (owner-scoped)** under the owner's independent review disposition. This closes the outstanding review row in the [RC2 replay](RC2-FINAL.md). The RC3 archive still needs verification after tagging. G-7 remains **ledger closed, qualification pending**.
 
 ## Review of #1309
 
@@ -35,3 +35,11 @@ Verify the official RC3 archive and its inner manifest, installed version, proxy
 [CI run 49035365572, attempt 1](https://github.com/mikeholownych/nexus-code/actions/runs/49035365572/attempts/1) failed the Node 24 worker assertion. The loopback probe printed CONNECTED with proxy access enabled. The log did not identify the responding listener. A controlled same-port replay in separate namespaces reproduced CONNECTED with HTTP 400 from the bridge, zero host accepts and a successful direct host control. The original failure's cause remains unconfirmed.
 
 The Linux tests now use a different host loopback address from the bridge and retain the unconfined positive control. An initial local run with an RC2 core and RC3 CLI was invalid setup (empty baseline). With a matching locked RC3 core build, all three focused cases passed. The full worker isolation, network bridge and release workflow parity files passed 45 tests with zero failures and one live registry skip. The change affects tests only.
+
+## E-6 applicability and smoke verification
+
+The [RC3 owner disposition](../../v1.4.0/SECURITY_SCOPE.md#rc3-owner-disposition) supersedes the RC2 GOV-1 status and narrows the applicability of SDK §11.1.6. All unrun external S-2 rows remain NOT RUN and move to v1.4.1. These include the default, corporate and private-registry ecosystem matrices, remaining real-project and evaluator coverage, T4, per-install overhead and platform qualification.
+
+On source `1fd5f9d51c18a5aefb768689dd81cc0c84361b5a`, the [first smoke attempt](https://github.com/mikeholownych/nexus-code/actions/runs/49045588248/attempts/1) returned REGRESSION_FREE on three projects and NOT_ESTABLISHED for Python pytest. The [unchanged retry](https://github.com/mikeholownych/nexus-code/actions/runs/49045588248/attempts/2) returned REGRESSION_FREE on all four. The initial cause is unconfirmed. The command was `node scripts/real_project_smoke.mjs --require-all --json`. A local run at `37bfb78254774a52199f51da586cf64def38f4e0` with a symlinked debug core returned NOT_REQUIRED four times (INVALID SETUP). A local copy of that binary in the expected location passed all four. This is scripted source smoke evidence.
+
+The 133 passing tests above used the tree of `8333b6ded83a7088c583db78fa01914b1ca863ce`. The 45 passing tests used the worker test revision in `37bfb78254774a52199f51da586cf64def38f4e0`. After building the CLI and matching core, the command from cli was `node --import tsx --test test/worker_isolation.test.ts test/sandbox_network_bridge.test.ts test/release_workflow_parity.test.ts`.
