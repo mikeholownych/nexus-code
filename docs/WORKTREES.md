@@ -29,6 +29,19 @@ branch that was active before the last `switch`. A worktree path is accepted too
 into the default branch (`--delete-unmerged` overrides), the main checkout, the worktree you are standing in, a locked
 worktree and a speculative task worktree (unless `--force`).
 
+For a merge, all four placements below select worktree `D`. You can replace
+`-w` with `--workspace` in any of them. Policy matchers should handle all eight forms.
+
+```text
+nexus -w D worktree merge
+nexus worktree -w D merge
+nexus worktree merge -w D
+nexus worktree merge --no-verify-receipt -w D --reason r
+```
+
+The last line illustrates parsing only. Its one-character reason fails the
+three-character minimum before confirmation.
+
 ## Running a task in a named worktree
 
 `nexus run --worktree-branch feature/login "task"` (also on `nexus repl` and `nexus live`) runs the task inside the named worktree
@@ -89,6 +102,14 @@ and the command says so. When `merge` removes the worktree an interactive sessio
 same tree or patch-id equivalent), that have no changes or untracked files, and that were last touched longer ago than
 `--min-age` (default `1d`). It never touches the main checkout, the worktree you are in, locked worktrees or speculative
 task worktrees; worktrees holding ignored files are kept unless `--discard-ignored`; `--limit` bounds one run (default 100). `--discard-ignored` removes ignored files only: tracked, staged and untracked changes are checked again under the removal lock, so an edit made while prune waited keeps the worktree. Worktrees whose directory was deleted by hand are judged too: a detached one is cleared only if its HEAD is integrated and old enough (its administrative HEAD may be the only reference to its commits), a branch one always (the branch stays), and only the selected entries are cleared, never every stale one at once.
+
+## Reviews by other tools
+
+Nexus alone decides whether a merge is eligible. An external security layer
+such as HOL Guard can require an additional human review before the waiver.
+Its approval cannot substitute for a passing verification or the interactive
+CLI waiver. A pseudo-terminal can supply confirmation input, so tools that
+control a terminal should review waiver requests too.
 
 ## Where worktrees go
 
