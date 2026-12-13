@@ -2556,6 +2556,10 @@
             "heading": {
               "type": "string"
             },
+            "integrator_events_dropped": {
+              "description": "Observe-only events the registered integrator missed this turn (full queue or unreachable). Absent means none.",
+              "type": "number"
+            },
             "line": {
               "type": "string"
             },
