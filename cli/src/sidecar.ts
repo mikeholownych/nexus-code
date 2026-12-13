@@ -1020,8 +1020,8 @@ export class SidecarServer {
       this.emit({ type: "error", id, code: "NO_PENDING_APPROVAL", message: `No pending approval with id ${id}.` });
       return;
     }
-    if (pending.requireOperatorDecision) always = false;
     if (approved && always && pending.tool !== DELIBERATE_APPROVAL && !this.mayRememberAlways()) always = false;
+    if (pending.requireOperatorDecision) always = false;
     if (approved && always && pending.tool !== DELIBERATE_APPROVAL) {
       this.alwaysApprove = true;
       this.mode = "auto";
