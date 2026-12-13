@@ -849,7 +849,7 @@ export class SidecarServer {
   }
 
   private confirmFor(turnId: string, signal: AbortSignal) {
-    return (tool: string, args: Record<string, any>, question?: AbortSignal, options?: { requireOperatorDecision?: boolean }) => {
+    return (tool: string, args: Record<string, unknown>, question?: AbortSignal, options?: { requireOperatorDecision?: boolean }) => {
       const requireOperatorDecision = options?.requireOperatorDecision === true;
       if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
       return this.requestApproval(turnId, question ? AbortSignal.any([signal, question]) : signal, tool, args, requireOperatorDecision);
@@ -980,14 +980,14 @@ export class SidecarServer {
     });
   }
 
-  private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, any>, requireOperatorDecision = false): Promise<boolean> {
+  private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
     if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
     const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision));
     this.approvalTail = queued.catch(() => {});
     return queued;
   }
 
-  private openApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, any>, requireOperatorDecision = false): Promise<boolean> {
+  private openApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
     if (tool !== DELIBERATE_APPROVAL) this.operatorDeclined = false;
     if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
     if (signal.aborted) return Promise.resolve(false);

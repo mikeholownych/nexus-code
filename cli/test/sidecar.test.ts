@@ -255,7 +255,7 @@ describe("SidecarServer: approvals", () => {
 
   test("a required operator decision ignores allow-always and cannot store it", async () => {
     await withSidecar(readOnlyTurn, "review", async ({ server, events, send }) => {
-      const internal = server as any;
+      const internal = server as unknown as { alwaysApprove: boolean; confirmFor: SidecarServer["confirmFor"] };
       const confirm = internal.confirmFor("turn", new AbortController().signal);
       internal.alwaysApprove = true;
       const first = confirm("read_file", { path: "a" }, undefined, { requireOperatorDecision: true });
