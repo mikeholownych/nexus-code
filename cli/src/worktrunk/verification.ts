@@ -15,7 +15,7 @@ import { mkdirVerified, openVerified, readVerified, unlinkVerified, writeExclusi
 import { redactSecrets } from "../ui.js";
 import { statusOf } from "./core.js";
 import { git, gitOut, nestedRepositoryReason, parseSubmoduleStatus } from "./git.js";
-import { MAX_BRANCH_LENGTH, MAX_RECORDS, updateRegistry, type Registry, type VerificationRecord } from "./registry.js";
+import { MAX_BRANCH_LENGTH, MAX_RECORDS, readRegistry, updateRegistry, type Registry, type VerificationRecord } from "./registry.js";
 import { currentEntry, openRepo } from "./repo.js";
 
 /** Version tag on the bytes the receipt MAC covers. A change here invalidates every existing receipt. */
@@ -152,10 +152,17 @@ function filesystemCapabilities(gitDir: string): { modes: boolean; symlinks: boo
  * hide an edit: every file is compared with HEAD by content and mode. Otherwise the user's own index is the start,
  * which is what a merge's `add -A` uses.
  */
-function snapshotTree(dir: string, fresh: boolean): string {
+function snapshotTree(dir: string, fresh: boolean, isolatedObjects = false): string {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-tree-"));
   try {
-    const env = { GIT_INDEX_FILE: path.join(scratch, "index") };
+    const env: Record<string, string> = { GIT_INDEX_FILE: path.join(scratch, "index") };
+    if (isolatedObjects) {
+      // A private index alone still writes new blobs and trees to the repository.
+      const objects = gitOut(dir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]);
+      env.GIT_OBJECT_DIRECTORY = path.join(scratch, "objects");
+      fs.mkdirSync(env.GIT_OBJECT_DIRECTORY);
+      env.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(objects);
+    }
     const gitDir = gitOut(dir, ["rev-parse", "--path-format=absolute", "--git-dir"]);
     const realIndex = path.join(gitDir, "index");
     const config = [...(fresh ? STRICT_CONFIG : [])];
@@ -202,10 +209,10 @@ function carryIndexIntentions(dir: string, config: string[], env: Record<string,
 }
 
 /** HEAD, and the tree of the working state: HEAD^{tree} when clean, else a snapshot via a temporary index. */
-export function workingState(dir: string, dirty: boolean): WorkingState {
+export function workingState(dir: string, dirty: boolean, isolatedObjects = false): WorkingState {
   const head = gitOut(dir, ["rev-parse", "--verify", "HEAD"]);
   if (!dirty) return { head, tree: gitOut(dir, ["rev-parse", "--verify", "HEAD^{tree}"]), dirty };
-  return { head, tree: snapshotTree(dir, false), dirty };
+  return { head, tree: snapshotTree(dir, false, isolatedObjects), dirty };
 }
 
 /**
@@ -325,12 +332,55 @@ export function recordVerificationIfEligible(workspace: string, request: RecordR
  * operator receipt key in `home`. A missing key, a missing mac, or a bad mac is not a match.
  */
 export function hasVerification(registry: Registry, branch: string, state: WorkingState, home: string = operatorConfigHome()): boolean {
+  return verificationReason(registry, branch, state, home) === "match";
+}
+
+export type GateReason = "match" | "absent" | "stale_head" | "wrong_tree" | "signature_invalid"
+  | "key_unavailable" | "registry_unreadable" | "not_a_worktree";
+
+function verificationReason(registry: Registry, branch: string, state: WorkingState, home: string): GateReason {
   let key: Buffer | undefined;
   try {
     key = readReceiptKey(home);
   } catch {
     throw new Error("receipt.key is invalid or unavailable; check ~/.config/nexus/receipt.key before merging");
   }
-  if (!key) return false;
-  return (registry.verifications ?? []).some((item) => item.branch === branch && item.head === state.head && item.tree === state.tree && macMatches(key, item));
+  const records = (registry.verifications ?? []).filter(item => item.branch === branch);
+  if (!records.length) return "absent";
+  const heads = records.filter(item => item.head === state.head);
+  if (!heads.length) return "stale_head";
+  const trees = heads.filter(item => item.tree === state.tree);
+  if (!trees.length) return "wrong_tree";
+  if (!key) return "key_unavailable";
+  return trees.some(item => macMatches(key, item)) ? "match" : "signature_invalid";
+}
+
+export interface GateStatus {
+  schema_version: 1;
+  valid: boolean;
+  reason: GateReason;
+  branch: string | null;
+  head: string | null;
+  tree: string | null;
+  checked_at: string;
+}
+
+/** Inspect only the receipt gate. Other merge checks still apply. */
+export function gateStatus(cwd: string, branch?: string, home = operatorConfigHome()): GateStatus {
+  const result = (reason: GateReason, name?: string, state?: WorkingState): GateStatus => ({
+    schema_version: 1, valid: reason === "match", reason, branch: name ?? null,
+    head: state?.head ?? null, tree: state?.tree ?? null, checked_at: new Date().toISOString(),
+  });
+  let repo: ReturnType<typeof openRepo>;
+  try { repo = openRepo(cwd); } catch { return result("not_a_worktree"); }
+  const entry = branch === undefined ? currentEntry(repo) : repo.entries.find(item => item.branch === branch);
+  if (!entry?.branch || entry.isMain || entry.prunable) return result("not_a_worktree");
+  const state = workingState(entry.path, statusOf(entry.path).total > 0, true);
+  const { registry, warning } = readRegistry(repo.commonDir);
+  if (warning) return result("registry_unreadable", entry.branch, state);
+  try {
+    return result(verificationReason(registry, entry.branch, state, home), entry.branch, state);
+  } catch {
+    return result("key_unavailable", entry.branch, state);
+  }
 }

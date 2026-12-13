@@ -10,6 +10,7 @@ import { homeDir, listWorktrees, pathOf, removeWorktrees, switchWorktree, Worktr
 import { copyIgnored } from "./copy.js";
 import { generateMergeMessage, DEFAULT_AI_TIMEOUT_MS, type Completer } from "./ai_message.js";
 import { mergeWorktree, parseAge, pruneWorktrees, resolveMergeContext, writesCommitMessage, type MergeContextInfo, type MergeOptions } from "./merge.js";
+import { gateStatus } from "./verification.js";
 import { GitError } from "./git.js";
 import { WorktreePathError } from "./paths.js";
 
@@ -31,6 +32,7 @@ const SPECS: Record<string, Spec> = {
   list: { booleans: { "--json": "json" }, values: { "--limit": "limit" }, positional: "" },
   remove: { booleans: { "--force": "force", "-f": "force", "--delete-unmerged": "delete-unmerged" }, values: {}, positional: "<branch|path>..." },
   path: { booleans: {}, values: {}, positional: "<branch|path>" },
+  "gate-status": { booleans: { "--json": "json" }, values: {}, positional: "[branch]" },
   merge: { booleans: { "--no-squash": "no-squash", "--no-rebase": "no-rebase", "--no-remove": "no-remove", "--no-verify-receipt": "no-verify-receipt", "--ai-message": "ai-message" }, values: { "--message": "message", "-m": "message", "--reason": "reason" }, positional: "[target]" },
   prune: { booleans: { "--dry-run": "dry-run", "--discard-ignored": "discard-ignored" }, values: { "--min-age": "min-age", "--limit": "limit" }, positional: "" },
 };
@@ -38,7 +40,7 @@ const SPECS: Record<string, Spec> = {
 const ALIASES: Record<string, string> = { copy: "copy-ignored", ls: "list", rm: "remove", sw: "switch" };
 
 /** Subcommands that only read. Used by the slash gates and by `runWorktreeCommand`. */
-const READ_ONLY = new Set(["list", "path"]);
+const READ_ONLY = new Set(["list", "path", "gate-status"]);
 /** Subcommands that mutate unless `--dry-run` is given. */
 const READ_ONLY_WITH_DRY_RUN = new Set(["copy-ignored", "prune"]);
 
@@ -50,7 +52,7 @@ const READ_ONLY_WITH_DRY_RUN = new Set(["copy-ignored", "prune"]);
  */
 const LEGACY = new Set(["", "status", "merge", "discard"]);
 
-export const WORKTREE_USAGE = "worktree [list|path <branch>|switch [-c] <branch> [--base B] [--no-copy]|remove <branch>... [--force] [--delete-unmerged]|copy-ignored [--from B] [--to B] [--force] [--dry-run] [--all-ignored]|merge [target] [--no-squash] [--no-rebase] [--no-remove] [-m message] [--no-verify-receipt --reason why] [--ai-message]|prune [--dry-run] [--min-age 1d] [--limit N] [--discard-ignored]]";
+export const WORKTREE_USAGE = "worktree [list|gate-status [branch] [--json]|path <branch>|switch [-c] <branch> [--base B] [--no-copy]|remove <branch>... [--force] [--delete-unmerged]|copy-ignored [--from B] [--to B] [--force] [--dry-run] [--all-ignored]|merge [target] [--no-squash] [--no-rebase] [--no-remove] [-m message] [--no-verify-receipt --reason why] [--ai-message]|prune [--dry-run] [--min-age 1d] [--limit N] [--discard-ignored]]";
 
 /** The CLI requires exact lowercase names and aliases. Slash gates keep case-insensitive matching. */
 function canonical(sub: string, { exactCase = false } = {}): string | undefined {
@@ -150,6 +152,11 @@ export function runWorktreeCommand(tokens: string[], run: RunContext): CommandRe
       case "path": {
         if (parsed.positionals.length !== 1) throw new WorktreeError("usage: worktree path <branch|path>");
         return pathOf(ctx, parsed.positionals[0]);
+      }
+      case "gate-status": {
+        if (parsed.positionals.length > 1) throw new WorktreeError("usage: worktree gate-status [branch] [--json]");
+        const data = gateStatus(ctx.cwd, parsed.positionals[0], ctx.home);
+        return { success: true, data, output: parsed.flags.has("json") ? JSON.stringify(data) : data.reason };
       }
       case "merge": {
         if (parsed.positionals.length > 1) throw new WorktreeError("usage: worktree merge [target] [--no-squash] [--no-rebase] [--no-remove] [-m message] [--ai-message] [--no-verify-receipt --reason why]");

@@ -1,0 +1,82 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { runWorktreeCommand } from "../src/worktrunk/command.js";
+import { recordVerification, workingState, hasVerification } from "../src/worktrunk/verification.js";
+import { readRegistry } from "../src/worktrunk/registry.js";
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function fixture() {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtreceipt-")));
+  const repo = path.join(root, "proj");
+  const home = path.join(root, "home");
+  fs.mkdirSync(repo);
+  fs.mkdirSync(home);
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "config", "user.email", "t@example.com");
+  git(repo, "config", "user.name", "T");
+  git(repo, "config", "commit.gpgsign", "false");
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "init");
+  const wt = (cwd: string, args: string[]) => runWorktreeCommand(args, { cwd, home, readOnly: false });
+  const made = wt(repo, ["switch", "-c", "feat/r", "--no-copy"]);
+  assert.equal(made.success, true, made.output);
+  const dir = path.join(repo, ".nexus", "worktrees", "feat-r");
+  fs.writeFileSync(path.join(dir, "b.txt"), "b\n");
+  git(dir, "add", "b.txt");
+  git(dir, "commit", "-q", "-m", "add b");
+  return { root, repo, home, dir, wt, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+test("read-only gate-status agrees with merge and leaves home, registry and Git objects alone", t => {
+  const f = fixture();
+  t.after(f.cleanup);
+  const common = path.join(f.repo, ".git");
+  const file = path.join(common, "nexus", "worktrees.json");
+  const key = path.join(f.home, ".config", "nexus", "receipt.key");
+  const snapshot = () => [f.home, common].flatMap(dir => fs.readdirSync(dir, { recursive: true, encoding: "utf8" })
+    .sort().map(name => [name, fs.statSync(path.join(dir, name)).mtimeMs]));
+  function check(reason: string, dirty = false) {
+    const before = snapshot();
+    for (const [cwd, args] of [[f.dir, []], [f.repo, ["feat/r"]]] as const) {
+      const result = runWorktreeCommand(["gate-status", ...args, "--json"], { cwd, home: f.home, readOnly: true });
+      assert.ok(result.success, result.output);
+      const status = JSON.parse(result.output);
+      assert.equal(status.schema_version, 1);
+      assert.equal(status.reason, reason);
+      assert.equal(status.valid, reason === "match");
+      assert.equal(status.branch, "feat/r");
+      assert.ok(Number.isFinite(Date.parse(status.checked_at)));
+    }
+    assert.deepEqual(snapshot(), before);
+    const state = workingState(f.dir, dirty);
+    assert.equal(hasVerification(readRegistry(common).registry, "feat/r", state, f.home), reason === "match");
+  }
+  check("absent");
+  assert.ok(recordVerification(f.dir, "npm test", undefined, f.home));
+  check("match");
+  fs.writeFileSync(path.join(f.dir, "new.txt"), "uncommitted");
+  check("wrong_tree", true);
+  fs.unlinkSync(path.join(f.dir, "new.txt"));
+  const saved = fs.readFileSync(file);
+  const json = JSON.parse(saved.toString());
+  json.verifications[0].mac = "0".repeat(64);
+  fs.writeFileSync(file, JSON.stringify(json));
+  check("signature_invalid");
+  fs.writeFileSync(file, "{");
+  check("registry_unreadable");
+  fs.writeFileSync(file, saved);
+  fs.renameSync(key, key + ".saved");
+  check("key_unavailable");
+  fs.renameSync(key + ".saved", key);
+  git(f.dir, "commit", "-q", "--allow-empty", "-m", "advance");
+  check("stale_head");
+  assert.equal(JSON.parse(f.wt(f.repo, ["gate-status", "--json"]).output).reason, "not_a_worktree");
+});
