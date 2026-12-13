@@ -19,6 +19,8 @@ function fixture() {
   fs.mkdirSync(repo);
   fs.mkdirSync(home);
   git(repo, "init", "-q", "-b", "main");
+  // Git maintenance after fixture commits races the filesystem snapshots on newer Git.
+  git(repo, "config", "maintenance.auto", "false");
   git(repo, "config", "user.email", "t@example.com");
   git(repo, "config", "user.name", "T");
   git(repo, "config", "commit.gpgsign", "false");
