@@ -1,12 +1,12 @@
 # Integrator decision point and gate status (SDK-8): v1.4.1 spec
 
-**Status:** proposed for v1.4.1; owner review on the PR that adds it.<br>
+**Status** — v1.4.1 implementation specification. Owner decisions recorded 2026-12-13.<br>
 **Owner:** platform track (security-boundary lane: approvals, authority, hooks, wire protocols)<br>
 **Related:** [`../v1.4.0/SDK.md`](../v1.4.0/SDK.md) §8, §9 (F-16 to F-18), §12 (Q9), §16 (row 10); [`../HOOKS.md`](../HOOKS.md); [`WORKTREE_HARDENING_SPEC.md`](WORKTREE_HARDENING_SPEC.md); [`PLAN.md`](PLAN.md)
 
 **Evidence base.** Every line reference below was checked on `release/v1.4.1` at `5986c1e2` (2026-12-13). The code under `cli/src` and `core/src` there is identical to the `v1.4.0` tag (`83c62d7a`). Statements marked *probe* were observed by running the source build in a throwaway `HOME`. Everything else comes from reading the code.
 
-**How to read this.** `[DEC]` marks an owner decision, with its date. `[PROPOSED]` marks a reviewer proposal that is not yet decided. `WH-Qn` and `GI-Qn` are open questions, collected in §9.
+**How to read this.** `[DEC]` marks an owner decision. Section 9 records GI-Q1 through GI-Q6. Other proposals describe the implementation to verify.
 
 ## 1. Purpose and scope
 
@@ -161,7 +161,7 @@ The integrator must answer within the decision deadline. A `schema_version` it d
 
 ### 4.6 Deadline (N6)
 
-`decision_deadline_ms` defaults to 30000 and may be set from 1000 to 600000 [PROPOSED] (GI-Q3). That is long enough for a person to answer in the integrator's own approval UI, without the 60-second limit hooks have. The deadline covers one decision. It is separate from the hooks' 120-second budget per call. While the integrator decides, the session shows `waiting for <name>`, so the wait is visible and Ctrl-C cancels the call.
+`decision_deadline_ms` defaults to 30000 and may be set from 1000 to 600000 [DEC 2026-12-13] (GI-Q3). That is long enough for a person to answer in the integrator's own approval UI, without the 60-second limit hooks have. The deadline covers one decision. It is separate from the hooks' 120-second budget per call. While the integrator decides, the session shows `waiting for <name>`, so the wait is visible and Ctrl-C cancels the call.
 
 ### 4.7 Gate status (N7, F-16)
 
@@ -210,13 +210,13 @@ The integrator must answer within the decision deadline. A `schema_version` it d
 
 - **N11.** serve-mcp consults the integrator through the shared Stage 2 factory, with `session_kind: "serve_mcp"`. Because serve-mcp has no operator, `escalate` is a deny there.
 
-  SDK migration row 10 also lands in v1.4.1. `nexus_verify` gets its verdict and its gate information through the same `VerifyService` contract and the same gate-status code that `gate.status` uses, rather than through its own in-process path. `sdk_bypass_inventory.json` component 10 changes from `bypass` to `contract`, and the SDK-11 bypass check keeps it there. GI-Q5: confirm that "migration" means this, and not running serve-mcp as a sidecar client.
+  SDK migration row 10 also lands in v1.4.1. `nexus_verify` gets its verdict and its gate information through the same `VerifyService` contract and the same gate-status code that `gate.status` uses, rather than through its own in-process path. `sdk_bypass_inventory.json` component 10 changes from `bypass` to `contract`, and the SDK-11 bypass check keeps it there.
 - **N12, event streaming.** When `events` is true, Nexus streams the following observe-only events over the same process:
   - `tool.detail` and `turn.result`;
   - every spine receipt (status, denial reason, output capped at 4 KiB and redacted as for post-tool hooks);
   - calls refused before or during Stage 2 (schema failures, hook denials).
 
-  Streaming never blocks or delays a call. Events go through a bounded queue (1024 events [PROPOSED]); when the queue is full, the oldest are dropped. The turn receipt counts dropped events in `integrator_events_dropped`, so a gap is visible rather than silent. Decision requests never wait behind queued events: they are written first.
+  Streaming never blocks or delays a call. Events go through a bounded queue (1024 events [DEC 2026-12-13]); when the queue is full, the oldest are dropped. The turn receipt counts dropped events in `integrator_events_dropped`, so a gap is visible rather than silent. Decision requests never wait behind queued events: they are written first.
 
 ## 5. Threat statement (security-boundary lane)
 
@@ -252,11 +252,11 @@ The integrator must answer within the decision deadline. A `schema_version` it d
 
 HOL Guard's planned `nexus-code` harness adapter is the first consumer. Guard detects SDK-8 by running `nexus integrators list --json`. It installs one Guard path per installation: this registration on v1.4.1 and later, and operator hooks on 1.3.1 to 1.4.0. Guard-side acceptance of an adapter of this kind is decided on the Guard PR. Nothing in Nexus depends on that outcome.
 
-## 9. Open questions (owner)
+## 9. Owner decisions [DEC 2026-12-13]
 
-- **GI-Q1** File name `integrators.json`, under `~/.config/nexus/`.
-- **GI-Q2** Redact secrets in `tool_input` (proposed), or pass full arguments as `pre-tool` hooks receive today. Redaction can hide a token that a rule would match on. Full arguments expose secrets to the integrator.
-- **GI-Q3** The deadline default (30 s) and upper bound (600 s).
-- **GI-Q4** The restart limit (3 per 60 s) and the event queue size (1024).
-- **GI-Q5** What serve-mcp migration row 10 means concretely (§4.9).
-- **GI-Q6** Keep `required: false` at all, or make every registration required. Optional mode exists only to honour F-17's original wording.
+- **GI-Q1** Use `~/.config/nexus/integrators.json`.
+- **GI-Q2** Redact secrets in `tool_input` per §4.5. Rules cannot rely on matching raw secrets.
+- **GI-Q3** Default to 30 seconds with a maximum of 600 seconds.
+- **GI-Q4** Limit restarts to three per 60 seconds and queue up to 1024 events.
+- **GI-Q5** Migrate row 10 through the in-process VerifyService contract and shared gate status per §4.9. No sidecar client is required.
+- **GI-Q6** Keep optional registrations. Explicit denials still apply in optional mode per §4.2.
