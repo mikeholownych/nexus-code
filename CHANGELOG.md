@@ -8,6 +8,11 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ## [Unreleased]
 
+### Changed
+
+- Use lowercase subcommands with `nexus worktree`. Slash commands remain case-insensitive.
+- Waiving a missing merge receipt from the CLI requires an interactive terminal and typing `waive`. For automation, run the verifier through a Nexus session in the worktree. Merging outside Nexus with Git leaves no Nexus waiver record.
+
 ## [v1.4.0] - 2026-12-13
 
 Stable v1.4.0 is available through [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0).

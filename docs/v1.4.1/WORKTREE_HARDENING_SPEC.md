@@ -1,6 +1,6 @@
 # Worktree merge hardening: v1.4.1 spec
 
-**Status:** proposed for v1.4.1; owner review on the PR that adds it.<br>
+**Status** — v1.4.1 implementation specification. Owner decisions recorded 2026-12-13.<br>
 **Owner:** worktree and verification track (security-boundary lane: `cli/src/worktrunk/**`)<br>
 **Related:** [`PLAN.md`](PLAN.md), [`GUARD_INTEGRATION_SPEC.md`](GUARD_INTEGRATION_SPEC.md), [`../WORKTREES.md`](../WORKTREES.md), [`../v1.4.0/SDK.md`](../v1.4.0/SDK.md)
 
@@ -40,7 +40,7 @@ When a matching verification record exists, `--no-verify-receipt` is ignored, ex
 - A process that runs outside the sandbox with the user's rights can fake a terminal, for example with `script`. This is the same limit that `docs/HOOKS.md` records for `nexus hooks approve`. P1 stops a tool call that simply runs the command, not a hostile process with the operator's rights.
 - A harness whose shell tool runs in a pseudo-terminal (PTY) passes the TTY check. The typed `waive` still has to come from that harness's input. HOL Guard's `command.nexus-code` extension keeps reviewing the waiver for that case, as defense in depth.
 
-**Compatibility.** This is a breaking change for scripts that use the waiver without a terminal. Record it under "Changed" in `CHANGELOG.md`, with the migration: record a verification instead (run the verifier through a Nexus session in the worktree), or merge with plain git outside Nexus, which leaves no Nexus waiver record. No flag or environment variable re-enables the non-interactive waiver, because any such switch is one an agent can set. *Open question for the owner (WH-Q1):* is there a supported unattended use of the waiver, such as CI, that needs another route? If so, it has to be an operator-held credential, not a flag.
+**Compatibility.** This is a breaking change for scripts that use the waiver without a terminal. Record it under "Changed" in `CHANGELOG.md`, with the migration: record a verification instead (run the verifier through a Nexus session in the worktree), or merge with plain git outside Nexus, which leaves no Nexus waiver record. No flag or environment variable re-enables the non-interactive waiver, because any such switch is one an agent can set. [DEC 2026-12-13] WH-Q1 excludes unattended waivers, including CI.
 
 **Tests** (`cli/test/worktree_merge_waiver_tty.test.ts`, throwaway `HOME`, invented branch names):
 
