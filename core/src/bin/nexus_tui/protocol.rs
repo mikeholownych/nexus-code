@@ -251,7 +251,10 @@ pub enum Event {
     #[serde(rename = "session.resumed")]
     SessionResumed { id: String, session: String },
     #[serde(rename = "gate.status.result")]
-    GateStatusResult { id: String, status: serde_json::Value },
+    GateStatusResult {
+        id: String,
+        status: serde_json::Value,
+    },
     #[serde(rename = "receipt.verify.result")]
     ReceiptVerifyResult { id: String, verdict: ChainVerdict },
     #[serde(rename = "session.state")]
