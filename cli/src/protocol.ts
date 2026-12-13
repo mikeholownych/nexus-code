@@ -9,6 +9,7 @@ import type { ApprovalReview } from "./approval_review.js";
 import type { SlashSpec } from "./slash/catalog.js";
 import type { EvidenceStatus, ReceiptSection } from "./evidence.js";
 import type { Catalog } from "./model_catalog.js";
+import type { GateStatus } from "./worktrunk/verification.js";
 import type { ChainVerdict } from "./core/hash_chain.js";
 
 export const PROTOCOL_VERSION = 1;
@@ -37,6 +38,7 @@ export const SIDECAR_CAPABILITIES = [
   "answer",
   /** `checkpoint.choice`: the answer to a `checkpoint.choice.request` event. */
   "checkpoint.choice",
+  "gate.status",
   /** `model.select`: switch model between turns; answered with `model.result`. */
   "model.select",
   /** `models.list`: providers and models; answered with `models.catalog`. */
@@ -136,6 +138,7 @@ export type SidecarEvent =
    */
   | { type: "initialized"; id: string; protocol: number; capabilities: string[]; experimental: string[] }
   | { type: "session.resumed"; id: string; session: string }
+  | { type: "gate.status.result"; id: string; status: GateStatus }
   | { type: "receipt.verify.result"; id: string; verdict: ChainVerdict }
   | {
       type: "session.state";
@@ -290,6 +293,7 @@ export type SidecarCommand =
    */
   | { type: "initialize"; id: string; client: { name: string; version: string }; protocol_min?: number; protocol_max?: number; experimental?: boolean }
   | { type: "session.resume"; id: string; session: string }
+  | { type: "gate.status"; id: string; cwd: string; branch?: string }
   | { type: "receipt.verify"; id: string }
   | { type: "prompt.submit"; id: string; text: string }
   /** Operator guidance for the work in progress (see SteerStatus). */
@@ -392,6 +396,16 @@ export function parseCommand(line: string): SidecarCommand {
         throw new ProtocolError("session.resume requires a safe session id", requestId);
       }
       return { type: "session.resume", id: requestId, session };
+    }
+    case "gate.status": {
+      const requestId = requireId("gate.status");
+      const { cwd, branch } = msg;
+      if (Object.keys(msg).some(key => !["v", "type", "id", "cwd", "branch"].includes(key))
+          || typeof cwd !== "string" || !cwd.trim() || cwd.includes("\0")
+          || (branch !== undefined && (typeof branch !== "string" || !branch.trim() || branch.includes("\0")))) {
+        throw new ProtocolError("gate.status requires a workspace and optional branch", requestId);
+      }
+      return { type: "gate.status", id: requestId, cwd, ...(branch === undefined ? {} : { branch }) };
     }
     case "receipt.verify": {
       const requestId = requireId("receipt.verify");

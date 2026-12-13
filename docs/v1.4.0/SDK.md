@@ -734,6 +734,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `initialize` | command | exposed | SidecarClient sends this command. |
 | `prompt.submit` | command | exposed | SidecarClient sends this command. |
 | `receipt` | command | exposed | SidecarClient sends this command. |
+| `gate.status` | command | exposed | SidecarClient sends this read-only request through gateStatus. |
 | `receipt.verify` | command | exposed | SidecarClient sends this experimental command through protocol dispatch; NexusClient.verifyReceiptChain requires experimental: true at connect(). |
 | `shutdown` | command | exposed | SidecarClient sends this command. |
 | `session.resume` | command | exposed | SidecarClient sends this experimental command through protocol dispatch; NexusClient.resumeSession requires experimental: true at connect(). |
@@ -763,6 +764,7 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `provider.auth` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `provider.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `receipt` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `gate.status.result` | event | observable | SidecarClient emits the gate status on `event`. |
 | `receipt.verify.result` | event | observable | SidecarClient emits every parsed schema event on `event`, including this protocol-only verification result. |
 | `session.resumed` | event | observable | SidecarClient emits every parsed schema event on `event`, including this acknowledgement. |
 | `session.state` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |

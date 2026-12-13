@@ -190,3 +190,14 @@ can never change it:
   (`git init --separate-git-dir`) is refused by `nexus worktree`: Git records no path from that directory back to the main
   checkout, so the anchor cannot be found from a linked worktree. `nexus run --worktree` there stores its task worktrees
   under the checkout it runs in.
+
+## Inspect a verification record
+
+Run `nexus worktree gate-status --json` inside a linked worktree, or
+`nexus worktree gate-status feature/example --json` from the main checkout.
+The command is available in read-only mode. It checks the branch, current
+commit, working tree and signature without creating a receipt key. A successful
+query can report `valid: false`. Check the JSON result before relying on it.
+
+A match establishes that the receipt gate passes at the time of the check.
+Other merge checks still apply, and merge checks the state again.

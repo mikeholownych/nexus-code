@@ -16,6 +16,7 @@ import { evaluateCapabilityAvailability, isCapabilityPermittedInReadOnly, type C
 import { AuthorityAdmissionEngine, isSafeReadOnlyCommand, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./core/authority.js";
 import { ApprovalPolicy, type ApprovalMode, type PolicyContext } from "./core/approval_policy.js";
 import { ExecutionSpine, extractTargetResources, type ExecutionReceipt } from "./core/spine.js";
+import { createContextAdmission, IntegratorClient } from "./core/context_admission.js";
 import { HookRegistry } from "./core/hooks.js";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { inspectOutbound, sendsExternally } from "./core/egress_inspector.js";
@@ -1078,6 +1079,7 @@ export class McpServer {
   private readonly commandHooks: HookRegistry;
   private readonly commandRules: CommandRuleSet;
   private readonly knowledge: KnowledgeGraph;
+  private readonly integrator: IntegratorClient;
   private readonly spine: ExecutionSpine;
   /** Pinned here, before any request: a commit the caller makes later is part of the change, not the base it is judged by. */
   private verifyBase: PinnedBase | { error: string };
@@ -1127,13 +1129,18 @@ export class McpServer {
     }
     // F-03 / Decision #3: route ALL serve-mcp tool invocations through ExecutionSpine with
     // full authority, resource confinement, CS-8 egress quarantine, hooks, and audit parity.
+    this.integrator = new IntegratorClient({
+      kind: "serve_mcp",
+      mode: () => this.approvalMode,
+      notify: text => console.error(text),
+    });
     this.spine = new ExecutionSpine({
       tools: this.toolRegistry,
       registry: this.toolRegistry.capabilities(),
       hooks: {
         authorityAdmission: this.authorityEngine.createAdmissionHook(),
         resourceConfinement: this.authorityEngine.createConfinementHook(),
-        contextAdmission: this.commandHooks.preToolAdmission,
+        contextAdmission: createContextAdmission({ hooks: this.commandHooks, integrator: this.integrator }),
         egressQuarantine: async (request, context) => {
           const boundary = InformationFlowBoundary.getGlobalInstance();
           const toolName = request.toolName;
@@ -1746,6 +1753,7 @@ export class McpServer {
   }
 
   public shutdown(): void {
+    this.integrator.close();
     this.running = false;
     this.verifyService.abort();
     this.bridge.shutdown();
