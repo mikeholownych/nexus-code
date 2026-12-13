@@ -2,12 +2,12 @@
 
 ## Release and support status
 
-Consult [published releases](https://github.com/mikeholownych/nexus-code/releases) for available versions. The table below describes support as of **2026-12-09**; a planned release line is not supported before it is published.
+Consult [published releases](https://github.com/mikeholownych/nexus-code/releases) for available versions. The table below describes support as of **2026-12-13**; a planned release line is not supported before it is published.
 
 | Version | Status | Security fixes |
 |---|---|---|
-| v1.3.2 | Current stable release; supported | Fixes target this release line. Upgrade to the latest patch release when one is published. |
-| v1.4.0 | In development; not yet released | Not supported until a stable release is published and this table is updated. |
+| v1.4.0 | Current stable release, supported | Upgrade to the latest patch release when available. |
+| v1.3.2 | Previous stable release, supported | Upgrade to v1.4.0 using the GitHub release installer. |
 | Earlier versions and prereleases | Not listed as supported | Upgrade to the current stable release. Backports are not promised. |
 
 No fixed support period is promised in advance. When a later stable release replaces the current one, this table will be updated to show whether the older line remains supported.
@@ -16,7 +16,7 @@ No fixed support period is promised in advance. When a later stable release repl
 
 We take the security of Nexus Code seriously. If you discover a vulnerability, please report it privately:
 
-- **Reporting Channel:** [GitHub Private Vulnerability Reporting](https://github.com/mikeholownych/nexus-code/security/advisories/new) is enabled for this repository (checked 2026-12-09). If the private reporting form is unavailable, do not post details publicly; open a content-free issue asking the maintainer to restore a private channel, then wait for that channel before sharing a reproduction.
+- **Reporting Channel:** [GitHub Private Vulnerability Reporting](https://github.com/mikeholownych/nexus-code/security/advisories/new) is enabled for this repository (checked 2026-12-13). If the private reporting form is unavailable, do not post details publicly; open a content-free issue asking the maintainer to restore a private channel, then wait for that channel before sharing a reproduction.
 - **Public Disclosure:** Please do **not** disclose vulnerability details through public GitHub issues, discussions, or pull requests. Coordinate disclosure with the maintainer and allow a fix and advisory to be prepared before publishing details.
 
 ### What to Include in a Report
