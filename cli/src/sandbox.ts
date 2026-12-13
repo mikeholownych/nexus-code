@@ -153,6 +153,10 @@ export interface SandboxedCommandResult {
   cleanupPath?: string;
   /** Open filter descriptor to map to the descriptor named by Bubblewrap's --seccomp argument. */
   seccompFd?: number;
+  /** Closes only the seccomp descriptor once a child has inherited it; `cleanup` also removes `networkProxyDirectory`. */
+  releaseSeccompFd?: () => void;
+  /** Host directory holding the Bubblewrap proxy socket; a launcher that outlives its caller must remove it after the command exits. */
+  networkProxyDirectory?: string;
   /** Operator proxy settings needed only by the host-side bridge; never inherited by sandboxed commands. */
   hostProxyEnvironment?: Record<string, string>;
 }
@@ -1547,6 +1551,8 @@ export function wrapSandboxedCommand(
       sandboxed: true,
       engine: "bwrap",
       seccompFd: seccomp.fd,
+      releaseSeccompFd: () => seccomp.close(),
+      ...(networkProxyDirectory ? { networkProxyDirectory } : {}),
       cleanup,
       ...(Object.keys(hostProxyEnvironment).length ? { hostProxyEnvironment } : {}),
     };
