@@ -341,3 +341,35 @@ test("the npm package exposes the documented nexus command and preserves the har
   assert.equal(manifest.bin.nexus, "./bin/nexus.js");
   assert.equal(manifest.bin.harness, "./bin/nexus.js");
 });
+
+test("the publish guard still sees a publish step after an indented comment, behind a quoted or anchored job key, and outside workflows", () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-publish-guard-scope-"));
+  const workflow = path.join(fixture, ".github", "workflows", "publish.yml");
+  try {
+    fs.mkdirSync(path.dirname(workflow), { recursive: true });
+    const cases: Array<[string, string]> = [
+      ["a comment at column 0 inside the job", "jobs:\n  publish:\n    steps:\n      - run: npm ci\n# note\n      - run: npm publish --ignore-scripts\n"],
+      ["a comment at column 2 inside the job", "jobs:\n  publish:\n    steps:\n      - run: npm ci\n  # note\n      - run: npm publish --ignore-scripts\n"],
+      ["a double-quoted job key", "jobs:\n  \"publish\":\n    steps:\n      - run: npm publish --ignore-scripts\n"],
+      ["a single-quoted job key", "jobs:\n  'publish':\n    steps:\n      - run: npm publish --ignore-scripts\n"],
+      ["an anchored job key", "jobs:\n  publish: &release\n    steps:\n      - run: npm publish --ignore-scripts\n"],
+    ];
+    for (const [label, text] of cases) {
+      fs.writeFileSync(workflow, text);
+      assert.match(checkPublishGuard(fixture).join("\n"), /--ignore-scripts/, label);
+    }
+    fs.writeFileSync(workflow, "jobs:\n  build:\n    steps:\n      - run: npm ci\n  # note\n  other:\n    steps:\n      - run: echo ok\n");
+    assert.deepEqual(checkPublishGuard(fixture), [], "a comment between jobs is not a publish");
+    fs.rmSync(workflow);
+
+    fs.writeFileSync(path.join(fixture, "package.json"), JSON.stringify({ scripts: { release: "npm publish --ignore-scripts" } }));
+    assert.match(checkPublishGuard(fixture).join("\n"), /package\.json.*--ignore-scripts/, "root package.json scripts are scanned");
+    fs.rmSync(path.join(fixture, "package.json"));
+    fs.writeFileSync(path.join(fixture, "Makefile"), "publish:\n\tnpm publish --ignore-scripts\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /Makefile.*--ignore-scripts/, "the Makefile is scanned");
+    fs.rmSync(path.join(fixture, "Makefile"));
+    fs.mkdirSync(path.join(fixture, ".github", "actions", "pub"), { recursive: true });
+    fs.writeFileSync(path.join(fixture, ".github", "actions", "pub", "action.yml"), "runs:\n  using: composite\n  steps:\n    - run: npm publish --ignore-scripts\n      shell: bash\n");
+    assert.match(checkPublishGuard(fixture).join("\n"), /actions.*--ignore-scripts/, "composite actions are scanned");
+  } finally { fs.rmSync(fixture, { recursive: true, force: true }); }
+});
