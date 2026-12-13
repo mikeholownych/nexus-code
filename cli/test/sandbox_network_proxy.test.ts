@@ -459,3 +459,36 @@ test("proxy chains allowlisted CONNECT tunnels through the configured corporate 
   assert.match(corporateRequest, /Proxy-Authorization: Basic dXNlcjpzZWNyZXQ=/i);
   client.destroy();
 });
+
+test("an https upstream proxy that never completes the TLS handshake is abandoned within the timeout", async (t) => {
+  const held = new Set<net.Socket>();
+  const silent = net.createServer((socket) => { held.add(socket); socket.resume(); /* accept and say nothing, but read so a FIN is noticed */ });
+  silent.listen(0, "127.0.0.1");
+  await once(silent, "listening");
+  const silentPort = (silent.address() as net.AddressInfo).port;
+  const proxy = startSandboxEgressProxy({
+    allowHost: (host) => host === "allowed.example",
+    resolve: async () => ["93.184.216.34"],
+    upstreamProxy: `https://127.0.0.1:${silentPort}`,
+    timeoutMs: 300,
+  });
+  t.after(async () => {
+    await proxy.close();
+    await new Promise<void>((resolve) => { silent.close(() => resolve()); for (const socket of held) socket.destroy(); });
+  });
+  await proxy.listen();
+  const client = net.createConnection(proxy.address()!.port, proxy.address()!.host);
+  await once(client, "connect");
+  client.write("CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n");
+  await once(client, "data");
+  client.write(clientHello("allowed.example"));
+  const started = Date.now();
+  const closed = once(client, "close");
+  const outcome = await Promise.race([closed.then(() => "closed"), new Promise((resolve) => setTimeout(() => resolve("hung"), 3000))]);
+  assert.equal(outcome, "closed", "the half-open upstream handshake must not hold the client open");
+  assert.ok(Date.now() - started < 2500);
+  const [upstream] = [...held];
+  const upstreamClosed = upstream.destroyed ? "closed" : await Promise.race([once(upstream, "close").then(() => "closed"), new Promise((resolve) => setTimeout(() => resolve("leaked"), 1500))]);
+  assert.equal(upstreamClosed, "closed", "the half-open upstream socket must be destroyed, not left to leak");
+  client.destroy();
+});
