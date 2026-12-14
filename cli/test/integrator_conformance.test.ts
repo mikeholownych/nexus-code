@@ -4,6 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
+import { makeRepo } from "./helpers/fixtures.js";
+import { validate } from "./helpers/json_schema.js";
+import type { SessionKind } from "../src/core/integrator_transport.js";
 import { ExecutionSpine } from "../src/core/spine.js";
 import { HookRegistry } from "../src/core/hooks.js";
 import { createContextAdmission, IntegratorClient } from "../src/core/context_admission.js";
@@ -22,14 +26,14 @@ after(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function setup(t: import("node:test").TestContext, mode: string, required: boolean, name = "peer") {
+function setup(t: import("node:test").TestContext, mode: string, required: boolean, name = "peer", kind: SessionKind = "agent") {
   const log = path.join(root, mode + required + name);
   const command = ["python3", "-I", fixture, mode, log, name];
   fs.writeFileSync(path.join(dir, "integrators.json"), JSON.stringify({ version: 1,
     integrators: [{ command, name, required, decision_deadline_ms: 1000 }] }), { mode: 0o600 });
   const hooks = new HookRegistry({ workspace: () => workspace, readOnly: () => false, permissionMode: () => "review", sessionId: () => "stable" });
   const notices: string[] = [];
-  const integrator = new IntegratorClient({ kind: "agent", sessionId: "stable", mode: () => "review", notify: text => notices.push(text) });
+  const integrator = new IntegratorClient({ kind, sessionId: "stable", workspace: () => workspace, mode: () => "review", notify: text => notices.push(text) });
   t.after(() => integrator.close());
   const spine = new ExecutionSpine({ hooks: { contextAdmission: createContextAdmission({ hooks, integrator }), evidenceEmission: hooks.postToolEmission } });
   let calls = 0;
@@ -137,3 +141,28 @@ test("rewrite keeps both hook records and a hook denial skips the second decisio
   assert.deepEqual(peer.requests().map(row => row.type), ["hello", "decide"]);
   assert.equal(receipt.hooks?.length, 2);
 });
+
+for (const kind of ["agent", "subagent", "operation_unit", "sidecar", "acp", "serve_mcp", "bang_command"] as const) {
+  test("published handshake and decision match " + kind, async t => {
+    const inferred = kind === "operation_unit" || kind === "bang_command" || kind === "subagent";
+    const peer = setup(t, "deny", true, kind, inferred ? "agent" : kind);
+    let cwd = workspace;
+    if (kind === "operation_unit") {
+      const repo = makeRepo();
+      t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+      cwd = path.join(repo, ".nexus/worktrees/op-demo/units/first");
+      execFileSync("git", ["worktree", "add", "-q", "-b", "nexus/op-demo/first", cwd], { cwd: repo });
+    }
+    const actor = kind === "bang_command" ? "operator" : kind === "subagent" ? "subagent" : "agent";
+    const receipt = await peer.spine.execute({ actor, toolName: "read_file", args: { path: "a" } }, { workspaceRoot: cwd });
+    assert.equal(receipt.denialReason, "INTEGRATOR_DENIED");
+    assert.equal(peer.calls(), 0);
+    const schema = JSON.parse(fs.readFileSync("../docs/protocol/integrator-v1.schema.json", "utf8"));
+    const messages = peer.requests();
+    assert.deepEqual(messages.map(m => m.type), ["hello", "decide"]);
+    for (const message of messages) {
+      assert.equal(message.session_kind, kind);
+      assert.deepEqual(validate(message, schema), []);
+    }
+  });
+}

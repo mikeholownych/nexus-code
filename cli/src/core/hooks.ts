@@ -165,8 +165,8 @@ export class HookLifecycleDeniedError extends Error {
   }
 }
 
-export function operatorHooksPath(): string {
-  return path.join(os.homedir(), ".config", "nexus", "hooks.json");
+export function operatorHooksPath(home = os.homedir()): string {
+  return path.join(home, ".config", "nexus", "hooks.json");
 }
 
 export const PROJECT_HOOKS_FILE = path.join(".nexus", "hooks.json");
@@ -298,8 +298,8 @@ export type IntegratorLoad =
   | { state: "registered"; registration: IntegratorRegistration; program: string; stamp: string };
 
 /** Resolve afresh at admission so a replacement or permission change applies to the next call. */
-export function loadIntegrator(workspace: string): IntegratorLoad {
-  const hooks = operatorHooksPath();
+export function loadIntegrator(workspace: string, home = os.homedir()): IntegratorLoad {
+  const hooks = operatorHooksPath(home);
   const file = path.join(path.dirname(hooks), "integrators.json");
   try {
     const read = readHardenedFile(file, { maxBytes: HOOKS_FILE_LIMIT, forbiddenMode: 0o022 });

@@ -375,3 +375,9 @@ The program may answer a decision with `annotation` lines that name its own
 receipt by `id` and `sha256`. Nexus stores them on the call's receipt as
 untrusted data labelled with the program's name. No gate reads them, and a
 malformed one is dropped.
+
+Run `nexus doctor` to check the registration, program resolution and v1
+handshake. This starts the configured program and sends only `hello`.
+A warning names both files if a pre-tool entry in `hooks.json` runs the
+same program as `integrators.json`. Use `nexus integrators list --json`
+for inspection without starting the program.

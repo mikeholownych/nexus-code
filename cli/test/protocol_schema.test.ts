@@ -108,7 +108,8 @@ test("the validator rejects messages the schema does not allow", () => {
   rejected({ type: "shutdown" }, "command", /missing required v/);
   // A command of the same name does not pass as the event (tool.detail and receipt exist in both directions).
   rejected({ v: 1, type: "tool.detail", id: "d1", evidence: "e1" }, "event", /missing required/);
-  assert.throws(() => validate(1, { minimum: 0 }), /unsupported schema keyword/);
+  assert.ok(validate(-1, { minimum: 0 }).length);
+  assert.throws(() => validate(1, { multipleOf: 2 }), /unsupported schema keyword/);
 });
 
 test("parseCommand handles exactly the command variants the schema publishes", () => {

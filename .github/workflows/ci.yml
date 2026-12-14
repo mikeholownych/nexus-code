@@ -108,6 +108,8 @@ jobs:
           fi
           echo "changed-file base: $base"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
+      - name: Check integrator schemas, ledgers and wire fixtures
+        run: node cli/scripts/gen_integrator_schema.mjs --check
       - name: SDK-first protocol schema and ledger parity
         run: node cli/scripts/check_sdk_first.mjs --base "${NEXUS_CHANGED_BASE:-HEAD^}"
       - name: Reject new explicit TypeScript any
