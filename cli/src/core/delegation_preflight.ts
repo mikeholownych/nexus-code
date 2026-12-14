@@ -34,7 +34,7 @@ export function eligibleDiff(candidate: ReturnType<typeof candidateDiff>, limit:
 }
 
 export function prepareInputs(
-  args: any,
+  args: unknown,
   workspace: string,
   policyWorkspace: string,
   allowWorkspace: boolean,
@@ -64,10 +64,11 @@ export function prepareInputs(
   }
   if (profile === "invalid profile")
     return reject("Invalid delegation profile. Choose " + delegateProfiles.join(", "), ["profile"]);
-  if (typeof args.prompt !== "string" || args.prompt.length > 8000)
+  const request = args as { prompt?: unknown; inputs?: unknown };
+  if (typeof request.prompt !== "string" || request.prompt.length > 8000)
     return reject("Expected a prompt of at most 8000 characters", ["prompt"]);
-  const prompt = args.prompt.trim() || "Investigate the task";
-  const supplied = args.inputs === undefined ? {} : args.inputs;
+  const prompt = request.prompt.trim() || "Investigate the task";
+  const supplied = request.inputs === undefined ? {} : request.inputs;
   const problem = specialistInputsProblem(supplied);
   if (problem) return reject("Invalid delegation inputs: " + problem, ["inputs"]);
   const inputs: Record<string, string> = { ...supplied };

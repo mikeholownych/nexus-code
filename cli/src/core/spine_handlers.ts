@@ -33,7 +33,7 @@ import type { QualityReviewerRole } from "./operation.js";
 import { acquireTransientDelegationSlot, createDelegationOutcome, delegationRuntimeLimits, resolveDelegationContract } from "./delegation_contract.js";
 import { prepareInputs, activeDelegate } from "./delegation_preflight.js";
 import { evaluateCapabilityAvailability } from "./capability_availability.js";
-import { READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./authority.js";
+import { READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST, type AuthorityGrant } from "./authority.js";
 import {
   buildEnvironmentProfile,
   computeValidationFingerprint,
@@ -1199,10 +1199,27 @@ export function setupSpineHandlersImpl(this: any): void {
 }
 
 /** Side-effect-free admission check. Repeated after the normal tool pipeline and any argument rewrites. */
-export function prepareTransient(this: any, args: any, context: any, count = 1, cache?: Parameters<typeof prepareInputs>[4]) {
+/** The parts of the agent that the delegation admission check reads. It changes none of them. */
+interface TransientHost {
+  depth: number;
+  delegatedChildrenStarted: number;
+  helperWindowOpen(): boolean;
+  activeWorktree?: { worktreePath: string };
+  config: HarnessConfig;
+  authorityEngine: { getGrants(): AuthorityGrant[] };
+  capabilityRegistry: { getByToolName(name: string): { id: string } | undefined };
+  getEffectiveTools(): { function: { name: string } }[];
+  currentTaskId?: string;
+  isReadOnly(): boolean;
+  bridgeSandboxSetting(): string | undefined;
+}
+
+const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+export function prepareTransient(this: TransientHost, args: unknown, context: { metadata?: { actor?: unknown } }, count = 1, cache?: Parameters<typeof prepareInputs>[4]) {
   let limits;
   try { limits = delegationRuntimeLimits(); }
-  catch (error: any) { return { success: false, output: "", error: `Delegation configuration is invalid: ${error.message}` }; }
+  catch (error) { return { success: false, output: "", error: `Delegation configuration is invalid: ${reason(error)}` }; }
   if (this.depth >= limits.maxDepth || context.metadata?.actor === "subagent") {
     return {
       success: false,
@@ -1232,12 +1249,12 @@ export function prepareTransient(this: any, args: any, context: any, count = 1, 
     value === undefined || [value].flat().some(entry => entry === "*" || entry === name);
   // Match the first applicable read grant. A later broad grant cannot override a scoped one.
   const readCapability = this.capabilityRegistry.getByToolName("read_file")?.id;
-  const readGrant = parentGrants.find((g: any) =>
+  const readGrant = parentGrants.find((g) =>
     applies(g.actor, "agent") && applies(g.executionDomain, "agent_orchestration") &&
     (g.capabilities.includes("*") || g.capabilities.includes("read_file") ||
-      g.capabilities.includes(readCapability) || (readCapability === "fs_read" && g.capabilities.includes("file_read"))));
-  const allowWorkspace = this.getEffectiveTools().some((t: any) => t.function.name === "read_file") &&
-    (!parentGrants.length || (readGrant && ["workspace", "full_access"].includes(readGrant.scope) && !readGrant.resources?.length));
+      (readCapability !== undefined && g.capabilities.includes(readCapability)) || (readCapability === "fs_read" && g.capabilities.includes("file_read"))));
+  const allowWorkspace = Boolean(this.getEffectiveTools().some((t) => t.function.name === "read_file") &&
+    (!parentGrants.length || (readGrant && ["workspace", "full_access"].includes(readGrant.scope) && !readGrant.resources?.length)));
   const prepared = prepareInputs(args, workspace, this.config.workspace, allowWorkspace, cache);
   if (!prepared.success) return prepared;
   const { profile, prompt, inputs: requestedInputs } = prepared;
@@ -1253,12 +1270,12 @@ export function prepareTransient(this: any, args: any, context: any, count = 1, 
     return { success: false, output: "", error: `Subagent not started: writable profile '${profile}' requires an established isolated worktree.` };
   }
   const profileTools = roleToolAllowList(profile) ?? new Set(ROLE_PROFILES[profile as AgentRole].recommendedTools);
-  const parentTools = new Set(this.getEffectiveTools().map((tool: any) => tool.function.name));
+  const parentTools = new Set(this.getEffectiveTools().map((tool) => tool.function.name));
   const hasExplicitParentGrants = parentGrants.length > 0;
   const parentCapabilityAllowed = (name: string) => {
     if (!hasExplicitParentGrants) return true;
     const capabilityId = this.capabilityRegistry.getByToolName(name)?.id;
-    return Boolean(capabilityId && parentGrants.some((grant: any) => {
+    return Boolean(capabilityId && parentGrants.some((grant) => {
       const actors = grant.actor === undefined ? ["*"] : Array.isArray(grant.actor) ? grant.actor : [grant.actor];
       const domains = grant.executionDomain === undefined ? ["*"] : Array.isArray(grant.executionDomain) ? grant.executionDomain : [grant.executionDomain];
       return (actors.includes("*") || actors.includes("agent")) &&
@@ -1269,8 +1286,8 @@ export function prepareTransient(this: any, args: any, context: any, count = 1, 
   const delegatedToolAllowList = [...profileTools].filter((name) => parentTools.has(name) && parentCapabilityAllowed(name));
   const permittedCapabilities = delegatedToolAllowList.map((name) => this.capabilityRegistry.getByToolName(name)?.id).filter(Boolean);
   const delegatedCapabilitySet = new Set(permittedCapabilities as string[]);
-  const delegatedAuthorityGrants = hasExplicitParentGrants
-    ? parentGrants.flatMap((grant: any) => {
+  const delegatedAuthorityGrants: AuthorityGrant[] | undefined = hasExplicitParentGrants
+    ? parentGrants.flatMap((grant) => {
         const actors = grant.actor === undefined ? ["*"] : Array.isArray(grant.actor) ? grant.actor : [grant.actor];
         const domains = grant.executionDomain === undefined ? ["*"] : Array.isArray(grant.executionDomain) ? grant.executionDomain : [grant.executionDomain];
         const capabilities = [...delegatedCapabilitySet].filter((capability) => grant.capabilities.includes("*") || grant.capabilities.includes(capability) ||
@@ -1306,8 +1323,8 @@ export function prepareTransient(this: any, args: any, context: any, count = 1, 
       authorizedScope: ["*"],
       permittedCapabilities: permittedCapabilities as string[],
     })));
-  } catch (error: any) {
-    return { success: false, output: "", error: `Subagent authority could not be resolved: ${error.message}` };
+  } catch (error) {
+    return { success: false, output: "", error: `Subagent authority could not be resolved: ${reason(error)}` };
   }
   const subagentConfig: HarnessConfig = {
     ...this.config,

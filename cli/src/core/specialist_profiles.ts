@@ -148,11 +148,12 @@ export const SPECIALIST_CONTRACTS: Record<SpecialistRole, SpecialistContract> = 
 /** Public transient roles exclude internal quality-review identities. */
 export const delegateProfiles = ["researcher", "architect", "implementer", "tester", "reviewer", ...Object.keys(SPECIALIST_CONTRACTS)];
 
-export function delegateProfile(args: any): string {
-  return args?.profile === undefined
+export function delegateProfile(args: unknown): string {
+  const profile = (args as { profile?: unknown } | null | undefined)?.profile;
+  return profile === undefined
     ? "semantic_explorer"
-    : delegateProfiles.includes(args.profile)
-      ? args.profile
+    : typeof profile === "string" && delegateProfiles.includes(profile)
+      ? profile
       : "invalid profile";
 }
 
