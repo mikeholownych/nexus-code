@@ -19,6 +19,8 @@ for line in sys.stdin:
     if item["type"] == "event":
         continue
     call = item["call_id"]
+    if mode == "slowdecide":
+        time.sleep(1.4)
     if mode == "late" and item["tool_input"].get("path") == "slow":
         time.sleep(0.5)  # answers late; the caller has given up by then
     if mode == "annotate" or (mode == "rewrite_note" and not item["rewrite"]):

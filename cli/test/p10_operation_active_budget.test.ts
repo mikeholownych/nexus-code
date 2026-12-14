@@ -159,3 +159,26 @@ test("an operator cancellation remains cancellation rather than becoming a budge
   assert.equal(result.status, "CANCELLED");
   assert.doesNotMatch(result.pauseReason ?? "", /active-time budget exhausted/);
 });
+
+test("an expiry between starting a unit and running it still pauses with the unit's effects marked unknown", async () => {
+  const state = newOperation("op-expiry-before-run", "Expire before the executor runs", [{ id: "unit", prompt: "bounded work" }], [resource], Date.now(), { maxTotalActiveMs: 60_000 });
+  let calls = 0;
+  let fired = false;
+  const runner: OperationRunner = new OperationRunner(state, {
+    executor: { run: async () => { calls += 1; return { kind: "cancelled" }; } },
+    persist: (saved: { units: { status: string }[] }) => {
+      // The first save that shows the unit running is the window between starting it and executing it.
+      if (fired || !saved.units.some(unit => unit.status === "RUNNING")) return;
+      fired = true;
+      (runner as any).activeBudgetExpired = true;
+      (runner as any).activeBudgetController.abort(new Error("operation active-time budget exhausted"));
+    },
+  } as never);
+
+  const result = await runner.run();
+
+  assert.equal(calls, 0, "the executor never ran");
+  assert.equal(result.status, "PAUSED");
+  assert.equal(result.units[0].status, "BLOCKED");
+  assert.match(result.units[0].blocked?.reason ?? "", /cancelled; its effects are unknown/);
+});

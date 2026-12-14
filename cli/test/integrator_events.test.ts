@@ -30,7 +30,8 @@ function setup(t: import("node:test").TestContext, mode: string, options: { even
   fs.writeFileSync(path.join(dir, "integrators.json"), JSON.stringify({ version: 1,
     integrators: [{ command: ["python3", "-I", fixture, mode, log, name], name, required, events, decision_deadline_ms: deadline }] }), { mode: 0o600 });
   const hooks = new HookRegistry({ workspace: () => workspace, readOnly: () => false, permissionMode: () => "review", sessionId: () => "stable" });
-  const integrator = new IntegratorClient({ kind: "agent", sessionId: "stable", workspace: () => workspace, mode: () => "review", notify: () => {} });
+  const notices: string[] = [];
+  const integrator = new IntegratorClient({ kind: "agent", sessionId: "stable", workspace: () => workspace, mode: () => "review", notify: text => notices.push(text) });
   t.after(() => integrator.close());
   const spine = new ExecutionSpine({ hooks: { contextAdmission: createContextAdmission({ hooks, integrator }),
     evidenceEmission: createEvidenceEmission({ emit: hooks.postToolEmission, integrator }) } });
@@ -42,7 +43,7 @@ function setup(t: import("node:test").TestContext, mode: string, options: { even
     try { return line ? [JSON.parse(line)] : []; } catch { return []; }
   }) : []);
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise(r => setTimeout(r, 50)); };
-  return { run, rows, until, integrator, spine };
+  return { run, rows, until, integrator, spine, notices };
 }
 
 test("a receipt is streamed with capped, redacted output", async t => {
@@ -140,4 +141,13 @@ test("text handed to an integrator is redacted and capped", () => {
   const text = forIntegrator("failed with " + secret + " " + "y".repeat(10000));
   assert.equal(text.includes(secret), false);
   assert.ok(text.length <= 4096);
+});
+
+test("the waiting notice appears only for a decision that is actually slow", async t => {
+  const fast = setup(t, "none");
+  await fast.run();
+  assert.deepEqual(fast.notices, [], "a prompt decision says nothing");
+  const slow = setup(t, "slowdecide", { deadline: 5000 });
+  assert.ok((await slow.run()).success);
+  assert.deepEqual(slow.notices, ["waiting for peer"]);
 });

@@ -781,7 +781,15 @@ export class OperationRunner {
     signal?: AbortSignal,
   ): Promise<void> {
     await Promise.all(assignments.map(async (assignment) => {
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        // Aborted after this unit was started but before its executor ran. A budget expiry is a durable pause, so the
+        // unit gets the same unknown-effects mark as one cancelled mid-run; resume must not treat it as untouched.
+        if (this.activeBudgetExpired && this.state.status !== "CANCELLED") {
+          this.scheduler.apply(assignment.unit.id, { kind: "cancelled" });
+          this.save();
+        }
+        return;
+      }
       const unit = assignment.unit;
       const start = this.clock.now();
       let cancelledAt: number | undefined;

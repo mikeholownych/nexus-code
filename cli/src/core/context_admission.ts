@@ -12,6 +12,8 @@ import type { ContextAdmissionHook, InvocationRequest, InvocationContext, Contex
 /** What an integrator said about a call: untrusted, kept by id and hash, and never read by any Nexus gate. */
 export interface IntegratorAnnotation { source: string; id: string; sha256: string; call_id: string; untrusted: true }
 
+/** How long an integrator may take before the session says it is waiting. */
+export const SLOW_DECISION_MS = 1000;
 const CALLS_REMEMBERED = 256;
 const EVENT_TEXT_LIMIT = 4096;
 
@@ -175,11 +177,12 @@ export class IntegratorClient {
         tool_input: InformationFlowBoundary.getGlobalInstance().redactForTelemetry(request.args),
         worktree, deadline_ms: decision_deadline_ms,
       };
-      this.options.notify("waiting for " + name);
+      // Say so only when the wait is long enough to notice; a decision that takes milliseconds is not news.
+      const slow = setTimeout(() => this.options.notify("waiting for " + name), SLOW_DECISION_MS);
       try {
         peer = this.connect(loaded, cwd, kind);
         if (peer) reply = await peer.decide(message, context.integratorSignal);
-      } catch { this.close(); }
+      } catch { this.close(); } finally { clearTimeout(slow); }
     }
     const integrator = { name, version: peer?.version || null, required, latency_ms: Math.round(performance.now() - start),
       decision: "failure" in reply ? reply.failure.toLowerCase() : reply.decision };
