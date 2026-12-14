@@ -207,7 +207,7 @@ export class AutonomousAgent {
   private turnConvergence?: NonNullable<TurnResult["convergence"]>;
   /** The newest attempt the non-converging judgement covered; consumed (convergenceResetAfter) only when the turn actually stops on it. */
   private turnConvergenceUpTo?: number;
-  private readonly duplicateReads = new DuplicateReads();
+  private duplicateReads?: DuplicateReads;
   private turnRepeatedCall?: NonNullable<TurnResult["repeatedCall"]>;
   /** Key for the durable operation record of each tool call (provider call ids may be redacted on disk). */
   private operationSeq = 0;
@@ -2947,7 +2947,7 @@ export class AutonomousAgent {
       } catch {}
     }
     if (applied) {
-      this.duplicateReads.reset();
+      this.duplicateReads?.reset();
       this.persistProgress({ messages: true });
     }
     return applied;
@@ -4318,6 +4318,7 @@ export class AutonomousAgent {
     });
     try {
       const outcome = this.commitCompactionImpl(original, compacted, meta);
+      this.duplicateReads?.retain(observationPresence(this.messages).presentCalls);
       if (outcome.archived > 0) {
         this.safeEndTraceSpan(span, "ok", {
           "nexus.compaction.archived_messages": outcome.archived,
@@ -4830,9 +4831,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     onConfirm?: ConfirmHandler
   ): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
     const toolName = call.function.name;
-    if (actor === "agent") {
-      const reacquire = this.turnRemovedObservations.has(observationKey(toolName, call.function.arguments));
-      const error = this.duplicateReads.before(call, reacquire);
+    // Direct dispatcher callers have no model conversation to reuse. Unknown state cannot prove a repeat.
+    if (actor === "agent" && this.duplicateReads && !this.stateIdentityUncertainty && this.turnStartState !== "unknown") {
+      const error = this.duplicateReads.before(call);
       if (error) {
         return {
           shouldExit: false,
@@ -4852,8 +4853,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const result = await this.dispatchToolCallImpl(call, currentStep, actor, onConfirm);
-      if (result.receipt.candidateMutated) this.duplicateReads.reset();
-      else if (actor === "agent" && !result.receipt.success) this.duplicateReads.failed(call);
+      if (result.receipt.candidateMutated) this.duplicateReads?.reset();
+      else if (actor === "agent" && !result.receipt.success) this.duplicateReads?.failed(call);
       this.safeEndTraceSpan(span, result.receipt.success ? "ok" : "error", {
         "nexus.tool.success": result.receipt.success,
         "nexus.tool.duration_ms": result.receipt.durationMs,
@@ -5232,7 +5233,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     // A suspicion is about the step counter of the turn that raised it; a new operator message starts a new turn.
     if (!delegatedWorktreeCall) {
       this.suspectedInjection = undefined;
-      this.duplicateReads.reset();
+      this.duplicateReads = new DuplicateReads();
       this.sessionTurnSeq++;
     }
     let result: TurnResult | undefined;
@@ -5252,6 +5253,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         });
       }
       this.activeTraceSpanId = previousParent;
+      if (!delegatedWorktreeCall) this.duplicateReads = undefined;
       if (ownsWorktreeDelegation) this.worktreeDelegatedTurnInProgress = false;
     }
   }

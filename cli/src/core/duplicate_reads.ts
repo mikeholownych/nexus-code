@@ -18,7 +18,7 @@ function isRead(name: string, args: string): boolean {
 
 /** One instance per operator prompt. Reserve synchronously so parallel reads cannot race. */
 export class DuplicateReads {
-  private readonly seen = new Set<string>();
+  private readonly seen = new Map<string, string>();
   private consecutive = 0;
 
   reset(): void {
@@ -26,14 +26,21 @@ export class DuplicateReads {
     this.consecutive = 0;
   }
 
-  before(call: ToolCall, reacquire = false): string | undefined {
+  /** Compaction can remove or truncate a result while retaining a summary of it. */
+  retain(presentCalls: ReadonlySet<string>): void {
+    for (const [key, id] of this.seen) {
+      if (!presentCalls.has(id)) this.seen.delete(key);
+    }
+  }
+
+  before(call: ToolCall): string | undefined {
     const { name, arguments: args } = call.function;
     if (isRead(name, args)) {
       const key = callKey(name, args);
-      if (!reacquire && this.seen.has(key)) {
+      if (this.seen.has(key)) {
         return ++this.consecutive === 1 ? DUPLICATE_READ : STOP_READING;
       }
-      this.seen.add(key);
+      this.seen.set(key, call.id);
     } else {
       const kind = actionKind(name);
       // Unknown commands and external tools may have side effects even if they fail.

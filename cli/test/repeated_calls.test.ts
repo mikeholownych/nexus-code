@@ -322,6 +322,9 @@ test("failed and compacted reads can be reacquired", () => {
   assert.equal(guard.before(call), undefined);
   guard.failed(call);
   assert.equal(guard.before(call), undefined);
-  assert.equal(guard.before(call, true), undefined);
+  guard.retain(new Set([call.id]));
+  assert.match(guard.before(call)!, /^Duplicate tool call blocked/);
+  guard.retain(new Set());
+  assert.equal(guard.before(call), undefined);
   assert.match(guard.before(call)!, /^Duplicate tool call blocked/);
 });
