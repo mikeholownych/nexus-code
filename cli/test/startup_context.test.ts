@@ -1,3 +1,4 @@
+import "./helpers/leak_guard.js";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import fs from "node:fs";
