@@ -115,7 +115,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
 
     // With nothing modified the section is a header and one line, and the receipt sits directly under it: a calm empty
     // state rather than a tall blank gap. The slack goes below the receipt.
+    // Unknown is not zero: an older sidecar or missing history reports no totals, and that must not read as "clean".
     let no_files = data.files.is_empty() && data.totals.is_none_or(|t| t.total == 0);
+    let confirmed_empty = data.files.is_empty() && data.totals.is_some_and(|t| t.total == 0);
     let plan_height = Constraint::Length((data.plan.len() as u16 + 1).clamp(2, 6));
     let status_height = Constraint::Length(if data.waiver.is_some() { 9 } else { 6 });
     let chunks = Layout::default()
@@ -186,7 +188,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
 
     let mut files = vec![section("Modified Files")];
     if no_files {
-        files.push(Line::styled("  No files modified yet", muted));
+        files.push(Line::styled(
+            if confirmed_empty {
+                "  No files modified yet"
+            } else {
+                "  No change history reported"
+            },
+            muted,
+        ));
     } else if let Some(totals) = data.totals {
         let count = if totals.total > data.files.len() {
             format!("{}/{}", data.files.len(), totals.total)
@@ -431,6 +440,13 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut data = sample();
             data.files = &[];
+            let zero = crate::protocol::SessionFiles {
+                total: 0,
+                added: Some(0),
+                removed: Some(0),
+                files: Vec::new(),
+            };
+            data.totals = Some(&zero);
             terminal
                 .draw(|frame| {
                     render(
@@ -464,16 +480,10 @@ mod tests {
                 .find(|x| buffer[(*x, (header + 1) as u16)].symbol() == "N")
                 .unwrap();
             assert_eq!(buffer[(cell, (header + 1) as u16)].fg, theme::MUTED);
-            // A zero session total is the same empty state, not a "Session · 0" line.
-            let totals = crate::protocol::SessionFiles {
-                total: 0,
-                added: Some(0),
-                removed: Some(0),
-                files: Vec::new(),
-            };
-            data.totals = Some(&totals);
-            let mut again = Terminal::new(TestBackend::new(width, height)).unwrap();
-            again
+            // Totals the sidecar never reported are unknown, not zero.
+            data.totals = None;
+            let mut unknown = Terminal::new(TestBackend::new(width, height)).unwrap();
+            unknown
                 .draw(|frame| {
                     render(
                         frame,
@@ -483,14 +493,15 @@ mod tests {
                     )
                 })
                 .unwrap();
-            let text: String = again
+            let text: String = unknown
                 .backend()
                 .buffer()
                 .content()
                 .iter()
                 .map(|c| c.symbol())
                 .collect();
-            assert!(text.contains("No files modified yet") && !text.contains("Session ·"));
+            assert!(text.contains("No change history reported"), "{text}");
+            assert!(!text.contains("No files modified yet") && !text.contains("Session ·"));
         }
         // With files the section keeps its tall, scrolling layout.
         let output = screen(120, 40);
