@@ -657,7 +657,8 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
     const MANY = Array.from({ length: 16 }, (_, i) => `d${i + 1}.txt`);
     const LATER = ["x1.txt", "x2.txt", "x3.txt"];
     const fact = (f: string) => `FACT ${f} holds marker mk-${f.slice(0, -4)}.`;
-    const limit = 17_000;
+    // Budget for the typed delegation schema while keeping the earliest finding evicted.
+    const limit = 18_000;
     await isolated(async (repo) => {
       for (const f of [...MANY, ...LATER]) fs.writeFileSync(path.join(repo, f), `${fact(f)}\n${"filler line to occupy context budget\n".repeat(160)}`);
       const order = [...MANY, MANY[0], ...LATER];
@@ -1053,8 +1054,10 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
 
   test("the re-run note survives when an oversized re-run is cut to fit the context", async () => {
     await isolated(async (repo) => {
-      // Reads a..d one at a time (findings recorded as their output leaves), then re-reads all four in one batch.
-      const gw = await gateway((r) => (r.n <= FILES.length ? { tools: [read(FILES[r.n - 1])] } : r.n === FILES.length + 1 ? { tools: FILES.map(read) } : { tools: [done("stop")] }), honestNotes);
+      // Reacquire the earliest reads after compaction. Use fresh reads for the other two slots:
+      // repeating still-visible results would be blocked and the batch would no longer need truncation.
+      const batch = [read("a.txt"), read("b.txt"), read("fresh-c.txt"), read("fresh-d.txt")];
+      const gw = await gateway((r) => (r.n <= FILES.length ? { tools: [read(FILES[r.n - 1])] } : r.n === FILES.length + 1 ? { tools: batch } : { tools: [done("stop")] }), honestNotes);
       const agent = quiet(new AutonomousAgent(cfg(gw, repo)));
       try {
         await muted(() => agent.runTurn(PROMPT));
@@ -1067,7 +1070,7 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
         agent.shutdown();
         await gw.close();
       }
-    });
+    }, { "fresh-c.txt": bigFile("c.txt"), "fresh-d.txt": bigFile("d.txt") });
   });
 
   test("without recorded findings a repeated call carries no notice", async () => {

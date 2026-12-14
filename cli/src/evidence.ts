@@ -19,6 +19,7 @@ export type EvidenceSource = "tool" | "model";
 export type EvidenceStatus = "running" | "succeeded" | "failed";
 
 export interface EvidenceRecord {
+  delegate?: import("./core/delegation_preflight.js").DelegateResult;
   evidence: string;
   turnId: string;
   tool: string;

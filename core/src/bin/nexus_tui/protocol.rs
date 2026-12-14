@@ -196,7 +196,37 @@ pub enum Review {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct PlanPhase {
+    pub name: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SessionFile {
+    pub path: String,
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct SessionFiles {
+    pub total: usize,
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+    pub files: Vec<SessionFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Waiver {
+    pub branch: String,
+    pub head: String,
+    pub reason: String,
+    pub recorded_at: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct HistoryMessage {
+    pub display_title: Option<String>,
     /// `user`, `assistant`, `steering`, `tool` (a tool the agent called; `text` is its subject) or `outcome` (the
     /// last turn's result; `text` is its line).
     pub role: String,
@@ -250,10 +280,23 @@ pub enum Event {
     /// A protocol client explicitly resumed this saved session; the following history event carries its transcript.
     #[serde(rename = "session.resumed")]
     SessionResumed { id: String, session: String },
+    #[serde(rename = "gate.status.result")]
+    GateStatusResult {
+        waiver: Option<Waiver>,
+        id: String,
+        status: serde_json::Value,
+    },
     #[serde(rename = "receipt.verify.result")]
     ReceiptVerifyResult { id: String, verdict: ChainVerdict },
     #[serde(rename = "session.state")]
     SessionState {
+        #[serde(default)]
+        workspace: String,
+        #[serde(default)]
+        gate_status: bool,
+        #[serde(default)]
+        plan: Vec<PlanPhase>,
+        session_files: Option<SessionFiles>,
         workspace_name: String,
         model: String,
         mode: String,
@@ -279,6 +322,7 @@ pub enum Event {
     /// What the running turn is doing; sent on each phase change, independent of model output.
     #[serde(rename = "activity")]
     Activity {
+        profile: Option<String>,
         phase: String,
         #[serde(default)]
         step: u64,
@@ -340,6 +384,8 @@ pub enum Event {
     },
     #[serde(rename = "tool.start")]
     ToolStart {
+        profile: Option<String>,
+        display_title: Option<String>,
         call_id: String,
         tool: String,
         subject: String,
@@ -349,6 +395,14 @@ pub enum Event {
     },
     #[serde(rename = "tool.end")]
     ToolEnd {
+        profile: Option<String>,
+        outcome: Option<String>,
+        #[serde(default)]
+        effects_unknown: bool,
+        #[serde(default)]
+        evidence: String,
+        #[serde(default)]
+        detail_capped: bool,
         call_id: String,
         tool: String,
         success: bool,
@@ -356,7 +410,7 @@ pub enum Event {
         /// Lines of output the tool produced (commands: stdout and stderr).
         #[serde(default)]
         lines: u64,
-        /// Commands: the first lines of their output, exit code, run time and whether they timed out.
+        /// Commands: the trailing lines of their output, exit code, run time and whether they timed out.
         #[serde(default)]
         preview: Option<String>,
         #[serde(default)]
@@ -429,6 +483,10 @@ pub enum Event {
     },
     #[serde(rename = "tool.detail")]
     ToolDetail {
+        profile: Option<String>,
+        outcome: Option<String>,
+        #[serde(default)]
+        effects_unknown: bool,
         id: String,
         status: String,
         args: String,
@@ -535,6 +593,8 @@ pub enum Command {
         command: String,
         args: String,
     },
+    #[serde(rename = "gate.status")]
+    GateStatus { id: String, cwd: String },
     #[serde(rename = "tool.detail")]
     ToolDetail { id: String, evidence: String },
     #[serde(rename = "receipt")]
@@ -690,6 +750,10 @@ mod tests {
                 r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"auto","git":{"branch":"main","dirty":2},"busy":false}"#
             ),
             Ok(Event::SessionState {
+                workspace: "/w/app".into(),
+                gate_status: false,
+                plan: vec![],
+                session_files: None,
                 workspace_name: "app".into(),
                 model: "m".into(),
                 mode: "auto".into(),
@@ -711,6 +775,10 @@ mod tests {
                 r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"review","git":null,"busy":false,"posture":{"mode":"review","sandbox":"off","trusted":false}}"#
             ),
             Ok(Event::SessionState {
+                workspace: "/w/app".into(),
+                gate_status: false,
+                plan: vec![],
+                session_files: None,
                 workspace_name: "app".into(),
                 model: "m".into(),
                 mode: "review".into(),
@@ -735,6 +803,10 @@ mod tests {
                 r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"review","git":null,"busy":false,"posture":{"mode":"review","sandbox":":workspace (bwrap, network off, --sandbox :workspace)","trusted":true,"profile":":workspace"}}"#
             ),
             Ok(Event::SessionState {
+                workspace: "/w/app".into(),
+                gate_status: false,
+                plan: vec![],
+                session_files: None,
                 workspace_name: "app".into(),
                 model: "m".into(),
                 mode: "review".into(),
@@ -758,6 +830,10 @@ mod tests {
                 r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"read-only","git":null,"busy":false,"read_only":true,"context_tokens":1200,"context_limit":32768,"endpoint_kind":"cloud"}"#
             ),
             Ok(Event::SessionState {
+                workspace: "/w".into(),
+                gate_status: false,
+                plan: vec![],
+                session_files: None,
                 workspace_name: "w".into(),
                 model: "m".into(),
                 mode: "read-only".into(),
@@ -793,6 +869,8 @@ mod tests {
                 r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c1","tool":"read_file","subject":"src/a.ts"}"#
             ),
             Ok(Event::ToolStart {
+                profile: None,
+                display_title: None,
                 call_id: "c1".into(),
                 tool: "read_file".into(),
                 subject: "src/a.ts".into(),
@@ -804,6 +882,11 @@ mod tests {
                 r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"c1","tool":"read_file","success":false,"summary":"No such file","lines":1}"#
             ),
             Ok(Event::ToolEnd {
+                profile: None,
+                outcome: None,
+                effects_unknown: false,
+                detail_capped: false,
+                evidence: String::new(),
                 call_id: "c1".into(),
                 tool: "read_file".into(),
                 success: false,
@@ -923,6 +1006,9 @@ mod tests {
                 r#"{"v":1,"type":"tool.detail","id":"d1","evidence":"e4","tool":"read_file","subject":"a.ts","status":"running","args":"{}","output":"","duration_ms":null}"#
             ),
             Ok(Event::ToolDetail {
+                profile: None,
+                outcome: None,
+                effects_unknown: false,
                 id: "d1".into(),
                 status: "running".into(),
                 args: "{}".into(),
@@ -962,6 +1048,7 @@ mod tests {
                 r#"{"v":1,"type":"activity","turn_id":"t1","phase":"tool","step":31,"segment":2,"tool":"run_command","subject":"make test"}"#
             ),
             Ok(Event::Activity {
+                profile: None,
                 phase: "tool".into(),
                 step: 31,
                 segment: 2,
@@ -1540,12 +1627,10 @@ mod tests {
         ("stream.stall", &["turn_id"]),
         // The record is found again by the request `id`; the transcript already holds what the call was.
         ("tool.detail", &["evidence", "subject", "tool"]),
-        // `evidence` is taken from `tool.start`.
-        ("tool.end", &["evidence", "turn_id"]),
+        ("tool.end", &["turn_id"]),
         ("tool.start", &["turn_id"]),
-        ("turn.result", &["turn_id"]),
-        // The header shows `workspace_name`.
-        ("session.state", &["workspace"]),
+        // The count of observe-only integrator events lost is for the integrator and SDK clients, not this display.
+        ("turn.result", &["integrator_events_dropped", "turn_id"]),
     ];
 
     /// Commands the schema defines and this client has no variant for. A command the TypeScript union gains fails
@@ -1595,6 +1680,10 @@ mod tests {
                 id: id(),
                 command: "diff".into(),
                 args: String::new(),
+            },
+            Command::GateStatus {
+                id: id(),
+                cwd: "/workspace".into(),
             },
             Command::ToolDetail {
                 id: id(),

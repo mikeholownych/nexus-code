@@ -17,8 +17,12 @@ import type { SkillAttribution } from "./skill_activation.js";
 import { sandboxDenialEvent, sandboxEngineLabel, type SandboxDenialEvent } from "../sandbox_events.js";
 import type { HookRunSummary } from "./hooks.js";
 import { validateAgainstJsonSchema } from "./json_schema.js";
+import type { IntegratorAnnotation, IntegratorEvidence } from "./context_admission.js";
 
 export interface InvocationRequest {
+  integratorCallId?: string;
+  integratorEffect?: string;
+  rewrite?: boolean;
   /** Unique invocation identity (assigned if omitted) (EXEC-002) */
   invocationId?: string;
   /** Owning task identity (EXEC-002) */
@@ -38,6 +42,8 @@ export interface InvocationRequest {
 }
 
 export interface InvocationContext {
+  integratorSignal?: AbortSignal;
+  confirmIntegrator?: (name: string, args: Record<string, unknown>) => Promise<boolean>;
   /** Effective verified workspace or worktree root path (EXEC-003) */
   workspaceRoot: string;
   /** Dry-run simulation mode flag */
@@ -56,7 +62,7 @@ export interface InvocationContext {
   ) => Promise<ExecutionResult>;
   /**
    * Optional Stage 5 execution middleware (e.g. PluginManager.executeToolPipeline, EXT-004).
-   * If middleware rewrites arguments, the spine re-validates schema, authority, confinement,
+   * If middleware rewrites arguments, the spine re-validates schema, context admission, authority, confinement,
    * and egress quarantine before invoking the underlying handler.
    */
   middleware?: (
@@ -105,6 +111,7 @@ export interface CandidateMutationEvent {
 }
 
 export interface ContextAdmissionDecision {
+  integrator?: IntegratorEvidence | null;
   admitted: boolean;
   reason?: string;
   /** Typed reason of a refusal, copied to the receipt's `denialReason`. */
@@ -113,6 +120,9 @@ export interface ContextAdmissionDecision {
 }
 
 export interface ExecutionReceipt {
+  integrator?: IntegratorEvidence | null;
+  /** N9: what the integrator said about this call. Untrusted, stored by id and hash, never an input to a gate. */
+  integratorAnnotations?: IntegratorAnnotation[];
   /** Immutable invocation identity (EXEC-002) */
   invocationId: string;
   /** Owning task identity (EXEC-002) */
@@ -384,7 +394,9 @@ export class ExecutionSpine {
     const executionDomain = request.executionDomain || "agent_orchestration";
     const toolName = request.toolName;
     const targetResources = extractTargetResources(toolName, request.args || {});
+    let evidence: IntegratorEvidence | null = null;
     const finish = async (receipt: ExecutionReceipt): Promise<ExecutionReceipt> => {
+      receipt.integrator = evidence;
       const attributed = withHookRuns(withSkillAttribution(receipt, request), context);
       try {
         await this.hooks.evidenceEmission(attributed);
@@ -397,7 +409,14 @@ export class ExecutionSpine {
 
     // Stage 1: Request Ingestion & Normalization
     const capability = this.registry.getByToolName(toolName);
+    const admissionRequest = { ...request, invocationId, integratorCallId: randomUUID(), integratorEffect: capability?.effect, rewrite: false };
     if (!capability) {
+      // Unknown names still receive a decision, but can never reach execution.
+      let refusal: ContextAdmissionDecision | undefined;
+      try {
+        refusal = await this.hooks.contextAdmission(admissionRequest, context);
+        evidence = refusal.integrator ?? null;
+      } catch { /* the unknown tool remains refused */ }
       return finish({
         invocationId,
         taskId,
@@ -411,7 +430,8 @@ export class ExecutionSpine {
         error: `FAIL-001: Tool '${toolName}' is not registered in CapabilityRegistry.`,
         durationMs: 0,
         candidateMutated: false,
-        status: "FAILED",
+        status: refusal?.denialReason ? "DENIED" : "FAILED",
+        ...(refusal?.denialReason ? { denialReason: refusal.denialReason, error: refusal.reason } : {}),
         timestamp: new Date().toISOString(),
         simulated: Boolean(context.dryRun),
       });
@@ -441,7 +461,8 @@ export class ExecutionSpine {
 
     // Stage 2: Context & Admission Gate
     try {
-      const contextDecision = await this.hooks.contextAdmission(request, context);
+      const contextDecision = await this.hooks.contextAdmission(admissionRequest, context);
+      evidence = contextDecision.integrator ?? null;
       if (!contextDecision.admitted) {
         const receipt: ExecutionReceipt = {
           invocationId,
@@ -646,7 +667,7 @@ export class ExecutionSpine {
       } else if (context.middleware) {
         const originalSerialized = JSON.stringify(effectiveArgs ?? {});
         result = await context.middleware(toolName, effectiveArgs, async (nextArgs) => {
-          const candidateArgs = nextArgs ?? effectiveArgs;
+          const candidateArgs = structuredClone(nextArgs ?? effectiveArgs);
           if (JSON.stringify(candidateArgs ?? {}) !== originalSerialized) {
             const recheckSchema = validateToolArguments(capability, candidateArgs);
             if (!recheckSchema.valid) {
@@ -657,7 +678,17 @@ export class ExecutionSpine {
                 denialReason: "MIDDLEWARE_REWRITE_DENIED",
               };
             }
-            const rewrittenReq: InvocationRequest = { ...request, args: candidateArgs };
+            const rewrittenReq: InvocationRequest = { ...admissionRequest, args: candidateArgs, rewrite: true };
+            const admission = await this.hooks.contextAdmission(rewrittenReq, context);
+            evidence = admission.integrator ?? evidence;
+            if (!admission.admitted) {
+              return {
+                success: false,
+                output: "",
+                error: [admission.denialReason, admission.reason].filter(Boolean).join(": "),
+                denialReason: "MIDDLEWARE_REWRITE_DENIED",
+              };
+            }
             const recheckAuth = await this.hooks.authorityAdmission(rewrittenReq, context);
             if (!recheckAuth.admitted) {
               return {

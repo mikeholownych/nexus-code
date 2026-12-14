@@ -3,7 +3,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ToolCall, ToolDefinition } from "./types.js";
-import { LocalLlmClient } from "./client.js";
+import { LocalLlmClient, operatorSetting } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
 import { RustCoreBridge } from "./tools.js";
 import { ToolRegistry, createToolRegistry } from "./core/tool_registry.js";
@@ -11,6 +11,7 @@ import { CapabilityRegistry, changesWorkspace, type EffectClass } from "./core/c
 import { fenceSuspected, scanForInjection } from "./core/injection_scanner.js";
 import { ApprovalPolicy, defaultApprovalPolicy, ApprovalMode } from "./core/approval_policy.js";
 import { ExecutionSpine, ExecutionReceipt } from "./core/spine.js";
+import { createContextAdmission, createEvidenceEmission, IntegratorClient } from "./core/context_admission.js";
 import { HookLifecycleDeniedError, HookRegistry, type HookEvent } from "./core/hooks.js";
 import { extensionCapability } from "./core/extension_capabilities.js";
 import { SkillActivationRegistry } from "./core/skill_activation.js";
@@ -106,6 +107,7 @@ import {
 } from "./core/context_discovery.js";
 import { managedPolicy } from "./core/policy_runtime.js";
 import { buildTurnResultImpl, runTurnImpl } from "./core/run_turn.js";
+import { DuplicateReads, readFingerprint } from "./core/duplicate_reads.js";
 import { dispatchToolCallImpl } from "./core/dispatch_tool_call.js";
 import type { NeedsInputOption, NeedsInputQuestion } from "./core/needs_input.js";
 import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
@@ -205,6 +207,7 @@ export class AutonomousAgent {
   private turnConvergence?: NonNullable<TurnResult["convergence"]>;
   /** The newest attempt the non-converging judgement covered; consumed (convergenceResetAfter) only when the turn actually stops on it. */
   private turnConvergenceUpTo?: number;
+  private duplicateReads?: DuplicateReads;
   private turnRepeatedCall?: NonNullable<TurnResult["repeatedCall"]>;
   /** Key for the durable operation record of each tool call (provider call ids may be redacted on disk). */
   private operationSeq = 0;
@@ -340,6 +343,7 @@ export class AutonomousAgent {
   private readonly toolRegistry: ToolRegistry;
   public readonly authorityEngine: AuthorityAdmissionEngine;
   public readonly spine: ExecutionSpine;
+  private readonly integrator: IntegratorClient;
   private commandHooks!: HookRegistry;
   private sessionStarted = false;
   private sessionEnding = false;
@@ -720,8 +724,14 @@ export class AutonomousAgent {
       policy: () => this.bridge.getSecurityManager().getEffectivePolicy(),
     });
     this.commandHooks = commandHooks;
-    this.spine.setHook("contextAdmission", commandHooks.preToolAdmission);
-    this.spine.setHook("evidenceEmission", commandHooks.postToolEmission);
+    this.integrator = new IntegratorClient({
+      kind: depth ? "subagent" : "agent",
+      workspace: () => this.config.workspace,
+      mode: () => this.getApprovalMode(),
+      notify: text => this.observer?.onNotice ? this.observer.onNotice(text) : console.warn(pc.yellow(text)),
+    });
+    this.spine.setHook("contextAdmission", createContextAdmission({ hooks: commandHooks, integrator: this.integrator }));
+    this.spine.setHook("evidenceEmission", createEvidenceEmission({ emit: commandHooks.postToolEmission, integrator: this.integrator }));
     if (depth === 0 || this.role === "implementer" || this.role === "tester") {
       this.toolRegistry.register({ spec: REQUIREMENTS_CAPABILITY, binding: { kind: "native" }, offer: "requirements" });
       this.toolRegistry.register({ spec: READ_OBJECTIVE_CAPABILITY, binding: { kind: "native" }, offer: "objective" });
@@ -1458,7 +1468,21 @@ export class AutonomousAgent {
     return { client: this.coderClient, tier: "coder" };
   }
 
+  public setIntegratorSessionKind(kind: "sidecar" | "acp"): void {
+    this.integrator.setSessionKind(kind);
+  }
+
+  /** N12: observe-only events handed to the integrator and lost, for the sidecar's turn receipt. */
+  public integratorEventsDropped(): number {
+    return this.integrator.droppedEvents();
+  }
+
+  public observeIntegrator(event: Record<string, unknown>): void {
+    this.integrator.observe(event);
+  }
+
   public shutdown(): void {
+    this.integrator.close();
     if (!this.sessionEnding) {
       this.sessionEnding = true;
       this.pendingLifecycleHooks.push(this.dispatchLifecycleEvent("session-end", "session", { task_id: this.currentTaskId }));
@@ -2922,7 +2946,10 @@ export class AutonomousAgent {
         this.observer?.onSteering?.({ id: record.id, status: "applied", step, text: record.text });
       } catch {}
     }
-    if (applied) this.persistProgress({ messages: true });
+    if (applied) {
+      this.duplicateReads?.reset();
+      this.persistProgress({ messages: true });
+    }
     return applied;
   }
 
@@ -3280,6 +3307,14 @@ export class AutonomousAgent {
     return this.lastRequestCount;
   }
 
+  /** Prime the session budget without turning an advertisement into a persistent operator cap. */
+  public async discoverStartupContext(): Promise<void> {
+    const { endpoint, model, provider, contextLimit } = this.config;
+    if (provider || contextLimit !== undefined || model === "local-model" ||
+        endpoint !== operatorSetting("LOCAL_LLM_ENDPOINT")) return;
+    await this.refreshCapabilities(this.client, "startup", false, AbortSignal.timeout(2_000));
+  }
+
   /**
    * Discovers (or refreshes) what the connection `client` advertises: context capacity, output allowance, limits
    * version, serving workers and request counting. Network only when nothing is known for this endpoint and model,
@@ -3299,7 +3334,9 @@ export class AutonomousAgent {
     try {
       found = await client.discoverAdvertisement(signal);
     } catch {
-      return; // cancelled: keep what is known
+      if (reason !== "startup") return; // cancelled: keep what is known
+      // Cache the failed probe too, so the first turn does not immediately wait for a second catalog read.
+      found = { state: "unavailable" };
     }
     this.capabilitiesCheckedAt = Date.now();
     // A temporarily unreadable catalog keeps the last valid advertisement for the same connection.
@@ -3320,7 +3357,7 @@ export class AutonomousAgent {
     this.capabilities = next;
     this.capabilitiesKey = key;
     client.setOutputAllowance?.(next.outputAllowance);
-    if (changed) {
+    if (changed && reason !== "startup") {
       const line = `[provider_capabilities] reason=${reason} model=${next.model} ${describeCapabilities(next)}`;
       if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(line);
       if (current && this.capabilitiesKey === key && this.activeTurn) {
@@ -4291,6 +4328,7 @@ export class AutonomousAgent {
     });
     try {
       const outcome = this.commitCompactionImpl(original, compacted, meta);
+      this.duplicateReads?.retain(observationPresence(this.messages).presentCalls);
       if (outcome.archived > 0) {
         this.safeEndTraceSpan(span, "ok", {
           "nexus.compaction.archived_messages": outcome.archived,
@@ -4803,6 +4841,21 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     onConfirm?: ConfirmHandler
   ): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
     const toolName = call.function.name;
+    // Direct dispatcher callers have no model conversation to reuse. Unknown state cannot prove a repeat.
+    if (actor === "agent" && this.duplicateReads && !this.stateIdentityUncertainty && this.turnStartState !== "unknown") {
+      const error = this.duplicateReads.before(call, () => readFingerprint(call, this.activeWorktree?.worktreePath ?? this.config.workspace, () => this.workspaceStateIdentity()));
+      if (error) {
+        return {
+          shouldExit: false,
+          receipt: {
+            invocationId: call.id, taskId: this.currentTaskId, actor, toolName,
+            executionDomain: "agent", capabilityId: toolName, targetResources: [],
+            status: "BLOCKED", success: false, output: "", error,
+            durationMs: 0, candidateMutated: false, simulated: false, timestamp: new Date().toISOString(),
+          },
+        };
+      }
+    }
     const span = this.safeStartTraceSpan("nexus.agent.tool", {
       "nexus.tool.name": toolName,
       "nexus.tool.actor": actor,
@@ -4810,6 +4863,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const result = await this.dispatchToolCallImpl(call, currentStep, actor, onConfirm);
+      if (result.receipt.candidateMutated) this.duplicateReads?.reset();
+      else if (actor === "agent" && !result.receipt.success) this.duplicateReads?.failed(call);
       this.safeEndTraceSpan(span, result.receipt.success ? "ok" : "error", {
         "nexus.tool.success": result.receipt.success,
         "nexus.tool.duration_ms": result.receipt.durationMs,
@@ -5188,6 +5243,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     // A suspicion is about the step counter of the turn that raised it; a new operator message starts a new turn.
     if (!delegatedWorktreeCall) {
       this.suspectedInjection = undefined;
+      this.duplicateReads = new DuplicateReads();
       this.sessionTurnSeq++;
     }
     let result: TurnResult | undefined;
@@ -5207,6 +5263,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         });
       }
       this.activeTraceSpanId = previousParent;
+      if (!delegatedWorktreeCall) this.duplicateReads = undefined;
       if (ownsWorktreeDelegation) this.worktreeDelegatedTurnInProgress = false;
     }
   }

@@ -145,6 +145,10 @@ class ColorScreen:
     def lines(self):
         return ["".join(cell[0] for cell in row).rstrip() for row in self.grid]
 
+    def transcript(self, include_last=False):
+        # At 120 columns the independently updating inspector occupies the last 34 cells.
+        return ["".join(cell[0] for cell in row[:86]).rstrip() for row in self.grid[2:-5 if include_last else -6]]
+
     def snapshot(self, name):
         return {"name": name, "cols": self.cols, "rows": self.rows, "at": round(time.monotonic() - T0, 4), "cells": [[list(c) for c in row] for row in self.grid]}
 
@@ -161,11 +165,9 @@ class DiffSession(Session):
             self.color.resize(cols, rows)
         super().set_size(cols, rows, signal_child)
 
-    def pump(self, seconds):
-        got = super().pump(seconds)
-        if got:
-            self.color.feed(got.decode("utf-8", "replace"))
-        return got
+    def feed_screen(self, text):
+        super().feed_screen(text)
+        self.color.feed(text)
 
     def wait_screen(self, predicate, timeout, what):
         deadline = time.monotonic() + timeout
@@ -207,7 +209,7 @@ def main():
     wait_events(events, "file.diff", 5, 40, s)
     s.set_size(120, 40)
     s.pump(0.6)
-    result["busy_after_resize"] = has(s.color.lines(), "esc cancels")
+    result["busy_after_resize"] = has(s.color.lines(), "esc cancel")
     wait_events(events, "turn.result", 1, 90, s)
     s.wait_idle()
     s.pump(0.5)
@@ -219,10 +221,10 @@ def main():
     result["idle_bytes"] = len(s.raw) - before
 
     # Scroll back through the transcript, one page at a time, capturing what the operator sees.
-    pages = []
+    pages = [s.color.transcript(include_last=True)]
     for i in range(6):
         s.send("\x1b[5~", settle=0.3)  # PageUp
-        pages.append(s.color.lines())
+        pages.append(s.color.transcript(include_last=True))
         if i == 1:
             shots.append(s.color.snapshot("04-scrollback"))
     result["scrollback_pages"] = pages
@@ -231,7 +233,7 @@ def main():
     # The complete diff: a draft in the composer, ctrl+d, navigate, return.
     s.send("draft: compare with the spec", settle=0.3)
     s.pump(0.3)
-    transcript_before = s.color.lines()[1:-3]
+    transcript_before = s.color.transcript()
     s.send("\x04", settle=0.6)  # ctrl+d
     s.wait_screen(lambda lines: has(lines, "Edit diff · this operation only") and not has(lines, "Loading the complete diff"), 10, "the review panel")
     shots.append(s.color.snapshot("05-review-newest-edit"))
@@ -272,8 +274,8 @@ def main():
     s.send("\x1b", settle=0.6)  # esc: back to the transcript
     s.pump(0.3)
     result["after_review"] = {
-        "draft_kept": has(s.color.lines()[-2:], "draft: compare with the spec"),
-        "transcript_restored": s.color.lines()[1:-3] == transcript_before,
+        "draft_kept": has(s.color.lines()[-3:-2], "draft: compare with the spec"),
+        "transcript_restored": s.color.transcript() == transcript_before,
         "panel_closed": not has(s.color.lines(), "Edit diff · this operation only"),
     }
     # Clear the draft, then the cumulative workspace diff.

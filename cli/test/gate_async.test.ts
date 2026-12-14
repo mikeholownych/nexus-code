@@ -1,0 +1,41 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { inspectGateAsync } from "../src/worktrunk/gate_async.js";
+import { inspectGate } from "../src/worktrunk/verification.js";
+
+function repo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gate-async-"));
+  execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "init", "-q", "-b", "main", dir]);
+  execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "start"]);
+  return dir;
+}
+
+test("the child-process inspection answers like the synchronous one", async () => {
+  const dir = repo();
+  try {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "gate-home-"));
+    process.env.HOME = home;
+    const { checked_at: a, ...sync } = inspectGate(dir, undefined, home);
+    const { checked_at: b, ...async } = await inspectGateAsync(dir);
+    assert.deepEqual(async, sync);
+    assert.equal(async.reason, "not_a_worktree");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the event loop keeps running while the inspection is pending, and concurrent requests share one run", async () => {
+  const dir = repo();
+  try {
+    let ticks = 0;
+    const timer = setInterval(() => { ticks++; }, 5);
+    const first = inspectGateAsync(dir);
+    const second = inspectGateAsync(dir);
+    assert.equal(first, second, "an in-flight request is shared");
+    await first;
+    clearInterval(timer);
+    assert.ok(ticks >= 2, `the loop ran ${ticks} times during the inspection`);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

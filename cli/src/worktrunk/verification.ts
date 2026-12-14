@@ -6,7 +6,7 @@
  * work, as `git add -A` would commit it), so a later edit or commit no longer matches. Running a project verifier is
  * not done here: that stays under the approval model of WP-1313.
  */
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,7 +15,7 @@ import { mkdirVerified, openVerified, readVerified, unlinkVerified, writeExclusi
 import { redactSecrets } from "../ui.js";
 import { statusOf } from "./core.js";
 import { git, gitOut, nestedRepositoryReason, parseSubmoduleStatus } from "./git.js";
-import { MAX_BRANCH_LENGTH, MAX_RECORDS, updateRegistry, type Registry, type VerificationRecord } from "./registry.js";
+import { MAX_BRANCH_LENGTH, MAX_RECORDS, readRegistry, updateRegistry, type Registry, type VerificationRecord } from "./registry.js";
 import { currentEntry, openRepo } from "./repo.js";
 
 /** Version tag on the bytes the receipt MAC covers. A change here invalidates every existing receipt. */
@@ -152,10 +152,21 @@ function filesystemCapabilities(gitDir: string): { modes: boolean; symlinks: boo
  * hide an edit: every file is compared with HEAD by content and mode. Otherwise the user's own index is the start,
  * which is what a merge's `add -A` uses.
  */
-function snapshotTree(dir: string, fresh: boolean): string {
+function snapshotTree(dir: string, fresh: boolean, isolatedObjects = false): string {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-tree-"));
   try {
-    const env = { GIT_INDEX_FILE: path.join(scratch, "index") };
+    const env: Record<string, string> = { GIT_INDEX_FILE: path.join(scratch, "index") };
+    const readEnv = { ...env };
+    if (isolatedObjects) {
+      // A private index alone still writes new blobs and trees to the repository.
+      const objects = gitOut(dir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]);
+      env.GIT_OBJECT_DIRECTORY = path.join(scratch, "objects");
+      fs.mkdirSync(env.GIT_OBJECT_DIRECTORY);
+      // Recent Git can freshen even alternate objects on writes. Expose existing
+      // objects only to commands that read HEAD, never to add or write-tree.
+      readEnv.GIT_OBJECT_DIRECTORY = env.GIT_OBJECT_DIRECTORY;
+      readEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(objects);
+    }
     const gitDir = gitOut(dir, ["rev-parse", "--path-format=absolute", "--git-dir"]);
     const realIndex = path.join(gitDir, "index");
     const config = [...(fresh ? STRICT_CONFIG : [])];
@@ -167,12 +178,12 @@ function snapshotTree(dir: string, fresh: boolean): string {
     if (!fresh && fs.existsSync(realIndex)) {
       fs.copyFileSync(realIndex, path.join(scratch, "index"));
     } else {
-      git(dir, [...config, "read-tree", "HEAD"], { env });
+      git(dir, [...config, "read-tree", "HEAD"], { env: readEnv });
     }
     if (fresh) carryIndexIntentions(dir, config, env);
     git(dir, [...config, "add", "-A"], { env });
-    git(dir, ["reset", "-q", "HEAD", "--", NEXUS_STATE_PATH], { env, allowFailure: true }); // internal state is never part of a merge
-    return gitOut(dir, ["write-tree"], { env });
+    git(dir, ["reset", "-q", "HEAD", "--", NEXUS_STATE_PATH], { env: readEnv, allowFailure: !isolatedObjects }); // internal state is never part of a merge
+    return gitOut(dir, isolatedObjects ? ["write-tree", "--missing-ok"] : ["write-tree"], { env });
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
@@ -202,10 +213,10 @@ function carryIndexIntentions(dir: string, config: string[], env: Record<string,
 }
 
 /** HEAD, and the tree of the working state: HEAD^{tree} when clean, else a snapshot via a temporary index. */
-export function workingState(dir: string, dirty: boolean): WorkingState {
+export function workingState(dir: string, dirty: boolean, isolatedObjects = false): WorkingState {
   const head = gitOut(dir, ["rev-parse", "--verify", "HEAD"]);
   if (!dirty) return { head, tree: gitOut(dir, ["rev-parse", "--verify", "HEAD^{tree}"]), dirty };
-  return { head, tree: snapshotTree(dir, false), dirty };
+  return { head, tree: snapshotTree(dir, false, isolatedObjects), dirty };
 }
 
 /**
@@ -325,12 +336,76 @@ export function recordVerificationIfEligible(workspace: string, request: RecordR
  * operator receipt key in `home`. A missing key, a missing mac, or a bad mac is not a match.
  */
 export function hasVerification(registry: Registry, branch: string, state: WorkingState, home: string = operatorConfigHome()): boolean {
+  return verificationReason(registry, branch, state, home) === "match";
+}
+
+export type GateReason = "match" | "absent" | "stale_head" | "wrong_tree" | "signature_invalid"
+  | "key_unavailable" | "registry_unreadable" | "not_a_worktree";
+
+function verificationReason(registry: Registry, branch: string, state: WorkingState, home: string, matched?: (mac: string) => void): GateReason {
   let key: Buffer | undefined;
   try {
     key = readReceiptKey(home);
   } catch {
     throw new Error("receipt.key is invalid or unavailable; check ~/.config/nexus/receipt.key before merging");
   }
-  if (!key) return false;
-  return (registry.verifications ?? []).some((item) => item.branch === branch && item.head === state.head && item.tree === state.tree && macMatches(key, item));
+  const records = (registry.verifications ?? []).filter(item => item.branch === branch);
+  if (!records.length) return "absent";
+  const heads = records.filter(item => item.head === state.head);
+  if (!heads.length) return "stale_head";
+  const trees = heads.filter(item => item.tree === state.tree);
+  if (!trees.length) return "wrong_tree";
+  if (!key) return "key_unavailable";
+  const record = trees.find(item => macMatches(key, item));
+  if (!record?.mac) return "signature_invalid";
+  matched?.(record.mac);
+  return "match";
+}
+
+export interface GateStatus {
+  schema_version: 1;
+  valid: boolean;
+  reason: GateReason;
+  branch: string | null;
+  head: string | null;
+  tree: string | null;
+  checked_at: string;
+  receipt_digest?: string;
+}
+
+/** Inspect only the receipt gate. Other merge checks still apply. */
+export function gateStatus(cwd: string, branch?: string, home = operatorConfigHome()): GateStatus {
+  const { waiver: _history, ...status } = inspectGate(cwd, branch, home);
+  return status;
+}
+
+// The registry binds a historical waiver to branch + HEAD only. It never authorizes the current tree.
+export function inspectGate(cwd: string, branch?: string, home = operatorConfigHome()): GateStatus & {
+  waiver?: { branch: string; head: string; reason: string; recorded_at: string };
+} {
+  const result = (reason: GateReason, name?: string, state?: WorkingState): GateStatus => ({
+    schema_version: 1, valid: reason === "match", reason, branch: name ?? null,
+    head: state?.head ?? null, tree: state?.tree ?? null, checked_at: new Date().toISOString(),
+  });
+  let repo: ReturnType<typeof openRepo>;
+  try { repo = openRepo(cwd); } catch { return result("not_a_worktree"); }
+  const entry = branch === undefined ? currentEntry(repo) : repo.entries.find(item => item.branch === branch);
+  if (!entry?.branch || entry.isMain || entry.prunable) return result("not_a_worktree");
+  const state = workingState(entry.path, statusOf(entry.path).total > 0, true);
+  const { registry, warning } = readRegistry(repo.commonDir);
+  if (warning) return result("registry_unreadable", entry.branch, state);
+  const record = registry.waivers?.slice().reverse().find(w => w.branch === entry.branch && w.head === state.head &&
+    w.reason.trim() && Number.isFinite(Date.parse(w.recordedAt)));
+  const history = record ? {waiver: {
+    branch: record.branch, head: record.head, reason: redactSecrets(record.reason).slice(0, 256), recorded_at: record.recordedAt,
+  }} : {};
+  try {
+    let digest: string | undefined;
+    const reason = verificationReason(registry, entry.branch, state, home, mac => {
+      digest = createHash("sha256").update(mac, "hex").digest("hex");
+    });
+    return { ...result(reason, entry.branch, state), ...history, ...(digest ? { receipt_digest: digest } : {}) };
+  } catch {
+    return { ...result("key_unavailable", entry.branch, state), ...history };
+  }
 }

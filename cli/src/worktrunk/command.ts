@@ -5,11 +5,12 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { redactSecrets } from "../ui.js";
+import { redactSecrets, safeTerminal } from "../ui.js";
 import { homeDir, listWorktrees, pathOf, removeWorktrees, switchWorktree, WorktreeError, type CommandResult, type WorktreeContext } from "./core.js";
 import { copyIgnored } from "./copy.js";
 import { generateMergeMessage, DEFAULT_AI_TIMEOUT_MS, type Completer } from "./ai_message.js";
 import { mergeWorktree, parseAge, pruneWorktrees, resolveMergeContext, writesCommitMessage, type MergeContextInfo, type MergeOptions } from "./merge.js";
+import { gateStatus } from "./verification.js";
 import { GitError } from "./git.js";
 import { WorktreePathError } from "./paths.js";
 
@@ -17,6 +18,8 @@ export interface RunContext {
   cwd: string;
   home?: string;
   readOnly?: boolean;
+  caseSensitive?: boolean;
+  interactiveWaiver?: (prompt: string) => Promise<string>;
 }
 
 interface Parsed { positionals: string[]; flags: Set<string>; values: Map<string, string> }
@@ -29,6 +32,7 @@ const SPECS: Record<string, Spec> = {
   list: { booleans: { "--json": "json" }, values: { "--limit": "limit" }, positional: "" },
   remove: { booleans: { "--force": "force", "-f": "force", "--delete-unmerged": "delete-unmerged" }, values: {}, positional: "<branch|path>..." },
   path: { booleans: {}, values: {}, positional: "<branch|path>" },
+  "gate-status": { booleans: { "--json": "json" }, values: {}, positional: "[branch]" },
   merge: { booleans: { "--no-squash": "no-squash", "--no-rebase": "no-rebase", "--no-remove": "no-remove", "--no-verify-receipt": "no-verify-receipt", "--ai-message": "ai-message" }, values: { "--message": "message", "-m": "message", "--reason": "reason" }, positional: "[target]" },
   prune: { booleans: { "--dry-run": "dry-run", "--discard-ignored": "discard-ignored" }, values: { "--min-age": "min-age", "--limit": "limit" }, positional: "" },
 };
@@ -36,7 +40,7 @@ const SPECS: Record<string, Spec> = {
 const ALIASES: Record<string, string> = { copy: "copy-ignored", ls: "list", rm: "remove", sw: "switch" };
 
 /** Subcommands that only read. Used by the slash gates and by `runWorktreeCommand`. */
-const READ_ONLY = new Set(["list", "path"]);
+const READ_ONLY = new Set(["list", "path", "gate-status"]);
 /** Subcommands that mutate unless `--dry-run` is given. */
 const READ_ONLY_WITH_DRY_RUN = new Set(["copy-ignored", "prune"]);
 
@@ -48,11 +52,11 @@ const READ_ONLY_WITH_DRY_RUN = new Set(["copy-ignored", "prune"]);
  */
 const LEGACY = new Set(["", "status", "merge", "discard"]);
 
-export const WORKTREE_USAGE = "worktree [list|path <branch>|switch [-c] <branch> [--base B] [--no-copy]|remove <branch>... [--force] [--delete-unmerged]|copy-ignored [--from B] [--to B] [--force] [--dry-run] [--all-ignored]|merge [target] [--no-squash] [--no-rebase] [--no-remove] [-m message] [--no-verify-receipt --reason why] [--ai-message]|prune [--dry-run] [--min-age 1d] [--limit N] [--discard-ignored]]";
+export const WORKTREE_USAGE = "worktree [list|gate-status [branch] [--json]|path <branch>|switch [-c] <branch> [--base B] [--no-copy]|remove <branch>... [--force] [--delete-unmerged]|copy-ignored [--from B] [--to B] [--force] [--dry-run] [--all-ignored]|merge [target] [--no-squash] [--no-rebase] [--no-remove] [-m message] [--no-verify-receipt --reason why] [--ai-message]|prune [--dry-run] [--min-age 1d] [--limit N] [--discard-ignored]]";
 
-/** The subcommand a token names, matched case-insensitively (the slash gates lowercase their input; the CLI does not). */
-function canonical(sub: string): string | undefined {
-  const key = sub.toLowerCase();
+/** The CLI requires exact lowercase names and aliases. Slash gates keep case-insensitive matching. */
+function canonical(sub: string, { exactCase = false } = {}): string | undefined {
+  const key = exactCase ? sub : sub.toLowerCase();
   const name = ALIASES[key] ?? key;
   return SPECS[name] ? name : undefined;
 }
@@ -108,7 +112,7 @@ export function runWorktreeCommand(tokens: string[], run: RunContext): CommandRe
   try {
     const first = tokens[0] && !tokens[0].startsWith("-") ? tokens[0] : "list";
     const rest = first === tokens[0] ? tokens.slice(1) : tokens;
-    const name = canonical(first);
+    const name = canonical(first, { exactCase: run.caseSensitive });
     if (!name) throw new WorktreeError(`unknown subcommand '${redactSecrets(first).slice(0, 40)}'. Usage: ${WORKTREE_USAGE}`);
     const parsed = parse(SPECS[name], rest);
     if (ctx.readOnly && !READ_ONLY.has(name) && !(READ_ONLY_WITH_DRY_RUN.has(name) && parsed.flags.has("dry-run"))) {
@@ -149,9 +153,17 @@ export function runWorktreeCommand(tokens: string[], run: RunContext): CommandRe
         if (parsed.positionals.length !== 1) throw new WorktreeError("usage: worktree path <branch|path>");
         return pathOf(ctx, parsed.positionals[0]);
       }
+      case "gate-status": {
+        if (parsed.positionals.length > 1) throw new WorktreeError("usage: worktree gate-status [branch] [--json]");
+        const data = gateStatus(ctx.cwd, parsed.positionals[0], ctx.home);
+        return { success: true, data, output: parsed.flags.has("json") ? JSON.stringify(data) : data.reason };
+      }
       case "merge": {
         if (parsed.positionals.length > 1) throw new WorktreeError("usage: worktree merge [target] [--no-squash] [--no-rebase] [--no-remove] [-m message] [--ai-message] [--no-verify-receipt --reason why]");
-        return mergeWorktree(ctx, mergeOptionsFrom(parsed));
+        const options = mergeOptionsFrom(parsed);
+        // The synchronous dispatcher cannot obtain CLI confirmation. Only a receipt can pass.
+        if (run.caseSensitive) options.noVerifyReceipt = false;
+        return mergeWorktree(ctx, options);
       }
       case "prune": {
         if (parsed.positionals.length) throw new WorktreeError("usage: worktree prune [--dry-run] [--min-age 1d] [--limit N] [--discard-ignored]");
@@ -245,11 +257,13 @@ export interface AsyncDeps {
 
 /** Like `runWorktreeCommand`, plus the opt-in `merge --ai-message`. Read-only mode never reaches the model. */
 export async function runWorktreeCommandAsync(tokens: string[], run: RunContext, deps: AsyncDeps = {}): Promise<CommandResult> {
-  const name = tokens[0] ? canonical(tokens[0]) : undefined;
+  const name = tokens[0] ? canonical(tokens[0], { exactCase: run.caseSensitive }) : undefined;
   if (name !== "merge" || run.readOnly) return runWorktreeCommand(tokens, run);
   let parsed: Parsed;
   try { parsed = parse(SPECS.merge, tokens.slice(1)); } catch { return runWorktreeCommand(tokens, run); }
-  if (!parsed.flags.has("ai-message") || parsed.values.has("message")) return runWorktreeCommand(tokens, run); // an explicit message wins
+  const askModel = parsed.flags.has("ai-message") && !parsed.values.has("message"); // an explicit message wins
+  const cliWaiver = run.caseSensitive && parsed.flags.has("no-verify-receipt");
+  if (!askModel && !cliWaiver) return runWorktreeCommand(tokens, run);
   if (parsed.positionals.length > 1) return runWorktreeCommand(tokens, run); // the one place that owns the merge usage
   const ctx: WorktreeContext = { cwd: run.cwd, home: run.home ?? homeDir(), readOnly: false };
 
@@ -257,13 +271,25 @@ export async function runWorktreeCommandAsync(tokens: string[], run: RunContext,
   let mctx: MergeContextInfo;
   try {
     mctx = resolveMergeContext(ctx, mergeOptions);
+    if (cliWaiver) {
+      // A receipt that disappears during generation must never become an implicit waiver.
+      mergeOptions.noVerifyReceipt = mctx.waiver !== undefined;
+      mergeOptions.target = mctx.targetName;
+      mergeOptions.expectedState = { branch: mctx.branch, head: mctx.gateState.head, tree: mctx.gateState.tree };
+      if (mctx.waiver !== undefined) {
+        const prompt = safeTerminal(`Merge ${mctx.branch} at ${mctx.gateState.head.slice(0, 12)} into ${mctx.targetName} without a verification record? Type waive to confirm.`);
+        if (await run.interactiveWaiver?.(prompt) !== "waive") throw new WorktreeError("Merge waiver was not confirmed.");
+      }
+      if (!askModel) return mergeWorktree(ctx, mergeOptions);
+    }
   } catch (err) {
     return formatCommandError(err);
   }
 
   const aiOptions: MergeOptions = { ...mergeOptions, amendSingleCommit: true };
   if (!writesCommitMessage(mctx, aiOptions)) {
-    return runWorktreeCommand(tokens, run); // nothing to describe: the ordinary path
+    if (!cliWaiver) return runWorktreeCommand(tokens, run);
+    try { return mergeWorktree(ctx, mergeOptions); } catch (err) { return formatCommandError(err); }
   }
 
   if (deps.signal?.aborted) return { success: false, output: "Cancelled before the model was asked: nothing was merged, committed or removed." };

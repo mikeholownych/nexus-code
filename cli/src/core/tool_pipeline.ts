@@ -1,3 +1,4 @@
+import { activeDelegate } from "./delegation_preflight.js";
 /**
  * The extracted argument, admission, execution, and post-execution phases of `dispatchToolCallImpl`.
  * These helpers preserve the caller's side-effect order; the dispatcher coordinates their results.
@@ -1031,6 +1032,10 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
   await agent.pluginManager.notifyToolCall(toolName, args, pluginSignal);
 
   const context: InvocationContext = {
+    integratorSignal: pluginSignal,
+    confirmIntegrator: input.onConfirm
+      ? (name, parameters) => input.onConfirm!(name, parameters, pluginSignal, { requireOperatorDecision: true })
+      : undefined,
     workspaceRoot: agent.config.workspace,
     dryRun: agent.config.dryRun,
     readOnly: agent.isReadOnly(),
@@ -1351,7 +1356,7 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
     receipt.output,
     receipt.error
   );
-  agent.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: receipt.success, output: receipt.output, error: receipt.error });
+  agent.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: receipt.success, output: receipt.output, error: receipt.error, ...(toolName === "spawn_subagent" ? { delegate: activeDelegate.get(agent)?.result } : {}) });
   if (receipt.success) agent.turnRemovedObservations.delete(observationKey(toolName, call.function.arguments));
 
   const shouldExit = toolName === "task_completed" && receipt.success;

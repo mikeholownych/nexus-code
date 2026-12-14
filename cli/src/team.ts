@@ -102,6 +102,7 @@ function readTeamFileInputs(workspace: string, files: Record<string, string>): R
 }
 
 export interface TeamRunOptions {
+  onDelegate?: import("./core/operation_runner.js").OperationRunnerOptions["onDelegate"];
   signal?: AbortSignal;
   onEvent?: (e: OperationEvent) => void;
   /** Add an independent reviewer to the full workflow. */
@@ -151,6 +152,7 @@ export class TeamOrchestrator {
       workspace: this.config.workspace,
       ...(driveOpts.entry ? { entry: driveOpts.entry } : {}),
       ...(this.opts.clock ? { clock: this.opts.clock } : {}),
+      onDelegate: this.opts.onDelegate,
       ...(this.opts.onEvent ? { onEvent: this.opts.onEvent } : {}),
       ...(this.opts.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.opts.maxInProcessWaitMs } : {}),
     });

@@ -19,6 +19,7 @@ import { managedPolicy } from "./policy_runtime.js";
 import { isWorkspaceTrusted } from "../workspace_trust.js";
 import { inspectWorkspaceManifestPlugins, type WorkspaceManifestPlugin } from "./workspace_plugins.js";
 import { printable } from "./printable.js";
+import { parseRegistration, type IntegratorRegistration } from "./integrator_registration.js";
 import { decodeStrictUtf8, fileStamp, parseStrictJson, readHardenedFile, type KeyPositions } from "./strict_json.js";
 
 export const HOOKS_SCHEMA_VERSION = 1;
@@ -164,8 +165,8 @@ export class HookLifecycleDeniedError extends Error {
   }
 }
 
-export function operatorHooksPath(): string {
-  return path.join(os.homedir(), ".config", "nexus", "hooks.json");
+export function operatorHooksPath(home = os.homedir()): string {
+  return path.join(home, ".config", "nexus", "hooks.json");
 }
 
 export const PROJECT_HOOKS_FILE = path.join(".nexus", "hooks.json");
@@ -287,6 +288,32 @@ export function loadHooksFile(file: string, operatorOwned: boolean): LoadedHooks
     return { state: "ok", file: parseHooksFile(decodeStrictUtf8(read.bytes)), sha256: read.sha256, stamp: read.stamp };
   } catch (error) {
     return { state: "invalid", problem: error instanceof Error ? error.message : String(error), sha256: read.sha256, stamp: read.stamp };
+  }
+}
+
+export type IntegratorLoad =
+  | { state: "absent" }
+  | { state: "invalid" }
+  | { state: "unavailable"; registration: IntegratorRegistration }
+  | { state: "registered"; registration: IntegratorRegistration; program: string; stamp: string };
+
+/** Resolve afresh at admission so a replacement or permission change applies to the next call. */
+export function loadIntegrator(workspace: string, home = os.homedir()): IntegratorLoad {
+  const hooks = operatorHooksPath(home);
+  const file = path.join(path.dirname(hooks), "integrators.json");
+  try {
+    const read = readHardenedFile(file, { maxBytes: HOOKS_FILE_LIMIT, forbiddenMode: 0o022 });
+    if (!read) return { state: "absent" };
+    if (operatorFileInWorkspace(file, workspace)) return { state: "invalid" };
+    const registration = parseRegistration(read.bytes);
+    if (!registration) return { state: "absent" };
+    const operator = loadOperatorHooks(hooks, workspace);
+    const operatorDirs = operator.state === "ok" ? operator.file.trusted_program_dirs : undefined;
+    const program = trustedProgram(registration.command[0], workspace, { operatorDirs });
+    if ("problem" in program) return { state: "unavailable", registration };
+    return { state: "registered", registration, program: program.path, stamp: read.stamp };
+  } catch {
+    return { state: "invalid" };
   }
 }
 
@@ -1126,7 +1153,7 @@ export class HookRegistry {
     const metadata: Record<string, any> = (context.metadata ??= {});
     const callId = request.invocationId ?? "";
     const hooks = resolved.sources.flatMap(({ source, file }) => hooksFor(file, "pre-tool", toolName).map((hook) => ({ source, hook })));
-    const runs: HookRunSummary[] = [];
+    const runs: HookRunSummary[] = request.rewrite && Array.isArray(metadata.hookRuns) ? metadata.hookRuns : [];
     if (hooks.length) metadata.hookRuns = runs;
     const input: HookInput = { session_id: sessionId, cwd: workspace, hook_event_name: "PreToolUse", nexus_event: "pre-tool", permission_mode: this.options.permissionMode(), tool_name: toolName, tool_input: args };
     const budget = { leftMs: this.options.totalBudgetMs ?? HOOK_TOTAL_BUDGET_MS };

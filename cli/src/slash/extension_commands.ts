@@ -244,6 +244,7 @@ async function team({ host, args, signal }: SlashContext): Promise<SlashOutcome>
     independentReview,
     maxInProcessWaitMs: TEAM_INTERACTIVE_WAIT_MS,
     onEvent: (e) => events.push(e),
+    onDelegate: host.onDelegate,
   });
   const result = await orchestrator.run(name === "full" ? "full" : (name as AgentRole), objective);
   const log = events.map((e) => `◆ ${e.message}`);

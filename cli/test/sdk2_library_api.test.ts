@@ -8,8 +8,8 @@ import * as lib from "../src/lib.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
-test("SDK-2 publishes NexusClient through the library entry at API version 2", () => {
-  assert.equal(lib.NEXUS_LIB_API_VERSION, 2);
+test("SDK-2 publishes NexusClient through the library entry at API version 3", () => {
+  assert.equal(lib.NEXUS_LIB_API_VERSION, 3);
   assert.equal(typeof lib.NexusClient, "function");
   assert.equal(typeof lib.NexusClientError, "function");
   assert.equal(lib.NEXUS_PROTOCOL_MIN, 1);

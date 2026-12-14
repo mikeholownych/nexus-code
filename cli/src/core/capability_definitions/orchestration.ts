@@ -1,3 +1,9 @@
+import { delegateProfiles as profiles, SPECIALIST_CONTRACTS, SPECIALIST_INPUT_NAME, MAX_SPECIALIST_INPUTS } from "../specialist_profiles.js";
+
+const specialists = Object.values(SPECIALIST_CONTRACTS);
+const inputFields = Object.fromEntries(specialists.flatMap(({ inputRequirements }) =>
+  inputRequirements.map(key => [key, { type: "string", maxLength: 2000, pattern: "\\S" }])));
+const requirements = specialists.map(c => c.role + ": " + c.inputRequirements.join(", ")).join("; ");
 import type { CanonicalCapability } from "../capabilities.js";
 
 export const taskCompletedCapability: CanonicalCapability = {
@@ -45,27 +51,29 @@ export const spawnSubagentCapability: CanonicalCapability = {
     "type": "function",
     "function": {
       "name": "spawn_subagent",
-      "description": "Spawn an isolated subagent with its own dedicated context to investigate code, search files, or verify implementations without cluttering the main conversation history.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "prompt": {
-            "type": "string",
-            "description": "The specific objective or question for the subagent to solve."
-          },
-          "profile": {
-            "type": "string",
-            "enum": ["researcher", "architect", "implementer", "tester", "reviewer", "semantic_explorer", "call_site_analyzer", "failure_debugger", "security_reviewer", "acceptance_reviewer"],
-            "description": "Optional pre-defined specialist profile. Omitted requests use the read-only semantic_explorer profile."
-          },
-          "inputs": {
-            "type": "object",
-            "description": "Optional bounded task inputs. These do not grant additional permissions."
+      description: "Delegate one objective to an isolated subagent. Profiles: " + profiles.join(", ") +
+        ". Required inputs by specialist (nonblank strings): " + requirements +
+        ". Other inputs optional. semantic_explorer defaults to prompt and current directory. security_reviewer may omit unified_diff for a small tracked workspace diff and authorized_scope for an authorized workspace root. Supply both if uncertain. Inputs never grant authority.",
+      parameters: {
+        type: "object", additionalProperties: false, required: ["prompt"],
+        properties: {
+          prompt: { type: "string", maxLength: 8000, description: "Specific objective or question." },
+          profile: { type: "string", enum: profiles, description: "Defaults to semantic_explorer." },
+          inputs: {
+            type: "object", properties: inputFields, maxProperties: MAX_SPECIALIST_INPUTS,
+            propertyNames: { pattern: SPECIALIST_INPUT_NAME.source },
+            additionalProperties: { type: "string", maxLength: 2000 },
+            description: "Up to 16 named strings, at most 2000 characters each. " + requirements,
           }
         },
-        "required": [
-          "prompt"
-        ]
+        allOf: specialists.map(({role, inputRequirements}) => ({
+          if: { required: ["profile"], properties: { profile: { const: role } } },
+          then: {
+            description: "Effective inputs: " + inputRequirements.join(", "),
+            ...(role === "security_reviewer" || role === "semantic_explorer" ? {}
+              : { required: ["inputs"], properties: { inputs: { required: inputRequirements } } }),
+          },
+        })),
       }
     }
   }

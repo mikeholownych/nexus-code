@@ -44,6 +44,7 @@ import { classifyLocality } from "./core/egress.js";
 import { redactSecrets } from "./ui.js";
 import { SafePathError, ancestryProblem, chmodVerified, identityOf, mkdirVerified, readVerified, unlinkVerified, writeExclusiveVerified, type Identity } from "./safe_fs.js";
 import { isNexusDirPermissive } from "./core/durable_file.js";
+import { diagnoseIntegrator } from "./doctor_integrator.js";
 import { diagnoseHooks } from "./doctor_hooks.js";
 import { printable } from "./core/printable.js";
 import { diagnoseWorkspacePlugins } from "./doctor_plugins.js";
@@ -1304,6 +1305,11 @@ const workspacePluginsCheck: Check = async (ctx) => {
   return f("plugins.workspace", "extensions", status, explanation, evidence, action);
 };
 
+const integratorCheck: Check = async (ctx, signal) => {
+  const { status, explanation } = await diagnoseIntegrator(ctx.config?.workspace ?? process.cwd(), ctx.home, signal);
+  return f("integrators.config", "extensions", status, explanation);
+};
+
 /** HK-1: command hooks that are declared and not in force (see doctor_hooks.ts). */
 const hooksCheck: Check = async (ctx) => {
   const { status, explanation, evidence, action } = diagnoseHooks(ctx.config?.workspace ?? process.cwd(), ctx.home);
@@ -1396,6 +1402,7 @@ const CHECKS: Array<[string, Check]> = [
   ["plugins", pluginCheck],
   ["plugins_workspace", workspacePluginsCheck],
   ["hooks", hooksCheck],
+  ["integrators", integratorCheck],
   ["policy", policyCheck],
   ["background_runner", backgroundRunnerCheck],
 ];

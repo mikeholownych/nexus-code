@@ -190,18 +190,23 @@ export async function runCli(argv, { token, fetchImpl = fetch, log = console.log
     if (!(pr.changed_files <= MAX_COMPARE_FILES)) throw new Error(`incomplete PR data: ${pr.changed_files} changed files exceeds the ${MAX_COMPARE_FILES} the check can read; split the PR`);
     const compareUrl = `${base}/compare/${pr.base?.sha}...${headSha}`;
     const first = await call(`${compareUrl}?per_page=100&page=1`);
-    const files = Array.isArray(first?.files) ? first.files : [];
+    // Files and commits paginate together: a PR of 101 to 300 files needs the later pages for its files too.
+    const files = Array.isArray(first?.files) ? [...first.files] : [];
     const rawCommits = [...(first?.commits ?? [])];
-    for (let page = 2; rawCommits.length < (first?.total_commits ?? 0) && page <= 100; page++) {
+    for (let page = 2; (rawCommits.length < (first?.total_commits ?? 0) || files.length < pr.changed_files) && page <= 100; page++) {
       const next = await call(`${compareUrl}?per_page=100&page=${page}`);
-      if (!Array.isArray(next?.commits) || next.commits.length === 0) break;
-      rawCommits.push(...next.commits);
+      const nextFiles = Array.isArray(next?.files) ? next.files : [];
+      const nextCommits = Array.isArray(next?.commits) ? next.commits : [];
+      if (nextFiles.length === 0 && nextCommits.length === 0) break;
+      files.push(...nextFiles);
+      rawCommits.push(...nextCommits);
     }
     if (files.length !== pr.changed_files || rawCommits.length !== pr.commits || first?.total_commits !== pr.commits) {
       throw new Error(`incomplete PR data: ${files.length}/${pr.changed_files} files, ${rawCommits.length}/${pr.commits} commits`);
     }
     const current = await call(`${base}/pulls/${args.pr}`);
-    if (current.head?.sha !== headSha || rawCommits.at(-1)?.sha !== headSha) {
+    // The comparison is pinned to headSha, so it must list headSha; the API does not promise it comes last.
+    if (current.head?.sha !== headSha || !rawCommits.some((c) => c.sha === headSha)) {
       throw new Error("the PR head changed while it was being read; the run for the new head reports its status");
     }
     const commits = rawCommits.map((c) => ({ sha: c.sha, message: c.commit?.message, parents: c.parents }));

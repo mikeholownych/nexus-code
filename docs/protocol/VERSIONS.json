@@ -83,5 +83,30 @@
     "protocol": 1,
     "schemaSha256": "e573f395c3703c21c29f341d5e3fd7090324ab77e13676d0f3eef0675afb8e14",
     "note": "Add experimental receipt.verify and receipt.verify.result for current-session flight-recorder chain integrity; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "be7e82d289f76a5e8017bfe6a88ff649218e102f0565518ae08e747d540564ef",
+    "note": "Add gate.status and gate.status.result for read-only verification queries on protocol v1."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "1258b229016c29dc21313109a1a82468f20b6b3a0220b35e9b75fc8e2e0a93aa",
+    "note": "Add optional integrator_events_dropped to turn.result for observe-only integrator event loss; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "89fe54a47716d4cd25e6a34060d809932865f66a97202b5b1dfb06588eda985c",
+    "note": "Add optional display titles, output cap, plan, gate support and authenticated receipt digest on sidecar v1."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "6513831641b8f9503b8bf8f420b7c9e3613a309f341d1a19440b8e0898fc4a46",
+    "note": "Add optional delegate profile, terminal outcome and uncertain effects on sidecar v1."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "c5c95462d3481ef7ac9b25bf4a9d009a89f1cb36f433376353db15502e8e70a8",
+    "note": "Combine integrator event loss and TUI extensions with optional net session files and recorded waiver history."
   }
 ]

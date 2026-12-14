@@ -226,6 +226,7 @@ const DEFAULT_PROTECTED_PATHS = [
   "extension_trust.json",
   // HK-1: the operator's own hooks file (~/.config/nexus/hooks.json): the agent must not write the operator's hooks.
   "nexus/hooks.json",
+  "nexus/integrators.json",
   // BG-3: the operator's approvals of event triggers (~/.config/nexus/trigger_trust.json): the agent must not approve a trigger for itself.
   "trigger_trust.json",
   // BG-2: the operator's schedules (runner/nexus-schedules/ and its lock): the agent a schedule starts must not create or edit a schedule.
@@ -243,7 +244,7 @@ const DEFAULT_PROTECTED_PATHS = [
  */
 function hookTrustFiles(): string[] {
   const store = extensionTrustStorePath();
-  return [store, path.join(path.dirname(store), "hooks.json")];
+  return [store, path.join(path.dirname(store), "hooks.json"), path.join(path.dirname(store), "integrators.json")];
 }
 
 /**

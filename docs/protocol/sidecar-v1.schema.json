@@ -426,10 +426,84 @@
         "UNKNOWN"
       ]
     },
+    "GateReason": {
+      "enum": [
+        "absent",
+        "key_unavailable",
+        "match",
+        "not_a_worktree",
+        "registry_unreadable",
+        "signature_invalid",
+        "stale_head",
+        "wrong_tree"
+      ]
+    },
+    "GateStatus": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checked_at": {
+          "type": "string"
+        },
+        "head": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/GateReason"
+        },
+        "receipt_digest": {
+          "type": "string"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "tree": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "branch",
+        "checked_at",
+        "head",
+        "reason",
+        "schema_version",
+        "tree",
+        "valid"
+      ]
+    },
     "HistoryEntry": {
       "description": "One entry of a resumed conversation: a message, a tool the agent called, or the last turn's outcome.",
       "type": "object",
       "properties": {
+        "display_title": {
+          "type": "string"
+        },
         "heading": {
           "type": "string"
         },
@@ -1039,6 +1113,33 @@
           ]
         },
         {
+          "title": "gate.status",
+          "type": "object",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "gate.status"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "cwd",
+            "id",
+            "type",
+            "v"
+          ]
+        },
+        {
           "title": "initialize",
           "type": "object",
           "properties": {
@@ -1428,6 +1529,9 @@
             "phase": {
               "type": "string"
             },
+            "profile": {
+              "type": "string"
+            },
             "segment": {
               "type": "number"
             },
@@ -1650,6 +1754,53 @@
             "total_lines",
             "truncated",
             "turn_id",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "gate.status.result",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/GateStatus"
+            },
+            "type": {
+              "const": "gate.status.result"
+            },
+            "v": {
+              "const": 1
+            },
+            "waiver": {
+              "type": "object",
+              "properties": {
+                "branch": {
+                  "type": "string"
+                },
+                "head": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "recorded_at": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "branch",
+                "head",
+                "reason",
+                "recorded_at"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "status",
             "type",
             "v"
           ]
@@ -2061,6 +2212,9 @@
                 "local"
               ]
             },
+            "gate_status": {
+              "type": "boolean"
+            },
             "git": {
               "anyOf": [
                 {
@@ -2092,6 +2246,24 @@
             },
             "model": {
               "type": "string"
+            },
+            "plan": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "name",
+                  "status"
+                ]
+              }
             },
             "posture": {
               "type": "object",
@@ -2127,6 +2299,76 @@
             "session": {
               "description": "The id the session is saved under (shown so it can be resumed or referred to).",
               "type": "string"
+            },
+            "session_files": {
+              "type": "object",
+              "properties": {
+                "added": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "added": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "removed": {
+                        "anyOf": [
+                          {
+                            "type": "number"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "added",
+                      "path",
+                      "removed"
+                    ]
+                  }
+                },
+                "removed": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "total": {
+                  "type": "number"
+                }
+              },
+              "required": [
+                "added",
+                "files",
+                "removed",
+                "total"
+              ]
             },
             "type": {
               "const": "session.state"
@@ -2288,13 +2530,22 @@
                 }
               ]
             },
+            "effects_unknown": {
+              "type": "boolean"
+            },
             "evidence": {
               "type": "string"
             },
             "id": {
               "type": "string"
             },
+            "outcome": {
+              "type": "string"
+            },
             "output": {
+              "type": "string"
+            },
+            "profile": {
               "type": "string"
             },
             "status": {
@@ -2337,8 +2588,15 @@
               "description": "The operator declined the call at its approval prompt (never set for a policy refusal). The call did not run.",
               "const": true
             },
+            "detail_capped": {
+              "description": "Commands: the trailing lines of their output (stdout, then stderr), redacted, controls made visible.",
+              "type": "boolean"
+            },
             "duration_ms": {
               "type": "number"
+            },
+            "effects_unknown": {
+              "type": "boolean"
             },
             "evidence": {
               "type": "string"
@@ -2356,8 +2614,13 @@
             "lines": {
               "type": "number"
             },
+            "outcome": {
+              "type": "string"
+            },
             "preview": {
-              "description": "Commands: the first lines of their output (stdout, then stderr), redacted, controls made visible.",
+              "type": "string"
+            },
+            "profile": {
               "type": "string"
             },
             "success": {
@@ -2401,7 +2664,13 @@
             "call_id": {
               "type": "string"
             },
+            "display_title": {
+              "type": "string"
+            },
             "evidence": {
+              "type": "string"
+            },
+            "profile": {
               "type": "string"
             },
             "subject": {
@@ -2436,6 +2705,10 @@
           "properties": {
             "heading": {
               "type": "string"
+            },
+            "integrator_events_dropped": {
+              "description": "Observe-only events the registered integrator missed this turn (full queue or unreachable). Absent means none.",
+              "type": "number"
             },
             "line": {
               "type": "string"

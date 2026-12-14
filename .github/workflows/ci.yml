@@ -108,6 +108,8 @@ jobs:
           fi
           echo "changed-file base: $base"
           echo "NEXUS_CHANGED_BASE=$base" >> "$GITHUB_ENV"
+      - name: Check integrator schemas, ledgers and wire fixtures
+        run: node cli/scripts/gen_integrator_schema.mjs --check
       - name: SDK-first protocol schema and ledger parity
         run: node cli/scripts/check_sdk_first.mjs --base "${NEXUS_CHANGED_BASE:-HEAD^}"
       - name: Reject new explicit TypeScript any
@@ -251,7 +253,7 @@ jobs:
           persist-credentials: false
       - name: Isolate Rust build output under the runner temp directory
         run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/nexus-cargo-target" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm

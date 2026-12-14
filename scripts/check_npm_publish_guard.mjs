@@ -63,14 +63,16 @@ function workflowJobs(workflow) {
   const jobs = [];
   for (let index = jobsIndex + 1; index < lines.length; index += 1) {
     const line = lines[index];
-    if (line.trim() && !/^\s/.test(line)) break;
-    const header = /^ {2}([A-Za-z0-9_-]+):\s*(?:#.*)?$/.exec(line);
+    if (line.trim() && !/^\s/.test(line) && !/^#/.test(line)) break;
+    // A job key may be quoted or carry an anchor (`"publish": &base`); a comment is never a header.
+    const header = /^ {2}(?:[A-Za-z0-9_-]+|"[^"\r\n]+"|'[^'\r\n]+'):\s*(?:&\S+\s*)?(?:#.*)?$/.exec(line);
     if (!header) continue;
 
     const start = index;
     for (index += 1; index < lines.length; index += 1) {
       const nested = lines[index];
-      if (nested.trim() && /^ {0,2}\S/.test(nested)) {
+      // A comment at any indentation stays inside the job: it must not end the job and hide a later publish step.
+      if (nested.trim() && !/^\s*#/.test(nested) && /^ {0,2}\S/.test(nested)) {
         index -= 1;
         break;
       }
@@ -209,6 +211,12 @@ export function checkPublishGuard(root) {
   const workflowFiles = filesUnder(path.join(root, ".github", "workflows"));
   const scriptFiles = [...filesUnder(path.join(root, "scripts")), ...filesUnder(path.join(root, "cli", "scripts"))];
   const cliManifestPath = path.join(root, "cli", "package.json");
+  const manifestPaths = [path.join(root, "package.json"), cliManifestPath];
+  // Other places a publish command can live: composite actions, the action directory and the Makefile.
+  const otherFiles = [
+    ...filesUnder(path.join(root, ".github", "actions")), ...filesUnder(path.join(root, "action")),
+    ...[path.join(root, "Makefile")].filter((file) => fs.existsSync(file)),
+  ];
   const publishFiles = [];
 
   for (const file of scriptFiles) {
@@ -218,7 +226,7 @@ export function checkPublishGuard(root) {
     }
   }
 
-  for (const file of [...workflowFiles, ...scriptFiles, ...(fs.existsSync(cliManifestPath) ? [cliManifestPath] : [])]) {
+  for (const file of [...workflowFiles, ...scriptFiles, ...otherFiles, ...manifestPaths.filter((manifest) => fs.existsSync(manifest))]) {
     if (path.resolve(file) === path.resolve(checkerPath)) continue;
     let content = fs.readFileSync(file, "utf8");
     let commands;
@@ -233,12 +241,12 @@ export function checkPublishGuard(root) {
       commands = publishJobs.flatMap(({ commands: jobCommands }) => jobCommands);
       isPublishJob = publishJobs.length > 0;
       content = [global, ...publishJobs.map(({ job }) => job)].join("\n");
-    } else if (file === cliManifestPath) {
+    } else if (manifestPaths.includes(file)) {
       try {
         const scripts = JSON.parse(content).scripts ?? {};
         commands = Object.values(scripts).flatMap((script) => typeof script === "string" ? shellCommands(script) : []);
       } catch {
-        problems.push("cli/package.json: scripts is not valid JSON");
+        problems.push(`${path.relative(root, file)}: scripts is not valid JSON`);
         continue;
       }
       isPublishJob = commands.some((command) => /\bnpm\b[\s\S]*\bpublish\b/.test(command));

@@ -145,6 +145,8 @@ const DENIED_BY_YOU: &str = "Denied by you";
 /// presentation, not identity: two runs compare equal when their output does.
 #[derive(Clone, Debug, Default)]
 pub struct ToolRun {
+    pub outcome: Option<String>,
+    pub effects_unknown: bool,
     pub started: Option<Instant>,
     pub duration_ms: Option<u64>,
     pub output: Option<ToolOutput>,
@@ -153,12 +155,15 @@ pub struct ToolRun {
 impl PartialEq for ToolRun {
     fn eq(&self, other: &Self) -> bool {
         self.output == other.output
+            && self.outcome == other.outcome
+            && self.effects_unknown == other.effects_unknown
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolOutput {
-    /// The first lines (bounded by the sidecar), and how many lines there were in all.
+    pub detail_capped: bool,
+    /// The trailing lines (bounded by the sidecar), and how many lines there were in all.
     pub preview: String,
     pub lines: u64,
     pub exit_code: Option<i64>,
@@ -349,6 +354,7 @@ pub struct ToolRecord {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Detail {
+    pub evidence: String,
     /// Request id; answers for other ids are ignored.
     pub request: String,
     pub tool: String,
@@ -646,7 +652,97 @@ struct SentPrompt {
     pasted: bool,
 }
 
+/// A point-in-time observation from the sidecar's read-only worktree gate.
+/// A turn outcome or evidence handle cannot construct a verified observation.
+#[derive(Debug, Default)]
+pub enum Gate {
+    #[default]
+    Pending,
+    Verified {
+        digest: String,
+        checked_at: String,
+    },
+    Stale,
+    Invalid,
+    Unavailable,
+    NotApplicable,
+}
+
+impl Gate {
+    fn checked(status: Value, branch: Option<&str>) -> Self {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            schema_version: u32,
+            valid: bool,
+            reason: String,
+            branch: Option<String>,
+            head: Option<String>,
+            tree: Option<String>,
+            receipt_digest: Option<String>,
+            checked_at: String,
+        }
+        let Ok(r) = serde_json::from_value::<Reply>(status) else {
+            return Self::Pending;
+        };
+        // The sidecar emits Date.toISOString() in UTC. Reject malformed and partial observations.
+        let timestamp = b"0000-00-00T00:00:00.000Z";
+        if r.schema_version != 1
+            || r.valid != (r.reason == "match")
+            || r.checked_at.len() != timestamp.len()
+            || !r.checked_at.bytes().zip(timestamp).all(|(byte, &pattern)| {
+                if pattern == b'0' {
+                    byte.is_ascii_digit()
+                } else {
+                    byte == pattern
+                }
+            })
+        {
+            return Self::Pending;
+        }
+        if r.reason == "not_a_worktree" {
+            return Self::NotApplicable;
+        }
+        if branch.is_none_or(str::is_empty) || r.branch.as_deref() != branch {
+            return Self::Pending;
+        }
+        let hex =
+            |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit()) && !s.bytes().all(|b| b == b'0');
+        match r.reason.as_str() {
+            "match" => {
+                let (Some(head), Some(tree), Some(digest)) = (r.head, r.tree, r.receipt_digest)
+                else {
+                    return Self::Pending;
+                };
+                if !matches!(head.len(), 40 | 64)
+                    || tree.len() != head.len()
+                    || digest.len() != 64
+                    || !hex(&head)
+                    || !hex(&tree)
+                    || !hex(&digest)
+                {
+                    return Self::Pending;
+                }
+                Self::Verified {
+                    digest,
+                    checked_at: r.checked_at,
+                }
+            }
+            "stale_head" | "wrong_tree" => Self::Stale,
+            "signature_invalid" => Self::Invalid,
+            "key_unavailable" | "registry_unreadable" => Self::Unavailable,
+            _ => Self::Pending,
+        }
+    }
+}
+
 pub struct LiveState {
+    pub plan: Vec<crate::protocol::PlanPhase>,
+    pub session_files: Option<crate::protocol::SessionFiles>,
+    pub waiver: Option<crate::protocol::Waiver>,
+    pub workspace: String,
+    pub gate: Gate,
+    gate_supported: bool,
+    gate_request: Option<String>,
     pub link: Link,
     pub session: Session,
     pub transcript: Vec<Entry>,
@@ -730,6 +826,13 @@ pub struct LiveState {
 impl LiveState {
     pub fn new() -> Self {
         LiveState {
+            plan: Vec::new(),
+            session_files: None,
+            waiver: None,
+            workspace: String::new(),
+            gate: Gate::Pending,
+            gate_supported: false,
+            gate_request: None,
             link: Link::Connecting,
             session: Session::default(),
             transcript: Vec::new(),
@@ -1055,7 +1158,46 @@ impl LiveState {
         }
     }
 
+    pub fn refresh_gate(&mut self) -> Option<Action> {
+        self.waiver = None;
+        self.gate = Gate::Pending;
+        if !self.gate_supported
+            || self.session.busy
+            || self.link != Link::Ready
+            || self.workspace.is_empty()
+            || self.gate_request.is_some()
+        {
+            return None;
+        }
+        let id = self.next_id('g');
+        self.gate_request = Some(id.clone());
+        Some(Action::Send(Command::GateStatus {
+            id,
+            cwd: self.workspace.clone(),
+        }))
+    }
+
     pub fn apply(&mut self, event: Event) {
+        if matches!(
+            event,
+            Event::ToolStart { .. } | Event::FileDiff { .. } | Event::SessionResumed { .. }
+        ) {
+            self.session_files = None;
+        }
+        // Invalidate before dispatch. A new idle session snapshot establishes a fresh request generation.
+        if matches!(
+            event,
+            Event::SessionState { .. }
+                | Event::SessionResumed { .. }
+                | Event::ToolStart { .. }
+                | Event::FileDiff { .. }
+                | Event::TurnResult { .. }
+                | Event::History { .. }
+        ) {
+            self.waiver = None;
+            self.gate = Gate::Pending;
+            self.gate_request = None;
+        }
         let content = matches!(
             event,
             Event::AssistantDelta { .. }
@@ -1138,9 +1280,34 @@ impl LiveState {
             Event::Initialized { .. } => {}
             // Only an experimental protocol client requests resume; the TUI never sends it.
             Event::SessionResumed { .. } => {}
-            // The sidecar's experimental receipt verification is not requested by the TUI.
+            Event::GateStatusResult { id, status, waiver } => {
+                if self.gate_request.as_ref() == Some(&id) {
+                    self.gate_request = None;
+                    // A registry waiver records a past merge decision, never permission for this tree.
+                    self.waiver = waiver.filter(|w| {
+                        status["schema_version"] == 1
+                            && Some(&w.branch) == self.session.branch.as_ref()
+                            && status["branch"] == w.branch
+                            && status["head"] == w.head
+                            && matches!(w.head.len(), 40 | 64)
+                            && w.head.bytes().all(|b| b.is_ascii_hexdigit())
+                            && !w.reason.trim().is_empty()
+                            && !w.recorded_at.is_empty()
+                    });
+                    self.gate = Gate::checked(status, self.session.branch.as_deref());
+                }
+            }
+            Event::Error { id: Some(id), .. } if self.gate_request.as_ref() == Some(&id) => {
+                self.gate_request = None;
+                self.gate = Gate::Unavailable;
+            }
+            // Flight-recorder chain verification is separate from the worktree gate.
             Event::ReceiptVerifyResult { .. } => {}
             Event::SessionState {
+                workspace,
+                gate_status,
+                session_files,
+                plan,
                 workspace_name,
                 model,
                 mode,
@@ -1153,6 +1320,10 @@ impl LiveState {
                 context_limit,
                 endpoint_kind,
             } => {
+                self.workspace = workspace;
+                self.plan = plan;
+                self.session_files = session_files.filter(|f| !busy && f.total >= f.files.len());
+                self.gate_supported = gate_status;
                 self.session = Session {
                     session_id: session,
                     workspace_name,
@@ -1175,6 +1346,9 @@ impl LiveState {
                 if busy && self.turn_started.is_none() {
                     self.turn_started = Some(Instant::now());
                 }
+                if let Some(action) = self.refresh_gate() {
+                    self.outbox.push(action);
+                }
                 if !busy {
                     self.turn_started = None;
                     self.activity = None;
@@ -1188,6 +1362,7 @@ impl LiveState {
                 self.stall = stalled.then(|| (Instant::now(), silent_secs));
             }
             Event::Activity {
+                profile,
                 phase,
                 step,
                 segment,
@@ -1212,7 +1387,7 @@ impl LiveState {
                     step,
                     segment,
                     tool,
-                    subject,
+                    subject: profile.or(subject),
                     max_steps,
                     max_minutes,
                     text_streaming,
@@ -1299,12 +1474,21 @@ impl LiveState {
                 }
             }
             Event::ToolStart {
+                profile,
+                display_title,
                 call_id,
                 tool,
                 subject,
                 evidence,
             } => {
                 if !HIDDEN_TOOLS.contains(&tool.as_str()) {
+                    let subject = if tool == "spawn_subagent" {
+                        profile.unwrap_or(subject)
+                    } else if tool == "run_command" {
+                        display_title.unwrap_or_else(|| "Run shell command".into())
+                    } else {
+                        subject
+                    };
                     self.transcript.push(Entry::Tool {
                         call_id,
                         tool,
@@ -1321,6 +1505,11 @@ impl LiveState {
                 }
             }
             Event::ToolEnd {
+                profile,
+                outcome,
+                effects_unknown,
+                evidence,
+                detail_capped,
                 call_id,
                 tool,
                 success,
@@ -1332,18 +1521,44 @@ impl LiveState {
                 timed_out,
                 denied,
             } => {
+                if tool == "spawn_subagent"
+                    && matches!(outcome.as_deref(), Some("invalid" | "not_started"))
+                    && !evidence.is_empty()
+                    && !self.transcript.iter().any(
+                        |e| matches!(e, Entry::Tool {evidence: handle,..} if *handle == evidence),
+                    )
+                {
+                    self.transcript.push(Entry::Tool {
+                        call_id: call_id.clone(),
+                        tool: tool.clone(),
+                        subject: profile.clone().unwrap_or_default(),
+                        status: ToolStatus::Running,
+                        summary: String::new(),
+                        evidence: evidence.clone(),
+                        diff: None,
+                        run: Box::default(),
+                    });
+                }
                 let open = self.transcript.iter_mut().rev().find(|entry| {
-                    matches!(entry, Entry::Tool { call_id: id, tool: name, status: ToolStatus::Running, .. }
-                        if *id == call_id && *name == tool)
+                    matches!(entry, Entry::Tool { call_id: id, tool: name, evidence: handle, status: ToolStatus::Running, .. }
+                        if *id == call_id && *name == tool && (evidence.is_empty() || handle.is_empty() || *handle == evidence))
                 });
                 if let Some(Entry::Tool {
                     status,
                     summary: slot,
+                    subject,
                     diff,
                     run,
                     ..
                 }) = open
                 {
+                    if tool == "spawn_subagent" {
+                        if let Some(profile) = profile {
+                            *subject = profile;
+                        }
+                        run.outcome = outcome;
+                        run.effects_unknown = effects_unknown;
+                    }
                     *status = if success {
                         ToolStatus::Succeeded
                     } else {
@@ -1357,13 +1572,11 @@ impl LiveState {
                         run.duration_ms = None;
                     } else {
                         *slot = summary;
-                        run.duration_ms = duration_ms.or_else(|| {
-                            run.started
-                                .map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX))
-                        });
+                        run.duration_ms = duration_ms;
                     }
                     if let Some(preview) = preview {
                         run.output = Some(ToolOutput {
+                            detail_capped,
                             preview,
                             lines,
                             exit_code,
@@ -1615,8 +1828,14 @@ impl LiveState {
                 for message in messages {
                     match (message.role.as_str(), message.turn) {
                         ("tool", _) => self.transcript.push(Entry::EarlierTool {
+                            subject: if message.tool.as_deref() == Some("run_command") {
+                                message
+                                    .display_title
+                                    .unwrap_or_else(|| "Run shell command".into())
+                            } else {
+                                message.text
+                            },
                             tool: message.tool.unwrap_or_default(),
-                            subject: message.text,
                         }),
                         // The last turn's outcome, as it was reported when the turn ended.
                         ("outcome", Some(turn)) => self.transcript.push(Entry::Banner {
@@ -1639,6 +1858,9 @@ impl LiveState {
                 }
             }
             Event::ToolDetail {
+                profile,
+                outcome,
+                effects_unknown,
                 id,
                 status,
                 args,
@@ -1672,6 +1894,17 @@ impl LiveState {
                 if let Some(Overlay::Detail(detail)) = &mut self.overlay
                     && detail.request == id
                 {
+                    if detail.tool == "spawn_subagent" {
+                        if let Some(profile) = profile {
+                            detail.subject = profile;
+                        }
+                    }
+                    let status = outcome.unwrap_or(status);
+                    let output = if effects_unknown {
+                        format!("Effects unknown · inspect changes\n{output}")
+                    } else {
+                        output
+                    };
                     detail.record = Loaded::Ready(ToolRecord {
                         status,
                         args,
@@ -1746,6 +1979,9 @@ impl LiveState {
 
     /// The sidecar stopped or broke protocol; nothing still running can finish.
     pub fn fail(&mut self, reason: String, code: Option<i32>, stderr: Vec<String>) {
+        self.waiver = None;
+        self.gate = Gate::Pending;
+        self.gate_request = None;
         self.submit_when_ready = false;
         self.close_approval();
         // No panel stays open on the stopped-sidecar screen: it would hide the draft the keys now edit.
@@ -1784,6 +2020,12 @@ impl LiveState {
     }
 
     pub fn restarted(&mut self) {
+        self.waiver = None;
+        self.gate = Gate::Pending;
+        self.gate_request = None;
+        self.gate_supported = false;
+        self.plan.clear();
+        self.workspace.clear();
         self.close_approval();
         if matches!(
             self.overlay,
@@ -2712,6 +2954,9 @@ impl LiveState {
         if pasted {
             self.transcript.push(Entry::Pasted(text.clone()));
         }
+        self.waiver = None;
+        self.gate = Gate::Pending;
+        self.gate_request = None;
         self.session.busy = true;
         self.turn_started = Some(Instant::now());
         self.activity = None;
@@ -2842,6 +3087,9 @@ impl LiveState {
                 self.slash_seq += 1;
                 let id = format!("s{}", self.slash_seq);
                 self.transcript.push(Entry::Command(typed));
+                self.waiver = None;
+                self.gate = Gate::Pending;
+                self.gate_request = None;
                 self.session.busy = true;
                 self.pending = Some(id.clone());
                 Some(Action::Send(Command::Slash { id, command, args }))
@@ -3642,6 +3890,7 @@ impl LiveState {
                     self.panel_seq += 1;
                     let request = format!("d{}", self.panel_seq);
                     self.overlay = Some(Overlay::Detail(Detail {
+                        evidence: evidence.clone(),
                         request: request.clone(),
                         tool,
                         subject,
@@ -3682,6 +3931,7 @@ impl LiveState {
         self.panel_seq += 1;
         let request = format!("d{}", self.panel_seq);
         self.overlay = Some(Overlay::Detail(Detail {
+            evidence: evidence.clone(),
             request: request.clone(),
             tool,
             subject,
@@ -4849,7 +5099,7 @@ mod tests {
             vec![Entry::Tool {
                 call_id: "call_0".into(),
                 tool: "run_command".into(),
-                subject: "npm test".into(),
+                subject: "Run shell command".into(),
                 status: ToolStatus::Failed,
                 summary: "1 test failed".into(),
                 evidence: String::new(),
@@ -4869,7 +5119,7 @@ mod tests {
             vec![Entry::Tool {
                 call_id: "call_0".into(),
                 tool: "run_command".into(),
-                subject: "npm test".into(),
+                subject: "Run shell command".into(),
                 status: ToolStatus::Running,
                 summary: String::new(),
                 evidence: String::new(),

@@ -49,14 +49,13 @@ mod slash;
 #[path = "nexus_tui/theme.rs"]
 mod theme;
 
-const ACCENT: Color = Color::Cyan;
-const MUTED: Color = Color::Reset;
-const SURFACE: Color = Color::Reset;
+use crate::theme::{ACCENT, CARD as SURFACE, MUTED};
 
 fn theme_accent(theme: &str) -> Color {
     match theme {
-        "catppuccin" | "nord" => Color::Cyan,
-        "dracula" => Color::Magenta,
+        "catppuccin" => Color::Rgb(0x89, 0xb4, 0xfa),
+        "nord" => Color::Rgb(0x88, 0xc0, 0xd0),
+        "dracula" => Color::Rgb(0xbd, 0x93, 0xf9),
         "monochrome" => Color::Reset,
         _ => ACCENT,
     }
@@ -151,7 +150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("interactive Nexus TUI requires a terminal".into());
     }
 
-    let depth = theme::Depth::from_env();
+    let depth = snapshot_depth(&snapshot, theme::Depth::from_env());
     theme::apply_backend_policy(depth);
     drop(ratatui::try_init()?);
     let backend = ratatui::backend::CrosstermBackend::new(theme::SgrWriter::new(
@@ -233,6 +232,14 @@ where
     Ok(())
 }
 
+fn snapshot_depth(snapshot: &Snapshot, depth: theme::Depth) -> theme::Depth {
+    if snapshot.theme == "monochrome" {
+        theme::Depth::Mono
+    } else {
+        depth
+    }
+}
+
 fn draw_snapshot<B: ratatui::backend::Backend>(
     terminal: &mut Terminal<B>,
     snapshot: &Snapshot,
@@ -241,18 +248,18 @@ fn draw_snapshot<B: ratatui::backend::Backend>(
 ) -> Result<(), B::Error> {
     terminal.draw(|frame| {
         render(frame, snapshot, state);
-        theme::downsample(frame.buffer_mut(), depth);
+        theme::downsample(frame.buffer_mut(), snapshot_depth(snapshot, depth));
     })?;
     Ok(())
 }
 
 fn badge_style(theme: &str) -> Style {
     if theme == "monochrome" {
-        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        Style::default().add_modifier(Modifier::BOLD)
     } else {
         Style::default()
-            .fg(Color::Black)
-            .bg(theme_accent(theme))
+            .fg(theme_accent(theme))
+            .bg(SURFACE)
             .add_modifier(Modifier::BOLD)
     }
 }
@@ -260,9 +267,9 @@ fn badge_style(theme: &str) -> Style {
 fn semantic_style(theme: &str, color: Color) -> Style {
     if theme == "monochrome" {
         let modifier = match color {
-            Color::Green => Modifier::BOLD,
-            Color::Yellow => Modifier::UNDERLINED,
-            Color::Red => Modifier::REVERSED,
+            theme::PASS => Modifier::BOLD,
+            theme::WARNING => Modifier::UNDERLINED,
+            theme::FAILED => Modifier::BOLD | Modifier::UNDERLINED,
             _ => Modifier::empty(),
         };
         Style::default().fg(Color::Reset).add_modifier(modifier)
@@ -306,13 +313,16 @@ fn render(frame: &mut ratatui::Frame, data: &Snapshot, state: &mut AppState) {
             .split(root[1])
     };
     render_activity(frame, columns[0], data, state);
+    frame
+        .buffer_mut()
+        .set_style(columns[1], Style::default().bg(theme::INSPECTOR));
     render_context(frame, columns[1], data);
     render_footer(frame, root[2], data);
 
     match state.overlay {
         Overlay::None => {}
         Overlay::Detail => render_detail(frame, data, state),
-        Overlay::Help => render_help(frame, data, state),
+        Overlay::Help => render_help(frame, state),
         Overlay::Validation => render_validation(frame, data, state),
     }
 }
@@ -323,15 +333,15 @@ fn render_header(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
     let status_color = match data.status.as_str() {
-        "VERIFIED" | "COMPLETE" | "NO CHANGES" | "IDLE" => Color::Green,
-        "UNVERIFIED" | "STOPPING" | "BLOCKED" | "LIMIT_REACHED" | "INCOMPLETE" => Color::Yellow,
-        "FAILED" | "INTERRUPTED" | "NEEDS ATTENTION" => Color::Red,
+        "VERIFIED" | "COMPLETE" | "NO CHANGES" | "IDLE" => theme::PASS,
+        "UNVERIFIED" | "STOPPING" | "BLOCKED" | "LIMIT_REACHED" | "INCOMPLETE" => theme::WARNING,
+        "FAILED" | "INTERRUPTED" | "NEEDS ATTENTION" => theme::FAILED,
         _ => theme_accent(&data.theme),
     };
     let mut top_spans = vec![
-        Span::styled(" NEXUS ", badge_style(&data.theme)),
+        Span::styled("  NEXUS", badge_style(&data.theme)),
         Span::styled(
-            "  WORKSPACE  ",
+            " · ",
             Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -341,12 +351,12 @@ fn render_header(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
     ];
     if area.width >= 82 {
         top_spans.extend([
-            Span::raw("   "),
+            Span::raw(" · "),
             Span::styled(one_line(&data.model, 20), Style::default().fg(MUTED)),
         ]);
     }
     top_spans.extend([
-        Span::raw("   "),
+        Span::raw(" · "),
         Span::styled(
             one_line(&data.status, (area.width / 3) as usize),
             semantic_style(&data.theme, status_color).add_modifier(Modifier::BOLD),
@@ -386,18 +396,19 @@ fn render_activity(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot, stat
             .enumerate()
             .map(|(index, event)| {
                 let (glyph, color) = match event.kind.as_str() {
-                    "finding" => ("✳", Color::Yellow),
-                    "failure" => ("×", Color::Red),
-                    "warning" => ("!", Color::Yellow),
+                    "finding" => ("✳", theme::WARNING),
+                    "failure" => ("×", theme::FAILED),
+                    "warning" => ("!", theme::WARNING),
                     "change" => ("▸", theme_accent(&data.theme)),
                     "tool" => ("·", MUTED),
                     _ => ("◦", Color::Reset),
                 };
-                let marker = if index == state.selected { "›" } else { " " };
+                let marker = if index == state.selected { "▎" } else { " " };
                 ListItem::new(vec![
                     Line::from(vec![
+                        Span::styled(marker, Style::default().fg(theme_accent(&data.theme))),
                         Span::styled(
-                            format!("{marker} {glyph} "),
+                            format!(" {glyph} "),
                             semantic_style(&data.theme, color).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
@@ -422,7 +433,7 @@ fn render_activity(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot, stat
         .block(
             Block::default()
                 .borders(Borders::LEFT)
-                .border_style(Style::default().fg(MUTED))
+                .border_style(Style::default().fg(theme::HAIRLINE))
                 .title(Span::styled(
                     "  RECENT SIGNAL  ",
                     Style::default()
@@ -430,7 +441,11 @@ fn render_activity(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot, stat
                         .add_modifier(Modifier::BOLD),
                 )),
         )
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        .highlight_style(
+            Style::default()
+                .bg(theme::SELECTED)
+                .add_modifier(Modifier::BOLD),
+        );
     let mut list_state =
         ListState::default().with_selected((!data.activity.is_empty()).then_some(state.selected));
     frame.render_stateful_widget(list, area, &mut list_state);
@@ -462,9 +477,9 @@ fn render_context(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
                     semantic_style(
                         &data.theme,
                         if validation == "PASSED" {
-                            Color::Green
+                            theme::PASS
                         } else {
-                            Color::Yellow
+                            theme::WARNING
                         },
                     ),
                 ),
@@ -491,9 +506,9 @@ fn render_context(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
     ))];
     if let Some(validation) = &data.validation {
         let color = if validation.status == "PASSED" {
-            Color::Green
+            theme::PASS
         } else {
-            Color::Red
+            theme::FAILED
         };
         lines.push(Line::from(Span::styled(
             format!("  {}", diff_view::safe_text(&validation.status)),
@@ -534,7 +549,7 @@ fn render_context(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
             .rev()
         {
             let (glyph, color) = match item.status.as_str() {
-                "completed" => ("✓", Color::Green),
+                "completed" => ("✓", theme::PASS),
                 "in_progress" => ("●", theme_accent(&data.theme)),
                 _ => ("○", MUTED),
             };
@@ -569,22 +584,40 @@ fn render_context(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
 }
 
 fn render_footer(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
-    let text = if area.width < 90 {
-        "↑↓ move · enter inspect · ? help · q return".to_string()
-    } else {
-        let validation_key = if data.validation.is_some() {
-            "   v validation"
-        } else {
-            ""
-        };
-        format!(
-            " ↑↓ navigate   enter detail   ? help{validation_key}                         q return to REPL "
-        )
-    };
-    frame.render_widget(
-        Paragraph::new(text).style(Style::default().fg(MUTED).bg(SURFACE)),
-        area,
-    );
+    let mut actions = vec![
+        ("↑↓", "move"),
+        ("enter", "inspect"),
+        ("?", "help"),
+        ("q", "return"),
+    ];
+    if data.validation.is_some() {
+        actions.push(("v", "validation"));
+    }
+    render_dock(frame, area, &actions);
+}
+
+/// Fit whole actions, never orphaning a key or slicing a wide character.
+fn render_dock(frame: &mut ratatui::Frame, area: Rect, actions: &[(&str, &str)]) {
+    let key = Style::default().fg(theme::KEY).add_modifier(Modifier::BOLD);
+    let label = Style::default().fg(theme::LABEL);
+    let mut spans = vec![Span::raw("  ")];
+    let mut remaining = usize::from(area.width.saturating_sub(4));
+    for &(shortcut, action) in actions {
+        let separator = if spans.len() == 1 { "" } else { " · " };
+        let width = unicode_width::UnicodeWidthStr::width(shortcut)
+            + unicode_width::UnicodeWidthStr::width(action)
+            + separator.chars().count()
+            + 1;
+        if width <= remaining {
+            spans.extend([
+                Span::styled(separator, label),
+                Span::styled(shortcut, key),
+                Span::styled(format!(" {action}"), label),
+            ]);
+            remaining -= width;
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_detail(frame: &mut ratatui::Frame, data: &Snapshot, state: &AppState) {
@@ -624,7 +657,7 @@ fn render_detail(frame: &mut ratatui::Frame, data: &Snapshot, state: &AppState) 
                     diff_view::safe_text(&item.title)
                 ))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme_accent(&data.theme)))
+                .border_style(Style::default().fg(theme::HAIRLINE))
                 .style(Style::default().bg(SURFACE)),
         ),
         area,
@@ -651,17 +684,17 @@ fn render_validation(frame: &mut ratatui::Frame, data: &Snapshot, state: &AppSta
                 Block::default()
                     .title("  VALIDATION RECEIPT  ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(theme_accent(&data.theme)))
+                    .border_style(Style::default().fg(theme::HAIRLINE))
                     .style(Style::default().bg(SURFACE)),
             ),
         area,
     );
 }
 
-fn render_help(frame: &mut ratatui::Frame, data: &Snapshot, state: &AppState) {
+fn render_help(frame: &mut ratatui::Frame, state: &AppState) {
     let area = centered(frame.area(), 64, 14);
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new("Navigate activity   ↑/↓ or j/k\nInspect selected item   enter or d\nInspect validation   v\nScroll detail   ↑/↓\nClose detail/help   Esc\nReturn to REPL   q\n\nThe session view summarizes activity. Full tool output remains available in each evidence view.").scroll((state.scroll, 0)).wrap(Wrap { trim: false }).block(Block::default().title("  NEXUS KEYS  ").borders(Borders::ALL).border_style(Style::default().fg(theme_accent(&data.theme))).style(Style::default().bg(SURFACE))), area);
+    frame.render_widget(Paragraph::new("Navigate activity   ↑/↓ or j/k\nInspect selected item   enter or d\nInspect validation   v\nScroll detail   ↑/↓\nClose detail/help   Esc\nReturn to REPL   q\n\nThe session view summarizes activity. Full tool output remains available in each evidence view.").scroll((state.scroll, 0)).wrap(Wrap { trim: false }).block(Block::default().title("  NEXUS KEYS  ").borders(Borders::ALL).border_style(Style::default().fg(theme::HAIRLINE)).style(Style::default().bg(SURFACE))), area);
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -848,22 +881,22 @@ mod tests {
     }
 
     #[test]
-    fn terminal_themes_use_configured_surfaces_and_ansi_accents() {
-        assert_eq!(ACCENT, Color::Cyan);
-        assert_eq!(MUTED, Color::Reset);
-        assert_eq!(SURFACE, Color::Reset);
-        assert_eq!(theme_accent("catppuccin"), Color::Cyan);
-        assert_eq!(theme_accent("nord"), Color::Cyan);
-        assert_eq!(theme_accent("dracula"), Color::Magenta);
+    fn terminal_themes_use_tonal_surfaces_and_preset_accents() {
+        assert_eq!(ACCENT, theme::ACCENT);
+        assert_eq!(MUTED, Color::Rgb(125, 133, 144));
+        assert_eq!(SURFACE, Color::Rgb(20, 23, 29));
+        assert_eq!(theme_accent("catppuccin"), Color::Rgb(0x89, 0xb4, 0xfa));
+        assert_eq!(theme_accent("nord"), Color::Rgb(0x88, 0xc0, 0xd0));
+        assert_eq!(theme_accent("dracula"), Color::Rgb(0xbd, 0x93, 0xf9));
         assert_eq!(theme_accent("monochrome"), Color::Reset);
     }
 
     #[test]
     fn monochrome_theme_uses_text_semantics_and_a_readable_brand_badge() {
         for (color, modifier) in [
-            (Color::Green, Modifier::BOLD),
-            (Color::Yellow, Modifier::UNDERLINED),
-            (Color::Red, Modifier::REVERSED),
+            (theme::PASS, Modifier::BOLD),
+            (theme::WARNING, Modifier::UNDERLINED),
+            (theme::FAILED, Modifier::BOLD | Modifier::UNDERLINED),
         ] {
             let style = semantic_style("monochrome", color);
             assert_eq!(style.fg, Some(Color::Reset));
@@ -874,7 +907,31 @@ mod tests {
         }
         let badge = badge_style("monochrome");
         assert!(badge.fg.is_none() || badge.fg == Some(Color::Reset));
-        assert!(badge.add_modifier.contains(Modifier::REVERSED));
+        assert!(badge.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn monochrome_preset_overrides_rgb_capability() {
+        let mut data = fixture();
+        data.theme = "monochrome".into();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        draw_snapshot(
+            &mut terminal,
+            &data,
+            &mut AppState::default(),
+            theme::Depth::TrueColor,
+        )
+        .unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .all(|cell| cell.fg == Color::Reset
+                    && cell.bg == Color::Reset
+                    && !cell.modifier.contains(Modifier::REVERSED))
+        );
     }
 
     #[test]
@@ -891,7 +948,7 @@ mod tests {
         assert!(
             cells
                 .iter()
-                .any(|cell| cell.symbol() == "N" && cell.modifier.contains(Modifier::REVERSED))
+                .any(|cell| cell.symbol() == "▎" && cell.modifier.contains(Modifier::BOLD))
         );
     }
 
