@@ -336,7 +336,7 @@ not run. It exits 2 when the hooks deny the call.
 The JSON Schema of the file, the input, the answer and the approval store is
 [`docs/protocol/hooks-v1.schema.json`](protocol/hooks-v1.schema.json).
 
-## Operator integrator registration (v1.4.1 development)
+## Operator integrator registration (v1.4.1)
 
 Run `nexus integrators list --json` from the project directory to inspect
 `~/.config/nexus/integrators.json`. It reports the name, required mode,

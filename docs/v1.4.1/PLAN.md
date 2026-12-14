@@ -1,6 +1,6 @@
 # Nexus Code v1.4.1: plan
 
-**Status** — Owner decisions recorded on 2026-12-13. Implementation and qualification remain pending.<br>
+**Status** — Owner decisions recorded on 2026-12-13. WP1 to WP12 are merged on `release/v1.4.1`; X-1, the S-2 qualification rows and the release (WP13) remain pending.<br>
 **Base:** `release/v1.4.1` at `5986c1e2` (2026-12-13). It contains the `v1.4.0` tag (`83c62d7a`); the code under `cli/src` and `core/src` is identical between the two.<br>
 **Specs:** [`WORKTREE_HARDENING_SPEC.md`](WORKTREE_HARDENING_SPEC.md) (P1–P4), [`GUARD_INTEGRATION_SPEC.md`](GUARD_INTEGRATION_SPEC.md) (SDK-8: F-16 to F-18, N1–N12)<br>
 **Previous release spec:** [`../v1.4.0/SDK.md`](../v1.4.0/SDK.md)
@@ -101,7 +101,7 @@ The longest dependency chain is WP0 → WP5 → WP6 → WP8 / WP9 → WP10 → W
 
 ## 5. Housekeeping on the release branch (maintainer)
 
-`AGENTS.md` ("Release branches") and `CONTRIBUTING.md` (compare-URL example) still name `release/v1.4.0` as the current release branch. Update both to `release/v1.4.1` in a maintainer PR, so that external contributors and agents branch from the right base. This plan does not change them.
+[DONE 2026-12-14] `AGENTS.md` (#1349) and the `CONTRIBUTING.md` compare URL (#1339) now name `release/v1.4.1`. The original instruction was: update both to `release/v1.4.1` in a maintainer PR, so that external contributors and agents branch from the right base. This plan does not change them.
 
 ## 6. Owner decisions (2026-12-13)
 
