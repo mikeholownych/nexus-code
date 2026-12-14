@@ -107,7 +107,7 @@ import {
 } from "./core/context_discovery.js";
 import { managedPolicy } from "./core/policy_runtime.js";
 import { buildTurnResultImpl, runTurnImpl } from "./core/run_turn.js";
-import { DuplicateReads } from "./core/duplicate_reads.js";
+import { DuplicateReads, readFingerprint } from "./core/duplicate_reads.js";
 import { dispatchToolCallImpl } from "./core/dispatch_tool_call.js";
 import type { NeedsInputOption, NeedsInputQuestion } from "./core/needs_input.js";
 import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
@@ -4843,7 +4843,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     const toolName = call.function.name;
     // Direct dispatcher callers have no model conversation to reuse. Unknown state cannot prove a repeat.
     if (actor === "agent" && this.duplicateReads && !this.stateIdentityUncertainty && this.turnStartState !== "unknown") {
-      const error = this.duplicateReads.before(call);
+      const error = this.duplicateReads.before(call, () => readFingerprint(call, this.activeWorktree?.worktreePath ?? this.config.workspace, () => this.workspaceStateIdentity()));
       if (error) {
         return {
           shouldExit: false,

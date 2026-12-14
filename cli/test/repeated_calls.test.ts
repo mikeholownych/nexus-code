@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import "./helpers/leak_guard.js";
 import { AutonomousAgent } from "../src/agent.js";
-import { DuplicateReads } from "../src/core/duplicate_reads.js";
+import os from "node:os";
+import path from "node:path";
+import { DuplicateReads, readFingerprint } from "../src/core/duplicate_reads.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { startGateway, makeRepo, Reply } from "./helpers/fixtures.js";
 import { assertTurnResultInvariants, summarizeTurn, type TurnResult } from "../src/core/turn.js";
@@ -327,4 +329,51 @@ test("failed and compacted reads can be reacquired", () => {
   guard.retain(new Set());
   assert.equal(guard.before(call), undefined);
   assert.match(guard.before(call)!, /^Duplicate tool call blocked/);
+});
+
+describe("duplicate read guard: a read of something that changed is a new read", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dup-guard-"));
+  const call = (id: string, name: string, args: object) => ({ id, type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
+  const asked = (guard: DuplicateReads, c: ReturnType<typeof call>, state = "state") => guard.before(c, () => readFingerprint(c, dir, () => state));
+
+  test("a log that grows between two identical tails is read again", () => {
+    const log = path.join(dir, "build.log");
+    fs.writeFileSync(log, "line 1\n");
+    const guard = new DuplicateReads();
+    const tail = (id: string) => call(id, "run_command", { command: "tail -n 20 build.log" });
+    assert.equal(asked(guard, tail("a")), undefined);
+    assert.match(asked(guard, tail("b"))!, /^Duplicate tool call blocked/, "an unchanged file is still a duplicate");
+    fs.appendFileSync(log, "line 2, written by a background job\n");
+    assert.equal(asked(guard, tail("c")), undefined);
+    assert.doesNotMatch(String(asked(guard, tail("d"))), /STOP/, "the streak restarted with the new read");
+  });
+
+  test("a file rewritten by another process is read again, an untouched one is not", () => {
+    fs.writeFileSync(path.join(dir, "a.txt"), "one\n");
+    fs.writeFileSync(path.join(dir, "b.txt"), "other\n");
+    const guard = new DuplicateReads();
+    const read = (id: string, file: string) => call(id, "read_file", { path: file });
+    assert.equal(asked(guard, read("1", "a.txt")), undefined);
+    assert.equal(asked(guard, read("2", "b.txt")), undefined);
+    fs.writeFileSync(path.join(dir, "a.txt"), "one, edited elsewhere\n");
+    assert.equal(asked(guard, read("3", "a.txt")), undefined);
+    assert.match(asked(guard, read("4", "b.txt"))!, /^Duplicate tool call blocked/);
+  });
+
+  test("a read with no file operand follows the workspace state identity", () => {
+    const guard = new DuplicateReads();
+    const status = (id: string) => call(id, "git_status", {});
+    assert.equal(asked(guard, status("1"), "state-1"), undefined);
+    assert.match(asked(guard, status("2"), "state-1")!, /^Duplicate tool call blocked/);
+    assert.equal(asked(guard, status("3"), "state-2"), undefined);
+  });
+
+  test("a failed read releases only its own reservation", () => {
+    fs.writeFileSync(path.join(dir, "c.txt"), "c\n");
+    const guard = new DuplicateReads();
+    const read = call("1", "read_file", { path: "c.txt" });
+    assert.equal(asked(guard, read), undefined);
+    guard.failed(read);
+    assert.equal(asked(guard, call("2", "read_file", { path: "c.txt" })), undefined);
+  });
 });
