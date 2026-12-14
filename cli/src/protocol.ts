@@ -576,9 +576,11 @@ export function shellTitle(args: Record<string, unknown>): string {
   const globValue = "(?:'[\\w*?.\\[\\]/-]{1,60}'|\"[\\w*?.\\[\\]/-]{1,60}\"|[\\w.-]+)";
   const find = new RegExp(`^find(?: +([\\w./-]+))?((?: +(?:-(?:name|iname|path) +${globValue}|-type +[fdl]|-(?:maxdepth|mindepth) +\\d{1,2}|-print))*)$`).exec(source);
   if (find) return pathOk(find[1]) ? titled("Find files", "Find files", find[1]) : fallback;
-  const listing = /^(?:ls|tree)(?: +-[aAdfFghHlpRrSstuUx1]{1,8}| +-L +\d{1,2})*(?: +([\w./-]+))?$/.exec(source);
+  const listing = /^(?:ls(?: +-[aAdfFghHlpRrSstuUx1]{1,8})*|tree(?: +-[aAdfFghlpsSrtuUCnx1]{1,8}| +-L +\d{1,2})*)(?: +([\w./-]+))?$/.exec(source);
   if (listing) return pathOk(listing[1]) ? titled("List files", "List", listing[1]) : fallback;
-  const search = /^(?:rg|grep)(?: +-[rRnilEFwHhsIcvaP]{1,8}){0,3} +(?:'(?!-)[^'\n]{1,80}'|"(?!-)[^"$`\\\n]{1,80}"|[\w.:/+][\w.:/+-]*)(?: +([\w./-]+))?$/.exec(source);
+  // Only argument-free options are accepted, per tool: `rg -E enc` and `rg -r text` take a value, so they fall back.
+  const operand = "(?:'(?!-)[^'\\n]{1,80}'|\"(?!-)[^\"$`\\\\\\n]{1,80}\"|[\\w.:/+][\\w.:/+-]*)";
+  const search = new RegExp(`^(?:rg(?: +-[nilwsvcHhFaP]{1,8}){0,3}|grep(?: +-[rRnilEFwHhsIcvaP]{1,8}){0,3}) +${operand}(?: +([\\w./-]+))?$`).exec(source);
   if (search) return pathOk(search[1]) ? titled("Search repository", "Search", search[1]) : fallback;
   const words = tokens(source.replace(/(^| +)(["'])([\w./:+-]+)\2(?= |$)/g, "$1$3"));
   if (!words) return fallback;
