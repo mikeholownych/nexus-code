@@ -1,6 +1,6 @@
 # Nexus Code v1.4.1: plan
 
-**Status** — Owner decisions recorded on 2026-12-13. WP1 to WP12 are merged on `release/v1.4.1`; X-1, the S-2 qualification rows and the release (WP13) remain pending.<br>
+**Status** — Owner decisions recorded on 2026-12-13. WP1 to WP12 are merged on `release/v1.4.1`; X-1, the S-2 qualification rows, the TUI work (§2.3) and the release (WP13) remain pending.<br>
 **Base:** `release/v1.4.1` at `5986c1e2` (2026-12-13). It contains the `v1.4.0` tag (`83c62d7a`); the code under `cli/src` and `core/src` is identical between the two.<br>
 **Specs:** [`WORKTREE_HARDENING_SPEC.md`](WORKTREE_HARDENING_SPEC.md) (P1–P4), [`GUARD_INTEGRATION_SPEC.md`](GUARD_INTEGRATION_SPEC.md) (SDK-8: F-16 to F-18, N1–N12)<br>
 **Previous release spec:** [`../v1.4.0/SDK.md`](../v1.4.0/SDK.md)
@@ -60,6 +60,11 @@ This plan does not re-specify them. Their test plan is the S-2 row in `SECURITY_
 - migration rows 2–9 and 13.
 
 Only row 10 (serve-mcp) is in this plan, as N11.
+
+### 2.3 Added after the plan (owner, 2026-12-14)
+
+- **TUI work** is part of v1.4.1. Its specification and work packages are being written by Codex (claims `V141_TUI_SPEC`, `V141_UI*`) and are not yet on this branch. Add them here, with their done-when and their place in the WP13 gate, when that spec lands.
+- **Duplicate-tool-call loop guard** (PR #1357, feat/duplicate-tool-call-guard): a fix for redundant reads the owner observed. It is not a plan item and is in v1.4.1 on the owner's decision.
 
 **Not in v1.4.1:** macOS stays `best-effort` (officially planned), and Windows stays `planned`. A later v1.4.x release formalizes both. WSL is supported through the Linux client. No support level is raised by this release.
 
