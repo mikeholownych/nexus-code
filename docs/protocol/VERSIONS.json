@@ -88,5 +88,10 @@
     "protocol": 1,
     "schemaSha256": "be7e82d289f76a5e8017bfe6a88ff649218e102f0565518ae08e747d540564ef",
     "note": "Add gate.status and gate.status.result for read-only verification queries on protocol v1."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "1258b229016c29dc21313109a1a82468f20b6b3a0220b35e9b75fc8e2e0a93aa",
+    "note": "Add optional integrator_events_dropped to turn.result for observe-only integrator event loss; additive protocol v1 change."
   }
 ]

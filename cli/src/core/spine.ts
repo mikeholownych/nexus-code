@@ -17,7 +17,7 @@ import type { SkillAttribution } from "./skill_activation.js";
 import { sandboxDenialEvent, sandboxEngineLabel, type SandboxDenialEvent } from "../sandbox_events.js";
 import type { HookRunSummary } from "./hooks.js";
 import { validateAgainstJsonSchema } from "./json_schema.js";
-import type { IntegratorEvidence } from "./context_admission.js";
+import type { IntegratorAnnotation, IntegratorEvidence } from "./context_admission.js";
 
 export interface InvocationRequest {
   integratorCallId?: string;
@@ -121,6 +121,8 @@ export interface ContextAdmissionDecision {
 
 export interface ExecutionReceipt {
   integrator?: IntegratorEvidence | null;
+  /** N9: what the integrator said about this call. Untrusted, stored by id and hash, never an input to a gate. */
+  integratorAnnotations?: IntegratorAnnotation[];
   /** Immutable invocation identity (EXEC-002) */
   invocationId: string;
   /** Owning task identity (EXEC-002) */

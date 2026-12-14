@@ -73,6 +73,8 @@ async function runSidecarTurn(options: {
     hasUnverifiedChanges() { return false; },
     getMessages() { return []; },
     getCompletionSummary() { return undefined; },
+    integratorEventsDropped() { return 0; },
+    observeIntegrator() {},
     getObjective() { return undefined; },
     getSandboxDenialEvents() { return []; },
     getApprovalMode() { return "read-only"; },
