@@ -8,16 +8,32 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ## [Unreleased]
 
+Work for v1.4.1 lands on `release/v1.4.1`. It is not released; qualification (X-1 and the S-2 rows) is pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
+
 ### Added
 
+- **Integrator registration.** An operator can register one program in `~/.config/nexus/integrators.json`. Nexus asks it about every tool call, in every session type including `serve-mcp`, after the operator's `pre-tool` hooks. The program can answer `none`, `deny` or `escalate`; it cannot approve anything. A required integrator fails closed on a crash, timeout or malformed answer, and an invalid file refuses every call. Receipts record `integrator` provenance. See [`docs/HOOKS.md`](docs/HOOKS.md) and [`docs/INTEGRATION_GUIDE.md`](docs/INTEGRATION_GUIDE.md).
+- `nexus integrators list --json`, and `nexus doctor` checks for the registration, program resolution, the handshake and a `pre-tool` hook that runs the same program.
+- Published integrator schemas (`docs/protocol/integrators-v1.schema.json`, `integrator-v1.schema.json`), version ledgers and wire examples, with a generation check in CI.
+- Observe-only events (call receipts, and in sidecar sessions `tool.detail` and `turn.result`) for a registered integrator with `events: true`, through a bounded queue. Lost events are counted in `integrator_events_dropped` on the sidecar `turn.result`.
+- `annotation` messages (id and SHA-256) from an integrator. Nexus stores them on the receipt as untrusted data and no gate reads them.
+- **Gate status.** `nexus worktree gate-status [<branch>] [--json]` and the sidecar command `gate.status` with `NexusClient.gateStatus()` (SDK API v3) report whether the verification record would let `nexus worktree merge` proceed. They are read-only and create no receipt key.
+- `nexus_verify` in `serve-mcp` runs through the execution spine and returns the same gate status.
 - An integration guide for security layers (`docs/INTEGRATION_GUIDE.md`) with a runnable example integrator (`examples/integrator/guard_example.py`), covered by a test.
-- A registered integrator with `events: true` receives observe-only events (call receipts, and in sidecar sessions `tool.detail` and `turn.result`) through a bounded queue. Lost events are counted in `integrator_events_dropped` on the sidecar `turn.result`.
-- An integrator may attach `annotation` messages (id and SHA-256) to a call. Nexus stores them on the receipt as untrusted data and no gate reads them.
 
 ### Changed
 
 - Use lowercase subcommands with `nexus worktree`. Slash commands remain case-insensitive.
-- Waiving a missing merge receipt from the CLI requires an interactive terminal and typing `waive`. For automation, run the verifier through a Nexus session in the worktree. Merging outside Nexus with Git leaves no Nexus waiver record.
+- Waiving a missing merge receipt from the CLI requires an interactive terminal and typing `waive`. For automation, run the verifier through a Nexus session in the worktree. Merging outside Nexus with Git leaves no Nexus record.
+- When plugin middleware rewrites a call's arguments, hooks and the integrator now review the rewritten call before it runs. A refusal reports `MIDDLEWARE_REWRITE_DENIED`.
+- `docs/HOOKS.md` now states that `serve-mcp` runs operator `pre-tool` hooks, which it already did.
+
+### Fixed
+
+- The Linux seccomp filter denies `clone` with namespace flags and the new mount API calls (`open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`).
+- The Bubblewrap network proxy directory is no longer removed while the sandbox supervisor still needs it, and a stalled TLS handshake to an upstream proxy now times out.
+- `NexusClient.connect()` rejects a malformed `initialized` payload, and a stream read to completion no longer causes a spurious `BUSY` on the next call.
+- The lane check reads every page of a large pull request's files, and the npm publish guard no longer misses a publish step after a comment or behind a quoted or anchored job key.
 
 ## [v1.4.0] - 2026-12-13
 

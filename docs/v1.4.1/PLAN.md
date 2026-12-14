@@ -1,6 +1,6 @@
 # Nexus Code v1.4.1: plan
 
-**Status** — Owner decisions recorded on 2026-12-13. Implementation and qualification remain pending.<br>
+**Status** — Owner decisions recorded on 2026-12-13. WP1 to WP12 are merged on `release/v1.4.1`; X-1, the S-2 qualification rows, the TUI work (§2.3) and the release (WP13) remain pending.<br>
 **Base:** `release/v1.4.1` at `5986c1e2` (2026-12-13). It contains the `v1.4.0` tag (`83c62d7a`); the code under `cli/src` and `core/src` is identical between the two.<br>
 **Specs:** [`WORKTREE_HARDENING_SPEC.md`](WORKTREE_HARDENING_SPEC.md) (P1–P4), [`GUARD_INTEGRATION_SPEC.md`](GUARD_INTEGRATION_SPEC.md) (SDK-8: F-16 to F-18, N1–N12)<br>
 **Previous release spec:** [`../v1.4.0/SDK.md`](../v1.4.0/SDK.md)
@@ -61,6 +61,11 @@ This plan does not re-specify them. Their test plan is the S-2 row in `SECURITY_
 
 Only row 10 (serve-mcp) is in this plan, as N11.
 
+### 2.3 Added after the plan (owner, 2026-12-14)
+
+- **TUI work** is part of v1.4.1. Its specification and work packages are being written by Codex (claims `V141_TUI_SPEC`, `V141_UI*`) and are not yet on this branch. Add them here, with their done-when and their place in the WP13 gate, when that spec lands.
+- **Duplicate-tool-call loop guard** (PR #1357, feat/duplicate-tool-call-guard): a fix for redundant reads the owner observed. It is not a plan item and is in v1.4.1 on the owner's decision.
+
 **Not in v1.4.1:** macOS stays `best-effort` (officially planned), and Windows stays `planned`. A later v1.4.x release formalizes both. WSL is supported through the Linux client. No support level is raised by this release.
 
 ## 3. Work packages and order
@@ -101,7 +106,7 @@ The longest dependency chain is WP0 → WP5 → WP6 → WP8 / WP9 → WP10 → W
 
 ## 5. Housekeeping on the release branch (maintainer)
 
-`AGENTS.md` ("Release branches") and `CONTRIBUTING.md` (compare-URL example) still name `release/v1.4.0` as the current release branch. Update both to `release/v1.4.1` in a maintainer PR, so that external contributors and agents branch from the right base. This plan does not change them.
+[DONE 2026-12-14] `AGENTS.md` (#1349) and the `CONTRIBUTING.md` compare URL (#1339) now name `release/v1.4.1`. The original instruction was: update both to `release/v1.4.1` in a maintainer PR, so that external contributors and agents branch from the right base. This plan does not change them.
 
 ## 6. Owner decisions (2026-12-13)
 
