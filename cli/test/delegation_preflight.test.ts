@@ -177,6 +177,18 @@ test("flat provider schema preserves named inputs and specialist descriptions", 
   assert.ok(source.function.parameters.allOf);
 });
 
+test("a gateway receives a schema without conditional or property-name keywords, and its other tools are untouched", () => {
+  const source = spawnSubagentCapability.toolDefinition!;
+  const other = { type: "function" as const, function: { name: "read_file", description: "r", parameters: { type: "object" as const, properties: { path: { type: "string" } }, required: ["path"] } } };
+  const [tool, same] = adaptToolDefinitionsForServer("gateway", [source, other]);
+  const text = JSON.stringify(tool.function.parameters);
+  for (const keyword of ["allOf", "\"if\"", "\"then\"", "propertyNames", "maxProperties"]) assert.equal(text.includes(keyword), false, keyword);
+  assert.ok(tool.function.parameters.properties.inputs.properties?.authorized_scope, "named inputs stay");
+  assert.match(tool.function.description, /security_reviewer: unified_diff, authorized_scope/);
+  assert.equal(same, other, "a tool that needs no change is the same object");
+  assert.ok(JSON.stringify(source.function.parameters).includes("propertyNames"), "the canonical definition is not mutated");
+});
+
 test("durable parent abort drains both runners and sends attributed sidecar events", async (t) => {
   const clock = fakeClock();
   const workspace = makeRepo();

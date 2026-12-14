@@ -6,16 +6,26 @@ const constrainedToolNames: ReadonlySet<string> = new Set(GBNF_TOOL_ALLOWLIST);
 
 /** Enable only vLLM's documented strict function-schema path for the bounded tool grammar pilot. */
 export function adaptToolDefinitionsForServer(serverKind: ServerKind, tools: ToolDefinition[]): ToolDefinition[] {
-  if (tools.length === 0 || serverKind === "gateway") return tools;
+  if (tools.length === 0) return tools;
 
   let changed = false;
   const adapted = tools.map((tool) => {
-    // Local grammars need a flat schema. The description still enumerates every profile contract.
+    // Local grammars need a flat schema, and so does a gateway, whose upstream providers are not known: some reject
+    // conditional and property-name keywords in a function declaration. The description still enumerates every
+    // profile contract, and the delegation preflight enforces the per-profile inputs on the server side.
     if (tool.function.name === "spawn_subagent" && tool.function.parameters.allOf) {
       const { allOf: _branches, ...parameters } = tool.function.parameters;
+      if (serverKind === "gateway") {
+        const { inputs, ...others } = parameters.properties ?? {};
+        if (inputs) {
+          const { propertyNames: _names, maxProperties: _max, ...flatInputs } = inputs as Record<string, unknown>;
+          parameters.properties = { ...others, inputs: flatInputs } as typeof parameters.properties;
+        }
+      }
       changed = true;
       return { ...tool, function: { ...tool.function, parameters } };
     }
+    if (serverKind === "gateway") return tool;
     if (serverKind !== "vllm" || tool.type !== "function" || !constrainedToolNames.has(tool.function.name)) return tool;
     changed = true;
     return {
