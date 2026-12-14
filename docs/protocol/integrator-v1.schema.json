@@ -1,0 +1,378 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "integrator v1",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "hello"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "nexus_version": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "session_kind": {
+          "enum": [
+            "agent",
+            "subagent",
+            "operation_unit",
+            "sidecar",
+            "acp",
+            "serve_mcp",
+            "bang_command"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "schema_version",
+        "nexus_version",
+        "platform",
+        "session_kind"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "hello"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.+-]{1,64}$"
+        },
+        "accepts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "contains": {
+            "const": "decide"
+          }
+        }
+      },
+      "required": [
+        "type",
+        "schema_version",
+        "name",
+        "version",
+        "accepts"
+      ],
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "decide"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "nexus_version": {
+          "type": "string"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "operation_id": {
+          "type": "string"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "rewrite": {
+          "type": "boolean"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "permission_mode": {
+          "type": "string"
+        },
+        "session_kind": {
+          "enum": [
+            "agent",
+            "subagent",
+            "operation_unit",
+            "sidecar",
+            "acp",
+            "serve_mcp",
+            "bang_command"
+          ]
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "known_tool": {
+          "type": "boolean"
+        },
+        "effect": {
+          "type": "string"
+        },
+        "tool_input": {
+          "type": "object"
+        },
+        "worktree": {
+          "type": "object",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "head": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "branch",
+            "head"
+          ],
+          "additionalProperties": false
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 600000
+        }
+      },
+      "required": [
+        "type",
+        "schema_version",
+        "nexus_version",
+        "session_id",
+        "operation_id",
+        "call_id",
+        "rewrite",
+        "cwd",
+        "permission_mode",
+        "session_kind",
+        "tool_name",
+        "known_tool",
+        "effect",
+        "tool_input",
+        "deadline_ms"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "decision"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "decision": {
+          "enum": [
+            "none",
+            "deny",
+            "escalate"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 500
+        }
+      },
+      "required": [
+        "type",
+        "call_id",
+        "decision",
+        "reason"
+      ],
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "annotation"
+        },
+        "call_id": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "type",
+        "call_id",
+        "id",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "event"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "event": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "receipt"
+                },
+                "invocation_id": {
+                  "type": "string"
+                },
+                "tool_name": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "success": {
+                  "type": "boolean"
+                },
+                "denial_reason": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "error": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "output": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "duration_ms": {
+                  "type": "number"
+                },
+                "timestamp": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "invocation_id",
+                "tool_name",
+                "status",
+                "success",
+                "denial_reason",
+                "error",
+                "output",
+                "duration_ms",
+                "timestamp"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "tool.detail"
+                },
+                "evidence": {
+                  "type": "string"
+                },
+                "tool": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string"
+                },
+                "args": {
+                  "type": "string",
+                  "maxLength": 4096
+                },
+                "output": {
+                  "type": "string",
+                  "maxLength": 4096
+                }
+              },
+              "required": [
+                "kind",
+                "evidence",
+                "tool",
+                "status",
+                "args",
+                "output"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "turn.result"
+                },
+                "turn_id": {
+                  "type": "string"
+                },
+                "heading": {
+                  "type": "string"
+                },
+                "line": {
+                  "type": "string"
+                },
+                "execution": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "turn_id",
+                "heading",
+                "line",
+                "execution"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "schema_version",
+        "session_id",
+        "event"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

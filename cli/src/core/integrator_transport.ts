@@ -26,6 +26,8 @@ export class IntegratorTransport {
   private stderr = Buffer.alloc(0);
   private readonly events: string[] = [];
   private accepted: string[] = [];
+  private finishHello!: (ok: boolean) => void;
+  readonly handshake = new Promise<boolean>(resolve => { this.finishHello = resolve; });
   version = "";
   closed = false;
   /** Observe-only events lost to a full queue, a closed process or a peer that does not take events. */
@@ -64,6 +66,7 @@ export class IntegratorTransport {
   close(failure: Failure = "UNAVAILABLE"): void {
     if (this.closed) return;
     this.closed = true;
+    this.finishHello(false);
     active.delete(this);
     for (const item of this.pending.values()) item.resolve({ failure });
     this.pending.clear();
@@ -143,6 +146,7 @@ export class IntegratorTransport {
           typeof reply.version !== "string" || !/^[\w.+-]{1,64}$/.test(reply.version) ||
           !Array.isArray(reply.accepts) || !reply.accepts.includes("decide")) return this.close();
       this.version = reply.version;
+      this.finishHello(true);
       this.accepted = reply.accepts.filter((item): item is string => typeof item === "string");
       for (const request of this.pending.values()) this.child.stdin.write(request.line);
       this.flush();

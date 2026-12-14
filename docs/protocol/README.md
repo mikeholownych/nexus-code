@@ -128,3 +128,17 @@ node scripts/gen_schedule_schema.mjs --check   # exit 1 when the schema or its l
 `SCHEDULE_VERSIONS.json` keys `SCHEDULE_FILE_VERSION` under the policy document's rule: the readers refuse any other version and any unknown key, so every added, removed or changed member bumps it. The job receipt's `schedule_occurrence` (optional) and `missed` (null or `{count, first, last, truncated?}`) came with BG-2 under the receipt rule above: an added optional member keeps the version, and `missed` had been reserved as always null. `cli/test/schedule_schema.test.ts` runs the comparison and validates every file a schedule produces.
 
 These schemas describe shape only. In the job record, in a start request and in the receipt `unattended` is the constant `true`: a job is a run with no operator present, and its receipt's `approval_mode` is `review` or `read-only`, never `auto`.
+
+## Integrator protocol v1
+
+The operator [registration schema](integrators-v1.schema.json) and the
+[NDJSON message schema](integrator-v1.schema.json) have separate version
+ledgers. The [wire examples](../../cli/test/fixtures/integrator/wire.jsonl)
+include both directions of the handshake, one decision exchange, an annotation
+and each observation kind. Apply the message schema to each decoded line.
+The [integration spec](../v1.4.1/GUARD_INTEGRATION_SPEC.md) also sets framing,
+deadlines, request correlation, file permissions and executable trust rules.
+
+From the repository root, run `node cli/scripts/gen_integrator_schema.mjs`
+to regenerate schemas and samples. Record any changed digest and the compatibility
+decision in the corresponding ledger. CI runs the same command with `--check`.

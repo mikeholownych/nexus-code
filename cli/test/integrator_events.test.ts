@@ -36,7 +36,10 @@ function setup(t: import("node:test").TestContext, mode: string, options: { even
     evidenceEmission: createEvidenceEmission({ emit: hooks.postToolEmission, integrator }) } });
   spine.registerHandler("read_file", async () => ({ success: true, output: "read sk-" + "x".repeat(32) + " " + "y".repeat(6000) }));
   const run = () => spine.execute({ invocationId: "one", toolName: "read_file", args: { path: "a" } }, { workspaceRoot: workspace });
-  const rows = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line)) : []);
+  // The peer may be mid-write: a line that is not complete JSON yet is simply not there yet.
+  const rows = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").flatMap(line => {
+    try { return line ? [JSON.parse(line)] : []; } catch { return []; }
+  }) : []);
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise(r => setTimeout(r, 50)); };
   return { run, rows, until, integrator };
 }

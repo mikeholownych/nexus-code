@@ -10,6 +10,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ### Added
 
+- An integration guide for security layers (`docs/INTEGRATION_GUIDE.md`) with a runnable example integrator (`examples/integrator/guard_example.py`), covered by a test.
 - A registered integrator with `events: true` receives observe-only events (call receipts, and in sidecar sessions `tool.detail` and `turn.result`) through a bounded queue. Lost events are counted in `integrator_events_dropped` on the sidecar `turn.result`.
 - An integrator may attach `annotation` messages (id and SHA-256) to a call. Nexus stores them on the receipt as untrusted data and no gate reads them.
 
