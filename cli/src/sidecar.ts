@@ -1888,6 +1888,7 @@ async function main(argv: string[]): Promise<void> {
   const config = await autoDetectModel(configured, { resuming: Boolean(options.resume) });
   config.surface = "tui";
   const app = createAdmittedApplicationCore(config, { homeDir: home });
+  if (!options.resume) await app.getAgent().discoverStartupContext();
   let hub: SessionSocketServer | undefined;
   const server = new SidecarServer({
     app,
