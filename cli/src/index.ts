@@ -311,6 +311,7 @@ async function startRepl(options: any): Promise<void> {
   if (config.provider || config.plannerProvider || config.coderProvider) console.error(pc.dim(describeTarget(config)));
   config.surface = "repl";
   const app = createAdmittedApplicationCore(config);
+  if (!options.resume && options.forkSession === undefined) await app.getAgent().discoverStartupContext();
   if (options.forkSession !== undefined) {
     try {
       const forked = startFork(app.getSessionManager(), options);
@@ -631,6 +632,9 @@ program
 
     if (!isJson && (config.provider || config.plannerProvider || config.coderProvider)) console.error(pc.dim(describeTarget(config)));
     const app = createAdmittedApplicationCore(config);
+    if ((options.resume === undefined || options.resume === false) && options.forkSession === undefined) {
+      await app.getAgent().discoverStartupContext();
+    }
 
     if (options.forkSession !== undefined) {
       try {

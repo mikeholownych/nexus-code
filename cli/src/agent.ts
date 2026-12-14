@@ -3,7 +3,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ToolCall, ToolDefinition } from "./types.js";
-import { LocalLlmClient } from "./client.js";
+import { LocalLlmClient, operatorSetting } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
 import { RustCoreBridge } from "./tools.js";
 import { ToolRegistry, createToolRegistry } from "./core/tool_registry.js";
@@ -3307,6 +3307,14 @@ export class AutonomousAgent {
     return this.lastRequestCount;
   }
 
+  /** Prime the session budget without turning an advertisement into a persistent operator cap. */
+  public async discoverStartupContext(): Promise<void> {
+    const { endpoint, model, provider, contextLimit } = this.config;
+    if (provider || contextLimit !== undefined || model === "local-model" ||
+        endpoint !== operatorSetting("LOCAL_LLM_ENDPOINT")) return;
+    await this.refreshCapabilities(this.client, "startup", false, AbortSignal.timeout(2_000));
+  }
+
   /**
    * Discovers (or refreshes) what the connection `client` advertises: context capacity, output allowance, limits
    * version, serving workers and request counting. Network only when nothing is known for this endpoint and model,
@@ -3326,7 +3334,9 @@ export class AutonomousAgent {
     try {
       found = await client.discoverAdvertisement(signal);
     } catch {
-      return; // cancelled: keep what is known
+      if (reason !== "startup") return; // cancelled: keep what is known
+      // Cache the failed probe too, so the first turn does not immediately wait for a second catalog read.
+      found = { state: "unavailable" };
     }
     this.capabilitiesCheckedAt = Date.now();
     // A temporarily unreadable catalog keeps the last valid advertisement for the same connection.
@@ -3347,7 +3357,7 @@ export class AutonomousAgent {
     this.capabilities = next;
     this.capabilitiesKey = key;
     client.setOutputAllowance?.(next.outputAllowance);
-    if (changed) {
+    if (changed && reason !== "startup") {
       const line = `[provider_capabilities] reason=${reason} model=${next.model} ${describeCapabilities(next)}`;
       if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(line);
       if (current && this.capabilitiesKey === key && this.activeTurn) {
