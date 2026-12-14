@@ -409,7 +409,11 @@ impl crossterm::Command for WheelAndClick {
 
 #[cfg(unix)]
 fn enable_mouse() -> io::Result<()> {
-    execute!(io::stdout(), WheelAndClick)
+    execute!(
+        io::stdout(),
+        WheelAndClick,
+        crossterm::event::EnableFocusChange
+    )
 }
 
 /// Windows consoles report mouse input through their own API, which crossterm's capture command drives.
@@ -424,6 +428,8 @@ fn restore_input_modes() {
     let mut out = io::stdout();
     if MOUSE_ON.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, DisableMouseCapture);
+        #[cfg(unix)]
+        let _ = execute!(out, crossterm::event::DisableFocusChange);
     }
     if KEYBOARD_ON.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
@@ -444,7 +450,7 @@ fn restore_input_modes_unlocked() {
         }
     };
     if MOUSE_ON.swap(false, Ordering::SeqCst) {
-        write(b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
+        write(b"\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
     }
     if KEYBOARD_ON.swap(false, Ordering::SeqCst) {
         write(b"\x1b[<1u");
@@ -867,6 +873,7 @@ fn event_loop(
                 app.state.on_paste(&text);
                 None
             }
+            TermEvent::FocusGained => app.state.refresh_gate(),
             TermEvent::Resize(_, _) => None,
             // Wheel and left button only: releases and anything else neither act nor redraw.
             TermEvent::Mouse(mouse) if is_wheel(&mouse) => apply_wheel_run(

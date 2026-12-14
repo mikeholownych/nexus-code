@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
 import { recordVerification, workingState, hasVerification } from "../src/worktrunk/verification.js";
@@ -54,6 +55,8 @@ test("read-only gate-status agrees with merge and leaves home, registry and Git 
       assert.equal(status.schema_version, 1);
       assert.equal(status.reason, reason);
       assert.equal(status.valid, reason === "match");
+      if (status.valid) assert.match(status.receipt_digest, /^[0-9a-f]{64}$/);
+      else assert.equal(status.receipt_digest, undefined);
       assert.equal(status.branch, "feat/r");
       assert.equal(status.head, git(f.dir, "rev-parse", "HEAD"));
       assert.match(status.tree, /^[0-9a-f]{40,64}$/);
@@ -108,8 +111,36 @@ test("SDK reads signed status from a real sidecar confined to its workspace", { 
     const result = await client.gateStatus({ cwd: f.dir });
     assert.equal(result.reason, "match");
     assert.equal(result.valid, true);
+    const { registry } = readRegistry(path.join(f.repo, ".git"));
+    const mac = registry.verifications?.find(record => record.branch === "feat/r")?.mac;
+    assert.ok(mac);
+    assert.equal(result.receipt_digest, createHash("sha256").update(mac, "hex").digest("hex"));
+    assert.ok(!JSON.stringify(result).includes(mac));
+    fs.writeFileSync(path.join(f.dir, "a.txt"), "changed after verification");
+    const stale = await client.gateStatus({ cwd: f.dir });
+    assert.equal(stale.reason, "wrong_tree");
+    assert.equal(stale.receipt_digest, undefined);
     await assert.rejects(client.gateStatus({ cwd: f.root }), { code: "NOT_PERMITTED" });
   } finally {
     await client.close();
   }
+});
+
+test("a recorded merge waiver is branch and HEAD scoped history, never a receipt", async t => {
+  const f = fixture();
+  t.after(f.cleanup);
+  const {inspectGate, gateStatus} = await import("../src/worktrunk/verification.js");
+  const file = path.join(f.repo, ".git", "nexus", "worktrees.json");
+  const registry = JSON.parse(fs.readFileSync(file, "utf8"));
+  const head = git(f.dir, "rev-parse", "HEAD");
+  const record = {branch: "feat/r", head, recordedAt: new Date().toISOString(), reason: "docs only"};
+  registry.waivers = [record, {...record, branch: "other", reason: "wrong scope"}];
+  fs.writeFileSync(file, JSON.stringify(registry));
+  const {waiver, ...status} = inspectGate(f.dir, undefined, f.home);
+  assert.deepEqual(waiver, {branch: "feat/r", head, reason: "docs only", recorded_at: record.recordedAt});
+  assert.equal(status.valid, false);
+  assert.equal(status.receipt_digest, undefined);
+  assert.equal("waiver" in gateStatus(f.dir, undefined, f.home), false);
+  git(f.dir, "commit", "--allow-empty", "-qm", "next");
+  assert.equal(inspectGate(f.dir, undefined, f.home).waiver, undefined);
 });

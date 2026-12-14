@@ -2,6 +2,7 @@
  * Shared rules for text that becomes a unit's input: which workspace paths may never be read into it, how the
  * candidate diff is built without them, and the credential redaction applied before it is persisted or prompted.
  */
+import type { InputContext } from "./operation_runner.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -348,7 +349,7 @@ export type CandidateDiffError = { error: string; unsupported?: string };
  * Any git failure or an unmanageable path count returns an error: nothing is ever kept because it could not be
  * classified.
  */
-export function candidateDiff(workspace: string, base: string | undefined, policyWorkspace?: string): CandidateDiff | CandidateDiffError {
+export function candidateDiff(workspace: string, base: string | undefined, policyWorkspace?: string, trackedOnly = false): CandidateDiff | CandidateDiffError {
   const root = path.resolve(workspace);
   let scratch: string | undefined;
   let attrs: { tree: string; objects: string } | undefined;
@@ -388,7 +389,7 @@ export function candidateDiff(workspace: string, base: string | undefined, polic
     const ownIndex = new Set(listing([], true));
     // Untracked, non-ignored entries, listed once. A directory entry (trailing slash) is an untracked nested git
     // repository, which `git add` refuses: it is skipped and counted rather than failing every review.
-    const others = listing(["--others", "--exclude-standard"]);
+    const others = trackedOnly ? [] : listing(["--others", "--exclude-standard"]);
     const omittedNested = others.filter((p) => p.endsWith("/")).length;
     const untracked = others.filter((p) => !p.endsWith("/"));
     attrs = attributesTree(root, scratch, [...new Set([...untracked, ...ownIndex])], pin);
@@ -590,4 +591,29 @@ export function plainCandidateDiff(workspace: string, base: string | undefined, 
 export function boundedRedactedInput(text: string): string {
   const redacted = redactForPersistence(text);
   return redacted.length > MAX_SPECIALIST_INPUT_CHARS ? `${redacted.slice(0, MAX_SPECIALIST_INPUT_CHARS - 16)}\n[truncated]` : redacted;
+}
+
+/** Derive the same bounded failure evidence during batch admission and direct execution. */
+export function debuggerInputs(supplied: Record<string, string>, ctx: InputContext, configuredVerifier?: string) {
+  const collected: Record<string, string> = {};
+  const why: Record<string, string> = {};
+  const failed = ctx.dependencies.filter((d) => d.verification && d.verification.status !== "PASSED");
+  if (supplied.failure_log === undefined) {
+    if (failed.length) {
+      collected.failure_log = boundedRedactedInput(failed.map((d) => `${d.title}: verifier \`${d.verification!.command}\` status ${d.verification!.status}${d.verification!.hasExecutedTests ? "" : " (no tests executed)"}\n${d.summary}`).join("\n\n"));
+    } else why.failure_log = "no dependency in this operation ran a verifier that did not pass";
+  }
+  // The source label describes the collected command only, so neither is derived when the caller supplied the
+  // command. Only the operator-configured verifier is a command the operation declared; a dependency's recorded
+  // command may have been chosen by a model, so it is passed on labelled as untrusted.
+  if (supplied.reproduction_command === undefined) {
+    const command = configuredVerifier ?? failed[0]?.verification?.command;
+    if (command) {
+      collected.reproduction_command = boundedRedactedInput(command);
+      collected.reproduction_command_source = configuredVerifier
+        ? "operator-configured verifier"
+        : "untrusted: recorded by an earlier unit's run, not declared by the operator; confirm it is safe before running it";
+    } else why.reproduction_command = "no verifier command is recorded for this operation";
+  }
+  return { inputs: { ...collected, ...supplied }, why };
 }

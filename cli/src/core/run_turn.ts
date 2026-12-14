@@ -1,3 +1,9 @@
+import { isReadOnlyRole } from "./roles.js";
+import { normalizeToolArguments } from "./tool_arguments.js";
+import { parseToolArguments } from "./tool_pipeline.js";
+import { activeDelegate } from "./delegation_preflight.js";
+import { delegateProfile } from "./specialist_profiles.js";
+import { prepareTransient } from "./spine_handlers.js";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { ChatMessage, DEFAULT_MAX_INFERENCE_SUBMISSIONS, DEFAULT_MAX_TOOL_INVOCATIONS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, ToolCall } from "../types.js";
@@ -1154,6 +1160,27 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       }
 
       // Execute each tool call through ExecutionSpine
+      // Validate the whole reply without changing the arguments used for admission, approval or history.
+      const delegates = new Map<ToolCall, { profile: string; snapshot?: string; error?: string }>();
+      const candidates = new Map();
+      let interveningWrite = false;
+      let invalid = false;
+      for (const call of parsed.toolCalls) {
+        if (call.function.name !== "spawn_subagent") {
+          if (!READ_ONLY_TOOLS.has(call.function.name)) interveningWrite = true;
+          continue;
+        }
+        const parsedDelegate = parseToolArguments(call);
+        const args = normalizeToolArguments(call.function.name, parsedDelegate.args, this.getEffectiveTools());
+        const profile = delegateProfile(args);
+        const ready = prepareTransient.call(this, args, {}, delegates.size + 1, candidates);
+        const error = parsedDelegate.structurallyRepaired ? "Reissue complete, valid JSON arguments."
+          : "error" in ready ? ready.error : interveningWrite && ready.derivedDiff
+          ? "Request the diff review in a fresh reply after mutations." : undefined;
+        if (error) invalid = true;
+        delegates.set(call, { profile, error, snapshot: ready.snapshot });
+        if (!isReadOnlyRole(profile)) interveningWrite = true;
+      }
       for (let ci = 0; ci < parsed.toolCalls.length; ci++) {
         const call = parsed.toolCalls[ci];
         const toolName = call.function.name;
@@ -1203,6 +1230,18 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.persistProgress({ messages: true });
           break;
         }
+        const delegate = delegates.get(call);
+        if (delegate && invalid) {
+          const error = delegate.error ?? "Not started: batch invalid. Correct the invalid inputs and retry.";
+          this.observer?.onToolEnd?.({dispatch: ++this.toolDispatchSeq, callId: call.id, tool: toolName, success:false, output:"", error,
+            delegate: {profile: delegate.profile, outcome: delegate.error ? "invalid" : "not_started"}});
+          this.messages.push({role: "tool", tool_call_id: call.id, name: toolName, content: JSON.stringify({
+            profile: delegate.profile, status: delegate.error ? "invalid" : "not_started", error
+          })});
+          this.persistProgress({messages:true});
+          continue;
+        }
+        if (delegate) activeDelegate.set(this, { snapshot: delegate.snapshot });
         turn.phase = "tool";
         turn.currentTool = toolName;
         const { receipt, shouldExit } = await this.dispatchToolCall(
@@ -1210,7 +1249,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           currentStep,
           "agent",
           onConfirm
-        );
+        ).finally(() => { if (delegate) activeDelegate.delete(this); });
         turn.currentTool = undefined;
         observe(call, receipt, reacquire);
 

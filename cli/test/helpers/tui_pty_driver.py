@@ -6,6 +6,7 @@ the sidecar's command/event logs.
 
 Usage: tui_pty_driver.py PLAN.json   (see the node test for the plan fields)
 """
+import codecs
 import fcntl
 import json
 import os
@@ -98,6 +99,8 @@ class Session:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.execvpe(argv[0], argv, env)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.pending = ""
         self.out = ""
         self.raw = b""
         self.start = T0
@@ -115,6 +118,21 @@ class Session:
             os.kill(self.pid, signal.SIGWINCH)
         if self.cast is not None:
             self.cast.append([round(time.monotonic() - T0, 4), "r", f"{cols}x{rows}"])
+
+    def feed_screen(self, text):
+        self.screen.feed(text)
+
+    def feed_chunk(self, chunk):
+        text = self.decoder.decode(chunk)
+        # A PTY read can end in the middle of a cursor move or SGR sequence.
+        text = self.pending + text
+        self.pending = ""
+        last = text.rfind("\x1b")
+        if last != -1 and re.fullmatch(r"\x1b(?:\[[0-9;?<>=:]*[ -/]*)?", text[last:]):
+            self.pending = text[last:]
+            text = text[:last]
+        self.feed_screen(text)
+        return text
 
     def pump(self, seconds):
         """Reads output for `seconds`; returns the bytes read. Answers terminal capability queries like a VT220."""
@@ -136,9 +154,8 @@ class Session:
             got += chunk
         if got:
             self.raw += got
-            text = got.decode("utf-8", "replace")
+            text = self.feed_chunk(got)
             self.out += text
-            self.screen.feed(text)
             if self.cast is not None:
                 self.cast.append([round(time.monotonic() - self.start, 4), "o", text])
             queries = self.out.count("\x1b[c")
@@ -286,7 +303,8 @@ def main():
     }
 
     # 4. Idle: no redraws and next to no CPU while nothing happens.
-    s.pump(0.5)
+    s.wait_idle()
+    s.wait_screen("N/A · no worktree", 15)
     before = len(s.raw)
     cpu0, t0 = cpu_seconds(s.pid), time.monotonic()
     s.pump(3.0)
@@ -318,16 +336,17 @@ def main():
 
     # 7. Cancellation during a slow step: Esc cancels; the indicator stops.
     s.send("take your time\r", settle=0.1)
-    s.pump(1.5)
+    s.wait_screen("thinking · ", 15)
     # Resize while busy: the animated frame keeps going at the new size.
     s.set_size(90, 30)
-    s.pump(0.5)
+    s.wait_screen("thinking · ", 5)
     result["resize_busy"] = any("thinking" in line for line in s.screen.lines())
     s.set_size(120, 40)
     s.pump(0.3)
     s.send("\x1b", settle=0.1)
     wait_events(events, "turn.result", 3, 30, s)
-    s.pump(0.6)
+    s.wait_idle()
+    s.wait_screen("N/A · no worktree", 15)
     before = len(s.raw)
     s.pump(1.5)
     result["cancel"] = {"bytes_after_settle": len(s.raw) - before, "idle_hint_back": any("enter send" in line for line in s.screen.lines())}

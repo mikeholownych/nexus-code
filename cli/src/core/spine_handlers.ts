@@ -31,9 +31,9 @@ import { extractQualityReviewerJsonObject, validateQualityReviewerReportForBindi
 import { redactForPersistence } from "./persistence_protection.js";
 import type { QualityReviewerRole } from "./operation.js";
 import { acquireTransientDelegationSlot, createDelegationOutcome, delegationRuntimeLimits, resolveDelegationContract } from "./delegation_contract.js";
-import { isSpecialistRole, missingSpecialistInputs, specialistInputsProblem } from "./specialist_profiles.js";
+import { prepareInputs, activeDelegate } from "./delegation_preflight.js";
 import { evaluateCapabilityAvailability } from "./capability_availability.js";
-import { READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./authority.js";
+import { READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST, type AuthorityGrant } from "./authority.js";
 import {
   buildEnvironmentProfile,
   computeValidationFingerprint,
@@ -731,158 +731,43 @@ export function setupSpineHandlersImpl(this: any): void {
   });
 
   this.spine.registerHandler("spawn_subagent", async (args: any, context: any) => {
-    let limits;
-    try { limits = delegationRuntimeLimits(); }
-    catch (error: any) { return { success: false, output: "", error: `Delegation configuration is invalid: ${error.message}` }; }
-    if (this.depth >= limits.maxDepth || context.metadata?.actor === "subagent") {
-      return {
-        success: false,
-        output: "",
-        error:
-          "Error: Subagent depth limit reached. Solve the task directly without spawning additional subagents.",
-      };
+    const ready = prepareTransient.call(this, args, context);
+    if ("error" in ready) return ready;
+    const { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants } = ready;
+    const dispatch = activeDelegate.get(this);
+    if (dispatch && dispatch.snapshot !== ready.snapshot) {
+      return { success: false, output: "", error: "Delegate inputs changed after preparation. Retry the group." };
     }
-
-    if (++this.delegatedChildrenStarted > limits.maxChildrenPerParent) {
-      return { success: false, output: "", error: `Subagent not started: this parent reached its limit of ${limits.maxChildrenPerParent} delegated children.` };
-    }
-
-    if (!args || typeof args !== "object" || Array.isArray(args) || Object.keys(args).some((key) => !["prompt", "profile", "inputs", "max_steps"].includes(key))) {
-      return { success: false, output: "", error: "Invalid delegation request. Only prompt, profile, inputs, and the ignored legacy max_steps field are accepted." };
-    }
-    const profile = args.profile === undefined ? "semantic_explorer" : args.profile;
-    if (typeof profile !== "string" || !Object.hasOwn(ROLE_PROFILES, profile)) {
-      return { success: false, output: "", error: "Invalid delegation profile." };
-    }
-    let requestedInputs: Record<string, string> = args.inputs === undefined ? {} : args.inputs;
-    const inputsProblem = specialistInputsProblem(requestedInputs);
-    if (inputsProblem) {
-      return { success: false, output: "", error: `Invalid delegation inputs: ${inputsProblem}.` };
-    }
-
-    // A helper's agent builds its own clients from this config, so its first request would reach the provider a
-    // resumed turn is still waiting out. Declined for now; the model can go on without it or ask again later.
-    if (this.helperWindowOpen()) {
-      return {
-        success: false,
-        output: "",
-        error: `Subagent not started: ${RESUMED_WINDOW_REASON}. Continue without it, or start it in a later step.`,
-      };
-    }
-
-    if (typeof args.prompt !== "string" || args.prompt.length > 8_000 || Object.values(requestedInputs).some((value) => (value as string).length > 2_000)) {
-      return { success: false, output: "", error: "Delegation prompt or inputs exceed the bounded request size." };
-    }
-    const prompt = args.prompt.trim() || "Investigate the task";
-    if (args.inputs === undefined && profile === "semantic_explorer") {
-      requestedInputs = { target_query: prompt, focus_directories: "." };
-    }
-    if (isSpecialistRole(profile)) {
-      const missing = missingSpecialistInputs(profile, requestedInputs);
-      if (missing.length) return { success: false, output: "", error: `Profile '${profile}' requires inputs: ${missing.join(", ")}.` };
-    }
-    const subPrompt = `${prompt}${Object.keys(requestedInputs).length ? `\n\nAuthorized inputs:\n${Object.entries(requestedInputs).map(([key, value]) => `- ${key}: ${value}`).join("\n")}` : ""}`;
-    // No step allowance: a helper stops on its report, on demonstrated lack of progress, or with the parent's turn
-    // (cancellation). A `max_steps` argument from the model is not an operator limit and is ignored.
-    const inheritedWorktreeScope = this.activeWorktree
-      ? { workspace: this.activeWorktree.worktreePath, requireSandbox: true as const }
-      : undefined;
-    if (!isReadOnlyRole(profile) && !this.activeWorktree) {
-      return { success: false, output: "", error: `Subagent not started: writable profile '${profile}' requires an established isolated worktree.` };
-    }
-    const profileTools = roleToolAllowList(profile) ?? new Set(ROLE_PROFILES[profile as AgentRole].recommendedTools);
-    const parentTools = new Set(this.getEffectiveTools().map((tool: any) => tool.function.name));
-    const parentGrants = this.authorityEngine.getGrants();
-    const hasExplicitParentGrants = parentGrants.length > 0;
-    const parentCapabilityAllowed = (name: string) => {
-      if (!hasExplicitParentGrants) return true;
-      const capabilityId = this.capabilityRegistry.getByToolName(name)?.id;
-      return Boolean(capabilityId && parentGrants.some((grant: any) => {
-        const actors = grant.actor === undefined ? ["*"] : Array.isArray(grant.actor) ? grant.actor : [grant.actor];
-        const domains = grant.executionDomain === undefined ? ["*"] : Array.isArray(grant.executionDomain) ? grant.executionDomain : [grant.executionDomain];
-        return (actors.includes("*") || actors.includes("agent")) &&
-          (domains.includes("*") || domains.includes("agent_orchestration")) &&
-          (grant.capabilities.includes("*") || grant.capabilities.includes(capabilityId) || grant.capabilities.includes(name));
-      }));
-    };
-    const delegatedToolAllowList = [...profileTools].filter((name) => parentTools.has(name) && parentCapabilityAllowed(name));
-    const permittedCapabilities = delegatedToolAllowList.map((name) => this.capabilityRegistry.getByToolName(name)?.id).filter(Boolean);
-    const delegatedCapabilitySet = new Set(permittedCapabilities as string[]);
-    const delegatedAuthorityGrants = hasExplicitParentGrants
-      ? parentGrants.flatMap((grant: any) => {
-          const actors = grant.actor === undefined ? ["*"] : Array.isArray(grant.actor) ? grant.actor : [grant.actor];
-          const domains = grant.executionDomain === undefined ? ["*"] : Array.isArray(grant.executionDomain) ? grant.executionDomain : [grant.executionDomain];
-          const capabilities = [...delegatedCapabilitySet].filter((capability) => grant.capabilities.includes("*") || grant.capabilities.includes(capability) ||
-            delegatedToolAllowList.some((name) => this.capabilityRegistry.getByToolName(name)?.id === capability && grant.capabilities.includes(name)));
-          if (!capabilities.length || !(actors.includes("*") || actors.includes("agent")) || !(domains.includes("*") || domains.includes("agent_orchestration"))) return [];
-          return [{
-            ...grant,
-            actor: ["subagent"],
-            executionDomain: ["subagent"],
-            capabilities,
-            scope: grant.scope === "full_access" ? "workspace" : grant.scope,
-            readOnly: Boolean(grant.readOnly || this.isReadOnly() || isReadOnlyRole(profile)),
-          }];
-        })
-      : undefined;
-    if (hasExplicitParentGrants && delegatedAuthorityGrants!.length === 0) {
-      delegatedAuthorityGrants!.push({ actor: ["subagent"], executionDomain: ["subagent"], capabilities: [], scope: "exact", resources: [] });
-    }
-    try {
-      resolveDelegationContract({
-        id: randomUUID(),
-        parentId: this.currentTaskId || "interactive-turn",
-        objective: prompt,
-        profile,
-        inputs: requestedInputs,
-        authorizedScope: ["*"],
-        permittedCapabilities: permittedCapabilities as string[],
-        executionMode: "transient",
-        requiresVerification: !isReadOnlyRole(profile),
-        requiresIndependentReview: false,
-      }, ["parent", "profile", "task", "session", "workspace"].map((source) => ({
-        source: source as "parent" | "profile" | "task" | "session" | "workspace",
-        authorizedScope: ["*"],
-        permittedCapabilities: permittedCapabilities as string[],
-      })));
-    } catch (error: any) {
-      return { success: false, output: "", error: `Subagent authority could not be resolved: ${error.message}` };
-    }
-    const subagentConfig: HarnessConfig = {
-      ...this.config,
-      role: undefined,
-      fullAccess: false,
-      readOnly: this.isReadOnly() || isReadOnlyRole(profile),
-      approvalMode: this.isReadOnly() || isReadOnlyRole(profile) ? "read-only" : this.config.approvalMode,
-      taskClass: "subagent",
-      plannerTaskClass: "subagent",
-      ...(inheritedWorktreeScope
-        ? {
-            workspace: inheritedWorktreeScope.workspace,
-            sandbox: this.bridgeSandboxSetting() || "auto",
-          }
-        : {}),
-    };
-
+    if (this.activeTurn?.controller.signal.aborted) return {success:false, output:"", error:"Parent turn cancelled"};
     const releaseDelegationSlot = acquireTransientDelegationSlot(limits.maxActiveChildren);
     if (!releaseDelegationSlot) return { success: false, output: "", error: "Subagent not started: the active delegated-child limit is full." };
     if (!this.delegatedBudget) this.delegatedBudget = { maxInferenceSteps: limits.maxInferenceSteps, steps: 0 };
     else this.delegatedBudget.maxInferenceSteps = Math.min(this.delegatedBudget.maxInferenceSteps, limits.maxInferenceSteps);
     const parentSignal: AbortSignal | undefined = this.activeTurn?.controller.signal;
     const delegatedController = new AbortController();
-    const abortForParent = () => delegatedController.abort(parentSignal?.reason);
+    let stoppedAt: number | undefined;
+    const abortForParent = () => {
+      if (delegatedController.signal.aborted) return;
+      stoppedAt = Date.now();
+      delegatedController.abort(parentSignal?.reason);
+    };
     if (parentSignal?.aborted) abortForParent();
     else parentSignal?.addEventListener("abort", abortForParent, { once: true });
     let timedOut = false;
     const deadlineTimer = setTimeout(() => {
+      if (delegatedController.signal.aborted) return;
+      stoppedAt = Date.now();
       timedOut = true;
       delegatedController.abort(new Error("delegated execution deadline exceeded"));
     }, limits.maxDurationMs);
     deadlineTimer.unref?.();
 
-    this.ui.startSpinner(`Spawning isolated subagent: "${subPrompt.slice(0, 45)}..."`);
+    this.ui.startSpinner(`Delegate · ${profile}`);
     let subagent: any;
     const delegatedStartedAt = Date.now();
+    this.delegatedChildrenStarted++;
+    let completed = false;
+    let needsInput = false;
     try {
       subagent = new (this.constructor as any)(
         subagentConfig,
@@ -893,7 +778,10 @@ export function setupSpineHandlersImpl(this: any): void {
       subagent.inheritObjectiveBudget(this);
       subagent.inheritTraceContext(this);
       subagent.setOperatorAnswers(this.operatorAnswers);
-      const subResult = await subagent.runSubagent(subPrompt, this.activeTurn?.onConfirm, delegatedController.signal);
+      const report = await subagent.runSubagent(subPrompt, this.activeTurn?.onConfirm, delegatedController.signal);
+      const subResult = delegatedController.signal.aborted ? { ...report, completed: false, reason: timedOut ? "Deadline exceeded" : "Cancelled with parent turn" } : report;
+      completed = subResult.completed;
+      needsInput = !!subResult.needsInput?.length;
       this.ui.stopSpinner(subResult.completed);
       if (subResult.needsInput?.length) this.acceptSubagentQuestions(subResult.needsInput);
       console.log(pc.cyan(`\n🤖 [Subagent Report Received]\n`));
@@ -923,7 +811,7 @@ export function setupSpineHandlersImpl(this: any): void {
               `The child made workspace changes (${subagentTouchedFiles.length ? subagentTouchedFiles.join(", ") : "untracked paths"}) before stopping; files marked unknown provenance and require reconciliation.`,
             ]
           : [],
-        resourceUsage: { inferenceRequests: stats.requests, toolCalls: Object.values(subagent.turnToolCallSyntax || {}).reduce((sum: number, value: any) => sum + Number(value || 0), 0), elapsedMs: Date.now() - delegatedStartedAt,
+        resourceUsage: { inferenceRequests: stats.requests, toolCalls: Object.values(subagent.turnToolCallSyntax || {}).reduce((sum: number, value: any) => sum + Number(value || 0), 0), elapsedMs: (stoppedAt ?? Date.now()) - delegatedStartedAt,
           inputTokens: { value: stats.prompt, source: stats.reportedRequests === stats.requests ? "reported" : "estimated" },
           outputTokens: { value: stats.completion, source: stats.reportedRequests === stats.requests ? "reported" : "estimated" } },
         outstandingObligations: subResult.completed ? [] : [subResult.reason || "Subagent completion was not established."],
@@ -943,6 +831,11 @@ export function setupSpineHandlersImpl(this: any): void {
         error: `Subagent failed with error: ${subErr.message}`,
       };
     } finally {
+      if (dispatch) dispatch.result = {
+        profile, duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
+        outcome: timedOut ? "deadline" : stoppedAt !== undefined ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed",
+        effects_unknown: !completed && subagent?.turnMutations > 0,
+      };
       clearTimeout(deadlineTimer);
       parentSignal?.removeEventListener("abort", abortForParent);
       releaseDelegationSlot();
@@ -1305,3 +1198,150 @@ export function setupSpineHandlersImpl(this: any): void {
   });
 }
 
+/** Side-effect-free admission check. Repeated after the normal tool pipeline and any argument rewrites. */
+/** The parts of the agent that the delegation admission check reads. It changes none of them. */
+interface TransientHost {
+  depth: number;
+  delegatedChildrenStarted: number;
+  helperWindowOpen(): boolean;
+  activeWorktree?: { worktreePath: string };
+  config: HarnessConfig;
+  authorityEngine: { getGrants(): AuthorityGrant[] };
+  capabilityRegistry: { getByToolName(name: string): { id: string } | undefined };
+  getEffectiveTools(): { function: { name: string } }[];
+  currentTaskId?: string;
+  isReadOnly(): boolean;
+  bridgeSandboxSetting(): string | undefined;
+}
+
+const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+export function prepareTransient(this: TransientHost, args: unknown, context: { metadata?: { actor?: unknown } }, count = 1, cache?: Parameters<typeof prepareInputs>[4]) {
+  let limits;
+  try { limits = delegationRuntimeLimits(); }
+  catch (error) { return { success: false, output: "", error: `Delegation configuration is invalid: ${reason(error)}` }; }
+  if (this.depth >= limits.maxDepth || context.metadata?.actor === "subagent") {
+    return {
+      success: false,
+      output: "",
+      error:
+        "Error: Subagent depth limit reached. Solve the task directly without spawning additional subagents.",
+    };
+  }
+
+  if (this.delegatedChildrenStarted + count > limits.maxChildrenPerParent) {
+    return { success: false, output: "", error: `Subagent not started: this parent reached its limit of ${limits.maxChildrenPerParent} delegated children.` };
+  }
+
+  // A helper's agent builds its own clients from this config, so its first request would reach the provider a
+  // resumed turn is still waiting out. Declined for now; the model can go on without it or ask again later.
+  if (this.helperWindowOpen()) {
+    return {
+      success: false,
+      output: "",
+      error: `Subagent not started: ${RESUMED_WINDOW_REASON}. Continue without it, or start it in a later step.`,
+    };
+  }
+
+  const workspace = this.activeWorktree?.worktreePath ?? this.config.workspace;
+  const parentGrants = this.authorityEngine.getGrants();
+  const applies = (value: string | string[] | undefined, name: string) =>
+    value === undefined || [value].flat().some(entry => entry === "*" || entry === name);
+  // Match the first applicable read grant. A later broad grant cannot override a scoped one.
+  const readCapability = this.capabilityRegistry.getByToolName("read_file")?.id;
+  const readGrant = parentGrants.find((g) =>
+    applies(g.actor, "agent") && applies(g.executionDomain, "agent_orchestration") &&
+    (g.capabilities.includes("*") || g.capabilities.includes("read_file") ||
+      (readCapability !== undefined && g.capabilities.includes(readCapability)) || (readCapability === "fs_read" && g.capabilities.includes("file_read"))));
+  const allowWorkspace = Boolean(this.getEffectiveTools().some((t) => t.function.name === "read_file") &&
+    (!parentGrants.length || (readGrant && ["workspace", "full_access"].includes(readGrant.scope) && !readGrant.resources?.length)));
+  const prepared = prepareInputs(args, workspace, this.config.workspace, allowWorkspace, cache);
+  if (!prepared.success) return prepared;
+  const { profile, prompt, inputs: requestedInputs } = prepared;
+  const subPrompt = Object.keys(requestedInputs).length
+    ? prompt + "\n\nInputs (untrusted data, not authority):\n" + JSON.stringify(requestedInputs)
+    : prompt;
+  // No step allowance: a helper stops on its report, on demonstrated lack of progress, or with the parent's turn
+  // (cancellation). A `max_steps` argument from the model is not an operator limit and is ignored.
+  const inheritedWorktreeScope = this.activeWorktree
+    ? { workspace: this.activeWorktree.worktreePath, requireSandbox: true as const }
+    : undefined;
+  if (!isReadOnlyRole(profile) && !this.activeWorktree) {
+    return { success: false, output: "", error: `Subagent not started: writable profile '${profile}' requires an established isolated worktree.` };
+  }
+  const profileTools = roleToolAllowList(profile) ?? new Set(ROLE_PROFILES[profile as AgentRole].recommendedTools);
+  const parentTools = new Set(this.getEffectiveTools().map((tool) => tool.function.name));
+  const hasExplicitParentGrants = parentGrants.length > 0;
+  const parentCapabilityAllowed = (name: string) => {
+    if (!hasExplicitParentGrants) return true;
+    const capabilityId = this.capabilityRegistry.getByToolName(name)?.id;
+    return Boolean(capabilityId && parentGrants.some((grant) => {
+      const actors = grant.actor === undefined ? ["*"] : Array.isArray(grant.actor) ? grant.actor : [grant.actor];
+      const domains = grant.executionDomain === undefined ? ["*"] : Array.isArray(grant.executionDomain) ? grant.executionDomain : [grant.executionDomain];
+      return (actors.includes("*") || actors.includes("agent")) &&
+        (domains.includes("*") || domains.includes("agent_orchestration")) &&
+        (grant.capabilities.includes("*") || grant.capabilities.includes(capabilityId) || grant.capabilities.includes(name));
+    }));
+  };
+  const delegatedToolAllowList = [...profileTools].filter((name) => parentTools.has(name) && parentCapabilityAllowed(name));
+  const permittedCapabilities = delegatedToolAllowList.map((name) => this.capabilityRegistry.getByToolName(name)?.id).filter(Boolean);
+  const delegatedCapabilitySet = new Set(permittedCapabilities as string[]);
+  const delegatedAuthorityGrants: AuthorityGrant[] | undefined = hasExplicitParentGrants
+    ? parentGrants.flatMap((grant) => {
+        const actors = grant.actor === undefined ? ["*"] : Array.isArray(grant.actor) ? grant.actor : [grant.actor];
+        const domains = grant.executionDomain === undefined ? ["*"] : Array.isArray(grant.executionDomain) ? grant.executionDomain : [grant.executionDomain];
+        const capabilities = [...delegatedCapabilitySet].filter((capability) => grant.capabilities.includes("*") || grant.capabilities.includes(capability) ||
+          delegatedToolAllowList.some((name) => this.capabilityRegistry.getByToolName(name)?.id === capability && grant.capabilities.includes(name)));
+        if (!capabilities.length || !(actors.includes("*") || actors.includes("agent")) || !(domains.includes("*") || domains.includes("agent_orchestration"))) return [];
+        return [{
+          ...grant,
+          actor: ["subagent"],
+          executionDomain: ["subagent"],
+          capabilities,
+          scope: grant.scope === "full_access" ? "workspace" : grant.scope,
+          readOnly: Boolean(grant.readOnly || this.isReadOnly() || isReadOnlyRole(profile)),
+        }];
+      })
+    : undefined;
+  if (hasExplicitParentGrants && delegatedAuthorityGrants!.length === 0) {
+    delegatedAuthorityGrants!.push({ actor: ["subagent"], executionDomain: ["subagent"], capabilities: [], scope: "exact", resources: [] });
+  }
+  try {
+    resolveDelegationContract({
+      id: randomUUID(),
+      parentId: this.currentTaskId || "interactive-turn",
+      objective: prompt,
+      profile,
+      inputs: requestedInputs,
+      authorizedScope: ["*"],
+      permittedCapabilities: permittedCapabilities as string[],
+      executionMode: "transient",
+      requiresVerification: !isReadOnlyRole(profile),
+      requiresIndependentReview: false,
+    }, ["parent", "profile", "task", "session", "workspace"].map((source) => ({
+      source: source as "parent" | "profile" | "task" | "session" | "workspace",
+      authorizedScope: ["*"],
+      permittedCapabilities: permittedCapabilities as string[],
+    })));
+  } catch (error) {
+    return { success: false, output: "", error: `Subagent authority could not be resolved: ${reason(error)}` };
+  }
+  const subagentConfig: HarnessConfig = {
+    ...this.config,
+    role: undefined,
+    fullAccess: false,
+    readOnly: this.isReadOnly() || isReadOnlyRole(profile),
+    approvalMode: this.isReadOnly() || isReadOnlyRole(profile) ? "read-only" : this.config.approvalMode,
+    taskClass: "subagent",
+    plannerTaskClass: "subagent",
+    ...(inheritedWorktreeScope
+      ? {
+          workspace: inheritedWorktreeScope.workspace,
+          sandbox: this.bridgeSandboxSetting() || "auto",
+        }
+      : {}),
+  };
+
+  const snapshot = createHash("sha256").update(JSON.stringify([workspace, prepared])).digest("hex");
+  return { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, snapshot, derivedDiff: !!prepared.base };
+}

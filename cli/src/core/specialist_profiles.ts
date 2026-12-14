@@ -145,6 +145,27 @@ export const SPECIALIST_CONTRACTS: Record<SpecialistRole, SpecialistContract> = 
   },
 };
 
+/** Public transient roles exclude internal quality-review identities. */
+export const delegateProfiles = ["researcher", "architect", "implementer", "tester", "reviewer", ...Object.keys(SPECIALIST_CONTRACTS)];
+
+export function delegateProfile(args: unknown): string {
+  const profile = (args as { profile?: unknown } | null | undefined)?.profile;
+  return profile === undefined
+    ? "semantic_explorer"
+    : typeof profile === "string" && delegateProfiles.includes(profile)
+      ? profile
+      : "invalid profile";
+}
+
+/** Detail may show field provenance but never auto-collected patches or prompts. */
+export function delegateInputLabels(profile: string, supplied: unknown, durable = false): Record<string, string> {
+  const required = isSpecialistRole(profile) ? SPECIALIST_CONTRACTS[profile].inputRequirements : [];
+  const inputs = supplied && typeof supplied === "object" ? supplied : {};
+  const keys = new Set([...required, ...Object.keys(inputs).filter(key => SPECIALIST_INPUT_NAME.test(key)).slice(0, MAX_SPECIALIST_INPUTS)]);
+  return Object.fromEntries([...keys].map(key => [key, Object.hasOwn(inputs, key)
+    ? "supplied · withheld" : durable ? "operation · withheld" : "default · withheld"]));
+}
+
 export class ToolAccessDeniedError extends Error {
   constructor(
     readonly role: SpecialistRole,

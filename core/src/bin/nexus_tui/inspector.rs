@@ -1,8 +1,9 @@
+use crate::{live_state::Gate, theme};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -15,11 +16,12 @@ pub const AUTO_SHOW_WIDTH: u16 = 120;
 #[derive(Clone, Copy, Debug)]
 pub struct PlanItem<'a> {
     pub text: &'a str,
-    pub complete: bool,
+    pub status: &'a str,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ModifiedFile<'a> {
+    pub unknown: bool,
     pub path: &'a str,
     pub added: usize,
     pub removed: usize,
@@ -27,8 +29,12 @@ pub struct ModifiedFile<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct InspectorData<'a> {
+    pub totals: Option<&'a crate::protocol::SessionFiles>,
+    pub waiver: Option<&'a crate::protocol::Waiver>,
     pub plan: &'a [PlanItem<'a>],
     pub files: &'a [ModifiedFile<'a>],
+    pub gate: &'a Gate,
+    pub busy: bool,
     pub verdict: &'a str,
     pub receipt_id: Option<&'a str>,
 }
@@ -97,9 +103,10 @@ impl InspectorState {
 
 pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state: &InspectorState) {
     let panel = Block::default()
-        .title(" Inspector · Modified Files ")
+        .title(" Inspector ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray));
+        .style(Style::default().bg(theme::INSPECTOR))
+        .border_style(Style::default().fg(theme::HAIRLINE));
     let inner = panel.inner(area);
     frame.render_widget(panel, area);
     if inner.width == 0 || inner.height == 0 {
@@ -109,84 +116,161 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(6),
-            Constraint::Min(4),
-            Constraint::Length(4),
+            Constraint::Length((data.plan.len() as u16 + 1).clamp(2, 6)),
+            Constraint::Min(2),
+            Constraint::Length(if data.waiver.is_some() { 9 } else { 6 }),
         ])
         .split(inner);
-
-    let plan_lines = data
+    let width = usize::from(inner.width);
+    let section = |title: &str| {
+        let label = format!(" {title} ");
+        Line::from(vec![
+            Span::styled(
+                label.clone(),
+                Style::default()
+                    .fg(theme::PROSE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "─".repeat(width.saturating_sub(label.width())),
+                Style::default().fg(theme::HAIRLINE),
+            ),
+        ])
+    };
+    let muted = Style::default().fg(theme::MUTED);
+    let mut plan = vec![section("Plan")];
+    if data.plan.is_empty() {
+        plan.push(Line::styled("  No plan reported", muted));
+    }
+    let current = data
         .plan
         .iter()
-        .map(|item| {
-            let (mark, color) = if item.complete {
-                ("✓", Color::Green)
-            } else {
-                ("○", Color::DarkGray)
-            };
-            fit_line(
-                vec![
-                    Span::styled(format!("{mark} "), Style::default().fg(color)),
-                    Span::raw(item.text),
-                ],
-                chunks[0].width,
-            )
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(plan_lines).block(Block::default().title(" Plan ")),
-        chunks[0],
+        .position(|item| item.status == "in_progress")
+        .unwrap_or(0);
+    let offset = current.saturating_sub(1).min(
+        data.plan
+            .len()
+            .saturating_sub(chunks[0].height.saturating_sub(1) as usize),
     );
+    for item in data.plan.iter().skip(offset) {
+        let (mark, color) = match item.status {
+            "completed" => ("✓", theme::PASS),
+            "in_progress" => ("●", theme::WARNING),
+            "failed" => ("×", theme::FAILED),
+            _ => ("○", theme::MUTED),
+        };
+        plan.push(fit_line(
+            vec![
+                Span::styled(format!(" {mark} "), Style::default().fg(color)),
+                Span::raw(item.text),
+            ],
+            inner.width,
+        ));
+    }
+    frame.render_widget(Paragraph::new(plan), chunks[0]);
 
-    let file_lines = data
-        .files
-        .iter()
-        .enumerate()
-        .map(|(index, file)| {
-            let prefix = if index == state.selected_file {
-                ">"
-            } else {
-                " "
-            };
-            let text = format!("{prefix} {}  +{}/-{}", file.path, file.added, file.removed);
-            let color = if index == state.selected_file {
-                Color::Cyan
-            } else {
-                Color::Reset
-            };
-            fit_line(
-                vec![Span::styled(text, Style::default().fg(color))],
-                chunks[1].width,
-            )
-        })
-        .collect::<Vec<_>>();
-    frame.render_widget(
-        Paragraph::new(file_lines).block(Block::default().title(" Modified Files ")),
-        chunks[1],
-    );
+    let mut files = vec![section("Modified Files")];
+    if let Some(totals) = data.totals {
+        let count = if totals.total > data.files.len() {
+            format!("{}/{}", data.files.len(), totals.total)
+        } else {
+            totals.total.to_string()
+        };
+        let stats = match (totals.added, totals.removed) {
+            (Some(a), Some(r)) => format!("+{a} −{r}"),
+            _ => "— partial".to_string(),
+        };
+        files.push(Line::styled(
+            format!("  Session · {count} · {stats}"),
+            muted,
+        ));
+    } else if !data.files.is_empty() {
+        files.push(Line::styled("  Observed changes", muted));
+    }
+    let selected = state.selected_file.min(data.files.len().saturating_sub(1));
+    let start = (selected + 1).saturating_sub(chunks[1].height.saturating_sub(2) as usize);
+    for (i, file) in data.files.iter().enumerate().skip(start) {
+        let counts = if file.unknown {
+            " —".to_string()
+        } else {
+            format!(" +{} −{}", file.added, file.removed)
+        };
+        let room = width.saturating_sub(counts.width() + 2);
+        let name = crate::live_view::suffix(file.path, room);
+        let gap = room.saturating_sub(name.width());
+        let (prefix, color) = if i == selected {
+            ("▎ ", theme::ACCENT)
+        } else {
+            ("  ", theme::PROSE)
+        };
+        files.push(Line::from(vec![
+            Span::styled(format!("{prefix}{name}"), Style::default().fg(color)),
+            Span::styled(format!("{}{counts}", " ".repeat(gap)), muted),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(files), chunks[1]);
 
-    let receipt = data.receipt_id.unwrap_or("none");
-    let status = vec![
+    let row = |key: &str, value: &str, color| {
+        let gap = width.saturating_sub(key.width() + value.width() + 1).max(1);
         fit_line(
-            vec![Span::styled(
-                "Verification",
-                Style::default().add_modifier(Modifier::BOLD),
-            )],
-            chunks[2].width,
-        ),
-        fit_line(
-            vec![Span::raw(format!("Verdict: {}", data.verdict))],
-            chunks[2].width,
-        ),
-        fit_line(
-            vec![Span::raw(format!("Receipt: {receipt}"))],
-            chunks[2].width,
-        ),
-    ];
-    frame.render_widget(
-        Paragraph::new(status).block(Block::default().title(" Verification / Receipt ")),
-        chunks[2],
-    );
+            vec![
+                Span::styled(format!(" {key}"), muted),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(value.to_owned(), Style::default().fg(color)),
+            ],
+            inner.width,
+        )
+    };
+    let mut status = vec![section("Verification / Receipt")];
+    let (label, color) = if data.busy {
+        ("● In Progress", theme::WARNING)
+    } else {
+        match data.gate {
+            Gate::Verified { .. } => ("✓ Verified", theme::PASS),
+            Gate::Stale => ("Stale receipt", theme::WARNING),
+            Gate::Invalid => ("Invalid signature", theme::FAILED),
+            Gate::Unavailable => ("Unavailable", theme::MUTED),
+            Gate::NotApplicable => ("N/A · no worktree", theme::MUTED),
+            Gate::Pending => ("Pending verification", theme::MUTED),
+        }
+    };
+    status.push(row("Verdict", label, color));
+    if !data.busy
+        && let Gate::Verified { digest, checked_at } = data.gate
+    {
+        status.push(row(
+            "HMAC-SHA256",
+            &format!("{}…", digest.chars().take(12).collect::<String>()),
+            theme::PASS,
+        ));
+        status.push(row("Checked", checked_at, theme::MUTED));
+    } else {
+        status.push(row("Receipt", "—", theme::MUTED));
+    }
+    if let Some(waiver) = data.waiver {
+        let scope = format!(
+            "{}@{}",
+            waiver.branch,
+            waiver.head.chars().take(10).collect::<String>()
+        );
+        status.push(Line::styled(
+            " ● Prior merge waiver",
+            Style::default().fg(theme::WARNING),
+        ));
+        status.push(row(
+            "Scope",
+            &crate::live_view::suffix(&scope, width.saturating_sub(8)),
+            theme::WARNING,
+        ));
+        status.push(row("Reason", &waiver.reason, theme::WARNING));
+    }
+    if !data.verdict.is_empty() {
+        status.push(row("Turn", data.verdict, theme::MUTED));
+    }
+    if let Some(id) = data.receipt_id {
+        status.push(row("Evidence", id, theme::MUTED));
+    }
+    frame.render_widget(Paragraph::new(status), chunks[2]);
 }
 
 fn fit_line<'a>(spans: Vec<Span<'a>>, width: u16) -> Line<'a> {
@@ -222,25 +306,31 @@ mod tests {
             plan: &[
                 PlanItem {
                     text: "parse input",
-                    complete: true,
+                    status: "completed",
                 },
                 PlanItem {
                     text: "verify output",
-                    complete: false,
+                    status: "pending",
                 },
             ],
             files: &[
                 ModifiedFile {
+                    unknown: false,
                     path: "src/α.rs",
                     added: 3,
                     removed: 1,
                 },
                 ModifiedFile {
+                    unknown: false,
                     path: "README.md",
                     added: 0,
                     removed: 2,
                 },
             ],
+            totals: None,
+            waiver: None,
+            gate: &Gate::Pending,
+            busy: false,
             verdict: "VERIFIED",
             receipt_id: Some("receipt-42"),
         }
@@ -314,7 +404,7 @@ mod tests {
             assert!(output.contains("VERIFIED"));
             assert!(output.contains("receipt-42"));
             assert!(output.contains("+3"));
-            assert!(output.contains("/-1"));
+            assert!(output.contains("−1"));
         }
     }
 
@@ -323,13 +413,18 @@ mod tests {
         let data = InspectorData {
             plan: &[PlanItem {
                 text: "🧪🧪 é very long checklist entry",
-                complete: false,
+                status: "pending",
             }],
             files: &[ModifiedFile {
+                unknown: false,
                 path: "🧪/文件/超長い名前.rs",
                 added: 100,
                 removed: 999,
             }],
+            totals: None,
+            waiver: None,
+            gate: &Gate::Pending,
+            busy: false,
             verdict: "非常に長いVERDICT値",
             receipt_id: Some("🧾/receipt/with/a/very/long/identifier"),
         };

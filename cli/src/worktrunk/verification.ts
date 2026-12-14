@@ -6,7 +6,7 @@
  * work, as `git add -A` would commit it), so a later edit or commit no longer matches. Running a project verifier is
  * not done here: that stays under the approval model of WP-1313.
  */
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -342,7 +342,7 @@ export function hasVerification(registry: Registry, branch: string, state: Worki
 export type GateReason = "match" | "absent" | "stale_head" | "wrong_tree" | "signature_invalid"
   | "key_unavailable" | "registry_unreadable" | "not_a_worktree";
 
-function verificationReason(registry: Registry, branch: string, state: WorkingState, home: string): GateReason {
+function verificationReason(registry: Registry, branch: string, state: WorkingState, home: string, matched?: (mac: string) => void): GateReason {
   let key: Buffer | undefined;
   try {
     key = readReceiptKey(home);
@@ -356,7 +356,10 @@ function verificationReason(registry: Registry, branch: string, state: WorkingSt
   const trees = heads.filter(item => item.tree === state.tree);
   if (!trees.length) return "wrong_tree";
   if (!key) return "key_unavailable";
-  return trees.some(item => macMatches(key, item)) ? "match" : "signature_invalid";
+  const record = trees.find(item => macMatches(key, item));
+  if (!record?.mac) return "signature_invalid";
+  matched?.(record.mac);
+  return "match";
 }
 
 export interface GateStatus {
@@ -367,10 +370,19 @@ export interface GateStatus {
   head: string | null;
   tree: string | null;
   checked_at: string;
+  receipt_digest?: string;
 }
 
 /** Inspect only the receipt gate. Other merge checks still apply. */
 export function gateStatus(cwd: string, branch?: string, home = operatorConfigHome()): GateStatus {
+  const { waiver: _history, ...status } = inspectGate(cwd, branch, home);
+  return status;
+}
+
+// The registry binds a historical waiver to branch + HEAD only. It never authorizes the current tree.
+export function inspectGate(cwd: string, branch?: string, home = operatorConfigHome()): GateStatus & {
+  waiver?: { branch: string; head: string; reason: string; recorded_at: string };
+} {
   const result = (reason: GateReason, name?: string, state?: WorkingState): GateStatus => ({
     schema_version: 1, valid: reason === "match", reason, branch: name ?? null,
     head: state?.head ?? null, tree: state?.tree ?? null, checked_at: new Date().toISOString(),
@@ -382,9 +394,18 @@ export function gateStatus(cwd: string, branch?: string, home = operatorConfigHo
   const state = workingState(entry.path, statusOf(entry.path).total > 0, true);
   const { registry, warning } = readRegistry(repo.commonDir);
   if (warning) return result("registry_unreadable", entry.branch, state);
+  const record = registry.waivers?.slice().reverse().find(w => w.branch === entry.branch && w.head === state.head &&
+    w.reason.trim() && Number.isFinite(Date.parse(w.recordedAt)));
+  const history = record ? {waiver: {
+    branch: record.branch, head: record.head, reason: redactSecrets(record.reason).slice(0, 256), recorded_at: record.recordedAt,
+  }} : {};
   try {
-    return result(verificationReason(registry, entry.branch, state, home), entry.branch, state);
+    let digest: string | undefined;
+    const reason = verificationReason(registry, entry.branch, state, home, mac => {
+      digest = createHash("sha256").update(mac, "hex").digest("hex");
+    });
+    return { ...result(reason, entry.branch, state), ...history, ...(digest ? { receipt_digest: digest } : {}) };
   } catch {
-    return result("key_unavailable", entry.branch, state);
+    return { ...result("key_unavailable", entry.branch, state), ...history };
   }
 }

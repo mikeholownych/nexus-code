@@ -158,7 +158,7 @@ test("the head adds an .npmrc whose script-shell is a program in the tree that p
   });
 });
 
-const PYTEST_SKIP = spawnSync("pytest", ["--version"], { stdio: "ignore" }).status === 0 ? false : "pytest is not installed on this host";
+const PYTEST_SKIP = spawnSync("python3", ["-m", "pytest", "--version"], { stdio: "ignore" }).status === 0 ? false : "pytest is not installed on this host";
 const PY_BASE = {
   "pyproject.toml": '[project]\nname = "fixture"\nversion = "1.0.0"\n',
   "calc.py": "def add(a, b):\n    return a - b\n",
@@ -174,7 +174,7 @@ test("the head adds a conftest.py that makes every pytest test pass: BLOCKED; on
   const files = { "conftest.py": conftest, "calc.py": "def add(a, b):\n    return a - b  # touched\n" };
   const operator: VerifyOperatorContext = { approveDiscoveredVerifier: true, deliverables: ["calc.py"] };
   const unapproved = await attempt(PY_BASE, files, operator, { env: { NEXUS_TYPECHECK: "off" } });
-  assert.equal(unapproved.verifier?.command, "pytest");
+  assert.equal(unapproved.verifier?.command, "python3 -m pytest");
   assert.equal(unapproved.reason, "VERIFICATION_EDIT_BLOCKED", summary(unapproved));
   assert.deepEqual(unapproved.guard.findings.map((finding) => [finding.path, finding.class]), [["conftest.py", "test_config"]]);
   const approved = await attempt(PY_BASE, files, { ...operator, approvedVerificationEdits: ["conftest.py"] }, { env: { NEXUS_TYPECHECK: "off" } });

@@ -20,6 +20,15 @@ function schemaAllowsNull(schema: unknown): boolean {
  * a required argument is never touched.
  */
 export function normalizeNullableOptionalToolArguments(toolName: string, rawArgs: unknown, tools: readonly ToolDefinition[]): unknown {
+  // Explicit delegate values, including null, must be validated before any defaults are applied.
+  if (toolName === "spawn_subagent") {
+    // Retired input only. Discard it before closed-schema validation, never advertise or apply it.
+    if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) && Object.hasOwn(rawArgs, "max_steps")) {
+      const { max_steps: _ignored, ...rest } = rawArgs as Record<string, unknown>;
+      return rest;
+    }
+    return rawArgs;
+  }
   const tool = tools.find((candidate) => candidate.type === "function" && candidate.function.name === toolName);
   if (!tool || !tool.function.parameters || !rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return rawArgs;
 

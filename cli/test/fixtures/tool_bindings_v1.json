@@ -2047,7 +2047,7 @@
       "shouldExit": false,
       "executionDomain": "",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart",
+      "trace": "flight.toolCall > ui.printToolCall",
       "extraReceiptKeys": ""
     },
     "a required argument is missing: read tool": {

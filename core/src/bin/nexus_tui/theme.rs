@@ -1,10 +1,24 @@
-//! Colour depth and theme tokens for the live TUI. The views draw with 24-bit colours; on a terminal that cannot show
-//! them, `downsample` maps every cell of the finished frame to the nearest colour the terminal has (256 or 16), or
-//! removes colour entirely (`NO_COLOR`, `TERM=dumb`), keeping bold/reverse so selection and emphasis survive.
+//! Obsidian roles for snapshot and live views. The final pass restores the canvas after Clear. Backgrounds never imply reverse video.
 use ratatui::{
     buffer::Buffer,
     style::{Color, Modifier},
 };
+
+pub const CANVAS: Color = Color::Rgb(0x0D, 0x0F, 0x12);
+pub const INSPECTOR: Color = Color::Rgb(0x11, 0x13, 0x18);
+pub const CARD: Color = Color::Rgb(0x14, 0x17, 0x1D);
+pub const COMPOSER: Color = Color::Rgb(0x16, 0x19, 0x20);
+pub const SELECTED: Color = Color::Rgb(0x1D, 0x21, 0x29);
+pub const HAIRLINE: Color = Color::Rgb(0x26, 0x29, 0x30);
+pub const PROSE: Color = Color::Rgb(0xE6, 0xE8, 0xEC);
+pub const MUTED: Color = Color::Rgb(0x7D, 0x85, 0x90);
+pub const SNIPPET: Color = Color::Rgb(0x9B, 0xA1, 0xA6);
+pub const ACCENT: Color = Color::Rgb(0x5E, 0x9E, 0xFF);
+pub const PASS: Color = Color::Rgb(0x4F, 0xB2, 0x86);
+pub const WARNING: Color = Color::Rgb(0xD4, 0xA3, 0x59);
+pub const FAILED: Color = Color::Rgb(0xE0, 0x6C, 0x75);
+pub const KEY: Color = Color::Rgb(0xA0, 0xA8, 0xB4);
+pub const LABEL: Color = Color::Rgb(0x63, 0x6B, 0x78);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Depth {
@@ -67,7 +81,11 @@ pub struct SgrWriter<W: std::io::Write> {
 
 impl<W: std::io::Write> SgrWriter<W> {
     pub fn new(inner: W, sixteen: bool) -> Self {
-        SgrWriter { inner, buf: Vec::new(), sixteen }
+        SgrWriter {
+            inner,
+            buf: Vec::new(),
+            sixteen,
+        }
     }
 }
 
@@ -115,7 +133,11 @@ pub fn rewrite_sgr(input: &[u8]) -> Vec<u8> {
                     end += 1;
                 }
                 match input.get(end) {
-                    Some(b'm') if input[start..end].iter().all(|b| b.is_ascii_digit() || *b == b';') => {
+                    Some(b'm')
+                        if input[start..end]
+                            .iter()
+                            .all(|b| b.is_ascii_digit() || *b == b';') =>
+                    {
                         out.extend_from_slice(b"\x1b[");
                         out.extend_from_slice(rewrite_sgr_params(&input[start..end]).as_bytes());
                         out.push(b'm');
@@ -134,10 +156,17 @@ pub fn rewrite_sgr(input: &[u8]) -> Vec<u8> {
             Some(b']') => {
                 // An OSC string runs to BEL or ST; it is copied whole.
                 let mut end = i + 2;
-                while end < input.len() && input[end] != 0x07 && !(input[end] == 0x1b && input.get(end + 1) == Some(&b'\\')) {
+                while end < input.len()
+                    && input[end] != 0x07
+                    && !(input[end] == 0x1b && input.get(end + 1) == Some(&b'\\'))
+                {
                     end += 1;
                 }
-                let stop = if end < input.len() && input[end] == 0x1b { end + 2 } else { end + 1 };
+                let stop = if end < input.len() && input[end] == 0x1b {
+                    end + 2
+                } else {
+                    end + 1
+                };
                 let stop = stop.min(input.len());
                 out.extend_from_slice(&input[i..stop]);
                 i = stop;
@@ -159,7 +188,11 @@ fn rewrite_sgr_params(params: &[u8]) -> String {
     while i < tokens.len() {
         let background = tokens[i] == "48";
         if (background || tokens[i] == "38") && tokens.get(i + 1) == Some(&"5") {
-            if let Some(index) = tokens.get(i + 2).and_then(|t| t.parse::<u8>().ok()).filter(|n| *n < 16) {
+            if let Some(index) = tokens
+                .get(i + 2)
+                .and_then(|t| t.parse::<u8>().ok())
+                .filter(|n| *n < 16)
+            {
                 out.push(basic_code(index, background).to_string());
                 i += 3;
                 continue;
@@ -182,23 +215,54 @@ fn rewrite_sgr_params(params: &[u8]) -> String {
     out.join(";")
 }
 
-/// Maps the colours of every cell to what `depth` can show. A no-op for 24-bit terminals.
-pub fn downsample(buffer: &mut Buffer, depth: Depth) {
-    if depth == Depth::TrueColor {
-        return;
+/// Preserve the deliberate steps between nearby grays instead of quantizing them together.
+pub fn resolve(color: Color, depth: Depth) -> Color {
+    match depth {
+        Depth::TrueColor => color,
+        Depth::Mono => Color::Reset,
+        Depth::Ansi16 => match color {
+            CANVAS | INSPECTOR | CARD | COMPOSER | SELECTED | HAIRLINE | PROSE | MUTED
+            | SNIPPET | ACCENT | PASS | WARNING | FAILED | KEY | LABEL => Color::Reset,
+            _ => reduce(color, depth),
+        },
+        Depth::Ansi256 => Color::Indexed(match color {
+            CANVAS => 232,
+            INSPECTOR => 233,
+            CARD => 234,
+            COMPOSER => 234,
+            SELECTED => 235,
+            HAIRLINE => 236,
+            PROSE => 254,
+            MUTED => 245,
+            SNIPPET => 247,
+            ACCENT => 75,
+            PASS => 72,
+            WARNING => 179,
+            FAILED => 167,
+            KEY => 248,
+            LABEL => 242,
+            _ => return reduce(color, depth),
+        }),
     }
-    for cell in buffer.content.iter_mut() {
-        if depth == Depth::Mono {
-            // A background carried meaning (selection, the status bar, a badge): reverse video keeps it visible.
-            if !matches!(cell.bg, Color::Reset) {
-                cell.modifier.insert(Modifier::REVERSED);
-            }
-            cell.fg = Color::Reset;
-            cell.bg = Color::Reset;
-            continue;
+}
+
+pub fn downsample(buffer: &mut Buffer, depth: Depth) {
+    for cell in &mut buffer.content {
+        // Markdown inline code uses reverse for emphasis. Keep emphasis on a tonal canvas.
+        if cell.modifier.contains(Modifier::REVERSED) {
+            cell.modifier.remove(Modifier::REVERSED);
+            cell.modifier.insert(Modifier::UNDERLINED);
         }
-        cell.fg = reduce(cell.fg, depth);
-        cell.bg = reduce(cell.bg, depth);
+        let fg = match cell.fg {
+            Color::Reset if matches!(depth, Depth::TrueColor | Depth::Ansi256) => PROSE,
+            other => other,
+        };
+        let bg = match cell.bg {
+            Color::Reset if matches!(depth, Depth::TrueColor | Depth::Ansi256) => CANVAS,
+            other => other,
+        };
+        cell.fg = resolve(fg, depth);
+        cell.bg = resolve(bg, depth);
     }
 }
 
@@ -248,7 +312,11 @@ fn rgb_of_256(index: u8) -> (u8, u8, u8) {
     match index {
         16..=231 => {
             let i = index - 16;
-            (CUBE[(i / 36) as usize], CUBE[((i / 6) % 6) as usize], CUBE[(i % 6) as usize])
+            (
+                CUBE[(i / 36) as usize],
+                CUBE[((i / 6) % 6) as usize],
+                CUBE[(i % 6) as usize],
+            )
         }
         232..=255 => {
             let v = 8 + 10 * (index - 232);
@@ -290,7 +358,11 @@ fn nearest_16(r: u8, g: u8, b: u8) -> Color {
 pub fn luminance((r, g, b): (u8, u8, u8)) -> f64 {
     let channel = |v: u8| {
         let c = f64::from(v) / 255.0;
-        if c <= 0.039_28 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        if c <= 0.039_28 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
     };
     0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
 }
@@ -308,37 +380,114 @@ mod tests {
     use super::*;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
-        let owned: Vec<(String, String)> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        move |name| owned.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        let owned: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| {
+            owned
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        }
     }
 
     #[test]
     fn colour_depth_follows_the_environment_with_an_explicit_override() {
-        assert_eq!(Depth::detect(env(&[("COLORTERM", "truecolor"), ("TERM", "xterm")])), Depth::TrueColor);
-        assert_eq!(Depth::detect(env(&[("TERM", "xterm-256color")])), Depth::Ansi256);
+        assert_eq!(
+            Depth::detect(env(&[("COLORTERM", "truecolor"), ("TERM", "xterm")])),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            Depth::detect(env(&[("TERM", "xterm-256color")])),
+            Depth::Ansi256
+        );
         assert_eq!(Depth::detect(env(&[("TERM", "xterm")])), Depth::Ansi16);
-        assert_eq!(Depth::detect(env(&[("TERM", "dumb"), ("COLORTERM", "truecolor")])), Depth::Mono);
-        assert_eq!(Depth::detect(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])), Depth::Mono);
-        assert_eq!(Depth::detect(env(&[("NO_COLOR", ""), ("COLORTERM", "truecolor")])), Depth::TrueColor, "an empty NO_COLOR is unset");
-        assert_eq!(Depth::detect(env(&[("NEXUS_COLOR", "16"), ("COLORTERM", "truecolor")])), Depth::Ansi16);
+        assert_eq!(
+            Depth::detect(env(&[("TERM", "dumb"), ("COLORTERM", "truecolor")])),
+            Depth::Mono
+        );
+        assert_eq!(
+            Depth::detect(env(&[("NO_COLOR", "1"), ("COLORTERM", "truecolor")])),
+            Depth::Mono
+        );
+        assert_eq!(
+            Depth::detect(env(&[("NO_COLOR", ""), ("COLORTERM", "truecolor")])),
+            Depth::TrueColor,
+            "an empty NO_COLOR is unset"
+        );
+        assert_eq!(
+            Depth::detect(env(&[("NEXUS_COLOR", "16"), ("COLORTERM", "truecolor")])),
+            Depth::Ansi16
+        );
         assert_eq!(Depth::detect(env(&[("NEXUS_COLOR", "none")])), Depth::Mono);
+        assert_eq!(
+            Depth::detect(env(&[
+                ("NEXUS_COLOR", "256"),
+                ("NO_COLOR", "1"),
+                ("TERM", "dumb")
+            ])),
+            Depth::Ansi256
+        );
+        assert_eq!(
+            Depth::detect(env(&[("NEXUS_COLOR", "invalid"), ("NO_COLOR", "1")])),
+            Depth::Mono
+        );
     }
 
     #[test]
-    fn downsampling_maps_to_the_nearest_palette_entry_and_mono_keeps_backgrounds_as_reverse_video() {
+    fn arbitrary_colors_reduce_without_implying_reverse_video() {
         assert_eq!(nearest_256(0, 95, 0), 22);
         assert_eq!(nearest_256(255, 255, 255), 231);
         assert_eq!(nearest_256(18, 18, 18), 233);
         assert_eq!(nearest_16(200, 10, 10), Color::Red);
         let mut buffer = Buffer::empty(ratatui::layout::Rect::new(0, 0, 2, 1));
-        buffer.content[0].set_fg(Color::Rgb(0, 200, 0)).set_bg(Color::Rgb(20, 20, 20));
+        buffer.content[0]
+            .set_fg(Color::Rgb(0, 200, 0))
+            .set_bg(Color::Rgb(20, 20, 20));
         let mut mono = buffer.clone();
         downsample(&mut buffer, Depth::Ansi16);
-        assert_eq!((buffer.content[0].fg, buffer.content[0].bg), (Color::Green, Color::Black));
+        assert_eq!(
+            (buffer.content[0].fg, buffer.content[0].bg),
+            (Color::Green, Color::Black)
+        );
         downsample(&mut mono, Depth::Mono);
-        assert_eq!((mono.content[0].fg, mono.content[0].bg), (Color::Reset, Color::Reset));
-        assert!(mono.content[0].modifier.contains(Modifier::REVERSED));
-        assert!(!mono.content[1].modifier.contains(Modifier::REVERSED), "cells without a background stay plain");
+        assert_eq!(
+            (mono.content[0].fg, mono.content[0].bg),
+            (Color::Reset, Color::Reset)
+        );
+        assert!(!mono.content[0].modifier.contains(Modifier::REVERSED));
+        assert!(
+            !mono.content[1].modifier.contains(Modifier::REVERSED),
+            "cells without a background stay plain"
+        );
+    }
+
+    #[test]
+    fn obsidian_roles_match_the_rgb_and_indexed_contract() {
+        for (role, rgb, index) in [
+            (CANVAS, 0x0D0F12_u32, 232),
+            (INSPECTOR, 0x111318_u32, 233),
+            (CARD, 0x14171D_u32, 234),
+            (COMPOSER, 0x161920_u32, 234),
+            (SELECTED, 0x1D2129_u32, 235),
+            (HAIRLINE, 0x262930_u32, 236),
+            (PROSE, 0xE6E8EC_u32, 254),
+            (MUTED, 0x7D8590_u32, 245),
+            (SNIPPET, 0x9BA1A6_u32, 247),
+            (ACCENT, 0x5E9EFF_u32, 75),
+            (PASS, 0x4FB286_u32, 72),
+            (WARNING, 0xD4A359_u32, 179),
+            (FAILED, 0xE06C75_u32, 167),
+            (KEY, 0xA0A8B4_u32, 248),
+            (LABEL, 0x636B78_u32, 242),
+        ] {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            assert_eq!(resolve(role, Depth::TrueColor), Color::Rgb(r, g, b));
+            assert_eq!(resolve(role, Depth::Ansi256), Color::Indexed(index));
+            assert_eq!(resolve(role, Depth::Ansi16), Color::Reset);
+            assert_eq!(resolve(role, Depth::Mono), Color::Reset);
+        }
     }
 
     /// `apply_backend_policy` is process-global: tests that depend on it take this lock.
@@ -358,11 +507,35 @@ mod tests {
         downsample(&mut buffer, depth);
         let mut output = Vec::new();
         {
-            let mut backend = CrosstermBackend::new(SgrWriter::new(&mut output, depth == Depth::Ansi16));
-            backend.draw(buffer.content.iter().enumerate().map(|(i, cell)| (i as u16, 0u16, cell))).unwrap();
+            let mut backend =
+                CrosstermBackend::new(SgrWriter::new(&mut output, depth == Depth::Ansi16));
+            backend
+                .draw(
+                    buffer
+                        .content
+                        .iter()
+                        .enumerate()
+                        .map(|(i, cell)| (i as u16, 0u16, cell)),
+                )
+                .unwrap();
             backend.flush().unwrap();
         }
         String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn tonal_frames_reset_backend_colors_and_never_invert() {
+        for depth in [Depth::TrueColor, Depth::Ansi256, Depth::Ansi16, Depth::Mono] {
+            let bytes = frame_bytes(depth, &[(PROSE, CANVAS), (ACCENT, CARD), (PASS, INSPECTOR)]);
+            assert!(!bytes.contains("\x1b[7m"), "{bytes:?}");
+            if depth != Depth::Mono {
+                assert!(bytes.ends_with("\x1b[0m"), "{bytes:?}");
+            }
+            if depth == Depth::Ansi256 {
+                assert!(bytes.contains("38;5;254;48;5;232"), "{bytes:?}");
+                assert!(!bytes.contains(";2;"), "{bytes:?}");
+            }
+        }
     }
 
     #[test]
@@ -387,18 +560,41 @@ mod tests {
 
     #[test]
     fn indexed_colours_below_16_keep_their_256_colour_sgr_on_256_colour_terminals() {
-        let output = frame_bytes(Depth::Ansi256, &[(Color::Indexed(15), Color::Indexed(0)), (Color::Indexed(200), Color::Reset)]);
-        assert!(output.contains("38;5;15;48;5;0") && output.contains("38;5;200"), "{output:?}");
+        let output = frame_bytes(
+            Depth::Ansi256,
+            &[
+                (Color::Indexed(15), Color::Indexed(0)),
+                (Color::Indexed(200), Color::Reset),
+            ],
+        );
+        assert!(
+            output.contains("38;5;15;48;5;0") && output.contains("38;5;200"),
+            "{output:?}"
+        );
     }
 
     #[test]
     fn the_sgr_rewriter_touches_only_sgr_and_survives_odd_input() {
         let rewrite = |s: &str| String::from_utf8(rewrite_sgr(s.as_bytes())).unwrap();
-        assert_eq!(rewrite("\x1b[1;38;5;9;48;5;2mhi\x1b[0m"), "\x1b[1;91;42mhi\x1b[0m");
-        assert_eq!(rewrite("\x1b[38;5;200m\x1b[38;2;1;2;3m"), "\x1b[38;5;200m\x1b[38;2;1;2;3m");
-        assert_eq!(rewrite("\x1b]52;c;OzU7MQ==\x07"), "\x1b]52;c;OzU7MQ==\x07", "OSC strings pass through untouched");
+        assert_eq!(
+            rewrite("\x1b[1;38;5;9;48;5;2mhi\x1b[0m"),
+            "\x1b[1;91;42mhi\x1b[0m"
+        );
+        assert_eq!(
+            rewrite("\x1b[38;5;200m\x1b[38;2;1;2;3m"),
+            "\x1b[38;5;200m\x1b[38;2;1;2;3m"
+        );
+        assert_eq!(
+            rewrite("\x1b]52;c;OzU7MQ==\x07"),
+            "\x1b]52;c;OzU7MQ==\x07",
+            "OSC strings pass through untouched"
+        );
         assert_eq!(rewrite("\x1b[1;1H\x1b[2J"), "\x1b[1;1H\x1b[2J");
-        assert_eq!(rewrite("text \x1b[38;5;1"), "text \x1b[38;5;1", "a truncated sequence is left alone");
+        assert_eq!(
+            rewrite("text \x1b[38;5;1"),
+            "text \x1b[38;5;1",
+            "a truncated sequence is left alone"
+        );
         assert_eq!(rewrite("38;5;1 plain"), "38;5;1 plain");
         assert_eq!(rewrite("\x1b"), "\x1b");
     }
@@ -418,7 +614,11 @@ mod tests {
         let area = Rect::new(0, 0, 6, 1);
         let mut buffer = Buffer::empty(area);
         Paragraph::new("status")
-            .style(Style::default().fg(Color::Rgb(1, 2, 3)).bg(Color::Rgb(4, 5, 6)))
+            .style(
+                Style::default()
+                    .fg(Color::Rgb(1, 2, 3))
+                    .bg(Color::Rgb(4, 5, 6)),
+            )
             .render(area, &mut buffer);
         downsample(&mut buffer, Depth::Mono);
 
@@ -435,7 +635,10 @@ mod tests {
         }
         let output = String::from_utf8(output).unwrap();
         for reset in ["\x1b[39m", "\x1b[49m", "\x1b[59m"] {
-            assert!(!output.contains(reset), "monochrome output emitted {reset:?}: {output:?}");
+            assert!(
+                !output.contains(reset),
+                "monochrome output emitted {reset:?}: {output:?}"
+            );
         }
     }
 

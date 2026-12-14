@@ -1,7 +1,16 @@
+import { delegateProfile } from "./specialist_profiles.js";
 import { ToolCall } from "../types.js";
 import { type ExecutionReceipt } from "./spine.js";
 import { admitToolCall, afterToolCall, confirmToolCall, decideToolCall, executeToolCall, parseToolArguments } from "./tool_pipeline.js";
 import type { ConfirmHandler } from "./agent_support.js";
+
+function toolPresentation(tool: string, args: Record<string, unknown>) {
+  if (tool === "spawn_subagent") {
+    const profile = delegateProfile(args);
+    return { profile, subject: profile };
+  }
+  return { subject: String(args.path ?? args.file_path ?? args.command ?? args.url ?? args.query ?? "").replace(/\s+/g, " ").slice(0, 120) };
+}
 
 async function denyByPermissionHook(agent: any, decision: any, call: ToolCall, actor: "agent" | "subagent", toolName: string, args: Record<string, any>): Promise<ExecutionReceipt | undefined> {
   if (!("ask" in decision)) return undefined;
@@ -65,8 +74,8 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
 
   this.ui.printToolCall(toolName, args);
   const dispatch = ++this.toolDispatchSeq;
-  this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args });
-  const subject = String(args.path ?? args.file_path ?? args.command ?? args.url ?? args.query ?? "").replace(/\s+/g, " ").slice(0, 120);
+  const { subject, ...metadata } = toolPresentation(toolName, args);
+  this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args, ...metadata });
   this.activity("tool", { tool: toolName, ...(subject ? { subject } : {}) });
 
   const decision = decideToolCall.call(this, {
