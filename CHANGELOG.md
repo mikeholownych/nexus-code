@@ -8,7 +8,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ## [Unreleased]
 
-Work for v1.4.1 lands on `release/v1.4.1`. It is not released; qualification (X-1 and the S-2 rows) is pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
+Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial and installed checks are pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
 
 ### Added
 
@@ -27,6 +27,7 @@ Work for v1.4.1 lands on `release/v1.4.1`. It is not released; qualification (X-
 
 ### Changed
 
+- The agent blocks redundant reads in the same turn when the result is still available. An edit or external action resets that history.
 - Use lowercase subcommands with `nexus worktree`. Slash commands remain case-insensitive.
 - Waiving a missing merge receipt from the CLI requires an interactive terminal and typing `waive`. For automation, run the verifier through a Nexus session in the worktree. Merging outside Nexus with Git leaves no Nexus record.
 - When plugin middleware rewrites a call's arguments, hooks and the integrator now review the rewritten call before it runs. A refusal reports `MIDDLEWARE_REWRITE_DENIED`.

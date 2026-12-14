@@ -1,6 +1,6 @@
 # Nexus Code v1.4.1: plan
 
-**Status** — Owner decisions recorded on 2026-12-13. WP1 to WP12 are merged on `release/v1.4.1`; X-1, the S-2 qualification rows, landing the TUI changes (§2.3) and the release (WP13) remain pending.<br>
+**Status** — WP0 through WP12 have merged on `release/v1.4.1`. [X-1](../evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](../evidence/v1.4.1/S2_NETWORK.md) is partial. See §2.3 for the additional work. Landing the TUI changes (#1359), WP13 and installed qualification remain open.<br>
 **Base:** `release/v1.4.1` at `5986c1e2` (2026-12-13). It contains the `v1.4.0` tag (`83c62d7a`); the code under `cli/src` and `core/src` is identical between the two.<br>
 **Specs:** [`WORKTREE_HARDENING_SPEC.md`](WORKTREE_HARDENING_SPEC.md) (P1–P4), [`GUARD_INTEGRATION_SPEC.md`](GUARD_INTEGRATION_SPEC.md) (SDK-8: F-16 to F-18, N1–N12)<br>
 **Additional scope:** [TUI Visual Overhaul & Design System](../TUI_REDESIGN_V1_4_1.md) (UI1–UI7 complete locally, installed checks pending)<br>
@@ -66,7 +66,7 @@ Only row 10 (serve-mcp) is in this plan, as N11.
 ### 2.3 Added after the plan (owner, 2026-12-14)
 
 - **TUI work** is part of v1.4.1. [The redesign specification](../TUI_REDESIGN_V1_4_1.md) defines WP-UI1 through WP-UI7. Section 3 lists their acceptance criteria. WP13 requires the [source qualification record](../evidence/v1.4.1/TUI.md) and separate checks against the installed Linux and WSL2 candidate.
-- **Duplicate-tool-call loop guard** (PR #1357, feat/duplicate-tool-call-guard): a fix for redundant reads the owner observed. It is not a plan item and is in v1.4.1 on the owner's decision.
+- **Duplicate-tool-call loop guard** merged in [#1357](https://github.com/mikeholownych/nexus-code/pull/1357) to address redundant reads.
 
 **Not in v1.4.1:** macOS stays `best-effort` (officially planned), and Windows stays `planned`. A later v1.4.x release formalizes both. WSL is supported through the Linux client. No support level is raised by this release.
 
@@ -133,13 +133,13 @@ The integrator dependency chain is WP0 → WP5 → WP6 → WP8 / WP9 → WP10 �
 ## 4. Release gates (v1.4.1)
 
 - [ ] The three required checks are green at the exact head of each merged PR, and on `release/v1.4.1` after each merge.
-- [ ] The N8 conformance suite and the P1/P2 tests pass in CI.
+- [x] The N8 conformance suite and P1/P2 tests passed in [release CI](https://github.com/mikeholownych/nexus-code/actions/runs/49201957449) at `6f00ed390`. Recheck the final candidate.
 - [ ] No partial surface: every command, method and event named in GUARD_INTEGRATION is implemented, documented and covered by a test, or removed from the spec before the tag. This is v1.4.0's E-11 rule, applied to this release.
 - [ ] Without `integrators.json`, behaviour matches v1.4.0, apart from P1, P2, N3a and the scoped UI and delegation changes, which must be recorded in `CHANGELOG.md`.
 - [ ] UI1–UI7 have source and installed evidence under the [redesign qualification plan](../TUI_REDESIGN_V1_4_1.md).
 - [ ] The installed checks in the worktree and Guard specs pass on Linux and on WSL2, recorded with exact versions, platform and date.
-- [ ] X-1 evidence is recorded before any claim of integrator readiness (SDK.md §10 item 6).
-- [ ] Every S-2 row in §2.1 is recorded as PASS, FAIL or NOT RUN, and G-7 is stated as measured (PL-Q2 decides whether NOT RUN blocks the tag).
+- [x] [X-1 evidence](../evidence/v1.4.1/X1.md) records the N8 vectors and the independently observed denial before any claim of integrator readiness (SDK.md §10 item 6).
+- [x] [S-2 results](../evidence/v1.4.1/S2_NETWORK.md) record PASS, FAIL or NOT RUN for the §2.1 rows. G-7 remains **ledger closed, qualification pending**. PL-Q2 stays open for the owner at WP13.
 - [ ] No support claim is raised; the platform levels in `CONTRIBUTING.md` are unchanged.
 
 ## 5. Housekeeping on the release branch (maintainer)
@@ -153,7 +153,7 @@ The integrator dependency chain is WP0 → WP5 → WP6 → WP8 / WP9 → WP10 �
 - PL-Q1 adds no items from §2.2.
 - PL-Q2 is deferred to WP13. The owner must decide whether outstanding S-2 rows block tagging before any tag. G-7 remains ledger closed, qualification pending until measured.
 
-**Unverified, and to be settled by tests in WP1:** whether an agent in a sandboxed v1.4.0 session can reach the main repository's git common directory and merge at all. The sandbox refuses to bind `.config/nexus`, so `receipt.key` is unavailable there, and `hasVerification` cannot succeed inside the sandbox. That leaves the waiver as the only way such a session could merge.
+**WP1 sandbox result (2026-12-14).** The [linked checkout tests](../../cli/test/worktree_merge_waiver_tty.test.ts) exercise the Linux Bubblewrap write profile. Under `/tmp` the main checkout’s Git HEAD was hidden. Under `/var/tmp` the original absence assertion failed because host paths outside masked roots can be visible read-only. In both layouts the sandbox could write the linked checkout and could not create the main branch lock. These checks cover the tested source build and layouts only.
 
 ## 7. Agent task list (TOON)
 
