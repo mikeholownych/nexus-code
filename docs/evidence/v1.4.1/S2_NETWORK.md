@@ -118,7 +118,29 @@ machine, one network, small fixtures: these are observations, not a bound.
 | Cargo | 302 | 1751 | 1449 |
 | Go | 858 | 3373 | 2515 |
 
-**Still NOT RUN:** the evaluator suites, T4 fault injection, Ubuntu 22.04,
-Debian 12, Fedora 40 and macOS Seatbelt; an operator-configured registry for
-pnpm, Yarn, uv, Poetry, Cargo and Go; a private-address registry. Platform
-support is unchanged.
+**Other Linux distributions (focused tests only).** The proxy, allowlist,
+bridge and sandbox-profile tests (`sandbox_network_proxy`,
+`sandbox_network_allowlist`, `sandbox_network_bridge`, `sandbox_profiles`) were
+run with `NEXUS_TEST_LIVE_SANDBOX_EGRESS=1` in privileged containers with
+Node 22. These are not the ecosystem install matrix above.
+
+| Platform | Bubblewrap | Git | Result |
+| --- | --- | --- | --- |
+| Ubuntu 24.04 (host, from the first run) | 0.13.1 | 2.43 | 90 pass, 0 fail, 6 skipped |
+| Debian 12 | 0.8.0 | 2.39 | 96 tests: 90 pass, 0 fail, 6 skipped |
+| Fedora 40 | 0.10.0 | 2.49.0 | 96 tests: 90 pass, 0 fail, 6 skipped |
+| Ubuntu 22.04 | 0.6.1 | 2.34.1 | **one failure, fixed in #1366**; then 99 tests: 93 pass, 0 fail, 6 skipped (the three added are the new tests) |
+
+The skipped six are the Seatbelt cases. On Ubuntu 22.04 the worktree-inspection
+test failed because `git worktree list` has no `-z` before Git 2.36; that broke
+every `nexus worktree` command on that platform, not only the test (#1366).
+The minimal Ubuntu and Fedora images also lacked `git` and, for Ubuntu,
+`curl`; the live probes need both, and the first runs failed for that reason
+alone. After installing them the sandbox itself behaved identically on all
+four distributions: direct TCP, IPv6, UDP and DNS were blocked, and the
+allowlisted proxy path worked. Platform support is unchanged.
+
+**Still NOT RUN:** the evaluator suites, T4 fault injection and macOS Seatbelt;
+the lockfile install matrix on the three other distributions; an
+operator-configured registry for pnpm, Yarn, uv, Poetry, Cargo and Go; a
+private-address registry.
