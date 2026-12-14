@@ -62,8 +62,33 @@ export function parseWorktreeList(raw: string): WorktreeEntry[] {
   return entries;
 }
 
+const LEGACY_LINE = /^(worktree .+|HEAD .*|branch .+|detached|bare|locked( .*)?|prunable( .*)?)$/;
+
+/**
+ * `git worktree list --porcelain` without `-z` (Git before 2.36 has no `-z`) as the NUL-separated form the parser reads.
+ * The plain form prints a path verbatim, so a path with a line break could forge a record. Refuse any line that is not
+ * part of the grammar, and any listing whose entry count differs from the linked worktrees Git itself keeps under its
+ * common directory plus the main one.
+ */
+export function legacyWorktreeListing(raw: string, linkedCount: number): string {
+  const lines = raw.replace(/\n$/, "").split("\n");
+  if (lines.some((line) => line !== "" && !LEGACY_LINE.test(line))) {
+    throw new Error("a worktree path contains a line break; Git 2.36 or newer is needed to list worktrees safely");
+  }
+  const count = lines.filter((line) => line.startsWith("worktree ")).length;
+  if (count !== linkedCount + 1) throw new Error("the worktree listing does not match the repository's worktrees; Git 2.36 or newer is needed to list them safely");
+  return lines.join("\0") + "\0\0";
+}
+
 export function listEntries(cwd: string): WorktreeEntry[] {
-  return parseWorktreeList(git(cwd, ["worktree", "list", "--porcelain", "-z"]).stdout);
+  const listed = git(cwd, ["worktree", "list", "--porcelain", "-z"], { allowFailure: true });
+  if (listed.status === 0) return parseWorktreeList(listed.stdout);
+  // Git 2.34, the default on Ubuntu 22.04, has no `-z` for this command.
+  if (!/unknown (switch|option)/.test(listed.stderr)) return parseWorktreeList(git(cwd, ["worktree", "list", "--porcelain", "-z"]).stdout);
+  const common = fs.realpathSync(gitOut(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  let linked = 0;
+  try { linked = fs.readdirSync(path.join(common, "worktrees")).length; } catch { /* no linked worktrees */ }
+  return parseWorktreeList(legacyWorktreeListing(git(cwd, ["worktree", "list", "--porcelain"]).stdout, linked));
 }
 
 export function openRepo(startDir: string): Repo {
