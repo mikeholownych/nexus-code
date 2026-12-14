@@ -1,5 +1,5 @@
 // A small JSON Schema validator for the subset scripts/gen_protocol_schema.mjs emits (draft 2020-12 keywords: type,
-// const, enum, properties, required, additionalProperties, items, prefixItems, minItems, maxItems, anyOf, oneOf and a
+// const, enum, properties, required, additionalProperties, items, prefixItems, minItems, maxItems, contains, pattern, maxLength, minimum, maximum, anyOf, oneOf and a
 // local $ref). It is a test helper, not a general validator: a keyword outside that subset throws, so a generator that
 // starts emitting a new keyword cannot pass unvalidated.
 import { isDeepStrictEqual } from "node:util";
@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 export type Schema = Record<string, any>;
 
 const ANNOTATIONS = new Set(["$schema", "$defs", "title", "description"]);
-const KEYWORDS = new Set(["$ref", "type", "const", "enum", "properties", "required", "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "anyOf", "oneOf"]);
+const KEYWORDS = new Set(["$ref", "type", "const", "enum", "properties", "required", "additionalProperties", "items", "prefixItems", "minItems", "maxItems", "contains", "pattern", "maxLength", "minimum", "maximum", "anyOf", "oneOf"]);
 
 function typeName(value: unknown): string {
   if (value === null) return "null";
@@ -31,7 +31,15 @@ export function validate(value: unknown, schema: Schema, root: Schema = schema, 
   const errors: string[] = [];
   if (schema.$ref) errors.push(...validate(value, resolve(root, schema.$ref), root, at));
   const actual = typeName(value);
-  if (schema.type !== undefined && actual !== schema.type) errors.push(`${at}: expected ${schema.type}, got ${actual}`);
+  if (typeof value === "number") {
+    if (schema.minimum !== undefined && value < schema.minimum) errors.push(`${at}: below minimum`);
+    if (schema.maximum !== undefined && value > schema.maximum) errors.push(`${at}: above maximum`);
+  }
+  if (typeof value === "string") {
+    if (schema.pattern && !new RegExp(schema.pattern, "u").test(value)) errors.push(`${at}: pattern mismatch`);
+    if (schema.maxLength !== undefined && [...value].length > schema.maxLength) errors.push(`${at}: string too long`);
+  }
+  if (schema.type !== undefined && actual !== schema.type && !(schema.type === "integer" && Number.isInteger(value))) errors.push(`${at}: expected ${schema.type}, got ${actual}`);
   if ("const" in schema && !isDeepStrictEqual(value, schema.const)) errors.push(`${at}: expected ${JSON.stringify(schema.const)}`);
   if (schema.enum && !schema.enum.some((allowed: unknown) => isDeepStrictEqual(value, allowed))) errors.push(`${at}: not one of ${JSON.stringify(schema.enum)}`);
 
@@ -50,6 +58,7 @@ export function validate(value: unknown, schema: Schema, root: Schema = schema, 
 
   if (actual === "array") {
     const array = value as unknown[];
+    if (schema.contains && !array.some(item => validate(item, schema.contains, root).length === 0)) errors.push(`${at}: missing required array member`);
     const prefix: Schema[] = schema.prefixItems ?? [];
     if (schema.minItems !== undefined && array.length < schema.minItems) errors.push(`${at}: fewer than ${schema.minItems} items`);
     if (schema.maxItems !== undefined && array.length > schema.maxItems) errors.push(`${at}: more than ${schema.maxItems} items`);

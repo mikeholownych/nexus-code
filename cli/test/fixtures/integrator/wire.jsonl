@@ -1,0 +1,8 @@
+{"type":"hello","schema_version":1,"nexus_version":"1.4.1","session_kind":"agent","platform":"linux"}
+{"type":"hello","schema_version":1,"name":"example","version":"1.0","accepts":["decide","event"]}
+{"type":"decide","schema_version":1,"nexus_version":"1.4.1","session_kind":"agent","session_id":"s1","operation_id":"op1","call_id":"c1","rewrite":false,"cwd":"/example","permission_mode":"review","tool_name":"read_file","known_tool":true,"effect":"read_workspace","tool_input":{"path":"notes"},"deadline_ms":30000}
+{"type":"decision","call_id":"c1","decision":"none","reason":""}
+{"type":"annotation","call_id":"c1","id":"note:1","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+{"type":"event","schema_version":1,"session_id":"s1","event":{"kind":"receipt","invocation_id":"i1","tool_name":"read_file","status":"COMPLETED","success":true,"denial_reason":null,"error":null,"output":"example","duration_ms":2,"timestamp":"2026-01-01T00:00:00Z"}}
+{"type":"event","schema_version":1,"session_id":"s1","event":{"kind":"tool.detail","evidence":"i1","tool":"read_file","status":"completed","args":"{}","output":"example"}}
+{"type":"event","schema_version":1,"session_id":"s1","event":{"kind":"turn.result","turn_id":"t1","heading":"Done","line":"Read notes","execution":"COMPLETED"}}
