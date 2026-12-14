@@ -113,13 +113,28 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
         return;
     }
 
+    // With nothing modified the section is a header and one line, and the receipt sits directly under it: a calm empty
+    // state rather than a tall blank gap. The slack goes below the receipt.
+    let no_files = data.files.is_empty() && data.totals.is_none_or(|t| t.total == 0);
+    let plan_height = Constraint::Length((data.plan.len() as u16 + 1).clamp(2, 6));
+    let status_height = Constraint::Length(if data.waiver.is_some() { 9 } else { 6 });
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length((data.plan.len() as u16 + 1).clamp(2, 6)),
-            Constraint::Min(2),
-            Constraint::Length(if data.waiver.is_some() { 9 } else { 6 }),
-        ])
+        .constraints(if no_files {
+            [
+                plan_height,
+                Constraint::Length(2),
+                status_height,
+                Constraint::Min(0),
+            ]
+        } else {
+            [
+                plan_height,
+                Constraint::Min(2),
+                status_height,
+                Constraint::Length(0),
+            ]
+        })
         .split(inner);
     let width = usize::from(inner.width);
     let section = |title: &str| {
@@ -170,7 +185,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     frame.render_widget(Paragraph::new(plan), chunks[0]);
 
     let mut files = vec![section("Modified Files")];
-    if let Some(totals) = data.totals {
+    if no_files {
+        files.push(Line::styled("  No files modified yet", muted));
+    } else if let Some(totals) = data.totals {
         let count = if totals.total > data.files.len() {
             format!("{}/{}", data.files.len(), totals.total)
         } else {
@@ -406,6 +423,78 @@ mod tests {
             assert!(output.contains("+3"));
             assert!(output.contains("−1"));
         }
+    }
+
+    #[test]
+    fn an_empty_modified_files_section_says_so_and_pulls_the_receipt_up() {
+        for (width, height) in [(80, 24), (120, 40), (160, 50)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut data = sample();
+            data.files = &[];
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        Rect::new(0, 0, width, height),
+                        &data,
+                        &InspectorState::default(),
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows: Vec<String> = (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect();
+            let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
+            let (header, receipt) = (at("Modified Files"), at("Verification / Receipt"));
+            assert!(
+                rows[header + 1].contains("No files modified yet"),
+                "{rows:#?}"
+            );
+            assert_eq!(
+                receipt,
+                header + 2,
+                "no blank gap above the receipt at {width}x{height}"
+            );
+            let cell = (0..width)
+                .find(|x| buffer[(*x, (header + 1) as u16)].symbol() == "N")
+                .unwrap();
+            assert_eq!(buffer[(cell, (header + 1) as u16)].fg, theme::MUTED);
+            // A zero session total is the same empty state, not a "Session · 0" line.
+            let totals = crate::protocol::SessionFiles {
+                total: 0,
+                added: Some(0),
+                removed: Some(0),
+                files: Vec::new(),
+            };
+            data.totals = Some(&totals);
+            let mut again = Terminal::new(TestBackend::new(width, height)).unwrap();
+            again
+                .draw(|frame| {
+                    render(
+                        frame,
+                        Rect::new(0, 0, width, height),
+                        &data,
+                        &InspectorState::default(),
+                    )
+                })
+                .unwrap();
+            let text: String = again
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("No files modified yet") && !text.contains("Session ·"));
+        }
+        // With files the section keeps its tall, scrolling layout.
+        let output = screen(120, 40);
+        assert!(!output.contains("No files modified yet"));
     }
 
     #[test]
