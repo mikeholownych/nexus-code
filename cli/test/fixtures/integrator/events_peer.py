@@ -19,7 +19,9 @@ for line in sys.stdin:
     if item["type"] == "event":
         continue
     call = item["call_id"]
-    if mode == "annotate":
+    if mode == "late" and item["tool_input"].get("path") == "slow":
+        time.sleep(0.5)  # answers late; the caller has given up by then
+    if mode == "annotate" or (mode == "rewrite_note" and not item["rewrite"]):
         good = dict(type="annotation", call_id=call, id="guard-receipt:1", sha256="a" * 64)
         for note in (good,
                      dict(good, id="has space"),

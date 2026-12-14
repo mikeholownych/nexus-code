@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ExecutionSpine } from "../src/core/spine.js";
 import { HookRegistry } from "../src/core/hooks.js";
-import { createContextAdmission, createEvidenceEmission, IntegratorClient } from "../src/core/context_admission.js";
+import { createContextAdmission, createEvidenceEmission, forIntegrator, IntegratorClient } from "../src/core/context_admission.js";
 import { EVENT_QUEUE_LIMIT } from "../src/core/integrator_transport.js";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "events-"));
@@ -23,25 +23,26 @@ after(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function setup(t: import("node:test").TestContext, mode: string, options: { events?: boolean; required?: boolean } = {}) {
-  const { events = true, required = true } = options;
+function setup(t: import("node:test").TestContext, mode: string, options: { events?: boolean; required?: boolean; deadline?: number } = {}) {
+  const { events = true, required = true, deadline = 1000 } = options;
   const name = "peer";
   const log = path.join(root, mode + events + required);
   fs.writeFileSync(path.join(dir, "integrators.json"), JSON.stringify({ version: 1,
-    integrators: [{ command: ["python3", "-I", fixture, mode, log, name], name, required, events, decision_deadline_ms: 1000 }] }), { mode: 0o600 });
+    integrators: [{ command: ["python3", "-I", fixture, mode, log, name], name, required, events, decision_deadline_ms: deadline }] }), { mode: 0o600 });
   const hooks = new HookRegistry({ workspace: () => workspace, readOnly: () => false, permissionMode: () => "review", sessionId: () => "stable" });
   const integrator = new IntegratorClient({ kind: "agent", sessionId: "stable", workspace: () => workspace, mode: () => "review", notify: () => {} });
   t.after(() => integrator.close());
   const spine = new ExecutionSpine({ hooks: { contextAdmission: createContextAdmission({ hooks, integrator }),
     evidenceEmission: createEvidenceEmission({ emit: hooks.postToolEmission, integrator }) } });
   spine.registerHandler("read_file", async () => ({ success: true, output: "read sk-" + "x".repeat(32) + " " + "y".repeat(6000) }));
-  const run = () => spine.execute({ invocationId: "one", toolName: "read_file", args: { path: "a" } }, { workspaceRoot: workspace });
+  const run = (extra: Record<string, unknown> = {}, args: Record<string, unknown> = { path: "a" }, invocationId = "one") =>
+    spine.execute({ invocationId, toolName: "read_file", args }, { workspaceRoot: workspace, ...extra });
   // The peer may be mid-write: a line that is not complete JSON yet is simply not there yet.
   const rows = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").flatMap(line => {
     try { return line ? [JSON.parse(line)] : []; } catch { return []; }
   }) : []);
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise(r => setTimeout(r, 50)); };
-  return { run, rows, until, integrator };
+  return { run, rows, until, integrator, spine };
 }
 
 test("a receipt is streamed with capped, redacted output", async t => {
@@ -112,4 +113,31 @@ test("annotations are stored untrusted by id and hash, and malformed ones are dr
 test("no annotations means no field on the receipt", async t => {
   const peer = setup(t, "none");
   assert.equal((await peer.run()).integratorAnnotations, undefined);
+});
+
+test("cancelling one call leaves the shared integrator process and the other pending call alone", async t => {
+  const peer = setup(t, "late", { required: true, deadline: 5000 });
+  const controller = new AbortController();
+  const slow = peer.run({ integratorSignal: controller.signal }, { path: "slow" }, "slow");
+  const other = peer.run({}, { path: "fast" }, "fast");
+  setTimeout(() => controller.abort(), 100);
+  assert.equal((await slow).denialReason, "INTEGRATOR_CANCELLED");
+  const result = await other;
+  assert.ok(result.success, result.error);
+  // The late answer to the cancelled call is ignored, so a later call still works on the same process.
+  assert.ok((await peer.run({}, { path: "later" }, "later")).success);
+  assert.equal(peer.rows().filter(row => row.type === "hello").length, 1, "the integrator was not restarted");
+});
+
+test("a middleware rewrite keeps the annotations the first decision collected", async t => {
+  const peer = setup(t, "rewrite_note");
+  const receipt = await peer.run({ middleware: (_: string, args: object, next: Function) => next({ ...args, path: "b" }) });
+  assert.deepEqual(receipt.integratorAnnotations?.map(note => note.id), ["guard-receipt:1", "second"]);
+});
+
+test("text handed to an integrator is redacted and capped", () => {
+  const secret = "sk-" + "x".repeat(32);
+  const text = forIntegrator("failed with " + secret + " " + "y".repeat(10000));
+  assert.equal(text.includes(secret), false);
+  assert.ok(text.length <= 4096);
 });

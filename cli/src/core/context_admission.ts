@@ -15,6 +15,11 @@ export interface IntegratorAnnotation { source: string; id: string; sha256: stri
 const CALLS_REMEMBERED = 256;
 const EVENT_TEXT_LIMIT = 4096;
 
+/** Text handed to an integrator as an event: redacted as for telemetry and capped at 4 KiB. */
+export function forIntegrator(text: string): string {
+  return InformationFlowBoundary.getGlobalInstance().redactForTelemetry(text).slice(0, EVENT_TEXT_LIMIT);
+}
+
 export interface IntegratorEvidence {
   name: string;
   version: string | null;
@@ -111,7 +116,7 @@ export class IntegratorClient {
   /** The receipt of one finished call, as an event: status, denial reason and output capped at 4 KiB and redacted. */
   observeReceipt(receipt: { invocationId: string; toolName: string; status: string; success: boolean; denialReason?: string;
     error?: string; output: string; durationMs: number; timestamp: string }): void {
-    const redact = (text: string) => InformationFlowBoundary.getGlobalInstance().redactForTelemetry(text).slice(0, EVENT_TEXT_LIMIT);
+    const redact = forIntegrator;
     this.observe({ kind: "receipt", invocation_id: receipt.invocationId, tool_name: receipt.toolName, status: receipt.status,
       success: receipt.success, denial_reason: receipt.denialReason ?? null, error: receipt.error ? redact(receipt.error) : null,
       output: redact(receipt.output), duration_ms: receipt.durationMs, timestamp: receipt.timestamp });
@@ -158,7 +163,8 @@ export class IntegratorClient {
         : worktree?.branch.startsWith("nexus/op-") ? "operation_unit" : this.options.kind;
       const callId = request.integratorCallId ?? randomUUID();
       if (request.invocationId) {
-        this.issued.set(callId, { invocation: request.invocationId, source: name, notes: [] });
+        // A middleware rewrite asks again under the same call id; keep what the integrator already annotated.
+        if (!this.issued.has(callId)) this.issued.set(callId, { invocation: request.invocationId, source: name, notes: [] });
         if (this.issued.size > CALLS_REMEMBERED) this.issued.delete(this.issued.keys().next().value!);
       }
       const message = {
