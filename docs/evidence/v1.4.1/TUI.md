@@ -120,7 +120,7 @@ The first Node 22 run failed six of seven cases because the harness did not set 
 
 ### Terminal matrix on the installed binary
 
-`python3 scripts/tui_installed_matrix.py <install root>` launched the installed TUI with its sidecar at 40×10, 80×24, 119×30, 120×24, 160×48 and 23×6 under five profiles: truecolor, 256-colour, `TERM=linux`, `NO_COLOR=1` and `TERM=dumb`. All 30 runs entered and left the alternate screen, drew text, and exited after Ctrl+C or `/exit`. Truecolor emitted RGB only, 256-colour emitted indexed colour only, and the other three emitted no colour, as in the table above. Operands of SGR 38 and 48 are parsed as complete colour operations, and the script's `--self-test` covers that parser. The first pass used a looser pattern that counted RGB components as basic colours; this result is from a rerun of the same rc.1 artifact with the corrected parser (30/30 again).
+`python3 scripts/tui_installed_matrix.py <install root>` launched the installed TUI with its sidecar at 40×10, 80×24, 119×30, 120×24, 160×48 and 23×6 under five profiles: truecolor, 256-colour, `TERM=linux`, `NO_COLOR=1` and `TERM=dumb`. All 30 runs entered and left the alternate screen, drew text, and the process was no longer running after the Ctrl+C and `/exit` sequence. The record does not show which input ended it. Truecolor emitted RGB only, 256-colour emitted indexed colour only, and the other three emitted no colour, as in the table above. Operands of SGR 38 and 48 are parsed as complete colour operations, and the script's `--self-test` covers that parser. The first pass used a looser pattern that counted RGB components as basic colours; this result is from a rerun of the same rc.1 artifact with the corrected parser (30/30 again).
 
 ### `rc.2` source reruns
 
