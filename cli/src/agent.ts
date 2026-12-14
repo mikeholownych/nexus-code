@@ -107,6 +107,7 @@ import {
 } from "./core/context_discovery.js";
 import { managedPolicy } from "./core/policy_runtime.js";
 import { buildTurnResultImpl, runTurnImpl } from "./core/run_turn.js";
+import { DuplicateReads } from "./core/duplicate_reads.js";
 import { dispatchToolCallImpl } from "./core/dispatch_tool_call.js";
 import type { NeedsInputOption, NeedsInputQuestion } from "./core/needs_input.js";
 import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
@@ -206,6 +207,7 @@ export class AutonomousAgent {
   private turnConvergence?: NonNullable<TurnResult["convergence"]>;
   /** The newest attempt the non-converging judgement covered; consumed (convergenceResetAfter) only when the turn actually stops on it. */
   private turnConvergenceUpTo?: number;
+  private readonly duplicateReads = new DuplicateReads();
   private turnRepeatedCall?: NonNullable<TurnResult["repeatedCall"]>;
   /** Key for the durable operation record of each tool call (provider call ids may be redacted on disk). */
   private operationSeq = 0;
@@ -2944,7 +2946,10 @@ export class AutonomousAgent {
         this.observer?.onSteering?.({ id: record.id, status: "applied", step, text: record.text });
       } catch {}
     }
-    if (applied) this.persistProgress({ messages: true });
+    if (applied) {
+      this.duplicateReads.reset();
+      this.persistProgress({ messages: true });
+    }
     return applied;
   }
 
@@ -4825,6 +4830,21 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     onConfirm?: ConfirmHandler
   ): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
     const toolName = call.function.name;
+    if (actor === "agent") {
+      const reacquire = this.turnRemovedObservations.has(observationKey(toolName, call.function.arguments));
+      const error = this.duplicateReads.before(call, reacquire);
+      if (error) {
+        return {
+          shouldExit: false,
+          receipt: {
+            invocationId: call.id, taskId: this.currentTaskId, actor, toolName,
+            executionDomain: "agent", capabilityId: toolName, targetResources: [],
+            status: "BLOCKED", success: false, output: "", error,
+            durationMs: 0, candidateMutated: false, simulated: false, timestamp: new Date().toISOString(),
+          },
+        };
+      }
+    }
     const span = this.safeStartTraceSpan("nexus.agent.tool", {
       "nexus.tool.name": toolName,
       "nexus.tool.actor": actor,
@@ -4832,6 +4852,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const result = await this.dispatchToolCallImpl(call, currentStep, actor, onConfirm);
+      if (result.receipt.candidateMutated) this.duplicateReads.reset();
+      else if (actor === "agent" && !result.receipt.success) this.duplicateReads.failed(call);
       this.safeEndTraceSpan(span, result.receipt.success ? "ok" : "error", {
         "nexus.tool.success": result.receipt.success,
         "nexus.tool.duration_ms": result.receipt.durationMs,
@@ -5210,6 +5232,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     // A suspicion is about the step counter of the turn that raised it; a new operator message starts a new turn.
     if (!delegatedWorktreeCall) {
       this.suspectedInjection = undefined;
+      this.duplicateReads.reset();
       this.sessionTurnSeq++;
     }
     let result: TurnResult | undefined;
