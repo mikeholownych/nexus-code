@@ -250,7 +250,7 @@ Consequences worth knowing:
 - The hooks stage is part of every tool call, including a command you run yourself with `!cmd` in a session.
 - Subagents run the same hooks. An operation unit runs your (operator) hooks; a unit that works in its own git
   worktree is in a different directory, so the project's hooks are not approved there and do not run in it.
-- `nexus serve-mcp` does not run hooks.
+- `nexus serve-mcp` runs operator `pre-tool` hooks for tools dispatched through the execution spine. A denial stops the call before the tool runs.
 
 ## Using hook scripts written for Claude Code
 
@@ -325,7 +325,7 @@ not run. It exits 2 when the hooks deny the call.
 - Hooks see the full arguments of every tool call they name.
 - The approval store and the operator's hooks file are protected by file permissions only: another process running as
   you can change them.
-- `nexus serve-mcp` has no hooks.
+- Operator `pre-tool` hooks can see arguments supplied by an MCP client through `nexus serve-mcp`. Treat those arguments as untrusted data.
 - Lifecycle events include `pre-verify` and `post-verify` around the completion verifier, `session-start` on the
   first turn, `session-end` during shutdown, and `stop` when cancellation is requested. Lifecycle hook selectors
   match the context tool name (`verify` or `session`). These hooks can refuse a pending verifier or session start;
@@ -335,3 +335,30 @@ not run. It exits 2 when the hooks deny the call.
 
 The JSON Schema of the file, the input, the answer and the approval store is
 [`docs/protocol/hooks-v1.schema.json`](protocol/hooks-v1.schema.json).
+
+## Operator integrator registration (v1.4.1 development)
+
+Run `nexus integrators list --json` from the project directory to inspect
+`~/.config/nexus/integrators.json`. It reports the name, required mode,
+deadline, event setting and whether the program resolves. It never starts the
+program or prints its arguments. Invalid files and unavailable commands
+return exit status 1. A missing file or empty list registers nothing.
+
+The [registration format](v1.4.1/GUARD_INTEGRATION_SPEC.md#41-registration-n1)
+allows one program. Specify `required` explicitly. Events default to off and
+the decision deadline defaults to 30000 ms. The file must be outside the
+project, owned by the operator or root and closed to group and other writes.
+An invalid registration blocks tool calls. Use an absolute path outside the
+workspace for any script passed to an interpreter.
+
+After pre-tool hooks pass, the agent and serve-mcp send a redacted decision
+request to the registered program. A middleware rewrite repeats both checks.
+The program can return `none` to continue to the remaining Nexus gates,
+`deny` to refuse, or `escalate` to require an operator decision for this call.
+Escalation without an operator refuses the call. The program cannot approve a
+call. Even an `allow` answer is malformed.
+
+With `required: true`, a failed handshake, crash, malformed answer or expired
+deadline refuses the call. With `required: false`, those failures produce a
+warning and Nexus continues its own checks. Explicit denials and escalations
+apply in either mode. Cancellation stops the call in either mode.

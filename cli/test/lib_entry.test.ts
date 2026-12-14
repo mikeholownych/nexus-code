@@ -120,12 +120,12 @@ export async function resolve(specifier, context, next) {
   }
 });
 
-test("the v1.4 NexusClient ships as API version 2 with the old ledger entry preserved", () => {
+test("the v1.4 NexusClient ships as API version 3 with the old ledger entry preserved", () => {
   const ledger = JSON.parse(fs.readFileSync(path.join(ROOT, "docs", "protocol", "LIB_API_VERSIONS.json"), "utf8")) as Array<{ api_version: number; exports: string[]; type_exports: string[]; note: string }>;
-  assert.equal(lib.NEXUS_LIB_API_VERSION, 2);
+  assert.equal(lib.NEXUS_LIB_API_VERSION, 3);
   assert.equal(typeof lib.NexusClient, "function");
   assert.equal(typeof lib.NexusClientError, "function");
-  assert.deepEqual(ledger.map((entry) => entry.api_version), [1, 2], "public API changes add a new monotonically numbered ledger entry");
+  assert.deepEqual(ledger.map((entry) => entry.api_version), [1, 2, 3], "public API changes add a new monotonically numbered ledger entry");
   assert.deepEqual(ledger[0], {
     api_version: 1,
     exports: ["NEXUS_LIB_API_VERSION", "SidecarClient", "SidecarClientError", "spawnSidecar"],

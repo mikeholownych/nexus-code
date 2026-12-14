@@ -10,5 +10,11 @@
     "exports": ["NEXUS_LIB_API_VERSION", "NEXUS_PROTOCOL_MAX", "NEXUS_PROTOCOL_MIN", "NexusClient", "NexusClientError", "SidecarClient", "SidecarClientError", "spawnSidecar"],
     "type_exports": ["ApprovalDecision", "ApprovalHandler", "ApprovalRequest", "ChainLink", "ChainProblem", "ChainVerdict", "EngineeringOutcome", "ErrorCode", "ExecutionState", "NexusClientErrorCode", "NexusClientOptions", "PromptOptions", "Receipt", "SidecarChild", "SidecarClientErrorCode", "SidecarCommand", "SidecarEvent", "SidecarExit", "SidecarHello", "SpawnSidecarOptions", "TaskResult", "TurnEvent", "TurnResult", "TurnUsage"],
     "note": "SDK-1 adds the NexusClient convenience API, protocol-version range, structured task and receipt types, and receipt-chain verdict types; the existing SidecarClient surface is retained."
+  },
+  {
+    "api_version": 3,
+    "exports": ["NEXUS_LIB_API_VERSION", "NEXUS_PROTOCOL_MAX", "NEXUS_PROTOCOL_MIN", "NexusClient", "NexusClientError", "SidecarClient", "SidecarClientError", "spawnSidecar"],
+    "type_exports": ["ApprovalDecision", "ApprovalHandler", "ApprovalRequest", "ChainLink", "ChainProblem", "ChainVerdict", "EngineeringOutcome", "ErrorCode", "ExecutionState", "GateReason", "GateStatus", "NexusClientErrorCode", "NexusClientOptions", "PromptOptions", "Receipt", "SidecarChild", "SidecarClientErrorCode", "SidecarCommand", "SidecarEvent", "SidecarExit", "SidecarHello", "SpawnSidecarOptions", "TaskResult", "TurnEvent", "TurnResult", "TurnUsage"],
+    "note": "Add NexusClient.gateStatus and SidecarClient.gateStatus with typed results. Requires the gate.status capability for this method only."
   }
 ]

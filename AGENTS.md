@@ -32,9 +32,9 @@ The sections below are the maintainer's process. "Build and test" and "Release b
 - Push, tag and publish only on an explicit owner instruction; release authority is the owner's.
 
 ## Release branches (from v1.3.0)
-- All development work lands on the release branch, `release/v<major>.<minor>.<patch>` (now `release/v1.4.0`). Branch each slice from `origin/release/v1.4.0` and open its PR against that branch.
+- All development work lands on the release branch, `release/v<major>.<minor>.<patch>` (now `release/v1.4.1`). Branch each slice from `origin/release/v1.4.1` and open its PR against that branch.
 - Nothing is merged into `main` until the release is ready to be tagged. `main` then receives the release branch through one merge-commit PR, because `release.yml` requires the tagged commit to be an ancestor of `main`.
-- When a PR targets `main` by mistake: retarget it (`gh pr edit <n> --base release/v1.4.0`), do not merge it.
+- When a PR targets `main` by mistake: retarget it (`gh pr edit <n> --base release/v1.4.1`), do not merge it.
 - When a slice needs newer release-branch content: merge the release branch into it. Never rebase or force-push a pushed branch.
 - The merge rules below apply to the release branch as they did to `main`: the same three required checks, one PR at a time per subsystem, then the CI run on the release branch.
 

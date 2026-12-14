@@ -83,5 +83,10 @@
     "protocol": 1,
     "schemaSha256": "e573f395c3703c21c29f341d5e3fd7090324ab77e13676d0f3eef0675afb8e14",
     "note": "Add experimental receipt.verify and receipt.verify.result for current-session flight-recorder chain integrity; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "be7e82d289f76a5e8017bfe6a88ff649218e102f0565518ae08e747d540564ef",
+    "note": "Add gate.status and gate.status.result for read-only verification queries on protocol v1."
   }
 ]
