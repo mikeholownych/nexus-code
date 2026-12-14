@@ -381,3 +381,31 @@ test("serve-mcp refuses to start with operator settings it cannot use", { timeou
     }
   }
 });
+
+test("serve-mcp runs operator pre-tool hooks before read_file", async () => {
+  const files = { "example.txt": "fixture visible only after admission" };
+  const params = { name: "read_file", arguments: { path: "example.txt" } };
+  await withServer(files, [], async client => {
+    const response = await client.request("tools/call", params);
+    assert.match(JSON.stringify(response), /fixture visible only after admission/);
+  });
+
+  let marker = "";
+  await withServer(files, [], async client => {
+    const response = await client.request("tools/call", params);
+    assert.equal(fs.readFileSync(marker, "utf8"), "called");
+    assert.match(JSON.stringify(response), /denied by fixture/);
+    assert.doesNotMatch(JSON.stringify(response), /fixture visible only after admission/);
+  }, home => {
+    const dir = path.join(home, ".config", "nexus");
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    marker = path.join(home, "hook-called");
+    const script = path.join(home, "deny.cjs");
+    fs.writeFileSync(script, `
+      require("node:fs").writeFileSync(process.argv[2], "called");
+      console.log(JSON.stringify({ decision: "deny", reason: "denied by fixture" }));
+    `, { mode: 0o600 });
+    const guard = { name: "guard", tools: ["*"], command: [process.execPath, script, marker] };
+    fs.writeFileSync(path.join(dir, "hooks.json"), JSON.stringify({ version: 1, hooks: { "pre-tool": [guard] } }), { mode: 0o600 });
+  });
+});
