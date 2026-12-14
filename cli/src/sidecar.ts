@@ -1,6 +1,8 @@
+import { InformationFlowBoundary } from "./core/egress.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { gateStatus } from "./worktrunk/verification.js";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { format as formatDiagnostic } from "node:util";
@@ -142,6 +144,7 @@ import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js
 import { verifyFlightLog } from "./flight.js";
 
 export interface SidecarOptions {
+  sessionKind?: "sidecar" | "acp";
   app: ApplicationCore;
   /** Receives complete protocol lines (each ends with "\n"). */
   write: (line: string) => void;
@@ -167,7 +170,7 @@ export class SidecarServer {
   private activeTurn?: Promise<void>;
   private turnAbort?: AbortController;
   private sideQuestionAbort?: AbortController;
-  private pendingApproval?: { id: string; tool: string; settle: (approved: boolean) => void; event: SidecarEvent };
+  private pendingApproval?: { requireOperatorDecision: boolean; id: string; tool: string; settle: (approved: boolean) => void; event: SidecarEvent };
   /** Approvals are asked one at a time: a second request waits for the open one instead of replacing it. */
   private approvalTail: Promise<unknown> = Promise.resolve();
   /** The last approval was settled by the operator's Deny, not by a cancel or a shutdown. */
@@ -212,6 +215,7 @@ export class SidecarServer {
     this.write = options.write;
     const config = this.app.getConfig();
     this.mode = options.mode ?? config.approvalMode ?? (config.readOnly ? "read-only" : config.fullAccess ? "auto" : "review");
+    this.app.getAgent().setIntegratorSessionKind?.(options.sessionKind ?? "sidecar");
     this.app.getAgent().setApprovalMode(this.mode);
     this.onShutdown = options.onShutdown ?? (() => {});
     this.resume = options.resume;
@@ -314,6 +318,19 @@ export class SidecarServer {
         }
         this.resumeProtocolSession(command.id, command.session);
         return;
+      case "gate.status": {
+        const workspace = this.app.getConfig().workspace;
+        if (!workspace || path.resolve(command.cwd) !== path.resolve(workspace)) {
+          this.emit({ type: "error", id: command.id, code: "NOT_PERMITTED", message: "Gate status requires the active workspace." });
+          return;
+        }
+        try {
+          this.emit({ type: "gate.status.result", id: command.id, status: gateStatus(workspace, command.branch) });
+        } catch {
+          this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Cannot inspect worktree verification." });
+        }
+        return;
+      }
       case "receipt.verify":
         if (!this.requireExperimental("receipt.verify", command.id)) return;
         if (this.activeTurn) {
@@ -847,9 +864,10 @@ export class SidecarServer {
   }
 
   private confirmFor(turnId: string, signal: AbortSignal) {
-    return (tool: string, args: Record<string, any>, question?: AbortSignal) => {
-      if (this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
-      return this.requestApproval(turnId, question ? AbortSignal.any([signal, question]) : signal, tool, args);
+    return (tool: string, args: Record<string, unknown>, question?: AbortSignal, options?: { requireOperatorDecision?: boolean }) => {
+      const requireOperatorDecision = options?.requireOperatorDecision === true;
+      if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
+      return this.requestApproval(turnId, question ? AbortSignal.any([signal, question]) : signal, tool, args, requireOperatorDecision);
     };
   }
 
@@ -935,6 +953,7 @@ export class SidecarServer {
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     agent.setProgressListener(() => this.saveSession(label));
     const usageStart = UsageLedger.global().all().length;
+    const droppedStart = agent.integratorEventsDropped();
     let turn: TurnResult;
     try {
       turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
@@ -962,6 +981,8 @@ export class SidecarServer {
       // A receipt lookup failure must not stop or mislabel a completed turn.
     }
     const usage = sumTurnUsage(UsageLedger.global().all().slice(usageStart));
+    const dropped = agent.integratorEventsDropped() - droppedStart;
+    agent.observeIntegrator({ kind: "turn.result", turn_id: turnId, heading, line, execution: projected.execution });
     this.emit({
       type: "turn.result",
       turn_id: turnId,
@@ -974,19 +995,20 @@ export class SidecarServer {
       saved,
       ...(receiptId !== undefined ? { receipt_id: receiptId } : {}),
       ...(usage !== undefined ? { usage } : {}),
+      ...(dropped > 0 ? { integrator_events_dropped: dropped } : {}),
     });
   }
 
-  private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, any>): Promise<boolean> {
-    if (this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
-    const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args));
+  private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
+    if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
+    const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision));
     this.approvalTail = queued.catch(() => {});
     return queued;
   }
 
-  private openApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, any>): Promise<boolean> {
+  private openApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
     if (tool !== DELIBERATE_APPROVAL) this.operatorDeclined = false;
-    if (this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
+    if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
     if (signal.aborted) return Promise.resolve(false);
     const id = `approval-${++this.approvalSeq}`;
     return new Promise<boolean>((resolve) => {
@@ -1006,7 +1028,7 @@ export class SidecarServer {
         preview: redactedJson(args),
         review: approvalReview(tool, args, this.app.getConfig().workspace),
       };
-      this.pendingApproval = { id, tool, settle, event: request };
+      this.pendingApproval = { requireOperatorDecision, id, tool, settle, event: request };
       this.emit(request);
     });
   }
@@ -1018,6 +1040,7 @@ export class SidecarServer {
       return;
     }
     if (approved && always && pending.tool !== DELIBERATE_APPROVAL && !this.mayRememberAlways()) always = false;
+    if (pending.requireOperatorDecision) always = false;
     if (approved && always && pending.tool !== DELIBERATE_APPROVAL) {
       this.alwaysApprove = true;
       this.mode = "auto";
@@ -1225,6 +1248,7 @@ export class SidecarServer {
         diff = fs.readFileSync(kept, "utf8").replace(/\n$/, "");
       } catch {}
       if (diff) {
+        this.observeDetail(evidence, "", "succeeded", "", "");
         this.emit({
           type: "tool.detail",
           id,
@@ -1247,6 +1271,7 @@ export class SidecarServer {
       this.emit({ type: "error", id, code: "NOT_FOUND", message });
       return;
     }
+    this.observeDetail(evidence, record.tool, record.status, record.args, record.output);
     this.emit({
       type: "tool.detail",
       id,
@@ -1260,6 +1285,12 @@ export class SidecarServer {
       ...(record.diff ? { diff: record.diff, diff_chars: record.diffChars ?? record.diff.length } : {}),
       ...(record.diffPath ? { diff_path: record.diffPath } : {}),
     });
+  }
+
+  /** N12: the same evidence a client asked to see, capped at 4 KiB per field. The integrator redacts nothing itself. */
+  private observeDetail(evidence: string, tool: string, status: string, args: string, output: string): void {
+    const cap = (text: string) => InformationFlowBoundary.getGlobalInstance().redactForTelemetry(text).slice(0, 4096);
+    this.app.getAgent().observeIntegrator({ kind: "tool.detail", evidence, tool, status, args: cap(args), output: cap(output) });
   }
 
   private receipt(): ReceiptSection[] {

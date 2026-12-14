@@ -426,6 +426,74 @@
         "UNKNOWN"
       ]
     },
+    "GateReason": {
+      "enum": [
+        "absent",
+        "key_unavailable",
+        "match",
+        "not_a_worktree",
+        "registry_unreadable",
+        "signature_invalid",
+        "stale_head",
+        "wrong_tree"
+      ]
+    },
+    "GateStatus": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checked_at": {
+          "type": "string"
+        },
+        "head": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/GateReason"
+        },
+        "schema_version": {
+          "const": 1
+        },
+        "tree": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valid": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "branch",
+        "checked_at",
+        "head",
+        "reason",
+        "schema_version",
+        "tree",
+        "valid"
+      ]
+    },
     "HistoryEntry": {
       "description": "One entry of a resumed conversation: a message, a tool the agent called, or the last turn's outcome.",
       "type": "object",
@@ -1033,6 +1101,33 @@
             }
           },
           "required": [
+            "id",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "gate.status",
+          "type": "object",
+          "properties": {
+            "branch": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "gate.status"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "cwd",
             "id",
             "type",
             "v"
@@ -1650,6 +1745,30 @@
             "total_lines",
             "truncated",
             "turn_id",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "gate.status.result",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/$defs/GateStatus"
+            },
+            "type": {
+              "const": "gate.status.result"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "id",
+            "status",
             "type",
             "v"
           ]
@@ -2436,6 +2555,10 @@
           "properties": {
             "heading": {
               "type": "string"
+            },
+            "integrator_events_dropped": {
+              "description": "Observe-only events the registered integrator missed this turn (full queue or unreachable). Absent means none.",
+              "type": "number"
             },
             "line": {
               "type": "string"

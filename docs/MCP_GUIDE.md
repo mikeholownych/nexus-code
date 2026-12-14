@@ -107,6 +107,16 @@ External clients immediately gain access to Nexus Code's complete native tool su
 
 `serve-mcp` also lists `nexus_verify`. It runs the same check as `nexus verify` (no model) on the workspace's working tree and returns a verdict and a receipt id. The client is treated as untrusted, so the tool takes **no arguments**: a call with any argument, or any member beside `name`, `arguments` and `_meta`, is refused with JSON-RPC error `-32602` and nothing runs.
 
+Before the verifier runs, the same pre-tool hooks and operator integrator that
+check other MCP tools can refuse the call. An escalation is refused because
+serve-mcp has no interactive operator. A refusal creates no verification receipt.
+
+The result includes `gate_status`, a read-only snapshot taken after verification
+using the same check as `nexus worktree gate-status`. It describes whether the
+current linked worktree has a matching signed verification record. A verdict of
+`VERIFIED` can coexist with an invalid gate, for example in the main checkout.
+Reading this field never creates a record or waives the merge gate.
+
 Everything that can raise a verdict is fixed by the operator who starts the server:
 
 ```bash

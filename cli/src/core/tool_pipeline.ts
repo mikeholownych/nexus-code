@@ -1031,6 +1031,10 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
   await agent.pluginManager.notifyToolCall(toolName, args, pluginSignal);
 
   const context: InvocationContext = {
+    integratorSignal: pluginSignal,
+    confirmIntegrator: input.onConfirm
+      ? (name, parameters) => input.onConfirm!(name, parameters, pluginSignal, { requireOperatorDecision: true })
+      : undefined,
     workspaceRoot: agent.config.workspace,
     dryRun: agent.config.dryRun,
     readOnly: agent.isReadOnly(),

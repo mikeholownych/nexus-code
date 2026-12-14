@@ -7,6 +7,7 @@
  * working tree on disk, and the sandbox is the core default. A receipt is created here, after a verdict exists, under
  * an id drawn here, and is kept only in this process: no request writes the store.
  */
+import { gateStatus, type GateStatus } from "../worktrunk/verification.js";
 import { fork } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
@@ -260,6 +261,17 @@ export class VerifyService {
     this.watchdogMs = deps.watchdogMs ?? (6 * this.timeoutSecs + 300) * 1000;
     const here = import.meta.url;
     this.run = deps.run ?? forkRunner(deps.workerModule ?? new URL(`./verify_worker${here.endsWith(".ts") ? ".ts" : ".js"}`, here), deps.killGraceMs ?? VERIFY_KILL_GRACE_MS);
+  }
+
+  /** A gate snapshot describes the workspace at inspection time. A verifier verdict never mints a merge waiver. */
+  async verifyWithGate(binding: VerifyBinding, signal?: AbortSignal): Promise<
+    { summary: VerifyServiceSummary & { gate_status: GateStatus }; receipt: VerifyServiceReceipt } | { error: VerifyServiceError }
+  > {
+    const workspace = binding.worktree ?? this.config.worktree;
+    if (!workspace) return { error: { kind: "no_workspace", message: "no workspace is bound to this verification" } } as const;
+    const outcome = await this.verify(binding, signal);
+    if ("error" in outcome) return outcome;
+    return { ...outcome, summary: { ...outcome.summary, gate_status: gateStatus(workspace) } };
   }
 
   /**

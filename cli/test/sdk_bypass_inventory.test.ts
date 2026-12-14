@@ -405,3 +405,8 @@ test("repository workflow and action commands match the checked-in candidate lis
   assert.deepEqual(findWorkflowCandidates(repo), inventory.workflow_candidates);
   assert.doesNotThrow(() => assertWorkflowCandidatesInventoried(repo, inventory.workflow_candidates));
 });
+
+test("row 10 stays on the shared verification contract", () => {
+  const inventory = JSON.parse(fs.readFileSync(INVENTORY, "utf8"));
+  assert.equal(inventory.components.find((row: { id: number }) => row.id === 10)?.classification, "contract");
+});

@@ -250,6 +250,11 @@ pub enum Event {
     /// A protocol client explicitly resumed this saved session; the following history event carries its transcript.
     #[serde(rename = "session.resumed")]
     SessionResumed { id: String, session: String },
+    #[serde(rename = "gate.status.result")]
+    GateStatusResult {
+        id: String,
+        status: serde_json::Value,
+    },
     #[serde(rename = "receipt.verify.result")]
     ReceiptVerifyResult { id: String, verdict: ChainVerdict },
     #[serde(rename = "session.state")]
@@ -1543,7 +1548,8 @@ mod tests {
         // `evidence` is taken from `tool.start`.
         ("tool.end", &["evidence", "turn_id"]),
         ("tool.start", &["turn_id"]),
-        ("turn.result", &["turn_id"]),
+        // The count of observe-only integrator events lost is for the integrator and SDK clients, not this display.
+        ("turn.result", &["integrator_events_dropped", "turn_id"]),
         // The header shows `workspace_name`.
         ("session.state", &["workspace"]),
     ];
@@ -1553,6 +1559,8 @@ mod tests {
     const COMMANDS_NOT_SENT: &[&str] = &[
         // The live view answers a blocked turn at its approval prompt (`approve` / `deny`), not with `answer`.
         "answer",
+        // Gate status is queried by SDK clients.
+        "gate.status",
         // Experimental flight-recorder integrity verification is exposed to protocol clients, but the TUI does not send it.
         "receipt.verify",
         // Experimental resume is exposed to protocol clients, but the TUI does not send it.

@@ -16,6 +16,7 @@ import { evaluateCapabilityAvailability, isCapabilityPermittedInReadOnly, type C
 import { AuthorityAdmissionEngine, isSafeReadOnlyCommand, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./core/authority.js";
 import { ApprovalPolicy, type ApprovalMode, type PolicyContext } from "./core/approval_policy.js";
 import { ExecutionSpine, extractTargetResources, type ExecutionReceipt } from "./core/spine.js";
+import { createContextAdmission, createEvidenceEmission, IntegratorClient } from "./core/context_admission.js";
 import { HookRegistry } from "./core/hooks.js";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { inspectOutbound, sendsExternally } from "./core/egress_inspector.js";
@@ -1046,6 +1047,18 @@ export class McpClientManager {
 
 export const MCP_VERIFY_TOOL = "nexus_verify";
 
+const VERIFY_DEFINITION: ToolDefinition = {
+  type: "function",
+  function: {
+    name: MCP_VERIFY_TOOL,
+    description: "Verify the workspace's working tree against the commit pinned when this server started, without a model. "
+      + "Takes no arguments. The operator sets the verifier, deliverables, base and sandbox. "
+      + "Returns a verdict (VERIFIED, REGRESSION_FREE, UNVERIFIED or BLOCKED), gate_status and a receipt id. "
+      + "Read the receipt at nexus://verify-receipt/<id>.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+  },
+};
+
 /** What the operator who starts `serve-mcp` decides about `nexus_verify` and server posture; a caller decides nothing. */
 export interface McpVerifyOptions {
   /** The operator's verifier (`--authoritative-verifier`). Absent: the tool runs nothing. */
@@ -1078,6 +1091,7 @@ export class McpServer {
   private readonly commandHooks: HookRegistry;
   private readonly commandRules: CommandRuleSet;
   private readonly knowledge: KnowledgeGraph;
+  private readonly integrator: IntegratorClient;
   private readonly spine: ExecutionSpine;
   /** Pinned here, before any request: a commit the caller makes later is part of the change, not the base it is judged by. */
   private verifyBase: PinnedBase | { error: string };
@@ -1103,6 +1117,12 @@ export class McpServer {
       requireSandbox,
     );
     this.toolRegistry = createToolRegistry();
+    // A server-only capability. The model-facing registry must never offer it as a baseline tool.
+    this.toolRegistry.capabilities().register({
+      id: "mcp.verify", modelToolName: MCP_VERIFY_TOOL, category: "proc", mutating: true, effect: "exec",
+      changesWorkspace: false, backend: "ts_native", toolDefinition: VERIFY_DEFINITION,
+      sideEffectContract: "Run only the operator-bound verifier in the isolated verification worker.",
+    });
     this.knowledge = new KnowledgeGraph(this.workspace, { readOnly: this.readOnly });
     this.authorityEngine = new AuthorityAdmissionEngine({
       readOnly: this.readOnly,
@@ -1127,13 +1147,19 @@ export class McpServer {
     }
     // F-03 / Decision #3: route ALL serve-mcp tool invocations through ExecutionSpine with
     // full authority, resource confinement, CS-8 egress quarantine, hooks, and audit parity.
+    this.integrator = new IntegratorClient({
+      kind: "serve_mcp",
+      workspace: () => this.workspace,
+      mode: () => this.approvalMode,
+      notify: text => console.error(text),
+    });
     this.spine = new ExecutionSpine({
       tools: this.toolRegistry,
       registry: this.toolRegistry.capabilities(),
       hooks: {
         authorityAdmission: this.authorityEngine.createAdmissionHook(),
         resourceConfinement: this.authorityEngine.createConfinementHook(),
-        contextAdmission: this.commandHooks.preToolAdmission,
+        contextAdmission: createContextAdmission({ hooks: this.commandHooks, integrator: this.integrator }),
         egressQuarantine: async (request, context) => {
           const boundary = InformationFlowBoundary.getGlobalInstance();
           const toolName = request.toolName;
@@ -1191,7 +1217,7 @@ export class McpServer {
 
           return { allowed: true, quarantined: false, sanitizedArgs: args };
         },
-        evidenceEmission: async (receipt) => {
+        evidenceEmission: createEvidenceEmission({ integrator: this.integrator, emit: async (receipt: ExecutionReceipt) => {
           await this.commandHooks.postToolEmission(receipt);
           logAudit({
             workspace: this.workspace,
@@ -1201,7 +1227,7 @@ export class McpServer {
             durationMs: receipt.durationMs,
             error: receipt.error,
           });
-        },
+        } }),
       },
     });
     this.spine.registerHandler("manage_knowledge", createManageKnowledgeHandler(this.knowledge));
@@ -1358,11 +1384,9 @@ export class McpServer {
           inputSchema: t.function.parameters,
         }));
       tools.push({
-        name: MCP_VERIFY_TOOL,
-        description: "Verify the workspace's working tree against the commit pinned when this server started, without a model. "
-          + "Takes no arguments: the verifier, deliverables, base and sandbox are the server operator's. "
-          + "Returns a verdict (VERIFIED, REGRESSION_FREE, UNVERIFIED or BLOCKED) and a receipt id; read the receipt at nexus://verify-receipt/<id>.",
-        inputSchema: { type: "object", properties: {}, additionalProperties: false } as any,
+        name: VERIFY_DEFINITION.function.name,
+        description: VERIFY_DEFINITION.function.description,
+        inputSchema: VERIFY_DEFINITION.function.parameters,
       });
 
       return {
@@ -1731,21 +1755,39 @@ export class McpServer {
     if ("error" in this.verifyBase) return failed("usage", this.verifyBase.error);
 
     const call = { id, abort: new AbortController(), cancelled: false };
-    // A second call while one runs is refused by the service; it must not take over the running call's cancellation.
-    const tracked = this.verifyCall === undefined;
-    if (tracked) this.verifyCall = call;
+    // Reserve before asynchronous admission so a concurrent request cannot overtake cancellation.
+    if (this.verifyCall) return failed("usage", "a verification is already running");
+    if (this.dryRun) return failed("usage", "verification is unavailable in dry-run mode");
+    this.verifyCall = call;
+    const base = this.verifyBase;
     try {
-      const outcome = await this.verifyService.verify({ base: this.verifyBase }, call.abort.signal);
+      let failure: "interrupted" | "usage" = "usage";
+      const receipt = await this.spine.execute({
+        taskId: "serve-mcp", actor: "extension", executionDomain: "mcp_server", toolName: MCP_VERIFY_TOOL, args: {},
+      }, {
+        workspaceRoot: this.workspace, readOnly: this.readOnly, integratorSignal: call.abort.signal,
+        defaultHandler: async () => {
+          const outcome = await this.verifyService.verifyWithGate({ base }, call.abort.signal);
+          if ("error" in outcome) {
+            if (outcome.error.kind === "interrupted" || outcome.error.kind === "timeout") failure = "interrupted";
+            return { success: false, output: "", error: outcome.error.message };
+          }
+          return { success: true, output: JSON.stringify(outcome.summary) };
+        },
+      });
       if (call.cancelled) return null;
-      if ("error" in outcome) return failed(outcome.error.kind === "interrupted" || outcome.error.kind === "timeout" ? "interrupted" : "usage", outcome.error.message);
-      // A verdict was reached, so this is a result whatever the verdict: BLOCKED and UNVERIFIED are answers, not errors.
-      return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(outcome.summary) }], isError: false } };
+      if (!receipt.success) {
+        const message = this.readOnly ? "verification runs repository code, which read-only mode does not allow" : receipt.error;
+        return failed(failure, [receipt.denialReason, message].filter(Boolean).join(": "));
+      }
+      return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: receipt.output }], isError: false } };
     } finally {
-      if (tracked) this.verifyCall = undefined;
+      this.verifyCall = undefined;
     }
   }
 
   public shutdown(): void {
+    this.integrator.close();
     this.running = false;
     this.verifyService.abort();
     this.bridge.shutdown();

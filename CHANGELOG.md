@@ -8,6 +8,16 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ## [Unreleased]
 
+### Added
+
+- A registered integrator with `events: true` receives observe-only events (call receipts, and in sidecar sessions `tool.detail` and `turn.result`) through a bounded queue. Lost events are counted in `integrator_events_dropped` on the sidecar `turn.result`.
+- An integrator may attach `annotation` messages (id and SHA-256) to a call. Nexus stores them on the receipt as untrusted data and no gate reads them.
+
+### Changed
+
+- Use lowercase subcommands with `nexus worktree`. Slash commands remain case-insensitive.
+- Waiving a missing merge receipt from the CLI requires an interactive terminal and typing `waive`. For automation, run the verifier through a Nexus session in the worktree. Merging outside Nexus with Git leaves no Nexus waiver record.
+
 ## [v1.4.0] - 2026-12-13
 
 Stable v1.4.0 is available through [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0).

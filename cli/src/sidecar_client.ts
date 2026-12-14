@@ -265,6 +265,11 @@ export class SidecarClient {
     return this.request({ type: "session.resume", id, session }, id, "session.resumed");
   }
 
+  gateStatus(cwd: string, branch?: string): Promise<EventOf<"gate.status.result">> {
+    const id = this.nextId();
+    return this.request({ type: "gate.status", id, cwd, branch }, id, "gate.status.result");
+  }
+
   /** Verifies the current sidecar session's flight-recorder log. */
   verifyReceiptChain(): Promise<EventOf<"receipt.verify.result">> {
     const id = this.nextId();

@@ -2,7 +2,7 @@
 
 Nexus has a library entry point for a Node program that wants to run tasks without a terminal: `cli/src/lib.ts`, built to `cli/dist/lib.js`. It starts the Nexus sidecar as a child process and talks to it in the [sidecar protocol](PROTOCOL.md). A runnable example is in [`examples/embed/`](../examples/embed/).
 
-The library API version is `NEXUS_LIB_API_VERSION` (1). Its runtime and TypeScript type exports are recorded in [`protocol/LIB_API_VERSIONS.json`](protocol/LIB_API_VERSIONS.json), and a test fails when either list differs.
+The library API version is `NEXUS_LIB_API_VERSION` (3). Its runtime and TypeScript type exports are recorded in [`protocol/LIB_API_VERSIONS.json`](protocol/LIB_API_VERSIONS.json), and a test fails when either list differs.
 
 ## Importing it
 
