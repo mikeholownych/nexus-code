@@ -25,7 +25,7 @@ Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence
 
 - [TUI Visual Overhaul & Design System](docs/TUI_REDESIGN_V1_4_1.md) covers tonal surfaces, tool summaries, inspector and receipt status, profile-aware delegate cards, typed inputs and validation before dispatch. Installed qualification is pending.
 
-- Shell tool cards title `find`, `ls`, `tree`, `rg` and `grep` requests (`Find files · cli/src`, `List · docs`, `Search · core/src`) instead of `Run shell command`. Titles never repeat a pattern or glob, and a delete or exec predicate, glob, pipeline, absolute or parent path still falls back. `enter` on a card still shows the exact command.
+- Shell tool cards title `find`, `ls`, `tree`, `rg` and `grep` requests (`Find files · cli/src`, `List · docs`, `Search · core/src`) instead of `Run shell command`. Titles never repeat a pattern or glob. A quoted `find -name` pattern is accepted, while a delete or exec predicate, an unquoted glob, a pipeline, a substitution, an absolute or parent path, an option-like pattern or more than 64 tokens still falls back. `enter` on a card still shows the exact command.
 - The inspector shows `No files modified yet` and keeps the receipt directly beneath it when nothing is modified. Status rows show context use as `35.8k/131k`.
 
 ### Changed

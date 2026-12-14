@@ -33,6 +33,8 @@ test("ambiguous, unbounded and nonliteral requests fall back without echoing inp
     "rg -n x *", "rg -n hidden ../outside",
     "find . -delete", "find . -name x -delete", "find . -exec rm {} ;", "find . -name '*.ts' -exec cat {} +", "find / -type f", "find ../x",
     "find . -fprint /tmp/x", "find . | xargs rm", "ls /etc", "ls ../x", "ls -la | head", "ls a b", "tree -I node_modules", "ls $(pwd)",
+    "find ." + " -print".repeat(65), "ls" + " -l".repeat(65), "rg '-n' cli/src", 'rg "-n" cli/src',
+    "bash -c \"rg '$(whoami)' .\"", "sh -c \"ls `id`\"", "bash -c \"find . -name '*.ts'\\\\\"",
     "rg 'a' a b", 'rg "$HOME" .', "grep -rn `id` .", "grep --include=x -r y .", "rg -f patterns.txt", "rg 'x'; rm y", "rg x /etc", "npm test" + " ".repeat(4096), "git diff " + "arg ".repeat(65),
   ]) assert.equal(shellTitle({ command }), "Run shell command", command);
 });
@@ -53,5 +55,10 @@ test("discovery titles never echo the pattern or a glob", () => {
     assert.match(title, /^(Search|Find files|List)/, command);
   }
   assert.equal(shellTitle({ command: "ls", cwd: "cli" }), "List · cli");
+  // The 64-token bound counts a quoted operand once and allows exactly 64.
+  assert.equal(shellTitle({ command: "find ." + " -print".repeat(62) }), "Find files");
+  assert.equal(shellTitle({ command: "find ." + " -print".repeat(63) }), "Run shell command");
+  assert.equal(shellTitle({ command: "rg 'foo bar baz' cli/src" }), "Search · cli/src");
+  assert.equal(shellTitle({ command: "bash -c \"rg 'foo|bar' cli/src\"" }), "Search · cli/src");
   assert.equal(shellTitle({ command: "rg x", cwd: "." }), "Search repository");
 });

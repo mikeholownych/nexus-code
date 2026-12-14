@@ -120,7 +120,7 @@ The first Node 22 run failed six of seven cases because the harness did not set 
 
 ### Terminal matrix on the installed binary
 
-`python3 scripts/tui_installed_matrix.py <install root>` launched the installed TUI with its sidecar at 40×10, 80×24, 119×30, 120×24, 160×48 and 23×6 under five profiles: truecolor, 256-colour, `TERM=linux`, `NO_COLOR=1` and `TERM=dumb`. All 30 runs entered and left the alternate screen, drew text, and exited after Ctrl+C or `/exit`. Truecolor emitted RGB only, 256-colour emitted indexed colour only, and the other three emitted no colour, as in the table above.
+`python3 scripts/tui_installed_matrix.py <install root>` launched the installed TUI with its sidecar at 40×10, 80×24, 119×30, 120×24, 160×48 and 23×6 under five profiles: truecolor, 256-colour, `TERM=linux`, `NO_COLOR=1` and `TERM=dumb`. All 30 runs entered and left the alternate screen, drew text, and exited after Ctrl+C or `/exit`. Truecolor emitted RGB (with some basic ANSI codes), 256-colour emitted indexed colour only, and the other three emitted no colour, as in the table above. Operands of SGR 38 and 48 are parsed as complete colour operations, and the script's `--self-test` covers that parser.
 
 ### `rc.2` source reruns
 
