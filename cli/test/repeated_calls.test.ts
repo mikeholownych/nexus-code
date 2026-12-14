@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import "./helpers/leak_guard.js";
 import { AutonomousAgent } from "../src/agent.js";
+import { DuplicateReads } from "../src/core/duplicate_reads.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { startGateway, makeRepo, Reply } from "./helpers/fixtures.js";
 import { assertTurnResultInvariants, summarizeTurn, type TurnResult } from "../src/core/turn.js";
@@ -252,4 +253,78 @@ describe("CS-3 at the agent layer", () => {
       assert.equal((agent as any).messages.filter((m: any) => typeof m.content === "string" && m.content.includes("Nexus recovery 1/")).length, 1);
     });
   });
+});
+
+describe("duplicate read guard", () => {
+  const blocked = "Error executing read_file: Duplicate tool call blocked: identical arguments already executed with no intervening file changes. Use the previous output above to proceed or synthesize your answer.";
+  const results = (agent: AutonomousAgent) => (agent as any).messages
+    .filter((m: any) => m.role === "tool" && m.name === "read_file").map((m: any) => m.content);
+
+  test("parallel duplicates and the next model step dispatch only once, then demand text", async () => {
+    const batch: Reply = { kind: "tools", calls: [
+      { name: "read_file", args: { path: "a.txt", start_line: 1 } },
+      { name: "read_file", args: { start_line: 1, path: "a.txt" } },
+    ] };
+    await withAgent(cfg, { "a.txt": "hello\n" }, [batch, { kind: "tools", calls: batch.calls.slice(0, 1) }], async (agent) => {
+      const dispatch = (agent as any).dispatchToolCallImpl.bind(agent);
+      let executions = 0;
+      (agent as any).dispatchToolCallImpl = (...args: unknown[]) => {
+        executions++;
+        return dispatch(...args);
+      };
+      await agent.runTurn("Read a.txt.");
+      assert.equal(executions, 1);
+      const outputs = results(agent);
+      assert.match(outputs[0], /hello/);
+      assert.equal(outputs[1], blocked);
+      assert.match(outputs[2], /STOP.*final.*text/i);
+    });
+  });
+
+  test("a write allows the same read again", async () => {
+    await withAgent(cfg, { "a.txt": "before\n" }, [read, read, write("after\n"), read], async (agent) => {
+      await agent.runTurn("Update a.txt.");
+      const outputs = results(agent);
+      assert.equal(outputs[1], blocked);
+      assert.match(outputs[2], /after/);
+    });
+  });
+
+  test("a new prompt resets signatures and the consecutive duplicate count", async () => {
+    await withAgent(cfg, { "a.txt": "hello\n" }, [read, read, { kind: "text", content: "done" }, read, read], async (agent) => {
+      await agent.runTurn("Read a.txt.");
+      await agent.runTurn("Check it again.");
+      const outputs = results(agent);
+      assert.match(outputs.at(-2), /hello/);
+      assert.equal(outputs.at(-1), blocked);
+    });
+  });
+});
+
+test("shell reads deduplicate, a different read breaks the streak, and redirects invalidate both", () => {
+  const guard = new DuplicateReads();
+  const shell = (command: string) => guard.before({
+    id: "call", type: "function", function: { name: "run_command", arguments: JSON.stringify({ command }) },
+  });
+  assert.equal(shell("cat a.txt"), undefined);
+  assert.match(shell("cat a.txt")!, /^Duplicate tool call blocked/);
+  assert.equal(shell("grep hello a.txt"), undefined);
+  assert.doesNotMatch(shell("grep hello a.txt")!, /STOP/);
+  assert.match(shell("cat a.txt")!, /STOP/);
+  assert.equal(shell("cat b.txt > a.txt"), undefined);
+  assert.equal(shell("cat a.txt"), undefined);
+  assert.equal(shell("grep hello a.txt"), undefined);
+});
+
+test("failed and compacted reads can be reacquired", () => {
+  const guard = new DuplicateReads();
+  const call = { id: "read", type: "function" as const, function: { name: "read_file", arguments: '{"path":"a.txt"}' } };
+  assert.equal(guard.before(call), undefined);
+  guard.failed(call);
+  assert.equal(guard.before(call), undefined);
+  guard.retain(new Set([call.id]));
+  assert.match(guard.before(call)!, /^Duplicate tool call blocked/);
+  guard.retain(new Set());
+  assert.equal(guard.before(call), undefined);
+  assert.match(guard.before(call)!, /^Duplicate tool call blocked/);
 });

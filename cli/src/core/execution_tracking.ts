@@ -1,3 +1,4 @@
+import { isDuplicateRejection } from "./duplicate_message.js";
 import { createHash } from "node:crypto";
 import { covered, mergeIntervals, overlaps, readRequests, type ReadCoverage } from "./observation_identity.js";
 
@@ -691,7 +692,10 @@ export class ExecutionTracker {
     const outcome = outcomeIdentity(command.success, o.text);
     const stateUnknown = o.stateBefore === "unknown";
     const actionId = digest(action);
-    const key = digest(`${action}\u0000${outcome}\u0000${o.stateBefore}`);
+    // The guard points to an existing observation. Count its reuse without adding fresh coverage.
+    const reused = !o.success && isDuplicateRejection(o.text, "observation")
+      ? this.priorRun(o.name, o.args, o.stateBefore) : undefined;
+    const key = reused?.key ?? digest(`${action}\u0000${outcome}\u0000${o.stateBefore}`);
     let record = this.data.repetitions.find((r) => r.key === key);
     const seenBefore = !stateUnknown && this.data.seenObservations.includes(key);
     if (!record) {

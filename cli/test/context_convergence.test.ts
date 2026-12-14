@@ -1053,8 +1053,10 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
 
   test("the re-run note survives when an oversized re-run is cut to fit the context", async () => {
     await isolated(async (repo) => {
-      // Reads a..d one at a time (findings recorded as their output leaves), then re-reads all four in one batch.
-      const gw = await gateway((r) => (r.n <= FILES.length ? { tools: [read(FILES[r.n - 1])] } : r.n === FILES.length + 1 ? { tools: FILES.map(read) } : { tools: [done("stop")] }), honestNotes);
+      // Reacquire the earliest reads after compaction. Use fresh reads for the other two slots:
+      // repeating still-visible results would be blocked and the batch would no longer need truncation.
+      const batch = [read("a.txt"), read("b.txt"), read("fresh-c.txt"), read("fresh-d.txt")];
+      const gw = await gateway((r) => (r.n <= FILES.length ? { tools: [read(FILES[r.n - 1])] } : r.n === FILES.length + 1 ? { tools: batch } : { tools: [done("stop")] }), honestNotes);
       const agent = quiet(new AutonomousAgent(cfg(gw, repo)));
       try {
         await muted(() => agent.runTurn(PROMPT));
@@ -1067,7 +1069,7 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
         agent.shutdown();
         await gw.close();
       }
-    });
+    }, { "fresh-c.txt": bigFile("c.txt"), "fresh-d.txt": bigFile("d.txt") });
   });
 
   test("without recorded findings a repeated call carries no notice", async () => {

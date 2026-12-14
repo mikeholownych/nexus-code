@@ -1,3 +1,4 @@
+import { isDuplicateRejection } from "./duplicate_message.js";
 import { createHash } from "node:crypto";
 import { safeTerminal } from "../ui.js";
 import { normalizeOutcomeText } from "./execution_tracking.js";
@@ -20,6 +21,7 @@ export interface CallRecord {
   args: string;
   key: string;
   digest: string;
+  reused?: boolean;
   kind: CallClass;
   state: string;
 }
@@ -55,11 +57,17 @@ export function callKey(name: string, args: string): string {
 const digest = (text: string): string => createHash("sha256").update(normalizeOutcomeText(text)).digest("hex");
 
 export function makeCallRecord(name: string, args: string, result: string, kind: CallClass = "command", state = ""): CallRecord {
-  return { name, args, key: callKey(name, args), digest: digest(result), kind, state };
+  const reused = isDuplicateRejection(result, "call");
+  return { name, args, key: callKey(name, args), digest: digest(result), kind, state, reused };
 }
 
 /** Appends to a bounded ring: only the last `window` records are ever consulted. */
 export function pushCall(ring: CallRecord[], record: CallRecord, window = REPEATED_CALL_WINDOW): void {
+  // A refused repeat refers back to the previous output. Keep counting attempts toward the hard stop.
+  if (record.reused) {
+    const previous = ring.slice().reverse().find((r) => r.key === record.key && r.state === record.state);
+    if (previous) record = { ...record, digest: previous.digest };
+  }
   ring.push(record);
   if (ring.length > window) ring.splice(0, ring.length - window);
 }
