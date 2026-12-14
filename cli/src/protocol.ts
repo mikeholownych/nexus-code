@@ -2,6 +2,7 @@
  * Nexus sidecar protocol v1: newline-delimited JSON between the Ratatui client (parent) and the
  * Node agent sidecar (child). The sidecar projects agent state; it never asks the client to decide outcomes.
  */
+import { delegateProfile } from "./core/specialist_profiles.js";
 import type { ProviderRecoveryRecord, TurnResult } from "./core/turn.js";
 import { redactSecrets, safeTerminal } from "./ui.js";
 import { persistableEndpoint, scrubUrls } from "./core/endpoint_identity.js";
@@ -95,6 +96,7 @@ export type SteerStatus = "held" | "queued" | "applied" | "deferred" | "cancelle
 
 /** One entry of a resumed conversation: a message, a tool the agent called, or the last turn's outcome. */
 export interface HistoryEntry {
+  display_title?: string;
   role: "user" | "assistant" | "steering" | "tool" | "tool_result" | "outcome";
   text: string;
   tool?: string;
@@ -138,12 +140,18 @@ export type SidecarEvent =
    */
   | { type: "initialized"; id: string; protocol: number; capabilities: string[]; experimental: string[] }
   | { type: "session.resumed"; id: string; session: string }
-  | { type: "gate.status.result"; id: string; status: GateStatus }
+  | { type: "gate.status.result"; id: string; waiver?: { branch: string; head: string; reason: string; recorded_at: string }; status: GateStatus }
   | { type: "receipt.verify.result"; id: string; verdict: ChainVerdict }
   | {
       type: "session.state";
       workspace: string;
       workspace_name: string;
+      gate_status?: boolean;
+      session_files?: {
+        total: number; added: number | null; removed: number | null;
+        files: {path: string; added: number | null; removed: number | null}[];
+      };
+      plan?: { name: string; status: string }[];
       model: string;
       mode: "auto" | "review" | "read-only";
       git: { branch: string; dirty: number } | null;
@@ -169,6 +177,7 @@ export type SidecarEvent =
   /** What the running turn is doing; sent on every phase change, independent of model output. */
   | {
       type: "activity";
+      profile?: string;
       turn_id: string;
       phase: string;
       step: number;
@@ -200,9 +209,12 @@ export type SidecarEvent =
       note?: string;
     }
   | { type: "steer.ack"; id: string; status: SteerStatus; message: string; text?: string }
-  | { type: "tool.start"; turn_id: string; call_id: string; tool: string; subject: string; evidence: string }
+  | { type: "tool.start"; profile?: string; display_title?: string; turn_id: string; call_id: string; tool: string; subject: string; evidence: string }
   | {
       type: "tool.end";
+      profile?: string;
+      outcome?: string;
+      effects_unknown?: boolean;
       turn_id: string;
       call_id: string;
       tool: string;
@@ -210,7 +222,8 @@ export type SidecarEvent =
       summary: string;
       lines: number;
       evidence: string;
-      /** Commands: the first lines of their output (stdout, then stderr), redacted, controls made visible. */
+      /** Commands: the trailing lines of their output (stdout, then stderr), redacted, controls made visible. */
+      detail_capped?: boolean;
       preview?: string;
       exit_code?: number | null;
       duration_ms?: number;
@@ -260,6 +273,9 @@ export type SidecarEvent =
   | { type: "history"; session: string; total: number; page?: number; pages?: number; messages: HistoryEntry[]; error?: string }
   | {
       type: "tool.detail";
+      profile?: string;
+      outcome?: string;
+      effects_unknown?: boolean;
       id: string;
       evidence: string;
       tool: string;
@@ -514,7 +530,52 @@ export function safeOperatorText(text: string, max = 300): string {
   return redactSecrets(stripEscapes(String(text)).replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")).replace(/\s+/g, " ").trim().slice(0, max);
 }
 
+// Display only. No expansion, execution, or approval decisions. Reject partial matches.
+export function shellTitle(args: Record<string, unknown>): string {
+  const fallback = "Run shell command";
+  const literalPath = (value: string) => value.length <= 100 && !value.startsWith("-")
+    && /^(?:\.\/)?[\w.-]+(?:\/[\w.-]+)*\/?$/.test(value) && !value.split("/").includes("..");
+  if (typeof args.command !== "string" || args.command.length > 4096 || /[^\x20-\x7e]/.test(args.command)) return fallback;
+  // The only allowed redirection is a trailing literal /tmp filename and optional stderr merge.
+  const redirect = / >>? *\/tmp\/[\w-][\w.-]*(?: 2>&1)?(?: &)?$/;
+  let cwd = args.cwd ?? "";
+  if (typeof cwd !== "string" || (cwd && !literalPath(cwd))) return fallback;
+  const tokens = (text: string): string[] | undefined => {
+    const parts: string[] = [];
+    for (const token of text.trim().split(/ +/)) {
+      if (!token || parts.length >= 64 || !/^[\w./:+-]+$/.test(token)) return;
+      parts.push(token);
+    }
+    return parts;
+  };
+  let source = args.command.trim().replace(redirect, "");
+  const cd = /^cd +(["']?)([\w./-]+)\1 +&& +/.exec(source);
+  if (cd) {
+    if (!literalPath(cd[2])) return fallback;
+    cwd = cwd ? cwd + "/" + cd[2] : cd[2];
+    source = source.slice(cd[0].length);
+  }
+  source = source.replace(/^nohup +/, "");
+  const shell = /^(?:ba)?sh +-c +(["'])(.*)\1$/.exec(source);
+  if (shell) {
+    if (shell[2].includes(shell[1])) return fallback;
+    source = shell[2].replace(redirect, "");
+  }
+  const words = tokens(source.replace(/(^| +)(["'])([\w./:+-]+)\2(?= |$)/g, "$1$3"));
+  if (!words) return fallback;
+  const action = words.join(" ");
+  const label = (name: string, dir = cwd) => dir && dir !== "." ? safeOperatorText(name + " · " + dir, 140) : name;
+  if (action === "npm run typecheck") return label("Typecheck");
+  if (action === "npm test" || action === "npm run test") return label("Tests");
+  const cargo = /^cargo (clippy|test)(?: --locked)?(?: --manifest-path ([\w./-]+)\/Cargo\.toml)?(?: --all-targets| --bin ([\w-]+))?(?: -- -D warnings)?$/.exec(action);
+  if (cargo && (!cargo[2] || literalPath(cargo[2]))) return label(cargo[1] === "test" ? "Tests" : "Clippy", cargo[3] || cargo[2] || cwd);
+  if (/^(?:grep -rn|rg -n) [\w.:/-]+(?: [\w./-]+)?$/.test(action) && !words[2].startsWith("-") && (!words[3] || literalPath(words[3]))) return label("Search", words[3] || cwd);
+  if (action === "git diff" || action === "git status" || action === "git log") return label("Git " + words[1]);
+  return fallback;
+}
+
 export function toolSubject(args: Record<string, any>, tool?: string): string {
+  if (tool === "spawn_subagent") return delegateProfile(args);
   if (tool === "steering_conflict" && Array.isArray(args.negates)) {
     const ids = args.negates.map((n: any) => safeOperatorText(String(n?.id ?? ""), 12)).join(", ");
     return safeOperatorText(`steering ${args.steering} negates ${ids}: ${args.text}`, 200);

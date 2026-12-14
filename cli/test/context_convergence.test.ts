@@ -657,7 +657,8 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
     const MANY = Array.from({ length: 16 }, (_, i) => `d${i + 1}.txt`);
     const LATER = ["x1.txt", "x2.txt", "x3.txt"];
     const fact = (f: string) => `FACT ${f} holds marker mk-${f.slice(0, -4)}.`;
-    const limit = 17_000;
+    // Budget for the typed delegation schema while keeping the earliest finding evicted.
+    const limit = 18_000;
     await isolated(async (repo) => {
       for (const f of [...MANY, ...LATER]) fs.writeFileSync(path.join(repo, f), `${fact(f)}\n${"filler line to occupy context budget\n".repeat(160)}`);
       const order = [...MANY, MANY[0], ...LATER];

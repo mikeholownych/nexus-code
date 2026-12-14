@@ -417,11 +417,12 @@ describe("C. automatic compaction stabilizes instead of thrashing", () => {
   test("after consecutive low-yield pressure compactions, compaction waits until a request would not fit", { timeout: 120_000 }, async () => {
     const repo = makeRepo();
     const gw = await startGateway((n) => (n <= 12 ? write(`t${n}.txt`) : text("done")));
-    // A window where the fixed prompt (~4k) plus reserves is above the 80% pressure mark but admissible: compaction can
+    // A window where the fixed prompt including the delegate schema (~6k) plus reserves is above the 80% pressure mark but admissible: compaction can
     // only remove the few small step messages, so each pressure compaction frees little or nothing.
-    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { contextLimit: 7_600, completionReserveTokens: 500, toolResponseReserveTokens: 500 })));
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { contextLimit: 8_600, completionReserveTokens: 500, toolResponseReserveTokens: 500 })));
     try {
       await agent.runTurn("Write t1..t12.");
+      assert.ok(gw.requests.length >= 13, "all 12 tool steps and completion fit");
       const t = agent.getObjective()!.execution!;
       const committed = t.compactions.filter((c) => c.committed);
       assert.ok(committed.length <= 3, `bounded: ${committed.length} compactions in 13 steps (${JSON.stringify(committed.map((c) => [c.step, c.beforeTokens, c.afterTokens, c.lowYield]))})`);

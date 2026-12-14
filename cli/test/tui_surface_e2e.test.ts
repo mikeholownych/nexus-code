@@ -167,21 +167,21 @@ function assertSurface(r: any, events: any[], commands: any[], shows: (screen: s
     assert.ok(all.some((l) => l.includes(title)), `outcome ${title} shown`);
   }
   // Markdown rendered, no markers left.
-  const md = screens["03-markdown-final"];
+  const md = screens["03-markdown-top"].concat(screens["03-markdown-final"]);
   for (const marker of ["**", "```", "## ", "|---"]) assert.ok(!md.some((l) => l.includes(marker)), `markdown marker ${marker} left`);
   assert.ok(shows(md, "Cache layer plan") && md.some((l) => l.includes("Option │ Default")) && md.some((l) => l.includes("↪")), md.join("\n"));
   // Streaming showed no raw markers either.
   assert.ok(!screens["02-streaming"].some((l) => l.includes("**") || l.includes("## ")), screens["02-streaming"].join("\n"));
   // Tools: bounded command output with an exact count; a failed read stays failed.
   const tools = screens["07-tools-final"];
-  assert.ok(tools.some((l) => l.includes("exit 0 · 121 lines")) && tools.some((l) => l.includes("… 115 earlier lines")), tools.join("\n"));
+  assert.ok(tools.some((l) => l.includes("✓ Run shell command")) && tools.some((l) => l.includes("+118 more lines (enter to expand)")), tools.join("\n"));
   assert.ok(tools.some((l) => l.includes("esc:") && l.includes("end")), `the output's last line is shown: ${tools.join("\n")}`);
   assert.ok(tools.some((l) => l.includes("× Read missing.txt")), tools.join("\n"));
   assert.equal(r.raw_has_file_escape, false, "the OSC 52 sequence printed by the command never reached the terminal");
   // One activity indicator: the status bar never animates.
   const spinner = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
   for (const [name, rows] of Object.entries(screens)) assert.ok(!spinner.test(rows[0]), `${name}: status bar shows no spinner`);
-  assert.ok(spinner.test(screens["04-slow-inference"].at(-2)!) && shows(screens["04-slow-inference"], "thinking"), screens["04-slow-inference"].join("\n"));
+  assert.ok(spinner.test(screens["04-slow-inference"].at(-5)!) && shows(screens["04-slow-inference"], "thinking"), screens["04-slow-inference"].join("\n"));
   // Scrolling: position kept, new output announced.
   assert.ok(r.scroll_kept, "the reading position is kept while output arrives");
   assert.ok(shows(screens["06-scrolled-back-new-output"], "↓ new output"), screens["06-scrolled-back-new-output"].join("\n"));
@@ -204,7 +204,7 @@ function assertSurface(r: any, events: any[], commands: any[], shows: (screen: s
   // Narrow and short windows: nothing wider than the terminal; the composer line is kept.
   for (const [name, width] of [["19-narrow", 60], ["21-resize-during-stream", 64], ["20-short", 80]] as const) {
     assert.ok(screens[name].every((l) => [...l].length <= width), `${name} fits ${width} columns`);
-    assert.ok(screens[name].at(-1)!.startsWith("›"), `${name} keeps the composer`);
+    assert.ok(screens[name].at(-3)!.startsWith("│ >") && screens[name].at(-1)!.includes("enter"), `${name} keeps the composer`);
   }
   assert.equal(r.idle_bytes, 0, "nothing is redrawn while idle");
   // Crash: signal named, chatter dropped, draft kept; restart then /resume restores the conversation.

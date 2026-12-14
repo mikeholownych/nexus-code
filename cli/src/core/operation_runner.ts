@@ -1,3 +1,6 @@
+import { debuggerInputs } from "./specialist_inputs.js";
+import type { DelegateResult } from "./delegation_preflight.js";
+import { isSpecialistRole, missingSpecialistInputs, specialistInputsProblem } from "./specialist_profiles.js";
 /**
  * Drives a ConvergenceScheduler: executes the unit it picks, feeds resource observations back into the registry,
  * waits durably when nothing is runnable, revalidates resources on wake, and persists after every transition so a
@@ -52,6 +55,7 @@ export type { AgentExecutorOptions } from "./operation_runner_execution.js";
 
 
 export interface UnitRunContext {
+  preparedInputs?: Record<string,string>;
   signal?: AbortSignal;
   objective: string;
   /** The durable operation this unit belongs to. */
@@ -102,7 +106,9 @@ export interface UnitRunContext {
   shouldYield(failure: InferenceFailure, plannedDelayMs: number): boolean;
 }
 
+export type InputContext = Pick<UnitRunContext, "objective" | "workspace" | "baseCommit" | "startCommit" | "dependencies">;
 export interface WorkUnitExecutor {
+  prepareInputs?(unit: WorkUnit, ctx: InputContext): {inputs?: Record<string,string>; why: Record<string,string>};
   run(unit: WorkUnit, resource: ResourceDescriptor, ctx: UnitRunContext): Promise<UnitRunResult>;
   /**
    * Isolated operations (PA-2): the operator's verifier, pinned for the operation and run on every merged tree, and
@@ -116,6 +122,8 @@ export interface WorkUnitExecutor {
 }
 
 export interface OperationRunnerOptions {
+  /** A process-local presentation observer. No raw inputs or inferred permission crosses this boundary. */
+  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string}): void;
   executor: WorkUnitExecutor;
   clock?: RecoveryClock;
   persist(state: DurableOperationState): void;
@@ -390,8 +398,79 @@ export class OperationRunner {
     if (this.activeElapsedSinceMs !== undefined) this.checkpointActiveElapsed(this.clock.now());
   }
 
+  private inputContext(unit: WorkUnit) {
+    return {
+      objective: this.state.objective,
+      dependencies: unit.dependsOn.map((id) => {
+        const dep = this.scheduler.unit(id);
+        // The verifier a dependency ran: its integration receipt (isolated operations) or, where nothing was
+        // integrated, the verification its own completed result recorded. A dependency that has not completed can
+        // only be one BLOCKED on a failed verifier run (the scheduler admits a failure_debugger on that in an isolated operation), so its
+        // evidence is that run's.
+        const receipt = [...(this.state.integrations ?? [])].reverse().find((entry) => entry.unitId === id);
+        const failedRun = dep.result ? undefined : dep.failedRun;
+        const verification = receipt?.tests ?? dep.result?.verification ?? failedRun?.verification;
+        return { id, title: dep.title, summary: dep.result?.summary ?? failedRun?.summary ?? "", ...(id === "implement" && dep.result?.outcome ? { outcome: dep.result.outcome } : {}), ...(verification ? { verification } : {}), ...(failedRun ? { failed: true as const } : {}) };
+      }),
+      ...(this.state.git?.baseCommit ? { baseCommit: this.state.git.baseCommit } : {}),
+      ...(this.state.boundaries ? { boundaries: this.state.boundaries } : {}),
+      ...(!this.state.git && this.state.startCommit ? { startCommit: this.state.startCommit } : {}),
+    };
+  }
+
+  // Ephemeral evidence is never written back to the persisted unit or its decision history.
+  private readonly prepared = new WeakMap<Assignment, Record<string, string>>();
+
+  private notifyDelegate(unit: WorkUnit, result?: Omit<DelegateResult,"profile">, reason?: string): void {
+    if (!unit.role || !this.opts.onDelegate) return;
+    try {
+      this.opts.onDelegate({unitId:unit.id, profile:unit.role, result:result && {profile:unit.role,...result}, reason});
+    } catch {
+      reportOperationDiagnostic(this.opts.onDiagnostic,"scheduler","event_callback_failed");
+    }
+  }
+
+  private prepareBatch(assignments: Assignment[]): boolean {
+    let valid = true;
+    for (const assignment of assignments) {
+      const { unit } = assignment;
+      if (unit.inputs === undefined || !isSpecialistRole(unit.role) || unit.role === "acceptance_reviewer") continue;
+      const workspace = unit.pendingDecision?.restart ? undefined : this.git?.unitState(unit.id)?.worktree;
+      const unavailable = this.git && !workspace && unit.role === "security_reviewer" && unit.inputs?.unified_diff === undefined;
+      const problem = specialistInputsProblem(unit.inputs);
+      const context = { ...this.inputContext(unit), workspace };
+      const prepared = problem || unavailable ? undefined :
+        this.opts.executor.prepareInputs?.(unit, context) ??
+        (unit.role === "failure_debugger" ? debuggerInputs(unit.inputs, context) : undefined);
+      const inputs = prepared?.inputs ?? unit.inputs;
+      const missing = missingSpecialistInputs(unit.role, inputs);
+      const previous = this.prepared.get(assignment);
+      const stale = previous && JSON.stringify(previous) !== JSON.stringify(inputs);
+      const shape = problem ?? specialistInputsProblem(inputs) ?? (stale ? "candidate changed during preparation; supply fresh inputs" : undefined);
+      if (!missing.length && !shape) {
+        this.prepared.set(assignment, Object.freeze({...inputs}));
+        continue;
+      }
+      valid = false;
+      const detail = unavailable ? "isolated candidate not prepared; supply unified_diff explicitly" :
+        missing.map(name => prepared && prepared.why[name]).filter(Boolean).join("; ");
+      const reason = (shape ?? ("missing required inputs for " + unit.role + ": " + missing.join(", ") + " " + detail)).slice(0,400);
+      this.scheduler.block(unit, {cause:"EXECUTION_FAILED", reason,
+        question: unit.title + " (" + unit.role + "): " + reason + ". Supply a JSON object of named strings.",
+        options: [{label:"supply the inputs", action:{kind:"set_inputs"}}]});
+    }
+    if (!valid) {
+      for (const {unit} of assignments) {
+        this.notifyDelegate(unit, {outcome:unit.blocked ? "invalid" : "not_started"}, unit.blocked?.reason ?? "Batch invalid");
+      }
+    }
+    return valid;
+  }
+
   private async runOperation(signal?: AbortSignal): Promise<DurableOperationState> {
     if (this.state.status === "PAUSED") return this.state;
+    // A restart without a correction must not release the valid siblings of an invalid due set.
+    if (this.state.status === "BLOCKED" && this.state.units.some(u => u.status === "BLOCKED" && u.blocked?.decision.options.some(o => o.action.kind === "set_inputs"))) return this.state;
     if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED") {
       this.git?.disposeAllUnits();
       return this.state;
@@ -479,6 +558,11 @@ export class OperationRunner {
       if (d.kind === "run") {
         // Prepare every assignment before starting any: a unit whose isolated worktree vanished, or whose resource
         // needs revalidation, is handled here without leaving its batch-mates half-started.
+        if (!this.prepareBatch(d.assignments)) {
+          this.scheduler.finish({kind:"blocked", decisions: this.state.units.flatMap(u => u.blocked ? [u.blocked.decision] : [])});
+          this.save();
+          return this.state;
+        }
         const ready: Assignment[] = [];
         for (const assignment of d.assignments) {
           const unit = assignment.unit;
@@ -503,6 +587,13 @@ export class OperationRunner {
           ready.push(assignment);
         }
         if (!ready.length) continue;
+        if (signal?.aborted) return this.stopForAbort();
+        // Resource probes can yield to another writer. Recheck derived evidence before any leases.
+        if (ready.some(({unit}) => unit.role === "security_reviewer" && unit.inputs?.unified_diff === undefined) && !this.prepareBatch(ready)) {
+          this.scheduler.finish({kind:"blocked", decisions: this.state.units.flatMap(u => u.blocked ? [u.blocked.decision] : [])});
+          this.save();
+          return this.state;
+        }
         const cap = this.state.policy.maxTotalTokens;
         if (cap !== undefined) {
           const total = this.rolledUpTokens();
@@ -690,6 +781,13 @@ export class OperationRunner {
     signal?: AbortSignal,
   ): Promise<void> {
     await Promise.all(assignments.map(async (assignment) => {
+      if (signal?.aborted) return;
+      const unit = assignment.unit;
+      const start = this.clock.now();
+      let cancelledAt: number | undefined;
+      const cancelled = () => { cancelledAt = this.clock.now(); };
+      signal?.addEventListener("abort",cancelled,{once:true});
+      this.notifyDelegate(unit);
       let result: UnitRunResult;
       try {
         result = await this.execute(
@@ -708,6 +806,12 @@ export class OperationRunner {
           options: [{ label: "retry", action: { kind: "retry" } }],
         };
       }
+      signal?.removeEventListener("abort",cancelled);
+      const duration_ms = Math.max(0,(cancelledAt ?? this.clock.now()) - start);
+      const outcome = cancelledAt !== undefined || result.kind === "cancelled" ? (this.activeBudgetExpired ? "deadline" : "cancelled")
+        : result.kind === "completed" ? "completed" : result.kind === "admission_denied" ? "denied" : "failed";
+      this.notifyDelegate(unit,{outcome,duration_ms,effects_unknown: result.kind === "execution_unknown" || cancelledAt !== undefined || result.kind === "cancelled"},
+        result.kind === "failed" ? result.reason : result.kind === "completed" ? result.summary : outcome);
       if (signal?.aborted || this.state.status === "CANCELLED") {
         if (this.activeBudgetExpired && this.state.status !== "CANCELLED") {
           // A budget expiry is a durable pause, not an operator cancellation. Preserve the unknown side-effect
@@ -779,25 +883,11 @@ export class OperationRunner {
     }
     const ctx: UnitRunContext = {
       signal,
-      objective: this.state.objective,
       operationId: this.state.id,
       ...(this.state.policy.maxToolInvocationsPerUnit !== undefined
         ? { maxToolInvocations: this.state.policy.maxToolInvocationsPerUnit }
         : {}),
-      dependencies: unit.dependsOn.map((id) => {
-        const dep = this.scheduler.unit(id);
-        // The verifier a dependency ran: its integration receipt (isolated operations) or, where nothing was
-        // integrated, the verification its own completed result recorded. A dependency that has not completed can
-        // only be one BLOCKED on a failed verifier run (the scheduler admits a failure_debugger on that in an isolated operation), so its
-        // evidence is that run's.
-        const receipt = [...(this.state.integrations ?? [])].reverse().find((entry) => entry.unitId === id);
-        const failedRun = dep.result ? undefined : dep.failedRun;
-        const verification = receipt?.tests ?? dep.result?.verification ?? failedRun?.verification;
-        return { id, title: dep.title, summary: dep.result?.summary ?? failedRun?.summary ?? "", ...(id === "implement" && dep.result?.outcome ? { outcome: dep.result.outcome } : {}), ...(verification ? { verification } : {}), ...(failedRun ? { failed: true as const } : {}) };
-      }),
-      ...(this.state.git?.baseCommit ? { baseCommit: this.state.git.baseCommit } : {}),
-      ...(this.state.boundaries ? { boundaries: this.state.boundaries } : {}),
-      ...(!this.state.git && this.state.startCommit ? { startCommit: this.state.startCommit } : {}),
+      ...this.inputContext(unit),
       ...(unit.agentTaskId
         ? {
             resumeReason:
@@ -835,6 +925,8 @@ export class OperationRunner {
           options: [{ label: "restart from the merged source and verify", action: { kind: "retry", restart: true } }],
         };
       }
+      ctx.preparedInputs = this.prepared.get(d);
+      if (signal?.aborted) return {kind:"cancelled"};
       const result: UnitRunResult = await this.withInferenceAdmission(() => this.opts.executor.run(unit, resource, ctx));
       if (result.kind === "completed") {
         this.recordDelivery(unit.id, messages);

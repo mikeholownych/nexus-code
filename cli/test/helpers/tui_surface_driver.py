@@ -72,20 +72,25 @@ def main():
     s.wait_idle()
     s.pump(0.3)
     shot(s, "03-markdown-final")
+    # The framed composer and dock leave the first heading above the fold at 120x36.
+    s.send("\x1b[5~", settle=0.3)
+    s.wait_screen(lambda lines: has(lines, "Cache layer plan"), 5, "completed Markdown heading")
+    shot(s, "03-markdown-top")
+    s.send("\x1b[6~", settle=0.3)
 
     # Slow inference, then tools: read, failed read, large command output, an edit; steering while busy.
     s.send("Inspect the repository and add the cache module.\r", settle=0.1)
-    s.pump(1.2)
+    s.wait_screen(lambda lines: "thinking" in lines[-5], 15, "the inference strip")
     shot(s, "04-slow-inference")
     s.send("prefer an LRU policy\r", settle=0.2)
     s.pump(0.3)
     shot(s, "05-steering-queued")
     # Scroll back while output keeps arriving.
     s.send("\x1b[5~", settle=0.3)
-    before_scroll = s.color.lines()[1:-3]
+    before_scroll = s.color.transcript()
     wait_events(events, "tool.end", 3, 30, s)
     s.pump(0.5)
-    result["scroll_kept"] = s.color.lines()[1:-3] == before_scroll
+    result["scroll_kept"] = s.color.transcript() == before_scroll
     shot(s, "06-scrolled-back-new-output")
     s.send("\x1b[6~" * 8, settle=0.3)
     wait_events(events, "turn.result", 2, 60, s)
@@ -104,7 +109,10 @@ def main():
     s.wait_idle()
 
     # Review mode: an approval; keys typed just before it opens must not answer it.
+    replies = count_events(events, "slash.result")
     s.send("/mode review\r", settle=0.5)
+    wait_events(events, "slash.result", replies + 1, 20, s)
+    s.wait_idle()
     s.send("Write the config file.\r", settle=0.05)
     s.send("yyy", settle=0.05)
     s.wait_screen(approval_panel_shown, 20, "the approval modal with its decisions and hint")
@@ -116,9 +124,12 @@ def main():
     s.send("y", settle=0.4)
     wait_events(events, "turn.result", 4, 30, s)
     s.wait_idle()
-    result["draft_after_approval"] = s.color.lines()[-1]
+    result["draft_after_approval"] = s.color.lines()[-3]
     s.send("\x0c", settle=0.2)  # the buffered keys stayed in the draft: clear it
+    replies = count_events(events, "slash.result")
     s.send("/mode auto\r", settle=0.5)
+    wait_events(events, "slash.result", replies + 1, 20, s)
+    s.wait_idle()
 
     # Cancellation during a slow step.
     s.send("Take a long time on this.\r", settle=0.1)
@@ -196,7 +207,8 @@ def main():
     s.set_size(120, 36)
     wait_events(events, "turn.result", 8, 30, s)
     s.wait_idle()
-    s.pump(0.3)
+    # The idle prompt precedes the asynchronous WP7 reply for this main checkout.
+    s.wait_screen(lambda lines: has(lines, "N/A · no worktree"), 15, "settled worktree gate")
 
     # Idle: nothing redrawn.
     before = len(s.raw)

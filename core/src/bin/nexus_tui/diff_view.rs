@@ -12,7 +12,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::highlight::{self, Lang, Token};
-use crate::theme::Depth;
+use crate::theme::{self, Depth};
 
 /// Diff lines an edit card shows in the transcript before its omission line.
 pub const PREVIEW_LINES: usize = 14;
@@ -65,68 +65,31 @@ impl Syntax {
     }
 }
 
-/// Neutral diff text follows the terminal's configured foreground at every colour depth. 256-colour terminals get
-/// restrained add/delete row tints; `+` and `−` markers keep meaning explicit when colour is unavailable.
+/// Signs and aligned line numbers carry the change even on terminals without tonal surfaces.
 pub fn palette(depth: Depth) -> Palette {
-    match depth {
-        Depth::Ansi256 => Palette {
-            add_bg: Some(Color::Indexed(22)),
-            del_bg: Some(Color::Indexed(52)),
-            add_fg: Color::Indexed(120),
-            del_fg: Color::Indexed(217),
-            number: Color::Reset,
-            add_number: Color::Indexed(151),
-            del_number: Color::Indexed(181),
-            bar: Color::Reset,
-            text: Color::Reset,
-            meta: Color::Reset,
-            // Code and command surfaces remain the terminal's own background.
-            code_bg: None,
-            mono: false,
-            syntax: Some(Syntax {
-                keyword: Color::Magenta,
-                string: Color::Yellow,
-                comment: Color::Reset,
-                number: Color::LightYellow,
-                type_name: Color::Cyan,
-            }),
-        },
-        Depth::TrueColor | Depth::Ansi16 => Palette {
-            add_bg: None,
-            del_bg: None,
-            add_fg: Color::Green,
-            del_fg: Color::Red,
-            number: Color::Reset,
-            add_number: Color::Green,
-            del_number: Color::Red,
-            bar: Color::Reset,
-            text: Color::Reset,
-            meta: Color::Reset,
-            code_bg: None,
-            mono: false,
-            syntax: Some(Syntax {
-                keyword: Color::Magenta,
-                string: Color::Yellow,
-                comment: Color::Reset,
-                number: Color::LightYellow,
-                type_name: Color::Cyan,
-            }),
-        },
-        Depth::Mono => Palette {
-            add_bg: None,
-            del_bg: None,
-            add_fg: Color::Reset,
-            del_fg: Color::Reset,
-            number: Color::Reset,
-            add_number: Color::Reset,
-            del_number: Color::Reset,
-            bar: Color::Reset,
-            text: Color::Reset,
-            meta: Color::Reset,
-            code_bg: None,
-            mono: true,
-            syntax: None,
-        },
+    let color = |role| theme::resolve(role, depth);
+    let tonal = matches!(depth, Depth::TrueColor | Depth::Ansi256);
+    let surface = tonal.then(|| color(theme::CARD));
+    Palette {
+        add_bg: surface,
+        del_bg: surface,
+        add_fg: color(theme::PASS),
+        del_fg: color(theme::FAILED),
+        number: color(theme::MUTED),
+        add_number: color(theme::PASS),
+        del_number: color(theme::FAILED),
+        bar: color(theme::HAIRLINE),
+        text: color(theme::PROSE),
+        meta: color(theme::MUTED),
+        code_bg: surface,
+        mono: depth == Depth::Mono,
+        syntax: tonal.then(|| Syntax {
+            keyword: color(theme::ACCENT),
+            string: color(theme::PASS),
+            comment: color(theme::SNIPPET),
+            number: color(theme::WARNING),
+            type_name: color(theme::KEY),
+        }),
     }
 }
 
@@ -1922,7 +1885,7 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
             &pal,
             &CardContext {
                 width: 80,
-                glyph: ("✓", Color::Green),
+                glyph: ("✓", theme::PASS),
                 selected: None,
                 review_hint: "ctrl+d to review",
             },
@@ -1994,65 +1957,20 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
     }
 
     #[test]
-    fn terminal_palette_uses_the_users_default_surfaces_and_semantic_ansi_colors() {
-        for depth in [Depth::TrueColor, Depth::Ansi16] {
+    fn diff_palette_preserves_roles_and_drops_surfaces_at_low_depth() {
+        for depth in [Depth::TrueColor, Depth::Ansi256, Depth::Ansi16, Depth::Mono] {
             let pal = palette(depth);
-            assert_eq!(
-                pal.add_bg, None,
-                "{depth:?}: diff meaning must not assume a dark canvas"
-            );
-            assert_eq!(
-                pal.del_bg, None,
-                "{depth:?}: diff meaning must not assume a dark canvas"
-            );
-            assert_eq!(
-                pal.code_bg, None,
-                "{depth:?}: code blocks must follow the terminal canvas"
-            );
-            assert_eq!(
-                pal.text,
-                Color::Reset,
-                "{depth:?}: body text follows terminal foreground"
-            );
-            assert_eq!(pal.number, Color::Reset);
-            assert_eq!(pal.meta, Color::Reset);
-            assert_eq!(pal.add_fg, Color::Green);
-            assert_eq!(pal.del_fg, Color::Red);
-            assert!(
-                !pal.mono,
-                "{depth:?}: color-capable terminals keep semantic color"
-            );
+            let tonal = matches!(depth, Depth::TrueColor | Depth::Ansi256);
+            let bg = tonal.then(|| theme::resolve(theme::CARD, depth));
+            assert_eq!((pal.add_bg, pal.del_bg, pal.code_bg), (bg, bg, bg));
+            assert_eq!(pal.text, theme::resolve(theme::PROSE, depth));
+            assert_eq!(pal.number, theme::resolve(theme::MUTED, depth));
+            assert_eq!(pal.meta, pal.number);
+            assert_eq!(pal.add_fg, theme::resolve(theme::PASS, depth));
+            assert_eq!(pal.del_fg, theme::resolve(theme::FAILED, depth));
+            assert_eq!(pal.syntax.is_some(), tonal);
+            assert_eq!(pal.mono, depth == Depth::Mono);
         }
-        let indexed = palette(Depth::Ansi256);
-        assert_eq!(indexed.add_bg, Some(Color::Indexed(22)));
-        assert_eq!(indexed.del_bg, Some(Color::Indexed(52)));
-        assert_eq!(indexed.add_fg, Color::Indexed(120));
-        assert_eq!(indexed.del_fg, Color::Indexed(217));
-        assert_eq!(
-            indexed.number,
-            Color::Reset,
-            "neutral line numbers follow the terminal foreground"
-        );
-        assert_eq!(
-            indexed.bar,
-            Color::Reset,
-            "gutter separators follow the terminal foreground"
-        );
-        assert_eq!(
-            indexed.text,
-            Color::Reset,
-            "context and code text follow the terminal foreground"
-        );
-        assert_eq!(
-            indexed.meta,
-            Color::Reset,
-            "metadata follows the terminal foreground"
-        );
-        assert_eq!(
-            indexed.code_bg, None,
-            "code blocks follow the terminal canvas"
-        );
-        assert!(!indexed.mono);
         let mono = palette(Depth::Mono);
         assert!(mono.mono);
         assert_eq!(mono.add_bg, None);

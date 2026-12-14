@@ -532,7 +532,8 @@ describe("V2: unverified changes survive retries, step limits, restarts and resu
       });
       const repo = makeRepo();
       const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-cont-acc03-"));
-      const config = cfg(gw, repo, { contextLimit: 6000, completionReserveTokens: 500, toolResponseReserveTokens: 500 });
+      // Leave room for the full delegate schema and both tool exchanges before manual compaction.
+      const config = cfg(gw, repo, { contextLimit: 8192, completionReserveTokens: 500, toolResponseReserveTokens: 500 });
       const store = new OperationStore(config.workspace, stateDir);
       let capturedAgent: AutonomousAgent | undefined;
       const executor = new AgentWorkUnitExecutor({

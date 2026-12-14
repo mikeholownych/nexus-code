@@ -21,6 +21,10 @@ Work for v1.4.1 lands on `release/v1.4.1`. It is not released; qualification (X-
 - `nexus_verify` in `serve-mcp` runs through the execution spine and returns the same gate status.
 - An integration guide for security layers (`docs/INTEGRATION_GUIDE.md`) with a runnable example integrator (`examples/integrator/guard_example.py`), covered by a test.
 
+### TUI and delegation
+
+- [TUI Visual Overhaul & Design System](docs/TUI_REDESIGN_V1_4_1.md) covers tonal surfaces, tool summaries, inspector and receipt status, profile-aware delegate cards, typed inputs and validation before dispatch. Installed qualification is pending.
+
 ### Changed
 
 - Use lowercase subcommands with `nexus worktree`. Slash commands remain case-insensitive.

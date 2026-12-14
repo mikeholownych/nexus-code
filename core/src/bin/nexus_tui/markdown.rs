@@ -467,13 +467,16 @@ pub fn render_assistant(
         .into_iter()
         .map(|line| {
             let gutter = if gutter_width == 2 {
-                "│ "
+                "▎ "
             } else if gutter_width == 1 {
-                "│"
+                "▎"
             } else {
                 ""
             };
-            let mut spans = vec![Span::styled(gutter, Style::default().fg(pal.bar))];
+            let mut spans = vec![Span::styled(
+                gutter,
+                Style::default().fg(crate::theme::ACCENT),
+            )];
             let mut remaining = body_width;
             'spans: for span in line.spans {
                 let mut content = String::new();
@@ -682,12 +685,12 @@ mod tests {
             assert!(
                 lines
                     .iter()
-                    .all(|line| line.spans.first().is_some_and(|span| span.content == "│ "))
+                    .all(|line| line.spans.first().is_some_and(|span| span.content == "▎ "))
             );
             assert!(
                 lines
                     .iter()
-                    .all(|line| line.spans[0].style.fg == Some(pal.bar))
+                    .all(|line| line.spans[0].style.fg == Some(crate::theme::ACCENT))
             );
             let heading = lines
                 .iter()
@@ -771,7 +774,7 @@ mod tests {
                 .buffer()
                 .content
                 .iter()
-                .any(|cell| cell.symbol() == "│")
+                .any(|cell| cell.symbol() == "▎")
         );
     }
 
