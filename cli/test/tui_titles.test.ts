@@ -12,7 +12,7 @@ test("titles classify the complete literal request and never replace approval te
     ["rg -n hidden", "Search repository"],
     ["find . -name '*.ts' -type f", "Find files"], ["find cli/src -maxdepth 2 -type f -name \"*.ts\"", "Find files · cli/src"],
     ["cd core && find . -type d", "Find files · core"], ["find src -iname README.md -print", "Find files · src"], ["cd core && ls src", "List · core/src"],
-    ["ls", "List files"], ["ls -la", "List files"], ["ls -la cli/src", "List · cli/src"], ["tree -L 2 docs", "List · docs"],
+    ["ls", "List files"], ["ls -la", "List files"], ["ls -la cli/src", "List · cli/src"], ["tree -L 2 docs", "List · docs"], ["rg -n privateNeedle", "Search repository"], ["grep -rn privateNeedle cli/src", "Search · cli/src"],
     ["cd cli && nohup bash -c 'ls -a test' > /tmp/ls.log 2>&1 &", "List · cli/test"],
     ["rg TODO", "Search repository"], ["rg 'foo|bar\\(x' cli/src", "Search · cli/src"],
     ["grep -rni \"needs input\" docs", "Search · docs"], ["grep -rn secret_token_value core/src", "Search · core/src"],
@@ -35,6 +35,7 @@ test("ambiguous, unbounded and nonliteral requests fall back without echoing inp
     "find . -fprint /tmp/x", "find . | xargs rm", "ls /etc", "ls ../x", "ls -la | head", "ls a b", "tree -I node_modules", "ls $(pwd)",
     "find ." + " -print".repeat(65), "ls" + " -l".repeat(65), "rg '-n' cli/src", 'rg "-n" cli/src',
     "bash -c \"rg '$(whoami)' .\"", "sh -c \"ls `id`\"", "bash -c \"find . -name '*.ts'\\\\\"",
+    "ls -L 2 docs", "rg -E utf8 privateNeedle", "rg -r replacement privateNeedle", "rg -L privateNeedle", "tree -H docs",
     "rg 'a' a b", 'rg "$HOME" .', "grep -rn `id` .", "grep --include=x -r y .", "rg -f patterns.txt", "rg 'x'; rm y", "rg x /etc", "npm test" + " ".repeat(4096), "git diff " + "arg ".repeat(65),
   ]) assert.equal(shellTitle({ command }), "Run shell command", command);
 });
