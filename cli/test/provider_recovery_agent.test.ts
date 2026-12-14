@@ -358,9 +358,8 @@ describe("capacity rejection by a smaller worker", () => {
       assert.equal(r.modelStop, "FINAL_TEXT");
       assert.equal(gw.requests.length, 2, "one rejected request and one retry");
       assert.ok(bodyChars(gw.requests[1]) < bodyChars(gw.requests[0]) * 0.6, "the retry carries the compacted conversation");
-      assert.equal((agent as any).contextLimit(), 32768, "the worker's window caps the rest of the turn");
-      await agent.runTurn("and again");
-      assert.ok((agent as any).rejectedContextWindow() === undefined || gw.requests.length >= 3, "a later turn starts from the configured limit");
+      assert.equal(agent.rejectedContextWindow(), undefined, "the cap ends with the turn");
+      assert.ok((agent as any).contextLimit() > 32768, "the next turn starts from the configured limit");
     });
   });
 

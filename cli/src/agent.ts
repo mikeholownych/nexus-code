@@ -3227,7 +3227,8 @@ export class AutonomousAgent {
     const resolved = resolveLimits(this.capabilities?.advertised, this.config.contextLimit, this.config.completionReserveTokens, this.referenceLimits());
     // A worker that rejected this turn's request for capacity named its window: it caps the rest of the turn.
     const limits = this.rejectedWindow !== undefined && this.rejectedWindow < resolved.contextLimit ? { ...resolved, contextLimit: this.rejectedWindow } : resolved;
-    if (this.capabilities) Object.assign(this.capabilities, limits);
+    // The capabilities keep what the provider advertised; the turn's cap is not an advertisement.
+    if (this.capabilities) Object.assign(this.capabilities, resolved);
     return limits;
   }
 
@@ -5269,6 +5270,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           "nexus.turn.outcome": "NOT_ESTABLISHED",
         });
       }
+      // A worker's window caps one turn only; the receipt of that turn has already recorded it.
+      if (!delegatedWorktreeCall) this.rejectedWindow = undefined;
       this.activeTraceSpanId = previousParent;
       if (!delegatedWorktreeCall) this.duplicateReads = undefined;
       if (ownsWorktreeDelegation) this.worktreeDelegatedTurnInProgress = false;
