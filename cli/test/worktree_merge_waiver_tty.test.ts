@@ -12,8 +12,8 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 
-function fixture() {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtreceipt-")));
+function fixture(parent = os.tmpdir()) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(parent, "nexus-wtreceipt-")));
   const repo = path.join(root, "proj");
   const home = path.join(root, "home");
   fs.mkdirSync(repo);
@@ -79,19 +79,36 @@ for (const mode of ["pipe", "missing", "yes", "waive ", "waive", "verified", "sl
   });
 }
 
-test("a linked worktree sandbox cannot access the main checkout's Git directory", async t => {
-  const { isBwrapAvailable, wrapSandboxedCommand } = await import("../src/sandbox.js");
-  if (!isBwrapAvailable()) return t.skip("requires Bubblewrap");
-  const { buildCommandEnvironment } = await import("../src/command_env.js");
-  const f = fixture();
-  t.after(f.cleanup);
-  const launch = wrapSandboxedCommand("test -f .git && test ! -e ../../../.git/HEAD", f.dir,
-    { mode: "bwrap", network: false });
-  t.after(() => launch.cleanup?.());
-  assert.ok(launch.sandboxed, launch.warning);
-  const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
-    encoding: "utf8", timeout: 20000, env: buildCommandEnvironment(),
-    stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
+// Bubblewrap masks /tmp. Outside the masked roots the common directory can be
+// visible read-only. Neither layout may let a linked checkout lock a main ref.
+for (const parent of ["/tmp", "/var/tmp"]) {
+  test(`a linked worktree sandbox cannot lock the main branch under ${parent}`, async t => {
+    const { isBwrapAvailable, wrapSandboxedCommand } = await import("../src/sandbox.js");
+    if (!isBwrapAvailable()) return t.skip("requires Bubblewrap");
+    const { buildCommandEnvironment } = await import("../src/command_env.js");
+    const f = fixture(parent);
+    t.after(f.cleanup);
+    const common = path.join(f.repo, ".git");
+    const lock = path.join(common, "refs/heads/main.lock");
+    assert.equal(fs.realpathSync(path.resolve(f.dir, "../../../.git")), common);
+    assert.ok(fs.existsSync(path.join(common, "HEAD")));
+    fs.writeFileSync(lock, "", { flag: "wx" });
+    fs.unlinkSync(lock);
+    const command = [
+      "test -f .git",
+      "touch linked-control && echo control > linked-control",
+      ...(parent === "/tmp" ? ["test ! -e ../../../.git/HEAD"] : []),
+      "! touch ../../../.git/refs/heads/main.lock",
+    ].join(" && ");
+    const launch = wrapSandboxedCommand(command, f.dir, { mode: "bwrap", network: false });
+    t.after(() => launch.cleanup?.());
+    assert.ok(launch.sandboxed, launch.warning);
+    const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
+      encoding: "utf8", timeout: 20000, env: buildCommandEnvironment(),
+      stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(f.dir, "linked-control"), "utf8"), "control\n");
+    assert.equal(fs.existsSync(lock), false);
   });
-  assert.equal(result.status, 0, result.stderr);
-});
+}
