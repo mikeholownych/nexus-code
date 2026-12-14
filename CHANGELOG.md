@@ -35,6 +35,7 @@ Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence
 
 ### Fixed
 
+- `nexus worktree` and everything that reads the worktree list (gate status, merge, `nexus run --worktree`) failed on Git older than 2.36, such as the Git 2.34 that Ubuntu 22.04 ships, because `git worktree list` has no `-z` there. Nexus now falls back to the plain listing, which it accepts only when every line fits the expected grammar and the entry count matches the worktrees Git keeps; otherwise it asks for Git 2.36 or newer.
 - The Linux seccomp filter denies `clone` with namespace flags and the new mount API calls (`open_tree`, `move_mount`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `mount_setattr`).
 - The Bubblewrap network proxy directory is no longer removed while the sandbox supervisor still needs it, and a stalled TLS handshake to an upstream proxy now times out.
 - `NexusClient.connect()` rejects a malformed `initialized` payload, and a stream read to completion no longer causes a spurious `BUSY` on the next call.
