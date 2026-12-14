@@ -5,6 +5,10 @@
     <img alt="Nexus Code" src="docs/assets/nexus-logo-light.svg" width="360" height="72" />
   </picture>
 
+  <p>
+    <img src="docs/assets/nexus-review.gif" alt="Nexus Code keeps a draft prompt intact while you switch a Rust diff from unified to side-by-side review." />
+  </p>
+
   <p><strong>Open-source local AI coding agent &amp; CLI built to make agentic engineering recoverable, isolated, and verifiable before merge.</strong></p>
 
   <p>
@@ -21,8 +25,6 @@
 </div>
 
 Powered by a native Rust Ratatui terminal UI, sandboxed Rust workspace tools, Git worktree isolation, and universal LLM support (Ollama, vLLM, llama.cpp, LM Studio, Anthropic Claude, OpenAI, Gemini, Bedrock, and MCP).
-
-![Nexus Code Ratatui TUI showing live inline diff review and turn steering](docs/reviews/evidence/tui_diff/screens/01-first-edit-wide-active.png)
 
 > **Release status:** the latest stable release is [v1.4.0](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0). See [`docs/releases/v1.4.0.md`](docs/releases/v1.4.0.md) for qualification evidence and known limits.
 
