@@ -1,9 +1,9 @@
-import { InformationFlowBoundary } from "./core/egress.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
-import { inspectGate } from "./worktrunk/verification.js";
+import { inspectGateAsync } from "./worktrunk/gate_async.js";
+import { forIntegrator } from "./core/context_admission.js";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { format as formatDiagnostic } from "node:util";
@@ -326,13 +326,13 @@ export class SidecarServer {
           this.emit({ type: "error", id: command.id, code: "NOT_PERMITTED", message: "Gate status requires the active workspace." });
           return;
         }
-        try {
-          const { waiver, ...status } = inspectGate(workspace, command.branch);
+        // Off the event loop: the inspection runs Git synchronously and a large checkout must not freeze a streaming turn.
+        inspectGateAsync(workspace, command.branch).then(({ waiver, ...status }) => {
           this.emit({ type: "gate.status.result", id: command.id, status,
             ...(waiver ? {waiver: {...waiver, reason: redactThenCap(waiver.reason, 256)}} : {}) });
-        } catch {
+        }, () => {
           this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Cannot inspect worktree verification." });
-        }
+        });
         return;
       }
       case "receipt.verify":
@@ -1001,7 +1001,7 @@ export class SidecarServer {
     }
     const usage = sumTurnUsage(UsageLedger.global().all().slice(usageStart));
     const dropped = agent.integratorEventsDropped() - droppedStart;
-    agent.observeIntegrator({ kind: "turn.result", turn_id: turnId, heading, line, execution: projected.execution });
+    agent.observeIntegrator({ kind: "turn.result", turn_id: turnId, heading: forIntegrator(heading), line: forIntegrator(line), execution: projected.execution });
     this.emit({
       type: "turn.result",
       turn_id: turnId,
@@ -1325,8 +1325,7 @@ export class SidecarServer {
 
   /** N12: the same evidence a client asked to see, capped at 4 KiB per field. The integrator redacts nothing itself. */
   private observeDetail(evidence: string, tool: string, status: string, args: string, output: string): void {
-    const cap = (text: string) => InformationFlowBoundary.getGlobalInstance().redactForTelemetry(text).slice(0, 4096);
-    this.app.getAgent().observeIntegrator({ kind: "tool.detail", evidence, tool, status, args: cap(args), output: cap(output) });
+    this.app.getAgent().observeIntegrator({ kind: "tool.detail", evidence, tool, status, args: forIntegrator(args), output: forIntegrator(output) });
   }
 
   private receipt(): ReceiptSection[] {

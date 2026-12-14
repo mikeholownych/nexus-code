@@ -25,6 +25,8 @@ export class IntegratorTransport {
   private partial = Buffer.alloc(0);
   private stderr = Buffer.alloc(0);
   private readonly events: string[] = [];
+  /** Calls the caller gave up on while the peer was still deciding. Their late answers are ignored, not malformed. */
+  private readonly cancelled = new Set<string>();
   private accepted: string[] = [];
   private finishHello!: (ok: boolean) => void;
   readonly handshake = new Promise<boolean>(resolve => { this.finishHello = resolve; });
@@ -92,7 +94,14 @@ export class IntegratorTransport {
     if (this.closed) return Promise.resolve({ failure: "UNAVAILABLE" });
     if (Buffer.byteLength(line) > LIMIT || this.pending.has(id)) return Promise.resolve({ failure: "MALFORMED" });
     return new Promise(resolve => {
-      const cancel = () => this.close("CANCELLED");
+      // Cancelling one call must not take down the process the other pending calls share.
+      const cancel = () => {
+        const item = this.pending.get(id);
+        if (!item) return;
+        this.cancelled.add(id);
+        if (this.cancelled.size > 64) this.cancelled.delete(this.cancelled.values().next().value!);
+        item.resolve({ failure: "CANCELLED" });
+      };
       const timer = setTimeout(() => this.close("TIMEOUT"), this.loaded.registration.decision_deadline_ms);
       signal?.addEventListener("abort", cancel, { once: true });
       this.pending.set(id, { line, resolve: reply => {
@@ -153,6 +162,7 @@ export class IntegratorTransport {
       return;
     }
     const { call_id, decision, reason } = reply;
+    if (reply.type === "decision" && typeof call_id === "string" && this.cancelled.delete(call_id)) return;
     const request = typeof call_id === "string" && this.pending.get(call_id);
     if (!request || reply.type !== "decision" || typeof reason !== "string" || reason.length > 500 ||
         (decision !== "none" && decision !== "deny" && decision !== "escalate")) return this.close("MALFORMED");
