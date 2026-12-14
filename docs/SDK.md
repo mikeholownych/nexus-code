@@ -43,3 +43,5 @@ branch in the same repository. The method requires the `gate.status` capability.
 The response reports the current verification match, its reason and the
 checked branch, commit, tree and timestamp. It cannot approve a merge.
 API v2 clients continue to work without this method.
+
+To protect Nexus sessions from a security layer, see the [integration guide](INTEGRATION_GUIDE.md).
