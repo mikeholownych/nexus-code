@@ -184,8 +184,11 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
     for (const d of diffs) assert.ok(!/^[-+].*Operator note/m.test(d.preview), `operator change attributed in ${d.path}`);
     assert.equal(diffs[0].hunks, 2, "two separated changes are two hunks");
     // 3. The transcript at the end of the turn (seen by scrolling back): one card per diff, never duplicated.
-    const pages: string[][] = [r.main_screens["03-turn-complete-wide"], ...r.scrollback_pages];
-    const seen = new Set(pages.flat().filter((l) => /^\s+[✓•] (Edited|Created|Deleted) /.test(l)).map((l) => l.trim()));
+    const pages: string[][] = r.scrollback_pages; // viewport at completion and after each PageUp
+    // The viewport can overlay the scroll indicator in the last card's trailing space.
+    const seen = new Set(pages.flat()
+      .filter((l) => /^\s+[✓•] (Edited|Created|Deleted) /.test(l))
+      .map((l) => l.replace(/\s+↓ \d+ more rows · pgdn · ctrl\+end newest\s*$/, "").trim()));
     const verbs: Record<string, string> = { added: "Created", modified: "Edited", deleted: "Deleted" };
     for (const d of diffs) {
       const label = `${path.basename(d.path)}  +${d.added} −${d.removed}`;
@@ -230,7 +233,7 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
       const diffRows = depth.cells.filter((row) => row.some((c) => c[0] === "▎"));
       assert.ok(diffRows.length >= 2, `${name}: diff rows found`);
       if (name === "16" || name === "mono") assert.ok(!diffRows.flat().some((c) => c[2]), `${name}: diff rows have no backgrounds`);
-      if (name === "256") assert.ok(diffRows.flat().some((c) => c[2] && c[2][0] === "idx" && [22, 52].includes(c[2][1])), "256 colours: tinted diff rows");
+      if (name === "256") assert.ok(diffRows.flat().some((c) => c[2] && c[2][0] === "idx" && c[2][1] === 234), "256 colours: elevated diff surface");
     }
   } finally {
     await gw.close();

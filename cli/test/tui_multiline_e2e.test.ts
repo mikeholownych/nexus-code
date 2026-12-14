@@ -119,7 +119,15 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
       proc.stdin!.write(bytes);
       await sleep(150);
     };
-    const commandLines = () => read(commandsLog).split("\n").slice(0, -1);
+    const recordedLines = () => read(commandsLog).split("\n").slice(0, -1);
+    // Validate each read-only inspector query separately from operator input.
+    const commandLines = () => recordedLines().filter(line => {
+      const command = JSON.parse(line);
+      if (command.type !== "gate.status") return true;
+      assert.match(command.id, /^g\d+$/);
+      assert.deepEqual(command, { v: 1, type: "gate.status", id: command.id, cwd: repo });
+      return false;
+    });
     // The sidecar appends to this log while the test reads it: only newline-terminated lines are complete events.
     const events = () => read(eventsLog).split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l));
 
@@ -148,7 +156,7 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     });
     const commands = read(commandsLog);
     assert.ok(commands.endsWith("\n"), `commands log is not newline-terminated${diag()}`);
-    assert.equal(commandLines().length, 1, `expected exactly one command${diag()}`);
+    assert.equal(commandLines().length, 1, `expected exactly one operator command${diag()}`);
     const submitLine = commandLines()[0];
     const submit = JSON.parse(submitLine);
     assert.deepEqual(Object.keys(submit).sort(), ["id", "text", "type", "v"]);
@@ -192,6 +200,13 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     const code = await Promise.race([exited, deadline]);
     assert.equal(code, 0, `script did not exit 0 within 20 s (got ${code})${diag()}`);
     const after = commandLines();
+    const checks = recordedLines().map(line => JSON.parse(line)).filter(c => c.type === "gate.status");
+    assert.equal(checks.length, 2, "one check at startup and one after the completed turn");
+    assert.notEqual(checks[0].id, checks[1].id);
+    for (const check of checks) {
+      assert.ok(events().some(e => e.type === "gate.status.result" && e.id === check.id
+        && !e.status.valid && e.status.reason === "not_a_worktree"));
+    }
     assert.equal(after.length, 2, diag());
     assert.equal(after[0], submitLine);
     assert.deepEqual(JSON.parse(after[1]), { v: 1, type: "shutdown" });

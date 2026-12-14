@@ -6,6 +6,7 @@
 {"id":"c1","type":"deny","v":1}
 {"choice":"retry","id":"c1","type":"checkpoint.choice","v":1}
 {"args":"","command":"diff","id":"c1","type":"slash","v":1}
+{"cwd":"/workspace","id":"c1","type":"gate.status","v":1}
 {"evidence":"e1","id":"c1","type":"tool.detail","v":1}
 {"id":"c1","type":"receipt","v":1}
 {"id":"c1","type":"models.list","v":1}

@@ -83,3 +83,26 @@ test("a panel whose letters answer it is shown too: the predicate reads structur
   );
   assert.deepEqual(approvalPanelShown([armed]), [true]);
 });
+
+test("split UTF-8, positioning and SGR sequences reach both terminal models intact", () => {
+  const code = [
+    "import codecs, sys",
+    "sys.path.insert(0, sys.argv[1])",
+    "from tui_diff_driver import DiffSession, ColorScreen",
+    "from tui_pty_driver import Screen",
+    "data = sys.stdin.buffer.read()",
+    "for i in range(len(data) + 1):",
+    "    session = DiffSession.__new__(DiffSession)",
+    "    session.decoder = codecs.getincrementaldecoder('utf-8')('replace')",
+    "    session.pending = ''",
+    "    session.screen = Screen(120, 40)",
+    "    session.color = ColorScreen(120, 40)",
+    "    decoded = session.feed_chunk(data[:i]) + session.feed_chunk(data[i:])",
+    "    assert decoded == data.decode(), i",
+    "    assert session.color.transcript()[0] == '  ✓ Created 字.txt  +3 −0', i",
+    "    assert session.color.grid[2][4][1] == ['rgb', 230, 232, 236], i",
+    "    assert '✓ Created 字.txt  +3 −0' in session.screen.lines()[2], i",
+  ].join("\n");
+  const input = "\x1b[3;1H  ✓ \x1b[38;2;230;232;236;48;2;20;23;29mCreated 字.txt  +3 −0\x1b[3;87H│ Inspector";
+  execFileSync("python3", ["-I", "-c", code, HELPERS], { input });
+});

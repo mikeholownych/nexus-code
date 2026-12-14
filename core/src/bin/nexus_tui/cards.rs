@@ -1,3 +1,4 @@
+use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
@@ -10,8 +11,7 @@ use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-const MAX_PREVIEW_LINES: usize = 4;
-const SOURCE_PREVIEW_LINES: usize = 6;
+const MAX_PREVIEW_LINES: usize = 3;
 const MAX_DETAIL_LINES: usize = 12;
 
 /// A tool call with stable identity and bounded collapsed and expanded content.
@@ -42,50 +42,15 @@ impl ToolCallCard {
         detail: impl Into<String>,
     ) -> Self {
         let detail = detail.into();
-        let mut preview_note = None;
-        metadata.preview = if metadata.preview.is_empty() {
-            detail
-                .lines()
-                .take(MAX_PREVIEW_LINES)
-                .map(str::to_owned)
-                .collect()
-        } else if metadata.preview.len() > MAX_PREVIEW_LINES {
-            let source_note = metadata
-                .preview
-                .first()
-                .filter(|line| line.starts_with("… ") && line.contains(" earlier lines"))
-                .cloned();
-            let lines = metadata
-                .preview
-                .into_iter()
-                .skip(usize::from(source_note.is_some()))
-                .collect::<Vec<_>>();
-            let omitted = source_note
-                .as_deref()
-                .and_then(|note| note.split_whitespace().nth(1))
-                .and_then(|count| count.parse::<usize>().ok())
-                .unwrap_or_else(|| metadata.total_lines.saturating_sub(SOURCE_PREVIEW_LINES));
-            if let Some(note) = source_note {
-                preview_note = Some(format!("{note} · output preview abbreviated"));
-            } else if omitted > 0 {
-                preview_note = Some(format!(
-                    "… {omitted} earlier lines · output preview abbreviated"
-                ));
-            }
-            let mut tail = lines
-                .into_iter()
-                .rev()
-                .take(MAX_PREVIEW_LINES - 1)
-                .collect::<Vec<_>>();
-            tail.reverse();
-            tail
-        } else {
-            metadata
-                .preview
-                .into_iter()
-                .take(MAX_PREVIEW_LINES)
-                .collect()
-        };
+        if metadata.preview.is_empty() {
+            metadata.preview = detail.lines().map(str::to_owned).collect();
+        }
+        metadata
+            .preview
+            .drain(..metadata.preview.len().saturating_sub(MAX_PREVIEW_LINES));
+        let omitted = metadata.total_lines.saturating_sub(metadata.preview.len());
+        let preview_note =
+            (omitted > 0).then(|| format!("+{omitted} more lines (enter to expand)"));
         Self {
             call_id: call_id.into(),
             tool_name: tool_name.into(),
@@ -183,7 +148,7 @@ impl CardsState {
     }
 }
 
-/// Draw bordered tool cards. Collapsed cards show their metadata and at most four preview lines.
+/// Draw bordered tool cards. Collapsed cards show their metadata and at most three preview lines.
 pub fn render_tool_cards(frame: &mut Frame<'_>, area: Rect, state: &CardsState) {
     let mut y = area.y;
     for index in 0..state.cards.len() {
@@ -215,59 +180,45 @@ pub fn render_tool_card(
     if area.is_empty() {
         return false;
     }
-    let marker = if state.is_expanded(index) {
-        "▼"
-    } else {
-        "▶"
+    let (marker, color) = match card.result.as_str() {
+        "failed" => ("×", theme::FAILED),
+        "running" => ("●", theme::WARNING),
+        "success" | "completed" => ("✓", theme::PASS),
+        _ => ("·", theme::MUTED),
     };
-    let style = if index == state.selected {
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
+    let name = match card.metadata.exit_status {
+        Some(code) if code != 0 => format!("{} · exit {code}", card.tool_name),
+        _ => card.tool_name.clone(),
     };
-    let exit = card
-        .metadata
-        .exit_status
-        .map_or_else(|| "running".to_owned(), |code| format!("exit {code}"));
-    let duration = format_duration(card.metadata.duration_ms);
-    let block = Block::default().borders(Borders::ALL);
+    let selected = index == state.selected;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .style(Style::default().bg(if selected {
+            theme::SELECTED
+        } else {
+            theme::CARD
+        }))
+        .border_style(Style::default().fg(theme::HAIRLINE));
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let header_area = Rect::new(inner.x, inner.y, inner.width, inner.height.min(1));
-    let full_metadata = format!(
-        " · {} · {exit} · {} lines · {duration}",
-        card.result, card.metadata.total_lines
+    if selected {
+        for y in inner.top()..inner.bottom() {
+            frame.buffer_mut()[(area.x, y)]
+                .set_symbol("▎")
+                .set_fg(theme::ACCENT);
+        }
+    }
+    let heading = header(
+        &name,
+        marker,
+        color,
+        Some(card.metadata.duration_ms),
+        inner.width.into(),
     );
-    let metadata = if usize::from(inner.width)
-        < UnicodeWidthStr::width(full_metadata.as_str()).saturating_add(6)
-    {
-        let result = match card.result.as_str() {
-            "completed" | "success" => "ok",
-            "failed" => "fail",
-            other => other,
-        };
-        let short_exit = card
-            .metadata
-            .exit_status
-            .map_or_else(|| "…".to_owned(), |code| code.to_string());
-        format!(
-            " · {result} {short_exit} {duration} {}L",
-            card.metadata.total_lines
-        )
-    } else {
-        full_metadata
-    };
-    let name_width = usize::from(inner.width)
-        .saturating_sub(UnicodeWidthStr::width(metadata.as_str()))
-        .saturating_sub(2);
-    let name = truncate_label(&card.tool_name, name_width);
-    let header = Line::from(vec![
-        Span::styled(format!("{marker} {name}"), style),
-        Span::raw(metadata),
-    ]);
-    frame.render_widget(Paragraph::new(header), header_area);
+    frame.render_widget(
+        Paragraph::new(heading),
+        Rect::new(inner.x, inner.y, inner.width, inner.height.min(1)),
+    );
     if inner.height > 1 {
         let body = Rect::new(
             inner.x,
@@ -285,21 +236,13 @@ pub fn render_tool_card(
                 .metadata
                 .preview
                 .iter()
-                .map(|line| {
-                    Line::from(Span::styled(
-                        line.as_str(),
-                        Style::default().fg(Color::DarkGray),
-                    ))
-                })
+                .map(|line| snippet(line, inner.width.into()))
                 .collect::<Vec<_>>();
             if let Some(note) = &card.preview_note {
-                preview.insert(
-                    0,
-                    Line::from(Span::styled(
-                        note.as_str(),
-                        Style::default().fg(Color::DarkGray),
-                    )),
-                );
+                preview.push(Line::from(Span::styled(
+                    note.as_str(),
+                    Style::default().fg(theme::SNIPPET),
+                )));
             }
             frame.render_widget(Paragraph::new(preview).wrap(Wrap { trim: false }), body);
         }
@@ -328,12 +271,122 @@ fn truncate_label(label: &str, width: usize) -> String {
     result
 }
 
-fn format_duration(duration_ms: u64) -> String {
-    if duration_ms < 1_000 {
-        format!("{duration_ms}ms")
-    } else {
-        format!("{:.2}s", duration_ms as f64 / 1_000.0)
+pub fn delegate_state(status: &str) -> (&'static str, Color, &'static str) {
+    match status {
+        "completed" | "succeeded" => ("✓", theme::PASS, "Completed"),
+        "cancelled" => ("⊘", theme::MUTED, "Cancelled with parent turn"),
+        "deadline" => ("⊘", theme::WARNING, "Deadline exceeded"),
+        "interrupted" => ("⊘", theme::WARNING, "Interrupted"),
+        "not_started" => ("○", theme::MUTED, "Not started · batch invalid"),
+        "denied" => ("○", theme::MUTED, "Denied"),
+        "needs_input" => ("?", theme::WARNING, "Awaiting input"),
+        "invalid" => ("×", theme::FAILED, "Invalid inputs"),
+        "running" => ("●", theme::WARNING, "Running"),
+        _ => ("×", theme::FAILED, "Failed"),
     }
+}
+
+pub fn header(
+    title: &str,
+    mark: &str,
+    color: Color,
+    elapsed: Option<u64>,
+    width: usize,
+) -> Line<'static> {
+    let time = elapsed.map_or_else(
+        || "—".into(),
+        |ms| {
+            if ms >= 60_000 {
+                format!("{}m {:02}s", ms / 60_000, ms / 1000 % 60)
+            } else {
+                format!("{}.{:02}s", ms / 1000, ms % 1000 / 10)
+            }
+        },
+    );
+    let room = width.saturating_sub(4);
+    let timed = room >= time.len() + 8;
+    let name = truncate_label(title, if timed { room - time.len() - 2 } else { room });
+    let gap = room.saturating_sub(name.width() + time.len());
+    let mut spans = vec![
+        Span::styled(format!("  {mark} "), Style::default().fg(color)),
+        Span::styled(name, Style::default().fg(theme::PROSE)),
+    ];
+    if timed {
+        spans.push(Span::styled(
+            format!("{}{time}", " ".repeat(gap)),
+            Style::default().fg(theme::MUTED),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn snippet(row: &str, width: usize) -> Line<'static> {
+    let text = truncate_label(&crate::diff_view::safe_text(row), width.saturating_sub(2));
+    let mut spans = vec![Span::raw("  ")];
+    let mut rest = text.as_str();
+    if let Some((path, tail)) = rest.split_once(':')
+        && !path.is_empty()
+        && !path.starts_with('/')
+        && !path.split('/').any(|s| s == "..")
+        && !path.contains(char::is_whitespace)
+    {
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            let meta = Style::default().fg(theme::MUTED);
+            spans.push(Span::styled(format!("{path}:"), meta));
+            spans.push(Span::styled(
+                tail[..digits].to_string(),
+                meta.add_modifier(Modifier::BOLD),
+            ));
+            rest = &tail[digits..];
+            if let Some(col) = rest.strip_prefix(':') {
+                let count = col.bytes().take_while(u8::is_ascii_digit).count();
+                if count > 0 {
+                    spans.push(Span::styled(rest[..=count].to_string(), meta));
+                    rest = &col[count..];
+                }
+            }
+        }
+    }
+    spans.push(Span::styled(
+        rest.to_owned(),
+        Style::default().fg(theme::SNIPPET),
+    ));
+    Line::from(spans)
+}
+
+pub fn preview(
+    output: &crate::live_state::ToolOutput,
+    available: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
+    if output.preview.is_empty() {
+        return vec![];
+    }
+    let mut rows: Vec<_> = output
+        .preview
+        .rsplit('\n')
+        .take(MAX_PREVIEW_LINES)
+        .map(|row| snippet(row, width))
+        .collect();
+    rows.reverse();
+    let hidden = output.lines.saturating_sub(rows.len() as u64);
+    let note = if output.detail_capped {
+        "Output capped".into()
+    } else if !available && hidden > 0 {
+        "More output unavailable".into()
+    } else if hidden > 0 {
+        format!("+{hidden} more lines (enter to expand)")
+    } else if output.lines == 0 {
+        "More output".into()
+    } else {
+        return rows;
+    };
+    rows.push(Line::from(Span::styled(
+        truncate_label(&format!("  {note}"), width),
+        Style::default().fg(theme::MUTED),
+    )));
+    rows
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -380,11 +433,11 @@ pub fn render_status_groups(frame: &mut Frame<'_>, area: Rect, groups: &[StatusG
         )];
         for (index, pill) in group.pills.iter().enumerate() {
             if index > 0 {
-                spans.push(Span::raw("  "));
+                spans.push(Span::styled(" · ", Style::default().fg(theme::MUTED)));
             }
             let status_color = status_color(&pill.status);
             spans.push(Span::styled(
-                format!("[{}]", pill.label),
+                pill.label.clone(),
                 Style::default().fg(status_color),
             ));
             spans.push(Span::styled(
@@ -401,13 +454,13 @@ pub fn render_status_groups(frame: &mut Frame<'_>, area: Rect, groups: &[StatusG
 
 fn status_color(status: &str) -> Color {
     match status.to_ascii_lowercase().as_str() {
-        "done" | "complete" | "completed" | "success" | "passed" | "trusted" | "off" => {
-            Color::Green
+        "done" | "complete" | "completed" | "success" | "passed" => theme::PASS,
+        "active" | "running" | "in progress" | "in_progress" | "review" | "off" | "untrusted" => {
+            theme::WARNING
         }
-        "active" | "running" | "in progress" | "in_progress" | "review" => Color::Yellow,
-        "blocked" | "failed" | "error" | "denied" | "untrusted" => Color::Red,
-        "pending" | "queued" | "skipped" => Color::DarkGray,
-        _ => Color::Gray,
+        "blocked" | "failed" | "error" | "denied" => theme::FAILED,
+        "pending" | "queued" | "skipped" => theme::SNIPPET,
+        _ => theme::MUTED,
     }
 }
 
@@ -416,6 +469,29 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+
+    #[test]
+    fn narrow_card_reserves_elapsed_cells_and_clips_at_grapheme_boundaries() {
+        let line = header(&"検査".repeat(30), "✓", theme::PASS, Some(5320), 40);
+        assert_eq!(line.width(), 40);
+        assert!(line.to_string().contains('…'));
+        assert!(line.to_string().ends_with("  5.32s"));
+        assert_eq!(line.spans.last().unwrap().style.fg, Some(theme::MUTED));
+        assert!(
+            header("Tests", "✓", theme::PASS, Some(125000), 40)
+                .to_string()
+                .ends_with("2m 05s")
+        );
+        assert!(
+            header("Tests", "✓", theme::PASS, None, 40)
+                .to_string()
+                .ends_with('—')
+        );
+        let row = snippet("src/one.rs:21:4 snippet", 40);
+        assert_eq!(row.spans[2].content, "21");
+        assert!(row.spans[2].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(row.spans.last().unwrap().style.fg, Some(theme::SNIPPET));
+    }
 
     fn calls() -> Vec<ToolCallCard> {
         vec![
@@ -467,15 +543,14 @@ mod tests {
             for expected in [
                 "┌",
                 "read",
-                "completed",
-                "exit 0",
-                "42ms",
-                "7 lines",
+                "✓ read",
+                "0.04s",
+                "+4 more lines",
                 "line one",
                 "line three",
                 "exit 2",
                 "1.25s",
-                "5 lines",
+                "+2 more lines",
             ] {
                 assert!(text.contains(expected), "missing {expected:?} in {text:?}");
             }
@@ -488,9 +563,9 @@ mod tests {
                 .buffer()
                 .content
                 .iter()
-                .find(|cell| cell.symbol() == "l" && cell.fg == Color::DarkGray)
+                .find(|cell| cell.symbol() == "l" && cell.fg == theme::SNIPPET)
                 .unwrap();
-            assert_eq!(preview_cell.fg, Color::DarkGray);
+            assert_eq!(preview_cell.fg, theme::SNIPPET);
         }
 
         let backend = TestBackend::new(8, 4);
@@ -514,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn long_tool_labels_leave_exit_duration_and_line_count_visible_at_86_columns() {
+    fn long_tool_labels_reserve_duration_and_keep_omission_counts_at_86_columns() {
         let state = CardsState::new(vec![ToolCallCard::new(
             "call-long",
             "Run seq 1 120; printf 'esc:'\\033]52;c;SGk=\\007 end\\n'",
@@ -533,12 +608,15 @@ mod tests {
             .draw(|frame| render_tool_cards(frame, frame.area(), &state))
             .unwrap();
         let text = buffer_text(terminal.backend());
-        assert!(text.contains("exit 0 · 121 lines · 50ms"), "{text:?}");
+        assert!(
+            text.contains("0.05s") && text.contains("+118 more lines"),
+            "{text:?}"
+        );
         assert!(text.contains("Run seq"), "{text:?}");
     }
 
     #[test]
-    fn long_output_cards_show_omission_count_and_tail_within_four_preview_rows() {
+    fn long_output_cards_show_omission_count_and_three_tail_rows() {
         let preview = (113..=120)
             .map(|line| line.to_string())
             .chain(std::iter::once("esc:end".to_owned()))
@@ -561,7 +639,10 @@ mod tests {
             .draw(|frame| render_tool_cards(frame, frame.area(), &state))
             .unwrap();
         let text = buffer_text(terminal.backend());
-        assert!(text.contains("… 115 earlier lines"), "{text:?}");
+        assert!(
+            text.contains("+118 more lines (enter to expand)"),
+            "{text:?}"
+        );
         assert!(
             text.contains("119") && text.contains("120") && text.contains("esc:end"),
             "{text:?}"
@@ -666,7 +747,7 @@ mod tests {
     #[test]
     fn one_card_renderer_respects_transcript_rect_and_reports_height() {
         let state = CardsState::new(calls());
-        assert_eq!(state.card_height(0), Some(6));
+        assert_eq!(state.card_height(0), Some(7));
         assert_eq!(state.card_height(99), None);
         let backend = TestBackend::new(40, 10);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -717,21 +798,21 @@ mod tests {
         let done_cell = buffer
             .content
             .iter()
-            .find(|cell| cell.symbol() == "[")
+            .find(|cell| cell.symbol() == "E")
             .unwrap();
-        assert_eq!(done_cell.fg, Color::Green);
+        assert_eq!(done_cell.fg, theme::PASS);
         let active_cell = buffer
             .content
             .iter()
-            .find(|cell| cell.symbol() == "[" && cell.fg == Color::Yellow)
+            .find(|cell| cell.symbol() == "B" && cell.fg == theme::WARNING)
             .unwrap();
-        assert_eq!(active_cell.fg, Color::Yellow);
+        assert_eq!(active_cell.fg, theme::WARNING);
         let blocked_cell = buffer
             .content
             .iter()
-            .find(|cell| cell.symbol() == "R" && cell.fg == Color::Red)
+            .find(|cell| cell.symbol() == "R" && cell.fg == theme::FAILED)
             .unwrap();
-        assert_eq!(blocked_cell.fg, Color::Red);
+        assert_eq!(blocked_cell.fg, theme::FAILED);
     }
 
     #[test]
@@ -753,12 +834,12 @@ mod tests {
         let row = &terminal.backend().buffer().content[..120];
         let row_text = row.iter().map(|cell| cell.symbol()).collect::<String>();
         for (status, expected_color) in [
-            ("review", Color::Yellow),
-            ("trusted", Color::Green),
-            ("off", Color::Green),
-            ("untrusted", Color::Red),
+            ("review", theme::WARNING),
+            ("trusted", theme::MUTED),
+            ("off", theme::WARNING),
+            ("untrusted", theme::WARNING),
         ] {
-            let index = row_text.find(status).unwrap();
+            let index = row_text[..row_text.find(status).unwrap()].chars().count();
             assert_eq!(row[index].fg, expected_color, "wrong color for {status}");
         }
     }

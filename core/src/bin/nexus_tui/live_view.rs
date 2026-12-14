@@ -6,10 +6,10 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, BorderType, Borders, Clear, Gauge, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
 };
 
-use crate::cards::{self, CardsState, StatusGroup, StatusPill, ToolCallCard, ToolCallMetadata};
+use crate::cards;
 use crate::composer::{ComposerLayout, PREFIX_WIDTH};
 use crate::diff_view::approval_safe_text;
 use crate::diff_view::{self, CardContext, Fit, Geometry, Palette};
@@ -30,11 +30,8 @@ use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-// Keep the live view readable on both light and dark terminal themes. Meaningful colors are terminal palette roles;
-// neutral text and surfaces inherit the user's configured foreground and background.
-const ACCENT: Color = Color::Cyan;
-const MUTED: Color = Color::Reset;
-const SURFACE: Color = Color::Reset;
+// Low-depth terminals retain their configured foreground and background.
+use crate::theme::{ACCENT, CARD as SURFACE, MUTED};
 
 pub const MIN_WIDTH: u16 = 40;
 pub const MIN_HEIGHT: u16 = 10;
@@ -49,7 +46,6 @@ pub const FRAME: Duration = Duration::from_millis(100);
 /// Presentation-only state for the live screen. Protocol outcomes remain owned by `LiveState`.
 #[derive(Default)]
 pub struct LivePresentation {
-    cards: CardsState,
     inspector: InspectorState,
     inspector_focus: bool,
     usage: Option<String>,
@@ -78,6 +74,7 @@ impl LivePresentation {
     }
 
     pub fn begin_turn(&mut self) {
+        self.receipt_id = None;
         self.usage = None;
         self.verdict = None;
     }
@@ -99,11 +96,18 @@ impl LivePresentation {
         {
             if self.inspector.is_visible(width) && !self.inspector_focus {
                 self.inspector_focus = true;
-                return (true, None);
+                return (true, state.refresh_gate());
             }
             self.inspector.handle_key(key, width, file_count);
             self.inspector_focus = self.inspector.is_visible(width);
-            return (true, None);
+            return (
+                true,
+                if self.inspector_focus {
+                    state.refresh_gate()
+                } else {
+                    None
+                },
+            );
         }
         if self.inspector_focus {
             if key.code == KeyCode::Tab || key.code == KeyCode::BackTab || key.code == KeyCode::Esc
@@ -135,26 +139,21 @@ impl LivePresentation {
             state.focus = Focus::Composer;
             return (true, None);
         }
-        if state.focus == Focus::Transcript {
-            if key.code == KeyCode::Tab && !self.cards.cards().is_empty() {
-                self.cards.on_key(key);
-                let selected = self.cards.cards().get(self.cards.selected()).and_then(|card| {
-                    state.transcript.iter().position(
-                        |entry| matches!(entry, Entry::Tool { call_id, .. } if call_id == &card.call_id),
-                    )
-                });
-                state.selected = selected;
-                return (true, None);
-            }
-            let selected_card = state.selected.is_some_and(|selected| {
-                matches!(
-                    state.transcript.get(selected),
-                    Some(Entry::Tool { call_id, .. })
-                        if self.cards.cards().iter().any(|card| card.call_id == *call_id)
-                )
-            });
-            if key.code == KeyCode::Enter && selected_card {
-                self.cards.on_key(key);
+        if state.focus == Focus::Transcript && key.code == KeyCode::Tab {
+            // Use the transcript index, since providers can reuse a call ID across turns.
+            let start = state.selected.map_or(0, |index| index + 1);
+            let mut entries = state
+                .transcript
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e, Entry::Tool { .. }));
+            if let Some((index, _)) = entries
+                .clone()
+                .find(|(i, _)| *i >= start)
+                .or_else(|| entries.next())
+            {
+                state.selected = Some(index);
+                state.follow = true;
                 return (true, None);
             }
         }
@@ -163,10 +162,6 @@ impl LivePresentation {
 
     pub fn inspector_visible(&self, width: u16) -> bool {
         self.inspector.is_visible(width)
-    }
-
-    fn sync(&mut self, state: &LiveState) {
-        self.cards.sync_cards(tool_cards(state));
     }
 }
 
@@ -184,84 +179,60 @@ fn format_usage(usage: &serde_json::Value) -> Option<String> {
     Some(summary)
 }
 
-fn tool_cards(state: &LiveState) -> Vec<ToolCallCard> {
+fn has_tools(state: &LiveState) -> bool {
     state
         .transcript
         .iter()
-        .filter_map(|entry| {
-            let Entry::Tool {
-                call_id,
-                tool,
-                subject,
-                status,
-                summary,
-                run,
-                diff,
-                ..
-            } = entry
-            else {
-                return None;
-            };
-            // Structured edits already render as complete diff cards, and failures use the legacy row's visible
-            // failure marker. Keep both out of the generic collapsible card so their outcome remains inspectable.
-            if diff.is_some() || matches!(*status, ToolStatus::Failed) {
-                return None;
+        .any(|entry| matches!(entry, Entry::Tool { .. }))
+}
+
+fn call_title(tool: &str, subject: &str) -> String {
+    let safe = diff_view::safe_text(subject);
+    if tool == "spawn_subagent" {
+        return format!(
+            "Delegate · {}",
+            if safe.is_empty() {
+                "profile unavailable".into()
+            } else {
+                one_line(&safe)
             }
-            let result = match status {
-                ToolStatus::Running => "running",
-                ToolStatus::Succeeded => "success",
-                ToolStatus::Failed => "failed",
-                ToolStatus::Interrupted => "interrupted",
-            };
-            let output = run.output.as_ref();
-            let preview: Vec<String> = output
-                .map(|out| out.preview.lines().map(str::to_owned).collect())
-                .unwrap_or_else(|| summary.lines().map(str::to_owned).collect());
-            let detail = output.map_or_else(|| summary.clone(), |out| out.preview.clone());
-            let duration_ms = run.duration_ms.unwrap_or_else(|| {
-                run.started.map_or(0, |started| {
-                    u64::try_from(state.now.saturating_duration_since(started).as_millis())
-                        .unwrap_or(u64::MAX)
-                })
-            });
-            Some(ToolCallCard::new(
-                call_id.clone(),
-                format!(
-                    "{}{}",
-                    tool_verb(tool),
-                    if subject.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" {subject}")
-                    }
-                ),
-                result,
-                ToolCallMetadata {
-                    exit_status: output
-                        .and_then(|out| out.exit_code)
-                        .and_then(|code| i32::try_from(code).ok())
-                        .or_else(|| matches!(status, ToolStatus::Succeeded).then_some(0)),
-                    duration_ms,
-                    total_lines: output.map_or(preview.len(), |out| {
-                        usize::try_from(out.lines).unwrap_or(usize::MAX)
-                    }),
-                    preview,
-                },
-                detail,
-            ))
-        })
-        .collect()
+        );
+    }
+    if tool == "run_command" {
+        return one_line(&safe);
+    }
+    if subject.is_empty() {
+        return tool_verb(tool);
+    }
+    format!("{} {}", tool_verb(tool), one_line(&safe))
 }
 
 fn inspector_files(state: &LiveState) -> Vec<ModifiedFile<'_>> {
-    let mut files = Vec::new();
+    if let Some(snapshot) = &state.session_files {
+        return snapshot
+            .files
+            .iter()
+            .map(|file| ModifiedFile {
+                path: &file.path,
+                added: file.added.unwrap_or_default(),
+                removed: file.removed.unwrap_or_default(),
+                unknown: file.added.is_none() || file.removed.is_none(),
+            })
+            .collect();
+    }
+    let mut files: Vec<ModifiedFile<'_>> = Vec::new();
     for entry in &state.transcript {
         if let Some(card) = entry.card() {
-            if !files
-                .iter()
-                .any(|file: &ModifiedFile<'_>| file.path == card.path)
-            {
+            if let Some(file) = files.iter_mut().find(|file| file.path == card.path) {
+                file.added = file
+                    .added
+                    .saturating_add(usize::try_from(card.added).unwrap_or(usize::MAX));
+                file.removed = file
+                    .removed
+                    .saturating_add(usize::try_from(card.removed).unwrap_or(usize::MAX));
+            } else {
                 files.push(ModifiedFile {
+                    unknown: false,
                     path: &card.path,
                     added: usize::try_from(card.added).unwrap_or(usize::MAX),
                     removed: usize::try_from(card.removed).unwrap_or(usize::MAX),
@@ -312,6 +283,23 @@ fn phase_text(state: &LiveState) -> String {
         // Reply text is arriving: the model is writing, not thinking (D-14).
         "inference" if activity.text_streaming => "writing".to_string(),
         "inference" => "thinking".to_string(),
+        "tool" if activity.tool.as_deref() == Some("spawn_subagent") => {
+            call_title("spawn_subagent", subject.as_deref().unwrap_or_default())
+        }
+        "tool" if activity.tool.as_deref() == Some("run_command") => state
+            .transcript
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::Tool {
+                    tool,
+                    subject,
+                    status: ToolStatus::Running,
+                    ..
+                } if tool == "run_command" => Some(call_title(tool, subject)),
+                _ => None,
+            })
+            .unwrap_or_else(|| "Run shell command".into()),
         "tool" => format!(
             "{}{}",
             tool.unwrap_or_else(|| "running a tool".into()),
@@ -437,7 +425,6 @@ pub fn render_live_with_presentation(
     state: &LiveState,
     presentation: &mut LivePresentation,
 ) -> LiveLayout {
-    presentation.sync(state);
     render_live_inner(frame, state, Some(presentation))
 }
 
@@ -456,9 +443,15 @@ fn render_live_inner(
             .wrap(Wrap { trim: true }),
             area,
         );
+        theme::downsample(frame.buffer_mut(), state.depth);
         return LiveLayout::default();
     }
-    let composer = state.composer.layout(area.width);
+    let expanded_chrome = presentation.is_some() && state.overlay.is_none();
+    let composer = state.composer.layout(if expanded_chrome {
+        area.width - 4
+    } else {
+        area.width
+    });
     let composer_rows = if matches!(state.link, Link::Crashed { .. }) {
         1
     } else {
@@ -468,7 +461,7 @@ fn render_live_inner(
     };
     // Keep established modal and non-integrated render paths at their original height. The live
     // screen uses the expanded chrome while no modal owns the transcript.
-    let expanded_chrome = presentation.is_some() && state.overlay.is_none();
+    let framed = expanded_chrome && area.height >= composer_rows + 8;
     let composer_index = if expanded_chrome { 3 } else { 2 };
     let mut constraints = if expanded_chrome {
         vec![
@@ -479,9 +472,14 @@ fn render_live_inner(
     } else {
         vec![Constraint::Length(1), Constraint::Min(1)]
     };
-    constraints.push(Constraint::Length(
-        composer_rows + u16::from(!expanded_chrome),
-    ));
+    constraints.push(Constraint::Length(if expanded_chrome {
+        composer_rows.min(area.height - 5) + 2 * u16::from(framed)
+    } else {
+        composer_rows + 1
+    }));
+    if expanded_chrome {
+        constraints.push(Constraint::Length(1));
+    }
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
@@ -503,7 +501,12 @@ fn render_live_inner(
     } else {
         Layout::horizontal([Constraint::Percentage(100), Constraint::Length(0)]).split(rows[1])
     };
-    let transcript_area = content[0];
+    // Keep the transcript usable behind a manually opened drawer on narrow terminals.
+    let transcript_area = if inspector_visible && content[0].width < MIN_WIDTH {
+        rows[1]
+    } else {
+        content[0]
+    };
     let mut layout = LiveLayout {
         transcript_rows: usize::from(transcript_area.height),
         ..LiveLayout::default()
@@ -516,59 +519,46 @@ fn render_live_inner(
         } => render_crash(frame, transcript_area, *code, reason, stderr),
         _ if state.transcript.is_empty() => render_empty(frame, transcript_area),
         _ => {
-            let drawn = render_transcript(
-                frame,
-                transcript_area,
-                state,
-                presentation.as_deref().map(|p| &p.cards),
-            );
+            let drawn = render_transcript(frame, transcript_area, state);
             layout.scroll_limit = drawn.limit;
             layout.followed = state.follow.then_some(drawn.back);
             layout.top = drawn.top;
             layout.anchored = drawn.anchored;
-            layout.transcript_area = transcript_area;
+            layout.transcript_area = content[0];
             layout.row_entries = drawn.row_entries;
         }
     }
     if inspector_visible {
         if let Some(presentation) = presentation.as_deref() {
             let files = inspector_files(state);
-            let plan = [PlanItem {
-                text: "No plan reported",
-                complete: false,
-            }];
+            let plan: Vec<_> = state
+                .plan
+                .iter()
+                .map(|item| PlanItem {
+                    text: &item.name,
+                    status: &item.status,
+                })
+                .collect();
             let data = InspectorData {
                 plan: &plan,
                 files: &files,
-                verdict: presentation.verdict.as_deref().unwrap_or("IN PROGRESS"),
+                gate: &state.gate,
+                totals: state.session_files.as_ref(),
+                waiver: state.waiver.as_ref(),
+                busy: state.session.busy,
+                verdict: presentation.verdict.as_deref().unwrap_or_default(),
                 receipt_id: presentation.receipt_id.as_deref(),
             };
-            inspector::render(frame, content[1], &data, &presentation.inspector);
-
-            // Keep structured diff headings intact in terminal captures and screen readers. A full-width
-            // heading is a single semantic row; the drawer yields that row and resumes below it.
-            for (row, entry_index) in layout.row_entries.iter().copied().enumerate() {
-                if matches!(
-                    state.transcript.get(entry_index),
-                    Some(Entry::Diff { .. } | Entry::Tool { diff: Some(_), .. })
-                ) {
-                    let y = transcript_area.y.saturating_add(row as u16);
-                    if y < transcript_area.bottom() {
-                        frame.render_widget(
-                            Clear,
-                            Rect {
-                                x: content[1].x,
-                                y,
-                                width: content[1].width,
-                                height: 1,
-                            },
-                        );
-                    }
-                }
+            if transcript_area.intersects(content[1]) {
+                frame.render_widget(Clear, content[1]);
             }
+            inspector::render(frame, content[1], &data, &presentation.inspector);
         }
     }
     if expanded_chrome {
+        if let Some(p) = presentation.as_deref() {
+            render_keys(frame, rows[4], state, p);
+        }
         render_turn_strip(
             frame,
             rows[2],
@@ -576,28 +566,24 @@ fn render_live_inner(
             presentation.as_deref().and_then(|p| p.usage.as_deref()),
         );
     }
-    let max_hint = usize::from(area.width.saturating_sub(4));
-    let raw_hint = if expanded_chrome {
-        composer_hint(state, max_hint)
-    } else {
-        composer_hint_legacy(state, max_hint)
-    };
-    let hint_text = if raw_hint.chars().count() > max_hint && max_hint > 3 {
-        let mut s: String = raw_hint.chars().take(max_hint - 1).collect();
-        s.push('…');
-        Cow::Owned(s)
-    } else {
-        raw_hint
-    };
     let mut block = if expanded_chrome {
         Block::default()
+            .borders(if framed {
+                Borders::ALL
+            } else {
+                Borders::LEFT | Borders::RIGHT
+            })
+            .padding(ratatui::widgets::Padding::horizontal(1))
+            .border_style(Style::default().fg(theme::HAIRLINE))
     } else {
+        let max_hint = usize::from(area.width.saturating_sub(4));
+        let hint_text = composer_hint(state, max_hint);
         Block::default()
             .borders(Borders::TOP)
-            .border_style(Style::default().fg(MUTED))
+            .border_style(Style::default().fg(theme::HAIRLINE))
             .title(Span::styled(hint_text, Style::default().fg(MUTED)))
     };
-    if composer.rows.len() > usize::from(MAX_COMPOSER_ROWS) {
+    if (!expanded_chrome || framed) && composer.rows.len() > usize::from(MAX_COMPOSER_ROWS) {
         // A draft taller than the composer: where the cursor is, so hidden lines are not a surprise.
         block = block.title(
             Line::from(Span::styled(
@@ -612,8 +598,14 @@ fn render_live_inner(
         );
     }
     let inner = block.inner(rows[composer_index]);
-    frame.render_widget(block, rows[composer_index]);
-    render_composer(frame, inner, state, &composer);
+    frame.render_widget(
+        block.style(Style::default().bg(SURFACE)),
+        rows[composer_index],
+    );
+    frame
+        .buffer_mut()
+        .set_style(inner, Style::default().bg(theme::COMPOSER));
+    render_composer(frame, inner, state, &composer, expanded_chrome);
     if let Some((found, pick)) = state.completion() {
         render_completion(frame, transcript_area, &found, pick);
     }
@@ -650,7 +642,7 @@ fn render_live_inner(
         }
         Some(Overlay::Detail(detail)) => {
             (layout.overlay_rows, layout.overlay_limit) =
-                render_detail(frame, transcript_area, detail);
+                render_detail(frame, transcript_area, detail, &state.workspace);
         }
         Some(Overlay::Receipt(panel)) => {
             (layout.overlay_rows, layout.overlay_limit) =
@@ -868,7 +860,7 @@ fn render_review(
     }
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme::HAIRLINE))
         .title(Span::styled(
             title,
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -955,11 +947,11 @@ fn render_review(
                 let snap = &session.snapshot;
                 let s = &snap.summary;
                 let freshness = if session.stale {
-                    ("STALE (press r to refresh)", Color::Yellow)
+                    ("STALE (press r to refresh)", theme::WARNING)
                 } else if state.session.busy || snap.freshness == "live" {
-                    ("LIVE", Color::Cyan)
+                    ("LIVE", theme::ACCENT)
                 } else if snap.freshness == "refreshed" {
-                    ("REFRESHED", Color::Green)
+                    ("REFRESHED", theme::PASS)
                 } else {
                     ("FINAL", Color::Reset)
                 };
@@ -993,7 +985,9 @@ fn render_review(
                 if s.conflict_count > 0 {
                     line1.push(Span::styled(
                         format!("  ·  {} CONFLICT", s.conflict_count),
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(theme::FAILED)
+                            .add_modifier(Modifier::BOLD),
                     ));
                 }
                 line1.push(Span::raw("  ·  "));
@@ -1008,9 +1002,9 @@ fn render_review(
                 // Validation verdict & objective requirements linkage
                 let val = &snap.validation;
                 let val_color = match val.verdict.as_str() {
-                    "VERIFIED" | "REGRESSION_FREE" => Color::Green,
-                    "BLOCKED" => Color::Red,
-                    "UNVERIFIED" => Color::Yellow,
+                    "VERIFIED" | "REGRESSION_FREE" => theme::PASS,
+                    "BLOCKED" => theme::FAILED,
+                    "UNVERIFIED" => theme::WARNING,
                     _ => MUTED,
                 };
                 let mut line2 = vec![
@@ -1023,7 +1017,7 @@ fn render_review(
                 if val.stale_after_edit {
                     line2.push(Span::styled(
                         " (STALE after edit)",
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(theme::WARNING),
                     ));
                 }
                 if let Some(cmd) = &val.command {
@@ -1050,7 +1044,9 @@ fn render_review(
                     head.extend(wrap_line(
                         Line::from(Span::styled(
                             format!("Error: {}", diff_view::safe_text(err)),
-                            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                            Style::default()
+                                .fg(theme::FAILED)
+                                .add_modifier(Modifier::BOLD),
                         )),
                         inner_width,
                     ));
@@ -1058,9 +1054,9 @@ fn render_review(
 
                 if let Some((tone, msg)) = &session.banner {
                     let tone_color = match tone {
-                        Tone::Good => Color::Green,
-                        Tone::Caution => Color::Yellow,
-                        Tone::Bad => Color::Red,
+                        Tone::Good => theme::PASS,
+                        Tone::Caution => theme::WARNING,
+                        Tone::Bad => theme::FAILED,
                     };
                     head.extend(wrap_line(
                         Line::from(Span::styled(
@@ -1080,10 +1076,10 @@ fn render_review(
                         _ => "[M]",
                     };
                     let (own_tag, own_color) = match file.ownership.as_str() {
-                        "session" => ("[session]", Color::Cyan),
-                        "session_with_user_edits" => ("[CONFLICT: session+user]", Color::Red),
-                        "unknown" => ("[unknown]", Color::Yellow),
-                        _ => ("[external]", Color::Yellow),
+                        "session" => ("[session]", theme::ACCENT),
+                        "session_with_user_edits" => ("[CONFLICT: session+user]", theme::FAILED),
+                        "unknown" => ("[unknown]", theme::WARNING),
+                        _ => ("[external]", theme::WARNING),
                     };
                     let mut fspans = vec![
                         Span::styled(
@@ -1108,15 +1104,18 @@ fn render_review(
                         ),
                     ];
                     if file.binary {
-                        fspans.push(Span::styled("  [BIN]", Style::default().fg(Color::Yellow)));
+                        fspans.push(Span::styled("  [BIN]", Style::default().fg(theme::WARNING)));
                     }
                     if file.oversized {
-                        fspans.push(Span::styled("  [>2MB]", Style::default().fg(Color::Yellow)));
+                        fspans.push(Span::styled(
+                            "  [>2MB]",
+                            Style::default().fg(theme::WARNING),
+                        ));
                     }
                     if file.stale_review {
                         fspans.push(Span::styled(
                             "  [STALE REVIEW]",
-                            Style::default().fg(Color::Yellow),
+                            Style::default().fg(theme::WARNING),
                         ));
                     }
                     head.extend(wrap_line(Line::from(fspans), inner_width));
@@ -1130,7 +1129,7 @@ fn render_review(
         head.extend(wrap_line(
             Line::from(Span::styled(
                 diff_view::safe_text(limit),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme::WARNING),
             )),
             inner_width,
         ));
@@ -1215,7 +1214,7 @@ fn render_review(
             vec![
                 Line::from(Span::styled(
                     one_line(message),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(theme::FAILED),
                 )),
                 Line::from(Span::styled(
                     "The preview in the transcript is unchanged.",
@@ -1338,7 +1337,7 @@ fn render_review(
                 if split_fallback {
                     lines.push(Line::from(Span::styled(
                         "  Split view requires >=76 cols; showing unified (narrow terminal)",
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(theme::WARNING),
                     )));
                 }
                 for row in content.rows.iter().skip(top) {
@@ -1438,11 +1437,13 @@ fn render_review(
             let display_path = format!("{dir}{base}");
             let row_style = if is_sel && focused {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(ACCENT)
+                    .fg(theme::PROSE)
+                    .bg(theme::SELECTED)
                     .add_modifier(Modifier::BOLD)
             } else if is_sel {
-                Style::default().add_modifier(Modifier::REVERSED)
+                Style::default()
+                    .bg(theme::SELECTED)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -1453,7 +1454,9 @@ fn render_review(
                 Span::styled(
                     flag.to_string(),
                     if file.conflict && !is_sel {
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(theme::FAILED)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         row_style
                     },
@@ -1490,7 +1493,7 @@ fn render_review(
                     diff_view::safe_text(&target_path)
                 ),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(theme::WARNING)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(" [y] confirm ", key),
@@ -1573,7 +1576,7 @@ fn render_paste(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme::HAIRLINE))
         .title(Span::styled(
             format!(" {title} "),
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -1731,7 +1734,7 @@ fn modal(area: Rect, max_width: u16, wanted_height: u16) -> Rect {
 fn modal_block(title: &'static str) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme::HAIRLINE))
         .title(Span::styled(
             title,
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -1804,8 +1807,8 @@ fn render_approval(
         let focused = approval.focus == verdict;
         let style = if focused {
             Style::default()
-                .fg(Color::Black)
-                .bg(ACCENT)
+                .fg(theme::PROSE)
+                .bg(theme::SELECTED)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::Reset).bg(SURFACE)
@@ -1866,7 +1869,7 @@ fn render_approval(
         ],
         width,
     );
-    let ask = Style::default().fg(Color::Yellow);
+    let ask = Style::default().fg(theme::WARNING);
     let confirm_hint = pick_hint(
         vec![
             vec![
@@ -1978,7 +1981,7 @@ fn render_approval(
                 .into_iter()
                 .find(|text| unicode_width::UnicodeWidthStr::width(*text) <= width)
                 .unwrap_or("enlarge terminal"),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme::WARNING),
             )],
             width,
             Vec::new(),
@@ -1998,7 +2001,7 @@ fn render_approval(
     if waiting > 0 {
         block = block.title(Span::styled(
             format!(" {waiting} more waiting "),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(theme::WARNING),
         ));
     }
     let inner = block.inner(rect);
@@ -2040,7 +2043,7 @@ fn render_approval(
         };
         shown.push(Line::from(Span::styled(
             marker,
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(theme::WARNING),
         )));
     }
     frame.render_widget(
@@ -2084,9 +2087,9 @@ fn pick_hint(mut variants: Vec<Vec<Span<'static>>>, width: usize) -> Vec<Span<'s
 
 fn line_style(kind: LineKind) -> Style {
     match kind {
-        LineKind::Added => Style::default().fg(Color::Green),
-        LineKind::Removed => Style::default().fg(Color::Red),
-        LineKind::Hunk => Style::default().fg(Color::Cyan),
+        LineKind::Added => Style::default().fg(theme::PASS),
+        LineKind::Removed => Style::default().fg(theme::FAILED),
+        LineKind::Hunk => Style::default().fg(theme::ACCENT),
         LineKind::Meta => Style::default().fg(MUTED),
         LineKind::Command => Style::default()
             .fg(Color::Reset)
@@ -2135,7 +2138,10 @@ fn render_completion(frame: &mut Frame, area: Rect, found: &[&SlashSpec], pick: 
         .take(shown)
         .map(|(index, spec)| {
             let style = if index == pick {
-                Style::default().fg(Color::Black).bg(ACCENT)
+                Style::default()
+                    .fg(theme::PROSE)
+                    .bg(theme::SELECTED)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::Reset).bg(SURFACE)
             };
@@ -2297,7 +2303,12 @@ fn duration(ms: u64) -> String {
 }
 
 /// Draws a tool call's full record; returns the rows available to it and the largest useful scroll.
-fn render_detail(frame: &mut Frame, area: Rect, detail: &Detail) -> (usize, usize) {
+fn render_detail(
+    frame: &mut Frame,
+    area: Rect,
+    detail: &Detail,
+    workspace: &str,
+) -> (usize, usize) {
     let muted = Style::default().fg(MUTED);
     let rect = modal(area, area.width, area.height);
     let block = modal_block(" Tool call ").title_bottom(panel_keys());
@@ -2315,15 +2326,12 @@ fn render_detail(frame: &mut Frame, area: Rect, detail: &Detail) -> (usize, usiz
         height: inner.height - head_rows,
         ..inner
     };
-    let title = Line::from(vec![
-        Span::styled(
-            tool_verb(&detail.tool),
-            Style::default()
-                .fg(Color::Reset)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(format!(" {}", detail.subject), muted),
-    ]);
+    let title = Line::from(vec![Span::styled(
+        call_title(&detail.tool, &detail.subject),
+        Style::default()
+            .fg(Color::Reset)
+            .add_modifier(Modifier::BOLD),
+    )]);
     let mut status = Vec::new();
     let lines = match &detail.record {
         Loaded::Waiting => vec![Line::from(Span::styled(
@@ -2332,19 +2340,104 @@ fn render_detail(frame: &mut Frame, area: Rect, detail: &Detail) -> (usize, usiz
         ))],
         Loaded::Failed(message) => vec![Line::from(Span::styled(
             one_line(message),
-            Style::default().fg(Color::Red),
+            Style::default().fg(theme::FAILED),
         ))],
         Loaded::Ready(record) => {
-            let (label, color) = match record.status.as_str() {
-                "succeeded" => ("succeeded", Color::Green),
-                "failed" => ("failed", Color::Red),
-                _ => ("running", ACCENT),
+            let (label, color) = if detail.tool == "spawn_subagent" {
+                let (_, tone, label) = cards::delegate_state(&record.status);
+                (label, tone)
+            } else {
+                match record.status.as_str() {
+                    "succeeded" => ("succeeded", theme::PASS),
+                    "failed" => ("failed", theme::FAILED),
+                    _ => ("running", ACCENT),
+                }
             };
             status.push(Span::styled(label, Style::default().fg(color)));
             if let Some(ms) = record.duration_ms {
                 status.push(Span::styled(format!(" · {}", duration(ms)), muted));
             }
-            record_lines(record)
+            status.push(Span::styled(
+                format!(" · Evidence {}", detail.evidence),
+                muted,
+            ));
+            let mut lines = record_lines(record);
+            if detail.tool == "spawn_subagent" {
+                let elapsed = record
+                    .duration_ms
+                    .map_or_else(|| "—".into(), |ms| format!("{} ({ms} ms)", duration(ms)));
+                let reason = match record.status.as_str() {
+                    "cancelled" | "deadline" => "Cancellation reason",
+                    "failed" | "invalid" => "Failure reason",
+                    _ => "Report",
+                };
+                lines = vec![
+                    Line::styled(
+                        format!(
+                            "Profile    {}",
+                            if detail.subject.is_empty() {
+                                "profile unavailable"
+                            } else {
+                                &detail.subject
+                            }
+                        ),
+                        Style::default().fg(theme::PROSE),
+                    ),
+                    Line::styled(format!("Status     {label}"), Style::default().fg(color)),
+                    Line::styled(format!("Duration   {elapsed}"), muted),
+                    Line::styled("Inputs", muted),
+                ];
+                lines.extend(record.args.lines().map(|row| {
+                    Line::styled(format!("  {row}"), Style::default().fg(theme::SNIPPET))
+                }));
+                lines.push(Line::styled(reason, muted));
+                if reason != "Report" {
+                    lines.push(Line::styled(label, Style::default().fg(color)));
+                }
+                lines.extend(
+                    record
+                        .output
+                        .lines()
+                        .map(|row| Line::from(format!("  {row}"))),
+                );
+            }
+            if detail.tool == "run_command"
+                && let Ok(args) = serde_json::from_str::<serde_json::Value>(&record.args)
+                && let Some(command) = args["command"].as_str()
+            {
+                let cwd = args["cwd"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(workspace);
+                let mut prefix = vec![
+                    Line::styled(
+                        format!(
+                            "Working directory  {}",
+                            if cwd.is_empty() {
+                                "unknown".into()
+                            } else {
+                                diff_view::safe_text(cwd)
+                            }
+                        ),
+                        muted,
+                    ),
+                    Line::styled(
+                        "Command",
+                        Style::default()
+                            .fg(theme::PROSE)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                prefix.extend(
+                    command
+                        .split('\n')
+                        .map(|row| Line::raw(diff_view::safe_text(row))),
+                );
+                prefix.push(Line::default());
+                prefix.append(&mut lines);
+                lines = prefix;
+            }
+            lines
         }
     };
     // A long subject (a whole command line) is clipped so the status row stays visible.
@@ -2404,7 +2497,7 @@ fn render_receipt(frame: &mut Frame, area: Rect, panel: &ReceiptPanel) -> (usize
         Loaded::Waiting => vec![Line::from(Span::styled("Loading the receipt…", muted))],
         Loaded::Failed(message) => vec![Line::from(Span::styled(
             one_line(message),
-            Style::default().fg(Color::Red),
+            Style::default().fg(theme::FAILED),
         ))],
         Loaded::Ready(sections) => receipt_lines(sections),
     };
@@ -2452,16 +2545,22 @@ fn receipt_lines(sections: &[ReceiptSection]) -> Vec<Line<'_>> {
 /// Colours outcome words in the receipt; every other value stays white.
 fn verdict_color(value: &str) -> Color {
     match value {
-        "PASSED" | "VERIFIED" | "COMPLETED" | "success" => Color::Green,
+        "PASSED" | "VERIFIED" | "COMPLETED" | "success" => theme::PASS,
         "FAILED" | "INVALIDATED" | "NOT_ESTABLISHED" | "INTERRUPTED" | "BLOCKED"
-        | "LIMIT_REACHED" | "failure" => Color::Red,
-        "UNVERIFIED" | "REGRESSION_FREE" => Color::Yellow,
+        | "LIMIT_REACHED" | "failure" => theme::FAILED,
+        "UNVERIFIED" | "REGRESSION_FREE" => theme::WARNING,
         _ => Color::Reset,
     }
 }
 
 /// Draws the composer rows that hold the cursor and places the terminal cursor while the operator is typing.
-fn render_composer(frame: &mut Frame, area: Rect, state: &LiveState, layout: &ComposerLayout) {
+fn render_composer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &LiveState,
+    layout: &ComposerLayout,
+    expanded: bool,
+) {
     let prompt = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     let height = usize::from(area.height);
     let top = (layout.cursor.0 + 1).saturating_sub(height);
@@ -2473,7 +2572,16 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &LiveState, layout: &Co
         .take(height)
         .map(|(index, row)| {
             Line::from(vec![
-                Span::styled(if index == 0 { "› " } else { "  " }, prompt),
+                Span::styled(
+                    if index != 0 {
+                        "  "
+                    } else if expanded {
+                        "> "
+                    } else {
+                        "› "
+                    },
+                    prompt,
+                ),
                 Span::raw(row.as_str()),
             ])
         })
@@ -2486,7 +2594,11 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &LiveState, layout: &Co
         && !state.closing
     {
         let room = usize::from(area.width.saturating_sub(PREFIX_WIDTH));
-        let placeholder = if state.session.busy {
+        let placeholder = if expanded && state.session.busy {
+            "Type to steer the running turn"
+        } else if expanded {
+            "Ask Nexus"
+        } else if state.session.busy {
             if room
                 < "type to steer the running turn · esc cancels it"
                     .chars()
@@ -2528,188 +2640,328 @@ fn render_composer(frame: &mut Frame, area: Rect, state: &LiveState, layout: &Co
     }
 }
 
-/// First header row: repository/workspace identity, branch, and current model.
-fn render_status(frame: &mut Frame, area: Rect, state: &LiveState) {
-    let session = &state.session;
-    let muted = Style::default().fg(MUTED);
-    let surface = Style::default().bg(SURFACE);
-    let badge = Span::styled(
-        " NEXUS ",
-        Style::default()
-            .fg(Color::Black)
-            .bg(ACCENT)
-            .add_modifier(Modifier::BOLD),
-    );
-    let mut spans = vec![badge];
-    match &state.link {
-        _ if state.connecting() => spans.push(Span::styled("  connecting to the agent…", muted)),
-        Link::Crashed { .. } => spans.push(Span::styled(
-            "  agent stopped — not running",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-        )),
-        _ => {
-            spans.push(Span::styled(
-                format!("  {}", session.workspace_name),
-                Style::default()
-                    .fg(Color::Reset)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            if let Some(branch) = &session.branch {
-                spans.push(Span::styled(format!("  ⎇ {branch}"), muted));
-                if session.dirty > 0 {
-                    spans.push(Span::styled(
-                        format!(" ●{} changed", session.dirty),
-                        Style::default().fg(Color::Yellow),
-                    ));
-                }
-            }
-            if !session.model.is_empty() {
-                spans.extend([
-                    Span::styled("  model ", muted),
-                    Span::styled(session.model.clone(), Style::default().fg(Color::Reset)),
-                ]);
-            }
-            if area.width >= 160 {
-                if let Some(id) = &session.session_id {
-                    spans.push(Span::styled(format!("  {id}"), muted));
-                }
-                if let Some(kind) = &session.endpoint_kind {
-                    spans.push(Span::styled(format!("  {kind}"), muted));
-                }
-            }
-        }
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)).style(surface), area);
-}
-
-/// Second header row: safety posture badges and the context-use meter.
-fn render_status_details(frame: &mut Frame, area: Rect, state: &LiveState) {
-    let session = &state.session;
-    let mut pills = Vec::new();
-    if let Some(posture) = &session.posture {
-        pills.push(StatusPill::new("mode", posture.mode.clone()));
-        pills.push(StatusPill::new("sandbox", posture.sandbox.clone()));
-        pills.push(StatusPill::new(
-            "workspace",
-            if posture.trusted {
-                "trusted"
-            } else {
-                "untrusted"
-            },
-        ));
-        if let Some(profile) = posture.profile_to_show() {
-            pills.push(StatusPill::new("profile", profile.to_string()));
-        }
-    } else if !session.mode.is_empty() {
-        pills.push(StatusPill::new("mode", session.mode.clone()));
-    }
-    if session.read_only == Some(true) {
-        pills.push(StatusPill::new("access", "read-only"));
-    }
-    if let Some(kind) = &session.endpoint_kind {
-        pills.push(StatusPill::new("endpoint", kind.clone()));
-    }
-    let groups = [StatusGroup::new("session", pills)];
-    let Some((used, limit)) = session
+/// Reserve the right edge before fitting the repository. Rates are rounded independently.
+fn context_meter(state: &LiveState, width: u16) -> (String, Color) {
+    let s = &state.session;
+    let Some((used, limit)) = s
         .context_tokens
-        .zip(session.context_limit)
+        .zip(s.context_limit)
         .filter(|(_, limit)| *limit > 0)
     else {
-        cards::render_status_groups(frame, area, &groups);
-        return;
+        return ("Context —".into(), MUTED);
     };
-    let percent = used.saturating_mul(100) / limit;
-    let gauge_width = if area.width >= 160 {
-        40
+    let (used, limit) = (u128::from(used), u128::from(limit));
+    let rounded = |scale: u128| (used * scale + limit / 2) / limit;
+    let percent = rounded(100);
+    let mut meter = if percent > 999 {
+        "Context >999%".into()
     } else {
-        area.width.clamp(1, 24)
+        format!("Context {percent}%")
     };
-    let columns =
-        Layout::horizontal([Constraint::Min(1), Constraint::Length(gauge_width)]).split(area);
-    cards::render_status_groups(frame, columns[0], &groups);
+    if used > limit {
+        meter.push('!');
+    }
+    if width >= 96 {
+        let filled = rounded(8).min(8) as usize;
+        meter.push_str(&format!(
+            "  {}{}",
+            "▰".repeat(filled),
+            "▱".repeat(8 - filled)
+        ));
+    }
+    (
+        meter,
+        if used * 100 >= limit * 85 {
+            theme::WARNING
+        } else {
+            MUTED
+        },
+    )
+}
+
+pub(super) fn suffix(text: &str, room: usize) -> String {
+    if room == 0 {
+        return String::new();
+    }
+    if text.width() <= room {
+        return text.to_owned();
+    }
+    let mut left = room - 1;
+    let mut start = text.len();
+    for (i, g) in text.grapheme_indices(true).rev() {
+        if g.width() > left {
+            break;
+        }
+        left -= g.width();
+        start = i;
+    }
+    format!("…{}", &text[start..])
+}
+
+fn render_status(frame: &mut Frame, area: Rect, state: &LiveState) {
+    let s = &state.session;
+    let (meter, color) = context_meter(state, area.width);
+    let right = meter.width() as u16 + 2;
+    let cols = Layout::horizontal([Constraint::Min(1), Constraint::Length(right)]).split(area);
     frame.render_widget(
-        Gauge::default()
-            .ratio((percent.min(100) as f64) / 100.0)
-            .label(if area.width >= 160 {
-                format!("context {used}/{limit} · {percent}%")
-            } else {
-                format!("ctx {percent}%")
-            })
-            .gauge_style(Style::default().fg(ACCENT).bg(SURFACE)),
-        columns[1],
+        Paragraph::new(Span::styled(meter, Style::default().fg(color))),
+        cols[1],
     );
+    let muted = Style::default().fg(MUTED);
+    let mut spans = vec![Span::styled(
+        "  NEXUS",
+        Style::default()
+            .fg(theme::PROSE)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let room = usize::from(cols[0].width.saturating_sub(8));
+    if state.connecting() {
+        spans.push(Span::styled(" · connecting…", muted));
+    } else if matches!(state.link, Link::Crashed { .. }) {
+        spans.push(Span::styled(
+            " · agent stopped",
+            Style::default().fg(theme::FAILED),
+        ));
+    } else {
+        let posture = s.posture.as_ref();
+        let mode = posture.map_or(s.mode.as_str(), |p| p.mode.as_str());
+        let mode = if mode.is_empty() { "unknown" } else { mode };
+        let mut repo = one_line(&s.workspace_name);
+        if let Some(branch) = &s.branch {
+            repo.push_str(&format!("/{}", one_line(branch)));
+        }
+        if s.dirty > 0 {
+            repo.push_str(&format!(" ●{}", s.dirty));
+        }
+        let profile = posture
+            .and_then(|p| p.profile.as_deref())
+            .map(|v| v.trim_start_matches(':'));
+        let mut identity = mode.to_string();
+        if let Some(profile) = profile
+            && profile.width() + mode.width() + 10 <= room
+        {
+            identity = format!("{profile}/{mode}");
+        }
+        let repo_room = room.saturating_sub(6 + identity.width());
+        if repo_room > 0 {
+            spans.push(Span::styled(" · ", muted));
+            spans.push(Span::styled(
+                suffix(&repo, repo_room),
+                Style::default().fg(theme::PROSE),
+            ));
+        }
+        spans.push(Span::styled(" · ", muted));
+        spans.push(Span::styled(
+            identity,
+            if mode == "auto" {
+                muted
+            } else {
+                Style::default().fg(theme::WARNING)
+            },
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), cols[0]);
+}
+
+fn render_status_details(frame: &mut Frame, area: Rect, state: &LiveState) {
+    let s = &state.session;
+    let muted = Style::default().fg(MUTED);
+    let mut fields = Vec::new();
+    let endpoint = s.endpoint_kind.as_deref().unwrap_or("endpoint unknown");
+    if let Some(p) = &s.posture {
+        let sandbox = p.sandbox.split(" (").next().unwrap_or_default();
+        let scope = match sandbox {
+            "off" | "none" => "sandbox off",
+            "" => "sandbox unknown",
+            value => value.trim_start_matches(':'),
+        };
+        let network = p.sandbox.contains("network on") || p.profile.as_deref() == Some(":network");
+        let elevated = network || matches!(scope, "sandbox off" | "network" | "unconfined");
+        fields.push((endpoint, false));
+        fields.push((if p.trusted { "trusted" } else { "untrusted" }, !p.trusted));
+        fields.push((scope, elevated || scope == "read-only"));
+        if network && scope != "network" {
+            fields.push(("network on", true));
+        }
+        if s.read_only == Some(true)
+            && scope != "read-only"
+            && p.profile.as_deref() != Some(":read-only")
+        {
+            fields.push(("read-only", true));
+        }
+        if let Some(profile) = p.profile_to_show()
+            && profile != ":network"
+        {
+            fields.push((profile.trim_start_matches(':'), profile != ":workspace"));
+        }
+    } else {
+        fields.push((endpoint, false));
+        fields.push(("posture unknown", false));
+        if s.read_only == Some(true) {
+            fields.push(("read-only", true));
+        }
+    }
+    let mut remaining = usize::from(area.width.saturating_sub(4));
+    if fields.iter().map(|(v, _)| v.width() + 3).sum::<usize>() > remaining + 3 {
+        fields.sort_by_key(|(_, warn)| !warn);
+    }
+    if area.width <= 48 {
+        for (field, _) in &mut fields {
+            if *field == "sandbox off" {
+                *field = "no sandbox";
+            }
+        }
+    }
+    let mut spans = vec![Span::raw("  ")];
+    for (value, warn) in fields {
+        let sep = if spans.len() == 1 { "" } else { " · " };
+        let width = value.width() + sep.width();
+        if width > remaining {
+            continue;
+        }
+        spans.push(Span::styled(sep, muted));
+        spans.push(Span::styled(
+            value,
+            if warn {
+                Style::default().fg(theme::WARNING)
+            } else {
+                muted
+            },
+        ));
+        remaining -= width;
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, usage: Option<&str>) {
-    let navigation = if area.width >= 120 {
-        if state.session.busy {
-            " · tab cards · enter expand · ctrl+b inspector"
-        } else {
-            " · tab cards · enter expand · shift+tab composer · ctrl+b inspector"
-        }
+    let room = usize::from(area.width.saturating_sub(4));
+    let mut text = if state.cancel_requested() {
+        let seconds = state
+            .now
+            .saturating_duration_since(state.cancel_started().unwrap_or(state.now))
+            .as_secs();
+        let tool = state.running_tool().unwrap_or("agent");
+        crate::one_line(
+            &format!("Cancelling · {seconds}s · waiting for {tool}"),
+            room,
+        )
     } else if state.session.busy {
-        " · esc · tab cards · enter expand"
-    } else {
-        " · ↵ send · tab cards · enter expand"
-    };
-    let actions = if state.session.busy && area.width < 120 {
-        Cow::Borrowed("  steer")
-    } else if state.session.busy {
-        Cow::Borrowed("  enter steers · esc cancels")
-    } else {
-        composer_hint(state, usize::from(area.width.saturating_sub(4)))
-    };
-    let hint = format!("{}{}", actions, navigation);
-    let hint_width = UnicodeWidthStr::width(hint.as_str()).min(usize::from(area.width));
-    let activity_width = usize::from(area.width).saturating_sub(hint_width);
-    let activity = if state.session.busy {
-        let line = fit_activity_line(state, activity_width);
-        let mut fitted = String::new();
-        let mut used: usize = 0;
-        for grapheme in line.graphemes(true) {
-            let width = UnicodeWidthStr::width(grapheme);
-            if used.saturating_add(width) > activity_width {
-                break;
-            }
-            fitted.push_str(grapheme);
-            used += width;
-        }
-        fitted
-    } else {
-        " idle ".to_owned()
-    };
-    let mut spans = vec![Span::styled(
-        activity,
-        if state.session.busy {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::LightCyan)
-                .add_modifier(Modifier::BOLD)
+        let line = fit_activity_line(state, room);
+        let line = line.trim().trim_end_matches(" · esc cancels");
+        if line.width() > room
+            && let Some((phase, tail)) = line.split_once(" · ")
+            && tail.width() + 8 <= room
+        {
+            format!(
+                "{} · {tail}",
+                crate::one_line(phase, room - tail.width() - 3)
+            )
         } else {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD)
-        },
-    )];
-    if let Some(usage) = usage {
-        spans.push(Span::styled(
-            format!("  {usage}  "),
-            Style::default().fg(Color::Black).bg(Color::LightCyan),
-        ));
-    }
-    if state.session.busy {
-        spans.push(Span::styled(
-            hint.as_str(),
-            Style::default().fg(Color::Black).bg(Color::LightCyan),
-        ));
+            crate::one_line(line, room)
+        }
     } else {
-        spans.push(Span::styled(hint.as_str(), Style::default().fg(MUTED)));
+        "idle".to_owned()
+    };
+    let s = &state.session;
+    let counts = s
+        .context_tokens
+        .zip(s.context_limit)
+        .filter(|(_, n)| *n > 0)
+        .map(|(n, limit)| format!("context {n}/{limit}"));
+    for field in [
+        usage,
+        Some(s.model.as_str()),
+        counts.as_deref(),
+        s.session_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !field.is_empty() && text.width() + field.width() + 3 <= room {
+            text.push_str(" · ");
+            text.push_str(field);
+        }
     }
+    let color = if state.session.busy {
+        theme::WARNING
+    } else {
+        MUTED
+    };
     frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(SURFACE)),
+        Paragraph::new(format!("  {text}")).style(Style::default().fg(color)),
         area,
     );
+}
+
+fn render_keys(frame: &mut Frame, area: Rect, state: &LiveState, presentation: &LivePresentation) {
+    if state.closing || state.link != Link::Ready || state.connecting() || state.approval_waiting()
+    {
+        let hint = composer_hint(state, usize::from(area.width));
+        frame.render_widget(
+            Paragraph::new(hint.as_ref()).style(Style::default().fg(theme::KEY)),
+            area,
+        );
+        return;
+    }
+    let mut actions = Vec::new();
+    if presentation.inspector_focus {
+        if !inspector_files(state).is_empty() {
+            actions.push(("enter", "diff"));
+        }
+        actions.extend([("esc", "back"), ("^B", "close")]);
+    } else if state.completion().is_some() {
+        actions.extend([("tab", "complete"), ("enter", "run"), ("esc", "close")]);
+    } else if state.focus == Focus::Transcript {
+        if has_tools(state) {
+            actions.push(("tab", "cards"));
+        }
+        if let Some(entry) = state.selected.and_then(|i| state.transcript.get(i)) {
+            let action = match entry {
+                Entry::Tool { diff: None, .. } => "expand",
+                _ => "review",
+            };
+            actions.push(("enter", action));
+        }
+        actions.extend([
+            ("shift+tab", "composer"),
+            ("^B", "inspector"),
+            ("[ ]", "tools"),
+            ("^D", "diff"),
+            ("v", "receipt"),
+        ]);
+    } else if state.composer.paste_at_cursor().is_some() {
+        actions.extend([
+            ("^O", "view paste"),
+            ("^X", "edit inline"),
+            ("backspace", "remove"),
+        ]);
+    } else {
+        if state.cancel_requested() {
+            actions.push(("^C", "quit"));
+        } else if state.session.busy {
+            actions.extend([("esc", "cancel"), ("enter", "steer")]);
+        } else {
+            actions.push(("enter", "send"));
+        }
+        if has_tools(state) {
+            actions.push(("tab", "cards"));
+        } else if state.selected.is_some() || !state.transcript.is_empty() {
+            actions.push(("tab", "transcript"));
+        }
+        actions.push(("^B", "inspector"));
+        actions.push((
+            if state.shift_enter {
+                "shift+enter"
+            } else {
+                "ctrl+j"
+            },
+            "newline",
+        ));
+        if state.composer.is_empty() {
+            actions.push(("?", "help"));
+        }
+    }
+    crate::render_dock(frame, area, &actions);
 }
 
 fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
@@ -2719,8 +2971,8 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
     let badge = Span::styled(
         " NEXUS ",
         Style::default()
-            .fg(Color::Black)
-            .bg(ACCENT)
+            .fg(ACCENT)
+            .bg(SURFACE)
             .add_modifier(Modifier::BOLD),
     );
     let mut spans = vec![badge];
@@ -2728,7 +2980,9 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
         _ if state.connecting() => spans.push(Span::styled("  connecting to the agent…", muted)),
         Link::Crashed { .. } => spans.push(Span::styled(
             "  agent stopped — not running",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(theme::FAILED)
+                .add_modifier(Modifier::BOLD),
         )),
         _ => {
             // (priority, spans, fuller wording used when room is left over): lower numbers are kept first.
@@ -2747,7 +3001,7 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
                 if session.dirty > 0 {
                     branch_spans.push(Span::styled(
                         format!(" ●{} changed", session.dirty),
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(theme::WARNING),
                     ));
                 }
                 segments.push((4, branch_spans, None));
@@ -2767,7 +3021,7 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
             // The mode is kept at every width: whether changes need approval is never hidden.
             if let Some(posture) = &session.posture {
                 let mode_color = if posture.mode == "review" {
-                    Color::Yellow
+                    theme::WARNING
                 } else {
                     Color::Reset
                 };
@@ -2804,7 +3058,7 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
                     1,
                     vec![Span::styled(
                         "  review mode",
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(theme::WARNING),
                     )],
                     None,
                 ));
@@ -2821,7 +3075,7 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
                     1,
                     vec![Span::styled(
                         "  read-only",
-                        Style::default().fg(Color::Yellow),
+                        Style::default().fg(theme::WARNING),
                     )],
                     None,
                 ));
@@ -2929,18 +3183,17 @@ struct TranscriptFrame {
 /// Only the entries needed to fill the window are laid out, so the cost follows the window, not the transcript.
 /// The exception is the anchored entry while scrolled back: it is laid out once per frame and wrapped from the
 /// anchored line to its end to find the distance to the bottom, so that frame costs O(that entry plus the entries below it).
-fn render_transcript(
-    frame: &mut Frame,
-    area: Rect,
-    state: &LiveState,
-    cards: Option<&CardsState>,
-) -> TranscriptFrame {
+fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState) -> TranscriptFrame {
     let transcript = &state.transcript;
     let selected = state.selected.filter(|_| state.focus == Focus::Transcript);
     let height = usize::from(area.height);
     let pal = diff_view::palette(state.depth);
     let selected_reviewable =
         selected.filter(|&i| transcript.get(i).is_some_and(Entry::reviewable));
+    let is_narrative = |entry: &Entry| {
+        matches!(entry, Entry::Assistant { .. })
+            || matches!(entry,Entry::Earlier{role,..} if role=="assistant")
+    };
     let lines_of = |index: usize| -> Vec<Line<'_>> {
         let review_hint = if selected == Some(index) {
             "enter to review"
@@ -2964,19 +3217,16 @@ fn render_transcript(
                 now: state.now,
             },
         );
-        if let (Some(cards), Entry::Tool { call_id, .. }) = (cards, &transcript[index])
-            && let Some(card_index) = cards
-                .cards()
-                .iter()
-                .position(|card| card.call_id == *call_id)
+        // Adjacent narrative and tool entries share their separator.
+        let mut lines = lines;
+        if is_narrative(&transcript[index]) {
+            lines.push(Line::default());
+        }
+        if index > 0
+            && is_narrative(&transcript[index - 1])
+            && lines.first().is_some_and(|line| line.spans.is_empty())
         {
-            let separator = usize::from(index > 0 && transcript[index - 1].card().is_some());
-            let height = usize::from(cards.card_height(card_index).unwrap_or(1));
-            let mut placeholder = vec![Line::default(); height];
-            if separator > 0 {
-                placeholder.insert(0, Line::default());
-            }
-            return placeholder;
+            lines.remove(0);
         }
         lines
     };
@@ -3092,41 +3342,27 @@ fn render_transcript(
             .scroll((offset, 0)),
         area,
     );
-    if let Some(cards) = cards {
-        for (index, entry) in transcript.iter().enumerate() {
-            let Entry::Tool { call_id, .. } = entry else {
-                continue;
-            };
-            let Some(card_index) = cards
-                .cards()
-                .iter()
-                .position(|card| card.call_id == *call_id)
-            else {
-                continue;
-            };
-            let Some(first) = row_entries.iter().position(|row_entry| *row_entry == index) else {
-                continue;
-            };
-            let visible_rows = row_entries[first..]
-                .iter()
-                .take_while(|row_entry| **row_entry == index)
-                .count();
-            let separator = usize::from(index > 0 && transcript[index - 1].card().is_some());
-            let card_row = first.saturating_add(separator);
-            let card_visible_rows = visible_rows.saturating_sub(separator);
-            if card_visible_rows == 0 || card_row >= usize::from(area.height) {
-                continue;
-            }
-            let rect = Rect::new(
-                area.x,
-                area.y
-                    .saturating_add(u16::try_from(card_row).unwrap_or(area.height)),
-                area.width,
-                u16::try_from(card_visible_rows)
-                    .unwrap_or(area.height)
-                    .min(area.height),
-            );
-            cards::render_tool_card(frame, rect, cards, card_index);
+    for (row, &index) in row_entries.iter().enumerate() {
+        let focused = selected == Some(index);
+        let tool = matches!(transcript[index], Entry::Tool { .. } | Entry::Diff { .. });
+        if !focused && !tool {
+            continue;
+        }
+        let y = area.y + row as u16;
+        let rect = Rect::new(area.x, y, area.width, 1);
+        let style = if focused {
+            Style::default()
+                .bg(theme::SELECTED)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(SURFACE)
+        };
+        frame.buffer_mut().set_style(rect, style);
+        // Reuse the existing gutter without overwriting content on wrapped rows.
+        if focused && area.width > 0 && frame.buffer_mut()[(area.x, y)].symbol() == " " {
+            frame.buffer_mut()[(area.x, y)]
+                .set_symbol("▎")
+                .set_fg(ACCENT);
         }
     }
     if back > 0 {
@@ -3169,7 +3405,10 @@ fn render_scroll_badge(frame: &mut Frame, area: Rect, rows_below: usize, unseen:
     frame.render_widget(
         Paragraph::new(Span::styled(
             text,
-            Style::default().fg(Color::Black).bg(ACCENT),
+            Style::default()
+                .fg(theme::PROSE)
+                .bg(theme::SELECTED)
+                .add_modifier(Modifier::BOLD),
         )),
         at,
     );
@@ -3210,7 +3449,7 @@ struct EntryContext<'a> {
 
 /// Prose colours for Markdown, from the theme.
 fn prose(pal: &Palette, dim: bool) -> Prose {
-    let string = pal.syntax.map_or(Color::Yellow, |s| s.string);
+    let string = pal.syntax.map_or(theme::WARNING, |s| s.string);
     if dim {
         return Prose {
             text: MUTED,
@@ -3229,29 +3468,10 @@ fn prose(pal: &Palette, dim: bool) -> Prose {
     }
 }
 
-/// Lines of output shown under a command in the transcript before its omission line.
-const OUTPUT_PREVIEW_LINES: usize = 6;
 /// Lines of a pasted prompt shown in the transcript before its omission line.
 const PASTE_PREVIEW_LINES: usize = 6;
 
-/// `1.2s`, `45s`, `2m 05s`.
-fn short_duration(ms: u64) -> String {
-    match ms {
-        0..=59_999 => format!("{:.1}s", ms as f64 / 1000.0),
-        _ => format!("{}m {:02}s", ms / 60_000, (ms / 1000) % 60),
-    }
-}
-
-/// A quiet block under an entry (command output, pasted text): a gutter bar and wrapped rows on the code
-/// background, at most `limit` source lines, then the exact count of the rest and how to see it.
-/// Which end of a long block is shown: the start (a pasted text) or the end (command output, where results and
-/// errors are; the count of hidden lines then comes first, as "earlier lines").
-#[derive(Clone, Copy, PartialEq)]
-enum Shown {
-    Head,
-    Tail,
-}
-
+/// Pasted prompts retain the start of the text and wrap at the viewport edge.
 fn quiet_block(
     text: &str,
     total: u64,
@@ -3259,7 +3479,6 @@ fn quiet_block(
     width: usize,
     pal: &Palette,
     more: &str,
-    end: Shown,
 ) -> Vec<Line<'static>> {
     let bar = Span::styled("    ▎ ", Style::default().fg(pal.bar));
     let room = width.saturating_sub(6).max(8);
@@ -3288,15 +3507,7 @@ fn quiet_block(
             ),
         )
     };
-    if end == Shown::Tail && hidden > 0 {
-        out.extend(note("earlier "));
-    }
-    let skip = if end == Shown::Tail {
-        rows.len() - shown
-    } else {
-        0
-    };
-    for row in rows.iter().skip(skip).take(limit) {
+    for row in rows.iter().take(limit) {
         for (mut spans, used) in
             diff_view::content_rows(row, None, room, Fit::Wrap, pal, pal.text, pal.code_bg)
         {
@@ -3308,7 +3519,7 @@ fn quiet_block(
             out.push(Line::from(line));
         }
     }
-    if end == Shown::Head && hidden > 0 {
+    if hidden > 0 {
         out.extend(note("more "));
     }
     out
@@ -3320,14 +3531,9 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
     let muted = Style::default().fg(MUTED);
     let prompt = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     let highlight = Style::default()
-        .add_modifier(Modifier::REVERSED)
+        .bg(theme::SELECTED)
         .add_modifier(Modifier::BOLD);
     let width = usize::from(ctx.width);
-    let detail_hint = if ctx.selected {
-        "enter for the full output"
-    } else {
-        "tab, [ ] then enter for the full output"
-    };
     let card_context = |glyph: (&'static str, Color)| CardContext {
         width,
         glyph,
@@ -3344,8 +3550,8 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
         } if *status != ToolStatus::Failed => {
             let glyph = match status {
                 ToolStatus::Running => ("•", ACCENT),
-                ToolStatus::Interrupted => ("◌", Color::Yellow),
-                _ => ("✓", Color::Green),
+                ToolStatus::Interrupted => ("◌", theme::WARNING),
+                _ => ("✓", theme::PASS),
             };
             let mut lines = diff_view::card_lines(card, ctx.pal, &card_context(glyph));
             if ctx.first {
@@ -3354,8 +3560,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             return lines;
         }
         Entry::Diff { card, .. } => {
-            let mut lines =
-                diff_view::card_lines(card, ctx.pal, &card_context(("✓", Color::Green)));
+            let mut lines = diff_view::card_lines(card, ctx.pal, &card_context(("✓", theme::PASS)));
             if ctx.first {
                 lines.remove(0);
             }
@@ -3402,7 +3607,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             }
             lines.push(Line::from(Span::styled(
                 "  not sent: it is back in the composer",
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(theme::WARNING),
             )));
         }
         Entry::Assistant { text, .. } => {
@@ -3424,7 +3629,6 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 width,
                 ctx.pal,
                 "the full text was sent",
-                Shown::Head,
             ));
         }
         Entry::Earlier { role, text } => {
@@ -3457,13 +3661,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             }
         }
         Entry::EarlierTool { tool, subject } => {
-            let mut spans = vec![Span::styled(tool_verb(tool), muted)];
-            if !subject.is_empty() {
-                spans.push(Span::styled(
-                    format!(" {}", diff_view::safe_text(subject)),
-                    muted,
-                ));
-            }
+            let spans = vec![Span::styled(call_title(tool, subject), muted)];
             lines.extend(markdown::wrap(
                 spans,
                 width,
@@ -3477,21 +3675,15 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             status,
             summary,
             run,
+            evidence,
             ..
         } => {
             let (glyph, color) = match status {
                 ToolStatus::Running => ("•", ACCENT),
-                ToolStatus::Succeeded => ("✓", Color::Green),
-                ToolStatus::Failed => ("×", Color::Red),
-                ToolStatus::Interrupted => ("◌", Color::Yellow),
+                ToolStatus::Succeeded => ("✓", theme::PASS),
+                ToolStatus::Failed => ("×", theme::FAILED),
+                ToolStatus::Interrupted => ("◌", theme::WARNING),
             };
-            let mut spans = vec![Span::styled(tool_verb(tool), white)];
-            if !subject.is_empty() {
-                spans.push(Span::styled(
-                    format!(" {}", diff_view::safe_text(subject)),
-                    muted,
-                ));
-            }
             if ctx.after_card {
                 lines.push(Line::default());
             }
@@ -3499,59 +3691,82 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 started,
                 duration_ms,
                 output,
+                outcome,
+                effects_unknown,
             } = run.as_ref();
-            match status {
-                ToolStatus::Failed if !summary.is_empty() => spans.push(Span::styled(
-                    format!(" — {}", diff_view::safe_text(summary)),
-                    Style::default().fg(Color::Red),
-                )),
-                ToolStatus::Failed => {
-                    spans.push(Span::styled(" — failed", Style::default().fg(Color::Red)))
-                }
-                ToolStatus::Interrupted => spans.push(Span::styled(
-                    " — interrupted before it finished",
-                    Style::default().fg(Color::Yellow),
-                )),
-                // A command says what it produced: exit code and line count, or that it printed nothing.
-                ToolStatus::Succeeded if output.is_some() => spans.push(Span::styled(
-                    format!(" · {}", diff_view::safe_text(summary)),
-                    muted,
-                )),
-                _ => {}
-            }
-            match (status, duration_ms, started) {
-                (ToolStatus::Running, _, Some(started))
-                    if ctx.now.saturating_duration_since(*started) >= Duration::from_secs(2) =>
-                {
-                    spans.push(Span::styled(
-                        format!(" · {}", clock(ctx.now.saturating_duration_since(*started))),
-                        muted,
+            let elapsed = if *status == ToolStatus::Running {
+                started.map(|start| {
+                    u64::try_from(ctx.now.saturating_duration_since(start).as_millis())
+                        .unwrap_or(u64::MAX)
+                })
+            } else {
+                *duration_ms
+            };
+            if tool == "spawn_subagent" {
+                let state = outcome.as_deref().unwrap_or(match status {
+                    ToolStatus::Running => "running",
+                    ToolStatus::Succeeded => "completed",
+                    ToolStatus::Failed => "failed",
+                    ToolStatus::Interrupted => "interrupted",
+                });
+                let (mark, tone, label) = cards::delegate_state(state);
+                lines.push(cards::header(
+                    &format!("{} — {label}", call_title(tool, subject)),
+                    mark,
+                    tone,
+                    elapsed,
+                    width,
+                ));
+                if matches!(state, "invalid" | "failed" | "needs_input") && !summary.is_empty() {
+                    lines.push(Line::styled(
+                        format!("  {}", one_line(&diff_view::safe_text(summary))),
+                        Style::default().fg(tone),
                     ));
                 }
-                (ToolStatus::Succeeded | ToolStatus::Failed, Some(ms), _) if *ms >= 500 => {
-                    spans.push(Span::styled(format!(" · {}", short_duration(*ms)), muted));
+                if *effects_unknown {
+                    lines.push(Line::styled(
+                        "  Effects unknown · inspect changes",
+                        Style::default().fg(theme::WARNING),
+                    ));
                 }
-                _ => {}
-            }
-            lines.extend(markdown::wrap(
-                spans,
-                width,
-                vec![Span::styled(
-                    format!("  {glyph} "),
-                    Style::default().fg(color),
-                )],
-                vec![Span::raw("    ")],
-            ));
-            if let Some(output) = output {
-                lines.extend(quiet_block(
-                    &output.preview,
-                    output.lines,
-                    OUTPUT_PREVIEW_LINES,
+            } else {
+                lines.push(cards::header(
+                    &call_title(tool, subject),
+                    glyph,
+                    color,
+                    elapsed,
                     width,
-                    ctx.pal,
-                    detail_hint,
-                    Shown::Tail,
                 ));
+                let issue = match output {
+                    Some(out) if out.timed_out => Some("timed out".into()),
+                    Some(out) if out.exit_code.is_none() => Some("no exit code".into()),
+                    Some(out) if out.exit_code != Some(0) => {
+                        out.exit_code.map(|n| format!("exit {n}"))
+                    }
+                    _ => None,
+                };
+                let reason = match status {
+                    ToolStatus::Failed => Some(if summary.is_empty() {
+                        "failed".into()
+                    } else {
+                        one_line(&diff_view::safe_text(summary))
+                    }),
+                    ToolStatus::Interrupted => Some("interrupted before it finished".into()),
+                    _ => None,
+                };
+                for text in issue
+                    .iter()
+                    .filter(|issue| !reason.as_ref().is_some_and(|r| r.contains(issue.as_str())))
+                    .chain(reason.iter())
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {text}"),
+                        Style::default().fg(theme::FAILED),
+                    )));
+                }
+                if let Some(output) = output {
+                    lines.extend(cards::preview(output, !evidence.is_empty(), width));
+                }
             }
         }
         Entry::Banner {
@@ -3563,9 +3778,9 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             ..
         } => {
             let (glyph, color) = match tone {
-                Tone::Good => ("✓", Color::Green),
-                Tone::Caution => ("!", Color::Yellow),
-                Tone::Bad => ("×", Color::Red),
+                Tone::Good => ("✓", theme::PASS),
+                Tone::Caution => ("!", theme::WARNING),
+                Tone::Bad => ("×", theme::FAILED),
             };
             let glyph = if outcome.title == "Cancelled" {
                 "◌"
@@ -3573,7 +3788,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 glyph
             };
             let color = if outcome.title == "Cancelled" {
-                Color::Yellow
+                theme::WARNING
             } else {
                 color
             };
@@ -3626,7 +3841,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 }
                 lines.push(Line::from(Span::styled(
                     detail,
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(theme::FAILED),
                 )));
             }
             if let Some(summary) = summary {
@@ -3652,7 +3867,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
         }
         Entry::Notice(text) => lines.push(Line::from(Span::styled(
             format!("  ! {}", one_line(text)),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(theme::WARNING),
         ))),
         Entry::Decision {
             tool,
@@ -3660,8 +3875,8 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             verdict,
         } => {
             let (glyph, color, label) = match verdict {
-                Verdict::Approved | Verdict::ApprovedForSession => ("✓", Color::Green, "approved"),
-                Verdict::Denied => ("×", Color::Red, "denied"),
+                Verdict::Approved | Verdict::ApprovedForSession => ("✓", theme::PASS, "approved"),
+                Verdict::Denied => ("×", theme::FAILED, "denied"),
             };
             let mut spans = vec![
                 Span::styled(format!("  {glyph} {label} "), Style::default().fg(color)),
@@ -3692,7 +3907,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             let base = if *success {
                 white
             } else {
-                Style::default().fg(Color::Red)
+                Style::default().fg(theme::FAILED)
             };
             lines.extend(text.split('\n').map(|row| {
                 let style = if *diff {
@@ -3716,12 +3931,12 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             let (label, color) = match state {
                 SteerState::Sending => ("sending", ACCENT),
                 SteerState::Queued => ("applies at the next step", ACCENT),
-                SteerState::Applied => ("applied", Color::Green),
+                SteerState::Applied => ("applied", theme::PASS),
                 SteerState::Deferred => ("runs as its own turn next", ACCENT),
-                SteerState::Cancelled => ("not applied", Color::Yellow),
-                SteerState::Rejected => ("not applied", Color::Yellow),
+                SteerState::Cancelled => ("not applied", theme::WARNING),
+                SteerState::Rejected => ("not applied", theme::WARNING),
                 SteerState::Duplicate => ("already received", MUTED),
-                SteerState::Lost => ("not delivered", Color::Red),
+                SteerState::Lost => ("not delivered", theme::FAILED),
             };
             lines.push(Line::default());
             for (index, row) in text.split('\n').enumerate() {
@@ -3758,7 +3973,9 @@ fn render_crash(frame: &mut Frame, area: Rect, code: Option<i32>, reason: &str, 
     let rows = |line: &Line<'_>| wrapped_rows(line, area.width);
     let heading = Line::from(Span::styled(
         "× The agent sidecar stopped",
-        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(theme::FAILED)
+            .add_modifier(Modifier::BOLD),
     ));
     let detail_text = match code {
         Some(code) => format!("{} (exit code {code})", one_line(reason)),
@@ -3851,87 +4068,6 @@ fn diagnostic_lines(stderr: &[String]) -> Vec<String> {
 }
 
 fn composer_hint(state: &LiveState, max_hint: usize) -> Cow<'static, str> {
-    let hint = match (&state.link, state.session.busy) {
-        _ if state.closing => " shutting down the agent… ",
-        (Link::Crashed { .. }, _) if state.quit_asked => {
-            " esc again quits and discards your draft · ctrl+r restarts and keeps it "
-        }
-        (Link::Crashed { .. }, _) if !state.composer.is_empty() => {
-            " ctrl+r restart · esc twice quits · your draft is kept "
-        }
-        (Link::Crashed { .. }, _) => " r restart · q quit ",
-        _ if state.connecting() && state.submit_when_ready => {
-            " starting the agent… your message is sent when it is ready "
-        }
-        _ if state.connecting() => " starting the agent… ",
-        _ if matches!(state.overlay, Some(Overlay::Approval(_))) => {
-            " approval needed · y approve · n deny · other typing goes to your draft "
-        }
-        _ if matches!(state.overlay, Some(Overlay::CheckpointChoice { .. })) => {
-            " checkpoint choice · 1–5 choose · enter confirm · esc cancel "
-        }
-        // An approval waits behind the open panel: say so, and how to reach it.
-        _ if state.approval_waiting() => " approval waiting · esc closes this panel to review it ",
-        _ if matches!(state.overlay, Some(Overlay::Help { .. })) => " esc close help ",
-        _ if matches!(state.overlay, Some(Overlay::Review(_))) => {
-            " reviewing a diff · esc returns to the transcript and your draft "
-        }
-        _ if state.overlay.is_some() => " esc close · ↑↓ scroll ",
-        _ if state.completion().is_some() => " tab complete · enter run · esc close ",
-        _ if state.focus == Focus::Transcript => {
-            " transcript · ↑↓ scroll · [ ] tools · tab cards · enter expand · shift+tab composer · ctrl+d diff · v receipt "
-        }
-        _ if state.composer.paste_at_cursor().is_some() => {
-            " ctrl+o view paste · ctrl+x edit inline · backspace remove "
-        }
-        (_, true) if state.cancel_requested() => {
-            let cancel_elapsed = state
-                .now
-                .saturating_duration_since(state.cancel_started().unwrap_or(state.now));
-            let secs = cancel_elapsed.as_secs();
-            if let Some(tool) = state.running_tool() {
-                return Cow::Owned(format!(
-                    " cancelling — waiting for {tool} ({secs}s) · ctrl-c again to quit "
-                ));
-            }
-            return Cow::Borrowed(" cancelling… ctrl-c again to quit ");
-        }
-        (_, true) if !state.composer.is_empty() => {
-            return Cow::Borrowed(" enter steers · esc cancels · ? help ");
-        }
-        (_, true) => {
-            return Cow::Borrowed(" type · enter steers · esc ");
-        }
-        // Only the newline key this terminal can really send is advertised: Shift+Enter arrives as plain enter (and
-        // sends the draft) unless the terminal speaks the kitty keyboard protocol.
-        (_, false) if state.shift_enter => {
-            if " enter send · shift+enter newline · ? help "
-                .chars()
-                .count()
-                > max_hint
-            {
-                " enter send · ⇧↵ newline · ? help "
-            } else {
-                " enter send · shift+enter newline · ? help "
-            }
-        }
-        // Ctrl+J is the one newline key every terminal can send; Alt+Enter depends on the terminal's Meta handling.
-        (_, false) => {
-            if " enter send · alt+enter or ctrl+j newline · ? help "
-                .chars()
-                .count()
-                > max_hint
-            {
-                " ↵ send · ctrl+j newline · ? help "
-            } else {
-                " enter send · alt+enter or ctrl+j newline · ? help "
-            }
-        }
-    };
-    Cow::Borrowed(hint)
-}
-
-fn composer_hint_legacy(state: &LiveState, max_hint: usize) -> Cow<'static, str> {
     let hint = match (&state.link, state.session.busy) {
         _ if state.closing => " shutting down the agent… ",
         (Link::Crashed { .. }, _) if state.quit_asked => {
@@ -4091,6 +4227,265 @@ mod tests {
     }
 
     #[test]
+    fn shell_card_keeps_the_command_in_evidence_and_pins_the_timer() {
+        use crate::live_state::Action;
+        use crate::protocol::Command;
+        let mut state = ready();
+        let mut ui = LivePresentation::default();
+        let command = "cd cli && nohup bash -c 'npm run typecheck' > /tmp/check.log";
+        feed(
+            &mut state,
+            &[
+                BUSY,
+                r#"{"v":1,"type":"activity","phase":"tool","step":1,"segment":1,"tool":"run_command","subject":"nohup bash"}"#,
+                r#"{"v":1,"type":"tool.start","call_id":"call","tool":"run_command","subject":"cd cli && nohup bash","display_title":"Typecheck · cli","evidence":"e1"}"#,
+            ],
+        );
+        let running = draw_with_presentation(&state, &mut ui, 80, 24);
+        assert_eq!(running.matches("Typecheck · cli").count(), 2, "{running}");
+        assert!(!running.contains("nohup"));
+        feed(
+            &mut state,
+            &[
+                r#"{"v":1,"type":"tool.end","call_id":"call","tool":"run_command","success":true,"evidence":"e1","summary":"exit 0","preview":"one\ntwo\nsrc/a.rs:32:7 issue\nfour","lines":4,"exit_code":0,"duration_ms":5320}"#,
+            ],
+        );
+        for (w, h) in [(40, 10), (80, 24), (120, 40), (160, 50)] {
+            let screen = draw_with_presentation(&state, &mut ui, w, h);
+            assert!(!screen.contains("nohup"), "{screen}");
+            if w > 40 {
+                let row = screen
+                    .lines()
+                    .find(|line| line.contains("✓ Typecheck · cli"))
+                    .unwrap();
+                let right = if w >= 120 { w - 34 } else { w };
+                assert_eq!(
+                    row.split("5.32s").next().unwrap().width() + 5,
+                    usize::from(right) + 1,
+                    "{screen}"
+                );
+                assert!(
+                    screen.contains("+1 more lines (enter to expand)")
+                        && screen.contains("src/a.rs:32:7"),
+                    "{screen}"
+                );
+            }
+        }
+        state.focus = Focus::Transcript;
+        state.selected = Some(0);
+        let Some(Action::Send(Command::ToolDetail { id, evidence })) =
+            state.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        else {
+            panic!("expected evidence request")
+        };
+        assert_eq!(evidence, "e1");
+        let event = serde_json::json!({"v":1,"type":"tool.detail","id":id,"evidence":"e1","tool":"run_command","subject":"raw","status":"succeeded","duration_ms":5320,"args":serde_json::json!({"command":command}).to_string(),"output":"one\ntwo\nsrc/a.rs:32:7 issue\nfour"});
+        feed(&mut state, &[&event.to_string()]);
+        let open = draw_with_presentation(&state, &mut ui, 100, 30);
+        assert_shows(
+            &open,
+            &[
+                command,
+                "Working directory  /w/payments",
+                "one",
+                "four",
+                "Arguments",
+                "Output",
+            ],
+        );
+        state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(state.selected, Some(0));
+        assert!(!draw_with_presentation(&state, &mut ui, 100, 30).contains("nohup"));
+    }
+
+    #[test]
+    fn inspector_separates_session_totals_and_historical_waivers_from_proof() {
+        let mut state = ready();
+        state.depth = theme::Depth::TrueColor;
+        let mut ui = LivePresentation::default();
+        let snapshot = IDLE.replace("\"busy\":false",r#""busy":false,"gate_status":true,"session_files":{"total":1,"added":2,"removed":1,"files":[{"path":"src/net.rs","added":2,"removed":1}]}"#);
+        for matched in [true, false] {
+            feed(&mut state, &[&snapshot]);
+            let Some(crate::live_state::Action::Send(crate::protocol::Command::GateStatus {
+                id,
+                ..
+            })) = state.take_outbox().pop()
+            else {
+                panic!("missing gate request")
+            };
+            let head = if matched { "a" } else { "d" };
+            let event = serde_json::json!({"v":1,"type":"gate.status.result","id":id,
+                "waiver":{"branch":"main","head":head.repeat(40),"reason":"docs only","recorded_at":"2026-12-14T01:23:45.000Z"},
+                "status":{"schema_version":1,"valid":false,"reason":"absent","branch":"main","head":"a".repeat(40),"tree":"b".repeat(40),"checked_at":"2026-12-14T01:23:45.000Z"}});
+            feed(&mut state, &[&event.to_string()]);
+            let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            term.draw(|frame| {
+                render_live_with_presentation(frame, &state, &mut ui);
+            })
+            .unwrap();
+            let text = term.backend().to_string();
+            assert_shows(
+                &text,
+                &["Session · 1 · +2 −1", "src/net.rs", "Pending verification"],
+            );
+            assert!(!text.contains("✓ Verified"));
+            assert_eq!(text.contains("Prior merge waiver"), matched);
+            if matched {
+                assert_shows(&text, &["main@aaaaaaaaaa", "docs only"]);
+                assert!(
+                    term.backend()
+                        .buffer()
+                        .content
+                        .iter()
+                        .any(|cell| cell.symbol() == "●" && cell.fg == theme::WARNING)
+                );
+            }
+        }
+        feed(&mut state, &[BUSY]);
+        assert!(state.waiver.is_none() && state.session_files.is_none());
+    }
+
+    #[test]
+    fn idle_surface_survives_terminal_resize_round_trips() {
+        use theme::Depth;
+        for depth in [Depth::TrueColor, Depth::Ansi256, Depth::Ansi16, Depth::Mono] {
+            let mut state = ready();
+            state.depth = depth;
+            let mut ui = LivePresentation::default();
+            let mut term = Terminal::new(TestBackend::new(160, 48)).unwrap();
+            let mut first = None;
+            for (w, h) in [
+                (160, 48),
+                (40, 10),
+                (80, 24),
+                (119, 30),
+                (120, 24),
+                (23, 6),
+                (160, 48),
+            ] {
+                term.backend_mut().resize(w, h);
+                let mut draw = || {
+                    term.draw(|frame| {
+                        render_live_with_presentation(frame, &state, &mut ui);
+                    })
+                    .unwrap();
+                    (
+                        term.backend().buffer().clone(),
+                        term.get_cursor_position().unwrap(),
+                    )
+                };
+                let frame = draw();
+                assert_eq!(frame, draw());
+                if w == 160 {
+                    if let Some(ref original) = first {
+                        assert_eq!(&frame, original);
+                    }
+                    first = Some(frame);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_only_greens_a_correlated_authenticated_gate() {
+        use crate::live_state::Action;
+        use crate::protocol::Command;
+        let mut state = ready();
+        let mut ui = LivePresentation::default();
+        let snapshot=IDLE.replace("\"busy\":false",r#""busy":false,"gate_status":true,"plan":[{"name":"Review changes","status":"in_progress"}]"#);
+        let request = |state: &mut LiveState| {
+            feed(state, &[&snapshot]);
+            let Some(Action::Send(Command::GateStatus { id, cwd })) = state.take_outbox().pop()
+            else {
+                panic!("missing gate request")
+            };
+            assert_eq!(cwd, "/w/payments");
+            id
+        };
+        let status = serde_json::json!({"schema_version":1,"reason":"match","valid":true,"branch":"main","head":"a".repeat(40),"tree":"b".repeat(40),"receipt_digest":"c".repeat(64),"checked_at":"2026-12-14T01:23:45.000Z"});
+        let stale = request(&mut state);
+        feed(&mut state, &[BUSY]);
+        let busy = draw_with_presentation(&state, &mut ui, 120, 40);
+        assert!(busy.contains("● In Progress"));
+        let id = request(&mut state);
+        ui.record_turn(
+            Some("turn-id"),
+            None,
+            &serde_json::json!({"outcome":"VERIFIED"}),
+        );
+        state.apply(Event::GateStatusResult {
+            waiver: None,
+            id: stale,
+            status: status.clone(),
+        });
+        let pending = draw_with_presentation(&state, &mut ui, 120, 40);
+        assert_shows(
+            &pending,
+            &["Review changes", "Pending verification", "turn-id"],
+        );
+        assert!(!pending.contains("✓ Verified"));
+        state.apply(Event::GateStatusResult {
+            waiver: None,
+            id,
+            status: status.clone(),
+        });
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        term.draw(|frame| {
+            render_live_with_presentation(frame, &state, &mut ui);
+        })
+        .unwrap();
+        assert_shows(
+            &term.backend().to_string(),
+            &["✓ Verified", "HMAC-SHA256", "cccccccccccc…"],
+        );
+        assert!(
+            term.backend()
+                .buffer()
+                .content
+                .iter()
+                .any(|cell| cell.symbol() == "✓" && cell.fg == theme::PASS)
+        );
+        for (field, value) in [
+            ("branch", serde_json::json!("other")),
+            ("valid", false.into()),
+            ("receipt_digest", serde_json::Value::Null),
+            ("tree", "bad".into()),
+            ("schema_version", 2.into()),
+            ("reason", "absent".into()),
+        ] {
+            let id = request(&mut state);
+            let mut invalid = status.clone();
+            invalid[field] = value;
+            state.apply(Event::GateStatusResult {
+                waiver: None,
+                id,
+                status: invalid,
+            });
+            assert!(!draw_with_presentation(&state, &mut ui, 120, 40).contains("✓ Verified"));
+        }
+        for (reason, label) in [
+            ("absent", "Pending verification"),
+            ("stale_head", "Stale receipt"),
+            ("wrong_tree", "Stale receipt"),
+            ("signature_invalid", "Invalid signature"),
+            ("key_unavailable", "Unavailable"),
+            ("registry_unreadable", "Unavailable"),
+            ("not_a_worktree", "N/A"),
+        ] {
+            let id = request(&mut state);
+            let mut invalid = status.clone();
+            invalid["reason"] = reason.into();
+            invalid["valid"] = false.into();
+            state.apply(Event::GateStatusResult {
+                waiver: None,
+                id,
+                status: invalid,
+            });
+            assert!(draw_with_presentation(&state, &mut ui, 120, 40).contains(label));
+        }
+    }
+
+    #[test]
     fn the_activity_indicator_animates_from_the_clock_and_shows_phase_elapsed_and_step() {
         let mut state = ready();
         feed(
@@ -4103,7 +4498,7 @@ mod tests {
         let start = state.turn_started.unwrap();
         state.set_now(start + std::time::Duration::from_millis(65_150));
         let a = draw(&state, 120, 12);
-        assert_shows(&a, &["⠙ Run make test", "1:05", "step 31 · segment 2"]);
+        assert_shows(&a, &["⠙ Run shell command", "1:05", "step 31 · segment 2"]);
         state.set_now(start + std::time::Duration::from_millis(65_250));
         let b = draw(&state, 120, 12);
         assert_ne!(a, b, "the next frame differs without any sidecar event");
@@ -4291,6 +4686,128 @@ mod tests {
     }
 
     #[test]
+    fn context_meter_reserves_cells_and_never_invents_capacity() {
+        let mut state = ready();
+        state.session.workspace_name = "long-workspace-界".repeat(12);
+        state.session.branch = Some("e\u{301}界/main".into());
+        state.session.context_tokens = Some(40);
+        state.session.context_limit = Some(100);
+        state.session.endpoint_kind = Some("local".into());
+        state.session.posture = Some(crate::protocol::PostureInfo {
+            mode: "auto".into(),
+            sandbox: ":workspace (bwrap, network off, operator)".into(),
+            trusted: true,
+            profile: Some(":workspace".into()),
+        });
+        for (width, height) in [(80, 24), (120, 40), (160, 50)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_live_with_presentation(frame, &state, &mut LivePresentation::default());
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let meter = if width == 80 {
+                "Context 40%"
+            } else {
+                "Context 40%  ▰▰▰▱▱▱▱▱"
+            };
+            let start = width - 2 - meter.width() as u16;
+            let row = |y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            };
+            assert!(row(0).contains("NEXUS · …"));
+            assert!(row(0).contains("/main ●3 · workspace/auto"));
+            assert_eq!(row(1).trim(), "local · trusted · workspace");
+            assert_eq!(buffer[(start, 0)].fg, MUTED);
+            assert_eq!(
+                (start..width - 2)
+                    .map(|x| buffer[(x, 0)].symbol())
+                    .collect::<String>(),
+                meter
+            );
+            assert!(buffer[(2, 0)].modifier.contains(Modifier::BOLD));
+            assert_eq!(buffer[(0, height - 4)].fg, theme::HAIRLINE);
+        }
+        for (used, limit, expected, color) in [
+            (40, 0, "Context —", MUTED),
+            (2, 3, "Context 67%  ▰▰▰▰▰▱▱▱", MUTED),
+            (84, 100, "Context 84%  ▰▰▰▰▰▰▰▱", MUTED),
+            (85, 100, "Context 85%  ▰▰▰▰▰▰▰▱", theme::WARNING),
+            (101, 100, "Context 101%!  ▰▰▰▰▰▰▰▰", theme::WARNING),
+            (u64::MAX, 1, "Context >999%!  ▰▰▰▰▰▰▰▰", theme::WARNING),
+        ] {
+            state.session.context_tokens = Some(used);
+            state.session.context_limit = Some(limit);
+            assert_eq!(context_meter(&state, 120), (expected.into(), color));
+        }
+        state.session.context_tokens = None;
+        assert_eq!(context_meter(&state, 120), ("Context —".into(), MUTED));
+    }
+
+    #[test]
+    fn framed_composer_reflows_at_the_inner_edge_and_keeps_safety_visible() {
+        let mut state = ready();
+        state.session.posture = Some(crate::protocol::PostureInfo {
+            mode: "review".into(),
+            sandbox: "off".into(),
+            trusted: false,
+            profile: Some(":read-only".into()),
+        });
+        state.session.endpoint_kind = Some("local".into());
+        state.session.read_only = Some(true);
+        for (width, height) in [(40, 10), (80, 24), (120, 40), (160, 50)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut presentation = LivePresentation::default();
+            state.composer = format!("{}界e\u{301}", "x".repeat(width as usize - 9))
+                .as_str()
+                .into();
+            terminal
+                .draw(|frame| {
+                    render_live_with_presentation(frame, &state, &mut presentation);
+                })
+                .unwrap();
+            assert_eq!(
+                terminal.get_cursor_position().unwrap(),
+                Position::new(4, height - 3)
+            );
+            let screen = terminal.backend().to_string();
+            assert!(
+                screen.lines().next().unwrap().contains("review"),
+                "{screen}"
+            );
+            let safety = screen.lines().nth(1).unwrap();
+            assert!(
+                safety.contains("untrusted")
+                    && safety.contains("sandbox")
+                    && safety.contains("read-only"),
+                "{screen}"
+            );
+            state.composer = "one\ntwo\nthree\nfour\nfive\nsix\nseven".into();
+            let mut layout = LiveLayout::default();
+            terminal
+                .draw(|frame| {
+                    layout = render_live_with_presentation(frame, &state, &mut presentation);
+                })
+                .unwrap();
+            assert!(layout.transcript_rows >= 1);
+            let screen = terminal.backend().to_string();
+            assert!(
+                screen.contains("seven") && !screen.contains("│ > one"),
+                "{screen}"
+            );
+            if height >= 24 {
+                assert!(
+                    screen.contains("two") && screen.contains("line 7 of 7"),
+                    "{screen}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn live_chrome_has_two_header_rows_and_a_pinned_activity_strip_at_target_sizes() {
         let mut state = ready();
         feed(
@@ -4313,16 +4830,22 @@ mod tests {
                 "{width}x{height}: {rendered}"
             );
             assert!(
-                rows[1].contains("review") && rows[1].contains("off") && rows[1].contains("17%"),
+                rows[0].contains("review")
+                    && rows[1].contains("sandbox off")
+                    && rows[0].contains("Context 17%"),
                 "{width}x{height}: {rendered}"
             );
-            let strip = rows[usize::from(height) - 2];
+            let strip = rows[usize::from(height) - 5];
             assert!(
-                strip.contains("1:05") && strip.contains("step 7") && strip.contains("cargo test"),
+                strip.contains("1:05")
+                    && strip.contains("step 7")
+                    && strip.contains("Run shell command"),
                 "{width}x{height}: {rendered}"
             );
             assert!(
-                strip.contains("tab cards") && strip.contains("enter expand"),
+                rows.last().unwrap().contains("esc cancel · enter steer")
+                    && rows.last().unwrap().contains("^B inspector")
+                    && rows[usize::from(height) - 3].contains("│ > Type to steer the running turn"),
                 "{width}x{height}: {rendered}"
             );
         }
@@ -4333,12 +4856,22 @@ mod tests {
             })
             .unwrap();
         let buffer = terminal.backend().buffer();
-        let review_x = u16::try_from("session: [mode] ".len()).unwrap();
-        let off_x = u16::try_from("session: [mode] review  [sandbox] ".len()).unwrap();
-        assert_eq!(buffer[(review_x, 1)].symbol(), "r");
-        assert_eq!(buffer[(review_x, 1)].fg, Color::Yellow);
-        assert_eq!(buffer[(off_x, 1)].symbol(), "o");
-        assert_eq!(buffer[(off_x, 1)].fg, Color::Green);
+        let screen = terminal.backend().to_string();
+        for (y, word, color) in [
+            (0, "review", theme::WARNING),
+            (1, "sandbox off", theme::WARNING),
+            (1, "trusted", MUTED),
+            (23, "esc", theme::KEY),
+            (23, "cancel", theme::LABEL),
+        ] {
+            let row = screen.lines().nth(y).unwrap().trim_start_matches('"');
+            let x = row[..row.find(word).unwrap()].width();
+            let cell = &buffer[(x as u16, y as u16)];
+            assert_eq!(cell.fg, color, "{word}");
+            if word == "esc" {
+                assert!(cell.modifier.contains(Modifier::BOLD));
+            }
+        }
 
         presentation.record_turn(
             Some("receipt-42"),
@@ -4346,7 +4879,7 @@ mod tests {
             &serde_json::json!({"outcome": "VERIFIED"}),
         );
         let completed = draw_with_presentation(&state, &mut presentation, 160, 50);
-        let completed_strip = completed.lines().nth(48).unwrap();
+        let completed_strip = completed.lines().nth(45).unwrap();
         assert!(completed_strip.contains("123 in / 45 out") && completed_strip.contains("$0.0123"));
         assert!(completed.contains("receipt-42") && completed.contains("VERIFIED"));
 
@@ -4375,7 +4908,7 @@ mod tests {
         let narrow = draw_with_presentation(&state, &mut presentation, 80, 24);
         assert_shows(
             &narrow,
-            &["▶ Read src/main.rs", "line one", "│ Answer", "code"],
+            &["✓ Read src/main.rs", "line one", "▎ Answer", "code"],
         );
 
         assert_eq!(
@@ -4392,17 +4925,20 @@ mod tests {
                 )
                 .0
         );
-        assert!(
-            presentation
-                .on_key(
-                    &mut state,
-                    80,
-                    KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
-                )
-                .0
-        );
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!presentation.on_key(&mut state, 80, enter).0);
+        assert!(matches!(
+            state.on_key(enter),
+            Some(crate::live_state::Action::Send(
+                crate::protocol::Command::ToolDetail { .. }
+            ))
+        ));
         let expanded = draw_with_presentation(&state, &mut presentation, 80, 24);
-        assert_shows(&expanded, &["▼ Read src/main.rs", "line two"]);
+        assert_shows(
+            &expanded,
+            &["Read src/main.rs", "Loading the recorded call"],
+        );
+        state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         state.transcript.push(Entry::Diff {
             call_id: "c2".into(),
@@ -4492,7 +5028,7 @@ mod tests {
             evidence: String::new(),
         });
 
-        let rendered = draw_with_presentation(&state, &mut LivePresentation::default(), 120, 36);
+        let rendered = draw_with_presentation(&state, &mut LivePresentation::default(), 120, 40);
         assert!(rendered.contains("Cache layer plan"), "{rendered}");
         let diff_row = rendered
             .lines()
@@ -4500,7 +5036,12 @@ mod tests {
             .expect("structured diff heading is visible");
         let diff_row = diff_row.trim_matches('"');
         assert!(
-            diff_row.chars().skip(86).all(char::is_whitespace),
+            diff_row.chars().nth(86) == Some('│')
+                && diff_row
+                    .chars()
+                    .take(86)
+                    .collect::<String>()
+                    .contains("Edited src/app.ts  +4 −2"),
             "inspector overlapped diff heading: {diff_row:?}"
         );
     }
@@ -4854,6 +5395,7 @@ mod tests {
             ],
         );
         state.overlay = Some(Overlay::Detail(Detail {
+            evidence: "e1".into(),
             request: "d1".into(),
             tool: "edit_file".into(),
             subject: "src/a.ts".into(),
@@ -4987,7 +5529,8 @@ mod tests {
                 "› fix the failing test",
                 "Checking the parser.",
                 "✓ Read src/parser.ts",
-                "× Run npm test — 1 test failed",
+                "× Run shell command",
+                "1 test failed",
                 "• Edit src/parser.ts",
                 "esc cancels",
             ],
@@ -5007,7 +5550,8 @@ mod tests {
         assert_shows(
             &done,
             &[
-                "◌ Edit src/parser.ts — interrupted",
+                "◌ Edit src/parser.ts",
+                "interrupted before it finished",
                 "◌ Cancelled",
                 "You stopped the turn during work.",
                 "enter send",
@@ -5255,7 +5799,7 @@ mod tests {
             .unwrap();
         assert!(banner < failure && failure < summary, "{screen:#?}");
         let cell = &terminal.backend().buffer()[(0, u16::try_from(failure).unwrap())];
-        assert_eq!(cell.fg, Color::Red);
+        assert_eq!(cell.fg, theme::FAILED);
     }
 
     #[test]
@@ -5488,15 +6032,15 @@ mod tests {
             usize::MAX,
             "the walk stopped before the first entry, so the top is not known yet"
         );
-        assert_shows(&screen, &["row 38", "row 50", "↓ 30 more rows · pgdn"]);
+        assert_shows(&screen, &["row 39", "row 51", "↓ 30 more rows · pgdn"]);
         assert!(
-            !screen.contains("row 37") && !screen.contains("row 51"),
+            !screen.contains("row 38") && !screen.contains("row 52"),
             "{screen}"
         );
         state.scroll_back = usize::MAX;
         let (top, layout) = draw_measured(&state, 60, 16);
-        assert_eq!(layout.scroll_limit, 67);
-        assert_shows(&top, &["row 1", "row 13", "↓ 67 more rows"]);
+        assert_eq!(layout.scroll_limit, 68);
+        assert_shows(&top, &["row 1", "row 13", "↓ 68 more rows"]);
         assert!(!top.contains("row 14"), "{top}");
     }
 
@@ -5509,14 +6053,14 @@ mod tests {
             turn_id: "t1".into(),
             text: text.join("\n"),
         });
-        state.scroll_back = 9;
+        state.scroll_back = 10;
         let screen = rows(&draw(&state, 40, 16));
-        assert_eq!(screen[1], format!("│ {}", "w".repeat(38)), "{screen:#?}");
-        assert_eq!(screen[2], format!("│ {}", "w".repeat(24)), "{screen:#?}");
+        assert_eq!(screen[1], format!("▎ {}", "w".repeat(38)), "{screen:#?}");
+        assert_eq!(screen[2], format!("▎ {}", "w".repeat(24)), "{screen:#?}");
         for n in 1..=10 {
-            assert_eq!(screen[2 + n], format!("│ short {n}"), "{screen:#?}");
+            assert_eq!(screen[2 + n], format!("▎ short {n}"), "{screen:#?}");
         }
-        assert!(screen[13].starts_with("│ short 11"), "{screen:#?}");
+        assert!(screen[13].starts_with("▎ short 11"), "{screen:#?}");
         assert!(
             !screen.iter().any(|row| row.contains("short 12")),
             "{screen:#?}"
@@ -5612,12 +6156,12 @@ mod tests {
         let cell = &terminal.backend().buffer()[(x, u16::try_from(added).unwrap())];
         assert_eq!(
             cell.bg,
-            Color::Reset,
-            "the added row follows the user's terminal background"
+            theme::CARD,
+            "the added row uses the elevated card surface"
         );
         assert_eq!(
             cell.fg,
-            Color::Green,
+            theme::PASS,
             "the plus marker and semantic color both identify additions"
         );
     }
@@ -5793,9 +6337,9 @@ mod tests {
         );
         let lines = rows(&screen);
         for (text, color) in [
-            ("+ new", Color::Green),
-            ("− old", Color::Red),
-            ("Commit failed", Color::Red),
+            ("+ new", theme::PASS),
+            ("− old", theme::FAILED),
+            ("Commit failed", theme::FAILED),
         ] {
             let row = lines.iter().position(|line| line.contains(text)).unwrap();
             let column = lines[row].find(text).unwrap();
@@ -5851,7 +6395,7 @@ mod tests {
             "the list ends right above the composer border"
         );
         let y = u16::try_from(picked).unwrap();
-        assert_eq!(terminal.backend().buffer()[(1, y)].bg, ACCENT);
+        assert_eq!(terminal.backend().buffer()[(1, y)].bg, theme::SELECTED);
     }
 
     #[test]
@@ -5950,25 +6494,166 @@ mod tests {
     }
 
     #[test]
+    fn delegate_lifecycle_and_detail_are_profile_first() {
+        use crate::{live_state::Action, protocol::Command};
+        for (outcome, glyph, label) in [
+            ("running", "●", "Running"),
+            ("completed", "✓", "Completed"),
+            ("failed", "×", "Failed"),
+            ("cancelled", "⊘", "Cancelled with parent turn"),
+            ("deadline", "⊘", "Deadline exceeded"),
+            ("invalid", "×", "Invalid inputs"),
+            ("not_started", "○", "Not started · batch invalid"),
+            ("needs_input", "?", "Awaiting input"),
+            ("denied", "○", "Denied"),
+        ] {
+            let mut state = ready();
+            if !matches!(outcome, "invalid" | "not_started") {
+                feed(
+                    &mut state,
+                    &[
+                        r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c","tool":"spawn_subagent","subject":"","profile":"security_reviewer","evidence":"e1"}"#,
+                    ],
+                );
+            }
+            if outcome != "running" {
+                let end = serde_json::json!({"v":1,"type":"tool.end","turn_id":"t1","call_id":"c","tool":"spawn_subagent","profile":"security_reviewer","outcome":outcome,"success":outcome=="completed","summary":"detail","duration_ms":121000,"lines":1,"evidence":"e1"}).to_string();
+                feed(&mut state, &[&end, &end]);
+            }
+            let screen = draw(&state, 120, 40);
+            assert_eq!(
+                screen
+                    .matches(&format!("{glyph} Delegate · security_reviewer — {label}"))
+                    .count(),
+                1,
+                "{screen}"
+            );
+            if outcome == "cancelled" {
+                assert!(screen.contains("2m 01s"));
+                press_key(&mut state, KeyCode::Tab);
+                press_key(&mut state, KeyCode::Char('['));
+                let Some(Action::Send(Command::ToolDetail { id, .. })) =
+                    state.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                else {
+                    panic!("expected evidence")
+                };
+                let detail = serde_json::json!({"v":1,"type":"tool.detail","id":id,"tool":"spawn_subagent","profile":"security_reviewer","status":"failed","outcome":"cancelled","duration_ms":121000,"args":"withheld","output":"","evidence":"e1"}).to_string();
+                feed(&mut state, &[&detail]);
+                let expanded = draw(&state, 120, 40);
+                for key in [
+                    "Profile",
+                    "Status",
+                    "Duration",
+                    "Inputs",
+                    "Cancellation reason",
+                    "121000 ms",
+                ] {
+                    assert!(expanded.contains(key), "{expanded}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_delegate_surfaces_preserve_geometry_at_every_depth() {
+        use theme::Depth;
+        for (width, height) in [(80, 24), (120, 40), (160, 50)] {
+            for success in [false, true] {
+                let mut baseline = None;
+                for depth in [Depth::TrueColor, Depth::Ansi256, Depth::Ansi16, Depth::Mono] {
+                    let mut state = ready();
+                    state.depth = depth;
+                    feed(
+                        &mut state,
+                        &[
+                            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"d","tool":"spawn_subagent","subject":"security_reviewer","evidence":"e1"}"#,
+                            if success {
+                                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"d","tool":"spawn_subagent","success":true,"summary":"done","lines":1}"#
+                            } else {
+                                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"d","tool":"spawn_subagent","success":false,"summary":"failed","lines":1}"#
+                            },
+                        ],
+                    );
+                    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                    let mut presentation = LivePresentation::default();
+                    for focused in [false, true] {
+                        if focused {
+                            press_key(&mut state, KeyCode::Tab);
+                            press_key(&mut state, KeyCode::Char('['));
+                        }
+                        terminal
+                            .draw(|frame| {
+                                render_live_with_presentation(frame, &state, &mut presentation);
+                            })
+                            .unwrap();
+                        let buf = terminal.backend().buffer();
+                        let resolve = |role| theme::resolve(role, depth);
+                        let text = terminal.backend().to_string();
+                        let y = text
+                            .lines()
+                            .position(|line| line.contains("Delegate"))
+                            .unwrap() as u16;
+                        let bg = if focused {
+                            theme::SELECTED
+                        } else {
+                            theme::CARD
+                        };
+                        assert_eq!(buf[(2, y)].bg, resolve(bg));
+                        if focused {
+                            assert_eq!(buf[(0, y)].symbol(), "▎");
+                            assert_eq!(buf[(0, y)].fg, resolve(ACCENT));
+                        } else if success {
+                            assert_eq!(buf[(2, y)].symbol(), "✓");
+                            assert_eq!(buf[(2, y)].fg, resolve(theme::PASS));
+                        } else {
+                            assert_eq!(buf[(2, y)].symbol(), "×");
+                            assert_eq!(buf[(2, y)].fg, resolve(theme::FAILED));
+                        }
+                        assert_eq!(buf[(2, height - 3)].bg, resolve(theme::COMPOSER));
+                        assert_eq!(buf[(0, height - 6)].bg, resolve(theme::CANVAS));
+                        if width >= 120 {
+                            assert_eq!(buf[(width - 1, 4)].bg, resolve(theme::INSPECTOR));
+                        }
+                        for cell in &buf.content {
+                            assert!(!cell.modifier.contains(Modifier::REVERSED));
+                            for color in [cell.fg, cell.bg] {
+                                match depth {
+                                    Depth::Mono => assert_eq!(color, Color::Reset),
+                                    Depth::Ansi256 => assert!(
+                                        matches!(color, Color::Indexed(16..=255)),
+                                        "{color:?}"
+                                    ),
+                                    Depth::TrueColor => {
+                                        assert!(matches!(color, Color::Rgb(..)), "{color:?}")
+                                    }
+                                    Depth::Ansi16 => assert!(!matches!(
+                                        color,
+                                        Color::Rgb(..) | Color::Indexed(..)
+                                    )),
+                                }
+                            }
+                        }
+                        if focused {
+                            assert_eq!(baseline.get_or_insert(text.clone()), &text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_selected_tool_is_highlighted_while_the_transcript_has_focus() {
         let mut state = with_tool("e1");
         press_key(&mut state, KeyCode::Tab);
         press_key(&mut state, KeyCode::Char('['));
-        assert!(
-            cell_at(&state, 80, 20, "a.ts")
-                .2
-                .contains(Modifier::REVERSED)
-        );
+        assert!(cell_at(&state, 80, 20, "a.ts").0 == theme::SELECTED);
         assert!(
             cell_at(&state, 80, 20, "a.ts").2.contains(Modifier::BOLD),
             "the selection shows without colour too"
         );
         press_key(&mut state, KeyCode::Tab);
-        assert!(
-            !cell_at(&state, 80, 20, "a.ts")
-                .2
-                .contains(Modifier::REVERSED)
-        );
+        assert!(cell_at(&state, 80, 20, "a.ts").0 == theme::CARD);
     }
 
     #[test]
@@ -5985,7 +6670,7 @@ mod tests {
         assert_shows(&screen, &["a.ts"]);
         let back = layout.followed.expect("the frame followed the selection");
         assert_eq!(
-            back, 45,
+            back, 46,
             "the window moved just far enough to show the call"
         );
         state.note_layout(layout);
@@ -6066,6 +6751,7 @@ mod tests {
     fn a_long_subject_leaves_the_status_visible_and_failures_keep_their_lines() {
         let mut state = ready();
         state.overlay = Some(Overlay::Detail(Detail {
+            evidence: "e1".into(),
             request: "d1".into(),
             tool: "run_command".into(),
             subject: "x".repeat(190),
@@ -6081,6 +6767,7 @@ mod tests {
         assert_shows(&draw(&state, 80, 24), &["failed · 1.5 s", "Arguments"]);
         assert_shows(&draw(&state, 40, 12), &["failed · 1.5 s"]);
         state.overlay = Some(Overlay::Detail(Detail {
+            evidence: "e1".into(),
             request: "d1".into(),
             tool: "read_file".into(),
             subject: "a.ts".into(),
@@ -6115,7 +6802,7 @@ mod tests {
                 "No validation receipt is active.",
             ],
         );
-        assert_eq!(cell_at(&state, 100, 24, "VERIFIED").1, Color::Green);
+        assert_eq!(cell_at(&state, 100, 24, "VERIFIED").1, theme::PASS);
     }
 
     const CATALOG: &str = r#"{"v":1,"type":"models.catalog","id":"ID","providers":[{"id":"appliance","label":"Appliance (10.0.8.5:8443)","disclosure":"local","connected":true,"methods":[],"status":"ok"},{"id":"chatgpt","label":"ChatGPT plan","disclosure":"cloud","connected":true,"source":"Codex CLI","external":true,"methods":[{"id":"chatgpt-oauth","label":"Sign in with ChatGPT (unofficial)","kind":"browser","unofficial":true}],"status":"ok"},{"id":"anthropic","label":"Anthropic","disclosure":"cloud","connected":false,"methods":[{"id":"api-key","label":"API key","kind":"key"}],"status":"disconnected"}],"models":[{"provider":"appliance","id":"engineering/b0"},{"provider":"chatgpt","id":"gpt-5-codex"}],"current":{"provider":"appliance","model":"engineering/b0"},"recent":[]}"#;
@@ -6350,7 +7037,7 @@ mod tests {
 fn titled_block(title: String) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(theme::HAIRLINE))
         .title(Span::styled(
             title,
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
@@ -6453,7 +7140,7 @@ fn render_models(frame: &mut Frame, area: Rect, picker: &Picker) {
         Fetch::Failed(message) => frame.render_widget(
             Paragraph::new(Span::styled(
                 format!("Could not list models: {message}"),
-                Style::default().fg(Color::Red),
+                Style::default().fg(theme::FAILED),
             ))
             .wrap(Wrap { trim: false }),
             list,
@@ -6479,7 +7166,10 @@ fn render_models(frame: &mut Frame, area: Rect, picker: &Picker) {
                 .map(|(index, row)| {
                     let highlight = Some(index) == selected;
                     let base = if highlight {
-                        Style::default().fg(Color::Black).bg(ACCENT)
+                        Style::default()
+                            .fg(theme::PROSE)
+                            .bg(theme::SELECTED)
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(Color::Reset)
                     };
@@ -6536,7 +7226,7 @@ fn render_models(frame: &mut Frame, area: Rect, picker: &Picker) {
                             if highlight {
                                 base
                             } else {
-                                Style::default().fg(Color::Yellow)
+                                Style::default().fg(theme::WARNING)
                             },
                         )),
                         Row::Note(note) => Line::from(Span::styled(
@@ -6562,13 +7252,16 @@ fn render_connect(frame: &mut Frame, area: Rect, flow: &Connect) {
     }
     let white = Style::default().fg(Color::Reset);
     let muted = Style::default().fg(MUTED);
-    let warn = Style::default().fg(Color::Yellow);
-    let selected = Style::default().fg(Color::Black).bg(ACCENT);
+    let warn = Style::default().fg(theme::WARNING);
+    let selected = Style::default()
+        .fg(theme::PROSE)
+        .bg(theme::SELECTED)
+        .add_modifier(Modifier::BOLD);
     let mut lines: Vec<Line> = Vec::new();
     if let Some((ok, message)) = &flow.notice {
         lines.push(Line::from(Span::styled(
             message.clone(),
-            Style::default().fg(if *ok { Color::Green } else { Color::Red }),
+            Style::default().fg(if *ok { theme::PASS } else { theme::FAILED }),
         )));
         lines.push(Line::default());
     }
@@ -6584,7 +7277,7 @@ fn render_connect(frame: &mut Frame, area: Rect, flow: &Connect) {
                     focus = lines.len();
                 }
                 let (mark, mark_style) = if p.connected {
-                    ("✓", Style::default().fg(Color::Green))
+                    ("✓", Style::default().fg(theme::PASS))
                 } else {
                     ("○", muted)
                 };
@@ -6675,7 +7368,7 @@ fn render_connect(frame: &mut Frame, area: Rect, flow: &Connect) {
             if let Some(error) = error {
                 lines.push(Line::from(Span::styled(
                     error.clone(),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(theme::FAILED),
                 )));
             }
             lines.push(Line::default());
@@ -6711,7 +7404,7 @@ fn render_connect(frame: &mut Frame, area: Rect, flow: &Connect) {
             if let Some(error) = error {
                 lines.push(Line::from(Span::styled(
                     error.clone(),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(theme::FAILED),
                 )));
             }
             lines.push(Line::default());
@@ -6751,7 +7444,7 @@ fn render_connect(frame: &mut Frame, area: Rect, flow: &Connect) {
             if let Some(error) = error {
                 lines.push(Line::from(Span::styled(
                     error.clone(),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(theme::FAILED),
                 )));
             }
             lines.push(Line::default());
@@ -6979,8 +7672,8 @@ mod diff_tests {
         );
         let rows = screen(&draw(&mut state, 80, 16));
         assert!(
-            rows.iter()
-                .any(|r| r.contains("× Edit src/a.rs — old_string not found")),
+            rows.iter().any(|r| r.contains("× Edit src/a.rs"))
+                && rows.iter().any(|r| r.contains("old_string not found")),
             "{rows:#?}"
         );
         let failed_row = rows.iter().position(|r| r.contains("× Edit")).unwrap();
@@ -7817,8 +8510,9 @@ mod surface_tests {
         );
         let (rows, _) = screen(&mut state, 100, 30);
         assert!(
-            rows.join("\n")
-                .contains("× Delete base.txt — Read-only mode violation · 1.5s"),
+            rows.iter()
+                .any(|r| r.contains("× Delete base.txt") && r.ends_with("1.50s"))
+                && rows.join("\n").contains("Read-only mode violation"),
             "{rows:#?}"
         );
     }
@@ -7826,7 +8520,7 @@ mod surface_tests {
     #[test]
     fn command_output_is_bounded_with_an_exact_count_and_failures_never_look_successful() {
         let mut state = state(true);
-        // The sidecar sends the output's last lines; the view shows the last of those, after the count of earlier ones.
+        // The sidecar sends the output's last lines; the view shows the last three, followed by the omission count.
         let preview: Vec<String> = (113..=120).map(|n| n.to_string()).collect();
         feed(
             &mut state,
@@ -7845,40 +8539,23 @@ mod surface_tests {
         let (rows, terminal) = screen(&mut state, 100, 30);
         let all = rows.join("\n");
         assert!(
-            all.contains("✓ Run seq 1 120 · exit 0 · 120 lines · 1.5s"),
+            rows.iter()
+                .any(|r| r.contains("✓ Run shell command") && r.ends_with("1.50s"))
+                && !all.contains("seq 1 120"),
             "{all}"
         );
-        let numbers: Vec<u32> = rows
-            .iter()
-            .filter_map(|r| {
-                r.trim()
-                    .trim_start_matches("▎ ")
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|_| r.trim_start().starts_with("▎ "))
-            })
-            .collect();
-        assert_eq!(
-            numbers,
-            (115..=120).collect::<Vec<u32>>(),
-            "the last lines, ending with the last: {all}"
-        );
+        let numbers: Vec<u32> = rows.iter().filter_map(|r| r.trim().parse().ok()).collect();
+        assert_eq!(numbers, vec![118, 119, 120]);
         let note = rows
             .iter()
-            .position(|r| {
-                r.contains(&format!(
-                    "… {} earlier lines · tab, [ ] then enter for the full output",
-                    120 - OUTPUT_PREVIEW_LINES
-                ))
-            })
-            .unwrap_or_else(|| panic!("{all}"));
+            .position(|r| r.contains("+117 more lines (enter to expand)"))
+            .unwrap();
+        assert_eq!(rows[note - 1].trim(), "120");
+        assert_eq!(all.matches("✓ Run shell command").count(), 2);
         assert!(
-            rows[note + 1].contains("115"),
-            "the count of earlier lines comes first: {all}"
-        );
-        assert!(all.contains("✓ Run true · exit 0 · no output"), "{all}");
-        assert!(
-            all.contains("× Run npm test — Command exited with code 1"),
+            all.contains("× Run shell command")
+                && all.contains("Command exited with code 1")
+                && all.contains("exit 1"),
             "{all}"
         );
         assert!(
@@ -8578,7 +9255,7 @@ mod surface_tests {
         feed(
             &mut state,
             &[
-                r#"{"v":1,"type":"history","session":"s1","total":2,"messages":[{"role":"user","text":"Fix the cache"},{"role":"tool","tool":"read_file","text":"src/cache.ts"},{"role":"tool","tool":"run_command","text":"npm test"},{"role":"assistant","text":"Fixed."},{"role":"outcome","heading":"VERIFIED","text":"execution=COMPLETED outcome=VERIFIED","turn":{"execution":"COMPLETED","outcome":"VERIFIED","acceptance":"NOT_REQUESTED","modelStop":"TASK_COMPLETED_TOOL","finalOutputComplete":true,"verification":{"status":"PASSED","command":"npm test"},"interruption":null,"inferenceFailure":null,"steps":{"used":3,"max":30,"limitReached":false},"unverifiedChangesPending":false}}]}"#,
+                r#"{"v":1,"type":"history","session":"s1","total":2,"messages":[{"role":"user","text":"Fix the cache"},{"role":"tool","tool":"read_file","text":"src/cache.ts"},{"role":"tool","tool":"run_command","text":"npm test","display_title":"Tests"},{"role":"assistant","text":"Fixed."},{"role":"outcome","heading":"VERIFIED","text":"execution=COMPLETED outcome=VERIFIED","turn":{"execution":"COMPLETED","outcome":"VERIFIED","acceptance":"NOT_REQUESTED","modelStop":"TASK_COMPLETED_TOOL","finalOutputComplete":true,"verification":{"status":"PASSED","command":"npm test"},"interruption":null,"inferenceFailure":null,"steps":{"used":3,"max":30,"limitReached":false},"unverifiedChangesPending":false}}]}"#,
             ],
         );
         let (rows, _) = screen(&mut state, 80, 20);
@@ -8593,7 +9270,7 @@ mod surface_tests {
             .unwrap_or_else(|| panic!("{all}"));
         let ran = rows
             .iter()
-            .position(|r| r.contains("npm test") && r.contains("·"))
+            .position(|r| r.contains("· Tests"))
             .unwrap_or_else(|| panic!("{all}"));
         assert_eq!(
             ran,
@@ -8872,7 +9549,7 @@ mod surface_tests {
             .unwrap();
         let rendered = terminal.backend().to_string();
 
-        assert!(rendered.contains("enter steers"), "{rendered}");
+        assert!(rendered.contains("enter steer"), "{rendered}");
         assert!(!rendered.contains("enter send"), "{rendered}");
     }
 

@@ -1,3 +1,5 @@
+import { eligibleDiff } from "./delegation_preflight.js";
+import { MAX_SPECIALIST_INPUT_CHARS } from "./specialist_profiles.js";
 /** Agent-backed execution of one scheduled work unit. */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -10,12 +12,12 @@ import type { ChatMessage, HarnessConfig } from "../types.js";
 import type { TaskRecoveryResult } from "./state.js";
 import { unitBaseTask, type OperationMessage, type QualityChangeBinding, type QualityReviewerRole, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
 import { messagesBlock } from "./operation_messages.js";
-import { boundedRedactedInput, candidateDiff, plainCandidateDiff } from "./specialist_inputs.js";
+import { boundedRedactedInput, debuggerInputs, candidateDiff, plainCandidateDiff } from "./specialist_inputs.js";
 import { redactForPersistence } from "./persistence_protection.js";
 import { ROLE_PROFILES, SPECIALIST_CONTRACTS, isReadOnlyRole, isSpecialistRole, missingSpecialistInputs, qualityReviewerRoleName, validateSpecialistOutput, type AgentRole, type SpecialistRole } from "./roles.js";
 import { applyProviderCatalog, ResourceRegistry, type ResourceConditionRecord, type ResourceDescriptor } from "./resources.js";
 import { turnSucceeded, type InferenceFailure, type TurnResult } from "./turn.js";
-import type { UnitRunContext, WorkUnitExecutor } from "./operation_runner.js";
+import type { InputContext, UnitRunContext, WorkUnitExecutor } from "./operation_runner.js";
 import { reportOperationDiagnostic, type OperationDiagnosticHandler } from "./operation_runner_diagnostics.js";
 import type { ObjectiveLedger } from "./objective.js";
 import { isTestPath } from "../tester.js";
@@ -96,7 +98,7 @@ const SPECIALIST_SUMMARY_MAX = 6_000;
  * built by `candidateDiff` with protected paths removed. Once earlier units have run, a base is required: without a
  * recorded starting commit their (possibly committed) work could not be shown, so nothing is diffed against HEAD.
  */
-function candidateDiffFor(ctx: UnitRunContext, workspace: string, policyWorkspace: string): ReturnType<typeof candidateDiff> {
+function candidateDiffFor(ctx: InputContext, workspace: string, policyWorkspace: string): ReturnType<typeof candidateDiff> {
   const base = ctx.baseCommit ?? ctx.startCommit;
   if (base === undefined && ctx.dependencies.length > 0) {
     return { error: "no starting commit was recorded for this operation, so earlier (possibly committed) work cannot be shown; start a new operation" };
@@ -576,7 +578,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
           options: [{ label: "retry the review", action: { kind: "retry" } }],
         };
       }
-      const { inputs: effectiveInputs, why: inputWhy } = this.collectSpecialistInputs(unit, ctx, config.workspace, config.authoritativeVerifierCommand?.trim() || undefined);
+      const { inputs: effectiveInputs, why: inputWhy } = ctx.preparedInputs ? { inputs: ctx.preparedInputs, why: {} } : this.collectSpecialistInputs(unit, ctx, config.workspace, config.authoritativeVerifierCommand?.trim() || undefined);
       const inputFailure = this.specialistInputFailure(unit, effectiveInputs, inputWhy);
       if (inputFailure) return inputFailure;
       // Prompts render the effective inputs (collected, then the caller's); the stored unit keeps only the caller's.
@@ -841,7 +843,29 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
    *  - failure_debugger: `failure_log` (dependencies whose verifier did not pass) and `reproduction_command` (that
    *    verifier's command, else the configured authoritative verifier).
    */
-  private collectSpecialistInputs(unit: WorkUnit, ctx: UnitRunContext, workspace: string, configuredVerifier: string | undefined): { inputs: Record<string, string> | undefined; why: Record<string, string> } {
+  prepareInputs(unit: WorkUnit, ctx: InputContext) {
+    const workspace = ctx.workspace ?? this.opts.baseConfig.workspace;
+    if (unit.role === "security_reviewer" && unit.inputs !== undefined) {
+      const inputs = {...unit.inputs};
+      const why: Record<string,string> = {};
+      const scope = unit.authorizedScope?.length ? unit.authorizedScope.join(", ") : workspace;
+      inputs.authorized_scope ??= boundedRedactedInput(scope + "\nOperation objective: " + ctx.objective + "\nTask: " + unitBaseTask(unit.prompt));
+      if (inputs.unified_diff === undefined) {
+        if (unit.authorizedScope?.length || ctx.dependencies.length && !ctx.baseCommit && !ctx.startCommit) {
+          why.unified_diff = "supply a scoped diff explicitly when scope is limited or the base is unknown";
+        } else {
+          const candidate = candidateDiff(workspace, ctx.baseCommit ?? ctx.startCommit, this.opts.baseConfig.workspace, true);
+          const diff = eligibleDiff(candidate, MAX_SPECIALIST_INPUT_CHARS);
+          if (diff) inputs.unified_diff = diff;
+          else why.unified_diff = "no complete eligible tracked diff; supply unified_diff explicitly";
+        }
+      }
+      return {inputs, why};
+    }
+    return this.collectSpecialistInputs(unit, ctx, workspace, this.opts.baseConfig.authoritativeVerifierCommand?.trim() || undefined);
+  }
+
+  private collectSpecialistInputs(unit: WorkUnit, ctx: InputContext, workspace: string, configuredVerifier: string | undefined): { inputs: Record<string, string> | undefined; why: Record<string, string> } {
     const why: Record<string, string> = {};
     if (unit.inputs === undefined || (unit.role !== "security_reviewer" && unit.role !== "failure_debugger")) return { inputs: unit.inputs, why };
     const supplied = unit.inputs;
@@ -855,24 +879,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         else collected.unified_diff = boundedRedactedInput(candidateDiffText(candidate));
       }
     } else {
-      const failed = ctx.dependencies.filter((d) => d.verification && d.verification.status !== "PASSED");
-      if (supplied.failure_log === undefined) {
-        if (failed.length) {
-          collected.failure_log = boundedRedactedInput(failed.map((d) => `${d.title}: verifier \`${d.verification!.command}\` status ${d.verification!.status}${d.verification!.hasExecutedTests ? "" : " (no tests executed)"}\n${d.summary}`).join("\n\n"));
-        } else why.failure_log = "no dependency in this operation ran a verifier that did not pass";
-      }
-      // The source label describes the collected command only, so neither is derived when the caller supplied the
-      // command. Only the operator-configured verifier is a command the operation declared; a dependency's recorded
-      // command may have been chosen by a model, so it is passed on labelled as untrusted.
-      if (supplied.reproduction_command === undefined) {
-        const command = configuredVerifier ?? failed[0]?.verification?.command;
-        if (command) {
-          collected.reproduction_command = boundedRedactedInput(command);
-          collected.reproduction_command_source = configuredVerifier
-            ? "operator-configured verifier"
-            : "untrusted: recorded by an earlier unit's run, not declared by the operator; confirm it is safe before running it";
-        } else why.reproduction_command = "no verifier command is recorded for this operation";
-      }
+      return debuggerInputs(supplied, ctx, configuredVerifier);
     }
     return { inputs: { ...collected, ...supplied }, why };
   }

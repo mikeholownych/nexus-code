@@ -6,11 +6,17 @@ const constrainedToolNames: ReadonlySet<string> = new Set(GBNF_TOOL_ALLOWLIST);
 
 /** Enable only vLLM's documented strict function-schema path for the bounded tool grammar pilot. */
 export function adaptToolDefinitionsForServer(serverKind: ServerKind, tools: ToolDefinition[]): ToolDefinition[] {
-  if (serverKind !== "vllm" || tools.length === 0) return tools;
+  if (tools.length === 0 || serverKind === "gateway") return tools;
 
   let changed = false;
   const adapted = tools.map((tool) => {
-    if (tool.type !== "function" || !constrainedToolNames.has(tool.function.name)) return tool;
+    // Local grammars need a flat schema. The description still enumerates every profile contract.
+    if (tool.function.name === "spawn_subagent" && tool.function.parameters.allOf) {
+      const { allOf: _branches, ...parameters } = tool.function.parameters;
+      changed = true;
+      return { ...tool, function: { ...tool.function, parameters } };
+    }
+    if (serverKind !== "vllm" || tool.type !== "function" || !constrainedToolNames.has(tool.function.name)) return tool;
     changed = true;
     return {
       ...tool,
