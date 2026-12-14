@@ -362,3 +362,16 @@ With `required: true`, a failed handshake, crash, malformed answer or expired
 deadline refuses the call. With `required: false`, those failures produce a
 warning and Nexus continues its own checks. Explicit denials and escalations
 apply in either mode. Cancellation stops the call in either mode.
+
+With `events: true` and a program that lists `event` in its handshake
+`accepts`, Nexus also streams observe-only events: each call's receipt (status,
+denial reason, output capped at 4 KiB and redacted), and in sidecar sessions
+`tool.detail` and `turn.result`. Streaming never delays a call. Events wait in
+a queue of 1024; when it is full the oldest are dropped, and a sidecar
+`turn.result` reports the number lost this turn as `integrator_events_dropped`
+(absent means none). Decision requests are never queued behind events.
+
+The program may answer a decision with `annotation` lines that name its own
+receipt by `id` and `sha256`. Nexus stores them on the call's receipt as
+untrusted data labelled with the program's name. No gate reads them, and a
+malformed one is dropped.

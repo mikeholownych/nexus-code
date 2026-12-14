@@ -16,7 +16,7 @@ import { evaluateCapabilityAvailability, isCapabilityPermittedInReadOnly, type C
 import { AuthorityAdmissionEngine, isSafeReadOnlyCommand, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST } from "./core/authority.js";
 import { ApprovalPolicy, type ApprovalMode, type PolicyContext } from "./core/approval_policy.js";
 import { ExecutionSpine, extractTargetResources, type ExecutionReceipt } from "./core/spine.js";
-import { createContextAdmission, IntegratorClient } from "./core/context_admission.js";
+import { createContextAdmission, createEvidenceEmission, IntegratorClient } from "./core/context_admission.js";
 import { HookRegistry } from "./core/hooks.js";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { inspectOutbound, sendsExternally } from "./core/egress_inspector.js";
@@ -1149,6 +1149,7 @@ export class McpServer {
     // full authority, resource confinement, CS-8 egress quarantine, hooks, and audit parity.
     this.integrator = new IntegratorClient({
       kind: "serve_mcp",
+      workspace: () => this.workspace,
       mode: () => this.approvalMode,
       notify: text => console.error(text),
     });
@@ -1216,7 +1217,7 @@ export class McpServer {
 
           return { allowed: true, quarantined: false, sanitizedArgs: args };
         },
-        evidenceEmission: async (receipt) => {
+        evidenceEmission: createEvidenceEmission({ integrator: this.integrator, emit: async (receipt: ExecutionReceipt) => {
           await this.commandHooks.postToolEmission(receipt);
           logAudit({
             workspace: this.workspace,
@@ -1226,7 +1227,7 @@ export class McpServer {
             durationMs: receipt.durationMs,
             error: receipt.error,
           });
-        },
+        } }),
       },
     });
     this.spine.registerHandler("manage_knowledge", createManageKnowledgeHandler(this.knowledge));

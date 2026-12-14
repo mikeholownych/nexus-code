@@ -157,6 +157,17 @@ The integrator must answer within the decision deadline. A `schema_version` it d
 - `reason` is at most 500 characters. Nexus quotes it to the model as data from another program, exactly as it quotes a hook's reason (`hooks.ts` L1143–1146, `said`).
 - An answer whose `call_id` matches no pending request is malformed for every pending request.
 
+**Annotation (N9).** An integrator may attach its own receipt to a call it was asked about:
+
+```json
+{"type":"annotation","call_id":"c-…","id":"guard-receipt:1","sha256":"<64 lowercase hex>"}
+```
+
+- `id` matches `[A-Za-z0-9_.:-]{1,128}`. The message has no other field: it carries a reference and a hash, never the content.
+- Nexus keeps it on the call's receipt as `integratorAnnotations`, with the integrator's registered name as `source` and `untrusted: true`. At most 16 per call.
+- No gate, verdict or approval reads the field, and an annotation cannot change a decision.
+- An annotation counts only when it names a `call_id` this process issued to this integrator and arrives before that call's receipt closes. A malformed, unknown, late or surplus annotation is dropped. It does not end the session and does not count as a malformed decision.
+
 **Event (N12).** `{"type":"event","schema_version":1,"session_id":"…","event":{…}}` carries no answer. Its payload kinds are listed in §4.9.
 
 ### 4.6 Deadline (N6)
