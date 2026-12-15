@@ -211,6 +211,16 @@ test("ordering is UTF-8 byte order and independent of readdir order, across repe
   assert.notDeepEqual(expected, [...names].sort((a, b) => a.localeCompare(b)), "guard: differs from locale order");
 });
 
+test("ordering follows UTF-8 bytes, not UTF-16 code units, for astral versus high BMP names", () => {
+  // U+FF5E sorts after U+1F600 by UTF-16 code unit (0xFF5E > 0xD83D) but before it by UTF-8 byte (EF < F0).
+  const names = ["\u{1F600}.md", "\uFF5E.md", "a.md"];
+  const files: Record<string, string> = {};
+  for (const n of names) files[`${ROOT}/.nexus/rules/${n}`] = n;
+  const r = discoverRuleSources(base(makeMem(files, { shuffle: true })));
+  assert.deepEqual(r.sources.map((s) => s.relPath), ["a.md", "\uFF5E.md", "\u{1F600}.md"].map((n) => `.nexus/rules/${n}`));
+  assert.ok([...names].sort()[1] !== "\uFF5E.md" || [...names].sort()[2] !== "\u{1F600}.md", "guard: default string sort disagrees");
+});
+
 test("symlinks, devices and directories named like sources are rejected and never read", () => {
   const mem = makeMem({
     [`${ROOT}/AGENTS.md`]: { kind: "symlink" }, [`${ROOT}/CLAUDE.md`]: { kind: "device" },
