@@ -375,3 +375,17 @@ test("the default wait between probes is capped at 15 s, so recovery resumes soo
   assert.equal(DEFAULT_RECOVERY_POLICY.maxDelayMs, 15_000);
   for (let n = 1; n <= 40; n++) assert.ok(backoffDelayMs(n, DEFAULT_RECOVERY_POLICY, () => 1) <= 15_000);
 });
+
+import { rejectedContextWindow } from "../src/core/provider_recovery.js";
+test("the context window a capacity rejection names is read from the common server wordings", () => {
+  for (const [text, window] of [
+    ['{"error":{"n_ctx":16384,"n_prompt_tokens":18000}}', 16384],
+    ["n_ctx = 8192", 8192],
+    ["This model's maximum context length is 32768 tokens. However, you requested 40000 tokens", 32768],
+    ["the request exceeds the available context size (4096 tokens)", 4096],
+    ["Context size has been exceeded: context size (12288)", 12288],
+    ["context window of 131072 tokens exceeded", 131072],
+    ["prompt too long", undefined],
+    ["maximum context length is 12 tokens", undefined],
+  ] as const) assert.equal(rejectedContextWindow(text), window, text);
+});

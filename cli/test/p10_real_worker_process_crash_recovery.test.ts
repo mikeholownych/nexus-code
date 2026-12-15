@@ -155,7 +155,8 @@ process.on("exit", () => fs.appendFileSync(${JSON.stringify(proxyExitFile)}, Str
     const firstProxyPid = Number(fs.readFileSync(proxyPidFile, "utf8").trim().split("\n")[0]);
     const firstWorkerPid = Number(fs.readFileSync(workerPidFile, "utf8").trim().split("\n")[0]);
     await waitFor("the real Rust worker process to exit after the CLI dies", () => fs.existsSync(workerExitFile) && fs.readFileSync(workerExitFile, "utf8").includes(`\"pid\":${firstWorkerPid},`));
-    assert.ok(fs.readFileSync(proxyExitFile, "utf8").trim().split("\n").map(Number).includes(firstProxyPid), "the test proxy exits after the CLI and worker exit");
+    // The proxy's exit record is written by its own exit handler, which can land just after the worker's.
+    await waitFor("the test proxy to exit after the CLI and worker exit", () => fs.existsSync(proxyExitFile) && fs.readFileSync(proxyExitFile, "utf8").trim().split("\n").map(Number).includes(firstProxyPid));
 
     resumed = new AutonomousAgent({ endpoint: gateway.url, model: "m", maxSteps: 1, temperature: 0, workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true, coreBinaryPath: proxy } as any, 0, undefined, { durable: true });
     resumed.ui = new Proxy({}, { get: () => () => {} });

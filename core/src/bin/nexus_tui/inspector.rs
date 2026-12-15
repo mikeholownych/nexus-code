@@ -435,6 +435,44 @@ mod tests {
     }
 
     #[test]
+    fn the_empty_states_survive_tiny_and_odd_sizes_without_panicking() {
+        for (width, height) in [
+            (1, 1),
+            (4, 3),
+            (23, 6),
+            (30, 8),
+            (40, 10),
+            (200, 5),
+            (9, 60),
+        ] {
+            for totals in [
+                None,
+                Some(crate::protocol::SessionFiles {
+                    total: 0,
+                    added: Some(0),
+                    removed: Some(0),
+                    files: Vec::new(),
+                }),
+            ] {
+                let mut data = sample();
+                data.files = &[];
+                data.totals = totals.as_ref();
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        render(
+                            frame,
+                            Rect::new(0, 0, width, height),
+                            &data,
+                            &InspectorState::default(),
+                        )
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn an_empty_modified_files_section_says_so_and_pulls_the_receipt_up() {
         for (width, height) in [(80, 24), (120, 40), (160, 50)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
