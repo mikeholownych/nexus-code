@@ -32,6 +32,7 @@ export const UNIT_FILES = [
   "test/sandbox_network_allowlist.test.ts",
   "test/rules_discovery.test.ts",
   "test/rules_imports.test.ts",
+  "test/rules_scope.test.ts",
   "test/goal_options.test.ts",
 ];
 
