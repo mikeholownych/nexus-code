@@ -436,3 +436,12 @@ test("real filesystem adapter: imports resolve, links and escapes are refused", 
     nodeFs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a flood of bad references cannot grow the refused list without bound", () => {
+  const mem = makeMem({});
+  const text = Array.from({ length: 2000 }, (_, i) => `@missing-${i}.md`).join("\n");
+  const r = run(mem, text);
+  assert.ok(r.refused.length <= 65, `refused has ${r.refused.length} entries`);
+  assert.ok(codes(r).includes("RULE_IMPORT_REFUSALS_TRUNCATED"));
+  assert.equal(r.complete, false);
+});

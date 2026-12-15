@@ -193,7 +193,15 @@ function importOne(run: Run, importerRel: string, ref: string, depth: number): s
   return out;
 }
 
+/** Most refusals kept per expansion; a hostile file of bad references must not grow the result without bound. */
+const MAX_REFUSALS = 64;
+
 function record(run: Run, ref: string, f: Fail): void {
+  if (run.refused.length >= MAX_REFUSALS) {
+    if (run.refused.length === MAX_REFUSALS) run.refused.push({ ref: "<more>", code: "RULE_IMPORT_REFUSALS_TRUNCATED" });
+    run.complete = false;
+    return;
+  }
   const shown = ref.startsWith("~") || path.posix.isAbsolute(ref) ? "<absolute>" : ref;
   run.refused.push(f.chain ? { ref: shown, code: f.code, chain: f.chain } : { ref: shown, code: f.code });
   if (f.fatal || (f.code === "RULE_IMPORT_MISSING" && run.required)) run.complete = false;
