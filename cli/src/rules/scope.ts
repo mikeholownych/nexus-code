@@ -102,6 +102,7 @@ function readQuoted(s: string, n: number): string {
 }
 
 function plainScalar(s: string, n: number, flow: boolean): string {
+  if (s.startsWith("#")) fail("SYNTAX", n, "a value that starts with # is a YAML comment; quote it");
   if (/\s#/.test(s)) fail("SYNTAX", n, "trailing comments are not supported");
   if (/:(\s|$)/.test(s) || /^-(\s|$)/.test(s)) fail("NESTED", n, "nested mappings and sequences are not supported");
   if (flow && /[[\]{}]/.test(s)) fail("NESTED", n, "nested collections are not supported");
@@ -281,8 +282,8 @@ function buildHeader(entries: Map<string, Entry>): RuleHeader {
 /** A filename safe to show: workspace-relative, forward slashes, never absolute or traversing. */
 function safeName(relPath: string): string {
   const p = relPath.replace(/\\/g, "/");
-  const bad = p.startsWith("/") || /^[A-Za-z]:/.test(p) || p.split("/").includes("..") || CONTROL.test(p);
-  return bad ? (p.split("/").pop() || "rule").replace(CONTROL, "") : p;
+  const bad = p.startsWith("/") || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(p) || p.split("/").includes("..") || CONTROL.test(p);
+  return bad ? Array.from(p.split("/").pop() || "").filter((c) => !CONTROL.test(c)).join("") || "rule" : p;
 }
 
 function splitHeader(text: string): { lines: string[]; close: number } | null {
@@ -290,7 +291,7 @@ function splitHeader(text: string): { lines: string[]; close: number } | null {
   const lines = src.split("\n");
   const first = lines[0].endsWith("\r") ? lines[0].slice(0, -1) : lines[0];
   if (first !== "---") {
-    if (/^---[ \t]+$/.test(first)) fail("DELIMITER", 1, "malformed opening delimiter (trailing whitespace)");
+    if (/^---[^-]/.test(first)) fail("DELIMITER", 1, "malformed opening delimiter");
     return null;
   }
   const close = lines.findIndex((l, i) => i > 0 && (l === "---" || l === "---\r"));
@@ -378,6 +379,7 @@ export interface RuleSelection {
   readonly active: readonly string[];
   readonly skipped: ReadonlyArray<{ readonly id: string; readonly reason: "stage" | "paths" | "ancestor" }>;
   readonly invalid: ReadonlyArray<{ readonly id: string; readonly code: string; readonly line: number }>;
+  readonly invalidTargets: readonly string[];
   readonly blocksCertification: boolean;
   readonly obligations: ReadonlyArray<{ readonly sourceId: string; readonly command: string }>;
 }
@@ -390,6 +392,8 @@ const STAGE_INCLUDES: Record<WorkflowStage, readonly RuleStage[]> = {
 
 const stripSlash = (t: string): string => (t.length > 1 && t.endsWith("/") ? t.slice(0, -1) : t);
 
+const canonicalRoot = (root: string): boolean => root === "." || targetOk(root);
+
 function within(target: string, root: string): boolean {
   return root === "." || target === root || target.startsWith(`${root}/`);
 }
@@ -397,7 +401,7 @@ function within(target: string, root: string): boolean {
 /** Skip reason for a valid header, or null when the source is active. */
 function skipReason(h: RuleHeader, s: RuleScopeSource, input: SelectInput): "stage" | "paths" | "ancestor" | null {
   if (!STAGE_INCLUDES[input.stage].includes(h.stage)) return "stage";
-  const inScope = input.targets.map(stripSlash).filter((t) => within(t, s.scopeRoot));
+  const inScope = input.targets.map(stripSlash).filter(targetOk).filter((t) => within(t, s.scopeRoot));
   if (s.scopeRoot !== "." && inScope.length === 0) return "ancestor";
   if (!h.paths) return null;
   return inScope.some((t) => h.paths!.some((g) => matchRulePath(g, t))) ? null : "paths";
@@ -410,7 +414,12 @@ export function selectActiveRules(input: SelectInput): RuleSelection {
   const skipped: Array<{ id: string; reason: "stage" | "paths" | "ancestor" }> = [];
   const invalid: Array<{ id: string; code: string; line: number }> = [];
   const obligations: Array<{ sourceId: string; command: string }> = [];
+  const invalidTargets = input.targets.filter((t) => !targetOk(stripSlash(t)));
   for (const s of [...input.sources].sort(bySource)) {
+    if (!s.invalid && !canonicalRoot(s.scopeRoot)) {
+      invalid.push({ id: s.id, code: "RULE_SCOPE_ROOT", line: 0 });
+      continue;
+    }
     if (s.invalid || !s.header) {
       invalid.push({ id: s.id, code: s.invalid?.code ?? "RULE_HEADER_MISSING", line: s.invalid?.line ?? 0 });
       continue;
@@ -420,5 +429,6 @@ export function selectActiveRules(input: SelectInput): RuleSelection {
     active.push(s.id);
     for (const command of s.header.verify ?? []) obligations.push({ sourceId: s.id, command });
   }
-  return deepFreeze({ active, skipped, invalid, blocksCertification: invalid.length > 0, obligations });
+  const blocksCertification = invalid.length > 0 || invalidTargets.length > 0;
+  return deepFreeze({ active, skipped, invalid, invalidTargets, blocksCertification, obligations });
 }

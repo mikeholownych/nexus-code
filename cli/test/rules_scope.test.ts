@@ -495,7 +495,7 @@ describe("selectActiveRules", () => {
 
   it("empty input is empty and does not block", () => {
     const r = select([], [], "dev");
-    assert.deepEqual({ ...r }, { active: [], skipped: [], invalid: [], blocksCertification: false, obligations: [] });
+    assert.deepEqual({ ...r }, { active: [], skipped: [], invalid: [], invalidTargets: [], blocksCertification: false, obligations: [] });
   });
 
   it("is deterministic and independent of source order", () => {
@@ -536,5 +536,65 @@ describe("selectActiveRules", () => {
     const s = { id: "api", relPath: "rules/api.md", scopeRoot: ".", priority: 2000, header: parsed.header };
     assert.deepEqual(select([s], ["src/api/v1/a.rs"], "test").obligations, [{ sourceId: "api", command: "cargo test" }]);
     assert.deepEqual(select([s], ["docs/a.md"], "test").obligations, []);
+  });
+});
+
+describe("review findings (RULES1c)", () => {
+  const hdr = { stage: "test" as const, paths: ["src/**"], verify: ["make test"] };
+  const mk = (o: Record<string, unknown> = {}) => ({ id: "a", relPath: "r/a.md", scopeRoot: ".", priority: 1, header: hdr, ...o });
+  const select = (sources: unknown[], targets: string[]) => selectActiveRules({ sources, targets, stage: "test" } as never);
+
+  for (const bad of ["./src/a.rs", "src/./a.rs", "src/../x", "/abs/x", "src//a", "src\\a", ""]) {
+    it(`a non-canonical target ${JSON.stringify(bad)} blocks certification instead of dropping obligations`, () => {
+      const r = select([mk()], ["src/ok.rs", bad]);
+      assert.equal(r.blocksCertification, true);
+      assert.deepEqual(r.invalidTargets, [bad]);
+    });
+  }
+  it("canonical targets leave certification unblocked", () => {
+    const r = select([mk()], ["src/ok.rs", "src/dir/"]);
+    assert.equal(r.blocksCertification, false);
+    assert.deepEqual(r.invalidTargets, []);
+  });
+  it("a nested rule is never activated by a traversing target", () => {
+    const r = select([mk({ scopeRoot: "sub", header: { stage: "test" } })], ["sub/../../etc/passwd"]);
+    assert.deepEqual(r.active, []);
+    assert.equal(r.blocksCertification, true);
+  });
+
+  for (const root of ["", "src/", "./src", "src/../x", "/abs", "a//b"]) {
+    it(`a non-canonical scopeRoot ${JSON.stringify(root)} is invalid, not silently skipped`, () => {
+      const r = select([mk({ scopeRoot: root })], ["src/a.rs"]);
+      assert.equal(r.blocksCertification, true);
+      assert.equal(r.invalid[0]?.code, "RULE_SCOPE_ROOT");
+      assert.deepEqual(r.obligations, []);
+    });
+  }
+
+  it("a verify item that begins with # is a YAML comment and is rejected", () => {
+    const r = parse(doc("stage: test", "verify:", "  - # make test"));
+    assert.equal(r.ok, false);
+  });
+  it("a flow item that begins with # is rejected", () => {
+    assert.equal(parse(doc("stage: test", "verify: [# x]")).ok, false);
+  });
+
+  for (const first of ["--- #c", "---yaml", "--- paths: [a]", "---\t"]) {
+    it(`a malformed opening delimiter ${JSON.stringify(first)} is rejected`, () => {
+      const r = parse(`${first}\nstage: test\n---\nx\n`);
+      assert.equal(r.ok, false);
+      if (!r.ok) assert.equal(r.code, "RULE_HEADER_DELIMITER");
+    });
+  }
+
+  it("every control character is removed from a displayed filename", () => {
+    const r = parseRuleHeader("---\nbogus: 1\n---\n", "/x/\u001b\u001b[31m\u0007");
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.doesNotMatch(r.reason, /[\u0000-\u001f]/);
+  });
+  it("a URL-style path is not shown as a filename", () => {
+    const r = parseRuleHeader("---\nbogus: 1\n---\n", "file:///home/u/x.md");
+    assert.equal(r.ok, false);
+    if (!r.ok) assert.doesNotMatch(r.reason, /home|file:/);
   });
 });
