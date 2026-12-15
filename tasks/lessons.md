@@ -49,3 +49,13 @@
   dead code, a behavioural test for behaviour). Also: after `mkdir` on a claim, re-read `owner.json` before editing; a
   second agent overwrote my PR_446 claim and worked in the same worktree, so check `git status` for foreign edits and
   `git log origin/<branch>` before every commit and push.
+
+- 2026-12-15 (v1.4.2 unbounded-execution audit): (1) Sample CI, not my memory of which tests matter. I ran the files I thought were
+  related and missed seven failures that the eight CI shards found; after touching shared config or defaults, run every file that
+  reads the changed symbol (`git grep` its name in `cli/test`) one at a time before pushing. (2) The `rtk` hook rewrites
+  `git diff` and `diff` and returned empty output for a file that had changed; use `rtk proxy git diff` or `cmp` before
+  concluding "no change". (3) A new test file is invisible to the diff-coverage gate unless it is in `UNIT_FILES`
+  (`cli/scripts/test_tiers.mjs`); add pure-logic tests there. (4) Never accept a candidate that deletes a value after reading
+  it ("cannot silently enable limits"): an explicit operator setting that disappears fails open. (5) Run test files one at a
+  time with a matching built core and a throwaway `HOME`; concurrent files give false "State store is busy" failures. (6)
+  zsh needs `${=var}` to split; a `pgrep -f` waiter matches itself and never exits.
