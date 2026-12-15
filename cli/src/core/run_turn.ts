@@ -944,7 +944,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
             // The rejecting worker named its window (or the gateway reported the worker's limit): run the ordinary
             // admission compaction against that window. A request that cannot be brought under it ends the turn here,
             // since sending it again would only be rejected again.
-            const window = rejectedContextWindow(err.message) ?? activeClient.getLastAdmission?.()?.contextLimit;
+            const window = (err instanceof InferenceError ? err.contextWindow : undefined) ?? rejectedContextWindow(err.message) ?? activeClient.getLastAdmission?.()?.contextLimit;
             let windowFit: "fitted" | "unfittable" | undefined;
             if (window !== undefined && window < this.contextLimit()) {
               this.noteRejectedWindow(window);
