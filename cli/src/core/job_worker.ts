@@ -80,7 +80,7 @@ function createOperation(job: JobRecord, spec: OperationSpec, config: HarnessCon
   const policy = mergeOperationPolicy(config.operationPolicy, spec.policy) as Partial<OperationPolicy> | undefined;
   const state = newOperation(job.operationId, spec.objective, spec.units, normalizeResources(spec, config, createOperationAccountIdentity(credentialStorageHome())), Date.now(), policy);
   // An in-process wait must not outlive the job.
-  state.policy.maxWaitMs = Math.max(1, Math.min(state.policy.maxWaitMs, remainingMs));
+  if (Number.isFinite(remainingMs)) state.policy.maxWaitMs = Math.max(1, Math.min(state.policy.maxWaitMs ?? Infinity, remainingMs));
   if (spec.boundaries) state.boundaries = parseBoundaryRules(spec.boundaries);
   // The base is the commit that was HEAD at submit; the operation id is new, so these worktrees did not exist before.
   const plan = planOperationGit(config.workspace, state.id, job.baseCommit);
@@ -137,7 +137,7 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
       throw new WorkerFailure("SANDBOX_UNAVAILABLE", "worktree-write needs an enforcing platform sandbox engine and none is usable here; explicitly pass --sandbox none only for an interactive session", 2);
     }
 
-    const remainingMs = Date.parse(job.deadlineAt) - Date.now();
+    const remainingMs = job.deadlineAt === undefined ? Infinity : Date.parse(job.deadlineAt) - Date.now();
     const store = new OperationStore(config.workspace);
     const existing = store.has(job.operationId);
     const state = existing ? store.load(job.operationId) : createOperation(job, spec as unknown as OperationSpec, config, remainingMs);
@@ -153,8 +153,8 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
     process.once("SIGTERM", cancel);
     process.once("SIGINT", cancel);
     // The runner enforces the deadline too; this ends the operation cleanly even if the runner is not there.
-    const deadline = setTimeout(cancel, Math.max(1, Math.min(remainingMs, 2_147_483_647)));
-    deadline.unref();
+    const deadline = job.deadlineAt === undefined ? undefined : setTimeout(cancel, Math.max(1, Math.min(remainingMs, 2_147_483_647)));
+    deadline?.unref();
     try {
       const out = await driveOperation(state, {
         store,
@@ -174,7 +174,7 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
           if (existing) {
             if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
             else if (fresh.status === "PAUSED") fresh.status = fresh.wait ? "WAITING" : "RUNNING";
-            fresh.policy.maxWaitMs = Math.max(1, Math.min(fresh.policy.maxWaitMs, remainingMs));
+            if (Number.isFinite(remainingMs)) fresh.policy.maxWaitMs = Math.max(1, Math.min(fresh.policy.maxWaitMs ?? Infinity, remainingMs));
           }
         },
         workspace: config.workspace,

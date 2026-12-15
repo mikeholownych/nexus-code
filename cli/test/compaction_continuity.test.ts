@@ -55,19 +55,19 @@ async function phase(agent: AutonomousAgent, wanted: string, timeoutMs = 20_000)
   await waitUntil(() => agent.getTurnLifecycle()?.phase === wanted, timeoutMs);
 }
 
-describe("A. progressing work has finite, durable budget ceilings", () => {
-  test("the default continuation budget is finite; explicit operator limits stay below hard ceilings", () => {
+describe("A. progressing work has optional limits", () => {
+  test("the default continuation budget is unlimited; explicit operator limits stay below hard ceilings", () => {
     const saved = { s: process.env.NEXUS_MAX_TOTAL_STEPS, m: process.env.NEXUS_MAX_TURN_MINUTES };
     delete process.env.NEXUS_MAX_TOTAL_STEPS;
     delete process.env.NEXUS_MAX_TURN_MINUTES;
     try {
       const b = continuationBudget({})!;
-      assert.equal(b.maxTotalSteps, 500);
-      assert.equal(b.maxTurnMinutes, 480);
+      assert.equal(b.maxTotalSteps, undefined);
+      assert.equal(b.maxTurnMinutes, undefined);
       assert.equal(continuationBudget({ maxTotalSteps: "40" })!.maxTotalSteps, 40);
       assert.equal(continuationBudget({ maxTurnMinutes: "5" })!.maxTurnMinutes, 5);
-      assert.throws(() => continuationBudget({ maxTotalSteps: "5001" }), /maximum is 5000/);
-      assert.throws(() => continuationBudget({ maxTurnMinutes: "4321" }), /maximum is 4320/);
+      assert.throws(() => continuationBudget({ maxTotalSteps: "5001" }), /5000/);
+      assert.throws(() => continuationBudget({ maxTurnMinutes: "4321" }), /4320/);
     } finally {
       if (saved.s !== undefined) process.env.NEXUS_MAX_TOTAL_STEPS = saved.s;
       if (saved.m !== undefined) process.env.NEXUS_MAX_TURN_MINUTES = saved.m;

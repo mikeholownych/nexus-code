@@ -50,7 +50,7 @@ import { printable } from "./core/printable.js";
 import { diagnoseWorkspacePlugins } from "./doctor_plugins.js";
 export { isNexusDirPermissive };
 import { DEFAULT_REPEATED_CALL_HARD, DEFAULT_REPEATED_CALL_SOFT } from "./core/repeated_calls.js";
-import { DEFAULT_CONVERGENCE_ATTEMPTS, DEFAULT_MAX_INFERENCE_SUBMISSIONS, type HarnessConfig } from "./types.js";
+import { DEFAULT_CONVERGENCE_ATTEMPTS, type HarnessConfig } from "./types.js";
 import { acquireFileGuard, releaseFileGuard } from "./core/file_guard.js";
 import { readRunnerInfo, runnerAlive } from "./core/job_runner.js";
 import { isTerminal, listJobs, runnerPaths } from "./core/runner_store.js";
@@ -300,10 +300,10 @@ const CONFIG_KEYS: Array<{ key: string; flag?: string; field: keyof HarnessConfi
   { key: "LOCAL_HARNESS_SHELL", flag: "shell", field: "shell", fallback: "bash" },
   { key: "workspace", flag: "workspace", field: "workspace" },
   { key: "max steps per segment", flag: "maxSteps", field: (c) => (c.continuation ? `${c.maxSteps} (checkpoint interval, not a limit)` : `${c.maxSteps} (turn limit: continuation off)`), fallback: "30" },
-  { key: "NEXUS_MAX_TOTAL_STEPS", flag: "maxTotalSteps", field: (c) => (c.continuation ? (Number.isFinite(c.continuation.maxTotalSteps) ? String(c.continuation.maxTotalSteps) : "none") : "continuation off"), fallback: "none" },
-  { key: "NEXUS_MAX_INFERENCE_SUBMISSIONS", field: (c) => String(c.maxInferenceSubmissions ?? DEFAULT_MAX_INFERENCE_SUBMISSIONS), fallback: String(DEFAULT_MAX_INFERENCE_SUBMISSIONS) },
-  { key: "NEXUS_MAX_TURN_MINUTES", flag: "maxTurnMinutes", field: (c) => (c.continuation ? (Number.isFinite(c.continuation.maxTurnMinutes) ? String(c.continuation.maxTurnMinutes) : "none") : "continuation off"), fallback: "none" },
-  { key: "NEXUS_MAX_TASK_MINUTES", flag: "maxTaskMinutes", field: (c) => (c.continuation ? String(c.continuation.maxTaskMinutes) : "continuation off"), fallback: "4320" },
+  { key: "NEXUS_MAX_TOTAL_STEPS", flag: "maxTotalSteps", field: (c) => (c.continuation ? (Number.isFinite(c.continuation.maxTotalSteps) ? String(c.continuation.maxTotalSteps) : "unlimited") : "continuation off"), fallback: "unlimited" },
+  { key: "NEXUS_MAX_INFERENCE_SUBMISSIONS", field: (c) => String(c.maxInferenceSubmissions ?? "unlimited"), fallback: "unlimited" },
+  { key: "NEXUS_MAX_TURN_MINUTES", flag: "maxTurnMinutes", field: (c) => (c.continuation ? (Number.isFinite(c.continuation.maxTurnMinutes) ? String(c.continuation.maxTurnMinutes) : "unlimited") : "continuation off"), fallback: "unlimited" },
+  { key: "NEXUS_MAX_TASK_MINUTES", flag: "maxTaskMinutes", field: (c) => (c.continuation ? String(c.continuation.maxTaskMinutes ?? "unlimited") : "continuation off"), fallback: "unlimited" },
   { key: "NEXUS_STAGNATION_STEPS", flag: "stagnationSteps", field: (c) => (c.continuation ? String(c.continuation.stagnationSteps) : "continuation off"), fallback: "12" },
   { key: "NEXUS_VERIFIER_CONVERGENCE_ATTEMPTS", field: (c) => String(c.continuation?.verifierConvergenceAttempts ?? DEFAULT_CONVERGENCE_ATTEMPTS), fallback: "3" },
   { key: "NEXUS_REPEATED_CALL_SOFT", field: (c) => String(c.repeatedCalls?.soft ?? DEFAULT_REPEATED_CALL_SOFT), fallback: "3" },
@@ -313,6 +313,11 @@ const CONFIG_KEYS: Array<{ key: string; flag?: string; field: keyof HarnessConfi
   { key: "PLANNER_LLM_MODEL", flag: "plannerModel", field: (c) => c.plannerModel },
   { key: "CODER_LLM_MODEL", flag: "coderModel", field: (c) => c.coderModel },
 ];
+
+/** Limits only the operator's own environment and files can set; a checkout's `.env` is never read for them. */
+const OPERATOR_ONLY_KEYS = new Set(["NEXUS_MAX_TOTAL_STEPS", "NEXUS_MAX_TURN_MINUTES", "NEXUS_MAX_TASK_MINUTES", "NEXUS_CONTINUATION"]);
+/** Flags that set the same value under another name. */
+const FLAG_ALIASES: Record<string, string[]> = { maxTotalSteps: ["maxTurns"], maxTurnMinutes: ["timeLimit"] };
 
 /**
  * Where each effective value came from, following `loadEnvironment` and `buildConfig` precedence: command-line flag,
@@ -336,8 +341,8 @@ export function configSources(config: HarnessConfig, flags: Record<string, any>,
     const raw = typeof field === "function" ? field(config) : (config[field] as unknown);
     const value = raw === undefined || raw === null || raw === "" ? "(not set)" : String(raw);
     let source = "default";
-    if (flag && flags[flag] !== undefined && flags[flag] !== false) source = "command-line flag";
-    else if (key in cwdEnv) source = `${cwdEnvPath} (working-directory .env)`;
+    if (flag && [flag, ...(FLAG_ALIASES[flag] ?? [])].some((name) => flags[name] !== undefined && flags[name] !== false)) source = "command-line flag";
+    else if (key in cwdEnv && !OPERATOR_ONLY_KEYS.has(key)) source = `${cwdEnvPath} (working-directory .env)`;
     else if (key in userEnv) source = "~/.config/nexus/config.env";
     else if (process.env[key] !== undefined && install[key] !== process.env[key]) source = "shell environment";
     else if (key in install) source = "installation cli/.env";

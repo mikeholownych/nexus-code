@@ -1,5 +1,5 @@
 /**
- * BG-2: the published schema of the schedule files (docs/protocol/schedule-v1.schema.json), its version ledger, and
+ * BG-2: the published schema of the schedule files (docs/protocol/schedule-v2.schema.json), its version ledger, and
  * the documents the runner and the CLI really write, validated against it where they are produced.
  */
 import "./helpers/leak_guard.js";
@@ -40,8 +40,8 @@ test("the checked-in schedule schema equals a fresh generation, and its ledger r
   assert.equal(scheduleLedgerProblem(checkedIn, ledger, SCHEDULE_FILE_VERSION), undefined);
   assert.equal(ledger[ledger.length - 1].schemaSha256, sha256(checkedIn));
   assert.match(scheduleLedgerProblem(checkedIn, [], SCHEDULE_FILE_VERSION) ?? "", /no entries/);
-  assert.match(scheduleLedgerProblem(checkedIn, [{ ...ledger[0], schemaSha256: "0".repeat(64) }], SCHEDULE_FILE_VERSION) ?? "", /records schema/);
-  assert.match(scheduleLedgerProblem(checkedIn, [{ ...ledger[0], schema_version: 2 }], SCHEDULE_FILE_VERSION) ?? "", /newest ledger entry is for schema_version 2/);
+  assert.match(scheduleLedgerProblem(checkedIn, [{ ...ledger.at(-1), schemaSha256: "0".repeat(64) }], SCHEDULE_FILE_VERSION) ?? "", /records schema/);
+  assert.match(scheduleLedgerProblem(checkedIn, [{ ...ledger.at(-1), schema_version: 3 }], SCHEDULE_FILE_VERSION) ?? "", /newest ledger entry is for schema_version 3/);
 });
 
 test("every file a schedule produces validates against the schema and against its own reader", async () => {
@@ -56,7 +56,7 @@ test("every file a schedule produces validates against the schema and against it
     const paths = schedulePaths(b.paths);
     ensureScheduleDir(paths);
     const base: ScheduleRecord = {
-      format: "nexus-schedule", version: 1, id: "a", createdAt: iso(T0), enabled: true, workspace: repo, trigger: { kind: "every", seconds: 3600 }, task: { prompt: "p" }, policy: "worktree-write",
+      format: "nexus-schedule", version: SCHEDULE_FILE_VERSION, id: "a", createdAt: iso(T0), enabled: true, workspace: repo, trigger: { kind: "every", seconds: 3600 }, task: { prompt: "p" }, policy: "worktree-write",
       verifier: "git status --short", deliverables: ["README.md"], provider: { endpoint: "http://127.0.0.1:1/v1", model: "m" }, budgets: { ...DEFAULT_JOB_BUDGETS }, remainingRuns: 5, onMissed: "run-once", state: newScheduleState(iso(T0 + HOUR)),
     };
     writeSchedule(paths, base);

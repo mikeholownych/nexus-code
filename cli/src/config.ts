@@ -1,3 +1,4 @@
+import { parse as parseToml } from "smol-toml";
 import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -20,7 +21,7 @@ import { managedPolicy } from "./core/policy_runtime.js";
 import { readSmallFile } from "./core/checkout_trust.js";
 import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
 import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
-import { ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, DEFAULT_MAX_INFERENCE_SUBMISSIONS, DEFAULT_MAX_TOOL_INVOCATIONS, MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode } from "./types.js";
+import { assertValidContinuationBudget, ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode } from "./types.js";
 
 /** A project `.env` larger than this is ignored (it is repository-controlled). */
 const MAX_PROJECT_ENV_BYTES = 256 * 1024;
@@ -185,12 +186,8 @@ const PROJECT_ENV_KEYS = new Set([
   "CODER_LLM_ENDPOINT",
   "CODER_LLM_MODEL",
   "NEXUS_TASK_CLASS",
-  "NEXUS_CONTINUATION",
-  "NEXUS_MAX_TOTAL_STEPS",
   "NEXUS_MAX_TOOL_INVOCATIONS",
   "NEXUS_MAX_INFERENCE_SUBMISSIONS",
-  "NEXUS_MAX_TURN_MINUTES",
-  "NEXUS_MAX_TASK_MINUTES",
   "NEXUS_STAGNATION_STEPS",
   "NEXUS_VERIFIER_CONVERGENCE_ATTEMPTS",
   "NEXUS_REPEATED_CALL_SOFT",
@@ -595,7 +592,14 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   if (coderProvider && !coderModel) throw new Error(`Coder provider '${coderProvider}' needs an explicit model: pass --coder-model or set CODER_LLM_MODEL.`);
   const plannerApiKey = plannerProvider ? providerKey(plannerProvider) : undefined;
   const coderApiKey = coderProvider ? providerKey(coderProvider) : undefined;
-  const operationPolicy = configuredOperationPolicy();
+  const operationPolicy = { ...configuredOperationPolicy() };
+  // configuredOperationPolicy returns only what the operator set, never a default, so each value here is an opt-in.
+  // A turn limit can tighten a configured active-time cap but never loosen it.
+  if (continuation?.maxTotalSteps !== undefined) operationPolicy.maxAgentRuns = continuation.maxTotalSteps;
+  if (continuation?.maxTurnMinutes !== undefined) {
+    const derived = Math.round(continuation.maxTurnMinutes * 60_000);
+    operationPolicy.maxTotalActiveMs = operationPolicy.maxTotalActiveMs === undefined ? derived : Math.min(operationPolicy.maxTotalActiveMs, derived);
+  }
 
   // Disclosure authority: destinations the operator selected (flags, operator environment, config.env) plus origins
   // listed in NEXUS_CLOUD_DISCLOSURE_ORIGINS. An endpoint chosen only by a project .env, and any fallback endpoint,
@@ -661,7 +665,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     ...(cloudRoutedOrigins.length ? { cloudRoutedOrigins } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(anthropicThinkingBudget ? { anthropicThinkingBudget } : {}),
-    ...(operationPolicy ? { operationPolicy } : {}),
+    ...(Object.keys(operationPolicy).length ? { operationPolicy } : {}),
     ...(options.step ? { step: true } : {}),
   };
 }
@@ -863,6 +867,7 @@ export function mergeOperationPolicy(
     ["maxTotalActiveMs", effective.maxTotalActiveMs, 1],
   ] as const;
   for (const [field, value, minimum] of fields) {
+    if (value === undefined && (field === "maxRunsPerUnit" || field === "maxTotalActiveMs" || field === "maxWaitMs")) continue;
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < minimum) {
       throw new Error(`Invalid operation policy ${field}: expected a safe integer of at least ${minimum}.`);
     }
@@ -879,27 +884,59 @@ export function mergeOperationPolicy(
       throw new Error("Invalid operation policy maxTotalTokens: expected a safe integer from 1 to 10000000000.");
     }
   }
-  if (!Number.isSafeInteger(effective.maxInferenceCalls) || effective.maxInferenceCalls < 1 || effective.maxInferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+  if (effective.maxInferenceCalls !== undefined && (!Number.isSafeInteger(effective.maxInferenceCalls) || effective.maxInferenceCalls < 1 || effective.maxInferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS)) {
     throw new Error(`Invalid operation policy maxInferenceCalls: expected a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS}.`);
   }
   if (effective.maxToolInvocationsPerUnit !== undefined && (!Number.isSafeInteger(effective.maxToolInvocationsPerUnit) || effective.maxToolInvocationsPerUnit < 1 || effective.maxToolInvocationsPerUnit > MAX_TOOL_INVOCATIONS)) {
     throw new Error(`Invalid operation policy maxToolInvocationsPerUnit: expected a safe integer from 1 to ${MAX_TOOL_INVOCATIONS}.`);
   }
   const { maxWaitMs, minWaitMs } = effective;
-  if (minWaitMs > maxWaitMs) {
+  if (maxWaitMs !== undefined && minWaitMs > maxWaitMs) {
     throw new Error(`Invalid operation wait settings: minWaitMs (${minWaitMs}) must not exceed maxWaitMs (${maxWaitMs}).`);
   }
   return Object.keys(policy).length ? policy : undefined;
 }
 
-/**
- * Continuation budgets: flags, then NEXUS_MAX_TOTAL_STEPS / NEXUS_MAX_TURN_MINUTES / NEXUS_MAX_TASK_MINUTES / NEXUS_STAGNATION_STEPS, then
- * finite defaults. Total steps are charged to the durable objective ledger, so resume does not reset them.
- * `--no-continuation` (or NEXUS_CONTINUATION=0) is the operator's explicit choice of the single-segment turn that
- * ends at --max-steps.
- */
+/** Only the operator's file can opt in. A checkout cannot set execution authority. */
+function executionSettings(): Record<string, number> {
+  const file = path.join(operatorConfigHome(), ".config", "nexus", "nexus.toml");
+  let link: fs.Stats;
+  try {
+    link = fs.lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(`Cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  // A dotfile manager commonly links this file; the target must exist and still be a regular file of bounded size.
+  let stat: fs.Stats = link;
+  if (link.isSymbolicLink()) {
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      throw new Error(`${file} is a link to a file that does not exist`);
+    }
+  }
+  if (!stat.isFile() || stat.size > 256 * 1024) throw new Error(`Expected ${file} to be a regular nexus.toml of at most 256 KiB`);
+  let settings: unknown;
+  try {
+    settings = parseToml(fs.readFileSync(file, "utf8")).execution;
+  } catch (error) {
+    throw new Error(`Cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (settings === undefined) return {};
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error(`Invalid [execution] table in ${file}`);
+  const result: Record<string, number> = {};
+  for (const [key, value] of Object.entries(settings)) {
+    if (!["max_turns", "max_steps", "time_limit", "max_task_minutes"].includes(key) || typeof value !== "number") {
+      throw new Error(`Invalid execution setting '${key}' in ${file}`);
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
 export function continuationBudget(options: any): ContinuationBudget | undefined {
-  if (options.continuation === false || effectiveSetting("NEXUS_CONTINUATION") === "0") return undefined;
+  if (options.continuation === false || operatorSetting("NEXUS_CONTINUATION") === "0") return undefined;
   const positive = (flag: unknown, env: string | undefined, fallback: number, maximum = Number.POSITIVE_INFINITY): number => {
     for (const raw of [flag, env]) {
       if (raw === undefined || raw === null || raw === "") continue;
@@ -910,23 +947,32 @@ export function continuationBudget(options: any): ContinuationBudget | undefined
     }
     return fallback;
   };
-  const steps = positive(options.maxTotalSteps, effectiveSetting("NEXUS_MAX_TOTAL_STEPS"), DEFAULT_CONTINUATION.maxTotalSteps, MAX_CONTINUATION_STEPS);
-  return {
+  const settings = executionSettings();
+  const optional = (raw: unknown) => raw === undefined ? undefined : Number(raw);
+  // The operator's environment is an explicit opt-in like the flags and nexus.toml; a checkout's .env is never read here.
+  const operatorLimit = (key: string): number | undefined => {
+    const raw = operatorSetting(key);
+    if (raw === undefined || raw === "") return undefined;
+    return positive(undefined, raw, Number.NaN);
+  };
+  const budget: ContinuationBudget = {
     ...DEFAULT_CONTINUATION,
-    maxTotalSteps: Number.isFinite(steps) ? Math.floor(steps) : steps,
+    maxTotalSteps: optional(options.maxTurns ?? options.maxTotalSteps ?? operatorLimit("NEXUS_MAX_TOTAL_STEPS") ?? settings.max_turns ?? settings.max_steps),
     maxToolInvocations: toolInvocationLimit(options),
     maxInferenceSubmissions: inferenceSubmissionLimit(options),
-    maxTurnMinutes: positive(options.maxTurnMinutes, effectiveSetting("NEXUS_MAX_TURN_MINUTES"), DEFAULT_CONTINUATION.maxTurnMinutes, MAX_CONTINUATION_MINUTES),
-    maxTaskMinutes: Math.floor(positive(options.maxTaskMinutes, effectiveSetting("NEXUS_MAX_TASK_MINUTES"), DEFAULT_CONTINUATION.maxTaskMinutes, MAX_CONTINUATION_MINUTES)),
+    maxTurnMinutes: optional(options.timeLimit ?? options.maxTurnMinutes ?? operatorLimit("NEXUS_MAX_TURN_MINUTES") ?? settings.time_limit),
+    maxTaskMinutes: optional(options.maxTaskMinutes ?? operatorLimit("NEXUS_MAX_TASK_MINUTES") ?? settings.max_task_minutes),
     stagnationSteps: Math.floor(positive(options.stagnationSteps, effectiveSetting("NEXUS_STAGNATION_STEPS"), DEFAULT_CONTINUATION.stagnationSteps)),
     verifierConvergenceAttempts: Math.floor(positive(undefined, effectiveSetting("NEXUS_VERIFIER_CONVERGENCE_ATTEMPTS"), DEFAULT_CONVERGENCE_ATTEMPTS)),
   };
+  assertValidContinuationBudget(budget);
+  return budget;
 }
 
 /** Objective-wide tool dispatch ceiling. It remains active when automatic continuation is disabled. */
-export function toolInvocationLimit(options: any): number {
+export function toolInvocationLimit(options: any): number | undefined {
   const raw = options.maxToolInvocations ?? effectiveSetting("NEXUS_MAX_TOOL_INVOCATIONS");
-  if (raw === undefined || raw === null || raw === "") return DEFAULT_MAX_TOOL_INVOCATIONS;
+  if (raw === undefined || raw === null || raw === "") return undefined;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid tool invocation budget '${String(raw)}': expected a positive integer.`);
   if (value > MAX_TOOL_INVOCATIONS) throw new Error(`Invalid tool invocation budget '${String(raw)}': maximum is ${MAX_TOOL_INVOCATIONS}.`);
@@ -934,9 +980,9 @@ export function toolInvocationLimit(options: any): number {
 }
 
 /** Objective-wide inference request ceiling. Retries count as submissions; availability probes do not. */
-export function inferenceSubmissionLimit(options: any): number {
+export function inferenceSubmissionLimit(options: any): number | undefined {
   const raw = options.maxInferenceSubmissions ?? effectiveSetting("NEXUS_MAX_INFERENCE_SUBMISSIONS");
-  if (raw === undefined || raw === null || raw === "") return DEFAULT_MAX_INFERENCE_SUBMISSIONS;
+  if (raw === undefined || raw === null || raw === "") return undefined;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < 1) throw new Error(`Invalid inference submission budget '${String(raw)}': expected a positive integer.`);
   if (value > MAX_INFERENCE_SUBMISSIONS) throw new Error(`Invalid inference submission budget '${String(raw)}': maximum is ${MAX_INFERENCE_SUBMISSIONS}.`);

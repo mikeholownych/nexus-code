@@ -32,9 +32,6 @@ export type TeamTarget = AgentRole | "full";
 
 const UNIT_ID: Partial<Record<AgentRole, string>> = { researcher: "research", architect: "design", implementer: "implement", tester: "verify", reviewer: "review" };
 
-/** Role turns segment at 15 steps (durable checkpoint boundary; continues until completion, stagnation or cancel unless --no-continuation is set). */
-const ROLE_MAX_STEPS = 15;
-
 /**
  * The work graph for a team target. The full workflow's chain is a genuine data dependency (design needs the
  * research, implementation needs the design, verification needs the implementation). Independent review needs only
@@ -144,7 +141,7 @@ export class TeamOrchestrator {
   async drive(state: DurableOperationState, driveOpts: { entry?: "new" | "existing" } = {}): Promise<TeamOutcome> {
     const store = this.opts.store ?? new OperationStore(this.config.workspace);
     const executor =
-      this.opts.executor ?? new AgentWorkUnitExecutor({ baseConfig: { ...this.config, maxSteps: Math.min(this.config.maxSteps, ROLE_MAX_STEPS) } });
+      this.opts.executor ?? new AgentWorkUnitExecutor({ baseConfig: this.config });
     const operation = await driveOperation(state, {
       store,
       executor,

@@ -30,7 +30,6 @@ import type { HarnessConfig } from "../types.js";
 
 export const ENGINEERING_REVIEW_VERSION = 1;
 export const MAX_STORED_ENGINEERING_REVIEWS = 10;
-export const DEFAULT_REVIEW_MAX_STEPS = 8;
 export const MAX_REVIEW_MAX_STEPS = 12;
 export const DEFAULT_REVIEW_MAX_RETRIES = 1;
 export const MIN_REVIEW_CONTEXT_TOKENS = 4096;
@@ -220,11 +219,12 @@ export interface EngineeringReviewReport {
 }
 
 export interface EngineeringReviewBudget {
+  /** Present in historical reports with a reviewer-specific step limit. */
+  maxSteps?: number;
   contextLimit: number;
   outputAllowance: number;
   maxDiffChars: number;
   maxInlineFiles: number;
-  maxSteps: number;
   maxRetries: number;
   insufficientContext: boolean;
 }
@@ -588,7 +588,6 @@ export function computeReviewBudget(
     outputAllowance: normalizedOutput,
     maxDiffChars,
     maxInlineFiles: 25,
-    maxSteps: DEFAULT_REVIEW_MAX_STEPS,
     maxRetries: DEFAULT_REVIEW_MAX_RETRIES,
     insufficientContext: normalizedContext < MIN_REVIEW_CONTEXT_TOKENS,
   };
@@ -1303,8 +1302,6 @@ export async function runIndependentEngineeringReview(
     approvalMode: "read-only",
     fullAccess: false,
     yes: false,
-    maxSteps: budget.maxSteps,
-    continuation: undefined,
     plannerModel: undefined,
     coderModel: undefined,
     plannerEndpoint: undefined,
@@ -1374,7 +1371,7 @@ export async function runIndependentEngineeringReview(
       isolation.deniedAttempts = collectDeniedAttempts(reviewerAgent);
 
       if (!result.completed) {
-        lastError = result.reason || "Reviewer did not complete its bounded review turn.";
+        lastError = result.reason || "Reviewer did not complete its review turn.";
         if (options.signal?.aborted) break;
         continue;
       }

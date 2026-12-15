@@ -173,6 +173,11 @@ graph TD
 
 ## Execution Modes & Workflows
 
+Agent execution has **no default elapsed-time or turn limit**. Use Ctrl+C to interrupt.
+Nexus checkpoints every 30 steps and watches for repeated failures without progress.
+To opt in, use `nexus run --max-turns 40 --time-limit 90 "Fix the parser"` (minutes).
+See [execution settings and resume](docs/COMPACTION_AND_CONTINUITY.md) and [v1.4.2 upgrade notes](docs/EXECUTION_LIMITS_V1_4_2.md).
+
 ### Interactive Terminal UI
 Running `nexus` in a standard terminal launches the full-screen interactive TUI:
 ```sh

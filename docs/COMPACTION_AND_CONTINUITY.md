@@ -1,6 +1,6 @@
 # Compaction and task continuity
 
-How Nexus keeps a long task going: bounded automatic continuation, progress judged against workspace state, tracking
+How Nexus keeps a long task going: automatic continuation, progress judged against workspace state, tracking
 that survives compaction, follow-ups and restart, a durable compaction boundary, and context sizing taken from the
 provider when it advertises it. Operator reference first, then the developer reference.
 
@@ -10,12 +10,36 @@ labelled defaults. Neither product requires the other.
 
 ## Operator reference
 
-### Long tasks have finite step and invocation-time limits
+### Execution limits are opt-in
 
 `--max-steps` (default 30) is the length of a **segment**. At each segment boundary the turn writes a durable
-checkpoint and continues by itself. The default objective budget is 500 total steps and 480 minutes per invocation.
-The hard override ceilings are 5,000 steps and 4,320 minutes. The time limit is currently invocation-scoped, not
-accumulated across process restarts. A turn ends for one of these reasons:
+checkpoint and continues by itself. Agent execution is unlimited by default. Completion, cancellation, repeated failures
+without progress and ordinary error or approval handling remain effective. Ctrl+C propagates to active children.
+
+For a permanent opt-in, put only the limits you want in `~/.config/nexus/nexus.toml`. Example values follow.
+
+```toml
+[execution]
+max_turns = 80
+time_limit = 90
+max_task_minutes = 180
+```
+
+`max_turns` (alias `max_steps`) counts model steps shared by the objective and its in-turn helpers.
+For durable operations it also bounds work unit starts, summed across units and resumes.
+`/loop` uses it as the outer iteration limit too. `time_limit` is in minutes per active invocation
+and sets a cumulative active-time limit for a durable operation. `max_task_minutes` counts recorded
+execution across invocations of an objective. A paused or crashed interval adds no offline time.
+After a crash the portion since the last checkpoint can be unknown. Missing history stays labeled incomplete.
+Omit a setting to leave that dimension unlimited. A checkout cannot supply this operator file.
+The CLI takes precedence. Use `--max-turns`, `--time-limit` and `--max-task-minutes`.
+For a single goal use `/goal --max-turns 10 --time-limit 60 Fix the parser`.
+Per-command, verification and network timeouts, context capacity and delegation depth remain independent.
+An explicit detached job `--timeout-minutes` remains an absolute deadline from submission.
+Old stored numeric ceilings remain enforceable when their origin cannot be recovered.
+
+
+The hard override ceilings are 5,000 steps and 4,320 minutes. Invocation time excludes prior runs. A turn ends for one of these reasons:
 
 | Ends when | Reason on the result |
 | --- | --- |
@@ -31,11 +55,10 @@ accumulated across process restarts. A turn ends for one of these reasons:
 | objective step budget is exhausted, or the invocation time budget is exhausted | `STEP_BUDGET_EXHAUSTED` / `TIME_BUDGET_EXHAUSTED` |
 | objective-wide inference request budget is exhausted, including provider retries | `INFERENCE_SUBMISSION_BUDGET_EXHAUSTED` |
 
-Use `--max-total-steps`, `NEXUS_MAX_TOTAL_STEPS`, `--max-turn-minutes` or `NEXUS_MAX_TURN_MINUTES` to choose a lower
-or higher finite limit within the hard ceiling. `--no-continuation` is your explicit choice of a turn that ends at
+The original `--max-total-steps` and `--max-turn-minutes` flags remain available. `--no-continuation` is your explicit choice of a turn that ends at
 `--max-steps`.
 
-`NEXUS_MAX_INFERENCE_SUBMISSIONS` sets a provider request ceiling (default 1,000; hard maximum 10,000). It can be set
+`NEXUS_MAX_INFERENCE_SUBMISSIONS` sets a provider request ceiling (default unlimited, hard maximum 10,000). It can be set
 in a project `.env`, so a project may raise the default up to that hard maximum; on resume, the saved ceiling can only
 stay the same or decrease. The ceiling currently counts requests made by the primary turn's provider-recovery loop,
 including retries, before dispatch; availability probes do not count. It does **not** yet cap all provider use: context

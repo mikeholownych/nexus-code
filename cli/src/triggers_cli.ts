@@ -26,6 +26,7 @@ import {
 import {
   type TriggerSpec,
   type TriggerTrustEntry,
+  describeTriggerBounds,
 } from "./core/trigger_spec.js";
 import { parseTriggerFile, specSha256 } from "./core/trigger_load.js";
 import { globToRegExp, isExcludedEventPath, resolveInside, specPathProblem, workspaceKey } from "./core/trigger_paths.js";
@@ -119,7 +120,7 @@ export function describeTriggerSpec(spec: TriggerSpec): { lines: string[]; sha25
 }
 
 function boundsText(spec: TriggerSpec): string {
-  return `${spec.bounds.maxToolInvocations} tools / ${spec.bounds.maxRounds} rounds / ${spec.bounds.maxTurnMinutes} min`;
+  return describeTriggerBounds(spec.bounds);
 }
 
 function listTriggers(workspace: string, entries: TriggerTrustEntry[]): ListedTrigger[] {

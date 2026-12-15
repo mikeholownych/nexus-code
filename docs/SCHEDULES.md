@@ -25,7 +25,7 @@ There is no time zone and so no daylight-saving change: a cron hour is a UTC hou
 
 ## What a schedule may ask for
 
-The job a run starts is built by the same code as `nexus job start` (`core/job_submission.ts`), from the schedule's own record, so a fresh worktree from `HEAD` at the time of the run, the operator's verifier and deliverables, the unattended approval policy, bounded budgets, a deadline and bounded crash resumes all apply. Specifically:
+The job a run starts is built by the same code as `nexus job start` (`core/job_submission.ts`), from the schedule's own record, so a fresh worktree from `HEAD` at the time of the run, the operator's verifier and deliverables, the unattended approval policy, any explicit execution limits and bounded crash resumes all apply. Specifically:
 
 - **Permission level, fixed when you add it.** `read-only` unless you pass `--allow-worktree-write`, which allows writes inside the run's own worktree only. Nothing the job does changes it. Managed policy applies as for a job: if it requires a human for workspace writes, `add` refuses `--allow-worktree-write`.
 - **No auto mode, no allow-always.** A run never approves a command or a network call: it is denied at once and the run ends `BLOCKED` with the question in its receipt (`nexus operation decide ... --no-resume`, then `nexus job resume`). A denial remembers nothing, so the next identical request is denied too. The record has no field for a mode or a grant, and the reader refuses one.
@@ -58,7 +58,7 @@ Each run's receipt is the job receipt (`schedule_id`, `schedule_occurrence`, `mi
 
 ## Storage and what a schedule cannot protect against
 
-Schedules live in `${NEXUS_STATE_DIR:-~/.nexus}/runner/nexus-schedules/` (0700, files 0600) under the lock `runner/nexus-schedules.guard`. Every file is read strictly (no link, owner and mode checked, bounded, no duplicate or unknown key); a record that fails is never run and is reported by `schedule list` and the runner log. The file schema is `docs/protocol/schedule-v1.schema.json`.
+Schedules live in `${NEXUS_STATE_DIR:-~/.nexus}/runner/nexus-schedules/` (0700, files 0600) under the lock `runner/nexus-schedules.guard`. Every file is read strictly (no link, owner and mode checked, bounded, no duplicate or unknown key); a record that fails is never run and is reported by `schedule list` and the runner log. The file schema is `docs/protocol/schedule-v2.schema.json`.
 
 Nexus's own file tools refuse every path under `nexus-schedules` and under the runner's state directory as a whole (`runner/`, including the inbox and the job records; the directory is `NEXUS_STATE_DIR`-relative and protected wherever it is), read and write, so the agent a run starts cannot create, edit or delete a schedule, a job or a request.
 

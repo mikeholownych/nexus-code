@@ -49,8 +49,8 @@ test("operator budget changes persist both caps and an attributable journal even
   const event = reloaded.events.at(-1);
   assert.equal(event?.type, "OPERATION_BUDGET_CHANGED");
   assert.equal(event?.at, new Date(1_700_000_000_000).toISOString());
-  assert.match(event?.message ?? "", /tokens 100 to none; active time 4320 to 2 minutes/);
-  assert.equal(event?.detail?.previousMaxTotalActiveMs, MAX_OPERATION_ACTIVE_MS);
+  assert.match(event?.message ?? "", /tokens 100 to none; active time unlimited to 2 minutes/);
+  assert.equal(event?.detail?.previousMaxTotalActiveMs, undefined);
   assert.equal(event?.detail?.maxTotalActiveMs, 120_000);
 });
 
@@ -98,7 +98,7 @@ test("active-time expiry cancels in-flight work, pauses the operation and preser
   assert.match(result.units[0].blocked?.reason ?? "", /cancelled; its effects are unknown/);
 });
 
-test("resume charges a persisted open interval and conservatively migrates legacy operation age", async () => {
+test("resume excludes downtime and legacy operation age", async () => {
   const now = Date.now();
   const recovered = newOperation(
     "op-active-time-recovery",
@@ -108,15 +108,15 @@ test("resume charges a persisted open interval and conservatively migrates legac
     now - 59_000,
     { maxTotalActiveMs: 60_000 },
   );
-  recovered.activeElapsedMs = 59_000;
+  recovered.activeElapsedMs = 30_000;
   recovered.activeElapsedHistoryComplete = true;
-  recovered.activeSinceMs = now - 2_000;
+  recovered.activeSinceMs = now - 86_400_000;
   let calls = 0;
   const executor = { run: async () => { calls += 1; return { kind: "completed" as const, summary: "done", outcome: "NOT_REQUIRED" }; } };
   const recoveredResult = await new OperationRunner(recovered, { executor, persist: () => undefined }).run();
-  assert.equal(recoveredResult.status, "PAUSED");
-  assert.ok(recoveredResult.activeElapsedMs >= 60_000);
-  assert.equal(calls, 0);
+  assert.equal(recoveredResult.status, "COMPLETE");
+  assert.ok(recoveredResult.activeElapsedMs >= 30_000 && recoveredResult.activeElapsedMs < 60_000);
+  assert.equal(calls, 1);
 
   const oldCreatedAt = Date.now() - MAX_OPERATION_ACTIVE_MS - 1_000;
   const legacy = newOperation("op-active-time-legacy", "Legacy record", [{ id: "unit", prompt: "must remain bounded" }], [resource], oldCreatedAt);
@@ -128,12 +128,11 @@ test("resume charges a persisted open interval and conservatively migrates legac
   delete oldDocument.policy.maxTotalActiveMs;
   const migrated = migrateOperationState(oldDocument);
   assert.equal(migrated.activeElapsedHistoryComplete, false);
-  assert.equal(migrated.policy.maxTotalActiveMs, MAX_OPERATION_ACTIVE_MS);
+  assert.equal(migrated.policy.maxTotalActiveMs, undefined);
   calls = 0;
   const migratedResult = await new OperationRunner(migrated, { executor, persist: () => undefined }).run();
-  assert.equal(migratedResult.status, "PAUSED");
-  assert.match(migratedResult.pauseReason ?? "", /conservative/);
-  assert.equal(calls, 0);
+  assert.equal(migratedResult.status, "COMPLETE");
+  assert.equal(calls, 1);
 });
 
 test("an operator cancellation remains cancellation rather than becoming a budget pause", async () => {

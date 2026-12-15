@@ -6,9 +6,9 @@ import { delegateProfile } from "./specialist_profiles.js";
 import { prepareTransient } from "./spine_handlers.js";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { ChatMessage, DEFAULT_MAX_INFERENCE_SUBMISSIONS, DEFAULT_MAX_TOOL_INVOCATIONS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, ToolCall } from "../types.js";
+import { ChatMessage, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, ToolCall } from "../types.js";
 import { ExecutionSpine, ExecutionReceipt } from "./spine.js";
-import { ExecutionTracker, REPEAT_THRESHOLD, actionKind, backoffMs, type ObservationVerdict } from "./execution_tracking.js";
+import { ExecutionTracker, REPEAT_THRESHOLD, SAME_FAILURE_STALL_ATTEMPTS, actionKind, backoffMs, type ObservationVerdict } from "./execution_tracking.js";
 import { fileSignature, readCoverage, readRequests } from "./observation_identity.js";
 import { redactSecrets, safeTerminal } from "../ui.js";
 import { getGitInfo } from "../git.js";
@@ -45,20 +45,21 @@ interface TaskElapsedTurnState {
 }
 
 function beginTaskElapsedTurn(tracker: ExecutionTracker, budget: any, objective: any, durable: boolean, persist: () => boolean): TaskElapsedTurnState {
-  const remainingMs = budget
+  if (budget?.maxTaskMinutes === undefined) delete tracker.data.taskActiveSinceMs;
+  const remainingMs = budget?.maxTaskMinutes !== undefined
     ? tracker.beginTaskElapsedBudget(budget.maxTaskMinutes * 60_000, Date.now(), objective?.startedAt)
     : undefined;
   return {
     remainingMs,
     historyComplete: tracker.data.taskElapsedHistoryComplete,
     reservationFailed: Boolean(objective && durable && !persist()),
-    isDeadline: remainingMs !== undefined && budget !== undefined && remainingMs <= budget.maxTurnMinutes * 60_000,
+    isDeadline: remainingMs !== undefined && budget !== undefined && remainingMs <= (budget.maxTurnMinutes ?? Infinity) * 60_000,
   };
 }
 
 function taskTimeLimitDetail(budget: any, state: TaskElapsedTurnState): string {
   return state.isDeadline
-    ? `objective elapsed-time limit ${budget.maxTaskMinutes} min exhausted; elapsed history ${state.historyComplete ? "is complete" : "was conservatively estimated from the objective start time"}`
+    ? `objective elapsed-time limit ${budget.maxTaskMinutes} min exhausted; elapsed history ${state.historyComplete ? "is complete" : "includes only recorded active intervals"}`
     : `operator time limit ${budget.maxTurnMinutes} min`;
 }
 
@@ -77,7 +78,7 @@ function initialTaskTimeStopReason(state: TaskElapsedTurnState, persistenceFailu
 
 function activeTurnDeadline(startedAt: number, budget: any, taskRemainingMs: number | undefined): number {
   const limitMs = budget
-    ? Math.min(budget.maxTurnMinutes * 60_000, taskRemainingMs ?? Number.POSITIVE_INFINITY)
+    ? Math.min((budget.maxTurnMinutes ?? Infinity) * 60_000, taskRemainingMs ?? Number.POSITIVE_INFINITY)
     : Number.POSITIVE_INFINITY;
   return Number.isFinite(limitMs) ? startedAt + limitMs : Number.POSITIVE_INFINITY;
 }
@@ -87,7 +88,7 @@ function shouldArmTurnDeadline(budget: any, activeTurnLimitMs: number, deadline:
 }
 
 function queuedCompactionBudgetReason(budget: any, tracker: ExecutionTracker): string | undefined {
-  return budget && tracker.remainingTaskElapsedBudget(Date.now()) === 0 ? "the objective elapsed-time budget is exhausted" : undefined;
+  return budget?.maxTaskMinutes !== undefined && tracker.remainingTaskElapsedBudget(Date.now()) === 0 ? "the objective elapsed-time budget is exhausted" : undefined;
 }
 
 function shouldOverrideStopAfterDeadline(timeBudgetExpired: boolean, modelStop: ModelStop): boolean {
@@ -233,7 +234,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   const providerRecoveries: ProviderRecoveryRecord[] = [];
   const budget = this.config.continuation;
   const segmentSteps = Math.max(1, this.config.maxSteps);
-  const maxTotalSteps = budget ? budget.maxTotalSteps : segmentSteps;
+  const maxTotalSteps = budget ? (budget.maxTotalSteps ?? Infinity) : segmentSteps;
   let segment = 1;
   const tracker = this.objective && this.durable ? trackingOf(this.objective) : ExecutionTracker.fresh();
   if (tracker.reconcileInterruptedInferenceSubmission() && !this.persistProgress({ messages: true })) {
@@ -242,8 +243,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   if (!Number.isSafeInteger(tracker.data.inferenceSubmissions) || tracker.data.inferenceSubmissions < 0) {
     throw new Error("Persisted objective inference submission count is invalid; refusing to send inference requests.");
   }
-  const configuredToolLimit = this.config.maxToolInvocations ?? budget?.maxToolInvocations ?? DEFAULT_MAX_TOOL_INVOCATIONS;
-  if (!Number.isSafeInteger(configuredToolLimit) || configuredToolLimit < 1 || configuredToolLimit > MAX_TOOL_INVOCATIONS) {
+  const configuredToolLimit = this.config.maxToolInvocations ?? budget?.maxToolInvocations;
+  if (configuredToolLimit !== undefined && (!Number.isSafeInteger(configuredToolLimit) || configuredToolLimit < 1 || configuredToolLimit > MAX_TOOL_INVOCATIONS)) {
     throw new Error(`Invalid tool invocation budget: expected an integer from 1 to ${MAX_TOOL_INVOCATIONS}.`);
   }
   let maxToolInvocations = configuredToolLimit;
@@ -252,7 +253,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     if (storedLimit !== undefined && (!Number.isSafeInteger(storedLimit) || storedLimit < 1 || storedLimit > MAX_TOOL_INVOCATIONS)) {
       throw new Error("Persisted objective tool invocation budget is invalid; refusing to dispatch tools.");
     }
-    maxToolInvocations = storedLimit === undefined ? configuredToolLimit : Math.min(storedLimit, configuredToolLimit);
+    maxToolInvocations = storedLimit === undefined ? configuredToolLimit : Math.min(storedLimit, configuredToolLimit ?? Infinity);
     this.objective.continuation.maxToolInvocations = maxToolInvocations;
   }
   // In-turn delegated helpers use the same synchronous admission counter as their parent. Persisting the reservation
@@ -262,8 +263,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     maximum: maxToolInvocations,
     persist: () => this.persistProgress({ messages: true }),
   };
-  const configuredInferenceLimit = this.config.maxInferenceSubmissions ?? budget?.maxInferenceSubmissions ?? DEFAULT_MAX_INFERENCE_SUBMISSIONS;
-  if (!Number.isSafeInteger(configuredInferenceLimit) || configuredInferenceLimit < 1 || configuredInferenceLimit > MAX_INFERENCE_SUBMISSIONS) {
+  const configuredInferenceLimit = this.config.maxInferenceSubmissions ?? budget?.maxInferenceSubmissions;
+  if (configuredInferenceLimit !== undefined && (!Number.isSafeInteger(configuredInferenceLimit) || configuredInferenceLimit < 1 || configuredInferenceLimit > MAX_INFERENCE_SUBMISSIONS)) {
     throw new Error(`Invalid inference submission budget: expected an integer from 1 to ${MAX_INFERENCE_SUBMISSIONS}.`);
   }
   let maxInferenceSubmissions = configuredInferenceLimit;
@@ -271,7 +272,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   if (savedInferenceLimit !== 0 && (!Number.isSafeInteger(savedInferenceLimit) || savedInferenceLimit < 1 || savedInferenceLimit > MAX_INFERENCE_SUBMISSIONS)) {
       throw new Error("Persisted objective inference submission budget is invalid; refusing to submit inference requests.");
   }
-  maxInferenceSubmissions = savedInferenceLimit === 0 ? configuredInferenceLimit : Math.min(savedInferenceLimit, configuredInferenceLimit);
+  maxInferenceSubmissions = savedInferenceLimit === 0 ? configuredInferenceLimit : Math.min(savedInferenceLimit, configuredInferenceLimit ?? Infinity);
   tracker.data.maxInferenceSubmissions = maxInferenceSubmissions;
   const taskElapsedState = beginTaskElapsedTurn(tracker, budget, this.objective, this.durable, () => this.persistProgress({ messages: true }));
   const taskElapsedRemainingMs = taskElapsedState.remainingMs;
@@ -422,7 +423,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     });
 
     // Continuation: `maxSteps` is a segment, a durable checkpoint. The total-step budget is objective-scoped and
-    // survives resumes; the active invocation also has a finite wall-clock limit. Without continuation
+    // survives resumes; the active invocation may also have an explicit time limit. Without continuation
     // (`--no-continuation`), the first segment boundary ends the turn (LIMIT_REACHED, legacy).
     const turnStartedAt = Date.now();
     const turnDeadline = activeTurnDeadline(turnStartedAt, budget, taskElapsedRemainingMs);
@@ -692,6 +693,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         return recoveryDenialMessage(denial, tracker.data.recovery, exhausted);
       };
       const endStep = () => {
+        const recoveryNoteIssued = Boolean(pendingRecoveryNote);
         if (pendingRecoveryNote) {
           this.messages.push(harnessNoteMessage(pendingRecoveryNote));
         }
@@ -706,6 +708,25 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           operatorInput: operatorInputApplied,
         });
         stateNow = stateAfter;
+        // The same normalized failure under varied arguments goes through the recovery ladder the exact-repeat path uses:
+        // notes first, a stop only when the notes are spent. A step that already issued a note does not escalate twice.
+        if (evaluation.stall && budget && !recoveryNoteIssued && !stopReason && !this.pendingNeedsInput) {
+          const transition = tracker.recordUnproductive(cumulativeStep, "normalized failure", stateAfter, budget.maxRecoveries, allowedDenials);
+          if (transition.outcome === "exhausted") {
+            stopReason = "STAGNATION_DETECTED";
+            stopDetail = `${evaluation.stall} after ${transition.note} recovery notes`;
+            tracker.stagnation(cumulativeStep, "repetition_stop", stopDetail);
+          } else if (!transition.sameStep) {
+            tracker.intervention(cumulativeStep, "recovery_note", `normalized failure -> ${transition.outcome}`);
+            try {
+              this.observer?.onContinuation?.({ kind: "recovery", n: transition.note, max: budget.maxRecoveries, detail: "normalized failure" });
+            } catch {}
+            this.messages.push(harnessNoteMessage(
+              `[Nexus recovery ${transition.note}/${budget.maxRecoveries}] No progress over ${SAME_FAILURE_STALL_ATTEMPTS} attempts: ${evaluation.stall}, although the arguments differed. ` +
+              `Change approach, or record the blocker with update_requirements (status "blocked" with the reason) and stop with a final message.`,
+            ));
+          }
+        }
         // A step that changed the workspace is not a loop: the hard stop waits for a step that did not.
         if (loopedCall && stateAfter === stepStateBefore && stateAfter !== "unknown" && !operatorInputApplied && !stopReason) {
           stopReason = "TOOL_CALL_LOOP";
@@ -1407,7 +1428,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       capacityBlock,
       stepsUsed: stopReason === "STEP_BUDGET_EXHAUSTED" ? tracker.data.cumulativeSteps : (stepsUsed || Math.min(currentStep, maxTotalSteps)),
       providerRecoveries,
-      maxSteps: maxTotalSteps,
+      maxSteps: Number.isFinite(maxTotalSteps) ? maxTotalSteps : undefined,
       stopReason,
       stopDetail,
       ...(budget
@@ -1489,7 +1510,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       limitReached: false,
       stepsUsed: stepsUsed || Math.min(currentStep, maxTotalSteps),
       providerRecoveries,
-      maxSteps: maxTotalSteps,
+      maxSteps: Number.isFinite(maxTotalSteps) ? maxTotalSteps : undefined,
       stopReason: "UNHANDLED_ERROR" as const,
       stopDetail: unhandledMessage.slice(0, 300),
       ...(budget
@@ -1609,7 +1630,7 @@ export function buildTurnResultImpl(this: any, input: {
     verification: evidence,
     interruption: input.interruption,
     inferenceFailure: input.inferenceFailure,
-    steps: { used: input.stepsUsed, max: input.maxSteps ?? this.config.maxSteps, limitReached: input.limitReached && input.stopReason !== "VERIFIER_NOT_CONVERGING" && input.stopReason !== "TOOL_CALL_LOOP" },
+    steps: { used: input.stepsUsed, max: input.maxSteps, limitReached: input.limitReached && input.stopReason !== "VERIFIER_NOT_CONVERGING" && input.stopReason !== "TOOL_CALL_LOOP" },
     unverifiedChangesPending: this.hasPendingModifications,
     finishedAt: new Date().toISOString(),
     ...(input.continuation ? { continuation: input.continuation } : {}),

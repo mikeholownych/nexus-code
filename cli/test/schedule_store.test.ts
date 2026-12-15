@@ -27,7 +27,7 @@ function world() {
 
 function record(id = "nightly", overrides: Partial<ScheduleRecord> = {}): ScheduleRecord {
   return {
-    format: "nexus-schedule", version: 1, id, createdAt: "2026-11-24T00:00:00.000Z", enabled: true, workspace: "/work/repo",
+    format: "nexus-schedule", version: 2, id, createdAt: "2026-11-24T00:00:00.000Z", enabled: true, workspace: "/work/repo",
     trigger: { kind: "cron", expr: "0 3 * * 1-5" }, task: { prompt: "look at the failing test" }, policy: "read-only", verifier: null, deliverables: [], provider: {},
     budgets: { ...DEFAULT_JOB_BUDGETS }, remainingRuns: null, onMissed: "run-once", state: newScheduleState("2026-11-25T03:00:00.000Z"), ...overrides,
   };
@@ -66,7 +66,7 @@ test("a record the reader does not recognise is refused, one field at a time", (
     ["policy full-access", mutate((r) => { r.policy = "full-access"; }), /policy must be one of read-only, worktree-write/],
     ["policy auto", mutate((r) => { r.policy = "auto"; }), /policy must be one of/],
     ["another format", mutate((r) => { r.format = "nexus-job"; }), /format must be nexus-schedule/],
-    ["another version", mutate((r) => { r.version = 2; }), /unsupported version 2/],
+    ["another version", mutate((r) => { r.version = 3; }), /unsupported version 3/],
     ["a relative workspace", mutate((r) => { r.workspace = "repo"; }), /absolute, normalized/],
     ["a workspace that climbs out", mutate((r) => { r.workspace = "/work/../etc"; }), /absolute, normalized/],
     ["a non-boolean enabled", mutate((r) => { r.enabled = "yes"; }), /enabled must be true or false/],

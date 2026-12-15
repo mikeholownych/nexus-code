@@ -30,14 +30,14 @@ export interface DurableLoopIteration {
 }
 
 export interface DurableLoopState {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   id: string;
   originalObjective: string;
   condition?: DurableLoopCondition;
-  maxIterations: number;
-  maxDurationMs: number;
+  maxIterations?: number;
+  maxDurationMs?: number;
   startedAt: string;
-  deadlineAt: string;
+  deadlineAt?: string;
   updatedAt: string;
   status: DurableLoopStatus;
   currentOperationId?: string;
@@ -59,22 +59,24 @@ const LOOP_STATUSES = new Set<DurableLoopStatus>(["RUNNING", "PAUSE_REQUESTED", 
 export function durableLoopStateProblem(value: unknown): string | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return "Loop state is not an object";
   const state = value as Partial<DurableLoopState>;
-  if (state.schemaVersion !== 1) return `Loop state has unsupported schema version ${String(state.schemaVersion)}`;
+  if (state.schemaVersion !== 1 && state.schemaVersion !== 2) return `Loop state has unsupported schema version ${String(state.schemaVersion)}`;
   if (typeof state.id !== "string" || !/^loop-[0-9a-f-]{36}$/i.test(state.id)) return "Loop state has an invalid id";
   if (typeof state.originalObjective !== "string" || !state.originalObjective.trim() || state.originalObjective.length > 24_000) return "Loop state has an invalid original objective";
-  if (!Number.isSafeInteger(state.maxIterations) || (state.maxIterations as number) < 1 || (state.maxIterations as number) > 100) return "Loop state maxIterations is outside 1..100";
-  if (!Number.isSafeInteger(state.maxDurationMs) || (state.maxDurationMs as number) < 1_000 || (state.maxDurationMs as number) > 86_400_000) return "Loop state maxDurationMs is outside 1000..86400000";
+  if (state.maxIterations !== undefined && (!Number.isSafeInteger(state.maxIterations) || (state.maxIterations as number) < 1 || (state.maxIterations as number) > 5_000)) return "Loop state maxIterations is outside 1..5000";
+  if (state.maxDurationMs !== undefined && (!Number.isSafeInteger(state.maxDurationMs) || (state.maxDurationMs as number) < 1_000 || (state.maxDurationMs as number) > 259_200_000)) return "Loop state maxDurationMs is outside 1000..259200000";
   if (!LOOP_STATUSES.has(state.status as DurableLoopStatus)) return `Loop state has invalid status ${String(state.status)}`;
+  if ((state.maxDurationMs === undefined) !== (state.deadlineAt === undefined)) return "Loop duration and deadline must be paired";
   for (const [field, value] of [["startedAt", state.startedAt], ["deadlineAt", state.deadlineAt], ["updatedAt", state.updatedAt]] as const) {
+    if (field === "deadlineAt" && value === undefined) continue;
     if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return `Loop state ${field} is invalid`;
   }
   if ((state.currentOperationId === undefined) !== (state.currentIteration === undefined)) return "Loop current operation identity is incomplete";
-  if (state.currentOperationId !== undefined && (typeof state.currentOperationId !== "string" || !/^loop-[0-9a-f-]{36}-i\d{3}$/i.test(state.currentOperationId) || !Number.isSafeInteger(state.currentIteration) || (state.currentIteration as number) < 1 || (state.currentIteration as number) > (state.maxIterations as number))) return "Loop current operation identity is invalid";
-  if (!Array.isArray(state.iterations) || state.iterations.length > (state.maxIterations as number)) return "Loop state iterations are invalid";
+  if (state.currentOperationId !== undefined && (typeof state.currentOperationId !== "string" || !/^loop-[0-9a-f-]{36}-i\d{3,}$/i.test(state.currentOperationId) || !Number.isSafeInteger(state.currentIteration) || (state.currentIteration as number) < 1 || (state.currentIteration as number) > (state.maxIterations ?? Infinity))) return "Loop current operation identity is invalid";
+  if (!Array.isArray(state.iterations) || state.iterations.length > (state.maxIterations ?? Infinity)) return "Loop state iterations are invalid";
   if (!Number.isSafeInteger(state.noProgressStreak) || (state.noProgressStreak as number) < 0 || !Number.isSafeInteger(state.repeatedFailureStreak) || (state.repeatedFailureStreak as number) < 0) return "Loop state progress counters are invalid";
   if (!state.actualUsage || Object.values(state.actualUsage).some((count) => !Number.isSafeInteger(count) || count < 0)) return "Loop state usage counters are invalid";
   if (!Array.isArray(state.evidenceRefs) || state.evidenceRefs.some((ref) => typeof ref !== "string" || ref.length > 200)) return "Loop state evidence references are invalid";
-  if (!Array.isArray(state.reconciliations) || state.reconciliations.some((entry) => !entry || typeof entry.operationId !== "string" || !/^loop-[0-9a-f-]{36}-i\d{3}$/i.test(entry.operationId) || !entry.operationId.startsWith(`${state.id}-i`) || entry.decision !== "OPERATOR_CONFIRMED_NO_EFFECT" || typeof entry.at !== "string" || !Number.isFinite(Date.parse(entry.at)))) return "Loop reconciliation records are invalid";
+  if (!Array.isArray(state.reconciliations) || state.reconciliations.some((entry) => !entry || typeof entry.operationId !== "string" || !/^loop-[0-9a-f-]{36}-i\d{3,}$/i.test(entry.operationId) || !entry.operationId.startsWith(`${state.id}-i`) || entry.decision !== "OPERATOR_CONFIRMED_NO_EFFECT" || typeof entry.at !== "string" || !Number.isFinite(Date.parse(entry.at)))) return "Loop reconciliation records are invalid";
   if (state.condition) {
     const condition = state.condition;
     if (!condition || typeof condition !== "object" || !["verification", "artifact", "criteria"].includes(condition.kind)) return "Loop state condition is invalid";

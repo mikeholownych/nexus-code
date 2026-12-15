@@ -133,7 +133,10 @@ test("stagnation blocks after repeated unchanged verifier failures", async () =>
   const f = fixture();
   try {
     const failed: WorkUnitExecutor = { async run(unit) { return { kind: "completed", summary: unit.id === "review" ? "REJECT: verifier failed" : "no edits", outcome: "COMPLETED", ...(unit.id === "verify" ? { verification: { command: "npm test", status: "FAILED", hasExecutedTests: true } } : {}) }; } };
-    const result = await new LoopOrchestrator(f.config, { store: f.store, executor: failed, resources, maxInProcessWaitMs: 10_000 }).start("Stop when repeated attempts do not progress", { maxIterations: 5 });
+    const result = await new LoopOrchestrator(f.config, { store: f.store, executor: failed, resources, maxInProcessWaitMs: 10_000 }).start("Stop when repeated attempts do not progress");
+    assert.equal(result.state.maxIterations, undefined);
+    assert.equal(result.state.maxDurationMs, undefined);
+    assert.equal(result.state.deadlineAt, undefined);
     assert.equal(result.status, "BLOCKED");
     assert.equal(result.state.iterations.length, 2);
     assert.equal(result.state.noProgressStreak, 2);
