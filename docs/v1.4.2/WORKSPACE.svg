@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 800" width="1080" height="800" role="img" aria-labelledby="title desc">
+<title id="title">Nexus Desktop • WorkspaceSession</title>
+<desc id="desc">One controller routes typed requests to either a bundled local process or a Linux host over one multiplexed SSH tunnel. Both use the same workspace services and host-enforced execution policy.</desc>
+<style>
+text{font:16px system-ui,sans-serif;fill:#a0a8b4} .h{font:bold 21px system-ui,sans-serif;fill:#e6e8ec}.k{font:bold 13px system-ui,sans-serif;fill:#5e9eff;letter-spacing:2px}.b{fill:#14171d;stroke:#343a45}.p{stroke:#5e9eff;fill:none;stroke-width:2}.g{fill:#4fb286}
+</style>
+<rect width="1080" height="800" fill="#0a0c0f"/>
+<text x="42" y="46" class="k">NEXUS  /  DESKTOP     1.4.2</text>
+<text x="42" y="84" class="h" style="font-size:29px">One workspace per window</text>
+<text x="1038" y="82" text-anchor="end">Windows  ·  macOS  ·  Linux</text>
+<g text-anchor="middle">
+<rect class="b" x="42" y="110" width="996" height="78" rx="9"/>
+<text x="540" y="141" class="h">Workbench  ·  React renderer</text>
+<text x="540" y="167">Explorer     /     Monaco     /     Diff &amp; receipts     /     xterm.js     /     Nexus Agent</text>
+<path d="M540 188v46" class="p"/><text x="557" y="216" text-anchor="start">Typed preload bridge</text>
+<rect x="42" y="234" width="996" height="84" rx="9" fill="#111c2c" stroke="#5e9eff"/>
+<text x="540" y="268" class="h">WorkspaceSession  ·  Electron main</text>
+<text x="540" y="295">Window identity   /   nexus-fs://&lt;workspace-id&gt;/…   /   capabilities   /   cancellation</text>
+<path class="p" d="M540 318v24H282v28M540 342h258v28M282 498v32h516v-32M540 530v32"/>
+<rect class="b" x="42" y="370" width="480" height="128" rx="9"/>
+<rect class="b" x="558" y="370" width="480" height="128" rx="9"/>
+<text x="282" y="398" class="k">LOCAL</text><text x="798" y="398" class="k">SSH  /  LINUX</text>
+<text x="282" y="432" class="h">Bundled nexus-host</text><text x="798" y="432" class="h">Version-matched nexus-host</text>
+<text x="282" y="461">Private child stdio · JSON-RPC</text><text x="798" y="461">One persistent SSH stdio tunnel · JSON-RPC</text>
+<text x="282" y="483">Platform-specific runtime</text><text x="798" y="483">Manifest check → provision if needed → hello</text>
+<rect x="42" y="562" width="996" height="196" rx="9" fill="#111318" stroke="#343a45"/>
+<text x="540" y="594" class="k g">ON THE SELECTED HOST ONLY</text>
+<text x="540" y="630" class="h">Workspace services</text>
+<text x="540" y="660">Files &amp; search    /    Git    /    PTY    /    LSP    /    Tests &amp; debug    /    NexusClient</text>
+<path d="M76 682h928" stroke="#343a45"/>
+<text x="540" y="714" class="h">Agent execution  ·  Sidecar → ExecutionSandbox → tools</text>
+<text x="540" y="741">Host policy governs launch. Receipts and posture travel back to the same session.</text>
+</g></svg>
