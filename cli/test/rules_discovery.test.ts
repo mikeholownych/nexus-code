@@ -368,3 +368,66 @@ test("default node:fs adapter reads a real tree and rejects a real symlink", asy
     fsp.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("a symlinked ~/.nexus directory is rejected before its AGENTS.md is read", () => {
+  const mem = makeMem({ [`${HOME}/.nexus`]: { kind: "symlink" }, [`${HOME}/.nexus/AGENTS.md`]: "global" });
+  const r = discoverRuleSources(base(mem));
+  assert.deepEqual(ids(r), []);
+  assert.ok(codes(r).includes("RULE_SYMLINK_REJECTED"));
+  assert.equal(r.complete, false);
+  assert.ok(!mem.reads.some((p) => p.endsWith(".nexus/AGENTS.md")));
+});
+
+test("a read whose real parent directory leaves the root is refused", () => {
+  const mem = makeMem({ [`${ROOT}/src/AGENTS.md`]: "inside" });
+  const fs: RuleFs = { ...mem.fs, realpath: (p: string) => (p === `${ROOT}/src` ? "/elsewhere/src" : p) };
+  const r = discoverRuleSources({ workspaceRoot: ROOT, homeDir: HOME, targets: ["src/a.ts"], fs });
+  assert.deepEqual(ids(r), []);
+  assert.ok(codes(r).includes("RULE_PATH_ESCAPE"));
+  assert.equal(r.complete, false);
+});
+
+test("roots must be absolute, and a throwing git oracle fails closed instead of escaping", () => {
+  const rel = discoverRuleSources({ workspaceRoot: "proj", homeDir: HOME, targets: [], fs: makeMem({}).fs });
+  assert.ok(codes(rel).includes("RULES_CONFIG_INVALID"));
+  assert.equal(rel.complete, false);
+  const mem = makeMem({ [`${ROOT}/AGENTS.local.md`]: "local" });
+  const r = discoverRuleSources(base(mem, { isIgnoredLocal: () => { throw new Error("git missing"); } }));
+  assert.deepEqual(ids(r), []);
+  assert.ok(codes(r).includes("RULE_LOCAL_CHECK_FAILED"));
+  assert.equal(r.complete, false);
+});
+
+test("instruction file names that differ only in case are rejected as duplicates", () => {
+  const mem = makeMem({ [`${ROOT}/AGENTS.md`]: "a" });
+  const r = discoverRuleSources(base(mem, { instructionFiles: ["AGENTS.md", "agents.md"] }));
+  assert.ok(codes(r).includes("RULES_CONFIG_INVALID"));
+});
+
+test("a directory target with a trailing slash applies that directory's own AGENTS.md", () => {
+  const mem = makeMem({ [`${ROOT}/src/api/AGENTS.md`]: "api" });
+  const r = discoverRuleSources({ workspaceRoot: ROOT, homeDir: HOME, targets: ["src/api/"], fs: mem.fs });
+  assert.deepEqual(ids(r), ["subpath:src/api/AGENTS.md"]);
+});
+
+test("real filesystem: a symlinked ~/.nexus and a symlinked ancestor directory read nothing outside", async () => {
+  const fsp = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const tmp = fsp.mkdtempSync(path.join(os.tmpdir(), "rules-disc-dirlink-"));
+  try {
+    const root = path.join(tmp, "root");
+    const home = path.join(tmp, "home");
+    const outside = path.join(tmp, "outside");
+    for (const d of [root, home, outside]) fsp.mkdirSync(d, { recursive: true });
+    fsp.writeFileSync(path.join(outside, "AGENTS.md"), "SECRET");
+    fsp.symlinkSync(outside, path.join(home, ".nexus"));
+    fsp.symlinkSync(outside, path.join(root, "src"));
+    const r = discoverRuleSources({ workspaceRoot: root, homeDir: home, targets: ["src/a.ts"] });
+    assert.deepEqual(ids(r), []);
+    assert.ok(!JSON.stringify(r).includes("SECRET"));
+    assert.equal(r.complete, false);
+  } finally {
+    fsp.rmSync(tmp, { recursive: true, force: true });
+  }
+});

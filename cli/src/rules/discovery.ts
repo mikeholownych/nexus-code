@@ -29,6 +29,8 @@ export interface RuleFs {
   lstat(p: string): RuleFileStat;
   readdir(p: string): string[];
   readFile(p: string, maxBytes: number): { bytes: Uint8Array; stat: RuleFileStat };
+  /** Canonical path; when provided, every read must stay under the canonical root or home. */
+  realpath?(p: string): string;
 }
 
 export interface RuleSource {
@@ -78,6 +80,7 @@ const LOCAL_FILE = "AGENTS.local.md";
 export const nodeRuleFs: RuleFs = {
   lstat: (p) => nodeFs.lstatSync(p),
   readdir: (p) => nodeFs.readdirSync(p),
+  realpath: (p) => nodeFs.realpathSync(p),
   readFile(p, maxBytes) {
     const fd = nodeFs.openSync(p, nodeFs.constants.O_RDONLY | nodeFs.constants.O_NOFOLLOW | nodeFs.constants.O_NONBLOCK);
     try {
@@ -123,7 +126,7 @@ function note(ctx: Ctx, relPath: string, code: string, fatal = true): void {
 }
 
 export function validInstructionFiles(list: readonly string[]): boolean {
-  if (list.length < 1 || list.length > 8 || list[0] !== "AGENTS.md" || new Set(list).size !== list.length) return false;
+  if (list.length < 1 || list.length > 8 || list[0] !== "AGENTS.md" || new Set(list.map((n) => n.toLowerCase())).size !== list.length) return false;
   return list.every((n) => {
     const len = Buffer.byteLength(n);
     if (len < 1 || len > 128 || n === LOCAL_FILE || n === "." || n === "..") return false;
@@ -182,9 +185,23 @@ function precheck(ctx: Ctx, s: Spec): RuleFileStat | Outcome {
   return st;
 }
 
+/** True when the file's real parent directory is the canonical base or beneath it (no symlinked ancestor). */
+function contained(ctx: Ctx, s: Spec): boolean {
+  const realpath = ctx.fs.realpath;
+  if (!realpath) return true;
+  try {
+    const base = realpath.call(ctx.fs, s.tier === "global" ? ctx.home : ctx.root);
+    const dir = realpath.call(ctx.fs, path.dirname(s.abs));
+    return dir === base || dir.startsWith(base.endsWith("/") ? base : `${base}/`);
+  } catch {
+    return false;
+  }
+}
+
 function loadFile(ctx: Ctx, s: Spec): Outcome {
   const st = precheck(ctx, s);
   if (typeof st === "string") return st;
+  if (!contained(ctx, s)) return (note(ctx, s.rel, "RULE_PATH_ESCAPE"), "failed");
   const bytes = readChecked(ctx, s, st);
   if (typeof bytes === "string") return bytes;
   let text: string;
@@ -260,7 +277,13 @@ function loadLocal(ctx: Ctx): void {
   } catch (e) {
     if (isAbsent(e)) return;
   }
-  const ignored = ctx.input.isIgnoredLocal?.(LOCAL_FILE);
+  let ignored: boolean | undefined;
+  try {
+    ignored = ctx.input.isIgnoredLocal?.(LOCAL_FILE);
+  } catch {
+    note(ctx, LOCAL_FILE, "RULE_LOCAL_CHECK_FAILED");
+    return;
+  }
   const optIn = ignored === undefined && ctx.input.allowLocalOutsideGit === true;
   if (ignored === true || optIn) {
     loadFile(ctx, spec(ctx, "local", LOCAL_FILE, "."));
@@ -291,7 +314,8 @@ function loadSubpaths(ctx: Ctx, targets: readonly string[]): string[] {
 }
 
 function walkTarget(ctx: Ctx, target: string, walked: Map<string, boolean>): void {
-  const parts = path.posix.dirname(target) === "." ? [] : path.posix.dirname(target).split("/");
+  const dirPath = target.endsWith("/") ? target.slice(0, -1) : path.posix.dirname(target);
+  const parts = dirPath === "." ? [] : dirPath.split("/");
   if (parts.length > RULE_LIMITS.ancestorLevels) return note(ctx, target, "RULES_DEPTH_LIMIT");
   let dir = "";
   for (const part of parts) {
@@ -346,8 +370,14 @@ export function discoverRuleSources(input: DiscoverInput): RuleDiscovery {
     note(ctx, "instruction_files", "RULES_CONFIG_INVALID");
     return finalize(ctx, []);
   }
-  loadPrimary(ctx, "global", ".nexus", ["AGENTS.md"], false);
-  loadModules(ctx, "global");
+  if (!path.isAbsolute(input.workspaceRoot) || !path.isAbsolute(input.homeDir)) {
+    note(ctx, "roots", "RULES_CONFIG_INVALID");
+    return finalize(ctx, []);
+  }
+  if (checkDir(ctx, "global", ".nexus")) {
+    loadPrimary(ctx, "global", ".nexus", ["AGENTS.md"], false);
+    loadModules(ctx, "global");
+  }
   loadPrimary(ctx, "project", "", ctx.names, ctx.firstOnly);
   loadModules(ctx, "project");
   const targets = loadSubpaths(ctx, input.targets);
