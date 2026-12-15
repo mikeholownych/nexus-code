@@ -22,7 +22,10 @@ export interface StreamEvidence {
   readonly sha256: string;
   readonly redactedHead: string;
   readonly redactedTail: string;
+  /** The head/tail excerpt does not cover the whole stream (gapBytes are the bytes in between). */
   readonly truncated: boolean;
+  /** Bytes were dropped before hashing or report parsing, so any report derived from the stream is untrusted. */
+  readonly captureTruncated: boolean;
   readonly decodeError: boolean;
   readonly gapBytes: number;
 }
@@ -94,6 +97,7 @@ const MAX_ERRORS = 100;
 const MAX_REQUIREMENT_IDS = 64;
 const MAX_ID_BYTES = 128;
 const EXCERPT_BYTES = 8192;
+const bytes = (v: string): number => Buffer.byteLength(v, "utf8");
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const SIGNAL_RE = /^SIG[A-Z0-9]{1,16}$/;
@@ -102,10 +106,10 @@ const GIT_ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 const CONTROL = /[\u0000-\u001f\u007f]/;
-const FAILURE_KINDS: readonly string[] = [
+export const FAILURE_KINDS: readonly string[] = Object.freeze([
   "PRODUCT_FAILURE", "SETUP_ERROR", "TIMEOUT", "CANCELLED", "SIGNAL", "SPAWN_ERROR",
   "UNKNOWN_EXIT", "STALE_CANDIDATE", "EVIDENCE_INCOMPLETE", "POLICY_REFUSAL",
-];
+]);
 
 // ------------------------------------------------------------------ validation infrastructure
 
@@ -176,7 +180,7 @@ const nullable = (leaf: Leaf): Leaf => (c, v, p) => (v === null ? null : leaf(c,
 
 const int = (min: number): Leaf => (c, v, p) => {
   if (typeof v !== "number" || !Number.isFinite(v)) return bad(c, p, "WRONG_TYPE");
-  return Number.isSafeInteger(v) && v >= min ? v : bad(c, p, "OUT_OF_RANGE");
+  return Number.isSafeInteger(v) && v >= min && !Object.is(v, -0) ? v : bad(c, p, "OUT_OF_RANGE");
 };
 
 const pattern = (re: RegExp, max: number, code: string): Leaf => (c, v, p) => {
@@ -226,13 +230,16 @@ const requirementIds: Leaf = (c, v, p) => {
 // ------------------------------------------------------------------ schema
 
 const streamPost: Post = (c, o, p) => {
-  const n = o["byteCount"] as number;
-  const gap = o["gapBytes"] as number;
+  const missing = (o["byteCount"] as number) - bytes(o["redactedHead"] as string) - bytes(o["redactedTail"] as string);
   const empty = o["sha256"] === EMPTY_SHA256;
-  const inconsistent =
-    gap > n || (!o["truncated"] && gap > 0)
-    || (n === 0 ? !empty || o["redactedHead"] !== "" || o["redactedTail"] !== "" : empty);
-  if (inconsistent) err(c, p, "STREAM_INCONSISTENT");
+  const truncated = o["truncated"] === true;
+  const consistent =
+    missing >= 0 && (o["byteCount"] === 0) === empty && (missing === 0 || truncated) && o["gapBytes"] === (truncated ? missing : 0);
+  if (!consistent) err(c, p, "STREAM_INCONSISTENT");
+};
+
+const verdictPost: Post = (c, o, p) => {
+  if ((o["status"] === "PASSED") !== (o["failureKind"] === null)) err(c, p, "VERDICT_INCONSISTENT");
 };
 
 const processPost: Post = (c, o, p) => {
@@ -241,7 +248,7 @@ const processPost: Post = (c, o, p) => {
 
 const STREAM = group({
   byteCount: int(0), sha256, redactedHead: text({ max: EXCERPT_BYTES }), redactedTail: text({ max: EXCERPT_BYTES }),
-  truncated: bool, decodeError: bool, gapBytes: int(0),
+  truncated: bool, captureTruncated: bool, decodeError: bool, gapBytes: int(0),
 }, streamPost);
 
 const SCHEMA: Readonly<Record<string, Leaf>> = {
@@ -265,7 +272,7 @@ const SCHEMA: Readonly<Record<string, Leaf>> = {
     status: oneOf("PASSED", "FAILED", "INCOMPLETE"), failureKind: nullable(oneOf(...FAILURE_KINDS)),
     executed: nullable(int(0)), passed: nullable(int(0)), failed: nullable(int(0)), skipped: nullable(int(0)),
     filtering: nullable(bool), definitionBound: bool, deliverableBound: bool, diagnosticSignature: nullable(sha256),
-  }),
+  }, verdictPost),
 };
 const ROOT = group(SCHEMA);
 
@@ -289,8 +296,18 @@ export interface CheckExpectation {
   readonly kind: CheckKind;
   readonly definitionDigest: string;
   readonly currentTreeHash: string;
+  readonly currentMaterialHash: string;
   readonly candidateId: string;
   readonly requirementIds: readonly string[];
+  readonly scopeRevision: number;
+  readonly goalId: string;
+  readonly attemptId: string;
+  readonly planDigest: string;
+  readonly policyDigest: string;
+  readonly repoId: string;
+  readonly head: string;
+  /** Absolute, normalized, no ".." or "." segments, no trailing slash (except "/"). */
+  readonly worktreeRoot: string;
   /** Maximum skipped tests tolerated for kind "test". Default 0. */
   readonly maxSkipped?: number;
 }
@@ -302,10 +319,12 @@ export interface Qualification {
 }
 
 export const QUALIFICATION_REASONS: readonly string[] = Object.freeze([
-  "CANCELLED", "CANDIDATE_MISMATCH", "CLEANUP_INCOMPLETE", "COUNTS_MISSING", "COUNT_INCONSISTENT", "DECODE_ERROR",
-  "DEFINITION_DRIFT", "DEFINITION_UNBOUND", "DELIVERABLE_CHANGED", "DELIVERABLE_UNBOUND", "ENFORCEMENT_NOT_APPLIED",
-  "EXIT_NONZERO", "EXIT_UNKNOWN", "EXPECTATION_INVALID", "FILTERED", "FILTERING_UNKNOWN", "INVALID_EVIDENCE",
-  "MATERIAL_CHANGED", "NOOP_COMMAND", "NO_EVIDENCE", "REQUIREMENT_UNCOVERED", "SIGNALED", "SKIPPED_OVER_POLICY",
+  "ATTEMPT_MISMATCH", "CANCELLED", "CANDIDATE_MISMATCH", "CLEANUP_INCOMPLETE", "COUNTS_MISSING", "COUNT_INCONSISTENT",
+  "CWD_OUTSIDE_WORKTREE", "DECODE_ERROR", "DEFINITION_DRIFT", "DEFINITION_UNBOUND", "DELIVERABLE_CHANGED",
+  "DELIVERABLE_UNBOUND", "ENFORCEMENT_NOT_APPLIED", "EXIT_NONZERO", "EXIT_UNKNOWN", "EXPECTATION_INVALID",
+  "FAILURE_KIND_PRESENT", "FILTERED", "FILTERING_UNKNOWN", "GOAL_MISMATCH", "HEAD_MISMATCH", "INVALID_EVIDENCE",
+  "MATERIAL_CHANGED", "MATERIAL_STALE", "NOOP_COMMAND", "NO_EVIDENCE", "NO_PASSING_TESTS", "PLAN_MISMATCH",
+  "POLICY_MISMATCH", "REPO_MISMATCH", "REQUIREMENT_UNCOVERED", "SCOPE_MISMATCH", "SIGNALED", "SKIPPED_OVER_POLICY",
   "SPAWN_ERROR", "STALE_TREE", "STATUS_NOT_PASSED", "TESTS_FAILED", "TIMED_OUT", "TRUNCATED_REPORT",
 ]);
 
@@ -313,22 +332,78 @@ interface Expect {
   readonly kind: CheckKind;
   readonly definitionDigest: string;
   readonly currentTreeHash: string;
+  readonly currentMaterialHash: string;
   readonly candidateId: string;
   readonly requirementIds: readonly string[];
+  readonly scopeRevision: number;
+  readonly goalId: string;
+  readonly attemptId: string;
+  readonly planDigest: string;
+  readonly policyDigest: string;
+  readonly repoId: string;
+  readonly head: string;
+  readonly worktreeRoot: string;
   readonly maxSkipped: number;
 }
 
-function parseExpectation(raw: unknown): Expect | undefined {
+const EXPECTATION_KEYS = [
+  "kind", "definitionDigest", "currentTreeHash", "currentMaterialHash", "candidateId", "requirementIds", "scopeRevision",
+  "goalId", "attemptId", "planDigest", "policyDigest", "repoId", "head", "worktreeRoot", "maxSkipped",
+] as const;
+
+/** Reads each known own data property exactly once; an accessor makes the whole object untrusted. */
+function dataFields(raw: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
   if (!plainObject(raw)) return undefined;
-  const { kind, definitionDigest, currentTreeHash, candidateId, requirementIds: ids, maxSkipped = 0 } = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const k of keys) {
+    const d = Object.getOwnPropertyDescriptor(raw, k);
+    if (!d) continue;
+    if (!("value" in d)) return undefined;
+    out[k] = d.value;
+  }
+  return out;
+}
+
+/** Copies 1..64 well-formed ids out of a dense array of data properties; the caller's array is never read again. */
+function copyIds(v: unknown): string[] | undefined {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_REQUIREMENT_IDS || Object.keys(v).length !== v.length) return undefined;
+  const out: string[] = [];
+  for (let i = 0; i < v.length; i++) {
+    const d = Object.getOwnPropertyDescriptor(v, i);
+    if (!d || !("value" in d) || typeof d.value !== "string" || !ID_RE.test(d.value)) return undefined;
+    out.push(d.value);
+  }
+  return out;
+}
+
+/** Absolute, "/"-separated, no empty, "." or ".." segment, no backslash, no trailing slash except the root itself. */
+function normalizedAbsolute(v: string): boolean {
+  if (v.length > 4096 || !v.startsWith("/") || v.includes("\\") || CONTROL.test(v)) return false;
+  return v === "/" || v.slice(1).split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+}
+
+function insideWorktree(cwd: string, root: string): boolean {
+  if (!normalizedAbsolute(cwd)) return false;
+  return cwd === root || root === "/" || cwd.startsWith(`${root}/`);
+}
+
+const isString = (v: unknown, re: RegExp): v is string => typeof v === "string" && re.test(v);
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0);
+
+function parseExpectation(raw: unknown): Expect | undefined {
+  const f = dataFields(raw, EXPECTATION_KEYS);
+  if (!f) return undefined;
+  const ids = copyIds(f["requirementIds"]);
+  const maxSkipped = "maxSkipped" in f ? f["maxSkipped"] : 0;
   const valid =
-    (kind === "test" || kind === "build" || kind === "lint")
-    && typeof definitionDigest === "string" && SHA256_RE.test(definitionDigest)
-    && typeof currentTreeHash === "string" && GIT_ID_RE.test(currentTreeHash)
-    && typeof candidateId === "string" && ID_RE.test(candidateId)
-    && Array.isArray(ids) && ids.length <= MAX_REQUIREMENT_IDS && ids.every((x) => typeof x === "string" && ID_RE.test(x))
-    && typeof maxSkipped === "number" && Number.isSafeInteger(maxSkipped) && maxSkipped >= 0;
-  return valid ? { kind, definitionDigest, currentTreeHash, candidateId, requirementIds: ids, maxSkipped } as Expect : undefined;
+    (f["kind"] === "test" || f["kind"] === "build" || f["kind"] === "lint") && ids !== undefined
+    && isString(f["definitionDigest"], SHA256_RE) && isString(f["currentMaterialHash"], SHA256_RE)
+    && isString(f["planDigest"], SHA256_RE) && isString(f["policyDigest"], SHA256_RE)
+    && isString(f["currentTreeHash"], GIT_ID_RE) && isString(f["head"], GIT_ID_RE)
+    && isString(f["candidateId"], ID_RE) && isString(f["goalId"], ID_RE) && isString(f["attemptId"], ID_RE)
+    && isString(f["repoId"], ID_RE) && isCount(f["scopeRevision"]) && isCount(maxSkipped)
+    && typeof f["worktreeRoot"] === "string" && normalizedAbsolute(f["worktreeRoot"]);
+  return valid ? ({ ...f, requirementIds: ids, maxSkipped } as unknown as Expect) : undefined;
 }
 
 function processReasons(e: GoalCheckEvidence): string[] {
@@ -343,22 +418,34 @@ function processReasons(e: GoalCheckEvidence): string[] {
   if (p.cleanup !== "complete") out.push("CLEANUP_INCOMPLETE");
   if (p.enforcement !== "enforced") out.push("ENFORCEMENT_NOT_APPLIED");
   if (e.verdict.status !== "PASSED") out.push("STATUS_NOT_PASSED");
+  if (e.verdict.failureKind !== null) out.push("FAILURE_KIND_PRESENT");
   if (e.streams.stdout.decodeError || e.streams.stderr.decodeError) out.push("DECODE_ERROR");
   if (e.identity.display.trim() === "") out.push("NOOP_COMMAND");
   return out;
 }
 
 function bindingReasons(e: GoalCheckEvidence, x: Expect): string[] {
-  const out: string[] = [];
-  if (e.identity.definitionDigest !== x.definitionDigest) out.push("DEFINITION_DRIFT");
-  if (e.candidate.treeAfter !== x.currentTreeHash) out.push("STALE_TREE");
-  if (e.candidate.treeBefore !== e.candidate.treeAfter) out.push("DELIVERABLE_CHANGED");
-  if (e.candidate.materialHashBefore !== e.candidate.materialHashAfter) out.push("MATERIAL_CHANGED");
-  if (e.candidate.candidateId !== x.candidateId) out.push("CANDIDATE_MISMATCH");
-  if (!x.requirementIds.every((r) => e.identity.requirementIds.includes(r))) out.push("REQUIREMENT_UNCOVERED");
-  if (!e.verdict.definitionBound) out.push("DEFINITION_UNBOUND");
-  if (!e.verdict.deliverableBound) out.push("DELIVERABLE_UNBOUND");
-  return out;
+  const { identity: i, candidate: k, verdict: v } = e;
+  const checks: ReadonlyArray<readonly [boolean, string]> = [
+    [i.definitionDigest !== x.definitionDigest, "DEFINITION_DRIFT"],
+    [k.treeAfter !== x.currentTreeHash, "STALE_TREE"],
+    [k.treeBefore !== k.treeAfter, "DELIVERABLE_CHANGED"],
+    [k.materialHashBefore !== k.materialHashAfter, "MATERIAL_CHANGED"],
+    [k.materialHashAfter !== x.currentMaterialHash, "MATERIAL_STALE"],
+    [k.candidateId !== x.candidateId, "CANDIDATE_MISMATCH"],
+    [k.scopeRevision !== x.scopeRevision, "SCOPE_MISMATCH"],
+    [i.goalId !== x.goalId, "GOAL_MISMATCH"],
+    [i.attemptId !== x.attemptId, "ATTEMPT_MISMATCH"],
+    [i.planDigest !== x.planDigest, "PLAN_MISMATCH"],
+    [i.policyDigest !== x.policyDigest, "POLICY_MISMATCH"],
+    [k.repoId !== x.repoId, "REPO_MISMATCH"],
+    [k.head !== x.head, "HEAD_MISMATCH"],
+    [!insideWorktree(i.cwd, x.worktreeRoot), "CWD_OUTSIDE_WORKTREE"],
+    [!x.requirementIds.every((r) => i.requirementIds.includes(r)), "REQUIREMENT_UNCOVERED"],
+    [!v.definitionBound, "DEFINITION_UNBOUND"],
+    [!v.deliverableBound, "DELIVERABLE_UNBOUND"],
+  ];
+  return checks.filter(([hit]) => hit).map(([, code]) => code);
 }
 
 function countReasons(v: GoalCheckEvidence["verdict"], maxSkipped: number): string[] {
@@ -366,15 +453,16 @@ function countReasons(v: GoalCheckEvidence["verdict"], maxSkipped: number): stri
   if (executed === null || passed === null || failed === null || skipped === null) return ["COUNTS_MISSING"];
   const out: string[] = [];
   if (executed === 0) out.push("NOOP_COMMAND");
+  if (passed + failed + skipped !== executed) out.push("COUNT_INCONSISTENT");
   if (failed > 0) out.push("TESTS_FAILED");
-  if (passed + skipped > executed) out.push("COUNT_INCONSISTENT");
+  if (executed > 0 && passed === 0) out.push("NO_PASSING_TESTS");
   if (skipped > maxSkipped) out.push("SKIPPED_OVER_POLICY");
   return out;
 }
 
 function testReasons(e: GoalCheckEvidence, x: Expect): string[] {
   const out = countReasons(e.verdict, x.maxSkipped);
-  if (e.streams.stdout.truncated || e.streams.stderr.truncated) out.push("TRUNCATED_REPORT");
+  if (e.streams.stdout.captureTruncated || e.streams.stderr.captureTruncated) out.push("TRUNCATED_REPORT");
   if (e.verdict.filtering === true) out.push("FILTERED");
   else if (e.verdict.filtering === null) out.push("FILTERING_UNKNOWN");
   return out;
@@ -440,19 +528,21 @@ interface PlanState {
   requiredSeen: number;
 }
 
+/** Copies the four known fields out of data properties; accessors and foreign shapes are bad items. */
 function readItem(raw: unknown): PlanItem | undefined {
-  if (!plainObject(raw)) return undefined;
-  const { ordinal, checkId, requirement, outcome } = raw;
+  const f = dataFields(raw, ["ordinal", "checkId", "requirement", "outcome"]);
+  if (!f) return undefined;
+  const { ordinal, checkId, requirement, outcome } = f;
   const ok =
     typeof ordinal === "number" && typeof checkId === "string" && ID_RE.test(checkId)
     && (requirement === "required" || requirement === "advisory") && OUTCOMES.includes(outcome);
-  return ok ? (raw as unknown as PlanItem) : undefined;
+  return ok ? { ordinal, checkId, requirement, outcome } as PlanItem : undefined;
 }
 
 function checkOrdinal(s: PlanState, item: PlanItem, index: number): void {
   const flag = (code: string) => s.violations.push({ index, code });
   const n = item.ordinal;
-  if (!Number.isSafeInteger(n) || n < 0) return void flag("ORDINAL_INVALID");
+  if (!Number.isSafeInteger(n) || n < 0 || Object.is(n, -0)) return void flag("ORDINAL_INVALID");
   if (s.ordinals.has(n)) return void flag("ORDINAL_DUPLICATE");
   if (n < s.expected) flag("ORDINAL_OUT_OF_ORDER");
   else if (n > s.expected) flag("ORDINAL_GAP");
@@ -476,8 +566,17 @@ function planFailure(code: string): SerialPlanResult {
   return deepFreeze({ verdict: "INCOMPLETE" as const, firstFailureIndex: null, valid: false, violations: [{ index: -1, code }] });
 }
 
+const STRUCTURAL = new Set([
+  "BAD_ITEM", "ORDINAL_GAP", "ORDINAL_DUPLICATE", "DUPLICATE_CHECK_ID", "ORDINAL_OUT_OF_ORDER", "ORDINAL_INVALID",
+]);
+
+/** A malformed plan up to and including the stopping check cannot establish that this check was the first failure. */
+function stopIsTrustworthy(s: PlanState, stop: { index: number }): boolean {
+  return !s.violations.some((v) => STRUCTURAL.has(v.code) && v.index <= stop.index);
+}
+
 function planVerdict(s: PlanState): SerialPlanResult["verdict"] {
-  if (s.stop) return s.stop.outcome === "FAILED" ? "FAILED" : "INCOMPLETE";
+  if (s.stop) return s.stop.outcome === "FAILED" && stopIsTrustworthy(s, s.stop) ? "FAILED" : "INCOMPLETE";
   if (s.violations.length > 0) return "INCOMPLETE";
   if (s.requiredSeen === 0) {
     s.violations.push({ index: -1, code: "NO_REQUIRED_CHECK" });

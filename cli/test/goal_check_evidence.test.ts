@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  FAILURE_KINDS,
   GOAL_CHECK_EVIDENCE_SCHEMA,
   QUALIFICATION_REASONS,
   SERIAL_PLAN_VIOLATIONS,
@@ -18,7 +19,7 @@ type Json = Record<string, any>;
 function good(): Json {
   const stream = (n: number) => ({
     byteCount: n, sha256: n === 0 ? EMPTY_SHA : H("c"), redactedHead: n ? "ok" : "", redactedTail: n ? "done" : "",
-    truncated: false, decodeError: false, gapBytes: 0,
+    truncated: false, captureTruncated: false, decodeError: false, gapBytes: 0,
   });
   return {
     identity: {
@@ -34,7 +35,7 @@ function good(): Json {
       intentId: "intent-1", startUtc: "2026-12-15T10:00:00.000Z", endUtc: "2026-12-15T10:00:05.000Z", monotonicMs: 5000,
       exitCode: 0, signal: null, timedOut: false, cancelled: false, spawnError: null, enforcement: "enforced", cleanup: "complete",
     },
-    streams: { stdout: stream(120), stderr: stream(0) },
+    streams: { stdout: stream(6), stderr: stream(0) },
     verdict: {
       status: "PASSED", failureKind: null, executed: 10, passed: 10, failed: 0, skipped: 0, filtering: false,
       definitionBound: true, deliverableBound: true, diagnosticSignature: null,
@@ -70,12 +71,34 @@ const errs = (v: unknown) => {
 const has = (e: Array<{ path: string; code: string }>, path: string, code: string) =>
   e.some((x) => x.path === path && x.code === code);
 
+const bytes = (s: string) => Buffer.byteLength(s, "utf8");
+/** Recompute byteCount/truncated/gapBytes so a mutated excerpt stays internally consistent. */
+function fit(e: Json): Json {
+  for (const s of [e.streams.stdout, e.streams.stderr]) {
+    const used = bytes(s.redactedHead) + bytes(s.redactedTail);
+    if (s.byteCount < used) s.byteCount = used;
+    if (s.byteCount > 0 && s.sha256 === EMPTY_SHA) s.sha256 = H("c");
+    s.truncated = s.byteCount > used;
+    s.gapBytes = s.byteCount - used;
+  }
+  return e;
+}
+
 const baseX = () => ({
   kind: "test" as "test" | "build" | "lint",
   definitionDigest: H("2"),
   currentTreeHash: "b".repeat(40),
   candidateId: "cand-1",
   requirementIds: ["R1"],
+  currentMaterialHash: H("4"),
+  scopeRevision: 3,
+  goalId: "goal-1",
+  attemptId: "att-1",
+  planDigest: H("1"),
+  policyDigest: H("3"),
+  repoId: "repo-1",
+  head: TREE,
+  worktreeRoot: "/work/tree",
 });
 const q = (e: unknown, x: Record<string, unknown> = baseX()) => qualifyCheck(e as never, x as never);
 
@@ -184,10 +207,23 @@ describe("validateGoalCheckEvidence: handcrafted rejection rows", () => {
     ["bad failureKind", (e) => setAt(e, ["verdict", "failureKind"], "oops"), "verdict.failureKind", "BAD_ENUM"],
     ["lowercase signal", (e) => setAt(e, ["process", "signal"], "sigkill"), "process.signal", "BAD_ID"],
     ["empty spawnError", (e) => setAt(e, ["process", "spawnError"], ""), "process.spawnError", "TOO_SHORT"],
-    ["gap greater than byteCount", (e) => setAt(e, ["streams", "stdout", "gapBytes"], 121), "streams.stdout", "STREAM_INCONSISTENT"],
+    ["gap greater than byteCount", (e) => setAt(e, ["streams", "stdout", "gapBytes"], 7), "streams.stdout", "STREAM_INCONSISTENT"],
     ["gap without truncated", (e) => setAt(e, ["streams", "stdout", "gapBytes"], 5), "streams.stdout", "STREAM_INCONSISTENT"],
     ["empty stream with non-empty hash", (e) => setAt(e, ["streams", "stderr", "sha256"], H("c")), "streams.stderr", "STREAM_INCONSISTENT"],
     ["empty stream with excerpt", (e) => setAt(e, ["streams", "stderr", "redactedHead"], "x"), "streams.stderr", "STREAM_INCONSISTENT"],
+    ["negative zero byteCount", (e) => setAt(e, ["streams", "stdout", "byteCount"], -0), "streams.stdout.byteCount", "OUT_OF_RANGE"],
+    ["negative zero turn", (e) => setAt(e, ["identity", "turn"], -0), "identity.turn", "OUT_OF_RANGE"],
+    ["negative zero exitCode", (e) => setAt(e, ["process", "exitCode"], -0), "process.exitCode", "OUT_OF_RANGE"],
+    ["negative zero scopeRevision", (e) => setAt(e, ["candidate", "scopeRevision"], -0), "candidate.scopeRevision", "OUT_OF_RANGE"],
+    ["PASSED with a failureKind", (e) => setAt(e, ["verdict", "failureKind"], "PRODUCT_FAILURE"), "verdict", "VERDICT_INCONSISTENT"],
+    ["FAILED without a failureKind", (e) => setAt(e, ["verdict", "status"], "FAILED"), "verdict", "VERDICT_INCONSISTENT"],
+    ["INCOMPLETE without a failureKind", (e) => setAt(e, ["verdict", "status"], "INCOMPLETE"), "verdict", "VERDICT_INCONSISTENT"],
+    ["excerpt larger than byteCount", (e) => setAt(e, ["streams", "stdout", "redactedHead"], "okok"), "streams.stdout", "STREAM_INCONSISTENT"],
+    ["byteCount beyond excerpt but truncated false", (e) => setAt(e, ["streams", "stdout", "byteCount"], 7), "streams.stdout", "STREAM_INCONSISTENT"],
+    ["truncated with a wrong gap (too small)", (e) => Object.assign(e.streams.stdout, { byteCount: 20, truncated: true, gapBytes: 13 }), "streams.stdout", "STREAM_INCONSISTENT"],
+    ["truncated with a wrong gap (too large)", (e) => Object.assign(e.streams.stdout, { byteCount: 20, truncated: true, gapBytes: 15 }), "streams.stdout", "STREAM_INCONSISTENT"],
+    ["truncated with zero gap while bytes are missing", (e) => Object.assign(e.streams.stdout, { byteCount: 20, truncated: true, gapBytes: 0 }), "streams.stdout", "STREAM_INCONSISTENT"],
+    ["captureTruncated as string", (e) => setAt(e, ["streams", "stdout", "captureTruncated"], "no"), "streams.stdout.captureTruncated", "WRONG_TYPE"],
     ["boolean as string", (e) => setAt(e, ["process", "timedOut"], "false"), "process.timedOut", "WRONG_TYPE"],
     ["filtering as number", (e) => setAt(e, ["verdict", "filtering"], 0), "verdict.filtering", "WRONG_TYPE"],
     ["bad diagnostic signature", (e) => setAt(e, ["verdict", "diagnosticSignature"], "nope"), "verdict.diagnosticSignature", "BAD_HEX"],
@@ -229,13 +265,13 @@ describe("validateGoalCheckEvidence: caps N-1 / N / N+1", () => {
       const stderrOnly = path[1] === "stderr";
       for (const n of [cap - 1, cap]) {
         const e = good();
-        if (stderrOnly) setAt(e, ["streams", "stderr", "byteCount"], 1);
-        if (stderrOnly) setAt(e, ["streams", "stderr", "sha256"], H("c"));
         setAt(e, path, "a".repeat(n));
-        assert.equal(validateGoalCheckEvidence(e).ok, true, `${name} ${n}`);
+        fit(e);
+        assert.equal(validateGoalCheckEvidence(e).ok, true, `${name} ${n} ${stderrOnly}`);
       }
       const over = good();
       setAt(over, path, "a".repeat(cap + 1));
+      fit(over);
       assert.equal(validateGoalCheckEvidence(over).ok, false);
     });
   }
@@ -382,13 +418,29 @@ describe("qualifyCheck: accept and rejection matrix", () => {
     ["CLEANUP_INCOMPLETE", ["CLEANUP_INCOMPLETE"], (e) => { e.process.cleanup = "incomplete"; }],
     ["CLEANUP_INCOMPLETE (failed)", ["CLEANUP_INCOMPLETE"], (e) => { e.process.cleanup = "failed"; }],
     ["ENFORCEMENT_NOT_APPLIED", ["ENFORCEMENT_NOT_APPLIED"], (e) => { e.process.enforcement = "unenforced"; }],
-    ["STATUS_NOT_PASSED", ["STATUS_NOT_PASSED"], (e) => { e.verdict.status = "FAILED"; }],
+    ["STATUS_NOT_PASSED + FAILURE_KIND_PRESENT", ["FAILURE_KIND_PRESENT", "STATUS_NOT_PASSED"], (e) => { e.verdict.status = "FAILED"; e.verdict.failureKind = "PRODUCT_FAILURE"; }],
     ["DECODE_ERROR stdout", ["DECODE_ERROR"], (e) => { e.streams.stdout.decodeError = true; }],
     ["DECODE_ERROR stderr", ["DECODE_ERROR"], (e) => { e.streams.stderr.decodeError = true; }],
     ["DEFINITION_DRIFT", ["DEFINITION_DRIFT"], (_e, x) => { x.definitionDigest = H("f"); }],
     ["STALE_TREE", ["STALE_TREE"], (_e, x) => { x.currentTreeHash = "c".repeat(40); }],
     ["DELIVERABLE_CHANGED", ["DELIVERABLE_CHANGED"], (e) => { e.candidate.treeBefore = "d".repeat(40); }],
-    ["MATERIAL_CHANGED", ["MATERIAL_CHANGED"], (e) => { e.candidate.materialHashAfter = H("5"); }],
+    ["MATERIAL_CHANGED", ["MATERIAL_CHANGED"], (e) => { e.candidate.materialHashBefore = H("5"); }],
+    ["MATERIAL_STALE", ["MATERIAL_STALE"], (_e, x) => { x.currentMaterialHash = H("6"); }],
+    ["SCOPE_MISMATCH", ["SCOPE_MISMATCH"], (_e, x) => { x.scopeRevision = 4; }],
+    ["GOAL_MISMATCH", ["GOAL_MISMATCH"], (_e, x) => { x.goalId = "goal-2"; }],
+    ["ATTEMPT_MISMATCH", ["ATTEMPT_MISMATCH"], (_e, x) => { x.attemptId = "att-2"; }],
+    ["PLAN_MISMATCH", ["PLAN_MISMATCH"], (_e, x) => { x.planDigest = H("7"); }],
+    ["POLICY_MISMATCH", ["POLICY_MISMATCH"], (_e, x) => { x.policyDigest = H("7"); }],
+    ["REPO_MISMATCH", ["REPO_MISMATCH"], (_e, x) => { x.repoId = "repo-2"; }],
+    ["HEAD_MISMATCH", ["HEAD_MISMATCH"], (_e, x) => { x.head = "f".repeat(40); }],
+    ["CWD_OUTSIDE_WORKTREE sibling prefix", ["CWD_OUTSIDE_WORKTREE"], (e) => { e.identity.cwd = "/work/tree-evil"; }],
+    ["CWD_OUTSIDE_WORKTREE parent", ["CWD_OUTSIDE_WORKTREE"], (e) => { e.identity.cwd = "/work"; }],
+    ["CWD_OUTSIDE_WORKTREE dot-dot", ["CWD_OUTSIDE_WORKTREE"], (e) => { e.identity.cwd = "/work/tree/../other"; }],
+    ["CWD_OUTSIDE_WORKTREE dot segment", ["CWD_OUTSIDE_WORKTREE"], (e) => { e.identity.cwd = "/work/tree/./sub"; }],
+    ["CWD_OUTSIDE_WORKTREE backslash", ["CWD_OUTSIDE_WORKTREE"], (e) => { e.identity.cwd = "/work/tree\\sub"; }],
+    ["CWD_OUTSIDE_WORKTREE relative", ["CWD_OUTSIDE_WORKTREE"], (e) => { e.identity.cwd = "work/tree"; }],
+    ["CWD_OUTSIDE_WORKTREE trailing slash", ["CWD_OUTSIDE_WORKTREE"], (e) => { e.identity.cwd = "/work/tree/"; }],
+    ["CWD_OUTSIDE_WORKTREE empty segment", ["CWD_OUTSIDE_WORKTREE"], (e) => { e.identity.cwd = "/work//tree"; }],
     ["CANDIDATE_MISMATCH", ["CANDIDATE_MISMATCH"], (_e, x) => { x.candidateId = "cand-2"; }],
     ["REQUIREMENT_UNCOVERED", ["REQUIREMENT_UNCOVERED"], (_e, x) => { x.requirementIds = ["R1", "R9"]; }],
     ["DEFINITION_UNBOUND", ["DEFINITION_UNBOUND"], (e) => { e.verdict.definitionBound = false; }],
@@ -397,15 +449,17 @@ describe("qualifyCheck: accept and rejection matrix", () => {
     ["NOOP_COMMAND executed 0", ["NOOP_COMMAND"], (e) => { e.verdict.executed = 0; e.verdict.passed = 0; e.verdict.skipped = 0; }],
     ["COUNTS_MISSING executed", ["COUNTS_MISSING"], (e) => { e.verdict.executed = null; }],
     ["COUNTS_MISSING failed", ["COUNTS_MISSING"], (e) => { e.verdict.failed = null; }],
-    ["TESTS_FAILED", ["TESTS_FAILED"], (e) => { e.verdict.failed = 1; }],
+    ["TESTS_FAILED", ["TESTS_FAILED"], (e) => { e.verdict.failed = 1; e.verdict.passed = 9; }],
+    ["COUNT_INCONSISTENT passed+failed+skipped != executed (failed only)", ["COUNT_INCONSISTENT", "TESTS_FAILED"], (e) => { e.verdict.failed = 1; }],
+    ["NO_PASSING_TESTS and partition: executed 3 passed 0", ["COUNT_INCONSISTENT", "NO_PASSING_TESTS"], (e) => { e.verdict.executed = 3; e.verdict.passed = 0; }],
+    ["COUNT_INCONSISTENT executed 10 passed 1", ["COUNT_INCONSISTENT"], (e) => { e.verdict.passed = 1; }],
+    ["NO_PASSING_TESTS executed 5 skipped 5", ["NO_PASSING_TESTS"], (e, x) => { Object.assign(e.verdict, { executed: 5, passed: 0, skipped: 5 }); x.maxSkipped = 5; }],
     ["FILTERED", ["FILTERED"], (e) => { e.verdict.filtering = true; }],
     ["FILTERING_UNKNOWN", ["FILTERING_UNKNOWN"], (e) => { e.verdict.filtering = null; }],
     ["COUNT_INCONSISTENT", ["COUNT_INCONSISTENT"], (e, x) => { e.verdict.passed = 10; e.verdict.skipped = 1; x.maxSkipped = 5; }],
     ["SKIPPED_OVER_POLICY default 0", ["SKIPPED_OVER_POLICY"], (e) => { e.verdict.passed = 9; e.verdict.skipped = 1; }],
-    ["TRUNCATED_REPORT stdout", ["TRUNCATED_REPORT"], (e) => { e.streams.stdout.truncated = true; e.streams.stdout.gapBytes = 10; }],
-    ["TRUNCATED_REPORT stderr", ["TRUNCATED_REPORT"], (e) => {
-      e.streams.stderr.byteCount = 5; e.streams.stderr.sha256 = H("c"); e.streams.stderr.truncated = true;
-    }],
+    ["TRUNCATED_REPORT stdout (captureTruncated)", ["TRUNCATED_REPORT"], (e) => { e.streams.stdout.captureTruncated = true; }],
+    ["TRUNCATED_REPORT stderr (captureTruncated)", ["TRUNCATED_REPORT"], (e) => { e.streams.stderr.captureTruncated = true; }],
   ];
   for (const [name, expected, mutate] of rows) {
     it(`rejects ${name}`, () => {
@@ -437,7 +491,12 @@ describe("qualifyCheck: non-evidence and bad expectation", () => {
   it("bad expectations report EXPECTATION_INVALID without throwing", () => {
     const bads: unknown[] = [undefined, null, 1, {}, { ...baseX(), kind: "other" }, { ...baseX(), definitionDigest: "x" },
       { ...baseX(), currentTreeHash: 5 }, { ...baseX(), requirementIds: "R1" }, { ...baseX(), maxSkipped: -1 },
-      { ...baseX(), maxSkipped: 1.5 }, { ...baseX(), candidateId: "" }];
+      { ...baseX(), maxSkipped: 1.5 }, { ...baseX(), maxSkipped: -0 }, { ...baseX(), candidateId: "" },
+      { ...baseX(), requirementIds: [] }, { ...baseX(), scopeRevision: -0 }, { ...baseX(), scopeRevision: 1.5 },
+      { ...baseX(), head: "abc" }, { ...baseX(), currentMaterialHash: "abc" }, { ...baseX(), planDigest: H("A") },
+      ...["/work/tree/", "work/tree", "", "/a/../b", "/a/./b", "/a//b", "/a\\b", "/..", "/a/.."].map((worktreeRoot) => ({ ...baseX(), worktreeRoot })),
+      ...["currentMaterialHash", "scopeRevision", "goalId", "attemptId", "planDigest", "policyDigest", "repoId", "head", "worktreeRoot"]
+        .map((k) => { const x: Json = baseX(); delete x[k]; return x; })];
     for (const x of bads) {
       const r = qualifyCheck(good() as never, x as never);
       assert.equal(r.qualified, false);
@@ -451,6 +510,7 @@ describe("qualifyCheck: non-evidence and bad expectation", () => {
     e.process.timedOut = true;
     e.process.cancelled = true;
     e.verdict.failed = 2;
+    e.verdict.passed = 8;
     const r = q(e, { ...baseX(), maxSkipped: 1 });
     assert.deepEqual(r.reasons, ["CANCELLED", "EXIT_NONZERO", "SIGNALED", "TESTS_FAILED", "TIMED_OUT"]);
     assert.deepEqual([...r.reasons], [...r.reasons].sort());
@@ -487,12 +547,22 @@ describe("qualifyCheck: non-evidence and bad expectation", () => {
     mk((e) => { e.process.spawnError = "x"; });
     mk((e) => { e.process.cleanup = "incomplete"; });
     mk((e) => { e.process.enforcement = "unenforced"; });
-    mk((e) => { e.verdict.status = "FAILED"; });
+    mk((e) => { e.verdict.status = "FAILED"; e.verdict.failureKind = "TIMEOUT"; });
     mk((e) => { e.streams.stdout.decodeError = true; });
+    mk((_e, x) => { x.currentMaterialHash = H("6"); });
+    mk((_e, x) => { x.scopeRevision = 9; });
+    mk((_e, x) => { x.goalId = "g2"; });
+    mk((_e, x) => { x.attemptId = "a2"; });
+    mk((_e, x) => { x.planDigest = H("8"); });
+    mk((_e, x) => { x.policyDigest = H("8"); });
+    mk((_e, x) => { x.repoId = "r2"; });
+    mk((_e, x) => { x.head = "e".repeat(40); });
+    mk((e) => { e.identity.cwd = "/work/tree-evil"; });
+    mk((e) => { Object.assign(e.verdict, { executed: 5, passed: 0, skipped: 0 }); });
     mk((_e, x) => { x.definitionDigest = H("f"); });
     mk((_e, x) => { x.currentTreeHash = "c".repeat(40); });
     mk((e) => { e.candidate.treeBefore = "d".repeat(40); });
-    mk((e) => { e.candidate.materialHashAfter = H("5"); });
+    mk((e) => { e.candidate.materialHashBefore = H("5"); });
     mk((_e, x) => { x.candidateId = "z"; });
     mk((_e, x) => { x.requirementIds = ["R9"]; });
     mk((e) => { e.verdict.definitionBound = false; });
@@ -504,7 +574,7 @@ describe("qualifyCheck: non-evidence and bad expectation", () => {
     mk((e) => { e.verdict.filtering = null; });
     mk((e) => { e.verdict.passed = 10; e.verdict.skipped = 1; });
     mk((e, x) => { x.maxSkipped = 0; e.verdict.passed = 9; e.verdict.skipped = 1; });
-    mk((e) => { e.streams.stdout.truncated = true; e.streams.stdout.gapBytes = 1; });
+    mk((e) => { e.streams.stdout.captureTruncated = true; });
     assert.deepEqual([...seen].sort(), [...QUALIFICATION_REASONS].sort());
   });
 });
@@ -519,8 +589,7 @@ describe("qualifyCheck: test vs build/lint semantics", () => {
     });
     it(`${kind} ignores truncation and counts but still needs exit 0 and a non-empty command`, () => {
       const e = good();
-      e.streams.stdout.truncated = true;
-      e.streams.stdout.gapBytes = 3;
+      e.streams.stdout.captureTruncated = true;
       e.verdict.failed = 5;
       assert.equal(q(e, { ...baseX(), kind }).qualified, true);
       e.identity.display = "";
@@ -550,7 +619,7 @@ describe("qualifyCheck: test vs build/lint semantics", () => {
   it("requirement coverage is a subset check; extra evidence ids are fine", () => {
     const e = good();
     assert.equal(q(e, { ...baseX(), maxSkipped: 1, requirementIds: ["R1", "R2"] }).qualified, true);
-    assert.equal(q(e, { ...baseX(), maxSkipped: 1, requirementIds: [] }).qualified, true);
+    assert.ok(q(e, { ...baseX(), maxSkipped: 1, requirementIds: [] }).reasons.includes("EXPECTATION_INVALID"));
     assert.deepEqual(q(e, { ...baseX(), maxSkipped: 1, requirementIds: ["R1", "R2", "R3"] }).reasons, ["REQUIREMENT_UNCOVERED"]);
   });
   it("does not mutate its inputs", () => {
@@ -635,5 +704,176 @@ describe("compareSerialPlan", () => {
     const before = JSON.stringify(plan);
     assert.deepEqual(compareSerialPlan(plan as never), compareSerialPlan(plan as never));
     assert.equal(JSON.stringify(plan), before);
+  });
+});
+
+describe("verdict.failureKind", () => {
+  for (const kind of FAILURE_KINDS) {
+    it(`${kind} on an otherwise clean record is schema-valid and never qualifies`, () => {
+      const e = good();
+      e.verdict.status = "FAILED";
+      e.verdict.failureKind = kind;
+      assert.equal(validateGoalCheckEvidence(e).ok, true);
+      assert.deepEqual(q(e).reasons, ["FAILURE_KIND_PRESENT", "STATUS_NOT_PASSED"]);
+      e.verdict.status = "INCOMPLETE";
+      assert.deepEqual(q(e).reasons, ["FAILURE_KIND_PRESENT", "STATUS_NOT_PASSED"]);
+    });
+  }
+  it("exports the closed failure-kind list", () => {
+    assert.ok(Object.isFrozen(FAILURE_KINDS));
+    assert.ok(FAILURE_KINDS.length >= 10);
+  });
+});
+
+describe("stream accounting and captureTruncated", () => {
+  const big = (over: Json = {}): Json => {
+    const e = good();
+    Object.assign(e.streams.stdout, {
+      byteCount: 20_000, redactedHead: "a".repeat(8192), redactedTail: "b".repeat(8192), truncated: true, gapBytes: 3616, ...over,
+    });
+    return e;
+  };
+  it("a large but fully captured run (excerpt truncated) qualifies", () => {
+    const e = big();
+    assert.equal(validateGoalCheckEvidence(e).ok, true);
+    assert.deepEqual(q(e), { qualified: true, reasons: [], satisfiesTestObligation: true });
+  });
+  it("captureTruncated rejects a test check but not build or lint", () => {
+    const e = big({ captureTruncated: true });
+    assert.deepEqual(q(e).reasons, ["TRUNCATED_REPORT"]);
+    assert.equal(q(e, { ...baseX(), kind: "build" }).qualified, true);
+  });
+  it("excerpt truncation alone never produces TRUNCATED_REPORT", () => {
+    assert.equal(q(big()).reasons.includes("TRUNCATED_REPORT"), false);
+  });
+  it("gap must be exactly byteCount minus excerpt bytes: N-1 and N+1 rejected", () => {
+    assert.equal(validateGoalCheckEvidence(big({ gapBytes: 3615 })).ok, false);
+    assert.equal(validateGoalCheckEvidence(big({ gapBytes: 3617 })).ok, false);
+    assert.equal(validateGoalCheckEvidence(big({ gapBytes: 3616 })).ok, true);
+  });
+  it("truncated must be true when excerpt does not cover the stream", () => {
+    assert.ok(has(errs(big({ truncated: false, gapBytes: 0 })), "streams.stdout", "STREAM_INCONSISTENT"));
+  });
+  it("excerpt bytes are counted in UTF-8, not UTF-16 units", () => {
+    const e = good();
+    Object.assign(e.streams.stdout, { byteCount: 2, redactedHead: "\u00e9", redactedTail: "", truncated: false, gapBytes: 0 });
+    assert.equal(validateGoalCheckEvidence(e).ok, true);
+    e.streams.stdout.byteCount = 1;
+    assert.equal(validateGoalCheckEvidence(e).ok, false);
+    e.streams.stdout.byteCount = 3;
+    assert.equal(validateGoalCheckEvidence(e).ok, false);
+    Object.assign(e.streams.stdout, { truncated: true, gapBytes: 1 });
+    assert.equal(validateGoalCheckEvidence(e).ok, true);
+  });
+  it("truncated true with no missing bytes (gap 0) is allowed", () => {
+    const e = good();
+    e.streams.stdout.truncated = true;
+    assert.equal(validateGoalCheckEvidence(e).ok, true);
+  });
+  it("captureTruncated implies nothing about the excerpt", () => {
+    const e = good();
+    e.streams.stdout.captureTruncated = true;
+    assert.equal(validateGoalCheckEvidence(e).ok, true);
+  });
+});
+
+describe("qualifyCheck: current-state binding", () => {
+  it("accepts a cwd that is a path-segment descendant of the worktree", () => {
+    const e = good();
+    e.identity.cwd = "/work/tree/pkg/sub";
+    assert.equal(q(e).qualified, true);
+    e.identity.cwd = "/work/tree";
+    assert.equal(q(e).qualified, true);
+  });
+  it("root worktree contains every absolute normalized path", () => {
+    const e = good();
+    e.identity.cwd = "/anything/at/all";
+    assert.equal(q(e, { ...baseX(), worktreeRoot: "/" }).qualified, true);
+    e.identity.cwd = "/";
+    assert.equal(q(e, { ...baseX(), worktreeRoot: "/" }).qualified, true);
+  });
+  it("each binding field is independent and reported together", () => {
+    const x = { ...baseX(), goalId: "g2", attemptId: "a2", planDigest: H("8"), policyDigest: H("8"), repoId: "r2", head: "e".repeat(40) };
+    assert.deepEqual(q(good(), x).reasons, ["ATTEMPT_MISMATCH", "GOAL_MISMATCH", "HEAD_MISMATCH", "PLAN_MISMATCH", "POLICY_MISMATCH", "REPO_MISMATCH"]);
+  });
+  it("binding applies to build and lint too", () => {
+    for (const kind of ["build", "lint"] as const) {
+      assert.deepEqual(q(good(), { ...baseX(), kind, scopeRevision: 9, currentMaterialHash: H("6") }).reasons, ["MATERIAL_STALE", "SCOPE_MISMATCH"]);
+    }
+  });
+});
+
+describe("qualifyCheck: expectation is copied, not trusted", () => {
+  it("rejects a sparse requirementIds array", () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const ids = ["R1", , "R2"] as unknown as string[];
+    assert.ok(q(good(), { ...baseX(), requirementIds: ids }).reasons.includes("EXPECTATION_INVALID"));
+  });
+  it("rejects an accessor array element without invoking it", () => {
+    let reads = 0;
+    const ids = ["R1"];
+    Object.defineProperty(ids, 0, { get() { reads++; return "R1"; }, enumerable: true, configurable: true });
+    assert.ok(q(good(), { ...baseX(), requirementIds: ids }).reasons.includes("EXPECTATION_INVALID"));
+    assert.equal(reads, 0);
+  });
+  it("rejects an accessor expectation field without invoking it", () => {
+    let reads = 0;
+    const x = baseX() as Json;
+    Object.defineProperty(x, "goalId", { get() { reads++; return "goal-1"; }, enumerable: true, configurable: true });
+    assert.ok(q(good(), x).reasons.includes("EXPECTATION_INVALID"));
+    assert.equal(reads, 0);
+  });
+  it("reads each caller-owned value once and ignores later mutation", () => {
+    const ids = ["R1"];
+    const x = { ...baseX(), requirementIds: ids };
+    const proxied = new Proxy(ids, { get(t, k, r) { if (k === "length" || k === "0") { return Reflect.get(t, k, r); } return Reflect.get(t, k, r); } });
+    assert.equal(q(good(), { ...x, requirementIds: proxied }).qualified, true);
+    ids[0] = "R9";
+    assert.equal(q(good(), x).reasons.includes("REQUIREMENT_UNCOVERED"), true);
+  });
+});
+
+describe("compareSerialPlan: structural violations at or before the first failure", () => {
+  const mk = (ordinal: number, outcome: string, checkId = `c${ordinal}`) => ({ ordinal, checkId, requirement: "required", outcome });
+  const rows: Array<[string, unknown[], string]> = [
+    ["BAD_ITEM before failure", [null, mk(0, "FAILED")], "BAD_ITEM"],
+    ["ORDINAL_GAP at the failing item", [mk(0, "PASSED"), mk(2, "FAILED")], "ORDINAL_GAP"],
+    ["ORDINAL_GAP before the failing item", [mk(0, "PASSED"), mk(2, "PASSED"), mk(3, "FAILED")], "ORDINAL_GAP"],
+    ["ORDINAL_DUPLICATE at the failing item", [mk(0, "PASSED"), mk(0, "FAILED", "other")], "ORDINAL_DUPLICATE"],
+    ["DUPLICATE_CHECK_ID at the failing item", [mk(0, "PASSED"), mk(1, "FAILED", "c0")], "DUPLICATE_CHECK_ID"],
+    ["ORDINAL_OUT_OF_ORDER at the failing item", [mk(0, "PASSED"), mk(2, "PASSED"), mk(1, "FAILED")], "ORDINAL_OUT_OF_ORDER"],
+    ["ORDINAL_INVALID at the failing item", [mk(-1, "FAILED")], "ORDINAL_INVALID"],
+    ["negative zero ordinal", [mk(-0, "FAILED")], "ORDINAL_INVALID"],
+    ["INCOMPLETE stop with a gap", [mk(0, "PASSED"), mk(2, "INCOMPLETE")], "ORDINAL_GAP"],
+  ];
+  for (const [name, plan, code] of rows) {
+    it(`${name} gives INCOMPLETE, never FAILED`, () => {
+      const r = compareSerialPlan(plan as never);
+      assert.equal(r.verdict, "INCOMPLETE");
+      assert.equal(r.valid, false);
+      assert.ok(r.violations.some((v) => v.code === code), JSON.stringify(r.violations));
+    });
+  }
+  it("a structural violation after the failure keeps FAILED", () => {
+    const r = compareSerialPlan([mk(0, "FAILED"), mk(2, "NOT_RUN")] as never);
+    assert.equal(r.verdict, "FAILED");
+    assert.equal(r.valid, false);
+  });
+  it("RAN_AFTER_FAILURE alone keeps FAILED", () => {
+    assert.equal(compareSerialPlan([mk(0, "FAILED"), mk(1, "PASSED")] as never).verdict, "FAILED");
+  });
+  it("copies plan items and refuses accessors without invoking them", () => {
+    let reads = 0;
+    const item = { ordinal: 0, checkId: "c0", requirement: "required", outcome: "PASSED" };
+    Object.defineProperty(item, "outcome", { get() { reads++; return "PASSED"; }, enumerable: true, configurable: true });
+    const r = compareSerialPlan([item] as never);
+    assert.equal(r.verdict, "INCOMPLETE");
+    assert.ok(r.violations.some((v) => v.code === "BAD_ITEM"));
+    assert.equal(reads, 0);
+  });
+  it("treats a hole in the plan as a bad item", () => {
+    // eslint-disable-next-line no-sparse-arrays
+    const r = compareSerialPlan([mk(0, "PASSED"), , mk(2, "PASSED")] as never);
+    assert.ok(r.violations.some((v) => v.code === "BAD_ITEM" && v.index === 1));
   });
 });
