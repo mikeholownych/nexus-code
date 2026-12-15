@@ -563,8 +563,10 @@ export function shellTitle(args: Record<string, unknown>): string {
     if (shell[1] === '"' && /[$`\\]/.test(shell[2])) return fallback;
     source = shell[2].replace(redirect, "");
   }
-  // The 64-token bound applies to every form, counting a quoted operand once.
-  if ((source.match(/'[^']*'|"[^"]*"|[^\s'"]+/g) ?? []).length > 64) return fallback;
+  // The 64-token bound covers the whole request (wrapper and `cd` prefix included) and the command inside it, counting a
+  // quoted operand once.
+  const count = (text: string) => (text.match(/'[^']*'|"[^"]*"|[^\s'"]+/g) ?? []).length;
+  if (count(args.command) > 64 || count(source) > 64) return fallback;
   // Discovery commands. Each form is anchored and closed over a small allowlist, so a mutating predicate (find -delete,
   // -exec), a glob, an absolute or parent path, or a second path falls back. The title never echoes a pattern.
   const target = (value?: string) => {
