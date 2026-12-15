@@ -32,6 +32,7 @@ Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence
 
 ### Changed
 
+- The default sandbox network allowlist now includes `registry.yarnpkg.com`, so Yarn classic installs through the proxy resolve their package metadata and tarballs without an operator addition. The host is matched as a complete DNS name only; `yarnpkg.com` and subdomains of the registry host stay denied.
 - The agent blocks redundant reads in the same turn when the result is still available. An edit or external action resets that history.
 - Use lowercase subcommands with `nexus worktree`. Slash commands remain case-insensitive.
 - Waiving a missing merge receipt from the CLI requires an interactive terminal and typing `waive`. For automation, run the verifier through a Nexus session in the worktree. Merging outside Nexus with Git leaves no Nexus record.
