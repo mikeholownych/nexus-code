@@ -22,7 +22,7 @@ Or pass `--modify-path` to have the installer add it to your shell profile for y
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh -s -- --modify-path
 ```
 
-Without `NEXUS_VERSION`, the installer follows the latest stable release. To pin a version or install a prerelease, set `NEXUS_VERSION` to a tag already published on [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases). The `v1.4.0` examples below use the current stable tag; replace it with another published tag if you need a different version:
+Without `NEXUS_VERSION`, the installer follows the latest stable release. To pin a version or install a prerelease, set `NEXUS_VERSION` to a tag already published on [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases). The `v1.4.1` examples below use the current stable tag; replace it with another published tag if you need a different version:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.4.1 sh
