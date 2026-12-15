@@ -23,7 +23,7 @@ export const GOAL_OPTION_ALLOWANCE_CHARS = GOAL_MAX_VERIFY_CHECKS * (2 * GOAL_MA
 export const GOAL_MAX_ARGS_CHARS = GOAL_MAX_OBJECTIVE_CHARS + GOAL_OPTION_ALLOWANCE_CHARS;
 
 export const GOAL_USAGE = [
-  "Usage: /goal [--max-turns N] [--time-limit minutes] <objective>",
+  "Usage: /goal [--verify <command>]... [--max-turns N] [--max-tokens N] [--timeout 30m] [--check-timeout 5m] [--time-limit minutes] [--] <objective>",
   "       /goal status [id] | list | show <id>",
   "       /goal pause [id] | resume [id] | cancel [id]",
   "       /goal requirements [goal-id [unit-id]] | evidence [id]",

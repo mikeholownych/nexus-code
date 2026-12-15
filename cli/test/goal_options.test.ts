@@ -315,9 +315,16 @@ test("compatibility with the current executeGoalCommand parsing", () => {
 
 test("usage strings stay in sync with goal_command.ts", () => {
   const source = fs.readFileSync(fileURLToPath(new URL("../src/goal_command.ts", import.meta.url)), "utf8");
-  for (const line of GOAL_USAGE.split("\n")) assert.ok(source.includes(line), line);
+  const parserSource = fs.readFileSync(fileURLToPath(new URL("../src/goal_options.ts", import.meta.url)), "utf8");
+  // One source of truth: the command imports GOAL_USAGE and keeps no copy of the usage text.
+  assert.match(source, /import \{[^}]*\bparseGoalCommandLine\b[^}]*\} from "\.\/goal_options\.js"/);
+  assert.ok(!source.includes("Usage: /goal"), "goal_command.ts must not carry its own usage text");
+  for (const option of ["--verify", "--max-turns", "--max-tokens", "--timeout", "--check-timeout", "--time-limit", "[--]"]) {
+    assert.ok(GOAL_USAGE.includes(option), option);
+  }
+  for (const line of GOAL_USAGE.split("\n")) assert.ok(parserSource.includes(line), line);
   for (const usage of ["Usage: /goal list", "Usage: /goal requirements [goal-id [unit-id]]", "Usage: /goal requirements accept <goal-id> <requirement-id> [<unit-id>]", "Usage: /goal requirements descope <goal-id> <requirement-id> <reason>"]) {
-    assert.ok(source.includes(usage), usage);
+    assert.ok(parserSource.includes(usage), usage);
   }
 });
 

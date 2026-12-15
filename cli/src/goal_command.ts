@@ -1,6 +1,7 @@
 import { assertValidContinuationBudget, DEFAULT_CONTINUATION } from "./types.js";
 import { GoalOrchestrator, goalEvidenceRows, goalRequirementRows, type GoalResult } from "./goal.js";
-import { parseBatchWords } from "./batch.js";
+import { GOAL_DEFAULT_CHECK_TIMEOUT_MS, parseGoalCommandLine, type GoalStartOptions, type GoalSubcommandName } from "./goal_options.js";
+import { MAX_TOTAL_TOKENS } from "./core/operation_schema.js";
 import type { OperationEvent } from "./core/operation.js";
 import type { HarnessConfig } from "./types.js";
 
@@ -8,15 +9,6 @@ export interface GoalCommandResult {
   success: boolean;
   output: string;
 }
-
-const USAGE = [
-  "Usage: /goal [--max-turns N] [--time-limit minutes] <objective>",
-  "       /goal status [id] | list | show <id>",
-  "       /goal pause [id] | resume [id] | cancel [id]",
-  "       /goal requirements [goal-id [unit-id]] | evidence [id]",
-  "       /goal requirements accept <goal-id> <requirement-id> [<unit-id>]",
-  "       /goal requirements descope <goal-id> <requirement-id> <reason>",
-].join("\n");
 
 function renderGoal(result: GoalResult, detailed = false): string {
   const operation = result.operation;
@@ -49,42 +41,75 @@ function listGoals(orchestrator: GoalOrchestrator): GoalCommandResult {
   };
 }
 
+const UNSUPPORTED_CHECKS = "--verify and --check-timeout are not yet supported: no goal check would run, so the option is refused instead of ignored.";
+
+/** Test seam: how the command obtains its orchestrator. Production uses the real GoalOrchestrator. */
+export interface GoalCommandDeps {
+  createOrchestrator?: (config: HarnessConfig, options: ConstructorParameters<typeof GoalOrchestrator>[1]) => GoalOrchestrator;
+}
+
+const tighter = (current: number | undefined, requested: number): number => (current === undefined ? requested : Math.min(current, requested));
+
+/** Applies start options onto a copy of the config. Legacy flags keep their old effect; the new caps only ever tighten. */
+function applyStartOptions(config: HarnessConfig, options: GoalStartOptions): HarnessConfig | GoalCommandResult {
+  const { maxTurns, timeLimitMinutes, maxTokens, timeoutMs } = options;
+  if (maxTurns === undefined && timeLimitMinutes === undefined && maxTokens === undefined && timeoutMs === undefined) return config;
+  const continuation = { ...(config.continuation ?? DEFAULT_CONTINUATION) };
+  const policy = { ...config.operationPolicy };
+  if (maxTurns !== undefined) policy.maxAgentRuns = continuation.maxTotalSteps = maxTurns;
+  if (timeLimitMinutes !== undefined) {
+    continuation.maxTurnMinutes = timeLimitMinutes;
+    policy.maxTotalActiveMs = Math.round(timeLimitMinutes * 60_000);
+  }
+  if (timeoutMs !== undefined) {
+    policy.maxTotalActiveMs = tighter(policy.maxTotalActiveMs, timeoutMs);
+    continuation.maxTurnMinutes = tighter(continuation.maxTurnMinutes, timeoutMs / 60_000);
+  }
+  if (maxTokens !== undefined) policy.maxTotalTokens = tighter(policy.maxTotalTokens, maxTokens);
+  try { assertValidContinuationBudget(continuation); }
+  catch (error) { return { success: false, output: String(error) }; }
+  return { ...config, continuation, operationPolicy: policy };
+}
+
+function isResult(value: HarnessConfig | GoalCommandResult): value is GoalCommandResult {
+  return "success" in value && "output" in value;
+}
+
+async function startGoal(
+  objective: string,
+  options: GoalStartOptions,
+  config: HarnessConfig,
+  make: (config: HarnessConfig) => GoalOrchestrator,
+): Promise<GoalCommandResult> {
+  if (options.verify !== undefined || options.checkTimeoutMs !== GOAL_DEFAULT_CHECK_TIMEOUT_MS) return { success: false, output: UNSUPPORTED_CHECKS };
+  const applied = applyStartOptions(config, options);
+  if (isResult(applied)) return applied;
+  const result = await make(applied).start(objective);
+  return { success: result.status === "COMPLETE", output: renderGoal(result) };
+}
+
 /** Shared by REPL and sidecar so every terminal entry point drives the same durable goal records. */
 export async function executeGoalCommand(
   args: string,
   config: HarnessConfig,
   signal?: AbortSignal,
   onEvent?: (event: OperationEvent) => void,
+  deps: GoalCommandDeps = {},
 ): Promise<GoalCommandResult> {
-  if (/^\s*--(?:max-turns|time-limit)\b/.test(args)) {
-    const continuation = { ...(config.continuation ?? DEFAULT_CONTINUATION) };
-    const policy = { ...config.operationPolicy };
-    let match: RegExpExecArray | null;
-    while ((match = /^\s*--(max-turns|time-limit)\s+(\S+)\s*/.exec(args))) {
-      const value = Number(match[2]);
-      if (match[1] === "max-turns") policy.maxAgentRuns = continuation.maxTotalSteps = value;
-      else {
-        continuation.maxTurnMinutes = value;
-        policy.maxTotalActiveMs = Math.round(value * 60_000);
-      }
-      args = args.slice(match[0].length);
-    }
-    try { assertValidContinuationBudget(continuation); }
-    catch (error) { return { success: false, output: String(error) }; }
-    config = { ...config, continuation, operationPolicy: policy };
-    args = args.replace(/^--\s+/, "");
-  }
-  const first = /^\s*(\S+)/u.exec(args)?.[1]?.toLowerCase();
-  const commandWords = new Set(["status", "list", "show", "pause", "resume", "cancel", "requirements", "evidence"]);
-  const words = first && commandWords.has(first) ? parseBatchWords(args) : [];
-  const orchestrator = new GoalOrchestrator(config, { signal, onEvent, maxInProcessWaitMs: 60_000 });
-  if (!args.trim()) return { success: false, output: USAGE };
-  if (first === "list") {
-    if (words.length !== 1) return { success: false, output: "Usage: /goal list" };
-    return listGoals(orchestrator);
-  }
+  const parsed = parseGoalCommandLine(args, { maxTotalTokens: MAX_TOTAL_TOKENS });
+  if (parsed.kind === "error") return { success: false, output: parsed.message };
+  const runnerOptions = { signal, onEvent, maxInProcessWaitMs: 60_000 };
+  const make = (cfg: HarnessConfig): GoalOrchestrator => deps.createOrchestrator?.(cfg, runnerOptions) ?? new GoalOrchestrator(cfg, runnerOptions);
+  if (parsed.kind === "start") return startGoal(parsed.objective, parsed.options, config, make);
+  return runSubcommand(parsed.name, parsed.operands, make(config));
+}
+
+/** Operand counts were validated by parseGoalCommandLine, which owns every arity message. */
+async function runSubcommand(name: GoalSubcommandName, operands: readonly string[], orchestrator: GoalOrchestrator): Promise<GoalCommandResult> {
+  const words = [name, ...operands];
+  const first: string = name;
+  if (first === "list") return listGoals(orchestrator);
   if (first === "status" || first === "show" || first === "evidence") {
-    if ((first === "show" && words.length !== 2) || words.length > 2) return { success: false, output: `Usage: /goal ${first}${first === "show" ? " <id>" : " [id]"}` };
     const result = orchestrator.results(words[1]);
     if (first === "evidence") return { success: true, output: goalEvidenceRows(result.operation).join("\n") || "No goal evidence recorded." };
     return { success: result.status === "COMPLETE", output: renderGoal(result, first === "show") };
@@ -92,7 +117,6 @@ export async function executeGoalCommand(
   if (first === "requirements") {
     const action = words[1]?.toLowerCase();
     if (action === "accept") {
-      if (words.length !== 4 && words.length !== 5) return { success: false, output: "Usage: /goal requirements accept <goal-id> <requirement-id> [<unit-id>]" };
       const ledger = words.length === 5
         ? orchestrator.updateUnitRequirementAcceptance(words[3], words[4], words[2])
         : orchestrator.updateDescoping("accept", words[3], undefined, words[2]);
@@ -101,7 +125,6 @@ export async function executeGoalCommand(
       return { success: true, output: `Operator acceptance recorded for ${acceptedId}${words.length === 5 ? ` in work unit ${words[4]}` : ""}${accepted ? `: ${accepted.text}` : ""}.` };
     }
     if (action === "descope") {
-      if (words.length < 5) return { success: false, output: "Usage: /goal requirements descope <goal-id> <requirement-id> <reason>" };
       const ledger = orchestrator.updateDescoping("descope", words[3], words.slice(4).join(" "), words[2]);
       return { success: true, output: `Requirement ${words[3]} marked descoped with the operator's reason. Run /goal requirements accept ${words[2]} ${words[3]} to approve the scope reduction.\n${ledger.requirements.find((item) => item.id === words[3])?.text ?? ""}` };
     }
@@ -109,16 +132,12 @@ export async function executeGoalCommand(
       const ledger = orchestrator.unitRequirements(words[2], words[1]);
       return { success: true, output: [`Requirements for ${words[1]} unit ${words[2]}:`, ...ledger.requirements.map((item) => `  ${item.id} [${item.status}${item.operatorAccepted ? ", operator accepted" : ""}] ${item.text}`)].join("\n") };
     }
-    if (words.length > 2) return { success: false, output: "Usage: /goal requirements [goal-id [unit-id]]" };
     const result = orchestrator.results(words[1]);
     return { success: true, output: [`Requirements for ${result.id}:`, ...goalRequirementRows(result)].join("\n") };
   }
   if (first === "pause" || first === "resume" || first === "cancel") {
-    if (words.length > 2) return { success: false, output: `Usage: /goal ${first} [id]` };
     const result = first === "pause" ? await orchestrator.pause(words[1]) : first === "resume" ? await orchestrator.resume(words[1]) : await orchestrator.cancel(words[1]);
     return { success: result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED", output: renderGoal(result) };
   }
-  if (first?.startsWith("--")) return { success: false, output: `Unknown /goal option '${first}'.\n${USAGE}` };
-  const result = await orchestrator.start(args.trim());
-  return { success: result.status === "COMPLETE", output: renderGoal(result) };
+  throw new Error(`unhandled goal subcommand ${first}`);
 }
