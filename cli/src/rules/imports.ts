@@ -39,10 +39,12 @@ export const IMPORT_BUDGET: Readonly<ImportBudget> = Object.freeze({ maxFiles: 6
 
 /** `@path` token, identical to the legacy expander so both agree on what is an import. Linear: no nested quantifiers. */
 const IMPORT_TOKEN = /(^|[\s(])@([A-Za-z0-9_.\-/~]+)/g;
-const FRONT_MATTER = /^---\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
+const FRONT_MATTER = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
+const FRONT_MATTER_OPEN = /^---[ \t]*(?:\r?\n|$)/;
 const SCOPED_KEY = /^["']?paths["']?[ \t]*:/m;
-const DENY_EXACT = new Set([".ssh", ".aws", ".gnupg", ".git", "nexus-claims", "auth.json"]);
-const DENY_NAME: readonly RegExp[] = [/^\.env/, /\.pem$/, /\.key$/, /^id_(rsa|dsa|ecdsa|ed25519)/, /^credentials/, /token/, /keychain/];
+const DENY_EXACT = new Set([".ssh", ".aws", ".gnupg", ".git", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "nexus-claims", "auth.json"]);
+// Names are matched lower-cased. `token` counts only as a whole word (`my-token.md`, `tokens/`), so `tokenizer.md` still imports.
+const DENY_NAME: readonly RegExp[] = [/^\.env(\..+)?$/, /\.env$/, /\.(pem|key|p12|pfx|jks)$/, /^id_(rsa|dsa|ecdsa|ed25519)/, /credentials/, /secret/, /(^|[-_.])tokens?([-_.]|$)/, /keychain/];
 
 interface Fail { readonly code: string; readonly fatal: boolean; readonly chain?: readonly string[] }
 interface Loaded { text: string; bytes: number; digest: string }
@@ -56,6 +58,8 @@ interface Run {
   readonly imports: ImportRecord[];
   readonly refused: RefusedImport[];
   readonly seen: Set<string>;
+  /** Imports that failed after a read: repeated references short-circuit instead of re-reading the file. */
+  readonly failed: Map<string, Fail>;
   readonly stack: string[];
   bytes: number;
   complete: boolean;
@@ -170,6 +174,7 @@ function loadFile(run: Run, rel: string): Loaded | Fail {
     return fail("RULE_IMPORT_INVALID_UTF8");
   }
   const { body, meta } = splitFrontMatter(text);
+  if (meta === null && FRONT_MATTER_OPEN.test(text.replace(/^\uFEFF/, "")) && isModulePath(run, rel)) return fail("RULE_IMPORT_INVALID");
   if (meta !== null && SCOPED_KEY.test(meta) && isModulePath(run, rel)) return fail("RULE_IMPORT_SCOPED_MODULE");
   return { text: body, bytes: bytes.length, digest: createHash("sha256").update(bytes).digest("hex") };
 }
@@ -178,12 +183,17 @@ function importOne(run: Run, importerRel: string, ref: string, depth: number): s
   const rel = resolveRef(run, importerRel, ref);
   if (isFail(rel)) return rel;
   if (isDenied(rel)) return fail("RULE_IMPORT_DENIED");
-  if (depth >= run.maxDepth) return fail("RULE_IMPORT_DEPTH");
   const loop = run.stack.indexOf(rel);
   if (loop >= 0) return fail("RULE_IMPORT_CYCLE", false, [...run.stack.slice(loop), rel]);
   if (run.seen.has(rel)) return "";
+  if (depth >= run.maxDepth) return fail("RULE_IMPORT_DEPTH");
+  const known = run.failed.get(rel);
+  if (known) return known;
   const loaded = loadFile(run, rel);
-  if (isFail(loaded)) return loaded;
+  if (isFail(loaded)) {
+    run.failed.set(rel, loaded);
+    return loaded;
+  }
   run.seen.add(rel);
   run.bytes += loaded.bytes;
   run.imports.push({ relPath: rel, digest: loaded.digest, bytes: loaded.bytes, depth: depth + 1 });
@@ -196,6 +206,11 @@ function importOne(run: Run, importerRel: string, ref: string, depth: number): s
 /** Most refusals kept per expansion; a hostile file of bad references must not grow the result without bound. */
 const MAX_REFUSALS = 64;
 
+/** A token is a deliberate path only when it says so: prose such as `@scope/pkg` or `@1.2.3` is not a missing import. */
+function looksLikePath(ref: string): boolean {
+  return /^\.{0,2}\//.test(ref) || /\.md$/i.test(ref);
+}
+
 function record(run: Run, ref: string, f: Fail): void {
   if (run.refused.length >= MAX_REFUSALS) {
     if (run.refused.length === MAX_REFUSALS) run.refused.push({ ref: "<more>", code: "RULE_IMPORT_REFUSALS_TRUNCATED" });
@@ -204,7 +219,7 @@ function record(run: Run, ref: string, f: Fail): void {
   }
   const shown = ref.startsWith("~") || path.posix.isAbsolute(ref) ? "<absolute>" : ref;
   run.refused.push(f.chain ? { ref: shown, code: f.code, chain: f.chain } : { ref: shown, code: f.code });
-  if (f.fatal || (f.code === "RULE_IMPORT_MISSING" && run.required)) run.complete = false;
+  if (f.fatal || (f.code === "RULE_IMPORT_MISSING" && run.required && looksLikePath(ref))) run.complete = false;
 }
 
 function expandSegment(run: Run, segment: string, importerRel: string, depth: number): string {
@@ -261,7 +276,7 @@ export function expandImports(input: ExpandInput): ExpandResult {
   const run: Run = {
     fs: input.fs, tier: input.tier, base: input.tier === "global" ? input.globalRulesDir : input.authorizedRoot, maxDepth,
     budget: { ...IMPORT_BUDGET, ...input.budget }, required: input.required === true,
-    imports: [], refused: [], seen: new Set(), stack: [sourceRel], bytes: 0, complete: true,
+    imports: [], refused: [], seen: new Set(), failed: new Map(), stack: [sourceRel], bytes: 0, complete: true,
   };
   const text = expandText(run, input.text, sourceRel, 0);
   return deepFreeze({ text, imports: run.imports, refused: run.refused, complete: run.complete });

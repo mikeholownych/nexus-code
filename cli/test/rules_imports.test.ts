@@ -445,3 +445,54 @@ test("a flood of bad references cannot grow the refused list without bound", () 
   assert.ok(codes(r).includes("RULE_IMPORT_REFUSALS_TRUNCATED"));
   assert.equal(r.complete, false);
 });
+
+test("review: credential and key file names are refused wherever they sit, in any case", () => {
+  const names = [".git-credentials", ".netrc", ".npmrc", ".pypirc", "prod.env", "config.env", "server.p12", "store.jks", "secrets.yaml", ".kube/config", ".docker/config.json", ".ENV", "KEY.PEM", "id_rsa.pub", "credentials.json"];
+  for (const n of names) {
+    const mem = makeMem({ [`${ROOT}/${n}`]: "SECRET-BODY" });
+    const r = run(mem, `@${n}`);
+    assert.ok(!r.text.includes("SECRET-BODY"), `${n} was imported`);
+    assert.ok(codes(r).includes("RULE_IMPORT_DENIED"), `${n}: ${JSON.stringify(codes(r))}`);
+  }
+});
+
+test("review: ordinary rule files that merely mention tokens or environments are not refused", () => {
+  for (const n of ["docs/tokenizer.md", "docs/tokenization.md", ".environment-notes.md", "key-chain-notes.md"]) {
+    const mem = makeMem({ [`${ROOT}/${n}`]: "PROSE" });
+    const r = run(mem, `@${n}`);
+    assert.ok(r.text.includes("PROSE"), `${n}: ${JSON.stringify(r.refused)}`);
+  }
+});
+
+test("review: a rejected import is read once however often it is referenced", () => {
+  const mem = makeMem({ [`${ROOT}/.nexus/rules/api.md`]: "---\npaths:\n  - src/**\n---\nbody" });
+  const r = run(mem, Array.from({ length: 500 }, () => "@.nexus/rules/api.md").join("\n"));
+  assert.equal(mem.reads.filter((p) => p.endsWith("api.md")).length, 1);
+  assert.ok(codes(r).includes("RULE_IMPORT_SCOPED_MODULE"));
+});
+
+test("review: a scoped module is recognised with a trailing space after the opening fence", () => {
+  const mem = makeMem({ [`${ROOT}/.nexus/rules/api.md`]: "--- \npaths:\n  - src/**\n---\nbody" });
+  const r = run(mem, "@.nexus/rules/api.md");
+  assert.ok(!r.text.includes("paths:"));
+  assert.ok(codes(r).includes("RULE_IMPORT_SCOPED_MODULE"), JSON.stringify(codes(r)));
+});
+
+test("review: an unterminated front matter block in a module path is refused, not inlined", () => {
+  const mem = makeMem({ [`${ROOT}/.nexus/rules/api.md`]: "---\npaths:\n  - src/**\nbody without a closing fence" });
+  const r = run(mem, "@.nexus/rules/api.md");
+  assert.ok(!r.text.includes("paths:"));
+  assert.ok(codes(r).length > 0);
+});
+
+test("review: prose that looks like a path does not make a required expansion incomplete", () => {
+  const mem = makeMem({});
+  const r = run(mem, "Use the @scope/pkg package and version @1.2.3 here.", { required: true });
+  assert.equal(r.complete, true);
+});
+
+test("review: an already-included file imported at the depth limit is not reported as too deep", () => {
+  const mem = makeMem({ [`${ROOT}/a.md`]: "@b.md", [`${ROOT}/b.md`]: "B" });
+  const r = run(mem, "@b.md\n@a.md", { maxDepth: 1 });
+  assert.ok(!codes(r).includes("RULE_IMPORT_DEPTH"), JSON.stringify(codes(r)));
+});
