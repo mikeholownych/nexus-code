@@ -117,6 +117,12 @@ export type { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, Comp
 type SystemPromptSectionDefinition = Omit<ContextSourceItemInput, "content" | "freshness" | "freshnessRule" | "sourceRefs"> & { key: string; text: string };
 type SystemPromptSectionReference = Omit<ContextSourceItemInput, "content" | "freshness" | "freshnessRule"> & { segments: Array<{ start: number; end: number }> };
 
+/** The objective-wide step ceiling: unlimited unless the operator set one; a single segment without continuation. */
+function objectiveStepCeiling(config: HarnessConfig): number {
+  if (!config.continuation) return config.maxSteps;
+  return config.continuation.maxTotalSteps ?? Infinity;
+}
+
 export class AutonomousAgent {
   private client: LocalLlmClient;
   private bridge: RustCoreBridge;
@@ -5560,7 +5566,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
     const stagnationSteps = this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps;
     const maxRecoveries = this.config.continuation?.maxRecoveries ?? DEFAULT_CONTINUATION.maxRecoveries;
-    const maxTotalSteps = this.config.continuation ? this.config.continuation.maxTotalSteps ?? Infinity : this.config.maxSteps;
+    const maxTotalSteps = objectiveStepCeiling(this.config);
     // A subagent consumes the same objective-wide step allowance as its parent. The shared tracking data survives
     // resume; the subagent's local tracker below is only for its own progress/stagnation decisions.
     const budgetLedger = this.sharedObjectiveBudget?.ledger ?? (this.durable ? this.objective : undefined);
