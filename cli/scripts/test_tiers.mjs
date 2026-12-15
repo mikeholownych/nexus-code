@@ -31,6 +31,7 @@ export const UNIT_FILES = [
   "test/keychain.test.ts",
   "test/sandbox_network_allowlist.test.ts",
   "test/rules_discovery.test.ts",
+  "test/rules_imports.test.ts",
   "test/rules_scope.test.ts",
 ];
 
