@@ -13,9 +13,9 @@ import { MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_INFERENCE_SUBMISS
 import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
 import { parseStrictJson, StrictJsonError } from "./strict_json.js";
 
-export const JOB_RECORD_VERSION = 1;
+export const JOB_RECORD_VERSION = 2;
 /** Version of the runner's other files: requests, the runner and worker records, the worker result and the frozen spec. */
-export const RUNNER_FILE_VERSION = 1;
+export const RUNNER_FILE_VERSION = 2;
 /** Size bound of a job record, a request and the runner's small state files. */
 export const RUNNER_JSON_LIMIT = 64 * 1024;
 /** Size bound of a job receipt. */
@@ -51,17 +51,17 @@ export interface JobProvider {
 
 export interface JobBudgets {
   /** Objective-wide, counted across attempts. */
-  maxTotalSteps: number;
-  maxToolInvocations: number;
-  maxInferenceSubmissions: number;
+  maxTotalSteps?: number;
+  maxToolInvocations?: number;
+  maxInferenceSubmissions?: number;
   /** One attempt's turn deadline. */
-  maxTurnMinutes: number;
+  maxTurnMinutes?: number;
   /** The whole job, from `createdAt`; `deadlineAt` is derived from it once. */
-  timeoutMinutes: number;
+  timeoutMinutes?: number;
 }
 
-/** Lower than the interactive defaults: nobody is watching an unattended job. */
-export const DEFAULT_JOB_BUDGETS: JobBudgets = { maxTotalSteps: 200, maxToolInvocations: 300, maxInferenceSubmissions: 300, maxTurnMinutes: 60, timeoutMinutes: 120 };
+/** Execution limits are opt-in for detached jobs too. */
+export const DEFAULT_JOB_BUDGETS: JobBudgets = {};
 
 export type JobAttemptEndReason = "exited" | "crashed" | "reboot" | "runner_stop" | "deadline" | "stopped";
 export const JOB_ATTEMPT_END_REASONS: readonly JobAttemptEndReason[] = ["exited", "crashed", "reboot", "runner_stop", "deadline", "stopped"];
@@ -107,7 +107,7 @@ export interface JobRecord {
   provider: JobProvider;
   budgets: JobBudgets;
   /** Absolute, so it survives runner and machine restarts. */
-  deadlineAt: string;
+  deadlineAt?: string;
   state: JobState;
   attempts: JobAttempt[];
   /** Crash resumes used; reboots and orderly runner stops are not counted. */
@@ -331,13 +331,13 @@ function minutes(label: string, value: unknown): number {
 }
 
 export function parseJobBudgets(label: string, value: unknown): JobBudgets {
-  const b = strictObject(label, value, ["maxTotalSteps", "maxToolInvocations", "maxInferenceSubmissions", "maxTurnMinutes", "timeoutMinutes"]);
+  const b = strictObject(label, value, [], ["maxTotalSteps", "maxToolInvocations", "maxInferenceSubmissions", "maxTurnMinutes", "timeoutMinutes"]);
   return {
-    maxTotalSteps: integer(`${label}.maxTotalSteps`, b.maxTotalSteps, 1, MAX_CONTINUATION_STEPS),
-    maxToolInvocations: integer(`${label}.maxToolInvocations`, b.maxToolInvocations, 1, MAX_TOOL_INVOCATIONS),
-    maxInferenceSubmissions: integer(`${label}.maxInferenceSubmissions`, b.maxInferenceSubmissions, 1, MAX_INFERENCE_SUBMISSIONS),
-    maxTurnMinutes: minutes(`${label}.maxTurnMinutes`, b.maxTurnMinutes),
-    timeoutMinutes: minutes(`${label}.timeoutMinutes`, b.timeoutMinutes),
+    ...(b.maxTotalSteps === undefined ? {} : { maxTotalSteps: integer(`${label}.maxTotalSteps`, b.maxTotalSteps, 1, MAX_CONTINUATION_STEPS) }),
+    ...(b.maxToolInvocations === undefined ? {} : { maxToolInvocations: integer(`${label}.maxToolInvocations`, b.maxToolInvocations, 1, MAX_TOOL_INVOCATIONS) }),
+    ...(b.maxInferenceSubmissions === undefined ? {} : { maxInferenceSubmissions: integer(`${label}.maxInferenceSubmissions`, b.maxInferenceSubmissions, 1, MAX_INFERENCE_SUBMISSIONS) }),
+    ...(b.maxTurnMinutes === undefined ? {} : { maxTurnMinutes: minutes(`${label}.maxTurnMinutes`, b.maxTurnMinutes) }),
+    ...(b.timeoutMinutes === undefined ? {} : { timeoutMinutes: minutes(`${label}.timeoutMinutes`, b.timeoutMinutes) }),
   };
 }
 
@@ -427,9 +427,9 @@ function parseAttempt(label: string, value: unknown): JobAttempt {
 /** A stored job record, validated in full. Throws `RunnerStoreError` naming the first field that is wrong. */
 export function parseJobRecord(value: unknown): JobRecord {
   const label = "job record";
-  const j = strictObject(label, value, ["format", "version", ...SUBMISSION_KEYS, "createdAt", "updatedAt", "deadlineAt", "state", "attempts", "autoResumes", "maxAutoResumes"], ["outcome"]);
+  const j = strictObject(label, value, ["format", "version", ...SUBMISSION_KEYS, "createdAt", "updatedAt", "state", "attempts", "autoResumes", "maxAutoResumes"], ["outcome", "deadlineAt"]);
   if (j.format !== "nexus-job") throw new RunnerStoreError(`${label}: format must be nexus-job.`);
-  if (j.version !== JOB_RECORD_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(j.version)} (this build reads version ${JOB_RECORD_VERSION}).`);
+  if (j.version !== 1 && j.version !== JOB_RECORD_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(j.version)} (this build reads version ${JOB_RECORD_VERSION}).`);
   if (!Array.isArray(j.attempts) || j.attempts.length > MAX_JOB_ATTEMPTS) throw new RunnerStoreError(`${label}.attempts must be a list of at most ${MAX_JOB_ATTEMPTS} attempts.`);
   const record: JobRecord = {
     format: "nexus-job",
@@ -437,12 +437,15 @@ export function parseJobRecord(value: unknown): JobRecord {
     ...submissionFields(label, j),
     createdAt: timestamp(`${label}.createdAt`, j.createdAt),
     updatedAt: timestamp(`${label}.updatedAt`, j.updatedAt),
-    deadlineAt: timestamp(`${label}.deadlineAt`, j.deadlineAt),
+    ...(j.deadlineAt === undefined ? {} : { deadlineAt: timestamp(`${label}.deadlineAt`, j.deadlineAt) }),
     state: oneOf(`${label}.state`, j.state, JOB_STATES),
     attempts: j.attempts.map((a, i) => parseAttempt(`${label}.attempts[${i}]`, a)),
     autoResumes: integer(`${label}.autoResumes`, j.autoResumes, 0, 16),
     maxAutoResumes: integer(`${label}.maxAutoResumes`, j.maxAutoResumes, 0, 16),
   };
+  if ((record.budgets.timeoutMinutes === undefined) !== (record.deadlineAt === undefined)) {
+    throw new RunnerStoreError("job timeout and deadline must be set together");
+  }
   if (j.outcome !== undefined) {
     const o = strictObject(`${label}.outcome`, j.outcome, ["status", "receipt"], ["reason"]);
     record.outcome = {
@@ -465,7 +468,7 @@ export function newJobRecord(submission: JobSubmission, now: Date): JobRecord {
     ...submission,
     createdAt: at,
     updatedAt: at,
-    deadlineAt: new Date(now.getTime() + submission.budgets.timeoutMinutes * 60_000).toISOString(),
+    ...(submission.budgets.timeoutMinutes === undefined ? {} : { deadlineAt: new Date(now.getTime() + submission.budgets.timeoutMinutes * 60_000).toISOString() }),
     state: "QUEUED",
     attempts: [],
     autoResumes: 0,
@@ -614,7 +617,7 @@ export type RunnerFileDocument = RunnerRequest | RunnerInfo | WorkerInfo | Worke
 
 function header(label: string, o: Json, format: string): void {
   if (o.format !== format) throw new RunnerStoreError(`${label}: format must be ${format}.`);
-  if (o.version !== RUNNER_FILE_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(o.version)} (this build reads version ${RUNNER_FILE_VERSION}).`);
+  if (o.version !== 1 && o.version !== RUNNER_FILE_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(o.version)} (this build reads version ${RUNNER_FILE_VERSION}).`);
 }
 
 function plainObject(label: string, value: unknown): Record<string, unknown> {

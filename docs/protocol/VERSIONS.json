@@ -108,5 +108,10 @@
     "protocol": 1,
     "schemaSha256": "c5c95462d3481ef7ac9b25bf4a9d009a89f1cb36f433376353db15502e8e70a8",
     "note": "Combine integrator event loss and TUI extensions with optional net session files and recorded waiver history."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "8f5145ce9cb355ab92528c30fdea951fd9c3e83095131e77385bda5cdaf5537c",
+    "note": "v1.4.2 permits absent steps.max on unbounded turns. The TUI already treats limits as optional and does not decode this nested maximum. External readers should allow omission."
   }
 ]

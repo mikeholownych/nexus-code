@@ -414,11 +414,11 @@ export class AutonomousAgent {
   /** A shared objective-budget checkpoint failed; no delegated execution may continue on unpersisted allowance. */
   public objectiveBudgetPersistenceFailure?: string;
   /** Current turn's tool allowance; delegated helpers reserve from this same tracker before each dispatch. */
-  public activeToolInvocationBudget?: { tracker: ExecutionTracker; maximum: number; persist: () => boolean };
+  public activeToolInvocationBudget?: { tracker: ExecutionTracker; maximum?: number; persist: () => boolean };
   /** Parent-owned durable budget shared with this ephemeral helper for the duration of one delegation. */
   private sharedObjectiveBudget?: { ledger: ObjectiveLedger; persist: () => boolean };
   /** Parent-owned tool admission state shared with every in-turn delegated helper. */
-  private sharedToolInvocationBudget?: { tracker: ExecutionTracker; maximum: number; persist: () => boolean };
+  private sharedToolInvocationBudget?: { tracker: ExecutionTracker; maximum?: number; persist: () => boolean };
   /** A mid-turn progress save failed and no save has succeeded since (the notice is given once). */
   private progressSaveFailing = false;
   private sessionSaveFailing = false;
@@ -441,7 +441,7 @@ export class AutonomousAgent {
     canonicalDurableProvenance.set(this, new WeakMap());
     assertValidContinuationBudget(config.continuation);
     // Programmatic and test callers may omit this CLI-facing setting; retain the documented default.
-    if (config.maxSteps === undefined) config = { ...config, maxSteps: 30 };
+    if (config.maxSteps === undefined) config = { ...config, maxSteps: 30, continuation: config.continuation ?? DEFAULT_CONTINUATION };
     if (!Number.isSafeInteger(config.maxSteps) || config.maxSteps < 1 || config.maxSteps > MAX_CONTINUATION_STEPS) {
       throw new Error(`Invalid --max-steps value: expected an integer from 1 to ${MAX_CONTINUATION_STEPS}.`);
     }
@@ -1847,6 +1847,8 @@ export class AutonomousAgent {
   private persistProgress(progress: { commandRuleDecisions?: boolean; verificationConfigAttempts?: boolean; messages?: boolean; unverifiedChangesPending?: boolean; changeBaseline?: ChangeBaseline | null; inferenceContextManifests?: boolean }): boolean {
     if (!this.durable || this.restoringConversation) return true;
     let saved = true;
+    // Each durable save closes the active interval so a crash cannot leave unaccounted time against an explicit limit.
+    if (this.objective?.execution?.taskActiveSinceMs !== undefined) trackingOf(this.objective).checkpointTaskElapsed();
     try {
       if (this.stateManager && !this.stateManager.hasTaskState(this.currentTaskId)) this.checkpointDurableState();
       else this.stateManager?.recordProgress(this.currentTaskId, {
@@ -5558,7 +5560,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
     const stagnationSteps = this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps;
     const maxRecoveries = this.config.continuation?.maxRecoveries ?? DEFAULT_CONTINUATION.maxRecoveries;
-    const maxTotalSteps = this.config.continuation?.maxTotalSteps ?? this.config.maxSteps;
+    const maxTotalSteps = this.config.continuation ? this.config.continuation.maxTotalSteps ?? Infinity : this.config.maxSteps;
     // A subagent consumes the same objective-wide step allowance as its parent. The shared tracking data survives
     // resume; the subagent's local tracker below is only for its own progress/stagnation decisions.
     const budgetLedger = this.sharedObjectiveBudget?.ledger ?? (this.durable ? this.objective : undefined);
@@ -5741,7 +5743,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       }
       if (note) this.messages.push(harnessNoteMessage(note));
       const after = this.workspaceStateIdentity();
-      tracker.evaluateStep(cumulativeStep, { stateBefore: state, stateAfter: after, verdicts });
+      const evaluation = tracker.evaluateStep(cumulativeStep, { stateBefore: state, stateAfter: after, verdicts });
+      if (evaluation.stall) return { completed: false, summary: finalSummary, reason: evaluation.stall };
       state = after;
 
       finalSummary = parsed.thoughtText || finalSummary;

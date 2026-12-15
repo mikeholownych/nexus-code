@@ -147,7 +147,7 @@ test("prompt is bounded and non-empty", () => {
 });
 
 test("default bounds and rate", () => {
-  assert.deepEqual(defaultTriggerBounds(), { maxToolInvocations: 200, maxRounds: 5, maxTurnMinutes: 30 });
+  assert.deepEqual(defaultTriggerBounds(), {});
   assert.deepEqual(defaultTriggerRate(), { maxPerMinute: 5, maxPerHour: 60, maxPerDay: 500 });
 });
 

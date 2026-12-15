@@ -1,6 +1,6 @@
 /**
  * PF-2: the machine contract of `nexus run`: the JSON document `--json` prints, the process exit codes, and the task
- * input read from `--input-json` or stdin. The published schema (docs/protocol/run-result-v1.schema.json) is generated
+ * input read from `--input-json` or stdin. The published schema (docs/protocol/run-result-v2.schema.json) is generated
  * from the types here by scripts/gen_run_result_schema.mjs; docs/USER_MANUAL.md documents the exit codes from the table
  * below, and test/run_json_contract.test.ts fails when either falls behind.
  */
@@ -14,7 +14,7 @@ import type { UsageTotals } from "./usage.js";
  * a member, or changing a member's type or meaning, bumps it. Every change is recorded in
  * docs/protocol/RUN_RESULT_VERSIONS.json.
  */
-export const RUN_RESULT_SCHEMA_VERSION = 1;
+export const RUN_RESULT_SCHEMA_VERSION = 2;
 
 /** Printed when the task ran to an ending (whatever the ending): the task result with the contract version first. */
 export interface RunJsonResult extends TaskExecutionResult {

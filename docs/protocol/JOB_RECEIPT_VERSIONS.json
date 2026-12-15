@@ -18,5 +18,10 @@
     "schema_version": 1,
     "schemaSha256": "fe8944ac0e8135db03f959c4eb690d727d1277ca2473795e6a8f4c5dd790748c",
     "note": "BG-3: the receipt of a job an event trigger started gains the optional `trigger_id` and `trigger_event` {id, kind, approved_sha256}. Version stays 1: both are optional additions to a report and nothing published changed meaning."
+  },
+  {
+    "schema_version": 2,
+    "schemaSha256": "49d6628f3bb89c4805e70f1936af87ee6614105a98ef0da02b54f30611ec1157",
+    "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
   }
 ]

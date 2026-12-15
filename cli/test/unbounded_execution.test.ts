@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { buildConfig, continuationBudget } from "../src/config.js";
+import { delegationRuntimeLimits } from "../src/core/delegation_contract.js";
+import { ExecutionTracker, normalizeTracking } from "../src/core/execution_tracking.js";
+import { migrateOperationState } from "../src/core/operation_schema.js";
+import { newOperation } from "../src/core/operation.js";
+import { OperationRunner } from "../src/core/operation_runner.js";
+import { DEFAULT_JOB_BUDGETS } from "../src/core/runner_store.js";
+import { TeamOrchestrator } from "../src/team.js";
+
+const resources = [{ id: "primary", provider: "https://provider.invalid", endpoint: "https://provider.invalid/v1", model: "test-model", capabilities: ["tools"], rank: 0 }];
+
+test("standard, delegated, detached and full goal plans have no implicit execution cap", () => {
+  const config = buildConfig({});
+  assert.equal(config.maxSteps, 30);
+  assert.ok(config.continuation);
+  for (const key of ["maxTotalSteps", "maxTurnMinutes", "maxTaskMinutes", "maxToolInvocations", "maxInferenceSubmissions"] as const) {
+    assert.equal(config.continuation[key], undefined, key);
+  }
+  assert.equal(delegationRuntimeLimits().maxDurationMs, undefined);
+  assert.equal(delegationRuntimeLimits().maxInferenceSteps, undefined);
+  assert.deepEqual(DEFAULT_JOB_BUDGETS, {});
+  const state = new TeamOrchestrator(config, { resources, independentReview: true }).plan("full", "Fix a test");
+  assert.equal(state.policy.maxTotalActiveMs, undefined);
+  assert.equal(state.policy.maxRunsPerUnit, undefined);
+  assert.equal(state.policy.maxAgentRuns, undefined);
+  assert.equal(state.policy.maxInferenceCalls, undefined);
+  state.inferenceCalls = 10_001;
+  assert.equal(migrateOperationState(JSON.parse(JSON.stringify(state))).inferenceCalls, 10_001);
+});
+
+test("operator TOML opts in, CLI overrides, and invalid limits are rejected", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-limits-"));
+  const previous = process.env.HOME;
+  try {
+    process.env.HOME = home;
+    const dir = path.join(home, ".config", "nexus");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "nexus.toml"), "[execution]\nmax_turns = 4\ntime_limit = 2\nmax_task_minutes = 30\n");
+    const config = buildConfig({});
+    assert.equal(config.continuation?.maxTotalSteps, 4);
+    assert.equal(config.continuation?.maxTaskMinutes, 30);
+    assert.equal(config.operationPolicy?.maxTotalActiveMs, 120_000);
+    const override = buildConfig({ maxTurns: "3", timeLimit: "1" });
+    assert.equal(override.continuation?.maxTurnMinutes, 1);
+    assert.equal(override.operationPolicy?.maxAgentRuns, 3);
+    assert.throws(() => continuationBudget({ maxTurns: "0" }), /step budget/);
+    assert.throws(() => continuationBudget({ timeLimit: "NaN" }), /time budget/);
+  } finally {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("operation-wide turn opt-in pauses before the next unit, including after reload", async () => {
+  const state = newOperation("op-turn-cap", "Two steps", [{ id: "a", prompt: "plan" }, { id: "b", prompt: "execute", dependsOn: ["a"] }], resources, Date.now(), { maxAgentRuns: 1 });
+  let calls = 0;
+  const runner = new OperationRunner(JSON.parse(JSON.stringify(state)), {
+    executor: { run: async () => { calls++; return { kind: "completed", summary: "done", outcome: "NOT_REQUIRED" }; } },
+    persist: () => {},
+  });
+  const result = await runner.run();
+  assert.equal(calls, 1);
+  assert.equal(result.status, "PAUSED");
+  assert.match(result.pauseReason ?? "", /turn limit/);
+});
+
+test("normalized failure repeats stop across argument changes, fresh workspace progress resets the guard", () => {
+  const tracker = ExecutionTracker.fresh();
+  const attempt = (step: number, stateAfter: string) => {
+    const verdict = tracker.observe(step, { name: "run_command", args: JSON.stringify({ command: "check " + step }), success: false, text: "build failed in " + step + "ms", stateBefore: "A" });
+    return tracker.evaluateStep(step, { stateBefore: "A", stateAfter, verdicts: [verdict] });
+  };
+  assert.equal(attempt(1, "A").stall, undefined);
+  assert.equal(attempt(2, "A").stall, undefined, "two identical failures are a legitimate re-check");
+  assert.match(attempt(3, "A").stall ?? "", /normalized failure/);
+  assert.equal(attempt(4, "B").stall, undefined, "fresh workspace progress resets the guard");
+  assert.equal(attempt(5, "B").stall, undefined);
+});
+
+test("operator environment limits stay explicit opt-ins, below flags, and NEXUS_CONTINUATION=0 disables continuation", () => {
+  const keys = ["NEXUS_MAX_TOTAL_STEPS", "NEXUS_MAX_TURN_MINUTES", "NEXUS_MAX_TASK_MINUTES", "NEXUS_CONTINUATION"] as const;
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-env-limits-"));
+  const previousHome = process.env.HOME;
+  try {
+    process.env.HOME = home;
+    for (const key of keys) delete process.env[key];
+    process.env.NEXUS_MAX_TOTAL_STEPS = "3";
+    process.env.NEXUS_MAX_TURN_MINUTES = "60";
+    process.env.NEXUS_MAX_TASK_MINUTES = "90";
+    const fromEnv = continuationBudget({});
+    assert.equal(fromEnv?.maxTotalSteps, 3);
+    assert.equal(fromEnv?.maxTurnMinutes, 60);
+    assert.equal(fromEnv?.maxTaskMinutes, 90);
+    assert.equal(continuationBudget({ maxTotalSteps: 5 })?.maxTotalSteps, 5, "a flag outranks the environment");
+    process.env.NEXUS_MAX_TOTAL_STEPS = "0";
+    assert.throws(() => continuationBudget({}), /positive/, "an invalid operator limit is reported, not ignored");
+    process.env.NEXUS_MAX_TOTAL_STEPS = "3";
+    process.env.NEXUS_CONTINUATION = "0";
+    assert.equal(continuationBudget({}), undefined);
+  } finally {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
+});
+
+test("an explicit task time limit cannot be evaded by repeatedly killing the process between checkpoints", () => {
+  let data = ExecutionTracker.fresh().data;
+  let now = 1_000;
+  let remaining = Number.POSITIVE_INFINITY;
+  let cycles = 0;
+  while (remaining > 0 && cycles < 20) {
+    const tracker = new ExecutionTracker(normalizeTracking(JSON.parse(JSON.stringify(data))));
+    remaining = tracker.beginTaskElapsedBudget(10_000, now);
+    if (remaining === 0) break;
+    now += 3_000;
+    tracker.checkpointTaskElapsed(now); // a durable save while the work runs
+    data = tracker.data; // then SIGKILL: the interval is left open
+    now += 600_000; // downtime is never charged
+    cycles += 1;
+  }
+  assert.equal(remaining, 0, "the limit trips after the checkpointed active time adds up");
+  assert.equal(cycles, 4);
+});

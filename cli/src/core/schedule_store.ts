@@ -21,7 +21,7 @@ import {
 } from "./runner_store.js";
 import { ScheduleSpecError, validateTrigger, type ScheduleTrigger } from "./schedule.js";
 
-export const SCHEDULE_FILE_VERSION = 1;
+export const SCHEDULE_FILE_VERSION = 2;
 /** Schedules the runner reads. More files than this are reported and ignored. */
 export const MAX_SCHEDULES = 64;
 /** Gaps a record keeps. */
@@ -288,7 +288,7 @@ export function parseScheduleRecord(value: unknown): ScheduleRecord {
   const label = "schedule";
   const r = strictObject(label, value, RECORD_KEYS);
   if (r.format !== "nexus-schedule") throw new RunnerStoreError(`${label}: format must be nexus-schedule.`);
-  if (r.version !== SCHEDULE_FILE_VERSION) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(r.version)} (this build reads version ${SCHEDULE_FILE_VERSION}).`);
+  if ((r.version !== 1 && r.version !== SCHEDULE_FILE_VERSION)) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(r.version)} (this build reads version ${SCHEDULE_FILE_VERSION}).`);
   if (typeof r.enabled !== "boolean") throw new RunnerStoreError(`${label}.enabled must be true or false.`);
   const workspace = text(`${label}.workspace`, r.workspace, 4096);
   if (!path.isAbsolute(workspace) || path.normalize(workspace) !== workspace) throw new RunnerStoreError(`${label}.workspace must be an absolute, normalized path.`);
@@ -318,7 +318,7 @@ export function parseScheduleRecord(value: unknown): ScheduleRecord {
 export function parseSchedulePointer(value: unknown): SchedulePointer {
   const label = "schedule pointer";
   const p = strictObject(label, value, ["format", "version", "scheduleId", "jobId", "receipt", "outcome", "integrationBranch", "at"]);
-  if (p.format !== "nexus-schedule-latest" || p.version !== SCHEDULE_FILE_VERSION) throw new RunnerStoreError(`${label}: not a version ${SCHEDULE_FILE_VERSION} nexus-schedule-latest.`);
+  if (p.format !== "nexus-schedule-latest" || (p.version !== 1 && p.version !== SCHEDULE_FILE_VERSION)) throw new RunnerStoreError(`${label}: not a version ${SCHEDULE_FILE_VERSION} nexus-schedule-latest.`);
   return {
     format: "nexus-schedule-latest",
     version: SCHEDULE_FILE_VERSION,
@@ -334,7 +334,7 @@ export function parseSchedulePointer(value: unknown): SchedulePointer {
 export function parseScheduleMissedReceipt(value: unknown): ScheduleMissedReceipt {
   const label = "missed-run receipt";
   const m = strictObject(label, value, ["format", "version", "scheduleId", "outcome", "reason", "count", "first", "last", "reportedAt", "action"], ["truncated", "jobId", "detail"]);
-  if (m.format !== "nexus-schedule-missed" || m.version !== SCHEDULE_FILE_VERSION || m.outcome !== "MISSED") throw new RunnerStoreError(`${label}: not a version ${SCHEDULE_FILE_VERSION} nexus-schedule-missed.`);
+  if (m.format !== "nexus-schedule-missed" || (m.version !== 1 && m.version !== SCHEDULE_FILE_VERSION) || m.outcome !== "MISSED") throw new RunnerStoreError(`${label}: not a version ${SCHEDULE_FILE_VERSION} nexus-schedule-missed.`);
   return {
     format: "nexus-schedule-missed",
     version: SCHEDULE_FILE_VERSION,

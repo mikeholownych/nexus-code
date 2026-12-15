@@ -277,13 +277,13 @@ export class OperationRunner {
       return this.state;
     }
     const combinedSignal = signal ? AbortSignal.any([signal, budgetController.signal]) : budgetController.signal;
-    const timer = setTimeout(() => {
+    const timer = Number.isFinite(remainingMs) ? setTimeout(() => {
       this.activeBudgetExpired = true;
       budgetController.abort(new Error("operation active-time budget exhausted"));
-    }, remainingMs);
+    }, remainingMs) : undefined;
     // The budget timer must not keep a process alive after an operation runner is abandoned.
     // Active work (inference, subprocesses, waits) owns its own handles; the timer only bounds it.
-    timer.unref();
+    timer?.unref();
     const onAbort = () => {
       if (this.activeBudgetExpired) return;
       clearTimeout(timer);
@@ -309,6 +309,7 @@ export class OperationRunner {
   /** Starts or conservatively recovers the operation's active wall-time interval. */
   private beginActiveElapsedBudget(): number | undefined {
     const cap = this.state.policy.maxTotalActiveMs;
+    if (cap === undefined) return Infinity;
     const now = this.clock.now();
     if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(cap) || cap < 1) {
       this.pauseForUnmeasuredActiveBudget();
@@ -319,19 +320,11 @@ export class OperationRunner {
       this.pauseForUnmeasuredActiveBudget();
       return undefined;
     }
-    if (!this.state.activeElapsedHistoryComplete) {
-      const createdAt = Date.parse(this.state.createdAt);
-      // Legacy records lack interval checkpoints. Charge their full age rather than silently starting at zero.
-      elapsed = Math.max(elapsed, Number.isFinite(createdAt) && createdAt <= now ? now - createdAt : cap);
-    } else if (this.state.activeSinceMs !== undefined) {
-      if (!Number.isSafeInteger(this.state.activeSinceMs) || now < this.state.activeSinceMs) elapsed = cap;
-      else elapsed += now - this.state.activeSinceMs;
-    }
-    if (!Number.isSafeInteger(elapsed) || elapsed < 0) elapsed = cap;
-    this.state.activeElapsedMs = Math.min(MAX_OPERATION_ACTIVE_MS, elapsed);
+    // Resume only recorded intervals. An open marker spans an unknown amount of downtime.
+    if (this.state.activeSinceMs !== undefined) this.state.activeElapsedHistoryComplete = false;
     delete this.state.activeSinceMs;
     if (elapsed >= cap) {
-      this.pauseForActiveBudget(cap, this.state.activeElapsedHistoryComplete ? undefined : "conservative elapsed-time history estimate");
+      this.pauseForActiveBudget(cap, this.state.activeElapsedHistoryComplete ? undefined : "recorded active intervals only");
       return undefined;
     }
     this.activeElapsedSinceMs = now;
@@ -344,6 +337,7 @@ export class OperationRunner {
   private checkpointActiveElapsed(now: number): void {
     if (this.activeElapsedSinceMs === undefined) return;
     const cap = this.state.policy.maxTotalActiveMs;
+    if (cap === undefined) return;
     let elapsed = this.state.activeElapsedMs;
     if (!Number.isSafeInteger(now) || now < this.activeElapsedSinceMs) elapsed = cap;
     else elapsed += now - this.activeElapsedSinceMs;
@@ -357,7 +351,7 @@ export class OperationRunner {
     }
   }
 
-  /** Closes the active interval on every normal return; a persisted open interval is charged on crash recovery. */
+  /** Closes the active interval on every normal return; recovery discards any uncheckpointed tail. */
   private finishActiveElapsedBudget(): void {
     if (this.activeElapsedSinceMs === undefined) return;
     this.checkpointActiveElapsed(this.clock.now());
@@ -377,11 +371,13 @@ export class OperationRunner {
 
   private pauseForUnmeasuredActiveBudget(): void {
     const cap = this.state.policy.maxTotalActiveMs;
+    if (cap === undefined) return;
     this.state.activeElapsedMs = cap;
     this.pauseForActiveBudget(cap, "cannot establish a trustworthy elapsed-time history");
   }
 
-  private pauseForActiveBudget(cap: number, detail?: string): boolean {
+  private pauseForActiveBudget(cap: number | undefined, detail?: string): boolean {
+    if (cap === undefined) return false;
     if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED" || this.state.status === "PAUSED") return false;
     const elapsed = Math.min(cap, this.state.activeElapsedMs);
     const reason = `Paused: operation active-time budget exhausted (${elapsed} of ${cap} ms${detail ? `; ${detail}` : ""}). Raise the cap with 'nexus operation budget ${this.state.id} --max-total-active-minutes <n>', then resume, or cancel the operation.`;
@@ -520,11 +516,11 @@ export class OperationRunner {
     this.scheduler.reconcileInterruptedRuns();
     // Persist every interrupted-run accounting transition before the first revalidation await.
     this.save();
-    if (!this.state.historyKnown) {
+    if (this.state.policy.maxInferenceCalls !== undefined && !this.state.historyKnown) {
       this.pauseForUnknownInferenceHistory();
       return this.state;
     }
-    if (this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
+    if (this.state.policy.maxInferenceCalls !== undefined && this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
       this.pauseForInferenceSubmissionBudget();
       return this.state;
     }
@@ -532,7 +528,7 @@ export class OperationRunner {
       await this.revalidator.revalidate(signal);
     } else await this.revalidator.refresh(signal);
     this.save();
-    const maxIterations = this.opts.maxIterations ?? 10_000;
+    const maxIterations = this.opts.maxIterations ?? Infinity;
     for (let i = 0; i < maxIterations; i++) {
       if (signal?.aborted) return this.stopForAbort();
       let d: Decision;
@@ -556,15 +552,25 @@ export class OperationRunner {
         return this.state;
       }
       if (d.kind === "run") {
+        const limit = this.state.policy.maxAgentRuns;
+        const used = this.state.units.reduce((total, unit) => total + unit.runs, 0);
+        if (limit !== undefined && used >= limit) {
+          this.state.status = "PAUSED";
+          this.state.pauseReason = `Operator turn limit reached (${used}/${limit} work unit starts).`;
+          this.scheduler.emit("OPERATION_PAUSED", this.state.pauseReason, { detail: { reason: "turn_limit", used, limit } });
+          this.save();
+          return this.state;
+        }
+        const assignments = limit === undefined ? d.assignments : d.assignments.slice(0, limit - used);
         // Prepare every assignment before starting any: a unit whose isolated worktree vanished, or whose resource
         // needs revalidation, is handled here without leaving its batch-mates half-started.
-        if (!this.prepareBatch(d.assignments)) {
+        if (!this.prepareBatch(assignments)) {
           this.scheduler.finish({kind:"blocked", decisions: this.state.units.flatMap(u => u.blocked ? [u.blocked.decision] : [])});
           this.save();
           return this.state;
         }
         const ready: Assignment[] = [];
-        for (const assignment of d.assignments) {
+        for (const assignment of assignments) {
           const unit = assignment.unit;
           if (this.git) {
             // An authorized restart recreates the worktree; only a unit without that authorization fails closed here.
@@ -1230,7 +1236,7 @@ export class OperationRunner {
   }
 
   private reserveInferenceSubmission(estimatedInputTokens?: number, requestedOutputTokens?: number): number | undefined {
-    if (!this.state.historyKnown) {
+    if (this.state.policy.maxInferenceCalls !== undefined && !this.state.historyKnown) {
       try {
         this.pauseForUnknownInferenceHistory();
       } catch (error: any) {
@@ -1239,7 +1245,7 @@ export class OperationRunner {
       throw new OperationInferenceAdmissionError("history_unknown", this.state.pauseReason ?? "Operation inference request history is unknown; no provider request was sent.");
     }
     const cap = this.state.policy.maxInferenceCalls;
-    if (this.state.status === "PAUSED" || this.state.inferenceCalls >= cap) {
+    if (this.state.status === "PAUSED" || (cap !== undefined && this.state.inferenceCalls >= cap)) {
       try {
         this.pauseForInferenceSubmissionBudget();
       } catch (error: any) {
@@ -1715,13 +1721,13 @@ export class OperationRunner {
         }
       }
 
-      if (!this.state.historyKnown) {
+      if (this.state.policy.maxInferenceCalls !== undefined && !this.state.historyKnown) {
         lease?.release();
         this.pauseForUnknownInferenceHistory();
         this.operationBudgetAdmissionPaused = true;
         return { kind: "admission_denied", reason: this.state.pauseReason ?? "Operation inference request history is unknown; no provider request was sent.", failure: "history_unknown" };
       }
-      if (this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
+      if (this.state.policy.maxInferenceCalls !== undefined && this.state.inferenceCalls >= this.state.policy.maxInferenceCalls) {
         lease?.release();
         this.pauseForInferenceSubmissionBudget();
         return { kind: "admission_denied", reason: this.state.pauseReason ?? "Operation inference submission budget exhausted; no provider request was sent.", failure: "budget_exhausted" };
@@ -2462,6 +2468,9 @@ function verifyPersistedOperationPolicy(
   id: string,
 ): void {
   const mismatches: string[] = [];
+  if (persisted.maxAgentRuns !== expected.maxAgentRuns) {
+    mismatches.push(`maxAgentRuns expected ${expected.maxAgentRuns ?? "unlimited"}, read ${persisted.maxAgentRuns ?? "unlimited"}`);
+  }
   if (persisted.maxInferenceCalls !== expected.maxInferenceCalls) {
     mismatches.push(`maxInferenceCalls expected ${expected.maxInferenceCalls}, read ${persisted.maxInferenceCalls}`);
   }

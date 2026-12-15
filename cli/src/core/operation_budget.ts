@@ -119,7 +119,7 @@ export function setOperationBudget(store: OperationStore, id: string, changes: O
     state.events.push({
       type: "OPERATION_BUDGET_CHANGED",
       at,
-      message: `Operator changed operation budget caps (tokens ${previousTokens ?? "none"} to ${state.policy.maxTotalTokens ?? "none"}; active time ${Math.floor(previousActive / 60_000)} to ${Math.floor(state.policy.maxTotalActiveMs / 60_000)} minutes; inference submissions ${previousInferenceCap} to ${state.policy.maxInferenceCalls}, ${inferenceChangeSummary}; per-unit tool dispatches ${previousToolInvocations ?? "configured"} to ${state.policy.maxToolInvocationsPerUnit ?? "configured"}).`,
+      message: `Operator changed operation budget caps (tokens ${previousTokens ?? "none"} to ${state.policy.maxTotalTokens ?? "none"}; active time ${previousActive === undefined ? "unlimited" : previousActive / 60_000} to ${state.policy.maxTotalActiveMs === undefined ? "unlimited" : state.policy.maxTotalActiveMs / 60_000} minutes; inference submissions ${previousInferenceCap ?? "unlimited"} to ${state.policy.maxInferenceCalls ?? "unlimited"}, ${inferenceChangeSummary}; per-unit tool dispatches ${previousToolInvocations ?? "configured"} to ${state.policy.maxToolInvocationsPerUnit ?? "configured"}).`,
       detail: {
         by: who,
         pid: process.pid,

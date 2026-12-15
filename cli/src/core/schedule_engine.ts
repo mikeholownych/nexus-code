@@ -22,6 +22,7 @@ import { nextAfter, scanSlots } from "./schedule.js";
 import {
   ensureScheduleDir, listSchedules, parseScheduleMissedReceipt, pruneMissedReceipts, readSchedule, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_GAPS,
   type ScheduleMissedGap, type ScheduleMissedSummary, type ScheduleMissReason, type SchedulePaths, type ScheduleRecord,
+  SCHEDULE_FILE_VERSION,
 } from "./schedule_store.js";
 
 /** Slots within this long of `now` are on time: the runner's own tick and a slow start are not "missed". */
@@ -159,7 +160,7 @@ export class ScheduleEngine {
       integrationBranch = null;
     }
     writePrivateJson(this.paths.latest(record.id), {
-      format: "nexus-schedule-latest", version: 1, scheduleId: record.id, jobId: job.id, receipt: runner.receipt(job.id), outcome: job.state, integrationBranch, at: this.options.now().toISOString(),
+      format: "nexus-schedule-latest", version: SCHEDULE_FILE_VERSION, scheduleId: record.id, jobId: job.id, receipt: runner.receipt(job.id), outcome: job.state, integrationBranch, at: this.options.now().toISOString(),
     });
     this.options.log(`schedule ${record.id}: job ${job.id} ended ${job.state}`);
     return { ...record, state: { ...record.state, lastOutcome: job.state } };
@@ -298,7 +299,7 @@ export class ScheduleEngine {
     const entry: ScheduleMissedGap = { ...gap, reason, reportedAt, ...(extra.detail ? { detail: extra.detail.slice(0, 500) } : {}) };
     try {
       writePrivateJson(this.paths.missed(record.id, gap.first), parseScheduleMissedReceipt({
-        format: "nexus-schedule-missed", version: 1, scheduleId: record.id, outcome: "MISSED", reason, count: gap.count, first: gap.first, last: gap.last, ...(gap.truncated ? { truncated: true } : {}), reportedAt,
+        format: "nexus-schedule-missed", version: SCHEDULE_FILE_VERSION, scheduleId: record.id, outcome: "MISSED", reason, count: gap.count, first: gap.first, last: gap.last, ...(gap.truncated ? { truncated: true } : {}), reportedAt,
         action: extra.action, ...(extra.jobId ? { jobId: extra.jobId } : {}), ...(entry.detail ? { detail: entry.detail } : {}),
       }));
       pruneMissedReceipts(this.paths, record.id);

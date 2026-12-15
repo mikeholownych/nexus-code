@@ -461,7 +461,7 @@ export class JobRunner {
       return;
     }
     if (job.state !== "BLOCKED") throw new RunnerStoreError(`job ${job.id} is ${job.state}; only a BLOCKED job can be resumed`);
-    if (this.now().getTime() >= Date.parse(job.deadlineAt)) throw new RunnerStoreError(`job ${job.id} is past its deadline (${job.deadlineAt})`);
+    if (job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt)) throw new RunnerStoreError(`job ${job.id} is past its deadline (${job.deadlineAt})`);
     if (this.queuedCount() >= MAX_QUEUED_JOBS) throw new RunnerStoreError(`the queue is full (${MAX_QUEUED_JOBS} jobs)`);
     // The BLOCKED receipt stays as evidence of that outcome; the next ending writes a new one.
     try { fs.renameSync(this.paths.receipt(job.id), path.join(this.paths.jobDir(job.id), `receipt.blocked-${job.attempts.length}.json`)); } catch { /* none to keep */ }
@@ -540,7 +540,7 @@ export class JobRunner {
   private queuedOrExpired(job: JobRecord): JobRecord {
     // A worker can outlive the record of its start (the runner died between the two): it is adopted, not doubled.
     if (this.workerLockHeld(job.id)) return this.recover(job) ?? job;
-    if (this.now().getTime() >= Date.parse(job.deadlineAt)) return this.finish(job, "TIMED_OUT", { reason: "DEADLINE", detail: "the deadline passed before the job started" });
+    if (job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt)) return this.finish(job, "TIMED_OUT", { reason: "DEADLINE", detail: "the deadline passed before the job started" });
     return job;
   }
 
@@ -602,8 +602,8 @@ export class JobRunner {
       writeJob(this.paths, job);
     }
     // A stop that was requested while no runner held the worker.
-    if (job.state === "STOPPING" && !live.stop) this.requestStop(job, live, this.now().getTime() >= Date.parse(job.deadlineAt) ? "deadline" : "stopped");
-    if (!live.stop && this.now().getTime() >= Date.parse(job.deadlineAt)) this.requestStop(job, live, "deadline");
+    if (job.state === "STOPPING" && !live.stop) this.requestStop(job, live, job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt) ? "deadline" : "stopped");
+    if (!live.stop && job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt)) this.requestStop(job, live, "deadline");
     if (!live.stop && this.stderrSize(job.id) > STDERR_LOG_LIMIT) this.requestStop(job, live, "log_limit");
     if (live.stop && !live.stop.killed && Date.now() - live.stop.at >= this.timings.stopGraceMs) {
       live.stop.killed = true;
@@ -653,7 +653,7 @@ export class JobRunner {
 
   /** `crashResume`: this attempt follows a crash, which the job's bounded resumes count. */
   private startAttempt(job: JobRecord, crashResume: boolean): JobRecord {
-    if (this.now().getTime() >= Date.parse(job.deadlineAt)) return this.finish(job, "TIMED_OUT", { reason: "DEADLINE", detail: "the deadline passed" });
+    if (job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt)) return this.finish(job, "TIMED_OUT", { reason: "DEADLINE", detail: "the deadline passed" });
     if (job.attempts.length >= MAX_JOB_ATTEMPTS) return this.finish(job, "FAILED", { reason: "ATTEMPT_LIMIT", detail: `the job was started ${MAX_JOB_ATTEMPTS} times` });
     // What an earlier attempt left must not be read as this one's.
     fs.rmSync(this.paths.result(job.id), { force: true });
@@ -727,7 +727,7 @@ export class JobRunner {
     const result = this.readResult(job, last);
     // Anything the worker left running below it is stopped: nothing of a job outlives its worker.
     if (live) this.signalTree(live, "SIGKILL");
-    const stop: StopReason | undefined = live?.stop?.reason ?? (job.state === "STOPPING" ? (this.now().getTime() >= Date.parse(job.deadlineAt) ? "deadline" : "stopped") : undefined);
+    const stop: StopReason | undefined = live?.stop?.reason ?? (job.state === "STOPPING" ? (job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt) ? "deadline" : "stopped") : undefined);
 
     if (result?.error) {
       const state: TerminalJobState = result.error.reason === "SANDBOX_UNAVAILABLE" ? "BLOCKED" : "FAILED";

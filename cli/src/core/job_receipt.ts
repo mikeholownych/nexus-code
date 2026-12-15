@@ -8,7 +8,7 @@ import type { DurableOperationState, EscalationDecision, OperationOrigin, Qualit
 import type { JobBudgets, JobPolicy, JobRecord, TerminalJobState } from "./runner_store.js";
 import { unattendedApprovalMode } from "./unattended.js";
 
-export const JOB_RECEIPT_SCHEMA_VERSION = 1;
+export const JOB_RECEIPT_SCHEMA_VERSION = 2;
 
 export interface JobReceiptUnit {
   id: string;
@@ -76,7 +76,7 @@ export interface JobReceipt {
 /** The document `docs/protocol/job-receipt-v<N>.schema.json` describes. */
 export type JobReceiptDocument = JobReceipt;
 
-export const JOB_STATUS_SCHEMA_VERSION = 1;
+export const JOB_STATUS_SCHEMA_VERSION = 2;
 
 /** What `nexus job status <id> --json` prints: the job record, a summary of its operation, and its receipt once it ended. */
 export interface JobStatusOutput {

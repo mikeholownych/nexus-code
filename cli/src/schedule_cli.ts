@@ -15,7 +15,7 @@ import { ensureRunnerTree, isTerminal, listJobs, readJob, runnerPaths, RunnerSto
 import { describeTrigger, nextAfter, parseEvery, parseOnceAt, ScheduleSpecError, validateTrigger, type ScheduleTrigger } from "./core/schedule.js";
 import { submissionFor } from "./core/schedule_engine.js";
 import {
-  ensureScheduleDir, listSchedules, MAX_REMAINING_RUNS, MAX_SCHEDULES, newScheduleId, newScheduleState, readSchedule, readSchedulePointer, SCHEDULE_ID, SCHEDULE_ON_MISSED, schedulePaths,
+  SCHEDULE_FILE_VERSION, ensureScheduleDir, listSchedules, MAX_REMAINING_RUNS, MAX_SCHEDULES, newScheduleId, newScheduleState, readSchedule, readSchedulePointer, SCHEDULE_ID, SCHEDULE_ON_MISSED, schedulePaths,
   withScheduleLock, withScheduleLockAsync, writeSchedule, type ScheduleOnMissed, type ScheduleRecord,
 } from "./core/schedule_store.js";
 import { OperationSpecError } from "./operation_cli.js";
@@ -122,7 +122,7 @@ export function registerScheduleCommands(program: Command): void {
       const now = new Date();
       const provider = Object.fromEntries((["endpoint", "model", "provider"] as const).flatMap((key) => (options[key] ? [[key, String(options[key])]] : [])));
       const record: ScheduleRecord = {
-        format: "nexus-schedule", version: 1, id, createdAt: now.toISOString(), enabled: true, workspace, trigger,
+        format: "nexus-schedule", version: SCHEDULE_FILE_VERSION, id, createdAt: now.toISOString(), enabled: true, workspace, trigger,
         task: { prompt: String(options.prompt) }, policy, verifier, deliverables: [], provider, budgets: budgetsFrom(options), remainingRuns, onMissed: options.onMissed as ScheduleOnMissed,
         state: newScheduleState(null),
       };

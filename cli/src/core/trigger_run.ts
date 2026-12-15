@@ -5,9 +5,8 @@
  * the unattended rules, the operator's verifier rules and the runner's refusal rules: this module adds nothing a job
  * could not be given by hand, and only narrows it to what the approved spec says.
  */
-import { MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS } from "../types.js";
 import { buildJobSubmission, promptSpec } from "./job_submission.js";
-import { DEFAULT_JOB_BUDGETS, type JobBudgets, type JobSubmission } from "./runner_store.js";
+import { type JobBudgets, type JobSubmission } from "./runner_store.js";
 import type { TriggerEventKind, TriggerSpec } from "./trigger_spec.js";
 
 /** The most changed paths one event names, and the most characters of one path or of a webhook body shown to the job. */
@@ -64,13 +63,10 @@ export const triggerPrompt = (spec: TriggerSpec, event: TriggerEvent): string =>
 
 /** The job budgets an approved spec's bounds allow: each bound is a ceiling the job cannot exceed. */
 export function triggerBudgets(spec: TriggerSpec): JobBudgets {
-  const turn = Math.min(spec.bounds.maxTurnMinutes, MAX_CONTINUATION_MINUTES);
   return {
-    maxTotalSteps: Math.min(spec.bounds.maxRounds, MAX_CONTINUATION_STEPS),
-    maxToolInvocations: Math.min(spec.bounds.maxToolInvocations, MAX_TOOL_INVOCATIONS),
-    maxInferenceSubmissions: DEFAULT_JOB_BUDGETS.maxInferenceSubmissions,
-    maxTurnMinutes: turn,
-    timeoutMinutes: Math.min(MAX_CONTINUATION_MINUTES, Math.max(DEFAULT_JOB_BUDGETS.timeoutMinutes, turn)),
+    maxTotalSteps: spec.bounds.maxRounds,
+    maxToolInvocations: spec.bounds.maxToolInvocations,
+    maxTurnMinutes: spec.bounds.maxTurnMinutes,
   };
 }
 

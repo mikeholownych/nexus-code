@@ -405,6 +405,7 @@ function commandOptions(cmd: Command): Record<string, any> {
       }
     }
   }
+  if (options.continue) options.resume ??= true;
   return options;
 }
 
@@ -426,6 +427,7 @@ program
   .version(getBuildIdentity().string)
   .option("--repl", "Start interactive coding session (REPL)")
   .option("--live", "Start live TUI")
+  .option("--continue", "Resume the latest session")
   .option("-r, --resume [id]", "Resume previous session (defaults to latest if id omitted)")
   .option("--fork-session <id>", "Start in a new copy of the named session (the original is never changed; prints the new id)")
   .option("--fork-at <n>", "With --fork-session: copy only the first n messages (default: all)")
@@ -437,11 +439,14 @@ program
   .option("-m, --model <name>", "Model name identifier (default: active model in vLLM)")
   .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
   .option("-s, --max-steps <number>", "Steps per segment; continuation checkpoints there instead of stopping (default: 30)")
-  .option("--max-total-steps <number>", "Continuation: objective-wide step limit shared across resumes (default: 500)")
-  .option("--max-tool-invocations <number>", "Objective-wide tool dispatch limit shared across resumes (default: 1000; also NEXUS_MAX_TOOL_INVOCATIONS)")
+  .option("--max-turns <number>", "Opt-in objective step limit (default: unlimited)")
+  .option("--time-limit <minutes>", "Opt-in active invocation limit (default: unlimited)")
+  .option("--max-inference-submissions <number>", "Opt-in inference submission limit")
+  .option("--max-total-steps <number>", "Continuation: objective-wide step limit shared across resumes (default: unlimited)")
+  .option("--max-tool-invocations <number>", "Objective-wide tool dispatch limit shared across resumes (default: unlimited)")
   .option("--strict-token-count", "Refuse a request the connection could not count on a worker (default: proceed on the labelled estimate)")
-  .option("--max-turn-minutes <number>", "Continuation: active invocation wall-clock limit in minutes (default: 480)")
-  .option("--max-task-minutes <number>", "Continuation: cumulative objective execution-time limit (default: 4320; also NEXUS_MAX_TASK_MINUTES)")
+  .option("--max-turn-minutes <number>", "Continuation: active invocation wall-clock limit in minutes (default: unlimited)")
+  .option("--max-task-minutes <number>", "Continuation: cumulative objective execution-time limit (default: unlimited)")
   .option("--stagnation-steps <number>", "Continuation: stop after this many steps without progress (default 12)")
   .option("--no-continuation", "End a turn at --max-steps instead of continuing while it makes progress")
   .option("-t, --temperature <number>", "Model temperature (default: 0.2)")
@@ -468,7 +473,7 @@ program
     if (cmd.args && cmd.args.length > 0) {
       program.error(`error: unknown command '${cmd.args[0]}'`);
     }
-    await runDefault(options);
+    await runDefault(commandOptions(cmd));
   });
 
 program
@@ -478,11 +483,14 @@ program
   .option("-m, --model <name>", "Model name identifier (default: active model in vLLM)")
   .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
   .option("-s, --max-steps <number>", "Steps per segment; continuation checkpoints there instead of stopping (default: 30)")
-  .option("--max-total-steps <number>", "Continuation: objective-wide step limit shared across resumes (default: 500)")
-  .option("--max-tool-invocations <number>", "Objective-wide tool dispatch limit shared across resumes (default: 1000; also NEXUS_MAX_TOOL_INVOCATIONS)")
+  .option("--max-turns <number>", "Opt-in objective step limit (default: unlimited)")
+  .option("--time-limit <minutes>", "Opt-in active invocation limit (default: unlimited)")
+  .option("--max-inference-submissions <number>", "Opt-in inference submission limit")
+  .option("--max-total-steps <number>", "Continuation: objective-wide step limit shared across resumes (default: unlimited)")
+  .option("--max-tool-invocations <number>", "Objective-wide tool dispatch limit shared across resumes (default: unlimited)")
   .option("--strict-token-count", "Refuse a request the connection could not count on a worker (default: proceed on the labelled estimate)")
-  .option("--max-turn-minutes <number>", "Continuation: active invocation wall-clock limit in minutes (default: 480)")
-  .option("--max-task-minutes <number>", "Continuation: cumulative objective execution-time limit (default: 4320; also NEXUS_MAX_TASK_MINUTES)")
+  .option("--max-turn-minutes <number>", "Continuation: active invocation wall-clock limit in minutes (default: unlimited)")
+  .option("--max-task-minutes <number>", "Continuation: cumulative objective execution-time limit (default: unlimited)")
   .option("--stagnation-steps <number>", "Continuation: stop after this many steps without progress (default 12)")
   .option("--no-continuation", "End a turn at --max-steps instead of continuing while it makes progress")
   .option("-t, --temperature <number>", "Model temperature (default: 0.2)")
@@ -509,6 +517,7 @@ program
   .option("--base-url <url>", "Override the provider's base URL (operator-only; required for 'compatible')")
   .option("--planner-provider <id>", "Cloud provider for the planner model (requires --planner-model)")
   .option("--coder-provider <id>", "Cloud provider for the coder model (requires --coder-model)")
+  .option("--continue", "Resume the latest session")
   .option("-r, --resume [id]", "Resume previous session (defaults to latest if id omitted)")
   .option("--fork-session <id>", "Start in a new copy of the named session (the original is never changed; prints the new id)")
   .option("--fork-at <n>", "With --fork-session: copy only the first n messages (default: all)")
@@ -525,11 +534,14 @@ program
   .option("-m, --model <name>", "Model name identifier (default: active model in LM Studio/vLLM)")
   .option("-w, --workspace <path>", "Workspace directory to inspect and modify (default: current directory)")
   .option("-s, --max-steps <number>", "Steps per segment; continuation checkpoints there instead of stopping", "30")
-  .option("--max-total-steps <number>", "Continuation: objective-wide step limit shared across resumes (default: 500)")
-  .option("--max-tool-invocations <number>", "Objective-wide tool dispatch limit shared across resumes (default: 1000; also NEXUS_MAX_TOOL_INVOCATIONS)")
+  .option("--max-turns <number>", "Opt-in objective step limit (default: unlimited)")
+  .option("--time-limit <minutes>", "Opt-in active invocation limit (default: unlimited)")
+  .option("--max-inference-submissions <number>", "Opt-in inference submission limit")
+  .option("--max-total-steps <number>", "Continuation: objective-wide step limit shared across resumes (default: unlimited)")
+  .option("--max-tool-invocations <number>", "Objective-wide tool dispatch limit shared across resumes (default: unlimited)")
   .option("--strict-token-count", "Refuse a request the connection could not count on a worker (default: proceed on the labelled estimate)")
-  .option("--max-turn-minutes <number>", "Continuation: active invocation wall-clock limit in minutes (default: 480)")
-  .option("--max-task-minutes <number>", "Continuation: cumulative objective execution-time limit (default: 4320; also NEXUS_MAX_TASK_MINUTES)")
+  .option("--max-turn-minutes <number>", "Continuation: active invocation wall-clock limit in minutes (default: unlimited)")
+  .option("--max-task-minutes <number>", "Continuation: cumulative objective execution-time limit (default: unlimited)")
   .option("--stagnation-steps <number>", "Continuation: stop after this many steps without progress (default 12)")
   .option("--no-continuation", "End a turn at --max-steps instead of continuing while it makes progress")
   .option("-t, --temperature <number>", "Model temperature", "0.2")
@@ -560,6 +572,7 @@ program
   .option("-j, --json", "Output machine-readable JSON structured result (UI-002, UI-003)")
   .option("--output <format>", "Output format: text (default), json (same as --json) or stream-json (one JSON event per line, nothing else on stdout; see docs/STREAM_JSON.md)")
   .option("--input-json <file|->", "Read the task from a JSON document { \"schema_version\": 1, \"task\": \"...\" } in a file, or on stdin with '-' (see the manual: nexus run --json)")
+  .option("--continue", "Resume the latest session")
   .option("-r, --resume [id]", "Resume previous session or task state")
   .option("--fork-session <id>", "Start in a new copy of the named session (the original is never changed; prints the new id)")
   .option("--fork-at <n>", "With --fork-session: copy only the first n messages (default: all)")
