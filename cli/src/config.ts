@@ -900,15 +900,21 @@ export function mergeOperationPolicy(
 function executionSettings(): Record<string, number> {
   const file = path.join(operatorConfigHome(), ".config", "nexus", "nexus.toml");
   if (!fs.existsSync(file)) return {};
-  const stat = fs.lstatSync(file);
-  if (!stat.isFile() || stat.size > 256 * 1024) throw new Error("Expected a regular nexus.toml of at most 256 KiB");
-  const settings = parseToml(fs.readFileSync(file, "utf8")).execution;
+  // A dotfile manager commonly links this file; the target must still be a regular file of bounded size.
+  const stat = fs.statSync(file);
+  if (!stat.isFile() || stat.size > 256 * 1024) throw new Error(`Expected ${file} to be a regular nexus.toml of at most 256 KiB`);
+  let settings: unknown;
+  try {
+    settings = parseToml(fs.readFileSync(file, "utf8")).execution;
+  } catch (error) {
+    throw new Error(`Cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
   if (settings === undefined) return {};
-  if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error("Invalid [execution] table in nexus.toml");
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error(`Invalid [execution] table in ${file}`);
   const result: Record<string, number> = {};
   for (const [key, value] of Object.entries(settings)) {
     if (!["max_turns", "max_steps", "time_limit", "max_task_minutes"].includes(key) || typeof value !== "number") {
-      throw new Error(`Invalid nexus.toml execution setting: ${key}`);
+      throw new Error(`Invalid execution setting '${key}' in ${file}`);
     }
     result[key] = value;
   }

@@ -548,6 +548,8 @@ export interface StepEvaluation {
 }
 
 /** Mutable view over the ledger's tracking record. */
+const PROCESS_STARTED_AT_MS = Date.now();
+
 /** Consecutive identical deterministic failures, without progress, that end a turn. */
 export const SAME_FAILURE_STALL_ATTEMPTS = 3;
 
@@ -596,9 +598,11 @@ export class ExecutionTracker {
    * at most the time since the last save while downtime between processes is still never charged. A clock that moved
    * backwards charges nothing here; `finishTaskElapsedBudget` and `remainingTaskElapsedBudget` still fail closed.
    */
-  checkpointTaskElapsed(nowMs = Date.now()): void {
+  checkpointTaskElapsed(nowMs = Date.now(), openedNotBeforeMs = PROCESS_STARTED_AT_MS): void {
     const since = this.data.taskActiveSinceMs;
     if (since === undefined || !Number.isSafeInteger(nowMs) || !Number.isSafeInteger(since) || nowMs <= since) return;
+    // An interval opened by an earlier process spans unknown downtime; only beginTaskElapsedBudget may replace it.
+    if (since < openedNotBeforeMs) return;
     this.data.taskElapsedMs += nowMs - since;
     this.data.taskActiveSinceMs = nowMs;
   }
@@ -1012,7 +1016,10 @@ export class ExecutionTracker {
     let stall: string | undefined;
     // Two identical failures are a legitimate re-check, as for repeated calls; the third without progress is a stall.
     this.failureStreak = failure && failure === this.previousFailure && !advancing ? this.failureStreak + 1 : failure ? 1 : 0;
-    if (!advancing && failure && this.failureStreak >= SAME_FAILURE_STALL_ATTEMPTS) stall = "same normalized failure on consecutive attempts";
+    if (!advancing && failure && this.failureStreak >= SAME_FAILURE_STALL_ATTEMPTS) {
+      stall = "same normalized failure on consecutive attempts";
+      this.failureStreak = 0; // each recovery note gets its own full window of attempts
+    }
     if (!advancing && mutation && mutation === this.previousMutation) stall = "repeated mutation reached the same workspace fingerprint";
     this.previousFailure = input.operatorInput ? undefined : failure;
     this.previousMutation = input.operatorInput ? undefined : mutation;

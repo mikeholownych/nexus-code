@@ -702,7 +702,7 @@ export class ConvergenceScheduler {
         const cur = prev[fp]?.count ?? 0;
         const next = cur + 1;
         u.failureStalls = { [fp]: { count: next, lastAt: at, reason: result.reason.slice(0, 300) } };
-        const limit = this.state.policy.maxStallsPerFingerprint ?? 2;
+        const limit = this.state.policy.maxStallsPerFingerprint ?? 3;
         if (next >= limit) {
           this.block(u, {
             cause: "NOT_CONVERGING",

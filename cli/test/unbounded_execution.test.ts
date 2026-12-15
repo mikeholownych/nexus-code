@@ -79,8 +79,11 @@ test("normalized failure repeats stop across argument changes, fresh workspace p
   assert.equal(attempt(1, "A").stall, undefined);
   assert.equal(attempt(2, "A").stall, undefined, "two identical failures are a legitimate re-check");
   assert.match(attempt(3, "A").stall ?? "", /normalized failure/);
-  assert.equal(attempt(4, "B").stall, undefined, "fresh workspace progress resets the guard");
-  assert.equal(attempt(5, "B").stall, undefined);
+  assert.equal(attempt(4, "A").stall, undefined, "after a stall the count restarts, so the recovery ladder gets a full window per note");
+  assert.equal(attempt(5, "A").stall, undefined);
+  assert.match(attempt(6, "A").stall ?? "", /normalized failure/);
+  assert.equal(attempt(7, "B").stall, undefined, "fresh workspace progress resets the guard");
+  assert.equal(attempt(8, "B").stall, undefined);
 });
 
 test("operator environment limits stay explicit opt-ins, below flags, and NEXUS_CONTINUATION=0 disables continuation", () => {
@@ -124,11 +127,66 @@ test("an explicit task time limit cannot be evaded by repeatedly killing the pro
     remaining = tracker.beginTaskElapsedBudget(10_000, now);
     if (remaining === 0) break;
     now += 3_000;
-    tracker.checkpointTaskElapsed(now); // a durable save while the work runs
+    tracker.checkpointTaskElapsed(now, 0); // a durable save while the work runs
     data = tracker.data; // then SIGKILL: the interval is left open
     now += 600_000; // downtime is never charged
     cycles += 1;
   }
   assert.equal(remaining, 0, "the limit trips after the checkpointed active time adds up");
   assert.equal(cycles, 4);
+});
+
+test("a symlinked nexus.toml is honoured, and a bad key names the file", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-toml-link-"));
+  const previous = process.env.HOME;
+  try {
+    process.env.HOME = home;
+    const dir = path.join(home, ".config", "nexus");
+    fs.mkdirSync(dir, { recursive: true });
+    const target = path.join(home, "dotfiles-nexus.toml");
+    fs.writeFileSync(target, "[execution]\nmax_turns = 7\n");
+    fs.symlinkSync(target, path.join(dir, "nexus.toml"));
+    assert.equal(continuationBudget({})?.maxTotalSteps, 7);
+    fs.writeFileSync(target, "[execution]\nmax_turn = 7\n");
+    assert.throws(() => continuationBudget({}), (error: Error) => /max_turn/.test(error.message) && error.message.includes(path.join(dir, "nexus.toml")));
+    fs.writeFileSync(target, "[execution\nmax_turns = ");
+    assert.throws(() => continuationBudget({}), (error: Error) => error.message.includes(path.join(dir, "nexus.toml")));
+  } finally {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("stall tolerance per fingerprint keeps its historical default of 3", () => {
+  const state = new TeamOrchestrator(buildConfig({}), { resources, independentReview: true }).plan("full", "Fix a test");
+  assert.equal(state.policy.maxStallsPerFingerprint, 3);
+});
+
+test("migrating a pre-1.4.2 operation drops the old default caps and keeps operator-chosen ones", () => {
+  const plan = () => JSON.parse(JSON.stringify(new TeamOrchestrator(buildConfig({}), { resources, independentReview: true }).plan("full", "Fix a test")));
+  const legacyDefaults = { maxWaitMs: 12 * 60 * 60_000, maxRunsPerUnit: 25, maxTotalActiveMs: 4_320 * 60_000, maxInferenceCalls: 1_000, maxStallsPerFingerprint: 3, minWaitMs: 1_000, unknownResumeBudget: 2 };
+  const old = plan();
+  old.schemaVersion = 25;
+  old.policy = { ...legacyDefaults };
+  const migrated = migrateOperationState(old);
+  for (const key of ["maxWaitMs", "maxRunsPerUnit", "maxTotalActiveMs", "maxInferenceCalls"] as const) assert.equal(migrated.policy[key], undefined, key);
+  assert.equal(migrated.policy.maxStallsPerFingerprint, 3);
+  assert.equal(migrated.policy.minWaitMs, 1_000);
+
+  const chosen = plan();
+  chosen.schemaVersion = 25;
+  chosen.policy = { ...legacyDefaults, maxInferenceCalls: 500, maxTotalActiveMs: 60_000 };
+  const kept = migrateOperationState(chosen);
+  assert.equal(kept.policy.maxInferenceCalls, 500);
+  assert.equal(kept.policy.maxTotalActiveMs, 60_000);
+});
+
+test("a checkpoint never charges an interval opened by a previous process", () => {
+  const tracker = ExecutionTracker.fresh();
+  tracker.beginTaskElapsedBudget(60_000, 1_000);
+  const stale = new ExecutionTracker(normalizeTracking(JSON.parse(JSON.stringify(tracker.data))));
+  stale.checkpointTaskElapsed(2 * 60 * 60_000); // two hours of downtime, default "opened by this process" bound
+  assert.equal(stale.data.taskElapsedMs, 0);
+  assert.equal(stale.data.taskActiveSinceMs, 1_000, "the stale marker is left for beginTaskElapsedBudget to replace");
 });

@@ -302,7 +302,7 @@ export interface ExecutionResourceRequest {
 
 export const DEFAULT_OPERATION_POLICY: OperationPolicy = {
   unknownResumeBudget: 2,
-  maxStallsPerFingerprint: 2,
+  maxStallsPerFingerprint: 3,
   minWaitMs: 1_000,
 };
 
