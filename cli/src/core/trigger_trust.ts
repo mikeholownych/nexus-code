@@ -28,6 +28,7 @@ import {
   triggerTrustStatus,
   type TriggerTrustStore,
   canonicalizeTriggerSpec,
+  describeTriggerBounds,
 } from "./trigger_spec.js";
 import { writePrivateFile } from "./durable_file.js";
 import { decodeStrictUtf8, parseStrictJson, readHardenedFile } from "./strict_json.js";
@@ -139,7 +140,7 @@ export function entryForSpec(
     key: spec.id,
     sha256: triggerSpecSha256(Buffer.from(canonicalizeTriggerSpec(spec), "utf8")),
     approvedAt,
-    summary: `${spec.event.kind} trigger ${spec.id} (${spec.action.policy}, ${spec.bounds.maxToolInvocations} tool invocations max)`,
+    summary: `${spec.event.kind} trigger ${spec.id} (${spec.action.policy}, ${describeTriggerBounds(spec.bounds)})`,
   };
 }
 

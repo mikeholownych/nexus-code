@@ -22,7 +22,7 @@ Paths in the table are relative to `cli/src/`. The line references identify the 
 
 ## Upgrade notes
 
-- Job, runner file, schedule, job receipt, job status and run-result JSON use version 2. Run input remains version 1. Durable operations use version 26, loops use version 2 and operation views use version 5. See the [schema ledgers](protocol/README.md) and [operation view schema](v1.1.0/operation-view.schema.json).
+- Job, runner file, schedule, job receipt, job status and run-result JSON use version 2. Run input remains version 1. Durable operations use version 26, loops use version 2 and operation views use version 5. See the [schema ledgers](protocol/README.md) and the [operation view schema](v1.1.0/operation-view.schema.json). The version 4 view schema is kept unchanged as [operation-view-v4.schema.json](v1.1.0/operation-view-v4.schema.json) for consumers that have not moved; `limitMs` and `remainingMs` are optional in version 5.
 - Readers accept legacy job and schedule files. Numeric limits already persisted with an operation or job remain in force. Older records do not reliably distinguish operator-selected limits from historical defaults. Inspect saved policy before resuming. A crash may lose the active interval since the last checkpoint. Recovery never treats time away as work.
 - The sidecar wire version remains 1. A nested turn result may omit `steps.max`. External readers that assumed this field was mandatory need to accept absent maxima. A detached client disconnect does not cancel the job.
 - Provider request, shell, verifier and process cleanup timeouts still bound their own operations. Context capacity, output length, validation gates, retry safety and explicitly budgeted evaluation workloads retain their own rules.

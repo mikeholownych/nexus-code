@@ -8,11 +8,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { entryForSpec } from "../src/core/trigger_trust.js";
 import {
   parseTriggerSpec,
   triggerSpecSha256,
   canonicalizeTriggerSpec,
   defaultTriggerBounds,
+  describeTriggerBounds,
   defaultTriggerRate,
   triggerTrustStatus,
   validTriggerRate,
@@ -185,4 +187,16 @@ test("validTriggerRate is the one rule for specs and restored limiter state", ()
   assert.ok(validTriggerRate({ maxPerMinute: 1, maxPerHour: 1, maxPerDay: 1 }));
   for (const bad of [null, [], {}, { maxPerMinute: 1, maxPerHour: 1 }, { maxPerMinute: 2, maxPerHour: 1, maxPerDay: 1 }, { maxPerMinute: 1.5, maxPerHour: 2, maxPerDay: 2 }, { maxPerMinute: Infinity, maxPerHour: Infinity, maxPerDay: Infinity }, { maxPerMinute: 1001, maxPerHour: 2000, maxPerDay: 3000 }, { maxPerMinute: 1, maxPerHour: 1, maxPerDay: 1, x: 1 }])
     assert.equal(validTriggerRate(bad), undefined, JSON.stringify(bad));
+});
+
+test("an approval summary states unset bounds as unlimited and never prints undefined", () => {
+  const open = parseTriggerSpec(serialize({ ...baseSpec, bounds: {} }));
+  assert.equal(describeTriggerBounds(open.bounds), "unlimited tools / unlimited rounds / unlimited min");
+  const set = parseTriggerSpec(serialize(baseSpec));
+  assert.equal(describeTriggerBounds(set.bounds), "200 tools / 5 rounds / 30 min");
+  const partial = parseTriggerSpec(serialize({ ...baseSpec, bounds: { maxRounds: 3 } }));
+  assert.equal(describeTriggerBounds(partial.bounds), "unlimited tools / 3 rounds / unlimited min");
+  const entry = entryForSpec("scope", open, "2026-12-15T00:00:00Z");
+  assert.doesNotMatch(entry.summary, /undefined/);
+  assert.match(entry.summary, /unlimited/);
 });

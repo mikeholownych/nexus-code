@@ -162,6 +162,12 @@ export function triggerSpecSha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+/** One-line bounds for an approval prompt or listing: an unset bound is stated as unlimited, never left blank. */
+export function describeTriggerBounds(bounds: TriggerSpec["bounds"]): string {
+  const each = (value: number | undefined): string => (value === undefined ? "unlimited" : String(value));
+  return `${each(bounds.maxToolInvocations)} tools / ${each(bounds.maxRounds)} rounds / ${each(bounds.maxTurnMinutes)} min`;
+}
+
 /** The canonical, stable serialization of a spec for hashing: sorted keys, no whitespace. */
 export function canonicalizeTriggerSpec(spec: TriggerSpec): string {
   const ordered: Record<string, unknown> = {

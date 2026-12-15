@@ -594,9 +594,12 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const coderApiKey = coderProvider ? providerKey(coderProvider) : undefined;
   const operationPolicy = { ...configuredOperationPolicy() };
   // configuredOperationPolicy returns only what the operator set, never a default, so each value here is an opt-in.
-  // A turn limit given on the command line is applied below and outranks a configured active-time cap.
+  // A turn limit can tighten a configured active-time cap but never loosen it.
   if (continuation?.maxTotalSteps !== undefined) operationPolicy.maxAgentRuns = continuation.maxTotalSteps;
-  if (continuation?.maxTurnMinutes !== undefined) operationPolicy.maxTotalActiveMs = Math.round(continuation.maxTurnMinutes * 60_000);
+  if (continuation?.maxTurnMinutes !== undefined) {
+    const derived = Math.round(continuation.maxTurnMinutes * 60_000);
+    operationPolicy.maxTotalActiveMs = operationPolicy.maxTotalActiveMs === undefined ? derived : Math.min(operationPolicy.maxTotalActiveMs, derived);
+  }
 
   // Disclosure authority: destinations the operator selected (flags, operator environment, config.env) plus origins
   // listed in NEXUS_CLOUD_DISCLOSURE_ORIGINS. An endpoint chosen only by a project .env, and any fallback endpoint,
@@ -897,9 +900,22 @@ export function mergeOperationPolicy(
 /** Only the operator's file can opt in. A checkout cannot set execution authority. */
 function executionSettings(): Record<string, number> {
   const file = path.join(operatorConfigHome(), ".config", "nexus", "nexus.toml");
-  if (!fs.existsSync(file)) return {};
-  // A dotfile manager commonly links this file; the target must still be a regular file of bounded size.
-  const stat = fs.statSync(file);
+  let link: fs.Stats;
+  try {
+    link = fs.lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(`Cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  // A dotfile manager commonly links this file; the target must exist and still be a regular file of bounded size.
+  let stat: fs.Stats = link;
+  if (link.isSymbolicLink()) {
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      throw new Error(`${file} is a link to a file that does not exist`);
+    }
+  }
   if (!stat.isFile() || stat.size > 256 * 1024) throw new Error(`Expected ${file} to be a regular nexus.toml of at most 256 KiB`);
   let settings: unknown;
   try {

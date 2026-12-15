@@ -215,3 +215,32 @@ test("doctor does not credit a working-directory .env for operator-only limits a
     fs.rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test("a command-line turn limit never raises a stricter operator operation cap", () => {
+  const previous = process.env.NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS;
+  try {
+    process.env.NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS = "60000";
+    assert.equal(buildConfig({ maxTurns: "3", timeLimit: "10" }).operationPolicy?.maxTotalActiveMs, 60_000, "a looser flag cannot raise the cap");
+    assert.equal(buildConfig({ maxTurns: "3", timeLimit: "0.5" }).operationPolicy?.maxTotalActiveMs, 30_000, "a tighter flag still applies");
+    assert.equal(buildConfig({}).operationPolicy?.maxTotalActiveMs, 60_000, "no flag leaves the operator cap");
+  } finally {
+    if (previous === undefined) delete process.env.NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS;
+    else process.env.NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS = previous;
+  }
+});
+
+test("a dangling nexus.toml link is an error, not a silent absence of limits", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-toml-dangling-"));
+  const previous = process.env.HOME;
+  try {
+    process.env.HOME = home;
+    const dir = path.join(home, ".config", "nexus");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.symlinkSync(path.join(home, "missing-dotfile.toml"), path.join(dir, "nexus.toml"));
+    assert.throws(() => continuationBudget({}), (error: Error) => error.message.includes(path.join(dir, "nexus.toml")));
+  } finally {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
