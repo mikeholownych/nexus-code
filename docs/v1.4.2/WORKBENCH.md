@@ -71,12 +71,12 @@ extraResources:
     to: runtime/remote
 ```
 
-| Required evidence from PR 1 | Pass condition |
+| Required evidence by milestone | Pass condition |
 | --- | --- |
-| Platform builds | Installed Windows, macOS and Linux packages run outside the checkout with no external Node or Nexus. Record build SHA and artifact digests. |
-| macOS signing | Inspect effective entitlements on every nested executable. Sign inside out with hardened runtime. Grant [allow-jit](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.allow-jit) only where required for Electron/V8. Keep Rust free of JIT exceptions. Verify signatures, [notarize](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution), staple and validate the exact distributed artifact. Use a protected trusted signing job. Missing evidence stays pending. |
-| Host matrix | Each client opens local, SSH Linux x86_64 and SSH Linux arm64 workspaces. Test absent, stale, corrupted and interrupted runtime installs plus concurrent launch. Confirm one steady-state SSH stdio tunnel. |
-| Identity and UX | Exercise host changes during approval, Unicode paths, case collisions, stale edits, terminal resize, keyboard-only review, receipt mismatch and slow transport. Demonstrate no cross-session delivery. |
-| Enforcement | Prove expected denials and allowed operations in disposable workspaces. Test blocked startup, expired grant, disconnect, process cleanup and unchanged policy after restart. Keep local results separate from SSH results. |
+| Platform builds (WP01, PR 1) | Installed Windows, macOS and Linux packages run outside the checkout with no external Node or Nexus. Record build SHA and artifact digests. |
+| macOS signing (WP01, PR 1) | Inspect effective entitlements on every nested executable. Sign inside out with hardened runtime. Grant [allow-jit](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.allow-jit) only where required for Electron/V8. Keep Rust free of JIT exceptions. Verify signatures, [notarize](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution), staple and validate the exact distributed artifact. Use a protected trusted signing job. Missing evidence stays pending. |
+| Host matrix (WP04, first vertical slice) | Each client opens local, SSH Linux x86_64 and SSH Linux arm64 workspaces. Test absent, stale, corrupted and interrupted runtime installs plus concurrent launch. Confirm one steady-state SSH stdio tunnel. |
+| Identity and UX (WP06–13, installed acceptance) | Exercise host changes during approval, Unicode paths, case collisions, stale edits, terminal resize, keyboard-only review, receipt mismatch and slow transport. Demonstrate no cross-session delivery. |
+| Enforcement (WP05, first vertical slice) | Prove expected denials and allowed operations in disposable workspaces. Test blocked startup, expired grant, disconnect, process cleanup and unchanged policy after restart. Keep local results separate from SSH results. |
 
 Start with a vertical slice that opens a file, starts a terminal and completes a scripted-provider turn on each target. Capture signed package evidence from the first PR. Expand Git, LSP, debug, tests and agent workflows against the same contract. This document records acceptance criteria only.
