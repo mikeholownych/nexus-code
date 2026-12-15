@@ -32,6 +32,7 @@ export const UNIT_FILES = [
   "test/sandbox_network_allowlist.test.ts",
   "test/rules_discovery.test.ts",
   "test/rules_imports.test.ts",
+  "test/rules_scope.test.ts",
 ];
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
