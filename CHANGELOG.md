@@ -8,6 +8,8 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ## [Unreleased]
 
+**Planned for v1.4.2** — [Bounded durable memory](docs/DURABLE_MEMORY_V1_4_2.md) proposes global and project facts, a recoverable working state, scoped recall, per-subagent budgets and parent-reviewed findings. The inspector and `/memory` will show what entered the prompt. [DM1–5](docs/v1.4.2/PLAN.md#effective-durable-memory) remain pending.
+
 **Planned for v1.4.2** — The [Markdown rules system](docs/RULES_SYSTEM_V1_4_2.md) proposes global and project guidance, path and workflow filters, bounded context, required verification checks, /rules inspection, enhanced /init scaffolding and a compact TUI summary. [Implementation phases](docs/v1.4.2/PLAN.md#markdown-rules) are pending.
 
 **Planned for v1.4.2** — The [`/goal` redesign](docs/GOAL_REDESIGN_V1_4_2.md) proposes executable checks before subjective review, hard budgets, stall detection, resumable progress, signed worktree evidence and a live TUI inspector. [Implementation phases](docs/v1.4.2/PLAN.md#goal-redesign) are pending.
