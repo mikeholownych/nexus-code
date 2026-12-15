@@ -722,7 +722,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
               this.observer?.onContinuation?.({ kind: "recovery", n: transition.note, max: budget.maxRecoveries, detail: "normalized failure" });
             } catch {}
             this.messages.push(harnessNoteMessage(
-              `[Nexus recovery ${transition.note}/${budget.maxRecoveries}] The same failure recurred ${SAME_FAILURE_STALL_ATTEMPTS} times without progress, although the arguments differed. ` +
+              `[Nexus recovery ${transition.note}/${budget.maxRecoveries}] No progress over ${SAME_FAILURE_STALL_ATTEMPTS} attempts: ${evaluation.stall}, although the arguments differed. ` +
               `Change approach, or record the blocker with update_requirements (status "blocked" with the reason) and stop with a final message.`,
             ));
           }

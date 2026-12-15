@@ -314,6 +314,11 @@ const CONFIG_KEYS: Array<{ key: string; flag?: string; field: keyof HarnessConfi
   { key: "CODER_LLM_MODEL", flag: "coderModel", field: (c) => c.coderModel },
 ];
 
+/** Limits only the operator's own environment and files can set; a checkout's `.env` is never read for them. */
+const OPERATOR_ONLY_KEYS = new Set(["NEXUS_MAX_TOTAL_STEPS", "NEXUS_MAX_TURN_MINUTES", "NEXUS_MAX_TASK_MINUTES", "NEXUS_CONTINUATION"]);
+/** Flags that set the same value under another name. */
+const FLAG_ALIASES: Record<string, string[]> = { maxTotalSteps: ["maxTurns"], maxTurnMinutes: ["timeLimit"] };
+
 /**
  * Where each effective value came from, following `loadEnvironment` and `buildConfig` precedence: command-line flag,
  * then the working directory's `.env`, then `~/.config/nexus/config.env`, then the shell environment, then the
@@ -336,8 +341,8 @@ export function configSources(config: HarnessConfig, flags: Record<string, any>,
     const raw = typeof field === "function" ? field(config) : (config[field] as unknown);
     const value = raw === undefined || raw === null || raw === "" ? "(not set)" : String(raw);
     let source = "default";
-    if (flag && flags[flag] !== undefined && flags[flag] !== false) source = "command-line flag";
-    else if (key in cwdEnv) source = `${cwdEnvPath} (working-directory .env)`;
+    if (flag && [flag, ...(FLAG_ALIASES[flag] ?? [])].some((name) => flags[name] !== undefined && flags[name] !== false)) source = "command-line flag";
+    else if (key in cwdEnv && !OPERATOR_ONLY_KEYS.has(key)) source = `${cwdEnvPath} (working-directory .env)`;
     else if (key in userEnv) source = "~/.config/nexus/config.env";
     else if (process.env[key] !== undefined && install[key] !== process.env[key]) source = "shell environment";
     else if (key in install) source = "installation cli/.env";

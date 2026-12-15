@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { buildConfig, continuationBudget } from "../src/config.js";
+import { configSources } from "../src/doctor.js";
 import { delegationRuntimeLimits } from "../src/core/delegation_contract.js";
 import { ExecutionTracker, normalizeTracking } from "../src/core/execution_tracking.js";
 import { migrateOperationState } from "../src/core/operation_schema.js";
@@ -189,4 +190,28 @@ test("a checkpoint never charges an interval opened by a previous process", () =
   stale.checkpointTaskElapsed(2 * 60 * 60_000); // two hours of downtime, default "opened by this process" bound
   assert.equal(stale.data.taskElapsedMs, 0);
   assert.equal(stale.data.taskActiveSinceMs, 1_000, "the stale marker is left for beginTaskElapsedBudget to replace");
+});
+
+test("doctor does not credit a working-directory .env for operator-only limits and attributes the new flags", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-doctor-home-"));
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-doctor-cwd-"));
+  const previousCwd = process.cwd();
+  const previousHome = process.env.HOME;
+  try {
+    process.env.HOME = home;
+    fs.writeFileSync(path.join(cwd, ".env"), "NEXUS_MAX_TOTAL_STEPS=9\nNEXUS_MAX_TURN_MINUTES=9\n");
+    process.chdir(cwd);
+    const sources = Object.fromEntries(configSources(buildConfig({}), {}, home).map((row) => [row.key, row.source]));
+    assert.doesNotMatch(sources.NEXUS_MAX_TOTAL_STEPS, /working-directory/);
+    assert.doesNotMatch(sources.NEXUS_MAX_TURN_MINUTES, /working-directory/);
+    const flagged = Object.fromEntries(configSources(buildConfig({ maxTurns: "3", timeLimit: "2" }), { maxTurns: "3", timeLimit: "2" }, home).map((row) => [row.key, row.source]));
+    assert.equal(flagged.NEXUS_MAX_TOTAL_STEPS, "command-line flag");
+    assert.equal(flagged.NEXUS_MAX_TURN_MINUTES, "command-line flag");
+  } finally {
+    process.chdir(previousCwd);
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
 });
