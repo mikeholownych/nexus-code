@@ -169,7 +169,42 @@ test("parser errors surface as failures and never start a goal", async () => {
     const p = probe();
     const out = await executeGoalCommand(line, baseConfig(), undefined, undefined, p.deps);
     assert.equal(out.success, false, line);
-    assert.ok(out.output.length > 0, line);
+    assert.match(out.output, /--wat|requires a value|must be|only once|positive integer|Unknown|Expected/i, line);
     assert.equal(p.constructed.length, 0, line);
   }
+});
+
+test("review: an explicit --check-timeout equal to the default is still refused", async () => {
+  for (const line of ["--check-timeout 5m -- go", "--check-timeout 300s -- go", "--check-timeout=5m --max-turns 2 go"]) {
+    const p = probe();
+    const out = await executeGoalCommand(line, baseConfig(), undefined, undefined, p.deps);
+    assert.equal(out.success, false, line);
+    assert.match(out.output, /not yet supported/, line);
+    assert.equal(p.constructed.length, 0, line);
+  }
+});
+
+test("review: a mistyped subcommand with a flag never starts a goal", async () => {
+  for (const line of ["--timeout 5m cancel g1", "--max-tokens 9 pause g", "--timeout 1h status"]) {
+    const p = probe();
+    const out = await executeGoalCommand(line, baseConfig(), undefined, undefined, p.deps);
+    assert.equal(out.success, false, line);
+    assert.equal(p.started.length, 0, line);
+    assert.equal(p.constructed.length, 0, line);
+  }
+});
+
+test("review: --timeout never leaves a per-turn cap looser than the total cap", async () => {
+  const p = probe();
+  await executeGoalCommand("--timeout 30m -- go", baseConfig({ operationPolicy: { maxTotalActiveMs: 600_000 } }), undefined, undefined, p.deps);
+  assert.equal(p.constructed[0].operationPolicy?.maxTotalActiveMs, 600_000);
+  assert.equal(p.constructed[0].continuation?.maxTurnMinutes, 10, "derived from the binding total, not the looser flag");
+  const q = probe();
+  await executeGoalCommand("--timeout 90s -- go", baseConfig(), undefined, undefined, q.deps);
+  assert.equal(q.constructed[0].operationPolicy?.maxTotalActiveMs, 90_000);
+  assert.equal(q.constructed[0].continuation?.maxTurnMinutes, 1.5);
+});
+
+test("review: usage marks the options that are parsed but not yet runnable", () => {
+  assert.match(GOAL_USAGE, /--verify[^\n]*not yet supported|not yet supported[^\n]*--verify/i);
 });

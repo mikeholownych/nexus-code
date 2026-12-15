@@ -1,6 +1,6 @@
 import { assertValidContinuationBudget, DEFAULT_CONTINUATION } from "./types.js";
 import { GoalOrchestrator, goalEvidenceRows, goalRequirementRows, type GoalResult } from "./goal.js";
-import { GOAL_DEFAULT_CHECK_TIMEOUT_MS, parseGoalCommandLine, type GoalStartOptions, type GoalSubcommandName } from "./goal_options.js";
+import { parseGoalCommandLine, type GoalStartOptions, type GoalSubcommandName } from "./goal_options.js";
 import { MAX_TOTAL_TOKENS } from "./core/operation_schema.js";
 import type { OperationEvent } from "./core/operation.js";
 import type { HarnessConfig } from "./types.js";
@@ -63,7 +63,8 @@ function applyStartOptions(config: HarnessConfig, options: GoalStartOptions): Ha
   }
   if (timeoutMs !== undefined) {
     policy.maxTotalActiveMs = tighter(policy.maxTotalActiveMs, timeoutMs);
-    continuation.maxTurnMinutes = tighter(continuation.maxTurnMinutes, timeoutMs / 60_000);
+    // The per-turn cap follows the binding total so it is never looser than the total (or a new cap the operator never set).
+    continuation.maxTurnMinutes = tighter(continuation.maxTurnMinutes, policy.maxTotalActiveMs / 60_000);
   }
   if (maxTokens !== undefined) policy.maxTotalTokens = tighter(policy.maxTotalTokens, maxTokens);
   try { assertValidContinuationBudget(continuation); }
@@ -81,7 +82,7 @@ async function startGoal(
   config: HarnessConfig,
   make: (config: HarnessConfig) => GoalOrchestrator,
 ): Promise<GoalCommandResult> {
-  if (options.verify !== undefined || options.checkTimeoutMs !== GOAL_DEFAULT_CHECK_TIMEOUT_MS) return { success: false, output: UNSUPPORTED_CHECKS };
+  if (options.verify !== undefined || options.checkTimeoutExplicit === true) return { success: false, output: UNSUPPORTED_CHECKS };
   const applied = applyStartOptions(config, options);
   if (isResult(applied)) return applied;
   const result = await make(applied).start(objective);

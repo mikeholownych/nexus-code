@@ -24,6 +24,7 @@ export const GOAL_MAX_ARGS_CHARS = GOAL_MAX_OBJECTIVE_CHARS + GOAL_OPTION_ALLOWA
 
 export const GOAL_USAGE = [
   "Usage: /goal [--verify <command>]... [--max-turns N] [--max-tokens N] [--timeout 30m] [--check-timeout 5m] [--time-limit minutes] [--] <objective>",
+  "       (--verify and --check-timeout are not yet supported in this build and are refused)",
   "       /goal status [id] | list | show <id>",
   "       /goal pause [id] | resume [id] | cancel [id]",
   "       /goal requirements [goal-id [unit-id]] | evidence [id]",
@@ -39,6 +40,8 @@ export interface GoalStartOptions {
   readonly maxTokens?: number;
   readonly timeoutMs?: number;
   readonly checkTimeoutMs: number;
+  /** True when --check-timeout was given, even with the default value. */
+  readonly checkTimeoutExplicit?: boolean;
   readonly timeLimitMinutes?: number;
 }
 
@@ -178,11 +181,15 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   "max-turns": (d, v) => setNumber(d, "maxTurns", boundedCount(v, GOAL_MAX_TURNS, "--max-turns")),
   "max-tokens": (d, v, l) => setNumber(d, "maxTokens", boundedCount(v, l.maxTotalTokens, "--max-tokens")),
   timeout: (d, v) => setNumber(d, "timeoutMs", parseDurationMs(v, GOAL_MAX_TIMEOUT_MS, "--timeout")),
-  "check-timeout": (d, v) => setNumber(d, "checkTimeoutMs", parseDurationMs(v, GOAL_MAX_CHECK_TIMEOUT_MS, "--check-timeout")),
+  "check-timeout": (d, v) => {
+    const error = setNumber(d, "checkTimeoutMs", parseDurationMs(v, GOAL_MAX_CHECK_TIMEOUT_MS, "--check-timeout"));
+    if (!error) d.checkTimeoutExplicit = true;
+    return error;
+  },
   "time-limit": (d, v) => setTimeLimit(d, v),
 };
 
-interface Scan { draft: Draft; legacyOnly: boolean; flags: number; pos: number; explicitEnd: boolean }
+interface Scan { draft: Draft; flags: number; pos: number; explicitEnd: boolean }
 
 /** Consumes one leading flag at `pos`; returns the position after its value. */
 function scanFlag(text: string, pos: number, scan: Scan, seen: Set<string>, limits: GoalLimits): number | GoalError {
@@ -207,7 +214,6 @@ function scanFlag(text: string, pos: number, scan: Scan, seen: Set<string>, limi
   const error = handler(scan.draft, word.value, limits);
   if (error) return error;
   scan.flags++;
-  if (name !== "max-turns" && name !== "time-limit") scan.legacyOnly = false;
   return word.end;
 }
 
@@ -217,7 +223,7 @@ function isFlagLike(text: string, at: number): boolean {
 }
 
 function scanOptions(text: string, limits: GoalLimits): Scan | GoalError {
-  const scan: Scan = { draft: { checkTimeoutMs: GOAL_DEFAULT_CHECK_TIMEOUT_MS } as Draft, legacyOnly: true, flags: 0, pos: 0, explicitEnd: false };
+  const scan: Scan = { draft: { checkTimeoutMs: GOAL_DEFAULT_CHECK_TIMEOUT_MS } as Draft, flags: 0, pos: 0, explicitEnd: false };
   const seen = new Set<string>();
   let pos = skipWs(text, 0);
   while (text.startsWith("--", pos)) {
@@ -287,7 +293,7 @@ function parseUnfrozen(args: string, limits: GoalLimits): GoalCommandLine {
   if ("kind" in scan) return scan;
   const rest = args.slice(scan.pos);
   const first = scan.explicitEnd ? undefined : /^\S+/u.exec(rest)?.[0].toLowerCase();
-  const subcommandAllowed = first !== undefined && SUBCOMMANDS.has(first) && (scan.flags === 0 || scan.legacyOnly);
+  const subcommandAllowed = first !== undefined && SUBCOMMANDS.has(first);
   if (subcommandAllowed && scan.flags > 0) return fail("options_not_applicable", `Options cannot be combined with /goal ${first}; a start option does not change an existing goal.`);
   if (subcommandAllowed) return parseSubcommand(rest, first);
   if (scan.flags > 0 || scan.explicitEnd) return parseObjective(rest, scan.draft);
