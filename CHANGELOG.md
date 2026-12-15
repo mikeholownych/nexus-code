@@ -8,6 +8,10 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ## [Unreleased]
 
+**Planned for v1.4.2** — The [Markdown rules system](docs/RULES_SYSTEM_V1_4_2.md) proposes global and project guidance, path and workflow filters, bounded context, required verification checks, /rules inspection, enhanced /init scaffolding and a compact TUI summary. [Implementation phases](docs/v1.4.2/PLAN.md#markdown-rules) are pending.
+
+**Planned for v1.4.2** — The [`/goal` redesign](docs/GOAL_REDESIGN_V1_4_2.md) proposes executable checks before subjective review, hard budgets, stall detection, resumable progress, signed worktree evidence and a live TUI inspector. [Implementation phases](docs/v1.4.2/PLAN.md#goal-redesign) are pending.
+
 Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial and installed checks are pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
 
 ### Added
