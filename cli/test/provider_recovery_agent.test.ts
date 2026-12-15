@@ -9,7 +9,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
-import { AutonomousAgent } from "../src/agent.js";
+import { AutonomousAgent, CompactionCommitError } from "../src/agent.js";
+import type { CompactionOutcome } from "../src/core/agent_support.js";
+import type { ChatMessage } from "../src/client.js";
 import { DurableStateManager } from "../src/core/state.js";
 import { projectTurn, providerRecoveryStatus } from "../src/protocol.js";
 import { DEFAULT_RECOVERY_POLICY, type RecoveryClock, type RecoveryPolicy } from "../src/core/provider_recovery.js";
@@ -333,6 +335,114 @@ describe("operator surfaces", () => {
   });
 });
 
+/** A long conversation: `pairs` user/assistant exchanges of about 750 tokens each way. */
+function seedHistory(agent: AutonomousAgent, pairs: number): void {
+  const added: ChatMessage[] = [];
+  for (let i = 0; i < pairs; i++) {
+    added.push({ role: "user", content: `earlier request ${i}: ` + "inspect the module and report. ".repeat(95) });
+    added.push({ role: "assistant", content: `earlier answer ${i}: ` + "the module is organised in layers. ".repeat(85) });
+  }
+  agent.setMessages([...agent.getMessages(), ...added]);
+}
+/** The private members these tests reach. */
+interface AgentInternals { contextLimit(): number; commitCompaction: () => Promise<never> }
+const windowRejection = (window: number) => ({
+  kind: "http" as const,
+  status: 400,
+  body: JSON.stringify({ error: { code: 400, message: "the request exceeds the available context size", type: "exceed_context_size_error", n_prompt_tokens: window + 4000, n_ctx: window } }),
+});
+const bodyChars = (request: { body: { messages: Array<{ content?: unknown }> } }) => JSON.stringify(request.body.messages).length;
+
+describe("capacity rejection by a smaller worker", () => {
+  test("a worker window below the configured limit makes the turn compact to that window and retry once", async () => {
+    const gw = await startGateway((n) => (n === 1 ? windowRejection(32768) : { kind: "text", content: "completed after fitting the window" }));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 20);
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "COMPLETED");
+      assert.equal(r.modelStop, "FINAL_TEXT");
+      assert.equal(gw.requests.length, 2, "one rejected request and one retry");
+      assert.ok(bodyChars(gw.requests[1]) < bodyChars(gw.requests[0]) * 0.6, "the retry carries the compacted conversation");
+      assert.equal(agent.rejectedContextWindow(), undefined, "the cap ends with the turn");
+      assert.ok((agent as unknown as AgentInternals).contextLimit() > 32768, "the next turn starts from the configured limit");
+    });
+  });
+
+  test("a window the request cannot be compacted into ends the turn without a futile retry and names the window", async () => {
+    const gw = await startGateway(() => windowRejection(1024));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 20);
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.equal(gw.requests.length, 1, "no second request is sent to a worker it cannot fit");
+      assert.match(r.inferenceFailure?.message || "", /CAPACITY_REJECTED/);
+      assert.match(r.inferenceFailure?.message || "", /Its window is 1024 tokens/);
+    });
+  });
+
+  test("a compaction that cannot be made durable while fitting the window ends the turn as a persistence failure", async () => {
+    const gw = await startGateway(() => windowRejection(32768));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 20);
+      const failedCommit: CompactionOutcome = { id: "c1", trigger: "auto", durable: false, archived: 0, beforeTokens: 0, afterTokens: 0, records: { archive: "failed: disk full" }, message: "the originals could not be archived" };
+      (agent as unknown as AgentInternals).commitCompaction = async () => { throw new CompactionCommitError(failedCommit, false); };
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "PERSISTENCE_FAILED");
+      assert.equal(gw.requests.length, 1, "nothing is sent after a compaction that is not durable");
+    });
+  });
+
+  test("a window named after a long error message is still read, because the body is read before it is bounded", async () => {
+    const long = "the request exceeds the available context size. ".repeat(80);
+    const gw = await startGateway(() => ({ kind: "http", status: 400, body: JSON.stringify({ error: { code: 400, message: long, type: "exceed_context_size_error", n_ctx: 1024 } }) }));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 20);
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(gw.requests.length, 1, "the unfittable window is known, so no futile retry");
+      assert.match(r.inferenceFailure?.message || "", /Its window is 1024 tokens/);
+    });
+  });
+
+  test("an earlier request's admission limit is not taken for the window of a rejection that names none", async () => {
+    const gw = await startGateway((n) => (n === 1 ? { kind: "http", status: 413, body: "request entity too large" } : { kind: "text", content: "completed" }));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 20);
+      (agent as unknown as { client: { getLastAdmission: () => { contextLimit: number } } }).client.getLastAdmission = () => ({ contextLimit: 1024 });
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "COMPLETED");
+      assert.equal(gw.requests.length, 2, "the generic compact-and-retry still runs");
+    });
+  });
+
+  test("a non-durable compaction in the generic recovery ends the turn as a persistence failure too", async () => {
+    const gw = await startGateway(() => ({ kind: "http", status: 413, body: "request entity too large" }));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 6);
+      const failedCommit: CompactionOutcome = { id: "c2", trigger: "auto", durable: false, archived: 0, beforeTokens: 0, afterTokens: 0, records: { archive: "failed: disk full" }, message: "the originals could not be archived" };
+      (agent as unknown as AgentInternals).commitCompaction = async () => { throw new CompactionCommitError(failedCommit, true); };
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "PERSISTENCE_FAILED");
+      assert.equal(gw.requests.length, 1, "no retry is sent after a compaction that is not durable");
+    });
+  });
+
+  test("a rejection that names no window keeps the single compact-and-retry", async () => {
+    const gw = await startGateway((n) => (n === 1
+      ? { kind: "http", status: 413, body: "request entity too large" }
+      : { kind: "text", content: "completed" }));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 6);
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "COMPLETED");
+      assert.equal(gw.requests.length, 2);
+    });
+  });
+});
+
 describe("capacity rejection handling (ACC-INF-02)", () => {
   test("ACC-INF-02: capacity rejection triggers one compaction and retry that succeeds", async () => {
     const gw = await startGateway((n) => {
@@ -345,8 +455,8 @@ describe("capacity rejection handling (ACC-INF-02)", () => {
               code: 400,
               message: "the request exceeds the available context size, try increasing it",
               type: "exceed_context_size_error",
-              n_prompt_tokens: 9000,
-              n_ctx: 8192,
+              n_prompt_tokens: 40000,
+              n_ctx: 32768,
             },
           }),
         };
@@ -367,7 +477,7 @@ describe("capacity rejection handling (ACC-INF-02)", () => {
       status: 400,
       body: JSON.stringify({
         object: "error",
-        message: "This model's maximum context length is 8192 tokens. However, you requested 9000 tokens",
+        message: "This model's maximum context length is 32768 tokens. However, you requested 40000 tokens",
         type: "BadRequestError",
         code: 400,
       }),

@@ -1,6 +1,6 @@
 {
   "name": "@nexus-code-ai/nexus-code",
-  "version": "1.4.1-rc.1",
+  "version": "1.4.1-rc.2",
   "private": true,
   "type": "module",
   "description": "Nexus Code: auditable AI coding CLI with independent verification",

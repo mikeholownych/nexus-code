@@ -2679,6 +2679,20 @@ fn context_meter(state: &LiveState, width: u16) -> (String, Color) {
     )
 }
 
+/// Token counts in compact units for a crowded status row: `842`, `35.8k`, `131k`, `1.2M`.
+pub(crate) fn compact_tokens(n: u64) -> String {
+    let trim = |x: f64, unit: &str| {
+        let text = format!("{x:.1}");
+        format!("{}{unit}", text.strip_suffix(".0").unwrap_or(&text))
+    };
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=99_949 => trim(n as f64 / 1e3, "k"),
+        99_950..=999_499 => format!("{}k", (n + 500) / 1000),
+        _ => trim(n as f64 / 1e6, "M"),
+    }
+}
+
 pub(super) fn suffix(text: &str, room: usize) -> String {
     if room == 0 {
         return String::new();
@@ -2867,7 +2881,7 @@ fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, usage: Op
         .context_tokens
         .zip(s.context_limit)
         .filter(|(_, n)| *n > 0)
-        .map(|(n, limit)| format!("context {n}/{limit}"));
+        .map(|(n, limit)| format!("{}/{}", compact_tokens(n), compact_tokens(limit)));
     for field in [
         usage,
         Some(s.model.as_str()),
@@ -3086,7 +3100,11 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
                 // The percent is the part that stays when the line is narrow; the counts are added when there is room left.
                 let percent = used.saturating_mul(100) / limit;
                 let full = vec![Span::styled(
-                    format!("  context {used}/{limit} · {percent}%"),
+                    format!(
+                        "  context {}/{} · {percent}%",
+                        compact_tokens(used),
+                        compact_tokens(limit)
+                    ),
                     muted,
                 )];
                 segments.push((
@@ -4649,7 +4667,7 @@ mod tests {
         let wide = draw(&state, 200, 15).lines().next().unwrap().to_string();
         for want in [
             "session_20261112_143012_abcd1234",
-            "context 11381/65536 · 17%",
+            "context 11.4k/65.5k · 17%",
             "sandbox: off",
             "workspace: trusted",
             "⎇ main",
@@ -4745,6 +4763,33 @@ mod tests {
         }
         state.session.context_tokens = None;
         assert_eq!(context_meter(&state, 120), ("Context —".into(), MUTED));
+    }
+
+    #[test]
+    fn token_counts_use_compact_units_in_status_rows() {
+        for (n, want) in [
+            (0, "0"),
+            (842, "842"),
+            (999, "999"),
+            (1_000, "1k"),
+            (11_381, "11.4k"),
+            (35_842, "35.8k"),
+            (65_536, "65.5k"),
+            (99_949, "99.9k"),
+            (99_950, "100k"),
+            (131_072, "131k"),
+            (999_499, "999k"),
+            (999_500, "1M"),
+            (1_200_000, "1.2M"),
+        ] {
+            assert_eq!(compact_tokens(n), want, "{n}");
+        }
+        let mut state = ready();
+        state.session.context_tokens = Some(35_842);
+        state.session.context_limit = Some(131_072);
+        let all = draw(&state, 140, 24);
+        assert!(all.contains("35.8k/131k"), "{all}");
+        assert!(!all.contains("35842") && !all.contains("131072"), "{all}");
     }
 
     #[test]
@@ -9432,7 +9477,7 @@ mod surface_tests {
             ],
         );
         let (rows, _) = screen(&mut state, 100, 12);
-        for want in ["read-only", "context 1200/32768", "cloud"] {
+        for want in ["read-only", "context 1.2k/32.8k", "cloud"] {
             assert!(rows[0].contains(want), "missing {want}: {}", rows[0]);
         }
         let (rows, _) = screen(&mut state, 40, 12);

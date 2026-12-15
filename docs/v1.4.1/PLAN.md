@@ -1,6 +1,6 @@
 # Nexus Code v1.4.1: plan
 
-**Status** — WP0 through WP12 have merged on `release/v1.4.1`. [X-1](../evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](../evidence/v1.4.1/S2_NETWORK.md) is partial. See §2.3 for the additional work. The TUI changes (#1359) have landed. WP13 has started: `v1.4.1-rc.1` is the candidate, and installed qualification remains open.<br>
+**Status** — WP0 through WP12 have merged on `release/v1.4.1`. [X-1](../evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](../evidence/v1.4.1/S2_NETWORK.md) is partial. See §2.3 for the additional work. The TUI changes (#1359) have landed. WP13 has started: `v1.4.1-rc.2` is the candidate (rc.1 recorded two installed TUI failures, one fixed in rc.2 and one a desktop-keyring host refusal), and installed qualification remains open.<br>
 **Base:** `release/v1.4.1` at `5986c1e2` (2026-12-13). It contains the `v1.4.0` tag (`83c62d7a`); the code under `cli/src` and `core/src` is identical between the two.<br>
 **Specs:** [`WORKTREE_HARDENING_SPEC.md`](WORKTREE_HARDENING_SPEC.md) (P1–P4), [`GUARD_INTEGRATION_SPEC.md`](GUARD_INTEGRATION_SPEC.md) (SDK-8: F-16 to F-18, N1–N12)<br>
 **Additional scope:** [TUI Visual Overhaul & Design System](../TUI_REDESIGN_V1_4_1.md) (UI1–UI7 complete locally, installed checks pending)<br>

@@ -90,6 +90,18 @@ const QUOTA_CODES = new Set(["insufficient_quota", "billing_error", "payment_req
 const NOT_EXECUTED_CODES = new Set(["pre_generation", "gateway_restarting", "pool_unavailable", "adapter_unavailable", "quota_exceeded"]);
 
 /**
+ * The context window a capacity rejection names, in tokens: llama.cpp `n_ctx`, vLLM "maximum context length is N",
+ * LM Studio and Ollama "context size/window of N". Undefined when the text names none (or something implausible).
+ */
+export function rejectedContextWindow(text: string): number | undefined {
+  const match = /\bn_ctx["']?\s*[:=]\s*(\d+)/i.exec(text)
+    ?? /maximum context length (?:is|of) (\d+)/i.exec(text)
+    ?? /context (?:size|window|length)\s*(?:\(|of|is|:)\s*(\d+)/i.exec(text);
+  const n = match ? Number(match[1]) : NaN;
+  return Number.isSafeInteger(n) && n >= 256 && n <= 100_000_000 ? n : undefined;
+}
+
+/**
  * An HTTP failure status. 429/503/408 and auth/validation 4xx are answers given instead of executing the
  * request (RFC 9110), so execution is NOT_EXECUTED. 500/502/504 may follow admission and generation: UNKNOWN.
  */

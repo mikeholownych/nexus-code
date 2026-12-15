@@ -20,7 +20,7 @@ import { snapshotTests } from "./independent_check.js";
 import { InferenceError } from "../client.js";
 import { TurnResult, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn } from "./turn.js";
 import { withDurableSync } from "./durable_file.js";
-import { ProviderRecoveryController, RecoveryCancelled, SubmissionAdmissionDenied, recoveryPolicyFromEnv } from "./provider_recovery.js";
+import { ProviderRecoveryController, RecoveryCancelled, rejectedContextWindow, SubmissionAdmissionDenied, recoveryPolicyFromEnv } from "./provider_recovery.js";
 import { activateInferenceSubmissionAdmissionScope, OperationInferenceAdmissionError, withInferenceSubmissionAdmissionScope, type InferenceSubmissionAdmissionScope } from "./inference_admission.js";
 import { amendObjective, blockedRequirements, carryUnresolvedConflicts, createLedger, gatingRequirements, isNewObjective, openRequirements, supersededBy, trackingOf } from "./objective.js";
 import { snapshot } from "../file_diff.js";
@@ -330,6 +330,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     // The previous step's reply was cut off at the output limit; a second one in a row ends the turn.
     let previousReplyTruncated = false;
     let capacityRetryAttempted = false;
+    this.noteRejectedWindow(undefined);
     let inferenceFailure: InferenceFailure | null = null;
     let interruption: InterruptionRecord | null = null;
     let undispatched = 0;
@@ -940,33 +941,81 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.capabilitiesStale = "the provider rejected a request for capacity";
           if (!capacityRetryAttempted) {
             capacityRetryAttempted = true;
-            const original = this.messages;
-            const candidate = this.compactionCandidate(original, 1, 1200);
-            const accepted = (candidate.messages.length < original.length || this.scaledBudget(candidate.messages, this.contextLimit()).totalActiveTokens < this.scaledBudget(original, this.contextLimit()).totalActiveTokens)
-              ? candidate
-              : this.compactionCandidate(original, 0, 0);
-            for (const key of accepted.removedObservations) this.turnRemovedObservations.add(key);
-            try {
-              await this.commitCompaction(original, accepted.messages, {
-                trigger: "auto",
-                step: currentStep,
-                beforeTokens: this.scaledBudget(original, this.contextLimit()).totalActiveTokens,
-                afterTokens: this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens,
-                pressureOnly: false,
-              });
-            } catch (error) {
-              if (error instanceof HookLifecycleDeniedError) throw error;
-              this.messages = accepted.messages;
+            // The rejecting worker named its window: run the ordinary
+            // admission compaction against that window. A request that cannot be brought under it ends the turn here,
+            // since sending it again would only be rejected again.
+            // Only a window this rejection named: the last admission report describes an earlier, successful request.
+            const window = (err instanceof InferenceError ? err.contextWindow : undefined) ?? rejectedContextWindow(err.message);
+            let windowFit: "fitted" | "unfittable" | undefined;
+            if (window !== undefined && window < this.contextLimit()) {
+              this.noteRejectedWindow(window);
+              const before = this.messages;
+              try {
+                await this.admitWithFindings(activeClient, currentStep, requestId, signal);
+                windowFit = this.messages !== before ? "fitted" : undefined;
+              } catch (error) {
+                if (error instanceof CompactionCommitError) {
+                  // The same refusal as ordinary admission: nothing more is sent after a compaction that is not durable.
+                  persistenceFailure = error.outcome.message;
+                } else if (error instanceof ContextBudgetError) {
+                  windowFit = "unfittable";
+                } else {
+                  throw error;
+                }
+              }
+              if (persistenceFailure) {
+                inferenceFailure = null;
+                stepsUsed = currentStep;
+                endStep();
+                break;
+              }
             }
-            this.ui.stopSpinner(false, "Provider rejected request for capacity; compacted context and retrying once at reduced budget...");
-            tracker.intervention(cumulativeStep, "capacity_rejected_retry", "provider rejected request for capacity; retrying after compaction");
-            inferenceFailure = null;
-            stepsUsed = currentStep;
-            endStep();
-            continue;
+            if (windowFit === "fitted") {
+              this.ui.stopSpinner(false, `Provider rejected request for capacity (window ${window}); compacted context to fit and retrying once...`);
+              tracker.intervention(cumulativeStep, "capacity_rejected_retry", `provider rejected request for capacity; compacted to its ${window}-token window and retrying`);
+              inferenceFailure = null;
+              stepsUsed = currentStep;
+              endStep();
+              continue;
+            }
+            if (windowFit !== "unfittable") {
+              const original = this.messages;
+              const candidate = this.compactionCandidate(original, 1, 1200);
+              const accepted = (candidate.messages.length < original.length || this.scaledBudget(candidate.messages, this.contextLimit()).totalActiveTokens < this.scaledBudget(original, this.contextLimit()).totalActiveTokens)
+                ? candidate
+                : this.compactionCandidate(original, 0, 0);
+              for (const key of accepted.removedObservations) this.turnRemovedObservations.add(key);
+              try {
+                await this.commitCompaction(original, accepted.messages, {
+                  trigger: "auto",
+                  step: currentStep,
+                  beforeTokens: this.scaledBudget(original, this.contextLimit()).totalActiveTokens,
+                  afterTokens: this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens,
+                  pressureOnly: false,
+                });
+              } catch (error) {
+                if (error instanceof HookLifecycleDeniedError) throw error;
+                if (error instanceof CompactionCommitError) {
+                  // Not durable: nothing more is sent, as for the admission compaction.
+                  persistenceFailure = error.outcome.message;
+                  inferenceFailure = null;
+                  stepsUsed = currentStep;
+                  endStep();
+                  break;
+                }
+                this.messages = accepted.messages;
+              }
+              this.ui.stopSpinner(false, "Provider rejected request for capacity; compacted context and retrying once at reduced budget...");
+              tracker.intervention(cumulativeStep, "capacity_rejected_retry", "provider rejected request for capacity; retrying after compaction");
+              inferenceFailure = null;
+              stepsUsed = currentStep;
+              endStep();
+              continue;
+            }
           }
-          const discovered = this.getProviderCapabilities()?.advertised?.contextLength ?? this.contextLimit();
-          const actionableMsg = `The inference server rejected the request for context capacity (CAPACITY_REJECTED). Set --context-limit ${discovered} (or NEXUS_CONTEXT_LIMIT) to match the server's window.`;
+          const named = this.rejectedContextWindow();
+          const discovered = named ?? this.getProviderCapabilities()?.advertised?.contextLength ?? this.contextLimit();
+          const actionableMsg = `The inference server rejected the request for context capacity (CAPACITY_REJECTED).${named !== undefined ? ` Its window is ${named} tokens and the conversation could not be compacted to fit it.` : ""} Set --context-limit ${discovered} (or NEXUS_CONTEXT_LIMIT) to match the server's window.`;
           console.error(pc.red(`\n${actionableMsg}`));
           inferenceFailure = {
             ...inferenceFailure,

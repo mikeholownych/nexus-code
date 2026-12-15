@@ -3224,10 +3224,18 @@ export class AutonomousAgent {
    * (resolveLimits): a changed `--context-limit` or allowance takes effect at once, without waiting for a refresh.
    */
   private effectiveLimits(): ReturnType<typeof resolveLimits> {
-    const limits = resolveLimits(this.capabilities?.advertised, this.config.contextLimit, this.config.completionReserveTokens, this.referenceLimits());
-    if (this.capabilities) Object.assign(this.capabilities, limits);
+    const resolved = resolveLimits(this.capabilities?.advertised, this.config.contextLimit, this.config.completionReserveTokens, this.referenceLimits());
+    // A worker that rejected this turn's request for capacity named its window: it caps the rest of the turn.
+    const limits = this.rejectedWindow !== undefined && this.rejectedWindow < resolved.contextLimit ? { ...resolved, contextLimit: this.rejectedWindow } : resolved;
+    // The capabilities keep what the provider advertised; the turn's cap is not an advertisement.
+    if (this.capabilities) Object.assign(this.capabilities, resolved);
     return limits;
   }
+
+  /** The window of the worker that rejected this turn's request for capacity, for the rest of the turn (cleared at the next turn). */
+  private rejectedWindow?: number;
+  public noteRejectedWindow(window: number | undefined): void { this.rejectedWindow = window; }
+  public rejectedContextWindow(): number | undefined { return this.rejectedWindow; }
 
   /**
    * The client estimate of a request, scaled by the last measured/estimated ratio when the connection counts requests
@@ -5262,6 +5270,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           "nexus.turn.outcome": "NOT_ESTABLISHED",
         });
       }
+      // A worker's window caps one turn only; the receipt of that turn has already recorded it.
+      if (!delegatedWorktreeCall) this.rejectedWindow = undefined;
       this.activeTraceSpanId = previousParent;
       if (!delegatedWorktreeCall) this.duplicateReads = undefined;
       if (ownsWorktreeDelegation) this.worktreeDelegatedTurnInProgress = false;

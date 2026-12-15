@@ -556,11 +556,35 @@ export function shellTitle(args: Record<string, unknown>): string {
     source = source.slice(cd[0].length);
   }
   source = source.replace(/^nohup +/, "");
+  // The 64-token bound covers the whole request (wrapper and `cd` prefix included), the body inside a wrapper before its
+  // redirect is removed, and the command that remains, counting a quoted operand once.
+  const count = (text: string) => (text.match(/'[^']*'|"[^"]*"|[^\s'"]+/g) ?? []).length;
   const shell = /^(?:ba)?sh +-c +(["'])(.*)\1$/.exec(source);
   if (shell) {
     if (shell[2].includes(shell[1])) return fallback;
+    if (count(shell[2]) > 64) return fallback;
+    // Inside double quotes the outer shell still expands these before the inner shell sees the text.
+    if (shell[1] === '"' && /[$`\\]/.test(shell[2])) return fallback;
     source = shell[2].replace(redirect, "");
   }
+  if (count(args.command) > 64 || count(source) > 64) return fallback;
+  // Discovery commands. Each form is anchored and closed over a small allowlist, so a mutating predicate (find -delete,
+  // -exec), a glob, an absolute or parent path, or a second path falls back. The title never echoes a pattern.
+  const target = (value?: string) => {
+    const dir = value && value !== "." && value !== "./" ? (cwd && cwd !== "." ? cwd + "/" + value.replace(/^\.\//, "") : value) : cwd;
+    return dir && dir !== "." && dir !== "./" ? dir : undefined;
+  };
+  const titled = (bare: string, named: string, value?: string) => { const dir = target(value); return dir ? safeOperatorText(named + " · " + dir, 140) : bare; };
+  const pathOk = (value?: string) => value === undefined || value === "." || literalPath(value);
+  const globValue = "(?:'[\\w*?.\\[\\]/-]{1,60}'|\"[\\w*?.\\[\\]/-]{1,60}\"|[\\w.-]+)";
+  const find = new RegExp(`^find(?: +([\\w./-]+))?((?: +(?:-(?:name|iname|path) +${globValue}|-type +[fdl]|-(?:maxdepth|mindepth) +\\d{1,2}|-print))*)$`).exec(source);
+  if (find) return pathOk(find[1]) ? titled("Find files", "Find files", find[1]) : fallback;
+  const listing = /^(?:ls(?: +-[aAdfFghHlpRrSstuUx1]{1,8})*|tree(?: +-[aAdfFghlpsSrtuUCnx1]{1,8}| +-L +\d{1,2})*)(?: +([\w./-]+))?$/.exec(source);
+  if (listing) return pathOk(listing[1]) ? titled("List files", "List", listing[1]) : fallback;
+  // Only argument-free options are accepted, per tool: `rg -E enc` and `rg -r text` take a value, so they fall back.
+  const operand = "(?:'(?!-)[^'\\n]{1,80}'|\"(?!-)[^\"$`\\\\\\n]{1,80}\"|[\\w.:/+][\\w.:/+-]*)";
+  const search = new RegExp(`^(?:rg(?: +-[nilwsvcHFaP]{1,8}){0,3}|grep(?: +-[rRnilEFwHhsIcvaP]{1,8}){0,3}) +${operand}(?: +([\\w./-]+))?$`).exec(source);
+  if (search) return pathOk(search[1]) ? titled("Search repository", "Search", search[1]) : fallback;
   const words = tokens(source.replace(/(^| +)(["'])([\w./:+-]+)\2(?= |$)/g, "$1$3"));
   if (!words) return fallback;
   const action = words.join(" ");
@@ -569,7 +593,6 @@ export function shellTitle(args: Record<string, unknown>): string {
   if (action === "npm test" || action === "npm run test") return label("Tests");
   const cargo = /^cargo (clippy|test)(?: --locked)?(?: --manifest-path ([\w./-]+)\/Cargo\.toml)?(?: --all-targets| --bin ([\w-]+))?(?: -- -D warnings)?$/.exec(action);
   if (cargo && (!cargo[2] || literalPath(cargo[2]))) return label(cargo[1] === "test" ? "Tests" : "Clippy", cargo[3] || cargo[2] || cwd);
-  if (/^(?:grep -rn|rg -n) [\w.:/-]+(?: [\w./-]+)?$/.test(action) && !words[2].startsWith("-") && (!words[3] || literalPath(words[3]))) return label("Search", words[3] || cwd);
   if (action === "git diff" || action === "git status" || action === "git log") return label("Git " + words[1]);
   return fallback;
 }

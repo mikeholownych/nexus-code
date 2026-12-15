@@ -182,6 +182,24 @@ def has(lines, text):
     return any(squeezed in re.sub(r"\s", "", line) for line in lines)
 
 
+def wait_gate_replies(commands, events, s, timeout=20):
+    """The TUI asks for the worktree gate each time the session goes idle and redraws the chip when the reply lands.
+    That reply is real, one-time work, so the idle window starts only once every request has been answered."""
+    def counts():
+        sent = open(commands).read().count('"type":"gate.status"')
+        answered = open(events).read().count('"type":"gate.status.result"')
+        return sent, answered
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        sent, answered = counts()
+        if sent and answered >= sent:
+            break
+        s.pump(0.2)
+    else:
+        raise TimeoutError(f"gate.status replies outstanding: {counts()}")
+    s.pump(0.5)
+
+
 def main():
     plan = json.load(open(sys.argv[1]))
     env = pty_env(plan["env"])
@@ -212,7 +230,7 @@ def main():
     result["busy_after_resize"] = has(s.color.lines(), "esc cancel")
     wait_events(events, "turn.result", 1, 90, s)
     s.wait_idle()
-    s.pump(0.5)
+    wait_gate_replies(plan["env"]["NEXUS_RECORD_COMMANDS"], events, s)
     shots.append(s.color.snapshot("03-turn-complete-wide"))
 
     # Idle: nothing is redrawn while nothing happens.

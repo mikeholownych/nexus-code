@@ -113,13 +113,32 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
         return;
     }
 
+    // With nothing modified the section is a header and one line, and the receipt sits directly under it: a calm empty
+    // state rather than a tall blank gap. The slack goes below the receipt.
+    // Unknown is not zero: an older sidecar or missing history reports no totals, and that must not read as "clean".
+    let no_files = data.files.is_empty() && data.totals.is_none_or(|t| t.total == 0);
+    let confirmed_empty = data.files.is_empty() && data.totals.is_some_and(|t| t.total == 0);
+    let plan_rows = (data.plan.len() as u16 + 1).clamp(2, 6);
+    let status_rows = if data.waiver.is_some() { 9 } else { 6 };
+    // The compact empty layout only when it leaves every section its rows; a short drawer keeps the original layout so
+    // the receipt and any prior waiver are not squeezed.
+    let compact = no_files && inner.height >= plan_rows + 2 + status_rows;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length((data.plan.len() as u16 + 1).clamp(2, 6)),
-            Constraint::Min(2),
-            Constraint::Length(if data.waiver.is_some() { 9 } else { 6 }),
-        ])
+        .constraints(if compact {
+            vec![
+                Constraint::Length(plan_rows),
+                Constraint::Length(2),
+                Constraint::Length(status_rows),
+                Constraint::Min(0),
+            ]
+        } else {
+            vec![
+                Constraint::Length(plan_rows),
+                Constraint::Min(2),
+                Constraint::Length(status_rows),
+            ]
+        })
         .split(inner);
     let width = usize::from(inner.width);
     let section = |title: &str| {
@@ -170,7 +189,16 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     frame.render_widget(Paragraph::new(plan), chunks[0]);
 
     let mut files = vec![section("Modified Files")];
-    if let Some(totals) = data.totals {
+    if no_files {
+        files.push(Line::styled(
+            if confirmed_empty {
+                "  No files modified yet"
+            } else {
+                "  No change history reported"
+            },
+            muted,
+        ));
+    } else if let Some(totals) = data.totals {
         let count = if totals.total > data.files.len() {
             format!("{}/{}", data.files.len(), totals.total)
         } else {
@@ -406,6 +434,177 @@ mod tests {
             assert!(output.contains("+3"));
             assert!(output.contains("−1"));
         }
+    }
+
+    #[test]
+    fn a_short_drawer_keeps_the_prior_waiver_visible_with_and_without_files() {
+        let waiver = crate::protocol::Waiver {
+            branch: "feature".into(),
+            head: "0123456789abcdef0123456789abcdef01234567".into(),
+            reason: "reviewed by hand".into(),
+            recorded_at: "2026-12-14T00:00:00Z".into(),
+        };
+        let plan = [
+            PlanItem {
+                text: "one",
+                status: "completed",
+            },
+            PlanItem {
+                text: "two",
+                status: "completed",
+            },
+            PlanItem {
+                text: "three",
+                status: "in_progress",
+            },
+            PlanItem {
+                text: "four",
+                status: "pending",
+            },
+        ];
+        for with_files in [false, true] {
+            let mut data = sample();
+            data.plan = &plan;
+            data.waiver = Some(&waiver);
+            if !with_files {
+                data.files = &[];
+            }
+            // Nine rows inside the border: too short for the compact layout.
+            let mut terminal = Terminal::new(TestBackend::new(60, 11)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        Rect::new(0, 0, 60, 11),
+                        &data,
+                        &InspectorState::default(),
+                    )
+                })
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                text.contains("Prior merge waiver"),
+                "files={with_files}: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_empty_states_survive_tiny_and_odd_sizes_without_panicking() {
+        for (width, height) in [
+            (1, 1),
+            (4, 3),
+            (23, 6),
+            (30, 8),
+            (40, 10),
+            (200, 5),
+            (9, 60),
+        ] {
+            for totals in [
+                None,
+                Some(crate::protocol::SessionFiles {
+                    total: 0,
+                    added: Some(0),
+                    removed: Some(0),
+                    files: Vec::new(),
+                }),
+            ] {
+                let mut data = sample();
+                data.files = &[];
+                data.totals = totals.as_ref();
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        render(
+                            frame,
+                            Rect::new(0, 0, width, height),
+                            &data,
+                            &InspectorState::default(),
+                        )
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_modified_files_section_says_so_and_pulls_the_receipt_up() {
+        for (width, height) in [(80, 24), (120, 40), (160, 50)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut data = sample();
+            data.files = &[];
+            let zero = crate::protocol::SessionFiles {
+                total: 0,
+                added: Some(0),
+                removed: Some(0),
+                files: Vec::new(),
+            };
+            data.totals = Some(&zero);
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        Rect::new(0, 0, width, height),
+                        &data,
+                        &InspectorState::default(),
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows: Vec<String> = (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect();
+            let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap();
+            let (header, receipt) = (at("Modified Files"), at("Verification / Receipt"));
+            assert!(
+                rows[header + 1].contains("No files modified yet"),
+                "{rows:#?}"
+            );
+            assert_eq!(
+                receipt,
+                header + 2,
+                "no blank gap above the receipt at {width}x{height}"
+            );
+            let cell = (0..width)
+                .find(|x| buffer[(*x, (header + 1) as u16)].symbol() == "N")
+                .unwrap();
+            assert_eq!(buffer[(cell, (header + 1) as u16)].fg, theme::MUTED);
+            // Totals the sidecar never reported are unknown, not zero.
+            data.totals = None;
+            let mut unknown = Terminal::new(TestBackend::new(width, height)).unwrap();
+            unknown
+                .draw(|frame| {
+                    render(
+                        frame,
+                        Rect::new(0, 0, width, height),
+                        &data,
+                        &InspectorState::default(),
+                    )
+                })
+                .unwrap();
+            let text: String = unknown
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(text.contains("No change history reported"), "{text}");
+            assert!(!text.contains("No files modified yet") && !text.contains("Session ·"));
+        }
+        // With files the section keeps its tall, scrolling layout.
+        let output = screen(120, 40);
+        assert!(!output.contains("No files modified yet"));
     }
 
     #[test]

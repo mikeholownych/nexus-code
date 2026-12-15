@@ -99,3 +99,29 @@ node --import tsx --test --test-concurrency=2 test/{capabilities,delegation_cont
 node --import tsx --test --test-concurrency=2 test/{execution_tracking,repeated_calls,context_convergence,delegation_preflight,critical_complexity,agent_observer,tui_inspector}.test.ts
 node --import tsx --test --test-concurrency=1 test/tui_{surface,maturity,diff,approval_input,multiline,model_picker}_e2e.test.ts
 ```
+
+## Installed Linux qualification of `v1.4.1-rc.1` (2026-12-14)
+
+Artifact `nexus-linux-x86_64-v1.4.1-rc.1.tar.gz` from the official release (SHA-256 `ad665117971611dfcda19809010d2e843d7ed21f2552bbcfbfbc87b3b10097ba`, `SHA256SUMS` verified, `compatibility.json` revision `272b3c46b743`). The installed `nexus-tui` has SHA-256 `2881e5485ecae50e4c9d30d871aeb96412447aad621a9397f94f1f0df82b01b8`. Host: Ubuntu 24.04, x86-64. The test sources come from the `v1.4.1-rc.1` tag. `core/target/release/nexus-tui` and `harness-core` are the installed binaries, `cli/dist` is a link to the installed `lib/cli/dist` and `NEXUS_HOME` names the install root, as the launcher sets it. Node 22.22.2 and 24.11.1, throwaway `HOME`, fixture provider, `--test-concurrency=1`. WSL2 and physical light terminals are NOT RUN.
+
+### Results
+
+| Case | Node 22.22.2 | Node 24.11.1 |
+| --- | --- | --- |
+| approval input (2 cases), surface, maturity, multiline | pass | pass |
+| model picker | pass with no desktop keyring session; **fail** with one (the OS credential store refused the write) | pass with no desktop keyring session |
+| diff (`tui_diff_e2e`) | **fail** | **fail** |
+
+The first Node 22 run failed six of seven cases because the harness did not set `NEXUS_HOME`, so the worker found no installed core (`Worker isolation violation`). That log is retained as `INVALID SETUP`, not a product result.
+
+**Finding (FAIL, installed `rc.1`).** `no redraw while idle` failed with 136 bytes on both runtimes and again on a single-file retry. The bytes redraw the inspector's verdict chip from pending to `N/A · no worktree` about a second after the turn ends. The gate check became a child process in #1363 (0.7 to 1.0 s here, measured through `inspectGateAsync`), and the driver waited 0.5 s. With a 3 s settle in a throwaway copy the same case passed with zero idle bytes, so the redraw is a single late update, not a loop. The source qualification above predates #1363, which is why it passed.
+
+**Disposition.** `rc.2` changes the driver so the idle window opens only after every `gate.status` request has its `gate.status.result` (`wait_gate_replies` in `cli/test/helpers/tui_diff_driver.py`). The zero-byte assertion is unchanged. The late redraw itself is intended behaviour.
+
+### Terminal matrix on the installed binary
+
+`python3 scripts/tui_installed_matrix.py <install root>` launched the installed TUI with its sidecar at 40×10, 80×24, 119×30, 120×24, 160×48 and 23×6 under five profiles: truecolor, 256-colour, `TERM=linux`, `NO_COLOR=1` and `TERM=dumb`. All 30 runs entered and left the alternate screen, drew text, and the process was no longer running after the Ctrl+C and `/exit` sequence. The record does not show which input ended it. Truecolor emitted RGB only, 256-colour emitted indexed colour only, and the other three emitted no colour, as in the table above. Operands of SGR 38 and 48 are parsed as complete colour operations, and the script's `--self-test` covers that parser. The first pass used a looser pattern that counted RGB components as basic colours; this result is from a rerun of the same rc.1 artifact with the corrected parser (30/30 again).
+
+### `rc.2` source reruns
+
+On the `rc.2` branch with a release build, `tui_{surface,maturity,diff,approval_input,multiline,model_picker}_e2e` and `tui_titles` passed 11/11 on Node 22.22.2 and on Node 24.11.1, the protocol, golden, parity, schema, wire, doc, sidecar and dispatch files passed 127/127, and the `nexus-tui` suite passed 455/455 with `clippy -D warnings` clean. These are source runs. The installed `rc.2` artifact has not been checked.
