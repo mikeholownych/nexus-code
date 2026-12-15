@@ -33,11 +33,11 @@ nexus job logs --follow job-0123456789ab
 nexus job stop job-0123456789ab
 ```
 
-Use `--wait` with `job start` when the submitting command should wait for the final result. Ending that client does not stop the job. `job resume` requeues a `BLOCKED` job before its deadline; first answer or resolve the operation's recorded question as shown by `job status`.
+Use `--wait` with `job start` when the submitting command should wait for the final result. Ending that client does not stop the job. `job resume` requeues a `BLOCKED` job before any configured deadline; first answer or resolve the operation's recorded question as shown by `job status`.
 
 A job captures the repository's current `HEAD` and runs in a new operation worktree from that commit. Uncommitted changes in the operator checkout are not included. The default `read-only` policy does not permit workspace writes, shell commands, or network access. `--allow-worktree-write` permits writes only in the fresh worktree and requires a usable sandbox. It never enables automatic approval. Approval-required actions are denied and leave a `BLOCKED` job for the operator.
 
-Each job has objective-wide step, tool, and inference budgets that persist across resumes; a per-attempt turn limit; and a whole-job deadline. Defaults are conservative (200 steps, 300 tool calls, 300 inference submissions, 60 minutes per turn, and a 120-minute total deadline). The queue is bounded at 32 jobs and the runner starts one job at a time by default (up to four with `runner serve --max-jobs`).
+Jobs run without default time, step, tool or inference ceilings. Set `--max-total-steps`, `--max-tool-invocations` or `--max-inference-submissions` for cumulative limits. Use `--max-turn-minutes` per attempt or `--timeout-minutes` for an absolute deadline from submission. A detached job continues after the client disconnects. Use `nexus job stop <id>` to cancel it. The queue is bounded at 32 jobs and the runner starts one job at a time by default (up to four with `runner serve --max-jobs`).
 
 Receipts record the starting commit, policy, verifier, budgets, attempts, unattended status, and final outcome. The runner reports `COMPLETE` only when the worker's durable operation record is also `COMPLETE` and every required unit is complete; a worker's success report by itself is insufficient. It does not mean the job was merged. A blocked, failed, cancelled, or timed-out job is not successful.
 

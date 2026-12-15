@@ -173,7 +173,7 @@ export class GoalOrchestrator {
   constructor(private readonly config: HarnessConfig, private readonly options: GoalRunnerOptions = {}) {
     this.store = options.store ?? new OperationStore(config.workspace);
     this.executor = options.executor ?? new AgentWorkUnitExecutor({
-      baseConfig: { ...config, maxSteps: Math.min(config.maxSteps, 15) },
+      baseConfig: config,
       objectiveLedgerForUnit: (operationId, unit) => objectiveLedgerForGoalUnit(operationId, unit, this.store, this.config.workspace),
     });
   }

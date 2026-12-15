@@ -315,7 +315,7 @@ export interface TurnResult {
   verification: VerificationEvidence | null;
   interruption: InterruptionRecord | null;
   inferenceFailure: InferenceFailure | null;
-  steps: { used: number; max: number; limitReached: boolean };
+  steps: { used: number; max?: number; limitReached: boolean };
   /** Present only when execution is BLOCKED by context admission. */
   capacity?: CapacityRecord | null;
   /** Steps of this turn whose inference had to recover the provider (resumed or not). */
@@ -651,7 +651,7 @@ export function summarizeTurn(t: TurnResult): { heading: string; line: string } 
 }
 
 /** Result for a turn that ended by an exception outside the model/tool protocol (never a success). */
-export function failedTurnFromError(err: unknown, maxSteps: number, unverifiedChangesPending = false, stepsUsed = 0): TurnResult {
+export function failedTurnFromError(err: unknown, maxSteps: number | undefined, unverifiedChangesPending = false, stepsUsed = 0): TurnResult {
   const message = err instanceof Error ? err.message : String(err);
   return deepFreezeTurn(assertTurnResultInvariants({
     execution: "FAILED",

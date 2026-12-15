@@ -3296,7 +3296,6 @@
           },
           "required": [
             "limitReached",
-            "max",
             "used"
           ]
         },

@@ -58,8 +58,8 @@ Free-text task execution requires the explicit `nexus run "<prompt>"` subcommand
 ### `nexus run --json`
 `nexus run --json` (or `--output json`) writes exactly one JSON document to stdout and nothing else; progress and diagnostics go to stderr. The document is a contract for scripts and CI:
 
-- Its first member is `schema_version` (an integer, now `1`). Adding an optional member keeps the version; removing or renaming a member, or changing a member's type or meaning, raises it. Ignore members you do not know, and refuse a `schema_version` you do not know.
-- The schema is published as `docs/protocol/run-result-v1.schema.json` (JSON Schema draft 2020-12), generated from the types in `cli/src/run_contract.ts`; each change is recorded in `docs/protocol/RUN_RESULT_VERSIONS.json` (see `docs/protocol/README.md`).
+- Its first member is `schema_version` (an integer, now `2`). Adding an optional member keeps the version; removing or renaming a member, or changing a member's type or meaning, raises it. Ignore members you do not know, and refuse a `schema_version` you do not know.
+- The schema is published as `docs/protocol/run-result-v2.schema.json` (JSON Schema draft 2020-12), generated from the types in `cli/src/run_contract.ts`; each change is recorded in `docs/protocol/RUN_RESULT_VERSIONS.json` (see `docs/protocol/README.md`).
 - A task that ran to an ending, whatever the ending, prints a **result**: `schema_version`, `taskId`, `success`, `status` (`completed`, `failed` or `interrupted`), `prompt`, `output`, `plan`, `milestones`, `candidateId`, `candidateIdentity`, `validationReceipts`, `worktreeBinding`, `tokenStats`, `durationMs`, `error` (when the task raised one), `logs`, `turn` (the authoritative ending: `turn.execution`, `turn.outcome`, `turn.reason`), `exitCode` (the process exit code), and `cloudUsage` when a cloud provider was used.
 - A run that throws before it has a result (for example `--resume <id>` of a task with no saved state) prints an **error document** instead: `schema_version`, `taskId`, `success` (`false`), `status` (`failed`), `prompt`, `output`, `plan`, `milestones`, `validationReceipts`, `tokenStats`, `durationMs` and `error`. It has no `turn` and no `exitCode`: that is how to tell it from a result.
 - A usage error (exit code 2 before the run starts) prints its message on stderr and nothing on stdout.
@@ -516,7 +516,9 @@ Press `<TAB>` at any prompt to autocomplete slash commands and directory paths.
 ### Long tasks: bounded automatic continuation
 
 `--max-steps` (default 30) is a segment: at each segment boundary the turn writes a durable checkpoint and continues
-on its own. The objective has a finite default ceiling of 500 total steps and each invocation has a 480-minute ceiling.
+on its own. Interactive, autonomous, delegated, goal and resumed work has no default turn or time limit.
+Use `--max-turns N` or `--time-limit MINUTES` for a finite run. See [execution settings](COMPACTION_AND_CONTINUITY.md)
+for operator TOML, active time accounting, resumptions and how goal runs are counted.
 Operator overrides are bounded at 5,000 steps and 4,320 minutes. A turn also stops on completion, cancellation, demonstrated lack
 of progress (`--stagnation-steps`, default 12 consecutive steps without progress, or a repeated action on an unchanged
 workspace after two recovery notes), an actionable failure, or a limit **you** set (`--max-total-steps`,
@@ -525,14 +527,14 @@ rewrites and timestamp-only output changes do not count, and a retry after a rea
 transient failures are spaced with backoff instead of being treated as loops. `--no-continuation` restores the
 single-segment turn. Tracking (cumulative steps, loops, failed approaches, compactions) belongs to the objective and
 survives compaction, follow-ups ("continue") and `/resume`; the total-step budget is shared with in-turn delegated
-helpers. The time limit currently applies to each active invocation and is not accumulated across process restarts.
+helpers. The invocation limit restarts on resume. An optional `--max-task-minutes` limit counts recorded execution across invocations.
 See `docs/COMPACTION_AND_CONTINUITY.md`.
 
 A single model response may request at most 16 tool calls. A larger batch is rejected in full before any of its calls
 run, and Nexus reports the rejection in the next model context. This bounds tool fan-out from one response; it does
 not replace the objective-wide step budget.
 
-The objective also has a durable tool-dispatch ceiling: 1,000 calls by default, configurable with
+An optional durable tool-dispatch ceiling can be set with
 `--max-tool-invocations` or `NEXUS_MAX_TOOL_INVOCATIONS` up to 10,000. It applies even when automatic continuation is
 disabled. The first run saves its ceiling with the objective; later runs may lower it but cannot raise or renew it.
 Older objectives without a complete dispatch history retain an explicitly incomplete count, so the displayed total is
@@ -756,12 +758,9 @@ Operation defaults can be set in the operator-owned `~/.config/nexus/config.json
 {
   "version": 1,
   "operationPolicy": {
-    "maxWaitMs": 43200000,
     "unknownResumeBudget": 2,
-    "maxRunsPerUnit": 25,
     "minWaitMs": 1000,
     "maxTotalTokens": 1000000,
-    "maxTotalActiveMs": 14400000,
     "maxInferenceCalls": 1000,
     "maxToolInvocationsPerUnit": 1000
   }
@@ -773,30 +772,21 @@ The file is read only from the operator's home directory; a repository-level `ne
 The equivalent environment settings are:
 
 ```sh
-NEXUS_OPERATION_MAX_WAIT_MS=43200000
 NEXUS_OPERATION_UNKNOWN_RESUME_BUDGET=2
-NEXUS_OPERATION_MAX_RUNS_PER_UNIT=25
 NEXUS_OPERATION_MIN_WAIT_MS=1000
 NEXUS_OPERATION_MAX_TOTAL_TOKENS=1000000
-NEXUS_OPERATION_MAX_TOTAL_ACTIVE_MS=14400000
 NEXUS_OPERATION_MAX_INFERENCE_CALLS=1000
 NEXUS_OPERATION_MAX_TOOL_INVOCATIONS_PER_UNIT=1000
 ```
 
-These values configure the maximum time an operation waits without runnable work, the automatic replay budget after
-an unknown execution outcome, the per-unit run limit, and the minimum delay between wait wake-ups.
-`maxTotalTokens` limits cumulative reported usage plus conservative pre-dispatch estimates; estimates are reservations,
-not provider-reported usage. `maxTotalActiveMs` is a finite active wall-time limit in milliseconds (up to 259,200,000 ms,
-72 hours). `maxInferenceCalls` caps all provider submissions across operation units and resumes (up to 10,000).
-`maxToolInvocationsPerUnit` caps tool dispatches for each unit (from 1 to 10,000). This cap is operator-only: project
-operation specifications cannot set or raise it. If changed after an operation starts, use the audited
-`nexus operation budget <id> --max-tool-invocations-per-unit <n>` command.
-Values must be safe integers; wait values and the run limit must be positive, while the unknown-resume budget may be
-zero. Each wait value is capped at 2,147,483,647 ms, the maximum delay supported by Node.js timers, and the minimum
-wait may not exceed the maximum wait. Malformed or unsupported operator configuration in `~/.config/nexus/config.json` prevents client commands that load this file from starting, with a `Configuration error` naming the problem. `nexus doctor` and `nexus check` remain available for recovery guidance, as do `--help` and `--version` requests. Run `nexus doctor`, then fix or remove `~/.config/nexus/config.json` as directed.
-Project `.env` files cannot set these operator-owned values. A policy explicitly supplied in an operation
-specification can override scheduling defaults for that operation, subject to the same wait-interval consistency
-check; `maxToolInvocationsPerUnit` remains operator-only and is rejected in project specifications. Invalid
+Use the CLI or the operator's `[execution]` table for new time and turn limits. Legacy
+`maxWaitMs`, `maxRunsPerUnit` and `maxTotalActiveMs` settings in JSON or the environment are
+validated for compatibility and ignored as execution defaults. Existing operations retain saved policy.
+An explicit `nexus operation budget` amendment applies to the chosen operation.
+
+`unknownResumeBudget` governs replay after an unknown execution outcome. `minWaitMs` spaces wake-ups.
+`maxTotalTokens` limits reported usage plus conservative reservations. `maxInferenceCalls` caps
+provider submissions across units and resumes. `maxToolInvocationsPerUnit` is operator-only and is rejected in project specifications. Invalid
 effective settings are reported when an operation is created; a specification override can repair otherwise
 contradictory operator wait defaults for that operation. Already persisted operations keep their stored policy
 when resumed.
@@ -892,7 +882,7 @@ when `approval.disable_yes`, `sandbox.required` or `sandbox.forbid_network` is s
 
 ## 5. Detached background jobs
 
-The experimental Linux runner lets an unattended job continue after its submitting CLI exits. Jobs use a fresh worktree pinned to the submitted `HEAD`, bounded budgets and a deadline, and a stricter approval policy. The default is read-only; `--allow-worktree-write` is limited to the job's sandboxed worktree. Jobs never use auto-approval and are not merged automatically. A required decision leaves the job `BLOCKED` for you to inspect. Install and run the supervised service with `nexus runner install-unit` and `systemctl --user`; see [`RUNNER.md`](RUNNER.md) for setup, commands, recovery and limits.
+The experimental Linux runner lets an unattended job continue after its submitting CLI exits. Jobs use a fresh worktree pinned to the submitted `HEAD`, optional budgets and an optional deadline, and a stricter approval policy. The default is read-only; `--allow-worktree-write` is limited to the job's sandboxed worktree. Jobs never use auto-approval and are not merged automatically. A required decision leaves the job `BLOCKED` for you to inspect. Install and run the supervised service with `nexus runner install-unit` and `systemctl --user`; see [`RUNNER.md`](RUNNER.md) for setup, commands, recovery and limits.
 
 ### Schedules
 

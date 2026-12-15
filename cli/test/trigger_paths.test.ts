@@ -80,7 +80,12 @@ test("the event data block is one escaped line between markers, never longer tha
 test("a spec's bounds are ceilings on the job's budgets", () => {
   const b = triggerBudgets(parseTriggerSpec(JSON.stringify(fileSpec("t", ["a"], { bounds: { maxToolInvocations: 7, maxRounds: 3, maxTurnMinutes: 2 } }))));
   assert.deepEqual({ t: b.maxToolInvocations, s: b.maxTotalSteps, m: b.maxTurnMinutes }, { t: 7, s: 3, m: 2 });
-  assert.ok(b.timeoutMinutes >= b.maxTurnMinutes);
+  assert.equal(b.timeoutMinutes, undefined, "a spec's turn bound does not invent a job deadline");
+});
+
+test("a spec without bounds leaves every job budget unset", () => {
+  const b = triggerBudgets(parseTriggerSpec(JSON.stringify(fileSpec("t", ["a"], { bounds: {} }))));
+  assert.deepEqual(b, { maxTotalSteps: undefined, maxToolInvocations: undefined, maxTurnMinutes: undefined });
 });
 
 test("the trigger state directory and limiter snapshot are protected paths: the agent's file tools cannot reset a limit", () => {

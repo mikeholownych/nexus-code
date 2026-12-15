@@ -165,6 +165,7 @@ export interface HarnessConfig {
     maxWaitMs: number;
     unknownResumeBudget: number;
     maxRunsPerUnit: number;
+    maxAgentRuns: number;
     minWaitMs: number;
     maxTotalTokens: number;
     maxTotalActiveMs: number;
@@ -198,19 +199,19 @@ export interface ExecutionResult {
 /**
  * Bounds for automatically continued work. The total-step limit is cumulative across every invocation that continues
  * the same durable objective; the wall-clock limit bounds one active invocation. Progress detection remains a separate
- * early-stop mechanism, not a substitute for these hard ceilings.
+ * early-stop mechanism even when no ceilings are set.
  */
 export interface ContinuationBudget {
   /** Maximum steps for one objective across runs and resumes (STEP_BUDGET_EXHAUSTED). */
-  maxTotalSteps: number;
+  maxTotalSteps?: number;
   /** Maximum tool dispatches for one objective across turns and resumes. */
   maxToolInvocations?: number;
   /** Maximum inference requests for one objective across turns and resumes. */
   maxInferenceSubmissions?: number;
   /** Maximum cumulative execution time for one durable objective across turns and resumes. */
-  maxTaskMinutes: number;
+  maxTaskMinutes?: number;
   /** Maximum wall-clock minutes for one invocation (TIME_BUDGET_EXHAUSTED). */
-  maxTurnMinutes: number;
+  maxTurnMinutes?: number;
   /**
    * Consecutive steps without observed progress before the turn stops (STAGNATION_DETECTED). A repeated-state
    * threshold, not a task length: any progressing step resets it (core/execution_tracking.ts defines progress).
@@ -230,18 +231,15 @@ export interface ContinuationBudget {
 /** Hard upper bounds keep an operator override finite even when a config or direct API caller bypasses CLI parsing. */
 export const MAX_CONTINUATION_STEPS = 5_000;
 export const MAX_CONTINUATION_MINUTES = 4_320;
-export const DEFAULT_MAX_TOOL_INVOCATIONS = 1_000;
 export const MAX_TOOL_INVOCATIONS = 10_000;
-export const DEFAULT_MAX_INFERENCE_SUBMISSIONS = 1_000;
 export const MAX_INFERENCE_SUBMISSIONS = 10_000;
-export const DEFAULT_MAX_TASK_MINUTES = 4_320;
 
 export function assertValidContinuationBudget(budget: ContinuationBudget | undefined): void {
   if (!budget) return;
-  if (!Number.isSafeInteger(budget.maxTotalSteps) || budget.maxTotalSteps < 1 || budget.maxTotalSteps > MAX_CONTINUATION_STEPS) {
+  if (budget.maxTotalSteps !== undefined && (!Number.isSafeInteger(budget.maxTotalSteps) || budget.maxTotalSteps < 1 || budget.maxTotalSteps > MAX_CONTINUATION_STEPS)) {
     throw new Error(`Invalid continuation step budget: expected an integer from 1 to ${MAX_CONTINUATION_STEPS}.`);
   }
-  if (!Number.isFinite(budget.maxTurnMinutes) || budget.maxTurnMinutes < 1 / 60 || budget.maxTurnMinutes > MAX_CONTINUATION_MINUTES) {
+  if (budget.maxTurnMinutes !== undefined && (!Number.isFinite(budget.maxTurnMinutes) || budget.maxTurnMinutes < 1 / 60 || budget.maxTurnMinutes > MAX_CONTINUATION_MINUTES)) {
     throw new Error(`Invalid continuation time budget: expected a finite value from 1 second to ${MAX_CONTINUATION_MINUTES} minutes.`);
   }
   if (budget.maxToolInvocations !== undefined && (!Number.isSafeInteger(budget.maxToolInvocations) || budget.maxToolInvocations < 1 || budget.maxToolInvocations > MAX_TOOL_INVOCATIONS)) {
@@ -250,7 +248,7 @@ export function assertValidContinuationBudget(budget: ContinuationBudget | undef
   if (budget.maxInferenceSubmissions !== undefined && (!Number.isSafeInteger(budget.maxInferenceSubmissions) || budget.maxInferenceSubmissions < 1 || budget.maxInferenceSubmissions > MAX_INFERENCE_SUBMISSIONS)) {
     throw new Error(`Invalid inference submission budget: expected an integer from 1 to ${MAX_INFERENCE_SUBMISSIONS}.`);
   }
-  if (!Number.isSafeInteger(budget.maxTaskMinutes) || budget.maxTaskMinutes < 1 || budget.maxTaskMinutes > MAX_CONTINUATION_MINUTES) {
+  if (budget.maxTaskMinutes !== undefined && (!Number.isSafeInteger(budget.maxTaskMinutes) || budget.maxTaskMinutes < 1 || budget.maxTaskMinutes > MAX_CONTINUATION_MINUTES)) {
     throw new Error(`Invalid task time budget: expected an integer from 1 to ${MAX_CONTINUATION_MINUTES} minutes.`);
   }
 }
@@ -259,11 +257,6 @@ export function assertValidContinuationBudget(budget: ContinuationBudget | undef
 export const DEFAULT_CONVERGENCE_ATTEMPTS = 3;
 
 export const DEFAULT_CONTINUATION: ContinuationBudget = {
-  maxTotalSteps: 500,
-  maxToolInvocations: DEFAULT_MAX_TOOL_INVOCATIONS,
-  maxInferenceSubmissions: DEFAULT_MAX_INFERENCE_SUBMISSIONS,
-  maxTaskMinutes: DEFAULT_MAX_TASK_MINUTES,
-  maxTurnMinutes: 480,
   stagnationSteps: 12,
   maxRecoveries: 2,
   maxCompletionNudges: 2,

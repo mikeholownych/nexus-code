@@ -51,11 +51,6 @@ import type { ResourceConditionRecord, ResourceDescriptor, ResourceRegistry, Wor
 import type { InferenceFailure } from "./turn.js";
 import { REVISION_MARKER } from "./scheduler.js";
 import { CURRENT_OPERATION_SCHEMA_VERSION, validateOperationPolicy, validateResourceSlots } from "./operation_schema.js";
-import {
-  DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
-  MAX_OPERATION_ACTIVE_MS,
-  MAX_OPERATION_INFERENCE_SUBMISSIONS,
-} from "./operation_budget_constants.js";
 import type { BoundaryRules } from "./boundary_rules.js";
 export { ConvergenceScheduler, DecisionRejected, isRequired } from "./scheduler.js";
 export {
@@ -266,11 +261,13 @@ export interface OperationEvent {
 
 export interface OperationPolicy {
   /** How long the operation may wait with nothing runnable before asking for a decision. */
-  maxWaitMs: number;
+  maxWaitMs?: number;
   /** Executions restarted after their outcome was lost; matches the UNKNOWN inference replay bound. */
   unknownResumeBudget: number;
   /** Runs of one unit before the scheduler stops retrying it. */
-  maxRunsPerUnit: number;
+  maxRunsPerUnit?: number;
+  /** Total work unit starts across all resources and resumes. */
+  maxAgentRuns?: number;
   /** Consecutive failures with the same fingerprint before the scheduler treats the unit as stalled (not turn count). */
   maxStallsPerFingerprint?: number;
   /** Floor between WAITING wake-ups. */
@@ -290,9 +287,9 @@ export interface OperationPolicy {
   /** Explicit operation-level override for each unit's objective-wide tool-dispatch ceiling. */
   maxToolInvocationsPerUnit?: number;
   /** Maximum active wall time across this operation's durable runs, including all concurrently executing units. */
-  maxTotalActiveMs: number;
+  maxTotalActiveMs?: number;
   /** Maximum provider submissions across all durable units, retries and resumes in this operation. */
-  maxInferenceCalls: number;
+  maxInferenceCalls?: number;
 }
 
 /** Explicit execution reservation. Missing values are unknown, never inferred from provider or model identity. */
@@ -304,13 +301,9 @@ export interface ExecutionResourceRequest {
 }
 
 export const DEFAULT_OPERATION_POLICY: OperationPolicy = {
-  maxWaitMs: 12 * 60 * 60_000,
   unknownResumeBudget: 2,
-  maxRunsPerUnit: 25,
   maxStallsPerFingerprint: 3,
   minWaitMs: 1_000,
-  maxTotalActiveMs: MAX_OPERATION_ACTIVE_MS,
-  maxInferenceCalls: DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
 };
 
 /** Exact content identity captured before review. The commit identifies content; callers still re-check it before merge. */

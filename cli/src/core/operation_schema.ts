@@ -53,14 +53,21 @@ import {
   MAX_INTEGRATION_CHECKS, matchingVerificationWaiver, operationVerificationDefinitionDigest, parseOperationVerificationChecks, verificationApprovalStateProblem,
 } from "./operation_verification.js";
 import {
-  DEFAULT_OPERATION_INFERENCE_SUBMISSIONS,
   MAX_OPERATION_ACTIVE_MS,
   MAX_OPERATION_INFERENCE_SUBMISSIONS,
 } from "./operation_budget_constants.js";
-export { DEFAULT_OPERATION_INFERENCE_SUBMISSIONS, MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
+export { MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 25;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 26;
+
+/** The caps earlier versions applied by default and v26 no longer does. */
+const LEGACY_DEFAULT_POLICY_CAPS = {
+  maxWaitMs: 12 * 60 * 60_000,
+  maxRunsPerUnit: 25,
+  maxTotalActiveMs: 4_320 * 60_000,
+  maxInferenceCalls: 1_000,
+} as const;
 
 /** The operation document version every released 1.0.0 build wrote. */
 export const LEGACY_OPERATION_SCHEMA_VERSION = 1;
@@ -316,11 +323,14 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
     : ({ ...record, schemaVersion: CURRENT_OPERATION_SCHEMA_VERSION } as DurableOperationState);
   if (version < CURRENT_OPERATION_SCHEMA_VERSION) {
     const policy = (record as DurableOperationState).policy ?? ({} as OperationPolicy);
-    migrated.policy = { ...policy, maxTotalActiveMs: policy.maxTotalActiveMs ?? MAX_OPERATION_ACTIVE_MS };
-    migrated.policy.maxInferenceCalls ??= DEFAULT_OPERATION_INFERENCE_SUBMISSIONS;
+    migrated.policy = { ...policy };
+    // Before v26 these were applied as defaults, so a stored value equal to one is indistinguishable from "unset" and
+    // would cap a resumed operation at a limit nobody chose. A value that differs was set by an operator and stays.
+    for (const [key, legacyDefault] of Object.entries(LEGACY_DEFAULT_POLICY_CAPS)) {
+      const stored = migrated.policy as unknown as Record<string, unknown>;
+      if (stored[key] === legacyDefault) delete stored[key];
+    }
     migrated.activeElapsedMs ??= 0;
-    // Older operation records do not say how much active time preceded this schema. Their age is used as a
-    // conservative lower bound at resume; it may include time parked while the owner was away.
     migrated.activeElapsedHistoryComplete ??= false;
     migrated.inferenceCalls ??= 0;
     migrated.inferenceOutcomeUnknowns ??= 0;
@@ -967,14 +977,17 @@ export function validateOperationState(state: DurableOperationState): void {
   if (state.policy.maxToolInvocationsPerUnit !== undefined && (!Number.isSafeInteger(state.policy.maxToolInvocationsPerUnit) || state.policy.maxToolInvocationsPerUnit < 1 || state.policy.maxToolInvocationsPerUnit > MAX_TOOL_INVOCATIONS)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy.maxToolInvocationsPerUnit must be a safe integer from 1 to ${MAX_TOOL_INVOCATIONS} (got ${String(state.policy.maxToolInvocationsPerUnit)})`);
   }
-  if (!Number.isSafeInteger(state.policy.maxTotalActiveMs) || state.policy.maxTotalActiveMs < 1 || state.policy.maxTotalActiveMs > MAX_OPERATION_ACTIVE_MS) {
+  if (state.policy.maxAgentRuns !== undefined && (!Number.isSafeInteger(state.policy.maxAgentRuns) || state.policy.maxAgentRuns < 1)) {
+    throw new InvalidOperationStateError("policy.maxAgentRuns must be a positive integer");
+  }
+  if (state.policy.maxTotalActiveMs !== undefined && (!Number.isSafeInteger(state.policy.maxTotalActiveMs) || state.policy.maxTotalActiveMs < 1 || state.policy.maxTotalActiveMs > MAX_OPERATION_ACTIVE_MS)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy.maxTotalActiveMs must be a safe integer from 1 to ${MAX_OPERATION_ACTIVE_MS} (got ${String(state.policy.maxTotalActiveMs)})`);
   }
-  if (!Number.isSafeInteger(state.policy.maxInferenceCalls) || state.policy.maxInferenceCalls < 1 || state.policy.maxInferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
+  if (state.policy.maxInferenceCalls !== undefined && (!Number.isSafeInteger(state.policy.maxInferenceCalls) || state.policy.maxInferenceCalls < 1 || state.policy.maxInferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy.maxInferenceCalls must be a safe integer from 1 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS} (got ${String(state.policy.maxInferenceCalls)})`);
   }
-  if (!Number.isSafeInteger(state.inferenceCalls) || state.inferenceCalls < 0 || state.inferenceCalls > MAX_OPERATION_INFERENCE_SUBMISSIONS) {
-    throw new InvalidOperationStateError(`operation ${state.id}: inferenceCalls must be a safe integer from 0 to ${MAX_OPERATION_INFERENCE_SUBMISSIONS} (got ${String(state.inferenceCalls)})`);
+  if (!Number.isSafeInteger(state.inferenceCalls) || state.inferenceCalls < 0) {
+    throw new InvalidOperationStateError(`operation ${state.id}: inferenceCalls must be a non-negative safe integer (got ${String(state.inferenceCalls)})`);
   }
   if (!Number.isSafeInteger(state.inferenceOutcomeUnknowns) || state.inferenceOutcomeUnknowns < 0 || state.inferenceOutcomeUnknowns > state.inferenceCalls) {
     throw new InvalidOperationStateError(`operation ${state.id}: inferenceOutcomeUnknowns must be a safe integer from 0 to inferenceCalls (got ${String(state.inferenceOutcomeUnknowns)})`);

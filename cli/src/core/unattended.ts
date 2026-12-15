@@ -49,6 +49,16 @@ export function unattendedApprovalMode(policy: JobPolicy): "review" | "read-only
   return policy === "worktree-write" ? "review" : "read-only";
 }
 
+/** Only the limits the job opted into: an absent budget stays absent rather than becoming an explicit undefined. */
+function optedInBudgets(budgets: UnattendedJob["budgets"]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const key of ["maxTotalSteps", "maxToolInvocations", "maxInferenceSubmissions", "maxTurnMinutes"] as const) {
+    const value = budgets[key];
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
+}
+
 /** The options the normal `buildConfig` is called with for a job. Nothing here comes from the environment. */
 export function unattendedOptions(job: UnattendedJob): Record<string, unknown> {
   return {
@@ -56,10 +66,7 @@ export function unattendedOptions(job: UnattendedJob): Record<string, unknown> {
     // An explicit flag outranks NEXUS_APPROVAL_MODE in buildConfig's precedence, wherever that variable is set.
     ...(job.policy === "worktree-write" ? { approve: true } : { readOnly: true }),
     sandbox: "auto",
-    maxTotalSteps: job.budgets.maxTotalSteps,
-    maxToolInvocations: job.budgets.maxToolInvocations,
-    maxInferenceSubmissions: job.budgets.maxInferenceSubmissions,
-    maxTurnMinutes: job.budgets.maxTurnMinutes,
+    ...optedInBudgets(job.budgets),
     ...(job.verifier !== null ? { authoritativeVerifier: job.verifier } : {}),
     ...(job.deliverables.length ? { deliverableFile: [...job.deliverables] } : {}),
     ...job.provider,

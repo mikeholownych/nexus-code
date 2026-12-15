@@ -12,7 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AutonomousAgent } from "../src/agent.js";
-import { DEFAULT_CONTINUATION, DEFAULT_MAX_TOOL_INVOCATIONS, HarnessConfig, MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS } from "../src/types.js";
+import { DEFAULT_CONTINUATION, HarnessConfig, MAX_CONTINUATION_MINUTES, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS } from "../src/types.js";
 import { continuationBudget, toolInvocationLimit } from "../src/config.js";
 import { startGateway, makeRepo, Reply } from "./helpers/fixtures.js";
 import { createLedger, seedRequirements, applyRequirementUpdates, isNewObjective, failedCheckFrom, renderPinnedLedger, acceptDescoping, requirementDone, readObjective, invalidateVerified, queueSteering, amendObjective, trackingOf } from "../src/core/objective.js";
@@ -51,19 +51,17 @@ const userMessages = (body: any) => (body.messages as any[]).filter((m) => m.rol
 const systemText = (body: any) => (body.messages as any[]).filter((m) => m.role === "system").map((m) => String(m.content)).join("\n");
 
 describe("continuation beyond the per-segment step limit", () => {
-  test("automatic continuation has finite default step and invocation time ceilings", () => {
-    assert.equal(DEFAULT_CONTINUATION.maxTotalSteps, 500);
-    assert.equal(DEFAULT_CONTINUATION.maxTurnMinutes, 480);
-    assert.equal(DEFAULT_CONTINUATION.maxToolInvocations, DEFAULT_MAX_TOOL_INVOCATIONS);
-    assert.ok(Number.isFinite(DEFAULT_CONTINUATION.maxTotalSteps));
-    assert.ok(Number.isFinite(DEFAULT_CONTINUATION.maxTurnMinutes));
+  test("automatic continuation has no default step or invocation time ceilings", () => {
+    assert.equal(DEFAULT_CONTINUATION.maxTotalSteps, undefined);
+    assert.equal(DEFAULT_CONTINUATION.maxTurnMinutes, undefined);
+    assert.equal(DEFAULT_CONTINUATION.maxToolInvocations, undefined);
   });
 
-  test("tool invocation ceilings have finite defaults, accept operator overrides, and stay hard bounded", () => {
+  test("tool invocation ceilings are opt-in, accept operator overrides, and stay hard bounded", () => {
     const saved = process.env.NEXUS_MAX_TOOL_INVOCATIONS;
     delete process.env.NEXUS_MAX_TOOL_INVOCATIONS;
     try {
-      assert.equal(toolInvocationLimit({}), DEFAULT_MAX_TOOL_INVOCATIONS);
+      assert.equal(toolInvocationLimit({}), undefined);
       assert.equal(toolInvocationLimit({ maxToolInvocations: "12" }), 12);
       assert.equal(continuationBudget({ maxToolInvocations: "8" })!.maxToolInvocations, 8);
       assert.throws(() => toolInvocationLimit({ maxToolInvocations: String(MAX_TOOL_INVOCATIONS + 1) }), /maximum is 10000/);
@@ -259,6 +257,46 @@ describe("continuation beyond the per-segment step limit", () => {
       assert.equal(resumed.execution, "LIMIT_REACHED");
       assert.equal(resumed.reason, "STEP_BUDGET_EXHAUSTED");
       assert.equal(gw.requests.length, 2, "resume at an exhausted budget submits no new inference request");
+    } finally {
+      agent.shutdown();
+      await gw.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("an unlimited helper crosses a one-step checkpoint and returns control to its parent", { timeout: 60_000 }, async () => {
+    let child = 0;
+    const gw = await startGateway((_n, body) => {
+      if ((body.messages as any[]).some(message => String(message.content).includes("[Subagent Objective]"))) {
+        return ++child === 1 ? write("helper.txt") : text("Helper finished.");
+      }
+      if (child) return text("Done.");
+      return { kind: "tools", calls: [{ name: "spawn_subagent", args: { prompt: "write one file", profile: "implementer" } }] };
+    });
+    const repo = makeRepo();
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { worktree: true, maxSteps: 1, continuation: continuationBudget({}) })));
+    try {
+      const turn = await agent.runTurn("Delegate one file write.");
+      assert.equal(child, 2, JSON.stringify(turn));
+      assert.equal(turn.execution, "COMPLETED");
+      assert.equal(turn.steps.max, undefined);
+      assert.equal(turn.steps.limitReached, false);
+    } finally {
+      if (agent.getActiveWorktree()) agent.discardActiveWorktree();
+      agent.shutdown();
+      await gw.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("an explicit invocation time limit interrupts a pending response", { timeout: 30_000 }, async () => {
+    const gw = await startGateway(() => ({ kind: "text", content: "Too late", delayMs: 4000 }));
+    const repo = makeRepo();
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { continuation: continuationBudget({ timeLimit: "0.025" }) })));
+    try {
+      const turn = await agent.runTurn("Wait for the response.");
+      assert.equal(turn.reason, "TIME_BUDGET_EXHAUSTED", JSON.stringify(turn));
+      assert.match(turn.detail ?? "", /operator time limit/);
     } finally {
       agent.shutdown();
       await gw.close();

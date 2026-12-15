@@ -1,5 +1,5 @@
 /**
- * BG-1: the published schema of a detached job's receipt (docs/protocol/job-receipt-v1.schema.json), its version
+ * BG-1: the published schema of a detached job's receipt (docs/protocol/job-receipt-v2.schema.json), its version
  * ledger, and the receipt builder: what a receipt says about a job that completed, blocked, or ended outside its
  * operation. The receipts the runner writes are validated against the same schema where they are produced.
  */
@@ -149,7 +149,7 @@ test("a completed job copies each unit's outcome and says nothing was merged; a 
   const timedOut = buildJobReceipt(job(), op, { outcome: "TIMED_OUT", reason: "DEADLINE", endedAt: ENDED });
   assert.equal(timedOut.summary, "TIMED_OUT: DEADLINE; nothing was merged. Verifier not run: npm test.");
 
-  for (const bad of [{ ...done, unattended: false }, { ...done, schema_version: 2 }, { ...done, outcome: "VERIFIED" }, { ...done, approval_mode: "auto" }, (({ unattended: _u, ...rest }) => rest)(done)]) {
+  for (const bad of [{ ...done, unattended: false }, { ...done, schema_version: 3 }, { ...done, outcome: "VERIFIED" }, { ...done, approval_mode: "auto" }, (({ unattended: _u, ...rest }) => rest)(done)]) {
     assert.ok(validate(bad, schema, schema).length > 0);
   }
 });
@@ -168,7 +168,7 @@ test("the job status document: checked-in schema, ledger, and what `job status -
 
   const j = job();
   const queued = buildJobStatus(j, undefined, undefined);
-  assert.deepEqual(queued, { schema_version: 1, job: j, operation: null, receipt: null });
+  assert.deepEqual(queued, { schema_version: JOB_STATUS_SCHEMA_VERSION, job: j, operation: null, receipt: null });
   assert.deepEqual(validate(queued, statusSchema, statusSchema), []);
   const op = operation(j.operationId);
   op.origin = { kind: "job", jobId: j.id, unattended: true };
@@ -176,6 +176,6 @@ test("the job status document: checked-in schema, ledger, and what `job status -
   assert.deepEqual(validate(JSON.parse(JSON.stringify(ended)), statusSchema, statusSchema), []);
   assert.deepEqual(ended.operation, { id: j.operationId, status: "RUNNING", origin: { kind: "job", jobId: j.id, unattended: true }, units: [{ id: "task", status: op.units[0].status }, { id: "second", status: op.units[1].status }] });
   assert.equal(buildJobStatus(j, operation(j.operationId), undefined).operation?.origin, null);
-  assert.ok(validate({ ...queued, schema_version: 2 }, statusSchema, statusSchema).length > 0);
+  assert.ok(validate({ ...queued, schema_version: 3 }, statusSchema, statusSchema).length > 0);
   assert.ok(validate({ job: j, operation: null, receipt: null }, statusSchema, statusSchema).length > 0);
 });

@@ -741,8 +741,10 @@ export function setupSpineHandlersImpl(this: any): void {
     if (this.activeTurn?.controller.signal.aborted) return {success:false, output:"", error:"Parent turn cancelled"};
     const releaseDelegationSlot = acquireTransientDelegationSlot(limits.maxActiveChildren);
     if (!releaseDelegationSlot) return { success: false, output: "", error: "Subagent not started: the active delegated-child limit is full." };
-    if (!this.delegatedBudget) this.delegatedBudget = { maxInferenceSteps: limits.maxInferenceSteps, steps: 0 };
-    else this.delegatedBudget.maxInferenceSteps = Math.min(this.delegatedBudget.maxInferenceSteps, limits.maxInferenceSteps);
+    if (limits.maxInferenceSteps !== undefined) {
+      this.delegatedBudget ??= { maxInferenceSteps: limits.maxInferenceSteps, steps: 0 };
+      this.delegatedBudget.maxInferenceSteps = Math.min(this.delegatedBudget.maxInferenceSteps, limits.maxInferenceSteps);
+    }
     const parentSignal: AbortSignal | undefined = this.activeTurn?.controller.signal;
     const delegatedController = new AbortController();
     let stoppedAt: number | undefined;
@@ -754,13 +756,13 @@ export function setupSpineHandlersImpl(this: any): void {
     if (parentSignal?.aborted) abortForParent();
     else parentSignal?.addEventListener("abort", abortForParent, { once: true });
     let timedOut = false;
-    const deadlineTimer = setTimeout(() => {
+    const deadlineTimer = limits.maxDurationMs === undefined ? undefined : setTimeout(() => {
       if (delegatedController.signal.aborted) return;
       stoppedAt = Date.now();
       timedOut = true;
       delegatedController.abort(new Error("delegated execution deadline exceeded"));
     }, limits.maxDurationMs);
-    deadlineTimer.unref?.();
+    deadlineTimer?.unref?.();
 
     this.ui.startSpinner(`Delegate · ${profile}`);
     let subagent: any;
@@ -1218,7 +1220,7 @@ const reason = (error: unknown) => (error instanceof Error ? error.message : Str
 
 export function prepareTransient(this: TransientHost, args: unknown, context: { metadata?: { actor?: unknown } }, count = 1, cache?: Parameters<typeof prepareInputs>[4]) {
   let limits;
-  try { limits = delegationRuntimeLimits(); }
+  try { limits = delegationRuntimeLimits(this.config.continuation); }
   catch (error) { return { success: false, output: "", error: `Delegation configuration is invalid: ${reason(error)}` }; }
   if (this.depth >= limits.maxDepth || context.metadata?.actor === "subagent") {
     return {

@@ -112,7 +112,9 @@ test("mutation guard: a policy that lets a command, an egress call or a read-onl
   assert.ok(mismatches((_jobPolicy, policy) => new ApprovalPolicy(policy)).length > 0);
 });
 
-const job = (policy: JobPolicy, overrides: Partial<UnattendedJob> = {}): UnattendedJob => ({ workspace: "/work/repo", policy, verifier: null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS }, ...overrides });
+/** Limits an operator opted into; the default for a detached job is none. */
+const OPT_IN_BUDGETS = { maxTotalSteps: 200, maxToolInvocations: 300, maxInferenceSubmissions: 300, maxTurnMinutes: 60 };
+const job = (policy: JobPolicy, overrides: Partial<UnattendedJob> = {}): UnattendedJob => ({ workspace: "/work/repo", policy, verifier: null, deliverables: [], provider: {}, budgets: { ...OPT_IN_BUDGETS }, ...overrides });
 const base = (policy: JobPolicy, overrides: Partial<HarnessConfig> = {}): HarnessConfig => ({
   endpoint: "http://127.0.0.1:1/v1", model: "m", maxSteps: 30, temperature: 0, workspace: "/work/repo", shell: "bash",
   approvalMode: unattendedApprovalMode(policy), fullAccess: false, yes: false, dryRun: false, sandbox: "auto", surface: UNATTENDED_SURFACE, ...overrides,
@@ -200,4 +202,13 @@ test("the environment scrub removes every variable that could widen a job, and o
   assert.deepEqual(scrubUnattendedEnv(env), [...UNATTENDED_ENV_SCRUB]);
   assert.deepEqual(env, { NEXUS_STATE_DIR: "/state", PATH: "/usr/bin" });
   assert.deepEqual(scrubUnattendedEnv(env), []);
+});
+
+test("a job with no opted-in budgets carries no limit keys, so nothing is capped implicitly", () => {
+  const none = job("read-only", { budgets: { ...DEFAULT_JOB_BUDGETS } });
+  assert.deepEqual(unattendedOptions(none), { workspace: "/work/repo", readOnly: true, sandbox: "auto" });
+  const config = unattendedConfig(none, (options) => buildConfigWithPolicy({ ...options, workspace: process.cwd() }, managed()), false);
+  assert.equal(config.continuation?.maxTotalSteps, undefined);
+  assert.equal(config.continuation?.maxTurnMinutes, undefined);
+  assert.equal(config.maxToolInvocations, undefined);
 });

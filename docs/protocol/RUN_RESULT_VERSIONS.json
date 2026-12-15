@@ -43,5 +43,10 @@
     "schema_version": 1,
     "schemaSha256": "a369eb3bae25906c8fe53939d637fa2db4927c5d17599fb6ce5e76e1db0a9a87",
     "note": "Add VERIFICATION_DEFERRED_TO_OPERATION for isolated operation units whose frozen candidate is verified by the parent gate. The new stop reason is additive and preserves existing run-result meanings, so schema_version stays 1."
+  },
+  {
+    "schema_version": 2,
+    "schemaSha256": "aca08c574e689fbc190bc9e07c1ab0b996a6561ec2c859a822638a987c44eabe",
+    "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
   }
 ]

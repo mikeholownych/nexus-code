@@ -202,7 +202,7 @@ function turnSection(last: LastTurn | null): ReceiptSection {
   ];
   if (t.reason) rows.push(["reason", t.reason]);
   if (t.detail) rows.push(["detail", clean(t.detail)]);
-  rows.push(["steps", `${t.steps.used} of ${t.steps.max}${t.steps.limitReached ? " · limit reached" : ""}`]);
+  rows.push(["steps", `${t.steps.used} of ${t.steps.max ?? "unlimited"}${t.steps.limitReached ? " · limit reached" : ""}`]);
   rows.push(["model stop", t.modelStop]);
   if (t.interruption) {
     rows.push(["interrupted", `during ${t.interruption.phase.replace(/_/g, " ")}`]);

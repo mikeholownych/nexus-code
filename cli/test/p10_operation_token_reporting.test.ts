@@ -10,6 +10,7 @@ import { collectOperationUsage, operationTaskWorkspace } from "../src/core/opera
 import { driveOperation, OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import { DurableStateManager, WorkspaceIdentityMismatchError } from "../src/core/state.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
+import { OPERATION_VIEW_SCHEMA_VERSION } from "../src/operation_view.js";
 
 const cliDir = fileURLToPath(new URL("..", import.meta.url));
 const resource = {
@@ -275,7 +276,7 @@ test("operation status, DAG JSON, and budget report the same persisted token tot
   const dag = f.runCli(["operation", "status", "--dag", "--json", "op-token-reporting"]);
   assert.equal(dag.code, 0, dag.stderr);
   const view = JSON.parse(dag.stdout)[0];
-  assert.equal(view.schemaVersion, 4);
+  assert.equal(view.schemaVersion, OPERATION_VIEW_SCHEMA_VERSION);
   assert.deepEqual(view.tokenUsage, raw[0].tokenUsage);
 
   const watch = f.runCli(["operation", "watch", "op-token-reporting"]);

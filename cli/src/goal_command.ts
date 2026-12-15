@@ -1,3 +1,4 @@
+import { assertValidContinuationBudget, DEFAULT_CONTINUATION } from "./types.js";
 import { GoalOrchestrator, goalEvidenceRows, goalRequirementRows, type GoalResult } from "./goal.js";
 import { parseBatchWords } from "./batch.js";
 import type { OperationEvent } from "./core/operation.js";
@@ -9,7 +10,7 @@ export interface GoalCommandResult {
 }
 
 const USAGE = [
-  "Usage: /goal <objective>",
+  "Usage: /goal [--max-turns N] [--time-limit minutes] <objective>",
   "       /goal status [id] | list | show <id>",
   "       /goal pause [id] | resume [id] | cancel [id]",
   "       /goal requirements [goal-id [unit-id]] | evidence [id]",
@@ -55,6 +56,24 @@ export async function executeGoalCommand(
   signal?: AbortSignal,
   onEvent?: (event: OperationEvent) => void,
 ): Promise<GoalCommandResult> {
+  if (/^\s*--(?:max-turns|time-limit)\b/.test(args)) {
+    const continuation = { ...(config.continuation ?? DEFAULT_CONTINUATION) };
+    const policy = { ...config.operationPolicy };
+    let match: RegExpExecArray | null;
+    while ((match = /^\s*--(max-turns|time-limit)\s+(\S+)\s*/.exec(args))) {
+      const value = Number(match[2]);
+      if (match[1] === "max-turns") policy.maxAgentRuns = continuation.maxTotalSteps = value;
+      else {
+        continuation.maxTurnMinutes = value;
+        policy.maxTotalActiveMs = Math.round(value * 60_000);
+      }
+      args = args.slice(match[0].length);
+    }
+    try { assertValidContinuationBudget(continuation); }
+    catch (error) { return { success: false, output: String(error) }; }
+    config = { ...config, continuation, operationPolicy: policy };
+    args = args.replace(/^--\s+/, "");
+  }
   const first = /^\s*(\S+)/u.exec(args)?.[1]?.toLowerCase();
   const commandWords = new Set(["status", "list", "show", "pause", "resume", "cancel", "requirements", "evidence"]);
   const words = first && commandWords.has(first) ? parseBatchWords(args) : [];

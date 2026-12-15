@@ -207,7 +207,7 @@ test("changing an exhausted cap preserves the consumed count; only explicit lega
   const migrated = migrateOperationState(legacy);
   assert.equal(migrated.inferenceCalls, 0);
   assert.equal(migrated.historyKnown, false);
-  assert.equal(migrated.policy.maxInferenceCalls, 1_000);
+  assert.equal(migrated.policy.maxInferenceCalls, undefined);
   migrated.id = "op-inference-budget-legacy";
   store.save(migrated);
 
@@ -225,13 +225,13 @@ test("changing an exhausted cap preserves the consumed count; only explicit lega
   assert.equal(reset.events.at(-1)?.detail?.inferenceReset, true);
 });
 
-test("legacy operation with unknown request history pauses before starting a unit", async () => {
+test("legacy operation with an explicit cap and unknown request history pauses before starting a unit", async () => {
   const current = newOperation("op-legacy-inference-history", "Do not assume prior requests were zero", [{ id: "unit", prompt: "must not start" }], [resource], Date.now());
   const raw = JSON.parse(JSON.stringify(current));
   raw.schemaVersion = 8;
   delete raw.inferenceCalls;
   delete raw.historyKnown;
-  delete raw.policy.maxInferenceCalls;
+  raw.policy.maxInferenceCalls = 10;
   const migrated = migrateOperationState(raw);
   let calls = 0;
 

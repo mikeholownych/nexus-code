@@ -1,5 +1,5 @@
 /**
- * PF-2: the machine contract of `nexus run`: the versioned JSON document `--json` prints (docs/protocol/run-result-v1.schema.json,
+ * PF-2: the machine contract of `nexus run`: the versioned JSON document `--json` prints (docs/protocol/run-result-v2.schema.json,
  * generated from src/run_contract.ts), the exit-code table (the same in code and in docs/USER_MANUAL.md), and the task
  * read from `--input-json` or stdin. The consumer tests spawn the real CLI against a scripted gateway.
  */
@@ -67,7 +67,7 @@ test("the document built from a real runTask validates, has schema_version first
     assert.equal("cloudUsage" in runJsonResult(result, { ...totals, requests: 0 }), false);
 
     // The schema rejects what a consumer must be able to rely on.
-    assert.ok(errorsOf({ ...parsed, schema_version: 2 }).length > 0);
+    assert.ok(errorsOf({ ...parsed, schema_version: 3 }).length > 0);
     const { schema_version: _dropped, ...unversioned } = parsed;
     assert.ok(errorsOf(unversioned).some((error) => /missing required schema_version/.test(error)));
     assert.ok(errorsOf({ ...parsed, exitCode: "0" }, "RunJsonResult").some((error) => /\$\.exitCode: expected number/.test(error)));

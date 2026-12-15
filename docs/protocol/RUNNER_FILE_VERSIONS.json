@@ -8,5 +8,10 @@
     "schema_version": 1,
     "schemaSha256": "68df9c09a0330158079330987ed4b6912150f896c9fe938a8b2fa74d144aeda1",
     "note": "BG-3: a start request's job `origin` gains the trigger variant (see JOB_VERSIONS.json). Version stays 1 for the same reason."
+  },
+  {
+    "schema_version": 2,
+    "schemaSha256": "f14a20df575659b42b4ed945c066ccb78e469b873c557d04165661ae6b95b25d",
+    "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
   }
 ]

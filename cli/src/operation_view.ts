@@ -9,7 +9,7 @@ import type { OperationUsage } from "./core/operation_usage.js";
 import { ResourceRegistry, type Eligibility, type ResourceConditionRecord, type ResourceDescriptor } from "./core/resources.js";
 import { safeTerminal } from "./ui.js";
 
-export const OPERATION_VIEW_SCHEMA_VERSION = 4;
+export const OPERATION_VIEW_SCHEMA_VERSION = 5;
 
 export interface OperationViewUnit {
   id: string;
@@ -126,8 +126,8 @@ export interface OperationView {
   updatedAt: string;
   activeBudget: {
     elapsedMs: number;
-    limitMs: number;
-    remainingMs: number;
+    limitMs?: number;
+    remainingMs?: number;
     historyComplete: boolean;
     intervalOpen: boolean;
   };
@@ -375,13 +375,7 @@ export function buildOperationView(
 ): OperationView {
   const now = options.now ?? Date.now();
   const activeLimit = state.policy.maxTotalActiveMs;
-  const createdAt = Date.parse(state.createdAt);
-  const activeElapsedMs = state.activeElapsedHistoryComplete
-    ? state.activeElapsedMs + (state.activeSinceMs === undefined
-      ? 0
-      : now < state.activeSinceMs ? activeLimit : now - state.activeSinceMs)
-    : Math.max(state.activeElapsedMs, Number.isFinite(createdAt) && createdAt <= now ? now - createdAt : activeLimit);
-  const boundedActiveElapsedMs = Math.min(activeLimit, Math.max(0, activeElapsedMs));
+  const boundedActiveElapsedMs = Math.min(activeLimit ?? Infinity, state.activeElapsedMs);
   const registry = new ResourceRegistry(state.resources, state.conditions, { now: () => now, random: () => 0.5 });
   const { depth, missing, cycles } = unitDepths(state.units);
   const edges = state.units.flatMap((unit) => unit.dependsOn.map((from) => ({ from, to: unit.id })));
@@ -462,7 +456,7 @@ export function buildOperationView(
     activeBudget: {
       elapsedMs: boundedActiveElapsedMs,
       limitMs: activeLimit,
-      remainingMs: Math.max(0, activeLimit - boundedActiveElapsedMs),
+      remainingMs: activeLimit === undefined ? undefined : Math.max(0, activeLimit - boundedActiveElapsedMs),
       historyComplete: state.activeElapsedHistoryComplete,
       intervalOpen: state.activeSinceMs !== undefined,
     },
@@ -595,7 +589,7 @@ export function renderOperationView(view: OperationView, options: RenderOptions 
   lines.push(`  ${text(view.objective, width)}`);
   lines.push(`  updated ${text(view.updatedAt, width)}`);
   lines.push(
-    `  active time ${formatElapsed(view.activeBudget.elapsedMs)} / ${formatElapsed(view.activeBudget.limitMs)} · ${view.activeBudget.historyComplete ? "complete history" : "conservative history estimate"}${view.activeBudget.intervalOpen ? " · interval open" : ""}`,
+    `  active time ${formatElapsed(view.activeBudget.elapsedMs)} / ${view.activeBudget.limitMs === undefined ? "unlimited" : formatElapsed(view.activeBudget.limitMs)} · ${view.activeBudget.historyComplete ? "complete history" : "recorded intervals only"}${view.activeBudget.intervalOpen ? " · interval open" : ""}`,
   );
   if (view.tokenUsage) {
     const usage = view.tokenUsage;

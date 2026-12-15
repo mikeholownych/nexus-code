@@ -105,7 +105,7 @@ test("projects units, depth, durable state and the open decision", () => {
   assert.equal(view.decisions[0].command, "nexus operation decide op-view d1 <option> [--note <text>]");
 });
 
-test("projects active-time consumption, open intervals and conservative legacy estimates", () => {
+test("projects active-time consumption, excluding uncheckpointed and legacy downtime", () => {
   const op = state();
   op.policy.maxTotalActiveMs = 5 * 60_000;
   op.activeElapsedMs = 60_000;
@@ -115,15 +115,15 @@ test("projects active-time consumption, open intervals and conservative legacy e
   const view = buildOperationView(op, { now: NOW });
 
   assert.deepEqual(view.activeBudget, {
-    elapsedMs: 3 * 60_000,
+    elapsedMs: 60_000,
     limitMs: 5 * 60_000,
-    remainingMs: 2 * 60_000,
+    remainingMs: 4 * 60_000,
     historyComplete: true,
     intervalOpen: true,
   });
   assert.equal(view.pauseReason, op.pauseReason);
   const rendered = renderOperationView(view);
-  assert.match(rendered, /active time 3m 0s \/ 5m 0s/);
+  assert.match(rendered, /active time 1m 0s \/ 5m 0s/);
   assert.match(rendered, /pause reason: Paused at the operation time limit\./);
 
   const legacy = state();
@@ -132,9 +132,9 @@ test("projects active-time consumption, open intervals and conservative legacy e
   legacy.activeElapsedMs = 0;
   legacy.activeElapsedHistoryComplete = false;
   const legacyView = buildOperationView(legacy, { now: NOW });
-  assert.equal(legacyView.activeBudget.elapsedMs, 4 * 60_000);
+  assert.equal(legacyView.activeBudget.elapsedMs, 0);
   assert.equal(legacyView.activeBudget.historyComplete, false);
-  assert.match(renderOperationView(legacyView), /conservative history estimate/);
+  assert.match(renderOperationView(legacyView), /recorded intervals only/);
 });
 
 test("reports resource eligibility with the scheduler's own rules", () => {

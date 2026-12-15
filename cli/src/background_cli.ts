@@ -58,7 +58,7 @@ export function requireRunner(paths: RunnerPaths): void {
 
 /** The job's budgets from the command line; unset flags take the unattended defaults. The command line's floor for both deadlines is one minute. */
 export function budgetsFrom(options: Record<string, unknown>): JobBudgets {
-  const number = (flag: string, key: keyof JobBudgets, min: number): number => {
+  const number = (flag: string, key: keyof JobBudgets, min: number): number | undefined => {
     const raw = options[key];
     if (raw === undefined) return DEFAULT_JOB_BUDGETS[key];
     const value = Number(raw);
@@ -260,7 +260,7 @@ function ensurePrivateUnitDirectory(configHome: string): string {
 
 function printJob(job: JobRecord): void {
   console.log(pc.bold(`Job ${safeTerminal(job.id)}: ${job.state}`) + pc.dim(`  (${job.policy}, unattended, operation ${safeTerminal(job.operationId)})`));
-  console.log(pc.dim(`  workspace ${safeTerminal(job.workspace)} at ${job.baseCommit.slice(0, 12)}; deadline ${job.deadlineAt}; attempts ${job.attempts.length}, crash resumes ${job.autoResumes}/${job.maxAutoResumes}`));
+  console.log(pc.dim(`  workspace ${safeTerminal(job.workspace)} at ${job.baseCommit.slice(0, 12)}; deadline ${job.deadlineAt ?? "unlimited"}; attempts ${job.attempts.length}, crash resumes ${job.autoResumes}/${job.maxAutoResumes}`));
 }
 
 export function registerBackgroundCommands(program: Command): void {
@@ -392,11 +392,11 @@ export function registerBackgroundCommands(program: Command): void {
     .option("--allow-worktree-write", "Let the job write files inside its own worktree (default: read-only)")
     .option("--verifier <command>", "Your verifier command: it gates every completion")
     .option("--deliverable-file <path>", "Workspace-relative file the job must deliver (repeatable)", (value: string, all: string[] = []) => [...all, value])
-    .option("--max-total-steps <n>", `Steps for the whole job (default ${DEFAULT_JOB_BUDGETS.maxTotalSteps})`)
-    .option("--max-tool-invocations <n>", `Tool calls for the whole job (default ${DEFAULT_JOB_BUDGETS.maxToolInvocations})`)
-    .option("--max-inference-submissions <n>", `Model requests for the whole job (default ${DEFAULT_JOB_BUDGETS.maxInferenceSubmissions})`)
-    .option("--max-turn-minutes <n>", `Minutes for one attempt's turn (default ${DEFAULT_JOB_BUDGETS.maxTurnMinutes})`)
-    .option("--timeout-minutes <n>", `Minutes until the job is stopped as TIMED_OUT (default ${DEFAULT_JOB_BUDGETS.timeoutMinutes})`)
+    .option("--max-total-steps <n>", `Steps for the whole job (default unlimited)`)
+    .option("--max-tool-invocations <n>", `Tool calls for the whole job (default unlimited)`)
+    .option("--max-inference-submissions <n>", `Model requests for the whole job (default unlimited)`)
+    .option("--max-turn-minutes <n>", `Minutes for one attempt's turn (default unlimited)`)
+    .option("--timeout-minutes <n>", `Minutes until the job is stopped as TIMED_OUT (default unlimited)`)
     .option("-e, --endpoint <url>", "Endpoint (default: your configured endpoint)")
     .option("-m, --model <name>", "Model")
     .option("--provider <id>", "Cloud provider (openrouter, openai, anthropic, compatible)")

@@ -871,15 +871,15 @@ export class SidecarServer {
   }
 
   /** The running turn's budget as the client shows it: total steps (across segments) and the time limit. */
-  private budget(): { max_steps: number; max_minutes?: number } {
+  private budget(): { max_steps?: number; max_minutes?: number } {
     const config = this.app.getConfig();
     const continuation = config.continuation;
     // Only limits the operator set are shown as limits; an unbounded budget sends none (the client shows "step N").
     if (!continuation) return { max_steps: config.maxSteps };
     return {
       ...(Number.isFinite(continuation.maxTotalSteps) ? { max_steps: continuation.maxTotalSteps } : {}),
-      ...(Number.isFinite(continuation.maxTurnMinutes) ? { max_minutes: continuation.maxTurnMinutes } : {}),
-    } as { max_steps: number; max_minutes?: number };
+      ...(Number.isFinite(continuation.maxTurnMinutes) ? { max_minutes: Math.ceil(continuation.maxTurnMinutes!) } : {}),
+    } as { max_steps?: number; max_minutes?: number };
   }
 
   private confirmFor(turnId: string, signal: AbortSignal) {
@@ -977,7 +977,7 @@ export class SidecarServer {
     try {
       turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
     } catch (err) {
-      turn = failedTurnFromError(err, this.app.getConfig().maxSteps, agent.hasUnverifiedChanges());
+      turn = failedTurnFromError(err, this.budget().max_steps, agent.hasUnverifiedChanges());
     } finally {
       agent.setObserver(undefined);
       agent.setProgressListener(() => this.saveSession(this.sessionTitle));
@@ -1822,6 +1822,12 @@ async function main(argv: string[]): Promise<void> {
     .option("-m, --model <name>", "Model name")
     .option("-w, --workspace <path>", "Workspace directory")
     .option("-s, --max-steps <number>", "Steps per segment (continuation checkpoints there instead of stopping)")
+    .option("--continue", "Resume the latest session")
+    .option("--max-turns <number>", "Opt-in objective step limit")
+    .option("--time-limit <minutes>", "Opt-in active invocation limit")
+    .option("--max-task-minutes <number>", "Opt-in cumulative execution limit")
+    .option("--max-tool-invocations <number>", "Opt-in objective tool limit")
+    .option("--max-inference-submissions <number>", "Opt-in objective inference limit")
     .option("--max-total-steps <number>", "Continuation: an explicit total-step limit for one turn (default: none; progressing work continues)")
     .option("--strict-token-count", "Refuse a request the connection could not count on a worker (default: proceed on the labelled estimate)")
     .option("--max-turn-minutes <number>", "Continuation: an explicit wall-clock limit for one turn in minutes (default: none)")
@@ -1881,6 +1887,7 @@ async function main(argv: string[]): Promise<void> {
   const configLoadError = operatorConfigLoadError();
   if (configLoadError) throw new Error(`Configuration error: ${configLoadError.message}`);
   const options = program.opts();
+  if (options.continue) options.resume ??= true;
   const configured = buildConfig(options);
   const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
   if (sandboxRefusal) throw new Error(sandboxRefusal);

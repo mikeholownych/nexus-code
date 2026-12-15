@@ -218,7 +218,7 @@ export class ConvergenceScheduler {
     const decisionOutstanding = this.state.units.some((u) => isRequired(u) && u.status === "BLOCKED" && u.blocked);
     if (parked.length && (parked.some(isRequired) || !decisionOutstanding)) {
       const waitSince = this.state.wait ? Date.parse(this.state.wait.since) : now;
-      if (now - waitSince >= this.state.policy.maxWaitMs) {
+      if (this.state.policy.maxWaitMs !== undefined && now - waitSince >= this.state.policy.maxWaitMs) {
         for (const u of parked) this.block(u, this.waitBound(u, now - waitSince));
         return this.decide();
       }
@@ -660,7 +660,7 @@ export class ConvergenceScheduler {
       case "resource_unavailable":
         // The condition is in the registry; the next decide() reroutes or parks with the unit's history intact.
         u.status = "RUNNABLE";
-        if (u.runs - (u.runsBase ?? 0) >= this.state.policy.maxRunsPerUnit) {
+        if (this.state.policy.maxRunsPerUnit !== undefined && u.runs - (u.runsBase ?? 0) >= this.state.policy.maxRunsPerUnit) {
           this.block(u, {
             cause: "RUN_BUDGET",
             reason: `resources failed ${u.runs} times`,

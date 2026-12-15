@@ -402,7 +402,7 @@ const VOLATILE: Array<[RegExp, string]> = [
 
 /** Output with timestamps, durations, ids, addresses and temporary paths normalized away. */
 export function normalizeOutcomeText(text: string): string {
-  let out = text;
+  let out = text.replace(/\r\n/g, "\n");
   for (const [pattern, replacement] of VOLATILE) out = out.replace(pattern, replacement);
   return out.replace(/[ \t]+/g, " ").trim();
 }
@@ -524,6 +524,7 @@ export interface ObservationVerdict {
   thrash: boolean;
   /** What the call contributed; DUPLICATE observations are never informative (see `informative`). */
   classification: ProgressClass;
+  outcomeDigest?: string;
   /** Third (or later) observation of the same lines of a file on a known unchanged state: a semantic loop. */
   equivalentLoop: boolean;
   /** The record of these exact lines re-obtained on this state (set when the observation was equivalent); see `equivalentLoop`. */
@@ -540,13 +541,22 @@ export interface RecoveryDenial {
 }
 
 export interface StepEvaluation {
+  stall?: string;
   progressed: boolean;
   reasons: string[];
   stateUnknown: boolean;
 }
 
 /** Mutable view over the ledger's tracking record. */
+const PROCESS_STARTED_AT_MS = Date.now();
+
+/** Consecutive identical deterministic failures, without progress, that end a turn. */
+export const SAME_FAILURE_STALL_ATTEMPTS = 3;
+
 export class ExecutionTracker {
+  private previousFailure?: string;
+  private failureStreak = 0;
+  private previousMutation?: string;
   constructor(public readonly data: ExecutionTracking, private readonly clock: () => string = () => new Date().toISOString()) {}
 
   static fresh(): ExecutionTracker {
@@ -562,8 +572,7 @@ export class ExecutionTracker {
   }
 
   /**
-   * Starts one durable objective execution interval. A still-open interval is charged through restart downtime; for
-   * legacy ledgers without elapsed history, objective.startedAt supplies a conservative wall-clock lower bound.
+   * Resume from recorded execution only. A stale open interval includes unknown downtime.
    */
   beginTaskElapsedBudget(maximumMs: number, nowMs = Date.now(), objectiveStartedAt?: string): number {
     if (!Number.isSafeInteger(maximumMs) || maximumMs < 1 || !Number.isSafeInteger(nowMs) || nowMs < 0) {
@@ -577,30 +586,25 @@ export class ExecutionTracker {
       throw new Error("Persisted task elapsed budget is invalid; refusing to execute the objective.");
     }
     const effectiveLimit = savedLimit === undefined ? maximumMs : Math.min(savedLimit, maximumMs);
-    let elapsed = this.data.taskElapsedMs;
-    if (this.data.taskActiveSinceMs !== undefined) {
-      if (!Number.isSafeInteger(this.data.taskActiveSinceMs) || this.data.taskActiveSinceMs < 0) {
-        throw new Error("Persisted active task interval is invalid; refusing to execute the objective.");
-      }
-      if (nowMs < this.data.taskActiveSinceMs) {
-        // Wall-clock rollback must not create budget. The active interval's duration is unknowable, so exhaust it.
-        elapsed = effectiveLimit;
-        this.data.taskElapsedHistoryComplete = false;
-      } else {
-        elapsed += nowMs - this.data.taskActiveSinceMs;
-      }
-    }
-    if (!this.data.taskElapsedHistoryComplete) {
-      const startedAt = objectiveStartedAt ? Date.parse(objectiveStartedAt) : Number.NaN;
-      // An unknown or future start time is not evidence that elapsed budget remains.
-      const estimatedElapsed = Number.isFinite(startedAt) && startedAt <= nowMs ? nowMs - startedAt : effectiveLimit;
-      elapsed = Math.max(elapsed, estimatedElapsed);
-    }
-    if (!Number.isSafeInteger(elapsed)) throw new Error("Task elapsed time exceeded safe accounting bounds; refusing to execute the objective.");
-    this.data.taskElapsedMs = elapsed;
+    const elapsed = this.data.taskElapsedMs;
+    if (this.data.taskActiveSinceMs !== undefined) this.data.taskElapsedHistoryComplete = false;
     this.data.maxTaskElapsedMs = effectiveLimit;
     this.data.taskActiveSinceMs = nowMs;
     return Math.max(0, effectiveLimit - elapsed);
+  }
+
+  /**
+   * Folds the open active interval into the elapsed total and restarts it. Called at each durable save, so a crash loses
+   * at most the time since the last save while downtime between processes is still never charged. A clock that moved
+   * backwards charges nothing here; `finishTaskElapsedBudget` and `remainingTaskElapsedBudget` still fail closed.
+   */
+  checkpointTaskElapsed(nowMs = Date.now(), openedNotBeforeMs = PROCESS_STARTED_AT_MS): void {
+    const since = this.data.taskActiveSinceMs;
+    if (since === undefined || !Number.isSafeInteger(nowMs) || !Number.isSafeInteger(since) || nowMs <= since) return;
+    // An interval opened by an earlier process spans unknown downtime; only beginTaskElapsedBudget may replace it.
+    if (since < openedNotBeforeMs) return;
+    this.data.taskElapsedMs += nowMs - since;
+    this.data.taskActiveSinceMs = nowMs;
   }
 
   /** Closes and accounts the current interval before the final durable checkpoint. */
@@ -641,7 +645,7 @@ export class ExecutionTracker {
   }
 
   /** Reserve a bounded number of dispatcher admissions before they can cause an effect. */
-  admitToolInvocations(requested: number, maximum: number): number {
+  admitToolInvocations(requested: number, maximum = Number.MAX_SAFE_INTEGER): number {
     if (!Number.isSafeInteger(requested) || requested < 0 || !Number.isSafeInteger(maximum) || maximum < 0) {
       throw new Error("Tool invocation admission requires non-negative safe integer counts.");
     }
@@ -651,7 +655,7 @@ export class ExecutionTracker {
   }
 
   /** Reserve inference requests before sending them; the count includes retries, not availability probes. */
-  admitInferenceSubmissions(requested: number, maximum: number): number {
+  admitInferenceSubmissions(requested: number, maximum = Number.MAX_SAFE_INTEGER): number {
     if (!Number.isSafeInteger(requested) || requested < 0 || !Number.isSafeInteger(maximum) || maximum < 0) {
       throw new Error("Inference submission admission requires non-negative safe integer counts.");
     }
@@ -754,7 +758,7 @@ export class ExecutionTracker {
     if (outcomeClass === "deterministic_failure" && record.count === 1) {
       this.event(this.data.failedApproaches, MAX_FAILED, step, o.name, `${record.action} -> ${record.outcome}`);
     }
-    return { key, record, repeat, informative, loop, poll, stateUnknown, reacquired, thrash, classification, equivalentLoop, equivalence };
+    return { key, record, outcomeDigest: outcome, repeat, informative, loop, poll, stateUnknown, reacquired, thrash, classification, equivalentLoop, equivalence };
   }
 
   /**
@@ -1001,7 +1005,25 @@ export class ExecutionTracker {
     } else {
       this.data.stepsWithoutProgress++;
     }
-    return { progressed, reasons, stateUnknown };
+    // Compare consecutive failed attempts independently of argument spelling. Never
+    // infer a stall from two reads, transient failures, or a new candidate.
+    const failures = input.verdicts.filter(v => v.record.outcomeClass === "deterministic_failure");
+    const failure = failures.length ? digest(JSON.stringify(failures.map(v => v.outcomeDigest ?? v.record.outcome).sort())) : undefined;
+    const mutation = !stateUnknown && input.verdicts.some(v => v.record.actionKind === "mutate")
+      ? input.stateAfter : undefined;
+    const advancing = input.operatorInput || reasons.some(reason => reason !== "new information observed")
+      || input.verdicts.some(v => v.informative && v.record.outcomeClass === "success");
+    let stall: string | undefined;
+    // Two identical failures are a legitimate re-check, as for repeated calls; the third without progress is a stall.
+    this.failureStreak = failure && failure === this.previousFailure && !advancing ? this.failureStreak + 1 : failure ? 1 : 0;
+    if (!advancing && failure && this.failureStreak >= SAME_FAILURE_STALL_ATTEMPTS) {
+      stall = "same normalized failure on consecutive attempts";
+      this.failureStreak = 0; // each recovery note gets its own full window of attempts
+    }
+    if (!advancing && mutation && mutation === this.previousMutation) stall = "repeated mutation reached the same workspace fingerprint";
+    this.previousFailure = input.operatorInput ? undefined : failure;
+    this.previousMutation = input.operatorInput ? undefined : mutation;
+    return { progressed, reasons, stateUnknown, ...(stall ? { stall } : {}) };
   }
 
   /** Seeds the ledger-state set without counting it as progress (the state at the start of a turn). */
