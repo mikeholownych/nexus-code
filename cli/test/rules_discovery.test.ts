@@ -45,6 +45,7 @@ function makeMem(files: Record<string, string | Buffer | Partial<Entry>>, opts: 
   });
   const err = (code: string): Error => Object.assign(new Error(code), { code });
   const fs: RuleFs = {
+    realpath: (p: string) => p,
     lstat(p) {
       const e = entries.get(p);
       if (!e) throw err("ENOENT");
@@ -430,4 +431,46 @@ test("real filesystem: a symlinked ~/.nexus and a symlinked ancestor directory r
   } finally {
     fsp.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("without a realpath the resolver cannot prove containment and reads nothing", () => {
+  const mem = makeMem({ [`${ROOT}/AGENTS.md`]: "a" });
+  const { realpath: _unused, ...bare } = mem.fs;
+  const r = discoverRuleSources({ workspaceRoot: ROOT, homeDir: HOME, targets: [], fs: bare as RuleFs });
+  assert.deepEqual(ids(r), []);
+  assert.ok(codes(r).includes("RULE_PATH_ESCAPE"));
+  assert.equal(r.complete, false);
+});
+
+test("a sibling directory that shares the root's prefix is outside it", () => {
+  const mem = makeMem({ [`${ROOT}/src/AGENTS.md`]: "x" });
+  const fs: RuleFs = { ...mem.fs, realpath: (p: string) => (p === `${ROOT}/src` ? `${ROOT}-evil/src` : p) };
+  const r = discoverRuleSources({ workspaceRoot: ROOT, homeDir: HOME, targets: ["src/a.ts"], fs });
+  assert.deepEqual(ids(r), []);
+  assert.ok(codes(r).includes("RULE_PATH_ESCAPE"));
+});
+
+test("a parent that is swapped for a link during the read is caught after it", () => {
+  const mem = makeMem({ [`${ROOT}/src/AGENTS.md`]: "x" });
+  let calls = 0;
+  const fs: RuleFs = { ...mem.fs, realpath: (p: string) => (p === `${ROOT}/src` && ++calls > 1 ? "/outside/src" : p) };
+  const r = discoverRuleSources({ workspaceRoot: ROOT, homeDir: HOME, targets: ["src/a.ts"], fs });
+  assert.deepEqual(ids(r), []);
+  assert.ok(codes(r).includes("RULE_PATH_ESCAPE"));
+  assert.equal(r.complete, false);
+});
+
+test("a case variant of the local override name cannot bypass its gate", () => {
+  const mem = makeMem({ [`${ROOT}/AGENTS.md`]: "a" });
+  const r = discoverRuleSources(base(mem, { instructionFiles: ["AGENTS.md", "agents.local.md"] }));
+  assert.ok(codes(r).includes("RULES_CONFIG_INVALID"));
+  assert.equal(r.complete, false);
+});
+
+test("a realpath failure is reported as unreadable, not as an escape", () => {
+  const mem = makeMem({ [`${ROOT}/AGENTS.md`]: "a" });
+  const fs: RuleFs = { ...mem.fs, realpath: () => { throw Object.assign(new Error("EIO"), { code: "EIO" }); } };
+  const r = discoverRuleSources({ workspaceRoot: ROOT, homeDir: HOME, targets: [], fs });
+  assert.ok(codes(r).includes("RULE_UNREADABLE"));
+  assert.ok(!codes(r).includes("RULE_PATH_ESCAPE"));
 });

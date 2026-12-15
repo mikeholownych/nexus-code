@@ -126,10 +126,11 @@ function note(ctx: Ctx, relPath: string, code: string, fatal = true): void {
 }
 
 export function validInstructionFiles(list: readonly string[]): boolean {
-  if (list.length < 1 || list.length > 8 || list[0] !== "AGENTS.md" || new Set(list.map((n) => n.toLowerCase())).size !== list.length) return false;
+  const fold = (n: string): string => n.normalize("NFC").toLowerCase();
+  if (list.length < 1 || list.length > 8 || list[0] !== "AGENTS.md" || new Set(list.map(fold)).size !== list.length) return false;
   return list.every((n) => {
     const len = Buffer.byteLength(n);
-    if (len < 1 || len > 128 || n === LOCAL_FILE || n === "." || n === "..") return false;
+    if (len < 1 || len > 128 || fold(n) === fold(LOCAL_FILE) || n === "." || n === "..") return false;
     return !/[\\/*?[\]{}!\0]/.test(n) && !n.includes("..");
   });
 }
@@ -185,25 +186,42 @@ function precheck(ctx: Ctx, s: Spec): RuleFileStat | Outcome {
   return st;
 }
 
-/** True when the file's real parent directory is the canonical base or beneath it (no symlinked ancestor). */
-function contained(ctx: Ctx, s: Spec): boolean {
+type Containment = "ok" | "escape" | "unreadable";
+
+/**
+ * Whether the file's real parent directory is the canonical base or beneath it. Without a `realpath` the resolver cannot
+ * prove containment, so it refuses rather than trusting the per-component lstat checks, which a swap can race.
+ */
+function containment(ctx: Ctx, s: Spec): Containment {
   const realpath = ctx.fs.realpath;
-  if (!realpath) return true;
+  if (!realpath) return "escape";
   try {
     const base = realpath.call(ctx.fs, s.tier === "global" ? ctx.home : ctx.root);
     const dir = realpath.call(ctx.fs, path.dirname(s.abs));
-    return dir === base || dir.startsWith(base.endsWith("/") ? base : `${base}/`);
+    return dir === base || dir.startsWith(base.endsWith("/") ? base : `${base}/`) ? "ok" : "escape";
   } catch {
-    return false;
+    return "unreadable";
   }
+}
+
+function refuse(ctx: Ctx, s: Spec, why: Containment): Outcome {
+  note(ctx, s.rel, why === "escape" ? "RULE_PATH_ESCAPE" : "RULE_UNREADABLE");
+  return "failed";
 }
 
 function loadFile(ctx: Ctx, s: Spec): Outcome {
   const st = precheck(ctx, s);
   if (typeof st === "string") return st;
-  if (!contained(ctx, s)) return (note(ctx, s.rel, "RULE_PATH_ESCAPE"), "failed");
+  const before = containment(ctx, s);
+  if (before !== "ok") return refuse(ctx, s, before);
   const bytes = readChecked(ctx, s, st);
   if (typeof bytes === "string") return bytes;
+  // A parent swapped for a link between the check and the open is caught here, and the bytes are discarded.
+  const after = containment(ctx, s);
+  if (after !== "ok") {
+    ctx.bytesRead -= bytes.length;
+    return refuse(ctx, s, after);
+  }
   let text: string;
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
