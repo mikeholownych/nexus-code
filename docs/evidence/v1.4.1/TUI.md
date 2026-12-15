@@ -124,4 +124,14 @@ The first Node 22 run failed six of seven cases because the harness did not set 
 
 ### `rc.2` source reruns
 
-On the `rc.2` branch with a release build, `tui_{surface,maturity,diff,approval_input,multiline,model_picker}_e2e` and `tui_titles` passed 11/11 on Node 22.22.2 and on Node 24.11.1, the protocol, golden, parity, schema, wire, doc, sidecar and dispatch files passed 127/127, and the `nexus-tui` suite passed 455/455 with `clippy -D warnings` clean. These are source runs. The installed `rc.2` artifact has not been checked.
+On the `rc.2` branch with a release build, `tui_{surface,maturity,diff,approval_input,multiline,model_picker}_e2e` and `tui_titles` passed 11/11 on Node 22.22.2 and on Node 24.11.1, the protocol, golden, parity, schema, wire, doc, sidecar and dispatch files passed 127/127, and the `nexus-tui` suite passed 455/455 with `clippy -D warnings` clean. These are source runs.
+
+### Installed Linux qualification of `v1.4.1-rc.2` (2026-12-15)
+
+Artifact `nexus-linux-x86_64-v1.4.1-rc.2.tar.gz` from the official release (SHA-256 `95b90c7c79b9b54305ac89efd26a3e839a3c23d60d895f3ecc19760f8db71b75`, `SHA256SUMS` verified). The installed binary reports `1.4.1-rc.2 (bef36b3cb31a)`. The suite ran against the unpacked artifact with `NEXUS_HOME` set.
+
+| Case | Node 22.22.2 | Node 24.11.1 |
+| --- | --- | --- |
+| `tui_{surface,maturity,diff,approval_input,multiline,model_picker}_e2e` (7 cases) | 7/7 pass | 7/7 pass |
+
+`no redraw while idle`, which failed on `rc.1`, passes on both runtimes with the zero-byte assertion unchanged. The matrix script (`scripts/tui_installed_matrix.py`) ran six sizes under five colour profiles, and in all 30 runs the probe recorded both the alternate-screen enter and leave sequences and that the process exited without needing a kill. The probe does not record their order or the exit status. These results cover Linux x86_64 only. WSL2, physical light terminals, evaluator suites, T4 fault injection, macOS Seatbelt and other distributions were not run.
