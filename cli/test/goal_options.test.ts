@@ -257,9 +257,10 @@ test("objective preservation", () => {
 test("subcommand words and the double dash", () => {
   assert.equal(start("-- status").objective, "status");
   assert.equal(start("-- list everything now").objective, "list everything now");
-  assert.equal(start("--verify x status").objective, "status");
+  assert.equal(code("--verify x status"), "options_not_applicable");
   assert.equal(start("--verify x -- status").objective, "status");
-  assert.equal(start("--timeout 1m pause the world").objective, "pause the world");
+  assert.equal(code("--timeout 1m pause the world"), "options_not_applicable");
+  assert.equal(start("--timeout 1m -- pause the world").objective, "pause the world");
 });
 
 test("compatibility with the current executeGoalCommand parsing", () => {
@@ -315,9 +316,16 @@ test("compatibility with the current executeGoalCommand parsing", () => {
 
 test("usage strings stay in sync with goal_command.ts", () => {
   const source = fs.readFileSync(fileURLToPath(new URL("../src/goal_command.ts", import.meta.url)), "utf8");
-  for (const line of GOAL_USAGE.split("\n")) assert.ok(source.includes(line), line);
+  const parserSource = fs.readFileSync(fileURLToPath(new URL("../src/goal_options.ts", import.meta.url)), "utf8");
+  // One source of truth: the command imports GOAL_USAGE and keeps no copy of the usage text.
+  assert.match(source, /import \{[^}]*\bparseGoalCommandLine\b[^}]*\} from "\.\/goal_options\.js"/);
+  assert.ok(!source.includes("Usage: /goal"), "goal_command.ts must not carry its own usage text");
+  for (const option of ["--verify", "--max-turns", "--max-tokens", "--timeout", "--check-timeout", "--time-limit", "[--]"]) {
+    assert.ok(GOAL_USAGE.includes(option), option);
+  }
+  for (const line of GOAL_USAGE.split("\n")) assert.ok(parserSource.includes(line), line);
   for (const usage of ["Usage: /goal list", "Usage: /goal requirements [goal-id [unit-id]]", "Usage: /goal requirements accept <goal-id> <requirement-id> [<unit-id>]", "Usage: /goal requirements descope <goal-id> <requirement-id> <reason>"]) {
-    assert.ok(source.includes(usage), usage);
+    assert.ok(parserSource.includes(usage), usage);
   }
 });
 
@@ -381,8 +389,11 @@ test("review: flags before a subcommand are an error, never silently dropped", (
   for (const line of ["--max-turns 2 resume", "--time-limit 5 cancel", "--time-limit 5 --max-turns 2 list"]) {
     assert.equal(code(line), "options_not_applicable", line);
   }
-  // A new-style flag makes the rest an objective (spec: never reinterpret later text), so this starts a goal.
-  for (const line of ["--max-tokens 5 status", "--timeout 1m list", "--verify x pause"]) assert.equal(parse(line).kind, "start", line);
+  // Any flag before a subcommand word is an error: a mistyped `cancel` must never start a paid run. `--` forces an objective.
+  for (const line of ["--max-tokens 5 status", "--timeout 1m list", "--verify x pause", "--timeout 5m cancel g1", "--check-timeout 1m resume"]) {
+    assert.equal(code(line), "options_not_applicable", line);
+  }
+  assert.equal(parse("--timeout 5m -- cancel g1").kind, "start");
 });
 
 test("review: --verify rejects newlines and control characters, stores the trimmed command", () => {
@@ -424,4 +435,11 @@ test("review: an invalid caller token limit is an error, not a misleading range 
     const r = parseGoalCommandLine("--max-tokens 5 go", { maxTotalTokens: bad });
     assert.equal((r as { code?: string }).code, "invalid_limits", String(bad));
   }
+});
+
+test("review: an explicit --check-timeout is recorded even when it equals the default", () => {
+  for (const line of ["--check-timeout 5m -- go", "--check-timeout 300s -- go", "--check-timeout=5m go"]) {
+    assert.equal(start(line).options.checkTimeoutExplicit, true, line);
+  }
+  assert.equal(start("go").options.checkTimeoutExplicit, undefined);
 });
