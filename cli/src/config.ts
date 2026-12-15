@@ -593,10 +593,8 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const plannerApiKey = plannerProvider ? providerKey(plannerProvider) : undefined;
   const coderApiKey = coderProvider ? providerKey(coderProvider) : undefined;
   const operationPolicy = { ...configuredOperationPolicy() };
-  // Legacy files are still validated, but cannot silently enable execution limits.
-  delete operationPolicy.maxTotalActiveMs;
-  delete operationPolicy.maxRunsPerUnit;
-  delete operationPolicy.maxWaitMs;
+  // configuredOperationPolicy returns only what the operator set, never a default, so each value here is an opt-in.
+  // A turn limit given on the command line is applied below and outranks a configured active-time cap.
   if (continuation?.maxTotalSteps !== undefined) operationPolicy.maxAgentRuns = continuation.maxTotalSteps;
   if (continuation?.maxTurnMinutes !== undefined) operationPolicy.maxTotalActiveMs = Math.round(continuation.maxTurnMinutes * 60_000);
 

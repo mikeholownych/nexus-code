@@ -130,7 +130,7 @@ test("the inbox: a request the runner cannot trust is moved aside with the reaso
     add("req-000000000000000a", /request: unknown key 'alwaysApprove'/, document("req-000000000000000a", (r) => { r.alwaysApprove = true; }));
     add("req-000000000000000b", /unknown spec key 'sandbox'/, document("req-000000000000000b", (r) => { r.spec.sandbox = "none"; r.job.specSha256 = specDigest(r.spec); }));
     add("req-000000000000000c", /there is no job job-000000000000/, { format: "nexus-runner-request", version: RUNNER_FILE_VERSION, id: "req-000000000000000c", at: new Date().toISOString(), kind: "stop", jobId: "job-000000000000" });
-    add("req-000000000000000d", /unsupported version 2/, document("req-000000000000000d", (r) => { r.version = 2; }));
+    add("req-000000000000000d", /unsupported version 3/, document("req-000000000000000d", (r) => { r.version = RUNNER_FILE_VERSION + 1; }));
     // A link into the inbox is refused whatever it points at.
     const target = path.join(b.root, "elsewhere.json");
     fs.writeFileSync(target, JSON.stringify(document("req-000000000000000e")), { mode: 0o600 });
