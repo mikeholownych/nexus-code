@@ -37,6 +37,7 @@ test("ambiguous, unbounded and nonliteral requests fall back without echoing inp
     "bash -c \"rg '$(whoami)' .\"", "sh -c \"ls `id`\"", "bash -c \"find . -name '*.ts'\\\\\"",
     "ls -L 2 docs", "rg -E utf8 privateNeedle", "rg -r replacement privateNeedle", "rg -L privateNeedle", "tree -H docs",
     "cd cli && find ." + " -print".repeat(62), "bash -c 'find ." + " -print".repeat(63) + "'",
+    "bash -c 'find ." + " -print".repeat(59) + " > /tmp/title-check.log 2>&1 &'", "rg -h needle cli/src",
     "rg 'a' a b", 'rg "$HOME" .', "grep -rn `id` .", "grep --include=x -r y .", "rg -f patterns.txt", "rg 'x'; rm y", "rg x /etc", "npm test" + " ".repeat(4096), "git diff " + "arg ".repeat(65),
   ]) assert.equal(shellTitle({ command }), "Run shell command", command);
 });
