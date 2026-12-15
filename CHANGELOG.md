@@ -6,9 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Detailed per-release documentation is maintained in [`docs/releases/`](docs/releases/).
 
-## [Unreleased]
+## [v1.4.1] - 2026-12-15
 
-Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial and installed checks are pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
+Released from `v1.4.1-rc.2` (commit `bef36b3cb`) as a version-only commit. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. The installed Linux x86_64 TUI check passed on `rc.2` ([evidence](docs/evidence/v1.4.1/TUI.md)). [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial, and WSL2, evaluator, T4 fault-injection, macOS Seatbelt and other-distribution checks were not run. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
 
 ### Added
 

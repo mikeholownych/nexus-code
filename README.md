@@ -26,7 +26,7 @@
 
 Powered by a native Rust Ratatui terminal UI, sandboxed Rust workspace tools, Git worktree isolation, and universal LLM support (Ollama, vLLM, llama.cpp, LM Studio, Anthropic Claude, OpenAI, Gemini, Bedrock, and MCP).
 
-> **Release status:** the latest stable release is [v1.4.0](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0). See [`docs/releases/v1.4.0.md`](docs/releases/v1.4.0.md) for qualification evidence and known limits.
+> **Release status:** the latest stable release is [v1.4.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.1). See [`docs/releases/v1.4.1.md`](docs/releases/v1.4.1.md) for qualification evidence and known limits.
 
 <details>
 <summary><strong>Table of Contents</strong></summary>
@@ -90,7 +90,7 @@ On Linux x86-64 (glibc 2.35+ and Node.js 22+):
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
-Use the release installer for v1.4.0. The npm registry still serves an earlier release.
+Use the release installer for v1.4.1. The npm registry still serves an earlier release.
 
 The release installer verifies SHA-256 checksums, installs the package into `~/.local/lib/nexus`, and creates a symlink at `~/.local/bin/nexus`. Ensure `~/.local/bin` is in your `PATH`:
 
@@ -108,7 +108,7 @@ export PATH="$HOME/.local/bin:$PATH"
 > [!NOTE]
 > To pin a release or install a prerelease, set `NEXUS_VERSION` to a tag from [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases):
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.4.0 sh
+> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.4.1 sh
 > ```
 
 ### 2. Inference Setup
@@ -201,7 +201,7 @@ Approval prompts still apply unless you choose `--mode auto` or `--yes`; see the
 Run a verified Nexus task directly in GitHub Actions using [`action/action.yml`](action/action.yml) — the job fails unless the task completes and passes your `authoritative-verifier`:
 
 ```yaml
-- uses: mikeholownych/nexus-code/action@v1.4.0
+- uses: mikeholownych/nexus-code/action@v1.4.1
   with:
     prompt: Fix the failing tests without changing the tests.
     authoritative-verifier: npm test
