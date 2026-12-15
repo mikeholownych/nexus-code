@@ -28,6 +28,7 @@ import {
   TEMPORARY_CONDITIONS,
   type ProbeResult,
   type ProviderClassification,
+  rejectedContextWindow,
 } from "./core/provider_recovery.js";
 import { redactSecrets } from "./ui.js";
 import { readApiKey } from "./keychain.js";
@@ -577,6 +578,8 @@ export class InferenceError extends Error {
   readonly hints: ProviderHints;
   /** output_truncated only: the tool calls the reply was writing when it was cut off (never run). */
   readonly truncatedCalls: TruncatedCall[];
+  /** A capacity rejection only: the context window the server named, read from the complete response before it was bounded for display. Never serialized. */
+  readonly contextWindow?: number;
 
   constructor(
     kind: InferenceFailureKind,
@@ -592,6 +595,7 @@ export class InferenceError extends Error {
       execution?: ExecutionStatus;
       hints?: ProviderHints;
       truncatedCalls?: TruncatedCall[];
+      contextWindow?: number;
     } = {},
   ) {
     super(message);
@@ -606,6 +610,7 @@ export class InferenceError extends Error {
     this.execution = opts.execution ?? DEFAULT_CLASSIFICATION[kind].execution;
     this.hints = opts.hints ?? {};
     this.truncatedCalls = opts.truncatedCalls ?? [];
+    this.contextWindow = opts.contextWindow;
     this.failoverEligible = opts.failoverEligible ?? (this.execution === "NOT_EXECUTED" && TEMPORARY_CONDITIONS.has(this.condition));
   }
 
@@ -2575,11 +2580,13 @@ export class LocalLlmClient {
     const providerSide = status >= 500 || status === 429 || status === 408;
     const hints = providerHints(headers, body);
     const shown = boundedProviderText(body);
+    const classification = classifyHttpFailure(status, hints, body);
     return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}`, {
       httpStatus: status,
       requestId,
       hints,
-      ...classifyHttpFailure(status, hints, body),
+      ...classification,
+      ...(classification.condition === "CAPACITY_REJECTED" ? { contextWindow: rejectedContextWindow(body) } : {}),
     });
   }
 

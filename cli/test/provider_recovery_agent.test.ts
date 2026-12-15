@@ -10,6 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { AutonomousAgent, CompactionCommitError } from "../src/agent.js";
+import type { CompactionOutcome } from "../src/core/agent_support.js";
+import type { ChatMessage } from "../src/client.js";
 import { DurableStateManager } from "../src/core/state.js";
 import { projectTurn, providerRecoveryStatus } from "../src/protocol.js";
 import { DEFAULT_RECOVERY_POLICY, type RecoveryClock, type RecoveryPolicy } from "../src/core/provider_recovery.js";
@@ -335,12 +337,15 @@ describe("operator surfaces", () => {
 
 /** A long conversation: `pairs` user/assistant exchanges of about 750 tokens each way. */
 function seedHistory(agent: AutonomousAgent, pairs: number): void {
-  const messages = (agent as any).messages as Array<{ role: string; content: string }>;
+  const added: ChatMessage[] = [];
   for (let i = 0; i < pairs; i++) {
-    messages.push({ role: "user", content: `earlier request ${i}: ` + "inspect the module and report. ".repeat(95) });
-    messages.push({ role: "assistant", content: `earlier answer ${i}: ` + "the module is organised in layers. ".repeat(85) });
+    added.push({ role: "user", content: `earlier request ${i}: ` + "inspect the module and report. ".repeat(95) });
+    added.push({ role: "assistant", content: `earlier answer ${i}: ` + "the module is organised in layers. ".repeat(85) });
   }
+  agent.setMessages([...agent.getMessages(), ...added]);
 }
+/** The private members these tests reach. */
+interface AgentInternals { contextLimit(): number; commitCompaction: () => Promise<never> }
 const windowRejection = (window: number) => ({
   kind: "http" as const,
   status: 400,
@@ -359,7 +364,7 @@ describe("capacity rejection by a smaller worker", () => {
       assert.equal(gw.requests.length, 2, "one rejected request and one retry");
       assert.ok(bodyChars(gw.requests[1]) < bodyChars(gw.requests[0]) * 0.6, "the retry carries the compacted conversation");
       assert.equal(agent.rejectedContextWindow(), undefined, "the cap ends with the turn");
-      assert.ok((agent as any).contextLimit() > 32768, "the next turn starts from the configured limit");
+      assert.ok((agent as unknown as AgentInternals).contextLimit() > 32768, "the next turn starts from the configured limit");
     });
   });
 
@@ -380,11 +385,24 @@ describe("capacity rejection by a smaller worker", () => {
     const gw = await startGateway(() => windowRejection(32768));
     await withAgent([gw], fakeClock(), async (agent) => {
       seedHistory(agent, 20);
-      (agent as any).commitCompaction = async () => { throw new CompactionCommitError({ ok: false, message: "the originals could not be archived" } as any, false); };
+      const failedCommit: CompactionOutcome = { id: "c1", trigger: "auto", durable: false, archived: 0, beforeTokens: 0, afterTokens: 0, records: { archive: "failed: disk full" }, message: "the originals could not be archived" };
+      (agent as unknown as AgentInternals).commitCompaction = async () => { throw new CompactionCommitError(failedCommit, false); };
       const r = await agent.runTurn("continue");
       assert.equal(r.execution, "FAILED");
       assert.equal(r.reason, "PERSISTENCE_FAILED");
       assert.equal(gw.requests.length, 1, "nothing is sent after a compaction that is not durable");
+    });
+  });
+
+  test("a window named after a long error message is still read, because the body is read before it is bounded", async () => {
+    const long = "the request exceeds the available context size. ".repeat(80);
+    const gw = await startGateway(() => ({ kind: "http", status: 400, body: JSON.stringify({ error: { code: 400, message: long, type: "exceed_context_size_error", n_ctx: 1024 } }) }));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 20);
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(gw.requests.length, 1, "the unfittable window is known, so no futile retry");
+      assert.match(r.inferenceFailure?.message || "", /Its window is 1024 tokens/);
     });
   });
 
