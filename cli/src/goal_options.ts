@@ -66,7 +66,7 @@ function snippet(text: string): string {
   let out = "";
   for (const char of chars.slice(0, 40)) {
     const code = char.codePointAt(0) ?? 0;
-    out += code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029
+    out += code < 0x20 || (code >= 0x7f && code <= 0x9f) || (code >= 0x200b && code <= 0x200f) || (code >= 0x2028 && code <= 0x202e) || (code >= 0x2060 && code <= 0x206f) || code === 0xfeff
       ? `\\u${code.toString(16).padStart(4, "0")}`
       : char;
   }
@@ -82,7 +82,8 @@ function skipWs(text: string, from: number): number {
 }
 
 function unmatched(text: string, from: number): GoalError {
-  return fail("unmatched_quote", `Unmatched quote in /goal option value near ${snippet(text.slice(from, from + 40))}.`);
+  void text; void from; // never echo the value: a --verify command can carry an inline secret
+  return fail("unmatched_quote", "Unmatched quote in a /goal option value.");
 }
 
 /** Reads quoted and unquoted segments up to unquoted whitespace. Decodes once; performs no expansion. */
@@ -91,6 +92,7 @@ function readWord(text: string, from: number): Word | GoalError {
   let value = "";
   while (i < text.length && !isWs(text[i])) {
     const char = text[i];
+    if (char === "\\") return fail("unquoted_backslash", "A backslash in a /goal option value must be inside quotes.");
     if (char !== "'" && char !== '"') { value += char; i++; continue; }
     if (char === "'") {
       const close = text.indexOf("'", i + 1);
@@ -147,9 +149,13 @@ function setNumber<K extends "maxTurns" | "maxTokens" | "timeoutMs" | "checkTime
   return undefined;
 }
 
-function addVerify(draft: Draft, value: string): GoalError | undefined {
-  if (value.includes("\0")) return fail("nul", "A NUL character is not allowed in a --verify command.");
-  if (value.trim() === "") return fail("empty_command", "--verify requires a non-empty command.");
+const VERIFY_CONTROL = new RegExp(`[\\u0000-\\u0008\\u000a-\\u001f\\u007f-\\u009f${String.fromCharCode(0x2028, 0x2029)}]`);
+
+function addVerify(draft: Draft, raw: string): GoalError | undefined {
+  if (raw.includes("\0")) return fail("nul", "A NUL character is not allowed in a --verify command.");
+  const value = raw.trim();
+  if (value === "") return fail("empty_command", "--verify requires a non-empty command.");
+  if (VERIFY_CONTROL.test(value)) return fail("control_character", "A --verify command must be one line without control characters.");
   if (Buffer.byteLength(value, "utf8") > GOAL_MAX_VERIFY_BYTES) return fail("command_too_long", `A --verify command may be at most ${GOAL_MAX_VERIFY_BYTES} bytes.`);
   const list = draft.verify ?? (draft.verify = []);
   if (list.length >= GOAL_MAX_VERIFY_CHECKS) return fail("too_many_checks", `At most ${GOAL_MAX_VERIFY_CHECKS} --verify checks are allowed.`);
@@ -159,7 +165,8 @@ function addVerify(draft: Draft, value: string): GoalError | undefined {
 
 function setTimeLimit(draft: Draft, value: string): GoalError | undefined {
   const minutes = /^[0-9]+(?:\.[0-9]+)?$/.test(value) ? Number(value) : Number.NaN;
-  if (!Number.isFinite(minutes) || minutes <= 0 || !Number.isSafeInteger(Math.round(minutes * 60_000))) {
+  const ms = minutes * 60_000;
+  if (!Number.isFinite(minutes) || ms < 1000 || ms > GOAL_MAX_TIMEOUT_MS) {
     return fail("invalid_time_limit", `--time-limit expects a positive number of minutes, got ${snippet(value)}.`);
   }
   draft.timeLimitMinutes = minutes;
@@ -187,6 +194,9 @@ function scanFlag(text: string, pos: number, scan: Scan, seen: Set<string>, limi
   const handler = Object.hasOwn(HANDLERS, name) ? HANDLERS[name] : undefined;
   if (!handler) return fail("unknown_option", `Unknown /goal option ${snippet(`--${name}`)}.`);
   if (SINGLETONS.has(name) && seen.has(name)) return fail("duplicate_option", `--${name} may be given only once.`);
+  if ((name === "timeout" && seen.has("time-limit")) || (name === "time-limit" && seen.has("timeout"))) {
+    return fail("conflicting_options", "--timeout and --time-limit set the same limit; give only one.");
+  }
   seen.add(name);
   const valueStart = hasEq ? eq + 1 : skipWs(text, tokenEnd);
   if (!hasEq && (valueStart >= text.length || (text.startsWith("--", valueStart) && isFlagLike(text, valueStart)))) {
@@ -271,12 +281,14 @@ function parseUnfrozen(args: string, limits: GoalLimits): GoalCommandLine {
   if (typeof args !== "string") return fail("invalid_input", "/goal arguments must be a string.");
   if (args.length > GOAL_MAX_ARGS_CHARS) return fail("args_too_long", `/goal arguments exceed ${GOAL_MAX_ARGS_CHARS} characters.`);
   if (args.includes("\0")) return fail("nul", "A NUL character is not allowed in /goal arguments.");
+  if (!Number.isSafeInteger(limits.maxTotalTokens) || limits.maxTotalTokens < 1) return fail("invalid_limits", "maxTotalTokens must be a positive safe integer.");
   if (!args.trim()) return fail("empty", GOAL_USAGE);
   const scan = scanOptions(args, limits);
   if ("kind" in scan) return scan;
   const rest = args.slice(scan.pos);
   const first = scan.explicitEnd ? undefined : /^\S+/u.exec(rest)?.[0].toLowerCase();
   const subcommandAllowed = first !== undefined && SUBCOMMANDS.has(first) && (scan.flags === 0 || scan.legacyOnly);
+  if (subcommandAllowed && scan.flags > 0) return fail("options_not_applicable", `Options cannot be combined with /goal ${first}; a start option does not change an existing goal.`);
   if (subcommandAllowed) return parseSubcommand(rest, first);
   if (scan.flags > 0 || scan.explicitEnd) return parseObjective(rest, scan.draft);
   return parseObjective(args, scan.draft);

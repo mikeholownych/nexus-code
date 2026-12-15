@@ -226,7 +226,7 @@ test("no shell expansion", () => {
     ["--verify \"it's\" -- go", "it's"],
     ["--verify 'say \"hi\"' -- go", 'say "hi"'],
     ['--verify "a"b\'c\' -- go', "abc"],
-    ["--verify C:\\dir\\file -- go", "C:\\dir\\file"],
+    ["--verify 'C:\\dir\\file' -- go", "C:\\dir\\file"],
     ["--verify %PATH% -- go", "%PATH%"],
   ];
   for (const [input, expected] of rows) assert.equal(start(input).options.verify?.[0], expected, input);
@@ -298,8 +298,8 @@ test("compatibility with the current executeGoalCommand parsing", () => {
   // 4. today a prose objective that begins with a command word is still dispatched as that subcommand
   assert.deepEqual(parse("status of the build is bad"), { kind: "error", code: "usage", message: "Usage: /goal status [id]" });
   // 5. legacy leading flags stay accepted; today they are stripped and then the first word is dispatched
-  assert.deepEqual(parse("--max-turns 3 status"), { kind: "subcommand", name: "status", operands: [] });
-  assert.deepEqual(parse("--time-limit 5 --max-turns 2 list"), { kind: "subcommand", name: "list", operands: [] });
+  assert.equal(code("--max-turns 3 status"), "options_not_applicable");
+  assert.equal(code("--time-limit 5 --max-turns 2 list"), "options_not_applicable");
   const legacy = start("--max-turns 3 --time-limit 7.5 refactor everything");
   assert.equal(legacy.objective, "refactor everything");
   assert.equal(legacy.options.maxTurns, 3);
@@ -375,4 +375,53 @@ test("pathological inputs finish quickly", () => {
   const started = performance.now();
   for (const input of cases) parse(input);
   assert.ok(performance.now() - started < 2000, `took ${performance.now() - started}ms`);
+});
+
+test("review: flags before a subcommand are an error, never silently dropped", () => {
+  for (const line of ["--max-turns 2 resume", "--time-limit 5 cancel", "--time-limit 5 --max-turns 2 list"]) {
+    assert.equal(code(line), "options_not_applicable", line);
+  }
+  // A new-style flag makes the rest an objective (spec: never reinterpret later text), so this starts a goal.
+  for (const line of ["--max-tokens 5 status", "--timeout 1m list", "--verify x pause"]) assert.equal(parse(line).kind, "start", line);
+});
+
+test("review: --verify rejects newlines and control characters, stores the trimmed command", () => {
+  for (const bad of ["make\nrm -rf x", "make\rx", "a\u001bb", "a\u0085b", "a\u2028b", "a\u007fb"]) {
+    assert.equal(code(`--verify "${bad}" -- go`), "control_character", JSON.stringify(bad));
+  }
+  assert.deepEqual(start('--verify "  npm test  " -- go').options.verify, ["npm test"]);
+  assert.deepEqual(start('--verify "a\tb" -- go').options.verify, ["a\tb"]);
+});
+
+test("review: --timeout and --time-limit are one option; limits are range checked", () => {
+  assert.equal(code("--time-limit 5 --timeout 1h go"), "conflicting_options");
+  assert.equal(code("--timeout 1h --time-limit 5 go"), "conflicting_options");
+  assert.equal(code("--time-limit 0.000001 go"), "invalid_time_limit");
+  assert.equal(code("--time-limit 0.01 go"), "invalid_time_limit");
+  assert.equal(code("--time-limit 4321 go"), "invalid_time_limit");
+  assert.equal(code("--time-limit 999999999 go"), "invalid_time_limit");
+  assert.equal(start("--time-limit 4320 go").options.timeLimitMinutes, 4320);
+  assert.equal(start("--time-limit 0.02 go").options.timeLimitMinutes, 0.02);
+});
+
+test("review: an unquoted backslash in an option value is rejected, not half-decoded", () => {
+  assert.equal(code("--verify foo\\ bar -- go"), "unquoted_backslash");
+  assert.deepEqual(start('--verify "foo\\\\bar" -- go').options.verify, ["foo\\bar"]);
+});
+
+test("review: error text escapes bidi and zero-width characters and does not echo verify commands", () => {
+  for (const ch of ["\u202e", "\u200b", "\u2066", "\ufeff"]) {
+    const r = parse(`--bogus${ch}x go`) as { message: string };
+    assert.doesNotMatch(r.message, new RegExp(ch), JSON.stringify(ch));
+  }
+  const r = parse('--verify "TOKEN=hunter2 make') as { code: string; message: string };
+  assert.equal(r.code, "unmatched_quote");
+  assert.doesNotMatch(r.message, /hunter2/);
+});
+
+test("review: an invalid caller token limit is an error, not a misleading range message", () => {
+  for (const bad of [0, -1, Number.NaN, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+    const r = parseGoalCommandLine("--max-tokens 5 go", { maxTotalTokens: bad });
+    assert.equal((r as { code?: string }).code, "invalid_limits", String(bad));
+  }
 });
