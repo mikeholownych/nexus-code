@@ -953,8 +953,20 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                 await this.admitWithFindings(activeClient, currentStep, requestId, signal);
                 windowFit = this.messages !== before ? "fitted" : undefined;
               } catch (error) {
-                if (!(error instanceof ContextBudgetError)) throw error;
-                windowFit = "unfittable";
+                if (error instanceof CompactionCommitError) {
+                  // The same refusal as ordinary admission: nothing more is sent after a compaction that is not durable.
+                  persistenceFailure = error.outcome.message;
+                } else if (error instanceof ContextBudgetError) {
+                  windowFit = "unfittable";
+                } else {
+                  throw error;
+                }
+              }
+              if (persistenceFailure) {
+                inferenceFailure = null;
+                stepsUsed = currentStep;
+                endStep();
+                break;
               }
             }
             if (windowFit === "fitted") {

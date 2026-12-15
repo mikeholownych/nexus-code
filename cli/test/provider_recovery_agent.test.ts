@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
-import { AutonomousAgent } from "../src/agent.js";
+import { AutonomousAgent, CompactionCommitError } from "../src/agent.js";
 import { DurableStateManager } from "../src/core/state.js";
 import { projectTurn, providerRecoveryStatus } from "../src/protocol.js";
 import { DEFAULT_RECOVERY_POLICY, type RecoveryClock, type RecoveryPolicy } from "../src/core/provider_recovery.js";
@@ -373,6 +373,18 @@ describe("capacity rejection by a smaller worker", () => {
       assert.equal(gw.requests.length, 1, "no second request is sent to a worker it cannot fit");
       assert.match(r.inferenceFailure?.message || "", /CAPACITY_REJECTED/);
       assert.match(r.inferenceFailure?.message || "", /Its window is 1024 tokens/);
+    });
+  });
+
+  test("a compaction that cannot be made durable while fitting the window ends the turn as a persistence failure", async () => {
+    const gw = await startGateway(() => windowRejection(32768));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 20);
+      (agent as any).commitCompaction = async () => { throw new CompactionCommitError({ ok: false, message: "the originals could not be archived" } as any, false); };
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "PERSISTENCE_FAILED");
+      assert.equal(gw.requests.length, 1, "nothing is sent after a compaction that is not durable");
     });
   });
 

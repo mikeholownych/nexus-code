@@ -118,23 +118,25 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     // Unknown is not zero: an older sidecar or missing history reports no totals, and that must not read as "clean".
     let no_files = data.files.is_empty() && data.totals.is_none_or(|t| t.total == 0);
     let confirmed_empty = data.files.is_empty() && data.totals.is_some_and(|t| t.total == 0);
-    let plan_height = Constraint::Length((data.plan.len() as u16 + 1).clamp(2, 6));
-    let status_height = Constraint::Length(if data.waiver.is_some() { 9 } else { 6 });
+    let plan_rows = (data.plan.len() as u16 + 1).clamp(2, 6);
+    let status_rows = if data.waiver.is_some() { 9 } else { 6 };
+    // The compact empty layout only when it leaves every section its rows; a short drawer keeps the original layout so
+    // the receipt and any prior waiver are not squeezed.
+    let compact = no_files && inner.height >= plan_rows + 2 + status_rows;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(if no_files {
-            [
-                plan_height,
+        .constraints(if compact {
+            vec![
+                Constraint::Length(plan_rows),
                 Constraint::Length(2),
-                status_height,
+                Constraint::Length(status_rows),
                 Constraint::Min(0),
             ]
         } else {
-            [
-                plan_height,
+            vec![
+                Constraint::Length(plan_rows),
                 Constraint::Min(2),
-                status_height,
-                Constraint::Length(0),
+                Constraint::Length(status_rows),
             ]
         })
         .split(inner);
@@ -431,6 +433,65 @@ mod tests {
             assert!(output.contains("receipt-42"));
             assert!(output.contains("+3"));
             assert!(output.contains("−1"));
+        }
+    }
+
+    #[test]
+    fn a_short_drawer_keeps_the_prior_waiver_visible_with_and_without_files() {
+        let waiver = crate::protocol::Waiver {
+            branch: "feature".into(),
+            head: "0123456789abcdef0123456789abcdef01234567".into(),
+            reason: "reviewed by hand".into(),
+            recorded_at: "2026-12-14T00:00:00Z".into(),
+        };
+        let plan = [
+            PlanItem {
+                text: "one",
+                status: "completed",
+            },
+            PlanItem {
+                text: "two",
+                status: "completed",
+            },
+            PlanItem {
+                text: "three",
+                status: "in_progress",
+            },
+            PlanItem {
+                text: "four",
+                status: "pending",
+            },
+        ];
+        for with_files in [false, true] {
+            let mut data = sample();
+            data.plan = &plan;
+            data.waiver = Some(&waiver);
+            if !with_files {
+                data.files = &[];
+            }
+            // Nine rows inside the border: too short for the compact layout.
+            let mut terminal = Terminal::new(TestBackend::new(60, 11)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        Rect::new(0, 0, 60, 11),
+                        &data,
+                        &InspectorState::default(),
+                    )
+                })
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                text.contains("Prior merge waiver"),
+                "files={with_files}: {text}"
+            );
         }
     }
 
