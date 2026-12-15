@@ -941,10 +941,11 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.capabilitiesStale = "the provider rejected a request for capacity";
           if (!capacityRetryAttempted) {
             capacityRetryAttempted = true;
-            // The rejecting worker named its window (or the gateway reported the worker's limit): run the ordinary
+            // The rejecting worker named its window: run the ordinary
             // admission compaction against that window. A request that cannot be brought under it ends the turn here,
             // since sending it again would only be rejected again.
-            const window = (err instanceof InferenceError ? err.contextWindow : undefined) ?? rejectedContextWindow(err.message) ?? activeClient.getLastAdmission?.()?.contextLimit;
+            // Only a window this rejection named: the last admission report describes an earlier, successful request.
+            const window = (err instanceof InferenceError ? err.contextWindow : undefined) ?? rejectedContextWindow(err.message);
             let windowFit: "fitted" | "unfittable" | undefined;
             if (window !== undefined && window < this.contextLimit()) {
               this.noteRejectedWindow(window);
@@ -994,6 +995,14 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                 });
               } catch (error) {
                 if (error instanceof HookLifecycleDeniedError) throw error;
+                if (error instanceof CompactionCommitError) {
+                  // Not durable: nothing more is sent, as for the admission compaction.
+                  persistenceFailure = error.outcome.message;
+                  inferenceFailure = null;
+                  stepsUsed = currentStep;
+                  endStep();
+                  break;
+                }
                 this.messages = accepted.messages;
               }
               this.ui.stopSpinner(false, "Provider rejected request for capacity; compacted context and retrying once at reduced budget...");

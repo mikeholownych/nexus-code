@@ -406,6 +406,30 @@ describe("capacity rejection by a smaller worker", () => {
     });
   });
 
+  test("an earlier request's admission limit is not taken for the window of a rejection that names none", async () => {
+    const gw = await startGateway((n) => (n === 1 ? { kind: "http", status: 413, body: "request entity too large" } : { kind: "text", content: "completed" }));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 20);
+      (agent as unknown as { client: { getLastAdmission: () => { contextLimit: number } } }).client.getLastAdmission = () => ({ contextLimit: 1024 });
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "COMPLETED");
+      assert.equal(gw.requests.length, 2, "the generic compact-and-retry still runs");
+    });
+  });
+
+  test("a non-durable compaction in the generic recovery ends the turn as a persistence failure too", async () => {
+    const gw = await startGateway(() => ({ kind: "http", status: 413, body: "request entity too large" }));
+    await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 6);
+      const failedCommit: CompactionOutcome = { id: "c2", trigger: "auto", durable: false, archived: 0, beforeTokens: 0, afterTokens: 0, records: { archive: "failed: disk full" }, message: "the originals could not be archived" };
+      (agent as unknown as AgentInternals).commitCompaction = async () => { throw new CompactionCommitError(failedCommit, true); };
+      const r = await agent.runTurn("continue");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "PERSISTENCE_FAILED");
+      assert.equal(gw.requests.length, 1, "no retry is sent after a compaction that is not durable");
+    });
+  });
+
   test("a rejection that names no window keeps the single compact-and-retry", async () => {
     const gw = await startGateway((n) => (n === 1
       ? { kind: "http", status: 413, body: "request entity too large" }
