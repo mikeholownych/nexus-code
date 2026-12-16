@@ -145,3 +145,5 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 - For an integration regression, isolate the offending change and dependent slices, use a reviewed revert on the integration branch and re-run the shared checks. Never discard user edits or rewrite shared history.
 - For a broken installation retain the last verified version and disable the failed runtime. Close sessions safely, validate state-format compatibility and explicitly select the last compatible pair. A remote repair must not remove concurrent users' active runtimes. Preserve drafts and immutable evidence.
 - After publication, suspend affected distribution with owner authority, document impact and recovery, then use a new immutable version for corrections. Never retag.
+
+**[IN_PROGRESS - codex] [owner: codex] DR64 · D122–123** from `b8f23fc22`. Scope `core/src/runner.rs`, `cli/test/process_bounds_and_services.test.ts`, `docs/v1.4.2/PLAN.md` and DR64 evidence. Integrate after #1398 and #1405. Reap background children while the worker lives and distinguish cancellation and abnormal startup exits.
