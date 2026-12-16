@@ -10,7 +10,7 @@ Operational record for the release drive. It complements [PLAN.md](PLAN.md), [DE
 |---|---|
 | Objective | Land the complete v1.4.2 scope on `release/v1.4.2`: Workstreams A–G in [SPEC.md](SPEC.md). No merge to `main`, tag or publication. |
 | Previous release head | `88172f5f3` after #1394. Release CI passed for #1393 and #1394. |
-| Verified release head | `b8f23fc22` after #1396 on 16 December 2026. [Release CI](https://github.com/mikeholownych/nexus-code/actions/runs/49693446194) passed. The 19 native PRs below are outside that run. |
+| Verified release head | `d64af95f8` after #1397 on 16 December 2026. [Release CI for #1396](https://github.com/mikeholownych/nexus-code/actions/runs/49693446194) and [release CI for #1397](https://github.com/mikeholownych/nexus-code/actions/runs/49720538339) passed. Neither run includes the 19 native PRs below. |
 | Planning baseline | Merged: #1385 (baseline) and #1386 (memory and per-agent isolation design, merged by the maintainer account with 4 recorded reviews; not reviewed by this agent) |
 | Unbounded-execution candidate | Merged as #1387 (`ba2c61b35`) after two independent reviews. Residual risks are disclosed in the PR: triggered jobs have no default tool, round or time bound; `--no-continuation` drops operator time and step limits; a late opt-in task limit counts from zero; a restart loop with one over-long tool call evades a task limit; the v26 migration drops operator values equal to old defaults; subagents stop at the first stall. |
 | Worktree ownership | The owner reported Codex stopped and authorized takeover; `V142_DESKTOP_SPEC`, `V142_UNBOUNDED`, `DEFECTS_13_PLAN` and the three `FILE_docs_*` claims were renamed `.taken-over-*-owner-authorized`. Codex later created `V142_MEMORY_DESIGN` and merged #1386, so it is still active: check `owner.json` before touching any claim. |
@@ -25,7 +25,7 @@ Operational record for the release drive. It complements [PLAN.md](PLAN.md), [DE
 | C | Rules system | RULES1–4 | IMPLEMENTING | #1388, #1390, #1391 | Merged pure modules: discovery, `@import` expansion, YAML scope and activation. Next: wire into `git.ts` and `config.ts` (trust, availability, host scope), RULES3 budgets and compaction, RULES4 inspection, TOML `[rules]` |
 | D | 13 operator priorities | C1–3, M1–3, DX1–4, Q1–3 | IMPLEMENTING | #1398, #1399, #1416 | Native C1, DM1 and C2 PRs are open. M1 and Q2 identities remain to be agreed |
 | E | Desktop client | WP00–WP15 | NOT STARTED | — | WP00 decisions, then WP01 package skeleton |
-| F | Defect remediation | 513 contracts (199 High, 284 Medium, 30 Low), 259 slices, 131 batches | IMPLEMENTING | #1396, #1397, #1400–1415 | DR02 merged, DR01 open. Review the 16 native slices below. Reconcile DR237, DR221, DR56, DR62 and DR05 |
+| F | Defect remediation | 513 contracts (199 High, 284 Medium, 30 Low), 259 slices, 131 batches | IMPLEMENTING | #1396, #1397, #1400–1415 | DR01 and DR02 merged. Review the 16 native slices below. Reconcile DR237, DR221, DR56, DR62 and DR05 |
 | G | Integration and qualification | Compatibility, docs, installed matrix, review | NOT STARTED | — | Tracks READINESS.csv |
 
 Defect dispositions by severity are the status column of [DEFECTS.csv](DEFECTS.csv). At this baseline all 513 rows are `OPEN` and none is qualified.
@@ -66,7 +66,9 @@ Append one row per slice when it is claimed. Update the row in place as it advan
 
 ### Native integration notes · 16 December 2026
 
-The 19 PR rows above record open heads. The GREEN column summarizes individual source observations, including manual checks. The 16 DR rows link to 37 per-ID records on their respective branches. Some controls used earlier revisions within a PR or a combined build, as recorded in the evidence. All 513 rows in DEFECTS.csv remain OPEN. Independent review, release-branch integration and installed acceptance are separate gates.
+The 19 PR rows above are a snapshot of open heads at 03:45 UTC on 16 December. Recheck subsequent pushes and the current merge candidate before integration. The GREEN column summarizes individual source observations, including manual checks. The 16 DR rows link to 37 per-ID records on their respective branches. Some controls used earlier revisions within a PR or a combined build, as recorded in the evidence. All 513 rows in DEFECTS.csv remain OPEN. Independent review, release-branch integration and installed acceptance are separate gates.
+
+At 09:34 UTC all three required jobs had passed for the recorded heads of #1399–1414 and #1416 against the earlier release base. Independent review remains open. The [DR81 run](https://github.com/mikeholownych/nexus-code/actions/runs/49707965620) failed on Linux and macOS. The fixture sent the fresh result without the idle session state. Follow-up `eb6e72a7f` in #1415 sends both events and verifies both before reading the frame. All six manual reconnect checks passed again. Verify the new CI run before integration.
 
 - Integrate #1398, #1405, #1411 and #1416 in that order. D119 relies on #1398. The later `f022c9c01` controls cover both UTF-8 cuts and actual omitted-byte counts beyond the cap. C2 retains the unreaped foreground pipe leader through escalation. Registry cancellation, PTY ownership and SSH recovery remain open.
 - Review #1406 before #1408. For live input, review #1400, #1401 and #1409 before #1410. Include #1402 before #1410. Then integrate #1412 through #1415 in order. #1412 contains #1402 and #1413 contains #1412. Check the reduced diffs after each predecessor lands.
