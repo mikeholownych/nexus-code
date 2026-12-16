@@ -129,7 +129,9 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 - **Q3 · P2 · stages 3–4, after Q2 candidate binding.** Connect `TUI/diff_view.rs`, `TUI/live.rs`, `TUI/live_state.rs` and `TUI/protocol.rs` to `sidecar.ts`, `core/session_diff.ts`, `checkpoint.ts` and `worktrunk/verification.ts`. Review, comment on and reject individual hunks before signing. Demonstrate precise reversal, conflict refusal, safe undo and fresh verification after edits.
 
-**[IN_PROGRESS - codex] [owner: codex] DR239 D468, D469** Scope `cli/src/audit_export.ts`, `cli/src/core/audit_bundle.ts`, `cli/test/audit_export.test.ts`, `docs/AUDIT.md`, `docs/v1.4.2/PLAN.md`. Preserve the existing manifest schema. Refuse a bounded copy that conceals an observed source failure. Record indeterminate selection separately from known out-of-window flights.
+**[DONE - codex] [owner: codex] DR239 D468, D469** Scope `cli/src/audit_export.ts`, `cli/src/core/audit_bundle.ts`, `cli/test/audit_export.test.ts`, `docs/AUDIT.md`, `docs/v1.4.2/PLAN.md`. Preserve the existing manifest schema. Refuse a bounded copy that conceals an observed source failure. Record indeterminate selection separately from known out-of-window flights. Implementation d75e12baa.
+
+The two new regressions failed in an isolated temporary directory before implementation. Each Node version passed 64/64 audit tests. CLI build exit 0. The internal hasFlightRecordingGap helper is shared between export and verification. No new schema fields. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 ### Integration order
 
