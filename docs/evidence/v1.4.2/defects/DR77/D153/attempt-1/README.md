@@ -1,0 +1,5 @@
+# Returned messages
+
+Base #1412 `1c3a6c4f864eb01df5cd574301f1d37d7213167e`, source `e3f5aef09fcb71ce50027de5299939610c3da556`. Linux 140 × 35 PTY with a disposable workspace and home. Built with `cargo build --locked --manifest-path core/Cargo.toml --bin nexus-tui` and `npm --prefix cli run build` (exit 0). Scripted sidecar using the built formatSafeSidecarEvent, SHA-256 `d6a670df3913e85c8041e18776a8b4f434be70a4d347d66f1c552fd88efb26c2`, driver `1a7595986303606e5cca1b79a9104249b1c35d4760dedebd03c7b8ea261566fc`. No provider. The first probe waited for the idle hint and timed out because a restored buffer shows paste controls. Final probes waited for a notice after delivery or the matching refusal. All final viewers exited 0 on Node 22.22.2 and 24.21.0. CI, installed acceptance and independent review pending.
+
+Repeat the duplicate acknowledgement scenario below the limit with 63,000 x characters followed by END. Base sent 126,007 characters. Both patched runs sent 63,003 ending in xxxEND. Rust controls include late transitions after application, duplicate resend before application, unknown IDs and distinct returns.
