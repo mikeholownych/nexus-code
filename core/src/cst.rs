@@ -12,7 +12,10 @@ use crate::file_ops::MAX_READ_BYTES;
 /// memory here. The cap also covers growth after the size check.
 fn read_source_file(file_path: &Path) -> Result<String, String> {
     let file = File::open(file_path).map_err(|e| format!("Failed to open file: {e}"))?;
-    let size = file.metadata().map_err(|e| format!("Failed to get metadata: {e}"))?.len();
+    let size = file
+        .metadata()
+        .map_err(|e| format!("Failed to get metadata: {e}"))?
+        .len();
     if size > MAX_READ_BYTES as u64 {
         return Err(format!(
             "File is too large to parse: {size} bytes exceeds the 8 MB limit ({MAX_READ_BYTES} bytes)"
@@ -60,14 +63,23 @@ pub struct CstParseResult {
  * Concrete Syntax Tree (CST) Symbol Parser (Candidate #04)
  * Parses multiline signatures, doc comments, visibility, and scopes across languages.
  */
-pub fn parse_cst_symbols(file_path: &Path, rel_path: &str, query_filter: Option<&str>) -> Result<Vec<CstSymbol>, String> {
+pub fn parse_cst_symbols(
+    file_path: &Path,
+    rel_path: &str,
+    query_filter: Option<&str>,
+) -> Result<Vec<CstSymbol>, String> {
     let content = read_source_file(file_path)?;
     let ext = file_path.extension().and_then(|s| s.to_str()).unwrap_or("");
     Ok(parse_cst_content(&content, rel_path, query_filter, ext))
 }
 
 /// Parses already-bounded source text, so a caller that has the content (an outline) does not read the file again.
-fn parse_cst_content(content: &str, rel_path: &str, query_filter: Option<&str>, ext: &str) -> Vec<CstSymbol> {
+fn parse_cst_content(
+    content: &str,
+    rel_path: &str,
+    query_filter: Option<&str>,
+    ext: &str,
+) -> Vec<CstSymbol> {
     // Keep only the small signature lookahead window. A line-per-String vector can be many times larger than
     // the bounded source when the file contains mostly newline bytes.
     let mut source_lines = content.lines().enumerate();
@@ -88,7 +100,13 @@ fn parse_cst_content(content: &str, rel_path: &str, query_filter: Option<&str>, 
         let trimmed = line.trim();
 
         // Accumulate preceding doc comments
-        if (trimmed.starts_with("///") || trimmed.starts_with("//!") || trimmed.starts_with("/**") || (trimmed.starts_with('*') && !trimmed.starts_with("*/")) || (ext == "py" && trimmed.starts_with('#'))) && !trimmed.starts_with("/*") {
+        if (trimmed.starts_with("///")
+            || trimmed.starts_with("//!")
+            || trimmed.starts_with("/**")
+            || (trimmed.starts_with('*') && !trimmed.starts_with("*/"))
+            || (ext == "py" && trimmed.starts_with('#')))
+            && !trimmed.starts_with("/*")
+        {
             if let Some(caps) = doc_regex.captures(trimmed) {
                 let comment = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
                 if !comment.is_empty() {
@@ -104,8 +122,16 @@ fn parse_cst_content(content: &str, rel_path: &str, query_filter: Option<&str>, 
         if let Some(caps) = decl_regex.captures(trimmed) {
             let vis_raw = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
             let export_raw = caps.get(3).map(|m| m.as_str().trim()).unwrap_or("");
-            let kind = caps.get(5).map(|m| m.as_str().trim()).unwrap_or("unknown").to_string();
-            let name = caps.get(6).map(|m| m.as_str().trim()).unwrap_or("").to_string();
+            let kind = caps
+                .get(5)
+                .map(|m| m.as_str().trim())
+                .unwrap_or("unknown")
+                .to_string();
+            let name = caps
+                .get(6)
+                .map(|m| m.as_str().trim())
+                .unwrap_or("")
+                .to_string();
 
             let visibility = if !vis_raw.is_empty() {
                 vis_raw.to_string()
@@ -120,9 +146,14 @@ fn parse_cst_content(content: &str, rel_path: &str, query_filter: Option<&str>, 
             let mut end_line = start_line;
 
             // Multiline signature accumulation until '{', ';', or ':' (python)
-            if !(trimmed.contains('{') || trimmed.contains(';') || ext == "py" && trimmed.ends_with(':')) {
+            if !(trimmed.contains('{')
+                || trimmed.contains(';')
+                || ext == "py" && trimmed.ends_with(':'))
+            {
                 while lookahead.len() < 9 {
-                    let Some(next_line) = source_lines.next() else { break };
+                    let Some(next_line) = source_lines.next() else {
+                        break;
+                    };
                     lookahead.push_back(next_line);
                 }
                 let mut consumed = 0;
@@ -130,7 +161,10 @@ fn parse_cst_content(content: &str, rel_path: &str, query_filter: Option<&str>, 
                 for (j, next_line) in lookahead.iter().take(9) {
                     let next_trimmed = next_line.trim();
                     sig_lines.push(next_trimmed.to_string());
-                    if next_trimmed.contains('{') || next_trimmed.contains(';') || (ext == "py" && next_trimmed.ends_with(':')) {
+                    if next_trimmed.contains('{')
+                        || next_trimmed.contains(';')
+                        || (ext == "py" && next_trimmed.ends_with(':'))
+                    {
                         end_line = *j + 1;
                         consumed += 1;
                         found_boundary = true;
@@ -173,7 +207,6 @@ fn parse_cst_content(content: &str, rel_path: &str, query_filter: Option<&str>, 
         } else if !trimmed.is_empty() {
             pending_doc.clear();
         }
-
     }
 
     symbols
@@ -187,16 +220,28 @@ pub fn scan_workspace_cst(base_dir: &Path, args: CstParseArgs) -> Result<CstPars
     let mut all_symbols = Vec::new();
 
     if target.is_file() {
-        let rel_path = target.strip_prefix(base_dir).unwrap_or(&target).to_string_lossy().to_string();
+        let rel_path = target
+            .strip_prefix(base_dir)
+            .unwrap_or(&target)
+            .to_string_lossy()
+            .to_string();
         let syms = parse_cst_symbols(&target, &rel_path, args.query.as_deref())?;
         all_symbols.extend(syms);
     } else if target.is_dir() {
-        for entry in WalkDir::new(&target).max_depth(5).into_iter().filter_map(|e| e.ok()) {
+        for entry in WalkDir::new(&target)
+            .max_depth(5)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
             let p = entry.path();
             if p.is_file() {
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
                 if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go") {
-                    let rel_path = p.strip_prefix(base_dir).unwrap_or(p).to_string_lossy().to_string();
+                    let rel_path = p
+                        .strip_prefix(base_dir)
+                        .unwrap_or(p)
+                        .to_string_lossy()
+                        .to_string();
                     if let Ok(syms) = parse_cst_symbols(p, &rel_path, args.query.as_deref()) {
                         all_symbols.extend(syms);
                     }
@@ -225,24 +270,41 @@ pub struct OutlineFileResult {
 }
 
 /// Generates a compact AST symbol outline for a source file to conserve local LLM context
-pub fn generate_file_outline(base_dir: &Path, args: OutlineFileArgs) -> Result<OutlineFileResult, String> {
+pub fn generate_file_outline(
+    base_dir: &Path,
+    args: OutlineFileArgs,
+) -> Result<OutlineFileResult, String> {
     let target = crate::file_ops::resolve_safe_path(base_dir, &args.path)?;
     if !target.is_file() {
-        return Err(format!("File does not exist or is not a file: {}", args.path));
+        return Err(format!(
+            "File does not exist or is not a file: {}",
+            args.path
+        ));
     }
 
-    let rel_path = target.strip_prefix(base_dir).unwrap_or(&target).to_string_lossy().to_string();
+    let rel_path = target
+        .strip_prefix(base_dir)
+        .unwrap_or(&target)
+        .to_string_lossy()
+        .to_string();
     let content = read_source_file(&target)?;
     let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("");
     let symbols = parse_cst_content(&content, &rel_path, None, ext);
     let total_lines = content.lines().count();
 
-    let mut outline_str = format!("File: {} ({} lines, {} symbols)\n", rel_path, total_lines, symbols.len());
+    let mut outline_str = format!(
+        "File: {} ({} lines, {} symbols)\n",
+        rel_path,
+        total_lines,
+        symbols.len()
+    );
     if symbols.is_empty() {
         outline_str.push_str("No top-level declarations or exported symbols detected.\n");
     } else {
         for s in &symbols {
-            let doc_hint = s.doc_comment.as_ref()
+            let doc_hint = s
+                .doc_comment
+                .as_ref()
                 .and_then(|d| d.lines().next())
                 .map(|line| format!(" - \"{}\"", line.trim()))
                 .unwrap_or_default();
@@ -285,11 +347,20 @@ pub async fn execute_task(
         assert_eq!(s.kind, "fn");
         assert_eq!(s.visibility, "pub");
         assert!(s.signature.contains("-> Result<bool, String>"));
-        assert!(s.doc_comment.as_ref().unwrap().contains("High-level engine runner"));
+        assert!(
+            s.doc_comment
+                .as_ref()
+                .unwrap()
+                .contains("High-level engine runner")
+        );
 
-        let outline_res = generate_file_outline(&std::env::temp_dir(), OutlineFileArgs {
-            path: "nexus_cst_test.rs".into(),
-        }).unwrap();
+        let outline_res = generate_file_outline(
+            &std::env::temp_dir(),
+            OutlineFileArgs {
+                path: "nexus_cst_test.rs".into(),
+            },
+        )
+        .unwrap();
         assert_eq!(outline_res.symbol_count, 1);
         assert!(outline_res.outline.contains("- [fn] execute_task"));
         assert!(outline_res.outline.contains("lines"));
@@ -333,7 +404,10 @@ pub async fn execute_task(
     fn test_cst_refuses_files_above_the_read_limit() {
         let tmp = oversized_source(&format!("nexus_cst_big_{}.rs", std::process::id()));
         let parsed = parse_cst_symbols(tmp.path(), &tmp.file_name(), None);
-        assert!(parsed.is_err(), "parse_cst_symbols must refuse a file above the read limit");
+        assert!(
+            parsed.is_err(),
+            "parse_cst_symbols must refuse a file above the read limit"
+        );
         assert!(parsed.unwrap_err().contains("8 MB"));
     }
 
@@ -341,8 +415,16 @@ pub async fn execute_task(
     fn test_cst_outline_refuses_files_above_the_read_limit() {
         let tmp = oversized_source(&format!("nexus_cst_big_outline_{}.rs", std::process::id()));
         // generate_file_outline must enforce the limit itself, not rely on the parser's refusal.
-        let outline = generate_file_outline(&std::env::temp_dir(), OutlineFileArgs { path: tmp.file_name() });
-        assert!(outline.is_err(), "generate_file_outline must refuse a file above the read limit");
+        let outline = generate_file_outline(
+            &std::env::temp_dir(),
+            OutlineFileArgs {
+                path: tmp.file_name(),
+            },
+        );
+        assert!(
+            outline.is_err(),
+            "generate_file_outline must refuse a file above the read limit"
+        );
         assert!(outline.unwrap_err().contains("8 MB"));
     }
 
@@ -355,14 +437,30 @@ pub async fn execute_task(
         std::fs::write(at_limit.path(), &code).unwrap();
         let parsed = parse_cst_symbols(at_limit.path(), &at_limit.file_name(), None).unwrap();
         assert_eq!(parsed.len(), 1);
-        let outline = generate_file_outline(&std::env::temp_dir(), OutlineFileArgs { path: at_limit.file_name() }).unwrap();
+        let outline = generate_file_outline(
+            &std::env::temp_dir(),
+            OutlineFileArgs {
+                path: at_limit.file_name(),
+            },
+        )
+        .unwrap();
         assert_eq!(outline.total_lines, 2);
         assert_eq!(outline.symbol_count, 1);
 
         let empty = TempSource::new(&format!("nexus_cst_empty_{}.rs", std::process::id()));
         std::fs::write(empty.path(), "").unwrap();
-        assert!(parse_cst_symbols(empty.path(), &empty.file_name(), None).unwrap().is_empty());
-        let empty_outline = generate_file_outline(&std::env::temp_dir(), OutlineFileArgs { path: empty.file_name() }).unwrap();
+        assert!(
+            parse_cst_symbols(empty.path(), &empty.file_name(), None)
+                .unwrap()
+                .is_empty()
+        );
+        let empty_outline = generate_file_outline(
+            &std::env::temp_dir(),
+            OutlineFileArgs {
+                path: empty.file_name(),
+            },
+        )
+        .unwrap();
         assert_eq!(empty_outline.total_lines, 0);
         assert_eq!(empty_outline.symbol_count, 0);
     }
