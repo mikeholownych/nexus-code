@@ -5,6 +5,12 @@ Linux, disposable files-only workers with isolated HOME, XDG and Cargo target. I
 Build the binary for each source. Replay this directory's check.py (SHA-256 `f0a39f2b87714b9db913e9e593c88c75e9823058ddabcfd96c33be5ecc3b3537`) against each binary.
 
 ```sh
+scratch=$(mktemp -d) || exit 1
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export HOME="$scratch/home" CARGO_TARGET_DIR="$scratch/target"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache"
+export XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+mkdir -p "$HOME"
 (cd core && cargo build --locked --bin harness-core)
 python3 docs/evidence/v1.4.2/defects/DR57/check.py "$CARGO_TARGET_DIR/debug/harness-core" > edits.jsonl
 ```
@@ -19,7 +25,7 @@ A separate direct comparison used all strings of one through six characters over
 
 ## Source gates
 
-Set CARGO_PROFILE_TEST_DEBUG and CARGO_PROFILE_DEV_DEBUG to 0 and CARGO_BUILD_JOBS to 4 for the new target. These all exited 0.
+Keep the isolated environment above. Set CARGO_PROFILE_TEST_DEBUG and CARGO_PROFILE_DEV_DEBUG to 0 and CARGO_BUILD_JOBS to 4 for the new target. These all exited 0.
 
 ```sh
 NEXUS_FMT_BASE=da4ac8588 make fmt-check

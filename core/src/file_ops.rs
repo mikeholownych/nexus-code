@@ -947,7 +947,7 @@ fn replace_occurrences(
     new: &str,
     replace_all: bool,
     path: &str,
-    accept: impl Fn(usize, usize) -> bool,
+    accept: impl Fn(usize, usize) -> Result<bool, String>,
 ) -> Result<Option<(String, usize)>, String> {
     if old.is_empty() {
         return Err("old_content must not be empty".into());
@@ -982,7 +982,7 @@ fn replace_occurrences(
         let end = at + 1;
         let start = end - matched;
         matched = prefix[matched - 1];
-        if !accept(start, end) {
+        if !accept(start, end)? {
             continue;
         }
         count += 1;
@@ -1306,13 +1306,17 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
         &to_file_eol(&args.new_content),
         replace_all,
         &args.path,
-        |i, j| !splits_crlf(i) && !splits_crlf(j),
+        |i, j| {
+            // A partial terminator must not hide a second literal match or
+            // fall through to relaxed whole-line matching.
+            if splits_crlf(i) || splits_crlf(j) {
+                return Err(
+                    "Edit would split a CRLF line ending. Include the complete terminator.".into(),
+                );
+            }
+            Ok(true)
+        },
     )?;
-    if exact.is_none() && raw_original.contains(&old) {
-        // A partial terminator is not a missing snippet. Stripping it and
-        // retrying as whole lines could silently change the requested edit.
-        return Err("Edit would split a CRLF line ending. Include the complete terminator.".into());
-    }
     // Leading and trailing blank lines around the snippet (a common local-model artifact) are ignored, but what
     // remains must match whole lines: it starts at a line start and ends at a line end.
     let whole_lines = if exact.is_none() {
@@ -1346,7 +1350,7 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
                     .all(|c| c == ' ' || c == '\t' || c == '\r')
             };
             replace_occurrences(&hay, &old, &new, replace_all, &args.path, |i, j| {
-                at_line_start(i) && at_line_end(j)
+                Ok(at_line_start(i) && at_line_end(j))
             })?
             .map(|(text, n)| {
                 (
@@ -3198,6 +3202,9 @@ mod tests {
     #[test]
     fn unique_edit_counts_overlaps_and_never_splits_crlf() {
         for (i, (original, old)) in [
+            ("a\r\nb\nq\nb", "\nb"),
+            ("a\nb\nq\r\nb", "\nb"),
+            ("a\rb\na\r\nb", "a\r"),
             ("ababa", "aba"),
             ("雪雪雪", "雪雪"),
             ("abc", ""),
@@ -3235,6 +3242,9 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let path = dir.join("data");
         for (before, old, new, expected, count) in [
+            ("a\r\nb\nq\nb", "\nb", "X", "a\r\nb\nq\nb", 0),
+            ("a\nb\nq\r\nb", "\nb", "X", "a\nb\nq\r\nb", 0),
+            ("a\rb\na\r\nb", "a\r", "X", "a\rb\na\r\nb", 0),
             ("ababa", "aba", "z", "zba", 1),
             ("aaaa", "aa", "x", "xx", 2),
             ("雪雪雪", "雪雪", "z", "z雪", 1),
