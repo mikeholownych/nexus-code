@@ -141,6 +141,8 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 
 ## Rollback and stop conditions
 
+**[IN_PROGRESS - codex] [owner: codex] DR60 · D112–114, D116** from `b8f23fc22`. Scope `core/src/git_ops.rs`, `docs/v1.4.2/PLAN.md` and DR60 evidence. Add `GitStatusResult.conflicted: Vec<String>` only on the wire when nonempty because neither staged nor modified identifies unresolved paths. Include these entries in total_changes. Use Git-style quoted octal bytes for non-UTF-8 paths and escape leading double quotes to keep string paths reversible without changing ordinary Unicode names.
+
 - Stop affected rollout on data loss, incorrect target, policy bypass, credential exposure, forged or mismatched evidence, unowned process survival or repeat execution. Preserve diagnostics safely, revoke affected grants and reproduce on a disposable copy.
 - For an integration regression, isolate the offending change and dependent slices, use a reviewed revert on the integration branch and re-run the shared checks. Never discard user edits or rewrite shared history.
 - For a broken installation retain the last verified version and disable the failed runtime. Close sessions safely, validate state-format compatibility and explicitly select the last compatible pair. A remote repair must not remove concurrent users' active runtimes. Preserve drafts and immutable evidence.
