@@ -17,3 +17,5 @@ unset BUSY
 d="$PWD/docs/evidence/v1.4.2/defects/DR76"
 PYTHONPATH="$PWD/cli/test/helpers" python3 -B "$d/data.py" "$CARGO_TARGET_DIR/debug/nexus-tui" "$d/panel.mjs" "$(command -v node)"
 ```
+
+The replay driver now reports missing sidecar output explicitly. Its updated SHA-256 is `30e4c1da54161c67e52d78b3ce53ead760bc879de635dcc72e7c9552af587991`. The original hash above records the measured run.
