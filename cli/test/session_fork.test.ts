@@ -5,6 +5,8 @@
  */
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { WorktreeManager } from "../src/worktree.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -133,6 +135,66 @@ describe("SessionManager.forkSession", () => {
     assert.throws(() => s.forkSession(source, { newId: "../evil" }), /safe/i);
     assert.throws(() => s.forkSession(source, { newId: source }), /already exists/);
     assert.deepEqual(listed(), before);
+  });
+});
+
+describe("bound session snapshots", () => {
+  function snapshotFixture(name: string) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(dir, name)));
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["--no-optional-locks", ...args], { cwd });
+    git(root, "init", "-q");
+    fs.writeFileSync(path.join(root, "file"), "original\n");
+    git(root, "add", "file");
+    git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base");
+    const manager = new WorktreeManager(root);
+    const source = manager.createWorktree("source");
+    return { manager, source, src: source.worktreePath, git };
+  }
+
+  test("staged bytes, overlapping edits and intent-to-add survive without changing the source", () => {
+    const { manager, source, src, git } = snapshotFixture("patch");
+    git(src, "config", "apply.whitespace", "fix");
+    fs.writeFileSync(path.join(src, "file"), Buffer.from([66, 255, 10]));
+    fs.writeFileSync(path.join(src, "added"), Buffer.from([67, 254, 10]));
+    git(src, "add", "file", "added");
+    fs.writeFileSync(path.join(src, "file"), Buffer.from([68, 253, 32, 10]));
+    fs.writeFileSync(path.join(src, "binary"), Buffer.from([0, 255, 10]));
+    fs.writeFileSync(path.join(src, "empty"), "");
+    git(src, "add", "-N", "binary", "empty");
+    fs.writeFileSync(path.join(src, "loose"), "π\n");
+    const capture = (cwd: string) => [
+      git(cwd, "status", "--porcelain=v1", "-z"),
+      git(cwd, "ls-files", "--stage", "-z"),
+      git(cwd, "diff", "--binary", "--cached"),
+      git(cwd, "diff", "--binary"),
+      ...["file", "added", "binary", "empty", "loose"].map(file => fs.readFileSync(path.join(cwd, file))),
+    ];
+    const before = capture(src);
+    const fork = manager.createSessionForkWorktree(source, "copy");
+    assert.deepEqual(capture(src), before);
+    assert.deepEqual(capture(fork.worktreePath), before);
+  });
+
+  test("untracked link targets are copied as bytes even when dangling", { skip: process.platform === "win32" }, () => {
+    const { manager, source, src } = snapshotFixture("links");
+    const targets = [Buffer.from("file"), Buffer.from("missing"), Buffer.from([97, 254, 98])];
+    targets.forEach((target, i) => fs.symlinkSync(target, path.join(src, String(i))));
+    const fork = manager.createSessionForkWorktree(source, "copy");
+    for (const cwd of [src, fork.worktreePath]) {
+      targets.forEach((target, i) => assert.deepEqual(fs.readlinkSync(path.join(cwd, String(i)), { encoding: "buffer" }), target));
+    }
+  });
+
+  test("an unsafe untracked name leaves no partial checkout or branch", () => {
+    const { manager, source, src, git } = snapshotFixture("rollback");
+    const file = path.join(src, "bad\uFFFDname");
+    fs.writeFileSync(file, "untouched");
+    const before = git(src, "worktree", "list", "--porcelain");
+    assert.throws(() => manager.createSessionForkWorktree(source, "copy"), /cannot be copied safely/);
+    assert.equal(fs.readFileSync(file, "utf8"), "untouched");
+    assert.deepEqual(git(src, "worktree", "list", "--porcelain"), before);
+    assert.equal(git(src, "branch", "--list", "nexus/copy").length, 0);
+    assert.ok(!fs.existsSync(path.join(manager.getWorktreesBaseDir(), "copy")));
   });
 });
 
