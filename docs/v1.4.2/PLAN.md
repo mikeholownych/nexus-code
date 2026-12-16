@@ -94,7 +94,9 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
-**[IN_PROGRESS - codex] [owner: codex] DR10 D16, D17** Follow DR09 at `d216a86eb`. Scope `cli/src/git.ts`, `cli/test/git_commit.test.ts`, `docs/v1.4.2/PLAN.md`. Use literal owned paths, compare NUL-delimited staged names in repository coordinates and refuse unavailable enumeration.
+**[DONE - codex] [owner: codex] DR10 D16, D17** Follow DR09 at `d216a86eb`. Scope `cli/src/git.ts`, `cli/test/git_commit.test.ts`, `docs/v1.4.2/PLAN.md`. Use literal owned paths, compare NUL-delimited staged names in repository coordinates and refuse unavailable enumeration. Implementation e21c2b984.
+
+Nine of ten new tests failed on parent. All ten now pass. Four suites passed 100/100 per Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree b58baf85a passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[IN_PROGRESS - codex] [owner: codex] DR09 D14, D15** After DR01 and DR120 at `4d887251e` for the shared command handlers. Scope `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/src/git.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Route session commits through one guarded check of the existing tracker records, index and HEAD before any staging. Refuse empty or incomplete reviews and mixed baselines. Preserve deliberate --all. Review with DR10 before integration.
 
