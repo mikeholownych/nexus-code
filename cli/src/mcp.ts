@@ -1133,7 +1133,7 @@ export class McpClientManager {
   /**
    * Get prompt template contents by name from the appropriate server (Candidate #37)
    */
-  public async getPrompt(name: string, args: Record<string, string> = {}, server?: string): Promise<{ success: boolean; description?: string; messages?: any[]; error?: string }> {
+  public async getPrompt(name: string, args: Record<string, string> = {}, server?: string): Promise<{ success: boolean; description?: string; messages?: Awaited<ReturnType<McpConnection["getPrompt"]>>["messages"]; error?: string }> {
     const owners = this.listPrompts().filter(item => item.name === name &&
       (server === undefined || item.server === server));
     if (owners.length > 1) return { success: false, error: `Ambiguous prompt: ${name}. Select a server with --server.` };
