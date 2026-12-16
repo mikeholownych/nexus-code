@@ -12,7 +12,7 @@ import {
   redactForPersistence,
   SensitivePersistenceError,
 } from "./core/persistence_protection.js";
-import { ensurePrivateDir, fsyncDirectoryDurably, writePrivateFile } from "./core/durable_file.js";
+import { createNewPrivateDir, ensurePrivateDir, fsyncDirectoryDurably, writePrivateFile } from "./core/durable_file.js";
 
 interface SnapshotEntry {
   kind: "file" | "symlink";
@@ -1110,7 +1110,7 @@ export class CheckpointManager {
         ensurePrivateDir(parent);
         const snapTarget = path.join(parent, id);
         // Own the directory before populating it or considering it for rollback.
-        fs.mkdirSync(snapTarget, { mode: 0o700 });
+        createNewPrivateDir(snapTarget);
         snapshotDir = snapTarget;
         this.copyUntrackedEntries(untrackedPaths, this.workspace, snapTarget, allowSensitive);
         snapshotManifest.entries = this.snapshotEntries(untrackedPaths, snapTarget);
