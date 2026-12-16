@@ -433,6 +433,16 @@ mod registry {
         }
     }
 
+    // A reaped shell can still have live descendants. Never evict a replacement
+    // service with the same name or discard a group that still needs cleanup.
+    pub fn forget_exited_group(pgid: libc::pid_t) {
+        let mut st = state().lock().unwrap();
+        if !alive(pgid) {
+            st.lingering.remove(&pgid);
+            st.services.retain(|_, service| service.pgid != pgid);
+        }
+    }
+
     pub fn register_service(name: &str, pgid: libc::pid_t, command: &str) {
         let mut st = state().lock().unwrap();
         if let Some(old) = st.services.remove(name) {
@@ -864,6 +874,18 @@ fn run_command_inner(
     base_dir: &Path,
     key: Option<&str>,
 ) -> Result<RunCommandResult, String> {
+    run_with_startup_wait(args, base_dir, key, wait_for_background_exit)
+}
+
+fn run_with_startup_wait(
+    args: RunCommandArgs,
+    base_dir: &Path,
+    key: Option<&str>,
+    wait: impl FnOnce(
+        &mut std::process::Child,
+        Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<RunCommandResult, String> {
     if let Some(reason) = is_dangerous_command(&args.command) {
         return Err(format!(
             "Destructive-command tripwire: Command blocked by safety guard ({reason}): '{}'",
@@ -1029,13 +1051,26 @@ fn run_command_inner(
     drop(admission);
 
     if args.background {
-        let early_exit = wait_for_background_exit(&mut child, Duration::from_millis(150))
-            .map_err(|e| format!("Error checking background process: {e}"))?;
+        let startup = wait(&mut child, Duration::from_millis(150));
 
+        // finish and cancel serialize on the registry lock. Read the flag only
+        // after removal so an acknowledged cancellation cannot be missed.
         #[cfg(unix)]
-        if let Some(k) = key {
-            registry::finish(k);
-        }
+        let was_cancelled = match (key, cancelled) {
+            (Some(k), Some(flag)) => {
+                registry::finish(k);
+                flag.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            _ => false,
+        };
+        #[cfg(not(unix))]
+        let was_cancelled = false;
+        let early_exit = startup.map_err(|e| {
+            terminate_process_tree(&mut child);
+            #[cfg(unix)]
+            registry::forget_exited_group(pgid);
+            format!("Error checking background process: {e}")
+        })?;
 
         if let Some(status) = early_exit {
             let _ = stdout_done.recv_timeout(Duration::from_millis(100));
@@ -1045,7 +1080,7 @@ fn run_command_inner(
             if let Some(ref notice) = clamp_notice {
                 out = format!("{notice}{out}");
             }
-            let code = status.code().unwrap_or(0);
+            let code = status.code().filter(|_| !was_cancelled);
             // The group was registered before the startup grace to cover shutdown during startup.
             // The shell can exit while `cmd &` keeps the group alive: keep that registration. If
             // the numeric PGID is unoccupied now, unregister it. If reuse happened before this
@@ -1053,7 +1088,10 @@ fn run_command_inner(
             // The numeric liveness check cannot verify that this is the original service group.
             #[cfg(unix)]
             if let Some(ref sname) = args.service_name {
-                if registry::pgid_alive(pgid) {
+                if was_cancelled {
+                    registry::forget_exited_group(pgid);
+                    out = format!("Background service '{sname}' cancelled during startup\n{out}");
+                } else if registry::pgid_alive(pgid) {
                     out = format!("Background service '{sname}' started (pgid {pgid})\n{out}");
                 } else {
                     registry::unregister_service(sname, pgid);
@@ -1065,29 +1103,40 @@ fn run_command_inner(
             return Ok(RunCommandResult {
                 command: args.command,
                 shell: shell_name,
-                exit_code: Some(code),
+                exit_code: code,
                 stdout: out,
                 stderr: err,
                 duration_ms: start.elapsed().as_millis(),
                 timed_out: false,
-                cancelled: false,
+                cancelled: was_cancelled,
             });
         }
 
+        // Dropping Child does not reap it. Wait independently of the pipe
+        // readers because a service can close its streams long before it exits.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            #[cfg(unix)]
+            registry::forget_exited_group(pgid);
+        });
         let sname = args.service_name.as_deref().unwrap_or("unnamed");
-        let mut out = format!("Background service '{sname}' started (pgid {pgid})\n");
+        let mut out = if was_cancelled {
+            format!("Background service '{sname}' cancelled during startup\n")
+        } else {
+            format!("Background service '{sname}' started (pgid {pgid})\n")
+        };
         if let Some(ref notice) = clamp_notice {
             out = format!("{notice}{out}");
         }
         return Ok(RunCommandResult {
             command: args.command,
             shell: shell_name,
-            exit_code: Some(0),
+            exit_code: (!was_cancelled).then_some(0),
             stdout: out,
             stderr: String::new(),
             duration_ms: start.elapsed().as_millis(),
             timed_out: false,
-            cancelled: false,
+            cancelled: was_cancelled,
         });
     }
 
@@ -2089,6 +2138,122 @@ mod tests {
             "registered service was killed on shutdown"
         );
         assert_eq!(list_services().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_wait_error_reaps_the_child_and_forgets_the_service() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "failed-service";
+        let mut pid = None;
+        let failure = run_with_startup_wait(
+            RunCommandArgs {
+                command: "exec sleep 5".into(),
+                background: true,
+                service_name: Some(key.into()),
+                ..Default::default()
+            },
+            &std::env::current_dir().unwrap(),
+            Some(key),
+            |child, _| {
+                pid = Some(child.id() as libc::pid_t);
+                Err(std::io::Error::other("simulated wait failure"))
+            },
+        )
+        .unwrap_err();
+        assert!(failure.contains("simulated wait failure"));
+        assert_eq!(unsafe { libc::kill(pid.unwrap(), 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(!cancel_command(key, Duration::ZERO));
+        assert!(list_services().iter().all(|service| service.name != key));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_during_service_startup_cannot_report_success() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "starting-service";
+        let result = run_with_startup_wait(
+            RunCommandArgs {
+                command: "exec sleep 5".into(),
+                background: true,
+                service_name: Some("stopping".into()),
+                ..Default::default()
+            },
+            &std::env::current_dir().unwrap(),
+            Some(key),
+            |child, grace| {
+                // The group is registered and finish cannot run until this callback returns.
+                assert!(cancel_command(key, Duration::ZERO));
+                wait_for_background_exit(child, grace)
+            },
+        )
+        .unwrap();
+        assert!(result.cancelled);
+        assert_eq!(result.exit_code, None);
+        assert!(!result.stdout.contains(" started "));
+        assert!(!cancel_command(key, Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_startup_preserves_exit_and_signal_status() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        for (command, expected) in [
+            ("exit 0", Some(0)),
+            ("exit 37", Some(37)),
+            ("kill -TERM $$", None),
+        ] {
+            let result = run_command_tracked(
+                RunCommandArgs {
+                    command: command.into(),
+                    background: true,
+                    ..Default::default()
+                },
+                &std::env::current_dir().unwrap(),
+                Some("early-status"),
+            )
+            .unwrap();
+            assert_eq!(result.exit_code, expected, "{command}");
+            assert!(!result.cancelled);
+            assert!(!cancel_command("early-status", Duration::ZERO));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_pipes_do_not_prevent_background_reaping() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let result = run_command_tracked(
+            RunCommandArgs {
+                command: "exec sleep 0.6 >/dev/null 2>&1".into(),
+                background: true,
+                service_name: Some("finite".into()),
+                ..Default::default()
+            },
+            &std::env::current_dir().unwrap(),
+            Some("finite-start"),
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert!(!cancel_command("finite-start", Duration::ZERO));
+        let pgid = list_services()
+            .into_iter()
+            .find(|s| s.name == "finite")
+            .unwrap()
+            .pgid;
+        assert_eq!(end_background_commands(Duration::ZERO), 0);
+        let start = Instant::now();
+        while registry::service_count_including_dead() != 0
+            && start.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(registry::service_count_including_dead(), 0);
+        assert!(!pgid_alive(pgid));
     }
 
     #[cfg(unix)]
