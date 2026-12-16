@@ -467,17 +467,33 @@ mod tests {
         f.status("");
     }
 
+    #[test]
+    fn raw_bytes_and_literal_git_quotes_stay_distinct() {
+        assert_eq!(status_path(b"bad\xfe"), r#""bad\376""#);
+        assert_eq!(status_path(b"bad\xff"), r#""bad\377""#);
+        assert_eq!(status_path(br#""bad\376""#), r#""\"bad\\376\"""#);
+        assert_eq!(status_path("café".as_bytes()), "café");
+    }
+
     #[cfg(unix)]
     #[test]
     fn raw_names_survive_each_status_dimension() {
         use std::os::unix::ffi::OsStrExt;
         let f = Fixture::new();
+        // macOS rejects invalid UTF-8 at file creation. Exercise names that
+        // could impersonate the quoted byte strings on that filesystem.
+        #[cfg(target_os = "macos")]
+        let (files, names) = (
+            [br#""bad\376""#, br#""bad\377""#],
+            [r#""\"bad\\376\"""#, r#""\"bad\\377\"""#],
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (files, names) = ([b"bad\xfe", b"bad\xff"], [r#""bad\376""#, r#""bad\377""#]);
         let write = |content: &str| {
-            for bytes in [b"bad\xfe", b"bad\xff"] {
+            for bytes in files {
                 fs::write(f.0.join(std::ffi::OsStr::from_bytes(bytes)), content).unwrap();
             }
         };
-        let names = [r#""bad\376""#, r#""bad\377""#];
         let expected = |code: &str| format!("{code} {}\n{code} {}\n", names[0], names[1]);
         write("initial");
         assert_eq!(f.status(&expected("??")).untracked, names);
@@ -486,8 +502,6 @@ mod tests {
         f.commit();
         write("changed");
         assert_eq!(f.status(&expected(" M")).modified, names);
-        assert_ne!(status_path(names[0].as_bytes()), names[0]);
-        assert_eq!(status_path("café".as_bytes()), "café");
     }
 
     #[test]
