@@ -141,7 +141,7 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
 
-**[IN_PROGRESS - codex] [owner: codex] C2 · DR90 · D179–181** from `da4ac8588`. Scope `cli/src/worktree.ts`, `cli/src/worktrunk/git.ts`, `cli/test/session_fork.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve staged and unstaged patch bytes, raw symlink targets and intent-to-add in bounded session forks.
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR90 · D179–181** from `da4ac8588`. Scope `cli/src/worktree.ts`, `cli/src/worktrunk/git.ts`, `cli/test/session_fork.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve staged and unstaged patch bytes, raw symlink targets and intent-to-add in bounded session forks. In `af7e85406`, `gitBytes` shares the pinned Git path and accepts raw input so patch bytes never pass through UTF-8. Direct Node 22 and 24 probes each improved from 5/14 to 14/14, with 9/9 additional edge cases. Full execution pending.
 
 ## Rollback and stop conditions
 
