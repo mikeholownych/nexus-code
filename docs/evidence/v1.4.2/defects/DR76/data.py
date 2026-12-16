@@ -11,4 +11,6 @@ for prefix,body,expand in [('', '\U000f0001\nabc',True),('/exit ','one\ntwo',Fal
   if expand:s.send('\x18')
   s.send('\r')
   if not (d/'writes').exists() or 'shutdown' not in (d/'writes').read_text():s.send('\x03\x03')
-  print(prefix,s.wait_exit(4),ascii((d/'writes').read_text()))
+  code = s.wait_exit(4)
+  writes = d / 'writes'
+  print(prefix, code, ascii(writes.read_text()) if writes.exists() else 'NO SIDECAR WRITES')
