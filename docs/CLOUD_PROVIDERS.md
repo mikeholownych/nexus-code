@@ -228,15 +228,18 @@ Process-wide limits, shared by all roles and subagents and enforced before each 
 `NEXUS_CLOUD_MAX_REQUESTS`, `NEXUS_CLOUD_MAX_TOKENS` (reported tokens plus in-flight reservations),
 `NEXUS_CLOUD_MAX_COST_USD` (only for providers that report cost; with any other provider the request is refused
 rather than guessed). If an earlier cloud request that may have been billed has no known cost (the provider reported usage
-without a cost, or the request was interrupted before usage arrived), the next cloud request is refused with
-`NEXUS_CLOUD_MAX_COST_USD cannot be enforced: N earlier cloud request(s) have no known cost`; the message gives only the limit
-name and a count, and the refusal reserves nothing. A reported cost of zero is a known cost. Local calls and requests refused
-before sending are not counted. The global cap never substitutes a price from the models snapshot. These are budgets, not a
+without a cost, or the request was interrupted, timed out or failed after the provider could have started it), the next cloud
+request is refused with `NEXUS_CLOUD_MAX_COST_USD cannot be enforced: N earlier cloud request(s) have no known cost; restart the
+process or remove NEXUS_CLOUD_MAX_COST_USD, or use NEXUS_CLOUD_MAX_TOKENS`; the message gives only the limit name and a count, and the
+refusal reserves nothing. A reported cost of zero is a known cost; a negative or non-finite cost is treated as unknown. Requests that
+demonstrably did not run do not count: HTTP 4xx and 429 answers (including 408, which the client types as not executed), 503 and
+connection failures before any byte was sent. Aborted requests, 5xx answers, timeouts and failures after response bytes do count.
+Local calls and requests refused before sending are not counted either. The global cap never substitutes a price from the models snapshot. These are budgets, not a
 guarantee of the provider's invoice.
 
 Token limits count the input the provider charged, once per protocol. Anthropic and Bedrock report input apart from cache reads
 and cache writes, so base input, cache reads and cache writes are all counted (writes count even when no reads were reported);
-protocols whose input already includes cached tokens (OpenAI, Gemini and the other chat protocols) are counted once. For example,
+protocols whose input already includes cached tokens (`openai-chat`, `openai-responses`, `gemini-generate-content`) are counted once. A negative or non-finite provider count is treated as 0 so it can never lower a total. For example,
 100 base + 300 read + 100 written + 10 output is 510 tokens, and so is an inclusive report of 500 input + 10 output. The same
 charged input is used by the process-wide and per-provider limits, with receipts on or off (`NEXUS_RECEIPTS=0`), and it is the
 `input` figure in the usage summary and `cloudUsage`.

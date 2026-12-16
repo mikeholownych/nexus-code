@@ -151,6 +151,38 @@ describe("DR06 D09 charged input is computed once per protocol", () => {
         assert.equal(l.cloudTotals().inputTokens + l.cloudTotals().outputTokens, 510);
       });
     }
+    for (const protocol of ["openai-chat", "openai-responses", "anthropic-messages", "gemini-generate-content", "bedrock-converse"]) {
+      const summed = protocol === "anthropic-messages" || protocol === "bedrock-converse";
+      test(`${scope}: ${protocol} ${summed ? "sums base, cache reads and cache writes" : "counts reported input once"} (100/300/100/10)`, () => {
+        const l = scoped(scope, { maxTokens: 10_000 });
+        l.record(proto(protocol, { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }));
+        const t = l.cloudTotals();
+        assert.equal(t.inputTokens + t.outputTokens, summed ? 510 : 110);
+      });
+    }
+    test(`${scope}: a hostile negative cache write, negative input or non-finite count never reduces the total`, () => {
+      for (const [usage, expected] of [
+        [{ inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: -1e9 }, 410],
+        [{ inputTokens: -50, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }, 410],
+        [{ inputTokens: 100, outputTokens: -5, cachedInputTokens: 300, cacheWriteTokens: 100 }, 500],
+        [{ inputTokens: 100, outputTokens: 10, cachedInputTokens: NaN, cacheWriteTokens: 100 }, 210],
+        [{ inputTokens: 100, outputTokens: 10, cachedInputTokens: Infinity, cacheWriteTokens: 100 }, 210],
+      ] as const) {
+        const l = scoped(scope, { maxTokens: 500 });
+        l.record(proto("anthropic-messages", { ...usage }));
+        const t = l.cloudTotals();
+        assert.equal(t.inputTokens + t.outputTokens, expected, JSON.stringify(usage));
+        assert.ok(Number.isFinite(t.cachedTokens) && t.cachedTokens >= 0);
+      }
+      const l = scoped(scope, { maxTokens: 500 });
+      l.record(proto("anthropic-messages", { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: -1e9 }));
+      assert.match(admitV(l, "x", 91) ?? "", /410 used/, "the cap still trips");
+    });
+    test(`${scope}: fractional counts are kept`, () => {
+      const l = scoped(scope, { maxTokens: 500 });
+      l.record(proto("anthropic-messages", { inputTokens: 100.5, outputTokens: 10, cacheWriteTokens: 0.25 }));
+      assert.equal(l.cloudTotals().inputTokens, 100.75);
+    });
     test(`${scope}: cache writes count even when no cache reads were reported`, () => {
       const l = scoped(scope, { maxTokens: 500 });
       l.record(proto("anthropic-messages", { inputTokens: 100, outputTokens: 10, cacheWriteTokens: 100 }));
@@ -162,7 +194,7 @@ describe("DR06 D09 charged input is computed once per protocol", () => {
       l.record(proto("bedrock-converse", { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300 }));
       assert.match(admitV(l, "x", 91) ?? "", /410 used/);
     });
-    for (const protocol of ["openai-chat", "openai-responses", "gemini"]) {
+    for (const protocol of ["openai-chat", "openai-responses", "gemini-generate-content"]) {
       test(`${scope}: ${protocol} input already includes cached tokens, so 500 inclusive + 10 = 510`, () => {
         const l = scoped(scope, { maxTokens: 500 });
         l.record(proto(protocol, { inputTokens: 500, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }));
@@ -207,13 +239,13 @@ describe("DR06 D09 charged input is computed once per protocol", () => {
 
 describe("DR06 D10 an unknown earlier cost makes a global USD cap unenforceable", () => {
   const cap = () => scoped("global", { maxCostUsd: 1 });
-  const known = (usd: number, over: Partial<InferenceReceipt> = {}) => proto("openrouter", { inputTokens: 1, outputTokens: 1, costUsd: usd }, { providerId: "openrouter", ...over });
+  const known = (usd: number, over: Partial<InferenceReceipt> = {}) => proto("openai-chat", { inputTokens: 1, outputTokens: 1, costUsd: usd }, { providerId: "openrouter", ...over });
   const ask = (l: UsageLedger, id = "next") => l.admit(id, 1, true, "openrouter", "m");
   const pending = (l: UsageLedger) => [(l as any).reserved.size, (l as any).reservedBy.size];
 
   test("completed request with usage but no cost refuses the next request, names the limit and count, not request data", () => {
     const l = cap();
-    l.record(proto("openrouter", { inputTokens: 7, outputTokens: 9 }, { providerId: "openrouter", requestId: "secret-request-id", selectedModel: "secret-model" }));
+    l.record(proto("openai-chat", { inputTokens: 7, outputTokens: 9 }, { providerId: "openrouter", requestId: "secret-request-id", selectedModel: "secret-model" }));
     const refusal = ask(l) ?? "";
     assert.match(refusal, /NEXUS_CLOUD_MAX_COST_USD/);
     assert.match(refusal, /cannot be enforced/);
@@ -223,13 +255,13 @@ describe("DR06 D10 an unknown earlier cost makes a global USD cap unenforceable"
   });
   test("a receipt claiming provider-reported cost with no amount is unknown", () => {
     const l = cap();
-    l.record(proto("openrouter", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter", costConfidence: "provider-reported" }));
+    l.record(proto("openai-chat", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter", costConfidence: "provider-reported" }));
     assert.match(ask(l) ?? "", /no known cost/);
     assert.equal(l.cloudTotals().unpricedRequests, 1);
   });
   test("interrupted request (aborted, no usage, uncertain) refuses the next request", () => {
     const l = cap();
-    l.record(proto("openrouter", undefined, { providerId: "openrouter", outcome: "aborted", usageConfidence: "uncertain", costConfidence: "unknown" }));
+    l.record(proto("openai-chat", undefined, { providerId: "openrouter", outcome: "aborted", usageConfidence: "uncertain", costConfidence: "unknown" }));
     assert.match(ask(l) ?? "", /1 earlier cloud request\(s\) have no known cost/);
     assert.deepEqual(pending(l), [0, 0]);
   });
@@ -250,7 +282,7 @@ describe("DR06 D10 an unknown earlier cost makes a global USD cap unenforceable"
   });
   test("without a global cap an unknown cost does not refuse", () => {
     const l = scoped("global", { maxTokens: 1000 });
-    l.record(proto("openrouter", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter" }));
+    l.record(proto("openai-chat", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter" }));
     assert.equal(ask(l), undefined);
   });
   test("receipt suppression keeps the unknown-cost refusal", () => {
@@ -258,7 +290,7 @@ describe("DR06 D10 an unknown earlier cost makes a global USD cap unenforceable"
     process.env.NEXUS_RECEIPTS = "0";
     try {
       const l = cap();
-      l.record(proto("openrouter", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter" }));
+      l.record(proto("openai-chat", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter" }));
       assert.equal(l.all().length, 0);
       assert.match(ask(l) ?? "", /no known cost/);
     } finally {
@@ -269,8 +301,8 @@ describe("DR06 D10 an unknown earlier cost makes a global USD cap unenforceable"
   test("local calls and pre-send refusals do not consume budget or make cost unknown", () => {
     const l = cap();
     l.record(proto("openai-chat", { inputTokens: 5, outputTokens: 5 }, { disclosure: "local" }));
-    l.record(proto("openrouter", { inputTokens: 5, outputTokens: 5 }, { providerId: "openrouter", outcome: "failed", failureKind: "policy_denied", usageConfidence: "none" }));
-    l.record(proto("openrouter", { inputTokens: 5, outputTokens: 5 }, { providerId: "openrouter", outcome: "failed", failureKind: "configuration_error", usageConfidence: "none" }));
+    l.record(proto("openai-chat", { inputTokens: 5, outputTokens: 5 }, { providerId: "openrouter", outcome: "failed", failureKind: "policy_denied", usageConfidence: "none" }));
+    l.record(proto("openai-chat", { inputTokens: 5, outputTokens: 5 }, { providerId: "openrouter", outcome: "failed", failureKind: "configuration_error", usageConfidence: "none" }));
     assert.equal(ask(l), undefined);
     assert.equal(l.cloudTotals().requests, 0);
   });
@@ -283,5 +315,67 @@ describe("DR06 D10 an unknown earlier cost makes a global USD cap unenforceable"
     assert.equal(l.cloudTotals().costUsd, 0, "no global price substitution");
     assert.equal(l.cloudTotals().unpricedRequests, 1);
     assert.match(l.admit("b", 1, false, PRICED.provider, PRICED.model) ?? "", /\$1\.3860 spent, 1 request\(s\) estimated/);
+  });
+});
+
+describe("DR06 D10 which failed requests make cost unknown", () => {
+  const cap = () => scoped("global", { maxCostUsd: 1 });
+  const ask = (l: UsageLedger) => l.admit("next", 1, true, "openrouter", "m");
+  const failed = (failureKind: string, usageConfidence: InferenceReceipt["usageConfidence"], outcome: InferenceReceipt["outcome"] = "failed") =>
+    proto("openai-chat", undefined, { providerId: "openrouter", outcome, failureKind, usageConfidence });
+  // usageConfidence "none" is what client.ts withReceipt records when the typed failure says execution NOT_EXECUTED.
+  const classes: Array<[string, InferenceReceipt, boolean]> = [
+    ["HTTP 401 (answered instead of executing)", failed("http_error", "none"), false],
+    ["HTTP 429", failed("http_error", "none"), false],
+    ["HTTP 400", failed("http_error", "none"), false],
+    ["HTTP 408 (the client types it NOT_EXECUTED, so the receipt cannot tell it from a 4xx)", failed("http_error", "none"), false],
+    ["network error before any byte (ECONNREFUSED)", failed("network_error", "none"), false],
+    ["HTTP 500 (may have run)", failed("http_error", "uncertain"), true],
+    ["timeout", failed("timeout", "uncertain"), true],
+    ["abort mid-stream", failed("aborted", "uncertain", "aborted"), true],
+    ["network error after bytes / stream interrupted", failed("stream_interrupted", "uncertain"), true],
+    ["failed with provider usage but no cost", proto("openai-chat", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter", outcome: "failed", failureKind: "stream_incomplete", usageConfidence: "provider" }), true],
+  ];
+  for (const [name, r, counted] of classes) {
+    test(`${name}: ${counted ? "counts as unknown cost" : "does not count"}`, () => {
+      const l = cap();
+      l.record(r);
+      const refusal = ask(l);
+      if (counted) assert.match(refusal ?? "", /1 earlier cloud request\(s\) have no known cost/);
+      else assert.equal(refusal, undefined);
+      assert.equal(l.cloudTotals().requests, 1, "the request itself is still recorded");
+    });
+  }
+  test("the refusal tells the operator how to recover, without request data", () => {
+    const l = cap();
+    l.record(failed("timeout", "uncertain"));
+    assert.equal(ask(l), "NEXUS_CLOUD_MAX_COST_USD cannot be enforced: 1 earlier cloud request(s) have no known cost; restart the process or remove NEXUS_CLOUD_MAX_COST_USD, or use NEXUS_CLOUD_MAX_TOKENS");
+  });
+  test("negative, NaN and infinite costs are unknown, not a budget shift", () => {
+    for (const bad of [-5, NaN, Infinity, -Infinity]) {
+      const l = cap();
+      l.record(proto("openai-chat", { inputTokens: 1, outputTokens: 1, costUsd: bad }, { providerId: "openrouter" }));
+      assert.match(ask(l) ?? "", /1 earlier cloud request\(s\) have no known cost/, String(bad));
+      assert.equal(l.cloudTotals().costUsd, 0, String(bad));
+    }
+  });
+  test("a negative cost cannot offset a known one toward the cap", () => {
+    const l = cap();
+    l.record(proto("openai-chat", { inputTokens: 1, outputTokens: 1, costUsd: 1 }, { providerId: "openrouter" }));
+    l.record(proto("openai-chat", { inputTokens: 1, outputTokens: 1, costUsd: -100 }, { providerId: "openrouter" }));
+    assert.match(ask(l) ?? "", /no known cost|cost limit reached/);
+    assert.equal(l.cloudTotals().costUsd, 1);
+  });
+  test("the provider-scoped message names the provider; the global message carries no request data", () => {
+    const rec = proto("openai-chat", { inputTokens: 7, outputTokens: 9 }, { providerId: "vendor", requestId: "secret-id", selectedModel: "secret-model" });
+    const g = cap();
+    g.record(rec);
+    const global = g.admit("n", 1, true, "vendor", "m") ?? "";
+    assert.doesNotMatch(global, /vendor|secret|\b7\b|\b9\b/);
+    const p = scoped("provider", { maxCostUsd: 1 });
+    p.record(rec);
+    const scopedMsg = p.admit("n", 1, true, "vendor", "m") ?? "";
+    assert.match(scopedMsg, /vendor/);
+    assert.doesNotMatch(scopedMsg, /secret|\b7\b|\b9\b/);
   });
 });

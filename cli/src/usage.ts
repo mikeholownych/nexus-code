@@ -120,9 +120,14 @@ function emptyUsageTotals(): UsageTotals {
  * already include cached tokens in input.
  */
 function chargedInputTokens(r: InferenceReceipt): number {
-  const input = r.usage?.inputTokens ?? 0;
+  const input = tokenCount(r.usage?.inputTokens);
   const apart = r.protocol === "anthropic-messages" || r.protocol === "bedrock-converse";
-  return apart ? input + (r.usage?.cachedInputTokens ?? 0) + (r.usage?.cacheWriteTokens ?? 0) : input;
+  return apart ? input + tokenCount(r.usage?.cachedInputTokens) + tokenCount(r.usage?.cacheWriteTokens) : input;
+}
+
+/** A provider-reported token count; a negative or non-finite value must never shift a budget, so it counts as 0. */
+function tokenCount(n: number | undefined): number {
+  return n !== undefined && Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 /** Add one cloud receipt to aggregate accounting without retaining its request-level details. */
@@ -132,14 +137,17 @@ function addReceiptToTotals(t: UsageTotals, r: InferenceReceipt, priceForProvide
   t.requests++;
   const charged = chargedInputTokens(r);
   t.inputTokens += charged;
-  t.outputTokens += r.usage?.outputTokens ?? 0;
+  t.outputTokens += tokenCount(r.usage?.outputTokens);
   // The cache share is claimed only when the provider reported cache counts (reads or writes).
   if (r.usage?.cachedInputTokens !== undefined || r.usage?.cacheWriteTokens !== undefined) {
-    t.cachedTokens += r.usage.cachedInputTokens ?? 0;
+    t.cachedTokens += tokenCount(r.usage.cachedInputTokens);
     t.cacheReportedPromptTokens += charged;
   }
-  // A cost counts as known only when the provider reported an amount (zero is an amount).
-  const reportedCost = r.costConfidence === "provider-reported" ? r.usage?.costUsd : undefined;
+  // A request that demonstrably did not run (the client typed it NOT_EXECUTED: HTTP 4xx answers, refused connections) has no cost to know.
+  if (r.outcome === "failed" && r.usageConfidence === "none" && !r.usage) return;
+  // A cost counts as known only when the provider reported a finite, non-negative amount (zero is an amount).
+  const cost = r.costConfidence === "provider-reported" ? r.usage?.costUsd : undefined;
+  const reportedCost = cost !== undefined && Number.isFinite(cost) && cost >= 0 ? cost : undefined;
   if (reportedCost !== undefined) t.costUsd += reportedCost;
   else if (priceForProvider !== undefined) {
     // Per-provider limits count a request the provider did not price at the snapshot's price for the model that ran.
@@ -208,7 +216,7 @@ export class UsageLedger {
     }
     if (maxCostUsd !== undefined) {
       if (!costReported) return `NEXUS_CLOUD_MAX_COST_USD is set but this provider does not report cost, so the limit cannot be enforced; use NEXUS_CLOUD_MAX_TOKENS instead`;
-      if (t.unpricedRequests > 0) return `NEXUS_CLOUD_MAX_COST_USD cannot be enforced: ${t.unpricedRequests} earlier cloud request(s) have no known cost`;
+      if (t.unpricedRequests > 0) return `NEXUS_CLOUD_MAX_COST_USD cannot be enforced: ${t.unpricedRequests} earlier cloud request(s) have no known cost; restart the process or remove NEXUS_CLOUD_MAX_COST_USD, or use NEXUS_CLOUD_MAX_TOKENS`;
       if (t.costUsd >= maxCostUsd) return `cloud cost limit reached (NEXUS_CLOUD_MAX_COST_USD=${maxCostUsd}; $${t.costUsd.toFixed(4)} reported)`;
     }
     this.reserved.set(requestId, estimatedTokens);
