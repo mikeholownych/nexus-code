@@ -217,3 +217,67 @@ time.sleep(12)
     assert_eq!(std::fs::read(dir.join("term")).unwrap(), b"T");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn terminal_shutdown_refuses_late_pipe_and_pty_launches() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("closing-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
+        .current_dir(&dir)
+        .args(["--workspace", ".", "rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    let anchor = r#"
+import os, signal, time
+mark = os.open("closing", os.O_CREAT | os.O_WRONLY, 0o600)
+signal.signal(signal.SIGTERM, lambda *_: os.write(mark, b"T"))
+open("ready", "x").close()
+time.sleep(10)
+"#;
+    let request = |id, script: &str, pty| {
+        json!({
+            "id": id, "method": "run_command", "params": {
+                "command": "python3", "argv": ["python3", "-I", "-c", script],
+                "pty": pty, "timeout_secs": 30
+            }
+        })
+    };
+    let wait = |file, size| {
+        let start = Instant::now();
+        while !std::fs::metadata(dir.join(file)).is_ok_and(|m| m.len() == size) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    writeln!(input, "{}", request(1, anchor, false)).unwrap();
+    wait("ready", 0);
+    // Only this test's live, unreaped worker receives SIGTERM.
+    assert_eq!(
+        unsafe { libc::kill(worker.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    wait("closing", 1);
+    for (id, pty) in [(2, false), (3, true)] {
+        let late = "open('unexpected', 'a').close()";
+        writeln!(input, "{}", request(id, late, pty)).unwrap();
+    }
+    // Keep input open so the signal path owns shutdown.
+    let output = worker.wait_with_output().unwrap();
+    drop(input);
+    assert_eq!(output.status.code(), Some(143));
+    assert!(!dir.join("unexpected").exists());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        stdout.matches("worker is shutting down").count(),
+        2,
+        "{stdout}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
