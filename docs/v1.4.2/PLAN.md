@@ -135,6 +135,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.
 
+**[IN_PROGRESS - codex] [owner: codex] DR240 D470, D471** Follow DR239 at `d75e12baa`. Scope `cli/src/audit_export.ts`, `cli/src/security.ts`, `cli/test/audit_export.test.ts`, `cli/test/audit_command.test.ts`, `docs/v1.4.2/PLAN.md`. New receipt imports require the current v4 result envelope and matching verdict and exit fields. Earlier schemas give sandbox and review fields different meanings under `docs/protocol/VERIFY_RESULT_VERSIONS.json`. Verification of existing bundles is unchanged. Apply persistence protection before linking new attempts. Never re-sign history.
+
 ## Coordination and review
 
 1. Fetch `origin/release/v1.4.2` before each slice and record the exact base SHA. Verify the PR targets `release/v1.4.2` and that CI tested its current merge candidate. At the baseline above, [AGENTS.md](../../AGENTS.md#release-branches-from-v130) still names v1.4.1. Reconcile that repository-wide guidance before implementation. Earlier release scope and publication authority remain unchanged.

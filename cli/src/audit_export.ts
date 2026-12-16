@@ -61,6 +61,10 @@ import {
   type AuditChainedLogInput,
   type WrittenAuditBundle,
 } from "./core/audit_bundle.js";
+import { decodeStrictUtf8, parseStrictJson } from "./core/strict_json.js";
+import {
+  VERIFY_REASONS, VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, verifyExitNameFor, verifyVerdictFor, type VerifyReason,
+} from "./verify_contract.js";
 import { getBuildIdentity } from "./build_identity.js";
 import { computeCandidateIdentitySync } from "./core/candidate.js";
 import { verifyCheckout } from "./core/checkout_trust.js";
@@ -189,6 +193,43 @@ const printable = (value: string): string => {
 };
 const errorCode = (err: unknown): string => (err && typeof (err as { code?: unknown }).code === "string" ? (err as { code: string }).code : err instanceof Error ? err.name : "error");
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+// New imports use the current result envelope. A VerifyJsonError has no
+// verdict. Existing bundles remain byte-verified without reinterpreting them.
+function isVerifyReceipt(value: unknown): boolean {
+  if (!isObject(value) || value.schema_version !== VERIFY_RESULT_SCHEMA_VERSION) return false;
+  const { reason, verdict, limits, typecheck, guard, review } = value;
+  if (reason !== undefined && (typeof reason !== "string" || !Object.hasOwn(VERIFY_REASONS, reason))) return false;
+  const knownReason = reason as VerifyReason | undefined;
+  if (verdict !== verifyVerdictFor(knownReason) || value.exitCode !== verifyExitCode(verifyExitNameFor(knownReason))) return false;
+  const strings = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string");
+  const count = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+  if (typeof value.nexusVersion !== "string" || typeof value.startedAt !== "string" ||
+      !count(value.durationMs) || !count(value.changedFileCount) ||
+      ![value.changedFiles, value.deliverables, value.approvedVerificationEdits,
+        value.linkedDependencyDirs, value.environment].every(strings)) return false;
+  if (typeof value.outcome !== "string" ||
+      !["VERIFIED", "REGRESSION_FREE", "UNVERIFIED", "NOT_ESTABLISHED"].includes(value.outcome)) return false;
+  if (!isObject(limits) || !count(limits.maxTreeFiles) || !count(limits.maxTreeBytes) ||
+      typeof limits.timeoutSecs !== "number" || !Number.isFinite(limits.timeoutSecs) || limits.timeoutSecs < 0) return false;
+  if (!isObject(typecheck) || typeof typecheck.status !== "string" ||
+      !["NOT_RUN", "PASSED", "FAILED", "TIMED_OUT", "ENVIRONMENT", "NOT_APPLICABLE", "PREEXISTING", "UNAVAILABLE"].includes(typecheck.status)) return false;
+  if (!isObject(guard) || typeof guard.complete !== "boolean" || typeof guard.status !== "string" ||
+      !["NOT_RUN", "BLOCKED", "CLEAR"].includes(guard.status) || !Array.isArray(guard.findings) ||
+      !guard.findings.every(finding => isObject(finding) && typeof finding.path === "string" &&
+        typeof finding.class === "string" && typeof finding.kind === "string" &&
+        typeof finding.requiresApproval === "boolean" && typeof finding.approved === "boolean")) return false;
+  if (!isObject(review) || (review.status !== "NOT_RUN" && !(review.status === "COMPLETE" &&
+      (review.verdict === "ACCEPT" || review.verdict === "REJECT") && strings(review.verifiedObservations) &&
+      strings(review.unprovenCriteria) && strings(review.scopeViolations) && typeof review.reviewerConfidenceNote === "string" &&
+      Array.isArray(review.suspectedDefects) && review.suspectedDefects.every(item =>
+        isObject(item) && typeof item.path === "string" && typeof item.description === "string")))) return false;
+  return Array.isArray(value.runs) && value.runs.every(run => isObject(run) &&
+    (run.phase === "base" || run.phase === "head" || run.phase === "base_tests_on_head") &&
+    typeof run.passed === "boolean" && typeof run.timedOut === "boolean" && typeof run.executedTests === "boolean" &&
+    typeof run.outputSha256 === "string" && typeof run.outputTruncated === "boolean" && count(run.durationMs) &&
+    (run.exitCode === null || Number.isSafeInteger(run.exitCode)));
+}
 
 /** Why `id` cannot name a task, a session or a flight; undefined when it can. Checked before any path is built from it. */
 export function auditIdProblem(id: unknown): string | undefined {
@@ -608,11 +649,11 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
     const bytes = result.bytes;
     let receipt: unknown;
     try {
-      receipt = JSON.parse(bytes.toString("utf8"));
+      receipt = parseStrictJson(decodeStrictUtf8(bytes));
     } catch {
       receipt = undefined;
     }
-    if (!isObject(receipt) || typeof receipt.verdict !== "string") usage(`--receipt-file ${printable(String(file))} is not a \`nexus verify\` result document (a JSON object with a verdict)`);
+    if (!isVerifyReceipt(receipt)) usage(`--receipt-file ${printable(String(file))} is not a \`nexus verify\` result document (expected a complete v${VERIFY_RESULT_SCHEMA_VERSION} result with matching verdict and exit code)`);
     receipts.push({ path: artefactPath, source });
     asWritten(artefactPath, "verify_receipt", bytes);
   }

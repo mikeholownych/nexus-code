@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { generateKeyPairSync } from "node:crypto";
+import { BASE_FILES, consumeResult, head, runCli, withRepos } from "./helpers/verify_fixture.js";
 import { AUDIT_EXIT_CODES } from "../src/audit_contract.js";
 import { AUDIT_STANDARD_REDACTION_NOTE } from "../src/audit_export.js";
 import { AUDIT_UNSIGNED_CAVEAT } from "../src/core/audit_bundle.js";
@@ -76,7 +77,11 @@ test("the manual's audit exit-code table is the exported table, and points at do
 test("the round trip through the commands: export a saved task, verify it, alter one byte of each kind of payload", async () => {
   const subject = savedSubject();
   const receipt = path.join(subject.root, "verify-receipt.json");
-  fs.writeFileSync(receipt, `${JSON.stringify({ schema_version: 1, verdict: "VERIFIED", exitCode: 0 }, null, 2)}\n`);
+  await withRepos([BASE_FILES], async repo => {
+    const commit = head(repo);
+    const result = consumeResult(await runCli(["-w", repo, "--base", commit, "--head", commit, "--receipt", receipt, "--json"]));
+    assert.equal(result.reason, "NOTHING_TO_VERIFY");
+  });
   const before = snapshot(path.join(subject.root, "state"));
   const dir = subject.out("exported");
   const exported = await runAudit(["export", subject.id, "--out", dir, "--receipt-file", receipt], stateEnv(subject));
