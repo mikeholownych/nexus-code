@@ -258,3 +258,71 @@ for (const scenario of ["non-Git", "blocked", "foreign", "missing", "invalid con
     }
   });
 }
+
+for (const scenario of ["no verifier", "no changes", "empty", "skipped", "timeout", "failed", "missing identity",
+  "malformed patch", "stale patch", "wrong test", "valid patch", "real sandbox"]) {
+  test("DR19 benchmark evidence: " + scenario, { skip: scenario === "real sandbox" && process.platform !== "linux" }, async t => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "benchmark-")));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "fixture@example.invalid");
+    fs.writeFileSync(path.join(repo, "answer.cjs"), "module.exports = 0;\n");
+    if (scenario !== "no verifier") {
+      fs.writeFileSync(path.join(repo, "Makefile"), "test:\n\tenv -u NODE_TEST_CONTEXT node --test --test-reporter=tap answer.test.cjs\n");
+    }
+    const spec = path.join(repo, "answer.test.cjs");
+    fs.writeFileSync(spec, "// base\n");
+    git("add", "-A");
+    git("commit", "-qm", "base");
+    fs.appendFileSync(spec, "require('node:test')('answer', () => require('node:assert').equal(require('./answer.cjs'), 42));\n");
+    const patch = git("diff", "--", "answer.test.cjs");
+    git("restore", "--", "answer.test.cjs");
+    let calls = 0;
+    let tracker: CandidateTracker | undefined;
+    t.mock.method(AutonomousAgent.prototype, "run", async function (this: AutonomousAgent) {
+      const cwd = this.getConfig().workspace;
+      if (scenario !== "no changes") fs.writeFileSync(path.join(cwd, "answer.cjs"), "module.exports = 42;\n");
+      tracker = this.candidateTracker;
+      if (scenario === "missing identity") t.mock.method(tracker!, "computeCandidateIdentitySync", () => { throw new Error("missing"); });
+      if (scenario !== "real sandbox") t.mock.method(this.getBridge(), "executeTool", async () => {
+        calls++;
+        const empty = scenario === "empty";
+        const skip = scenario === "skipped";
+        const name = scenario === "wrong test" ? "another" : "answer";
+        const stdout = (empty ? "" : "ok 1 - " + name + (skip ? " # SKIP" : "") + "\n") +
+          "# tests " + Number(!empty) + "\n# suites 0\n# pass " + Number(!empty && !skip) +
+          "\n# fail 0\n# cancelled 0\n# skipped " + Number(skip) + "\n# todo 0\n";
+        return { success: true, output: JSON.stringify({ exit_code: scenario === "failed" ? 1 : 0, timed_out: scenario === "timeout", stdout }) };
+      });
+      return { execution: "COMPLETED" };
+    });
+    const invalid = scenario === "malformed patch" || scenario === "stale patch";
+    const valid = scenario === "valid patch" || scenario === "real sandbox";
+    const withPatch = invalid || valid || scenario === "wrong test";
+    const config = buildConfig({ workspace: repo, model: "fixture", endpoint: "http://127.0.0.1:1/v1", sandbox: "auto" });
+    const summary = await new BenchmarkEvaluator(repo).runBenchmark([{
+      instance_id: "sample", repo: "fixture", problem_statement: "edit",
+      test_patch: scenario === "malformed patch" ? "invalid patch" : scenario === "stale patch" ?
+        patch.replace(" // base", " // stale") : withPatch ? patch : undefined,
+      fail_to_pass: withPatch ? '["answer"]' : undefined,
+    }], config);
+    const [row] = summary.results;
+    assert.equal(summary.resolvedCount, Number(valid), row.error ?? row.testOutput);
+    assert.equal(summary.errorCount, Number(invalid), row.error);
+    assert.equal(summary.unresolvedCount, Number(!valid && !invalid));
+    assert.equal(row.resolved, valid);
+    assert.equal(Boolean(row.validationReceipt), valid);
+    assert.ok(tracker);
+    assert.equal(Boolean(tracker.getActiveReceipt()), valid);
+    if (valid) {
+      assert.equal(tracker.getActiveReceipt()?.receiptId, row.validationReceipt?.receiptId);
+      assert.match(row.patchDiff!, /answer\.cjs/);
+      assert.doesNotMatch(row.patchDiff!, /answer\.test\.cjs/);
+    }
+    if (invalid || scenario === "no verifier") assert.equal(calls, 0);
+    assert.equal(git("status", "--porcelain"), "");
+    assert.equal(fs.readFileSync(spec, "utf8"), "// base\n");
+  });
+}

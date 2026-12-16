@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { AutonomousAgent } from "./agent.js";
 import { HarnessConfig, MAX_CONTINUATION_STEPS } from "./types.js";
-import { runTestSuiteWithExecutor } from "./tester.js";
+import { hasExecutedTests, runTestSuiteWithExecutor } from "./tester.js";
 import { WorktreeManager, WorktreeCreateResult } from "./worktree.js";
 import pc from "picocolors";
 import { redactDiagnosticForOutput } from "./core/persistence_protection.js";
@@ -86,6 +86,31 @@ export function recordEvaluationReceiptIfIdentified(
     },
     materialDependencies: [],
   });
+}
+
+/** SWE-bench accepts lists or JSON-encoded lists of exact test names.
+ * A suite total cannot establish that the specified tests actually ran. */
+function requiredTestsPassed(instance: SweBenchInstance, output: string): boolean {
+  const required = new Set<string>();
+  for (const field of [instance.fail_to_pass, instance.pass_to_pass]) {
+    if (field === undefined) continue;
+    let names: unknown = field;
+    if (typeof field === "string") {
+      try {
+        names = JSON.parse(field);
+      } catch {
+        if (field.trimStart().startsWith("[")) return false;
+        names = [field];
+      }
+    }
+    if (!Array.isArray(names) || names.some(n => typeof n !== "string" || !n.trim())) return false;
+    for (const name of names) required.add(name);
+  }
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^\s*(?:ok \d+ - (.+?)|✔ (.+?)(?: \([\d.]+ms\))?|(.+?) PASSED(?:\s+\[.*\])?|test (.+?) \.\.\. ok|(.+?) \.\.\. ok)$/.exec(line);
+    if (match && !/\s#\s*(?:SKIP|TODO)\b/i.test(line)) required.delete(match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5]);
+  }
+  return required.size === 0;
 }
 
 function candidateIdentityFailureGuidance(error: unknown): string {
@@ -237,9 +262,6 @@ export class BenchmarkEvaluator {
       } catch {}
 
       // 4. If gold test patch exists, apply test patch to verify fix
-      let testOutput = "";
-      let testsPassed = false;
-
       if (instance.test_patch) {
         try {
           execFileSync("git", ["apply", "--check", "-"], {
@@ -252,17 +274,24 @@ export class BenchmarkEvaluator {
             input: instance.test_patch,
             stdio: ["pipe", "ignore", "ignore"],
           });
-        } catch {}
+        } catch {
+          throw new Error("Evaluation test patch could not be checked or applied");
+        }
       }
 
       // 5. Run test suite to verify resolution in candidate workspace
       const bridge = agent.getBridge();
       const testRes = await runTestSuiteWithExecutor(
         evalWorkspace,
-        (command) => bridge.executeTool("run_command", { command, timeout_secs: 120 }),
+        (command) => bridge.executeTool("run_command", {
+          command,
+          ...(config.verifierTimeoutSecs !== undefined ? { timeout_secs: config.verifierTimeoutSecs } : {}),
+        }),
       );
-      testsPassed = testRes.success || testRes.command === "none";
-      testOutput = testRes.rawOutput || "";
+      const testOutput = testRes.rawOutput || "";
+      const testsPassed = patchDiff.trim().length > 0 && testRes.command !== "none" &&
+        testRes.success && testRes.exitCode === 0 && !testRes.timedOut && !testRes.executorFailed &&
+        hasExecutedTests(testOutput) && requiredTestsPassed(instance, testOutput);
 
       validationReceipt = recordEvaluationReceiptIfIdentified(
         candidateTracker,
@@ -275,8 +304,7 @@ export class BenchmarkEvaluator {
 
       const durationMs = Date.now() - t0;
       const tokensConsumed = agent.getTokenStats();
-      const hasCodeChanges = patchDiff.trim().length > 0;
-      const resolved = Boolean(validationReceipt) && testsPassed && (hasCodeChanges || testRes.command === "none");
+      const resolved = Boolean(validationReceipt);
 
       result = {
         instanceId: instance.instance_id,
