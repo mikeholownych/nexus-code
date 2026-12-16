@@ -50,3 +50,9 @@ Direct RPC controls using the Python fixture in `core/tests/pty_deadline.rs` wit
 | Close worker input after 100 ms | Worker exited 0 after 2170 ms, no reply observed |
 
 Every worker exited 0. All five prior direct controls passed again. The elapsed delays describe the observed run. The automated regression uses the readiness marker and checks output and outcome. The changed-file format check, locked workspace test compilation, strict Clippy and binary build exited 0. Suite execution remains pending. The lifecycle guard covers active Unix PTY requests only. Lingering groups, background services and pipes still need separate identity guarantees.
+
+## Foreground pipe parity
+
+On combined tree `d66ba0b8611ec4314b4ff0c6e789b9f2911a39ea` the same fixture with pty false reported both cancellation and timeout in all three timing cases. A cancel after 2080 ms was accepted and two cleanup lines were observed. The worker exited 0 in each case.
+
+At `1792287a0b4fd12152f190f1da160f6074330861` the four controls above passed for both pipes and PTYs, including a single cleanup line and refused late cancellation in each mode. All eight workers exited 0. The foreground guard now spans both modes. Long-lived services, lingering groups, detached sessions and remote hosts remain outside this guarantee. The locked workspace test compilation, strict Clippy, binary build and changed-file format check exited 0. Full local execution remains pending.
