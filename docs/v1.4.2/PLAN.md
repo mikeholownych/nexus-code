@@ -4,6 +4,8 @@
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
+**[IN_PROGRESS - codex] [owner: codex] DR165 D331** from `da4ac8588`. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts` and `docs/v1.4.2/PLAN.md`. Generate the Cargo inventory in private per-run storage and preserve existing checkout files through failure, interruption and concurrent generation.
+
 Start with [the release specification](SPEC.md). Ship one compatible Nexus release with an optional Desktop installation, a bundled multi-platform runtime, Linux SSH support and the complete December 15 remediation scope. The implementation backlog is [16 Desktop packages](DESKTOP_IMPLEMENTATION.md), [four goal phases](#goal-redesign), [four rules phases](#markdown-rules), [13 priority enhancements](#operator-priorities) and [259 remediation slices](QUEUE.md). The slice count does not predict calendar duration or establish 259 confirmed fixes.
 
 ### Execution defaults across all workstreams
@@ -140,8 +142,6 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 3. Follow [repository instructions](../../AGENTS.md) and [claims](../v1.0.0/CONCURRENCY.md). Use one dedicated claimed worktree per slice. Serialize shared files, especially sidecar, protocol, agent, CLI routing, operation Git, TUI, test tiers, CI and packaging. Register new shared schemas and lockfiles before parallel writes. Coordinate resource-heavy suites and inference separately.
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
-
-**[IN_PROGRESS - codex] [owner: codex] DR165 D331** from `da4ac8588`. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts` and `docs/v1.4.2/PLAN.md`. Generate the Cargo inventory in private per-run storage and preserve existing checkout files through failure, interruption and concurrent generation.
 
 ## Rollback and stop conditions
 
