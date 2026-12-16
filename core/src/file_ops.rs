@@ -4289,11 +4289,39 @@ mod tests {
     }
 
     #[test]
-    fn dr04_residual_mixed_endings_are_normalised_to_crlf() {
-        // KNOWN RESIDUAL RISK (pre-existing, outside the DR04 contract): when a file holds
-        // any CRLF, every line ending is rewritten as CRLF, including untouched LF lines.
-        // This test documents the current behaviour; fixing it needs its own defect row.
-        assert_patch(b"a\nb\r\nc\n", "@@ -1 +1 @@\n-a\n+A\n", b"A\r\nb\r\nc\r\n");
+    fn dr59_preserves_mixed_endings_and_unterminated_tail() {
+        assert_patch(b"a\nb\r\nc\n", "@@ -1 +1 @@\n-a\n+A\n", b"A\nb\r\nc\n");
+        let patch = "@@ -2 +2 @@\n-b\n+B\n@@ -4 +4 @@\n-d\n+D\n";
+        assert_patch(b"a\r\nb\nc\r\nd", patch, b"a\r\nB\nc\r\nD");
+        assert_patch(b"a\nb\r\nc\nd\r\n", patch, b"a\nB\r\nc\nD\r\n");
+        assert_patch(
+            b"a\nb\r\nc\n",
+            "@@ -1,3 +1,4 @@\n+x\n a\n-b\n+B\n c\n",
+            b"x\na\nB\r\nc\n",
+        );
+        assert_patch(b"a\r\nb", "@@ -2 +1,0 @@\n-b\n", b"a\r\n");
+    }
+
+    #[test]
+    fn dr59_accepts_single_text_diff_and_refuses_unsupported_metadata() {
+        let headers =
+            "diff --git a/f.txt b/f.txt\nindex 1234567..abcdef0 100644\n--- a/f.txt\n+++ b/f.txt\n";
+        let patch = format!("{headers}@@ -1 +1 @@\n-a\n+A\n");
+        assert_patch(b"a\n", &patch, b"A\n");
+        assert_patch_rejected(b"a\n", &patch.replace("f.txt", "g.txt"));
+        assert_patch_rejected(b"a\n", &patch.replace("1234567", "bad-hash"));
+        assert_patch_rejected(b"a\n", &format!("{patch}{patch}"));
+        assert_patch_error_contains(b"a\n", "GIT binary patch\nliteral 1\n", &["binary"]);
+        assert_patch_error_contains(
+            b"a\n",
+            "Binary files a/f.txt and b/f.txt differ\n",
+            &["binary"],
+        );
+        assert_patch(
+            b"-- a/foo\n",
+            "@@ -1 +1 @@\n--- a/foo\n+++ b/bar\n",
+            b"++ b/bar\n",
+        );
     }
 
     #[test]
