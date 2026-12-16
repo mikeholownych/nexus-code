@@ -165,6 +165,11 @@ impl LivePresentation {
         (false, None)
     }
 
+    #[cfg(test)]
+    pub(super) fn inspector_position(&self) -> (bool, usize) {
+        (self.inspector_focus, self.inspector.selected_file())
+    }
+
     pub fn inspector_visible(&self, width: u16) -> bool {
         self.inspector.is_visible(width)
     }

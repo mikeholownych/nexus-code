@@ -1504,6 +1504,29 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
             term.backend().to_string()
         };
         let seed = |app: &mut LiveApp| {
+            app.state.session_files = Some(crate::protocol::SessionFiles {
+                total: 2,
+                added: Some(8),
+                removed: Some(2),
+                files: ["one.rs", "two.rs"]
+                    .into_iter()
+                    .map(|path| crate::protocol::SessionFile {
+                        path: path.into(),
+                        added: Some(4),
+                        removed: Some(1),
+                    })
+                    .collect(),
+            });
+            // Focus and select while connected. The crash screen owns these keys.
+            let crashed = std::mem::replace(&mut app.state.link, Link::Ready);
+            for key in [
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            ] {
+                assert!(app.presentation.on_key(&mut app.state, 160, key).0);
+            }
+            app.state.link = crashed;
+            assert_eq!(app.presentation.inspector_position(), (true, 1));
             app.presentation.record_turn(
                 Some("prior-id"),
                 Some(&serde_json::json!({"inputTokens":1234,"outputTokens":567})),
@@ -1513,6 +1536,8 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
             assert!(old.contains("prior-id") && old.contains("1234 in / 567 out"));
         };
         let clean = |app: &mut LiveApp| {
+            assert!(app.state.session_files.is_none());
+            assert_eq!(app.presentation.inspector_position(), (false, 0));
             let text = screen(app);
             for stale in ["prior-id", "1234 in / 567 out", "VERIFIED"] {
                 assert!(!text.contains(stale), "{text}");

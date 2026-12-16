@@ -7,3 +7,41 @@ Send a verified result with prior-id and 1234 input and 567 output tokens. Crash
 - Base retained prior-id and the old usage on idle and failed reconnects. With focus the first restart key was swallowed and cleanup had to release focus.
 - Node 22.22.2 and 24.21.0 each passed all three patched controls. The first restart key started a replacement, no stale receipt or usage remained and all four successful reconnects displayed the new receipt and usage. Six viewers exited 0.
 - Rust controls additionally exercise a failed spawn, retained transcript entry and crash key dispatch. Automated execution, independent review and installed acceptance pending.
+
+## Replay from the repository root on Linux x86_64
+
+Use a Rust toolchain, Python 3 and npm. The original driver and sidecar are
+`restart.py` and `restart.mjs` in this directory. The second fixture
+`restart-fixed.mjs` also emits the idle event after the fresh turn
+(SHA-256 `becf11b4417bb6522ae76549d6b331f95b09c70601247659ef1efd7cd4229dc7`).
+
+```sh
+set -e
+D=$(mktemp -d)
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_TARGET_DIR="$D/target" HOME="$D/home"
+mkdir -p "$HOME"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+cargo build --locked --manifest-path core/Cargo.toml --bin nexus-tui
+for v in 22.22.2 24.21.0; do
+  npm install --prefix "$D/node-$v" --no-fund --no-audit --ignore-scripts --fetch-retries=1 "node-linux-x64@$v"
+done
+E="$PWD/docs/evidence/v1.4.2/defects/DR81/D160/attempt-1"
+export PYTHONPATH="$PWD/cli/test/helpers" PYTHONDONTWRITEBYTECODE=1
+for v in 22.22.2 24.21.0; do
+  node_bin="$D/node-$v/node_modules/node-linux-x64/bin/node"
+  "$node_bin" --version
+  for fixture in restart.mjs restart-fixed.mjs; do
+    export HOME="$(mktemp -d)"
+    export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+    python3 "$E/restart.py" "$CARGO_TARGET_DIR/debug/nexus-tui" "$E/$fixture" "$node_bin"
+  done
+done
+```
+
+Read each printed frame as well as the exit status. Expect `idle`, `fail`
+and `focus` to show `attempt 2` and viewer exit 0. An `attempt 1` fails
+the control even if the driver's cleanup retry succeeds. The transcript
+may retain `history-prior-id`. Reject prior-id in the evidence panel or
+stale usage (`1234 in`). Both successful modes must reach fresh-id and
+88 input tokens before the driver exits.
