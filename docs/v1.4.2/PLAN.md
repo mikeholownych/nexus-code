@@ -131,6 +131,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR93 · D186–188** after #1440 at `1bfe7027c`. Scope `cli/src/worktrunk/core.ts`, `cli/src/worktrunk/merge.ts`, `cli/test/worktrunk_merge.test.ts`, `cli/test/worktrunk_review.test.ts` and `docs/v1.4.2/PLAN.md`. Preserve offline task registrations, late ignored output and unfinished operations.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR94 · D189–190** after #1441 at `6c07aaa8e`. Scope `cli/src/worktrunk/merge.ts`, `cli/src/worktrunk/verification.ts`, `cli/test/worktrunk_merge.test.ts`, `cli/test/worktrunk_receipt.test.ts`, `docs/WORKTREES.md`, `docs/v1.4.2/PLAN.md`. Preserve staged content and replay commits without patch-ID skipping.
+
 - **Q3 · P2 · stages 3–4, after Q2 candidate binding.** Connect `TUI/diff_view.rs`, `TUI/live.rs`, `TUI/live_state.rs` and `TUI/protocol.rs` to `sidecar.ts`, `core/session_diff.ts`, `checkpoint.ts` and `worktrunk/verification.ts`. Review, comment on and reject individual hunks before signing. Demonstrate precise reversal, conflict refusal, safe undo and fresh verification after edits.
 
 ### Integration order
