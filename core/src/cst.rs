@@ -93,6 +93,30 @@ struct LexicalState {
     quote: Option<&'static str>,
 }
 
+// A TypeScript postfix assertion still ends an expression, so the slash
+// after it divides. Prefix negation instead expects a new expression.
+fn can_start_regex(prefix: &str, typescript: bool) -> bool {
+    let mut before = prefix;
+    if typescript {
+        while let Some(rest) = before.strip_suffix('!') {
+            before = rest.trim_end();
+        }
+    }
+    let keyword = |word| {
+        before.strip_suffix(word).is_some_and(|rest| {
+            !rest.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+        })
+    };
+    before.is_empty()
+        || before.ends_with(['=', '(', ':', ',', '[', '!', '?', '>'])
+        || keyword("return")
+        || (before != prefix
+            && (before.ends_with([';', '{', '&', '|', '+', '-', '*', '%', '^', '~', '<'])
+                || ["throw", "yield", "await", "void", "typeof", "case"]
+                    .into_iter()
+                    .any(keyword)))
+}
+
 // Only called at expression starts. Slashes inside character classes and
 // escaped slashes cannot close a JavaScript regular expression.
 fn after_regex_literal(input: &str) -> Option<&str> {
@@ -270,13 +294,7 @@ impl LexicalState {
                     if closable
                         .as_ref()
                         .is_none_or(|bits| bits[at / 8] & (1 << (at % 8)) != 0)
-                        && (prefix.is_empty()
-                            || prefix.ends_with(['=', '(', ':', ',', '[', '!', '?', '>'])
-                            || prefix.strip_suffix("return").is_some_and(|before| {
-                                !before.ends_with(|c: char| {
-                                    c.is_alphanumeric() || matches!(c, '_' | '$' | '.')
-                                })
-                            }))
+                        && can_start_regex(prefix, matches!(ext, "ts" | "tsx"))
                     {
                         if let Some(tail) = after_regex_literal(rest) {
                             rest = tail;
@@ -771,8 +789,26 @@ pub async fn live<'a>() {}"###,
     }
 
     #[test]
+    fn postfix_assertions_divide_while_negation_permits_regexes() {
+        for expr in ["a!", "a!!", "arr[0]!", "f() !", "obj.return!"] {
+            let code = format!(
+                "const n = 4; const a = 4;\nconst bad = n! / \"[\".length; const r = {expr} / `x/y`.length;\nexport function live() {{}}"
+            );
+            for limit in [None, Some(10)] {
+                let found = declarations(&code, "a.ts", None, "ts", limit);
+                assert_eq!(found.len(), 1, "{expr}");
+                assert_eq!(found[0].name, "live");
+            }
+        }
+        for prefix in ["const ok = !", "return !!", "const x = !!", "x && !"] {
+            let code = format!("{prefix} /`/.test(s);\nexport function live() {{}}");
+            assert_eq!(parse_cst_content(&code, "a.tsx", None, "tsx").len(), 1);
+        }
+    }
+
+    #[test]
     fn a_later_regex_can_still_close_after_an_unsuccessful_probe() {
-        let code = "const n = 4; const value = n! / \"[\".length; const re = /`/;\nexport function live() {}";
+        let code = "const n = 4; const value = /[; const re = /`/;\nexport function live() {}";
         for limit in [None, Some(10)] {
             let found = declarations(code, "a.ts", None, "ts", limit);
             assert_eq!(found.len(), 1);
