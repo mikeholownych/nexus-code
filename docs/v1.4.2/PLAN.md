@@ -14,6 +14,8 @@ Start with [the release specification](SPEC.md). Ship one compatible Nexus relea
 
 **[IN_PROGRESS - codex] [owner: codex] DR23 D39** from `da4ac8588`. Scope `cli/scripts/run_tests_driver.mjs`, `scripts/flake_report.mjs`, `cli/test/flake_report.test.ts` and `docs/v1.4.2/PLAN.md`. Attribute failures at each worker before the human-readable summaries interleave. Keep the legacy parser for archived logs.
 
+**[IN_PROGRESS - codex] [owner: codex] DR24 D40** after DR23 at `046b9c0c2`. Scope `cli/scripts/test_shards.mjs`, `cli/test/test_shards.test.ts` and `docs/v1.4.2/PLAN.md`. Include evaluator suites exactly once across four shards and their maintained wrapper.
+
 | If you are working on… | Read first | Record results in |
 |---|---|---|
 | Desktop interaction and visual identity | [Workbench](WORKBENCH.md), [diagram](WORKSPACE.svg) | WP06–13 evidence and installed journeys |
