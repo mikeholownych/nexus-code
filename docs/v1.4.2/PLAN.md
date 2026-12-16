@@ -37,6 +37,8 @@ The stages describe when evidence becomes usable. Begin independent red fixtures
 
 ## Goal redesign
 
+**[IN_PROGRESS - codex] [owner: codex] GOAL1 / C1 native stream capture** on `110713629`. Scope `core/src/runner.rs`, `core/Cargo.toml`, `core/Cargo.lock`, `docs/v1.4.2/PLAN.md`. Use streaming SHA-256 to bound memory. Preserve display text separately from optional foreground pipe metadata. The sidecar owns redaction, excerpt limits and verdicts. Target `release/v1.4.2` per owner direction over older branch guidance.
+
 **GOAL1–4 · Planned · No runtime changes in this specification.** Follow [the design and source audit](../GOAL_REDESIGN_V1_4_2.md) and [qualification matrix](ACCEPTANCE.md#goal-qualification). Use the existing operation scheduler and store. Coordinate the shared files below with the [remediation queue](QUEUE.md). A phase is a delivery milestone, not a single PR.
 
 | Phase and integration stage | Implementation tasks | Dependencies and exit |
