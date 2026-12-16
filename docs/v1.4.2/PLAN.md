@@ -61,7 +61,7 @@ Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep 
 
 Write failing controls with each phase. Record results under `docs/evidence/v1.4.2/RULES<n>/<attempt>/`. At intake review the proposed compatibility mode, config authority, budget ceilings and pre-receipt coverage. Serialize shared changes to Git helpers, config, agent, verification, sidecar and inspector modules.
 
-**[IN_PROGRESS - codex] [owner: codex] C2 · DR66 D127–128** from `da4ac8588`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Require test selection and case execution evidence before crediting a declared product.
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR66 D127–128** from `da4ac8588`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Also cover `cli/test/convergence_invariants.test.ts` after #1448 exposed an appended synthetic count that made the verifier a compound shell expression. Require test selection and case execution evidence before crediting a declared product.
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR67 D129–131** after #1447 at `d8fc55508`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Count each unittest and TAP report independently and recognize quiet pytest summaries.
 
