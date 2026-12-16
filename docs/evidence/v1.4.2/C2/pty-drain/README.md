@@ -128,3 +128,24 @@ compilation, strict Clippy and binary build exited 0.
 
 Missing or null IDs still need an internal registration identity at RPC
 dispatch. Do not infer coverage of these requests from the duplicate fix.
+
+## Anonymous command ownership
+
+At 492efa8b21cb93ad31e5f3e560745a814e275a38 the tracked entry point
+(core/src/runner.rs:792) allocates private keys for absent and null IDs
+on Unix. Neither the client ID nor its cancellation target can serialize
+to the private key syntax (core/src/main.rs:145–153,277–280). The same
+bookkeeping applies during a one-shot call without changing CLI output or
+installing an RPC shutdown handler. The untracked helper retains its
+original behavior. No change to main.rs was needed.
+
+The same four missing-ID and duplicate-ID controls that failed at
+35477a3a9 passed (4/4, exit 0). Simultaneous anonymous pipe and PTY
+children released their file locks on EOF and SIGTERM. Each run also
+refused three cancellation targets and preserved the three response
+identities for missing, null and a lookalike string ID. The inline RPC
+fixture in core/tests/pty_deadline.rs:340 covers EOF. The direct checks
+also passed the failure/retry and reuse sequence in each transport, two
+late refusals, two launches after ordinary cancellation, and eight
+disconnect cases. Formatting, workspace test compilation, strict Clippy
+and binary build exited 0. Full automated execution remains pending.
