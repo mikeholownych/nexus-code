@@ -92,6 +92,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 - **C3 · P2 · stages 2–4, after C1 and RULES2.** Build a stable prefix in `agent.ts`, `core/context_inventory.ts`, `core/tool_grammar_provider.ts` and `client.ts`. Share route identity with DX4 and fact revisions with M2. Compare serialized requests across turns, compaction and resume. Require byte-stable eligible content and immediate invalidation on any trust, model, tool, rule or memory change.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · Unix PTY deadline** from `415c39d72`. Scope `core/src/runner.rs`, `core/tests/pty_deadline.rs`, `docs/evidence/v1.4.2/C2/pty-drain/` and `docs/v1.4.2/PLAN.md`. Keep the existing tool deadline active while a descendant holds the terminal after leader exit. Preserve observed output and reap the owned leader after escalation. Integrate after #1405 and #1416. No agent deadline or new setting.
+
 ### Effective Durable Memory
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.

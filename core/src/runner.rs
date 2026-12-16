@@ -1010,12 +1010,41 @@ pub fn run_command_pty(
     }
     cmd.cwd(working_dir);
 
+    // On Unix the reader is a dup of the master. Make only that open
+    // file description nonblocking before launch, so cleanup can stop a
+    // read even if a process outside the group inherited the slave.
+    #[cfg(unix)]
+    let stop_reader = {
+        let fd = pair
+            .master
+            .as_raw_fd()
+            .ok_or("Missing PTY master descriptor")?;
+        // SAFETY: pair.master owns fd throughout both fcntl calls. The
+        // slave is a separate open file description and stays blocking.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(format!(
+                "Failed to configure PTY master: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    };
+    #[cfg(unix)]
+    let stopped = stop_reader.clone();
+    #[cfg(unix)]
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("Failed to clone PTY master reader: {e}"))?;
+
     let mut child = pair
         .slave
         .spawn_command(cmd)
         .map_err(|e| format!("Failed to spawn PTY child: {e}"))?;
     drop(pair.slave); // Required to ensure EOF when command terminates
 
+    #[cfg(not(unix))]
     let mut reader = pair
         .master
         .try_clone_reader()
@@ -1025,7 +1054,16 @@ pub fn run_command_pty(
         let mut capture = BoundedCapture::new();
         let mut chunk = [0u8; 8192];
         loop {
+            #[cfg(unix)]
+            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             match std::io::Read::read(&mut reader, &mut chunk) {
+                #[cfg(unix)]
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
                 Ok(n) => capture.push(&chunk[..n]),
             }
@@ -1054,7 +1092,21 @@ pub fn run_command_pty(
     let mut timed_out = false;
 
     let exit_status = loop {
-        match child.try_wait() {
+        // try_wait reaps the leader. Keep its PID reserved until the
+        // terminal drains, so an expired deadline still targets our group.
+        #[cfg(unix)]
+        if cancelled
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            stop_reader.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let status = if cfg!(unix) && !output_handle.is_finished() {
+            Ok(None)
+        } else {
+            child.try_wait()
+        };
+        match status {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if start.elapsed() > timeout {
@@ -1062,6 +1114,8 @@ pub fn run_command_pty(
                     if let Some(pgid) = pty_pgid {
                         registry::end_groups(&[pgid], Duration::from_millis(500));
                     }
+                    #[cfg(unix)]
+                    stop_reader.store(true, std::sync::atomic::Ordering::Relaxed);
                     let _ = child.kill();
                     timed_out = true;
                     let _ = child.wait();
