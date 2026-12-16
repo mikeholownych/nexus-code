@@ -330,6 +330,7 @@ mod registry {
 
     #[derive(Default)]
     struct State {
+        launching: HashSet<String>,
         running: HashMap<String, Running>,
         /// Groups still alive after their command returned (a `server &` the command started).
         lingering: HashSet<libc::pid_t>,
@@ -471,12 +472,33 @@ mod registry {
     // Never hold admission during the command lifetime or grace period.
     static CLOSED: std::sync::RwLock<bool> = std::sync::RwLock::new(false);
 
-    pub(super) fn admit_launch() -> Result<std::sync::RwLockReadGuard<'static, bool>, String> {
-        let admission = CLOSED.read().unwrap();
-        if *admission {
+    pub(super) struct Admission<'a> {
+        _guard: std::sync::RwLockReadGuard<'static, bool>,
+        key: Option<&'a str>,
+    }
+
+    impl Drop for Admission<'_> {
+        fn drop(&mut self) {
+            if let Some(key) = self.key {
+                state().lock().unwrap().launching.remove(key);
+            }
+        }
+    }
+
+    pub(super) fn admit_launch(key: Option<&str>) -> Result<Admission<'_>, String> {
+        let guard = CLOSED.read().unwrap();
+        if *guard {
             return Err("Cannot launch command: worker is shutting down".to_owned());
         }
-        Ok(admission)
+        // Reserve before spawning. Registration takes over exclusion on
+        // success, and dropping the guard releases failed launches too.
+        if let Some(key) = key {
+            let mut st = state().lock().unwrap();
+            if st.running.contains_key(key) || !st.launching.insert(key.to_owned()) {
+                return Err("Command request ID already active".to_owned());
+            }
+        }
+        Ok(Admission { _guard: guard, key })
     }
 
     pub fn shutdown(grace: Duration) -> usize {
@@ -893,7 +915,7 @@ pub fn run_command_tracked(
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
     #[cfg(unix)]
-    let admission = registry::admit_launch()?;
+    let admission = registry::admit_launch(key)?;
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to execute '{}' via {shell_name}: {e}", args.command))?;
@@ -1196,7 +1218,7 @@ pub fn run_command_pty(
         .map_err(|e| format!("Failed to clone PTY master reader: {e}"))?;
 
     #[cfg(unix)]
-    let admission = registry::admit_launch()?;
+    let admission = registry::admit_launch(key)?;
     let mut child = pair
         .slave
         .spawn_command(cmd)
