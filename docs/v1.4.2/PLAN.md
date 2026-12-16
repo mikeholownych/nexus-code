@@ -2,7 +2,9 @@
 
 **Planning only · 15 December 2026 · 0 of 513 defect contracts qualified here · Desktop unimplemented**
 
-**[IN_PROGRESS - codex] [owner: codex] DR157 D318–319** from `da4ac8588`. Scope `scripts/sync-version.mjs`, `scripts/check-version-only-diff.mjs`, `cli/test/version_only_diff.test.ts` and `docs/v1.4.2/PLAN.md`. Require explicit version fields across CLI and Cargo files. Validate the RC and generated candidate before comparing the stable tree.
+**[DONE - codex] [owner: codex] DR157 D318–319** from `da4ac8588`. Scope `scripts/sync-version.mjs`, `scripts/check-version-only-diff.mjs`, `cli/test/version_only_diff.test.ts` and `docs/v1.4.2/PLAN.md`. Require explicit version fields across CLI and Cargo files. Validate the RC and generated candidate before comparing the stable tree. Implementation e9ea17ff6.
+
+DR157 passed 2/2 promotion and tagged version checks on each Node 22 and 24, plus the CLI build, exit 0. The four original false passes now return 1. Combined Rust tree d8fa7afba passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
