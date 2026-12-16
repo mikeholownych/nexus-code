@@ -1125,6 +1125,9 @@ export class RustCoreBridge {
         this.workerBoxCache = { key, engine: launch.engine };
       }
 
+      // The RPC protocol uses stdout only. Drain diagnostics without retaining
+      // potentially sensitive bytes or blocking a worker on a full stderr pipe.
+      child.stderr?.resume();
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
         this.handleRpcStdout(channel, chunk);
@@ -1252,11 +1255,22 @@ export class RustCoreBridge {
           clearTimeout(timeoutTimer);
           channel.pending.delete(reqId);
 
-          if (msg.error) {
+          // RpcResponse (core/src/main.rs) omits the unused field. A null
+          // result and an empty string are both valid payloads.
+          const hasResult = Object.hasOwn(msg, "result");
+          const hasError = Object.hasOwn(msg, "error");
+          if (hasResult === hasError || (hasError && typeof msg.error !== "string")) {
             resolve({
               success: false,
               output: "",
-              error: typeof msg.error === "string" ? msg.error : JSON.stringify(msg.error),
+              outcomeUnknown: true,
+              error: `Invalid RPC reply for '${toolName}': expected exactly one result or string error (result unknown)`,
+            });
+          } else if (hasError) {
+            resolve({
+              success: false,
+              output: "",
+              error: msg.error,
             });
           } else {
             const outStr = typeof msg.result === "string"

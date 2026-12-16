@@ -116,6 +116,44 @@ rl.on("line", line => {
     assert.equal(fs.readFileSync(log, "utf8"), "hello\nhello\nsecond.txt\nthird.txt\n");
   });
 
+  test("only an unambiguous worker reply can confirm a mutation", async () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-replies-"));
+    cleanupDirs.push(ws);
+    const script = makeMockEngine(`
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  const payload = method === "hello"
+    ? { result: { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION} } }
+    : JSON.parse(params.content);
+  console.log(JSON.stringify({ id, ...payload }));
+});
+`);
+    cleanupDirs.push(path.dirname(script));
+    const bridge = new RustCoreBridge(ws, "bash", script);
+    activeBridges.push(bridge);
+    let index = 0;
+    const request = (payload: object) =>
+      bridge.executeTool("write_file", { path: `reply-${index++}.txt`, content: JSON.stringify(payload) });
+
+    for (const payload of [{}, { result: "", error: "failed" }, { result: null, error: null }, { error: null }, { error: false }, { error: {} }]) {
+      const reply = await request(payload);
+      assert.equal(reply.success, false, JSON.stringify(payload));
+      assert.equal(reply.outcomeUnknown, true);
+      assert.match(reply.error ?? "", /Invalid RPC reply/);
+    }
+    for (const result of [null, "", false, 0, "written"]) {
+      const reply = await request({ result });
+      assert.equal(reply.success, true);
+      assert.equal(reply.output, typeof result === "string" ? result : JSON.stringify(result));
+    }
+    for (const error of ["", "permission denied"]) {
+      const reply = await request({ error });
+      assert.equal(reply.success, false);
+      assert.equal(reply.error, error);
+      assert.ok(!reply.outcomeUnknown);
+    }
+  });
+
   test("a mutating RPC disconnect has an explicit unknown outcome", async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-handshake-outcome-unknown-"));
     cleanupDirs.push(ws);
