@@ -200,7 +200,7 @@ ${bodies[report]}
       const stub = (name: string, body: string) =>
         fs.writeFileSync(path.join(dir, name), "#!/bin/bash\nset -eu\n" + body, { mode: 0o755 });
       stub("cargo", `
-        if [[ $1 == tree ]]; then echo 'sample v1'; exit; fi
+        if [[ $1 == tree ]]; then echo '0|sample v1'; exit; fi
         if [[ $MODE == fail ]]; then exit 29; fi
         echo '{"metadata":{"component":{"purl":"pkg:cargo/sample@1","bom-ref":"root"}}}' > harness-core.cdx.json
         if [[ $MODE == interrupt ]]; then kill -TERM "$$"; fi
@@ -240,6 +240,57 @@ ${bodies[report]}
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("DR166 validates production edges and keeps retained non-Cargo dependencies", t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-graph-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const sub of ["scripts", "core/src"]) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+    fs.copyFileSync(path.join(scriptsDir, "generate_sbom.sh"), path.join(dir, "scripts/generate_sbom.sh"));
+    for (const file of ["Cargo.toml", "Cargo.lock"]) {
+      fs.copyFileSync(path.join(rootDir, "core", file), path.join(dir, "core", file));
+    }
+    const stub = (name: string, body: string) =>
+      fs.writeFileSync(path.join(dir, name), "#!/bin/bash\nset -eu\n" + body, { mode: 0o755 });
+    stub("cargo", `
+      if [[ $1 == tree ]]; then
+        if [[ "$*" == *"--prefix depth"* ]]; then printf '0|sample v1\\n1|child v1\\n'
+        else printf 'sample v1\\nchild v1\\n'; fi
+      else cp "$FIXTURE/input.json" harness-core.cdx.json; fi
+    `);
+    stub("npm", "echo '{}'");
+    stub("cyclonedx", 'if [[ $1 == merge ]]; then cp "$3" "$6"; fi');
+    const component = (name: string) => ({ "bom-ref": name, purl: "pkg:cargo/" + name + "@1" });
+    const run = (dependencies: { ref: string; dependsOn: string[] }[], extra = "native") => {
+      fs.writeFileSync(path.join(dir, "input.json"), JSON.stringify({
+        metadata: { component: component("sample") },
+        components: [component("child"), component("excluded"), { "bom-ref": "foreign", name: extra }],
+        dependencies,
+      }));
+      return spawnSync("bash", ["scripts/generate_sbom.sh", "out.json"], {
+        cwd: dir, encoding: "utf8",
+        env: { ...process.env, PATH: dir + ":" + process.env.PATH, FIXTURE: dir, SOURCE_DATE_EPOCH: "1" },
+      });
+    };
+    const root = { ref: "sample", dependsOn: ["child", "foreign", "excluded"] };
+    const foreign = { ref: "foreign", dependsOn: ["child", "excluded"] };
+    for (const invalid of [[], [foreign], [{ ref: "sample", dependsOn: [] }],
+      [{ ref: "sample", dependsOn: ["foreign"] }, foreign], [root, { ref: "foreign", dependsOn: ["missing"] }]]) {
+      assert.notEqual(run(invalid).status, 0, JSON.stringify(invalid));
+    }
+    const read = () => fs.readFileSync(path.join(dir, "out.json"), "utf8");
+    const valid = run([root, foreign]);
+    assert.equal(valid.status, 0, valid.stderr);
+    const first = read();
+    const bom = JSON.parse(first);
+    assert.deepEqual(bom.dependencies.find((d: any) => d.ref === "sample").dependsOn, ["child", "foreign"]);
+    assert.deepEqual(bom.dependencies.find((d: any) => d.ref === "foreign").dependsOn, ["child"]);
+    assert.equal(run([root, foreign]).status, 0);
+    assert.equal(read(), first);
+    assert.equal(run([root, foreign], "changed").status, 0);
+    assert.notEqual(JSON.parse(read()).serialNumber, bom.serialNumber);
+    assert.equal(run([root, { ref: "foreign", dependsOn: [] }]).status, 0);
+    assert.notEqual(JSON.parse(read()).serialNumber, bom.serialNumber);
   });
 
   test("REL-001, REL-002, REL-003: SBOM generator creates CycloneDX specification and SHA-256 digest", () => {
