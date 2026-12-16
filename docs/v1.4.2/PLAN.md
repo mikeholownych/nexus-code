@@ -65,6 +65,8 @@ Write failing controls with each phase. Record results under `docs/evidence/v1.4
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR67 D129–131** after #1447 at `d8fc55508`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Count each unittest and TAP report independently and recognize quiet pytest summaries.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR68 D132–133** after DR67 at `2850aff38`. Scope `cli/src/tester.ts`, `cli/test/tester_discovery.test.ts` and `docs/v1.4.2/PLAN.md`. Honor pytest configuration and pass only supported npm test filters.
+
 ## Operator priorities
 
 [Release audit, memory formats and recovery contracts](../DURABLE_MEMORY_V1_4_2.md) · [Qualification](ACCEPTANCE.md#continuity-and-quality-qualification). All work below is planned. The audit compared v1.4.1 with v1.4.0 and checked v1.4.2 through `5e91df7f7`. Reconcile the separate unbounded execution slice before changing state versions.

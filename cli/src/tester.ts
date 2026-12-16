@@ -108,32 +108,43 @@ export function discoverVerifier(workspace: string, filterPattern?: string): Dis
     };
   }
 
-  const npmTest = (pkgRel: string): boolean => {
+  for (const pkgRel of ["package.json", "cli/package.json"]) {
+    if (!has(pkgRel)) continue;
+    let script: unknown;
     try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(root, pkgRel), "utf-8"));
-      const script = pkg?.scripts?.test;
-      return typeof script === "string" && script.trim().length > 0 && !/no test specified/i.test(script);
+      script = JSON.parse(fs.readFileSync(path.join(root, pkgRel), "utf-8"))?.scripts?.test;
     } catch {
-      return false;
+      continue;
     }
-  };
-  if (has("package.json") && npmTest("package.json")) {
-    return {
-      command: filter ? `npm test -- -t "${filter}"` : "npm test",
-      evidence: "package.json:scripts.test",
-    };
-  }
-  if (has("cli/package.json") && npmTest("cli/package.json")) {
-    return {
-      command: filter ? `npm --prefix cli test -- -t "${filter}"` : "npm --prefix cli test",
-      evidence: "cli/package.json:scripts.test",
-    };
+    if (typeof script !== "string" || !script.trim() || /no test specified/i.test(script)) continue;
+    const command = pkgRel === "package.json" ? "npm test" : "npm --prefix cli test";
+    const evidence = pkgRel + ":scripts.test";
+    if (!filter) return { command, evidence };
+    // npm appends arguments. A Node flag after a positional path would be
+    // interpreted as another file, and a compound script may target a different runner.
+    if (/^node\s+--test(?:\s+--(?:test-reporter|test-concurrency|import|require)(?:=|\s+)[\w./-]+)*$/.test(script.trim())) {
+      return { command: command + ' -- --test-name-pattern="' + filter + '"', evidence };
+    }
+    if (/^(?:jest|vitest)(?:\s+[\w./=-]+)*$/.test(script.trim())) {
+      return { command: command + ' -- -t "' + filter + '"', evidence };
+    }
+    throw new Error("Test filtering is unavailable for " + evidence + ". Run the full suite without a filter.");
   }
 
-  if (has("pyproject.toml") || has("setup.py")) {
+  const pytestConfig = ["pytest.ini", ".pytest.ini", "pyproject.toml", "setup.py"].find(has)
+    ?? ["tox.ini", "setup.cfg"].find(file => {
+      if (!isSafeWorkspaceFile(root, file)) return false;
+      try {
+        const section = file === "tox.ini" ? "[pytest]" : "[tool:pytest]";
+        return fs.readFileSync(path.join(root, file), "utf8").split(/\r?\n/).some(line => line.trim() === section);
+      } catch {
+        return false;
+      }
+    });
+  if (pytestConfig) {
     return {
-      command: filter ? `python3 -m pytest -k "${filter}"` : "python3 -m pytest",
-      evidence: has("pyproject.toml") ? "pyproject.toml" : "setup.py",
+      command: filter ? 'python3 -m pytest -k "' + filter + '"' : "python3 -m pytest",
+      evidence: pytestConfig,
     };
   }
   if (has("go.mod")) {

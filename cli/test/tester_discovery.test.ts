@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
@@ -20,5 +21,76 @@ test("pytest projects use the Python module entry point", () => {
     });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("configured pytest takes precedence over a bare unittest layout", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-python-discovery-"));
+  try {
+    assert.equal(discoverVerifier(root), null);
+    fs.writeFileSync(path.join(root, "test_sample.py"), "def test_sample(): pass\n");
+    fs.writeFileSync(path.join(root, "setup.cfg"), "[metadata]\n");
+    assert.equal(discoverVerifier(root)?.command, "python3 -m unittest discover");
+    for (const [name, section] of [["pytest.ini", "[pytest]"], [".pytest.ini", "[pytest]"], ["tox.ini", "[pytest]"], ["setup.cfg", "[tool:pytest]"]]) {
+      const config = path.join(root, name);
+      fs.writeFileSync(config, section + "\n");
+      assert.deepEqual(discoverVerifier(root), { command: "python3 -m pytest", evidence: name });
+      fs.unlinkSync(config);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("pytest discovers top-level functions and preserves failures", { skip: spawnSync("python3", ["-m", "pytest", "--version"]).status !== 0 }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-pytest-functions-"));
+  try {
+    fs.writeFileSync(path.join(root, "pytest.ini"), "[pytest]\n");
+    fs.writeFileSync(path.join(root, "test_example.py"), "def test_good(): pass\ndef test_bad(): assert False\n");
+    for (const name of ["good", "bad"]) {
+      const run = spawnSync(discoverVerifier(root, name)!.command, {
+        cwd: root, env: { ...process.env, PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1" }, shell: true, encoding: "utf8", timeout: 15000,
+      });
+      assert.equal(run.status, name === "good" ? 0 : 1, run.stdout + run.stderr);
+      assert.match(run.stdout, name === "good" ? /1 passed/ : /1 failed/);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("npm passes name filters to the selected runner in root and nested packages", () => {
+  for (const dir of ["", "cli"]) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-node-discovery-"));
+    const pkg = path.join(root, dir);
+    const manifest = path.join(pkg, "package.json");
+    const marker = path.join(pkg, "ran");
+    const command = dir ? "npm --prefix cli test" : "npm test";
+    const script = (test: string) => fs.writeFileSync(manifest, JSON.stringify({ scripts: { test } }));
+    try {
+      fs.mkdirSync(pkg, { recursive: true });
+      script("node --test");
+      assert.equal(discoverVerifier(root)?.command, command);
+      fs.writeFileSync(path.join(pkg, "sample.test.cjs"), `
+const { test } = require("node:test");
+for (const name of ["other", "selected"]) test(name, () => require("node:fs").appendFileSync("ran", name));`);
+      for (const name of ["selected", "absent"]) {
+        const env: NodeJS.ProcessEnv = { ...process.env, npm_config_offline: "true" };
+        delete env.NODE_TEST_CONTEXT;
+        const run = spawnSync(discoverVerifier(root, name)!.command, { cwd: root, shell: true, env, encoding: "utf8", timeout: 15000 });
+        assert.equal(run.status, 0, run.stderr);
+        assert.equal(fs.existsSync(marker) ? fs.readFileSync(marker, "utf8") : "", name === "selected" ? name : "");
+        fs.rmSync(marker, { force: true });
+      }
+      script("vitest run");
+      assert.equal(discoverVerifier(root, "selected")?.command, command + ' -- -t "selected"');
+      for (const unsupported of ["node --test sample.test.cjs", "node custom-runner.js", "node --test && echo done"]) {
+        script(unsupported);
+        assert.throws(() => discoverVerifier(root, "selected"), /filtering is unavailable/);
+        assert.equal(discoverVerifier(root)?.command, command);
+      }
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   }
 });
