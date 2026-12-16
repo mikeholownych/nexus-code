@@ -389,6 +389,24 @@ function humanAge(seconds: number): string {
 
 // ---- remove ---------------------------------------------------------------------------------------------------
 
+interface InProgressOp { op: string; cmd: string }
+
+export function inProgress(gitDir: string): InProgressOp | undefined {
+  if (fs.existsSync(path.join(gitDir, "rebase-merge")) || fs.existsSync(path.join(gitDir, "rebase-apply"))) {
+    return { op: "rebase", cmd: "git rebase --continue / --abort" };
+  }
+  if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
+    return { op: "merge", cmd: "git merge --continue / --abort" };
+  }
+  if (fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"))) {
+    return { op: "cherry-pick", cmd: "git cherry-pick --continue / --abort" };
+  }
+  if (fs.existsSync(path.join(gitDir, "REVERT_HEAD")) || fs.existsSync(path.join(gitDir, "sequencer"))) {
+    return { op: "revert", cmd: "git revert --continue / --abort" };
+  }
+  return undefined;
+}
+
 export interface RemoveOptions {
   force?: boolean;
   deleteUnmerged?: boolean;
@@ -474,14 +492,18 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
       removeStaleRegistration(repo, entry, proof);
     } else {
       const before = verifiedWorktreeDir(repo, entry);
-      if (!options.force) {
+      const requireIdle = () => {
+        if (options.force) return;
+        const busy = inProgress(gitOut(entry.path, ["rev-parse", "--absolute-git-dir"]));
+        if (busy) throw new WorktreeError(`a ${busy.op} is in progress; finish it before removing this worktree`);
         const dirty = statusOf(entry.path, { ignored: true, ignoreSubmodules: "none" });
         if (dirty.total + (options.discardIgnored ? 0 : dirty.ignored) > 0) {
           throw new WorktreeError(`worktree has ${dirty.staged + dirty.modified} changed, ${dirty.untracked} untracked and ${dirty.ignored} ignored path(s); commit or clean them, or pass --force`);
         }
         const hidden = hiddenModificationReason(entry.path);
         if (hidden) throw new WorktreeError(`${hidden}; clear the flag (\`git update-index --no-assume-unchanged --no-skip-worktree <file>\`) or restore the file, or pass --force`);
-      }
+      };
+      requireIdle();
       removeSeams.beforeRemove?.(entry);
       // A commit made here since the integration check (another session's `/commit`, an editor) must not be lost with
       // the directory: on a detached HEAD nothing else would keep it. A moved HEAD is checked again, or nothing is removed.
@@ -535,6 +557,8 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
         // `worktree remove` runs `git status` in the worktree and re-reads its `.git` pointer: verify it once more first.
         const unsafe = nestedRepositoryReason(entry.path);
         if (unsafe) throw new UntrustedCheckoutError(entry.path, unsafe, ["worktree", "remove"]);
+        // Git refuses most late edits but removes ignored files and clean operation state.
+        requireIdle();
         if (proof) requireCurrentTarget(repo, proof);
         git(repo.cwd, ["worktree", "remove", ...(options.force ? ["--force"] : []), "--end-of-options", entry.path]);
       } catch (err) {

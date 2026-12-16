@@ -965,3 +965,63 @@ test("DR92: removal pins the integration target through branch deletion", () => 
     }
   }
 });
+
+test("DR93: prune honors explicit discard of late ignored output only", () => {
+  for (const allow of [false, true]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "late");
+      const cache = path.join(dir, "target", "cache");
+      removeSeams.beforeGitRemove = () => {
+        fs.mkdirSync(path.dirname(cache), { recursive: true });
+        fs.writeFileSync(cache, "local");
+      };
+      wt(f, f.repo, ["prune", "--min-age", "0s", ...(allow ? ["--discard-ignored"] : [])]);
+      assert.equal(fs.existsSync(dir), !allow);
+      if (!allow) assert.equal(fs.readFileSync(cache, "utf8"), "local");
+    } finally { delete removeSeams.beforeGitRemove; f.cleanup(); }
+  }
+});
+
+test("DR93: prune preserves an offline speculative checkout and its index", () => {
+  const f = fixture();
+  try {
+    const dir = dirOf(f, "task");
+    git(f.repo, "worktree", "add", "-b", "nexus/task", dir);
+    fs.writeFileSync(path.join(dir, "a.txt"), "staged");
+    git(dir, "add", "a.txt");
+    fs.renameSync(dir, dir + "-away");
+    for (const flags of [["--dry-run"], []]) {
+      const res = wt(f, f.repo, ["prune", "--min-age", "0s", ...flags]);
+      assert.match(res.output, /speculative task/);
+      assert.ok(git(f.repo, "worktree", "list").includes(dir));
+    }
+    fs.renameSync(dir + "-away", dir);
+    assert.equal(git(dir, "show", ":a.txt"), "staged");
+    assert.equal(git(dir, "branch", "--show-current"), "nexus/task");
+  } finally { f.cleanup(); }
+});
+
+test("DR93: remove, preview and prune keep clean checkouts with unfinished operations", () => {
+  for (const operation of ["merge", "rebase"]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "pending");
+      if (operation === "merge") {
+        const side = git(f.repo, "commit-tree", "-p", "main", "-m", "empty", "main^{tree}");
+        git(dir, "merge", "--no-ff", "--no-commit", side);
+      } else {
+        git(dir, "commit", "--allow-empty", "-m", "integrated");
+        git(f.repo, "merge", "--ff-only", "pending");
+        assert.throws(() => git(dir, "rebase", "--exec", "false", "HEAD~1"));
+      }
+      assert.equal(git(dir, "status", "--porcelain"), "");
+      for (const args of [["prune", "--min-age", "0s", "--dry-run"], ["remove", dir], ["prune", "--min-age", "0s"]]) {
+        const res = wt(f, f.repo, args);
+        assert.match(res.output, new RegExp(operation + ".*in progress"));
+        const marker = operation === "merge" ? "MERGE_HEAD" : "rebase-merge";
+        assert.ok(fs.existsSync(path.join(git(dir, "rev-parse", "--absolute-git-dir"), marker)));
+      }
+    } finally { f.cleanup(); }
+  }
+});
