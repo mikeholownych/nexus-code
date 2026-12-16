@@ -2072,14 +2072,13 @@ impl LiveState {
     // edit, so undoing a change cannot silently re-arm the original Enter.
     // Cursor movement leaves the draft intact. No copy on the normal ready path.
     fn guard_queued_draft<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
-        if !self.submit_when_ready {
+        if !std::mem::take(&mut self.submit_when_ready) {
             return change(self);
         }
         let before = self.composer.text().to_owned();
         let result = change(self);
-        if self.composer.text() != before {
-            self.submit_when_ready = false;
-        }
+        // An explicit submit during completion confirms the new draft itself.
+        self.submit_when_ready |= self.composer.text() == before;
         result
     }
 
@@ -4941,6 +4940,26 @@ mod tests {
             assert_eq!(state.composer.text(), draft);
             assert!(state.take_outbox().is_empty());
         }
+    }
+
+    #[test]
+    fn enter_reconfirms_completed_slash_command_before_session_state() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "/diff");
+        state.on_key(key(KeyCode::Enter));
+        state.apply(hello_with(&[("diff", "/diff")]));
+        assert!(state.submit_when_ready);
+        assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+        assert_eq!(state.composer, "/diff ");
+        assert!(state.submit_when_ready);
+        assert!(state.take_outbox().is_empty());
+        state.apply(ev(IDLE_STATE));
+        state.apply(ev(IDLE_STATE));
+        assert!(matches!(
+            state.take_outbox().as_slice(),
+            [Action::Send(Command::Slash { command, args, .. })]
+                if command == "diff" && args.is_empty()
+        ));
     }
 
     #[test]
