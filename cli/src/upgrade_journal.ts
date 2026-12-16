@@ -479,17 +479,40 @@ export function upgradeLockHolderLive(holder: { pid: number; boot?: unknown }, b
 export function recoverUpgrade(prefix: string, options: { forceRollback?: boolean; timeoutMs?: number; lockHeld?: boolean; onStaleLockObserved?: () => void } = {}): RecoveryOutcome {
   const journalPath = getJournalPath(prefix);
   const journal = readJournal(prefix);
-  if (!journal && !fs.existsSync(journalPath)) return { recovered:false, action:"none", details:"No interrupted upgrade found in journal." };
-  if (journal && ["idle", "complete", "rolled_back"].includes(journal.state) && !options.forceRollback) return { recovered:false, action:"none", details:"No interrupted upgrade found in journal." };
+  const inactive = journal
+    ? ["idle", "complete", "rolled_back"].includes(journal.state) && !options.forceRollback
+    : !fs.existsSync(journalPath);
+  // Keep read-only startup cheap. An interrupted installer can leave a lock
+  // before the first journal write, so recovery must still inspect that owner.
+  if (inactive && !fs.existsSync(path.join(prefix, "lib", "nexus", ".upgrade.lock"))) {
+    return { recovered:false, action:"none", details:"No interrupted upgrade found in journal." };
+  }
+  return withUpgradeLock(prefix, () => recoverUpgradeLocked(prefix, options), options);
+}
+
+/** Hold the prefix through synchronous launcher inspection, selection and swap. */
+export function withUpgradeLock<T>(
+  prefix: string,
+  run: () => T,
+  options: { lockHeld?: boolean; onStaleLockObserved?: () => void } = {},
+): T | RecoveryOutcome {
   const lock = path.join(prefix, "lib", "nexus", ".upgrade.lock");
   let owned = false, ownedIno: number | undefined;
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const inProgress: RecoveryOutcome = { recovered:false, action:"upgrade_in_progress", details:"An upgrade transaction is currently in progress." };
   const acquire = () => {
     const fd = fs.openSync(lock, "wx", 0o600);
-    try { fs.writeFileSync(fd, JSON.stringify({ pid:process.pid, token, boot:currentUpgradeBootId() })); fs.fsyncSync(fd); ownedIno = fs.fstatSync(fd).ino; }
-    finally { fs.closeSync(fd); }
-    owned = true;
+    try {
+      ownedIno = fs.fstatSync(fd).ino;
+      fs.writeFileSync(fd, JSON.stringify({ pid:process.pid, token, boot:currentUpgradeBootId() }));
+      owned = true;
+      fs.fsyncSync(fd);
+    } catch (err) {
+      // A partial record cannot be reclaimed by PID. The descriptor still
+      // pins the newly created inode, even if a foreign path replaced it.
+      if (ownedIno !== undefined && fs.lstatSync(lock, { throwIfNoEntry:false })?.ino === ownedIno) fs.unlinkSync(lock);
+      throw err;
+    } finally { fs.closeSync(fd); }
   };
   try {
     if (fs.existsSync(lock)) {
@@ -497,8 +520,10 @@ export function recoverUpgrade(prefix: string, options: { forceRollback?: boolea
       const staleStat = fs.lstatSync(lock), staleIno = staleStat.ino;
       const holder = JSON.parse(fs.readFileSync(lock, "utf8"));
       if (!Number.isSafeInteger(holder.pid) || holder.pid < 1) throw new Error("Upgrade lock is invalid");
-      if (!options.lockHeld && upgradeLockHolderLive(holder)) return inProgress;
-      if (!upgradeLockHolderLive(holder)) {
+      if (upgradeLockHolderLive(holder)) {
+        if (!options.lockHeld || holder.pid !== process.pid) return inProgress;
+        return run();
+      } else {
         options.onStaleLockObserved?.();
         const guardPath = `${lock}.guard`;
         let guard = acquireReclaimGuard(guardPath);
@@ -522,10 +547,10 @@ export function recoverUpgrade(prefix: string, options: { forceRollback?: boolea
         } finally { releaseReclaimGuard(guard); }
       }
     }
-    if (!owned && !fs.existsSync(lock) && fs.existsSync(path.dirname(lock))) {
+    if (!owned) {
       try { acquire(); } catch (error:any) { if (error.code === "EEXIST") return inProgress; throw error; }
     }
-    return recoverUpgradeLocked(prefix, options);
+    return run();
   } catch (error:any) { return { recovered:false, action:"manual_intervention", details:error.message }; }
   finally {
     if (owned) try {

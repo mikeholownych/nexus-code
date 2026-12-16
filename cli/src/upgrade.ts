@@ -31,6 +31,7 @@ import {
   createPreMigrationBackup,
   restoreConfigBackup,
   recoverUpgrade,
+  withUpgradeLock,
   getJournalPath,
   syncDirectory,
   acquireReclaimGuard,
@@ -943,11 +944,16 @@ export function detectPathShadowing(binDir: string): { shadowed: boolean; preced
 }
 
 export function rollbackBinary(prefix: string): { success: boolean; revertedTo?: string; error?: string } {
+  const outcome = withUpgradeLock(prefix, () => rollbackBinaryLocked(prefix));
+  return "success" in outcome ? outcome : { success: false, error: outcome.details };
+}
+
+function rollbackBinaryLocked(prefix: string): ReturnType<typeof rollbackBinary> {
   const recorded = readJournal(prefix);
   if (fs.existsSync(getJournalPath(prefix))) {
     if (!recorded) return { success:false, error:"Invalid upgrade journal; no rollback was attempted." };
     if (recorded.state !== "complete") return { success:false, error:"Resolve the pending upgrade with --recover before binary rollback." };
-    const outcome = recoverUpgrade(prefix, { forceRollback:true });
+    const outcome = recoverUpgrade(prefix, { forceRollback:true, lockHeld:true });
     return outcome.recovered ? { success:true, revertedTo:recorded.sourceVersion } : { success:false, error:outcome.details };
   }
   const libNexus = path.join(prefix, "lib", "nexus");
