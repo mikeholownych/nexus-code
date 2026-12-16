@@ -79,6 +79,11 @@ impl LivePresentation {
         self.verdict = None;
     }
 
+    // LiveState retains the underlying pane. Widening the terminal must not steal it back.
+    fn reconcile_inspector_focus(&mut self, width: u16) {
+        self.inspector_focus &= self.inspector.is_visible(width);
+    }
+
     /// Applies live-screen keys before they reach the composer or transcript state machine.
     pub fn on_key(
         &mut self,
@@ -87,7 +92,11 @@ impl LivePresentation {
         key: crossterm::event::KeyEvent,
     ) -> (bool, Option<crate::live_state::Action>) {
         use crossterm::event::{KeyCode, KeyModifiers};
-        if state.overlay.is_some() {
+        // Input may arrive after a resize but before the next draw.
+        self.reconcile_inspector_focus(width);
+        if state.overlay.is_some()
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
             return (false, None);
         }
         let file_count = inspector_files(state).len();
@@ -425,6 +434,7 @@ pub fn render_live_with_presentation(
     state: &LiveState,
     presentation: &mut LivePresentation,
 ) -> LiveLayout {
+    presentation.reconcile_inspector_focus(frame.area().width);
     render_live_inner(frame, state, Some(presentation))
 }
 
@@ -5033,6 +5043,67 @@ mod tests {
             draw_with_presentation(&small_state, &mut small_presentation, 80, 24)
                 .contains("Inspector")
         );
+    }
+
+    #[test]
+    fn collapsed_inspector_restores_the_underlying_pane_even_after_widening() {
+        let toggle = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        for pane in [Focus::Composer, Focus::Transcript] {
+            let mut state = ready();
+            state.focus = pane;
+            let mut view = LivePresentation::default();
+            assert!(view.on_key(&mut state, 140, toggle).0);
+            assert!(view.inspector_focus);
+            assert!(!draw_with_presentation(&state, &mut view, 85, 35).contains("Inspector"));
+            assert!(draw_with_presentation(&state, &mut view, 140, 35).contains("Inspector"));
+            assert!(!view.on_key(&mut state, 140, x).0);
+            assert_eq!(state.focus, pane);
+
+            // The first narrow key may precede the redraw.
+            assert!(view.on_key(&mut state, 140, toggle).0);
+            assert!(!view.on_key(&mut state, 85, x).0);
+            assert_eq!(state.focus, pane);
+        }
+    }
+
+    #[test]
+    fn explicit_drawer_visibility_survives_both_resize_directions() {
+        let mut state = ready();
+        let mut view = LivePresentation::default();
+        let toggle = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        for visible in [true, false] {
+            assert!(view.on_key(&mut state, 85, toggle).0);
+            for width in [140, 85] {
+                let screen = draw_with_presentation(&state, &mut view, width, 35);
+                assert_eq!(screen.contains("Inspector"), visible);
+                assert_eq!(view.inspector_focus, visible);
+            }
+        }
+    }
+
+    #[test]
+    fn focused_inspector_defers_interrupts_to_live_state() {
+        use crate::{live_state::Action, protocol::Command};
+        let mut state = ready();
+        let mut view = LivePresentation::default();
+        state.on_paste("draft");
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert!(view.on_key(&mut state, 140, ctrl('b')).0);
+        let mut interrupt = |state: &mut LiveState| {
+            let (handled, action) = view.on_key(state, 140, ctrl('c'));
+            assert!(!handled && action.is_none());
+            state.on_key(ctrl('c'))
+        };
+        assert!(interrupt(&mut state).is_none());
+        assert!(state.composer.is_empty());
+        assert!(matches!(interrupt(&mut state), Some(Action::Quit)));
+        feed(&mut state, &[BUSY]);
+        assert!(matches!(
+            interrupt(&mut state),
+            Some(Action::Send(Command::Cancel))
+        ));
+        assert!(matches!(interrupt(&mut state), Some(Action::Quit)));
     }
 
     #[test]
