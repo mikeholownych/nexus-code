@@ -27,13 +27,12 @@ export type TestCommandExecutor = (command: string) => Promise<{ success: boolea
 
 export const DEFAULT_VERIFIER_TIMEOUT_SECS = 300;
 
+const VERIFIER_CLEANUP_MS = 5_000;
+const MAX_VERIFIER_MS = 2_147_483_647 - VERIFIER_CLEANUP_MS;
+
 export function verifierTimeoutSecs(configured?: number): number {
-  if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
-    return Math.floor(configured);
-  }
-  const envVal = Number(process.env.NEXUS_VERIFIER_TIMEOUT_SECS);
-  if (Number.isFinite(envVal) && envVal > 0) {
-    return Math.floor(envVal);
+  for (const value of [configured, Number(process.env.NEXUS_VERIFIER_TIMEOUT_SECS)]) {
+    if (value !== undefined && Number.isSafeInteger(value) && value > 0 && value * 1000 <= MAX_VERIFIER_MS) return value;
   }
   return DEFAULT_VERIFIER_TIMEOUT_SECS;
 }
@@ -709,48 +708,62 @@ export function runCancellableVerifierShell(
  * background children cannot outlive the verifier. Output goes to a file and the LAST bytes are kept.
  */
 export function runVerifierShell(command: string, cwd: string, timeoutMs: number, seccompFd?: number): VerifierShellResult {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_VERIFIER_MS) {
+    throw new RangeError(`Verifier timeout must be an integer from 1 to ${MAX_VERIFIER_MS} ms`);
+  }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-verifier-"));
   const file = path.join(dir, "out");
   const fd = fs.openSync(file, "w+");
   try {
-    const started = Date.now();
-    const supervisor = `
+    // Keep the detached leader alive while reporting bash's exit. The
+    // supervisor can then signal that group without racing reuse of its ID.
+    const leader = `
       const { spawn } = require("node:child_process");
       const command = process.argv[1];
-      const cwd = process.argv[2];
-      const timeoutMs = Number(process.argv[3]);
-      const child = spawn("bash", ["-c", command], { cwd, env: process.env, detached: true, stdio: process.argv[4] === "1" ? ["inherit", "inherit", "inherit", 3] : "inherit" });
-      let timedOut = false;
-      let interrupted = false;
+      const stdio = process.argv[2] === "1" ? ["inherit", "inherit", "inherit", 3] : "inherit";
+      process.on("disconnect", () => {
+        try { process.kill(-process.pid, "SIGKILL"); } catch { process.exit(1); }
+      });
+      const shell = spawn("bash", ["-c", command], { stdio });
+      shell.once("error", () => process.send(127));
+      shell.once("exit", (code, signal) => process.send(code ?? (signal ? 128 : 1)));
+    `;
+    const supervisor = `
+      const { spawn } = require("node:child_process");
+      const stdio = ["inherit", "inherit", "inherit", process.argv[4] === "1" ? 3 : "ignore", "ipc"];
+      const child = spawn(process.execPath, ["-e", ${JSON.stringify(leader)}, "--", process.argv[1], process.argv[4]], {
+        cwd: process.argv[2], detached: true, stdio,
+      });
       let settled = false;
-      const killGroup = () => {
-        if (!child.pid) return;
-        try { process.kill(-child.pid, "SIGKILL"); }
-        catch { try { child.kill("SIGKILL"); } catch {} }
+      const finish = (code, timedOut) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        process.exitCode = code;
+        if (child.pid && child.exitCode === null && child.signalCode === null) {
+          try { process.kill(-child.pid, "SIGKILL"); }
+          catch { child.kill("SIGKILL"); }
+        }
+        // Descriptor 4 belongs exclusively to the supervisor. Neither the
+        // command output nor its exit code can manufacture this decision.
+        if (timedOut) require("node:fs").writeSync(4, "T");
       };
-      const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
+      const timer = setTimeout(() => finish(137, true), Number(process.argv[3]));
       process.once("SIGINT", () => {
-        interrupted = true;
+        finish(130, false);
         try { process.kill(process.ppid, "SIGINT"); } catch {}
-        killGroup();
       });
-      child.once("error", () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        process.exitCode = 127;
-      });
-      child.once("close", (code, signal) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        process.exitCode = interrupted ? 130 : timedOut ? 137 : code ?? (signal ? 128 : 1);
-      });
+      child.once("message", code => finish(code, false));
+      child.once("error", () => finish(127, false));
+      child.once("close", () => finish(1, false));
     `;
     const ran = spawnSync(
       process.execPath,
-      ["-e", supervisor, command, cwd, String(Math.max(timeoutMs, 1)), ...(seccompFd === undefined ? [] : ["1"])],
-      { cwd, env: buildVerifierEnvironment(), stdio: seccompFd === undefined ? ["ignore", fd, fd] : ["ignore", fd, fd, seccompFd], timeout: timeoutMs + 5000, killSignal: "SIGKILL" },
+      ["-e", supervisor, "--", command, cwd, String(timeoutMs), seccompFd === undefined ? "0" : "1"],
+      {
+        cwd, env: buildVerifierEnvironment(), stdio: ["ignore", fd, fd, seccompFd ?? "ignore", "pipe"],
+        timeout: timeoutMs + VERIFIER_CLEANUP_MS, killSignal: "SIGKILL",
+      },
     );
     const size = fs.fstatSync(fd).size;
     const length = Math.min(size, VERIFIER_OUTPUT_TAIL_BYTES);
@@ -759,7 +772,7 @@ export function runVerifierShell(command: string, cwd: string, timeoutMs: number
     const truncated = size > length;
     const timedOut =
       (ran.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" ||
-      (ran.status === 137 && Date.now() - started >= timeoutMs - 50);
+      ran.output?.[4]?.toString() === "T";
     const spawnFailure = ran.error && !timedOut ? `${ran.error.message}\n` : "";
     const exitCode = ran.error ? null : ran.status;
     return {
