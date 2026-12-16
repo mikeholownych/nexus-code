@@ -249,7 +249,13 @@ fn file_pattern(pattern: &str) -> Result<Regex, String> {
     if !pattern.contains('/') {
         expression.push_str("(?:[^/]+/)*");
     }
-    let mut components = pattern.split('/').peekable();
+    // A leading slash anchors at the workspace root. Trailing slashes
+    // denote directories, which the file-only walk never emits.
+    let mut components = pattern
+        .strip_prefix('/')
+        .unwrap_or(pattern)
+        .split('/')
+        .peekable();
     while let Some(part) = components.next() {
         if part == "**" {
             expression.push_str(if components.peek().is_some() {
@@ -274,8 +280,6 @@ fn file_pattern(pattern: &str) -> Result<Regex, String> {
 
 pub fn find_files(args: FindFilesArgs, base_dir: &Path) -> Result<FindFilesResult, String> {
     let pattern = args.pattern.trim();
-    #[cfg(windows)]
-    let pattern = &pattern.replace('\\', "/");
     let regex_pattern = file_pattern(pattern)?;
 
     let walker = WalkBuilder::new(base_dir)
@@ -303,11 +307,10 @@ pub fn find_files(args: FindFilesArgs, base_dir: &Path) -> Result<FindFilesResul
                 .to_string_lossy()
                 .to_string();
 
-            #[cfg(windows)]
-            let candidate = &rel_path.replace('\\', "/");
-            #[cfg(not(windows))]
-            let candidate = rel_path.as_str();
-            if regex_pattern.is_match(candidate) {
+            // Use slash-separated patterns on all platforms. Keep the native
+            // path for the result and leave backslashes in user input intact.
+            let candidate = rel_path.replace(std::path::MAIN_SEPARATOR, "/");
+            if regex_pattern.is_match(&candidate) {
                 matches.push(rel_path);
             }
         }
@@ -623,11 +626,61 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_components_agree_with_ignore_file_matches() {
+        use ignore::overrides::OverrideBuilder;
+
+        for pattern in [
+            "**/*.ts",
+            "*.ts",
+            "src/*.ts",
+            "src/**/*.ts",
+            "src/**",
+            "src*",
+            "/src/*.ts",
+            "/*.ts",
+            "src/*/",
+            "**/",
+            "a**b",
+            "src/s?b.ts",
+        ] {
+            let mut builder = OverrideBuilder::new(".");
+            builder
+                .case_insensitive(true)
+                .unwrap()
+                .add(pattern)
+                .unwrap();
+            let oracle = builder.build().unwrap();
+            let actual = file_pattern(pattern).unwrap();
+            for path in [
+                "root.ts",
+                "src/sub.ts",
+                "src/deep/sub.ts",
+                "src/main.rs",
+                "src1",
+                "ab",
+                "a12b",
+                "a/b",
+                "nested/abb",
+                "nested/src/sub.ts",
+            ] {
+                assert_eq!(
+                    actual.is_match(path),
+                    oracle.matched(path, false).is_whitelist(),
+                    "{pattern} against {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn find_files_globs_respect_components_ignores_and_caps() {
         let dir = std::env::temp_dir().join(format!("find-globs-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         drop(git2::Repository::init(&dir).unwrap());
         fs::create_dir_all(dir.join("src/deep")).unwrap();
+        fs::create_dir_all(dir.join(".hidden")).unwrap();
+        fs::write(dir.join(".private.ts"), "").unwrap();
+        fs::write(dir.join(".hidden/example.ts"), "").unwrap();
         for name in [
             "root.ts",
             "src/sub.ts",
