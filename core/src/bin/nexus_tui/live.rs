@@ -728,7 +728,12 @@ fn route_key(
     key: KeyEvent,
 ) -> Option<Action> {
     let (handled, action) = presentation.on_key(state, width, key);
-    if handled { action } else { state.on_key(key) }
+    if handled {
+        state.note_typing_key(key, Instant::now());
+        action
+    } else {
+        state.on_key(key)
+    }
 }
 
 fn is_wheel(mouse: &MouseEvent) -> bool {
@@ -840,7 +845,12 @@ fn event_loop(
                 )?;
                 app.state.on_key_burst(keys)
             }
-            TermEvent::Key(key) if pasteable(&key) && event::poll(Duration::ZERO)? => {
+            // Keep inspector presses separate even when an interior Enter resembles a paste.
+            TermEvent::Key(key)
+                if !app.presentation.inspector_focused()
+                    && pasteable(&key)
+                    && event::poll(Duration::ZERO)? =>
+            {
                 let mut keys = vec![key];
                 while event::poll(Duration::ZERO)? {
                     match event::read()? {
@@ -1517,6 +1527,37 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
             assert_eq!(route_key(&mut presentation, &mut state, 110, key), None);
         }
         assert_eq!(state.composer.text(), "draftx");
+    }
+
+    #[test]
+    fn inspector_typing_leaves_the_draft_alone_and_guards_a_new_approval() {
+        let mut presentation = LivePresentation::default();
+        let mut state = LiveState::new();
+        state.composer.insert("draft");
+        route_key(
+            &mut presentation,
+            &mut state,
+            110,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let now = Instant::now();
+        for code in [KeyCode::Char('j'), KeyCode::Enter, KeyCode::Char('k')] {
+            assert!(presentation.inspector_focused());
+            route_key(
+                &mut presentation,
+                &mut state,
+                110,
+                KeyEvent::new(code, KeyModifiers::NONE),
+            );
+        }
+        assert_eq!(state.composer.text(), "draft");
+        state.apply(crate::protocol::parse_event(r#"{"v":1,"type":"approval.request","id":"approval-1","turn_id":"t1","tool":"write_file","subject":"x.txt","preview":"{}","review":{"kind":"change","path":"x.txt","before":null,"after":"hi","created":true,"truncated":false}}"#).unwrap());
+        state.note_approval_shown(now);
+        assert!(matches!(
+            &state.overlay,
+            Some(crate::live_state::Overlay::Approval(approval))
+                if approval.guard_until.is_some_and(|until| until > now)
+        ));
     }
 
     #[test]

@@ -54,6 +54,10 @@ pub struct LivePresentation {
 }
 
 impl LivePresentation {
+    pub(super) fn inspector_focused(&self) -> bool {
+        self.inspector_focus
+    }
+
     pub fn record_turn(
         &mut self,
         receipt_id: Option<&str>,

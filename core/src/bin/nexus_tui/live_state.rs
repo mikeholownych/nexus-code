@@ -2120,6 +2120,17 @@ impl LiveState {
         }
     }
 
+    pub(super) fn note_typing_key(&mut self, key: KeyEvent, now: Instant) {
+        // Typing keys (characters, Enter, Tab, Backspace, Delete), including the Enter that sent a prompt and the key that
+        // answered an approval: an approval panel that appears right after them starts with its guard on.
+        if matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete
+        ) {
+            self.last_key = Some(now);
+        }
+    }
+
     /// The approval panel is on screen now: its guard (when typing was in flight) counts from here, not from when the
     /// request arrived.
     pub fn note_approval_shown(&mut self, now: Instant) {
@@ -2602,14 +2613,7 @@ impl LiveState {
     pub fn on_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let before = self.scroll_back;
         let action = self.handle_key(key, now);
-        // Typing keys (characters, Enter, Tab, Backspace, Delete), including the Enter that sent a prompt and the key that
-        // answered an approval: an approval panel that appears right after them starts with its guard on.
-        if matches!(
-            key.code,
-            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete
-        ) {
-            self.last_key = Some(now);
-        }
+        self.note_typing_key(key, now);
         self.promote_pending_approval();
         // The operator moved the window: the next frame keeps their position instead of the previous anchor.
         if self.scroll_back != before {
