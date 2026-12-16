@@ -2915,7 +2915,8 @@ impl LiveState {
     }
 
     fn submit(&mut self) -> Option<Action> {
-        if self.composer.expand(self.composer.text()).trim().is_empty() {
+        let expanded = self.composer.expand();
+        if expanded.trim().is_empty() {
             return None;
         }
         if matches!(self.link, Link::Crashed { .. }) {
@@ -2927,16 +2928,20 @@ impl LiveState {
             self.submit_when_ready = true;
             return None;
         }
-        // Slash commands are read from the draft as typed: a paste buffer is data, never a command name.
-        let raw = self.composer.text().to_string();
-        let display = self.composer.display(&raw);
-        let invocation = slash::parse(&raw).map(|invocation| match invocation {
-            Invocation::Remote { command, args } => Invocation::Remote {
-                command,
-                args: self.composer.expand(&args),
-            },
-            other => other,
+        // A buffer cannot supply the command name. Check multiline eligibility
+        // against the full text, including line breaks inside buffered arguments.
+        let display = self.composer.display();
+        let name_is_typed = self.composer.before_first_paste().is_none_or(|prefix| {
+            let typed = prefix.trim_start();
+            typed.starts_with('!')
+                || (typed.starts_with('/') && typed.contains(char::is_whitespace))
         });
+        let invocation = if name_is_typed {
+            slash::parse(&expanded)
+        } else {
+            None
+        };
+        drop(expanded);
         if self.session.busy {
             return self.submit_while_busy(display, invocation);
         }
@@ -4548,16 +4553,13 @@ mod tests {
         state.on_key(key(KeyCode::Enter));
         state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"g1","status":"cancelled","message":"Not applied","text":"stop and summarise"}"#));
         assert_eq!(steer_state(&state, "g1"), Some(SteerState::Cancelled));
-        assert_eq!(
-            state.composer.expand(state.composer.text()),
-            "stop and summarise"
-        );
+        assert_eq!(state.composer.expand(), "stop and summarise");
         state.composer.clear();
         state.on_paste("line one\nline two");
         state.on_key(key(KeyCode::Enter));
         state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"g2","status":"rejected","message":"/test is running"}"#));
         assert_eq!(
-            state.composer.expand(state.composer.text()),
+            state.composer.expand(),
             "line one\nline two",
             "text kept by the client when the ack carries none"
         );
@@ -4587,7 +4589,7 @@ mod tests {
         );
         state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"g2","status":"cancelled","message":"Not applied","text":"SC:reset go"}"#));
         assert_eq!(
-            state.composer.expand(state.composer.text()),
+            state.composer.expand(),
             "SC:e500 go\nSC:reset go",
             "both are kept, one per line"
         );
@@ -4655,6 +4657,45 @@ mod tests {
         assert_eq!(state.pending.as_deref(), Some("t1"));
         assert!(state.session.busy);
         assert!(state.steer_texts.is_empty());
+    }
+
+    #[test]
+    fn segmented_multiline_objectives_do_not_dispatch_commands() {
+        for (prefix, body) in [
+            ("/exit ", "one\ntwo"),
+            ("/help ", "one\ntwo"),
+            ("!echo ", "one\ntwo"),
+            ("/ex", "it\n"),
+            ("", "/commit title\nbody"),
+        ] {
+            let mut state = ready();
+            type_text(&mut state, prefix);
+            state.on_paste(body);
+            assert_eq!(
+                state.on_key(key(KeyCode::Enter)),
+                Some(Action::Send(Command::PromptSubmit {
+                    id: "t1".into(),
+                    text: format!("{prefix}{body}"),
+                }))
+            );
+            assert!(state.composer.is_empty());
+        }
+        let mut state = busy();
+        type_text(&mut state, "/exit ");
+        state.on_paste("one\ntwo");
+        assert!(
+            matches!(state.on_key(key(KeyCode::Enter)), Some(Action::Send(Command::Steer { text, .. })) if text == "/exit one\ntwo")
+        );
+    }
+
+    #[test]
+    fn a_typed_text_body_command_accepts_buffered_arguments() {
+        let mut state = ready();
+        type_text(&mut state, "/commit ");
+        state.on_paste("title\nbody");
+        assert!(
+            matches!(state.on_key(key(KeyCode::Enter)), Some(Action::Send(Command::Slash { command, args, .. })) if command == "commit" && args == "title\nbody")
+        );
     }
 
     #[test]
@@ -4833,14 +4874,11 @@ mod tests {
         assert_eq!(state.on_key(key(KeyCode::Left)), None);
         state.on_paste("X\r\nY");
         // A multi-line paste is one buffer in the draft; its exact content is what gets submitted.
-        assert_eq!(state.composer.expand(state.composer.text()), "aX\nYb");
-        assert_eq!(
-            state.composer.display(state.composer.text()),
-            "a[Pasted text #1: 2 lines]b"
-        );
+        assert_eq!(state.composer.expand(), "aX\nYb");
+        assert_eq!(state.composer.display(), "a[Pasted text #1: 2 lines]b");
         state.session.busy = true;
         type_text(&mut state, "!");
-        assert_eq!(state.composer.expand(state.composer.text()), "aX\nY!b");
+        assert_eq!(state.composer.expand(), "aX\nY!b");
         // Enter while the agent works sends the draft as steering (exactly as typed and pasted).
         assert_eq!(
             state.on_key(key(KeyCode::Enter)),
@@ -7821,14 +7859,8 @@ mod tests {
         state.on_paste("line one\nline two");
         state.on_key(key(KeyCode::Enter));
         state.apply(ev(r#"{"v":1,"type":"error","id":"t1","code":"NO_PROVIDER","message":"No model is connected."}"#));
-        assert_eq!(
-            state.composer.display(state.composer.text()),
-            "see [Pasted text #1: 2 lines]"
-        );
-        assert_eq!(
-            state.composer.expand(state.composer.text()),
-            "see line one\nline two"
-        );
+        assert_eq!(state.composer.display(), "see [Pasted text #1: 2 lines]");
+        assert_eq!(state.composer.expand(), "see line one\nline two");
     }
 
     #[test]
@@ -7899,10 +7931,7 @@ mod tests {
             sent_at + 3,
             "marked in place, nothing removed (indices stay valid)"
         );
-        assert_eq!(
-            state.composer.display(state.composer.text()),
-            "see [Pasted text #1: 2 lines]"
-        );
+        assert_eq!(state.composer.display(), "see [Pasted text #1: 2 lines]");
     }
 
     #[test]
