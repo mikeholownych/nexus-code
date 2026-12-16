@@ -159,6 +159,8 @@ pub struct RunCommandResult {
 pub struct CommandStreams {
     pub stdout: StreamCapture,
     pub stderr: StreamCapture,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -176,6 +178,10 @@ pub struct StreamCapture {
     pub sha256: String,
     pub end: StreamEnd,
     pub capture_truncated: bool,
+    /// Original bytes skipped for display, even when the digest is complete.
+    pub omitted_bytes: u64,
+    /// UTF-8 byte index of the synthetic separator in the rendered text.
+    pub marker_offset: Option<usize>,
     pub decode_error: bool,
 }
 
@@ -261,16 +267,19 @@ impl BoundedCapture {
 
     // Snapshot text and evidence under the same lock, even if a descendant
     // still owns the pipe. Stop hashing after the caller has returned.
-    fn finish(&mut self, end: StreamEnd) -> (String, StreamCapture) {
-        let digest = self.digest.take().expect("foreground pipe");
+    fn finish(&mut self, end: StreamEnd) -> Result<(String, StreamCapture), String> {
+        let digest = self.digest.take().ok_or("foreground digest unavailable")?;
+        let (text, omitted_bytes, marker_offset) = self.display_parts();
         let evidence = StreamCapture {
             byte_count: self.total,
             sha256: format!("{:x}", digest.hash.finalize()),
-            capture_truncated: end != StreamEnd::Eof || self.total > MAX_OUTPUT_CHARS as u64,
-            decode_error: digest.invalid || !digest.pending.is_empty(),
+            capture_truncated: end != StreamEnd::Eof,
+            omitted_bytes,
+            marker_offset,
+            decode_error: digest.invalid || (end == StreamEnd::Eof && !digest.pending.is_empty()),
             end,
         };
-        (self.render(), evidence)
+        Ok((text, evidence))
     }
 
     fn push(&mut self, bytes: &[u8]) {
@@ -312,13 +321,17 @@ impl BoundedCapture {
     }
 
     fn render(&self) -> String {
+        self.display_parts().0
+    }
+
+    fn display_parts(&self) -> (String, u64, Option<usize>) {
         let mut bytes = Vec::with_capacity(self.head.len() + self.tail.len());
         bytes.extend_from_slice(&self.head);
         let (first, second) = self.tail.as_slices();
         bytes.extend_from_slice(first);
         bytes.extend_from_slice(second);
         if self.total <= MAX_OUTPUT_CHARS as u64 {
-            return String::from_utf8_lossy(&bytes).into_owned();
+            return (String::from_utf8_lossy(&bytes).into_owned(), 0, None);
         }
 
         let head_end = Self::split_scalar(&bytes, Self::HALF).start;
@@ -326,7 +339,11 @@ impl BoundedCapture {
         let omitted = self.total - (head_end + bytes.len() - tail_start) as u64;
         let head = String::from_utf8_lossy(&bytes[..head_end]);
         let tail = String::from_utf8_lossy(&bytes[tail_start..]);
-        format!("{head}\n\n... [TRUNCATED {omitted} BYTES] ...\n\n{tail}")
+        (
+            format!("{head}\n\n... [TRUNCATED {omitted} BYTES] ...\n\n{tail}"),
+            omitted,
+            Some(head.len()),
+        )
     }
 }
 
@@ -1007,9 +1024,17 @@ pub fn run_command_tracked(
     let out_end = drain_end(stdout_done, drain_deadline);
     let err_end = drain_end(stderr_done, drain_deadline);
     let (mut stdout_text, stderr_text, streams) = if args.capture_streams {
-        let (out, stdout) = stdout_buf.lock().unwrap().finish(out_end);
-        let (err, stderr) = stderr_buf.lock().unwrap().finish(err_end);
-        (out, err, Some(CommandStreams { stdout, stderr }))
+        let (out, stdout) = stdout_buf.lock().unwrap().finish(out_end)?;
+        let (err, stderr) = stderr_buf.lock().unwrap().finish(err_end)?;
+        (
+            out,
+            err,
+            Some(CommandStreams {
+                stdout,
+                stderr,
+                clamp_notice: clamp_notice.clone(),
+            }),
+        )
     } else {
         (
             stdout_buf.lock().unwrap().render(),
@@ -1017,7 +1042,7 @@ pub fn run_command_tracked(
             None,
         )
     };
-    if let Some(ref notice) = clamp_notice {
+    if let (None, Some(notice)) = (&streams, &clamp_notice) {
         stdout_text = format!("{notice}{stdout_text}");
     }
     let duration_ms = start.elapsed().as_millis();
@@ -1278,11 +1303,15 @@ mod tests {
             for chunk in data.chunks(113) {
                 cap.push(chunk);
             }
-            let (text, meta) = cap.finish(StreamEnd::Eof);
+            let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
             assert_eq!(meta.byte_count, len as u64);
             assert_eq!(meta.sha256, crate::file_ops::sha256_hex(&data));
-            assert_eq!(meta.capture_truncated, len > MAX_OUTPUT_CHARS);
-            assert_eq!(text.contains("TRUNCATED"), meta.capture_truncated);
+            assert!(!meta.capture_truncated);
+            assert_eq!(
+                meta.omitted_bytes,
+                len.saturating_sub(MAX_OUTPUT_CHARS) as u64
+            );
+            assert_eq!(text.contains("TRUNCATED"), meta.marker_offset.is_some());
             assert!(!meta.decode_error);
         }
     }
@@ -1299,7 +1328,7 @@ mod tests {
                     for chunk in data.as_bytes().chunks(113) {
                         cap.push(chunk);
                     }
-                    let (text, meta) = cap.finish(StreamEnd::Eof);
+                    let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
                     let omitted = gap.len() + 2 * scalar.len();
                     assert_eq!(
                         text,
@@ -1307,7 +1336,9 @@ mod tests {
                     );
                     assert_eq!(meta.sha256, crate::file_ops::sha256_hex(data.as_bytes()));
                     assert!(!meta.decode_error);
-                    assert!(meta.capture_truncated);
+                    assert!(!meta.capture_truncated);
+                    assert_eq!(meta.omitted_bytes, omitted as u64);
+                    assert_eq!(meta.marker_offset, Some(left.len()));
                 }
             }
         }
@@ -1328,9 +1359,24 @@ mod tests {
         cap.push(&[b'x'; BoundedCapture::HALF - 1]);
         cap.push(&[0xf0, b'-', 0x80]);
         cap.push(&[b'y'; BoundedCapture::HALF - 1]);
-        let (text, meta) = cap.finish(StreamEnd::Eof);
+        let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
         assert!(meta.decode_error);
         assert!(text.contains("�\n\n... [TRUNCATED 1 BYTES] ...\n\n�"));
+    }
+
+    #[test]
+    fn interrupted_scalars_and_literal_markers_are_not_synthetic_errors() {
+        for end in [StreamEnd::DrainTimeout, StreamEnd::ReadError] {
+            let mut cap = foreground_capture();
+            cap.push(b"[TRUNCATED 1 BYTES]\xf0\x9f");
+            let (_, meta) = cap.finish(end).unwrap();
+            assert!(meta.capture_truncated);
+            assert!(!meta.decode_error);
+            assert_eq!(meta.omitted_bytes, 0);
+            assert_eq!(meta.marker_offset, None);
+            assert!(cap.finish(StreamEnd::Eof).is_err());
+        }
+        assert!(BoundedCapture::new().finish(StreamEnd::Eof).is_err());
     }
 
     #[test]
@@ -1341,19 +1387,19 @@ mod tests {
         for byte in "🦀".bytes() {
             cap.push(&[byte]);
         }
-        let (text, meta) = cap.finish(StreamEnd::Eof);
+        let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
         assert_eq!(text, format!("{prefix}🦀"));
         assert!(!meta.decode_error);
         for suffix in [&[0xff][..], &[0xf0, 0x9f], &[0xc2, b'x']] {
             let mut cap = foreground_capture();
             cap.push(suffix);
-            assert!(cap.finish(StreamEnd::Eof).1.decode_error);
+            assert!(cap.finish(StreamEnd::Eof).unwrap().1.decode_error);
         }
         let mut cap = foreground_capture();
         cap.push(&[b'a'; MAX_OUTPUT_CHARS]);
         cap.push(&[0xff]);
         cap.push(&[b'b'; MAX_OUTPUT_CHARS]);
-        let (text, meta) = cap.finish(StreamEnd::Eof);
+        let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
         assert!(meta.decode_error);
         assert!(!text.contains('�'));
     }
@@ -1376,7 +1422,7 @@ mod tests {
         }
         let sink = std::sync::Mutex::new(foreground_capture());
         let end = read_pipe(Broken(0), &sink);
-        let (text, meta) = sink.into_inner().unwrap().finish(end);
+        let (text, meta) = sink.into_inner().unwrap().finish(end).unwrap();
         assert_eq!(text, "a");
         assert_eq!(meta.sha256, crate::file_ops::sha256_hex(b"a"));
         assert_eq!(meta.end, StreamEnd::ReadError);
@@ -1551,7 +1597,8 @@ mod tests {
         assert_eq!(out["byte_count"], 100000);
         assert_eq!(out["sha256"], crate::file_ops::sha256_hex(&[0; 100000]));
         assert_eq!(out["end"], "eof");
-        assert_eq!(out["capture_truncated"], true);
+        assert_eq!(out["capture_truncated"], false);
+        assert_eq!(out["omitted_bytes"], 68000);
         assert_eq!(err["byte_count"], 3);
         assert_eq!(
             err["sha256"],

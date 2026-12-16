@@ -48,8 +48,9 @@ async fn rpc_streams_exclude_notices_and_preserve_binary_bytes() {
     .await
     .unwrap();
     assert_eq!(result["exit_code"], 0);
+    assert_eq!(result["stdout"], "done");
     assert!(
-        result["stdout"]
+        result["streams"]["clamp_notice"]
             .as_str()
             .unwrap()
             .starts_with("[Notice: timeout_secs clamped")
@@ -58,14 +59,14 @@ async fn rpc_streams_exclude_notices_and_preserve_binary_bytes() {
         result["streams"]["stdout"],
         json!({
             "byte_count": 4, "sha256": sha256_hex(b"done"), "end": "eof",
-            "capture_truncated": false, "decode_error": false
+            "capture_truncated": false, "omitted_bytes": 0, "marker_offset": null, "decode_error": false
         })
     );
     assert_eq!(
         result["streams"]["stderr"],
         json!({
             "byte_count": 1, "sha256": sha256_hex(&[0xff]), "end": "eof",
-            "capture_truncated": false, "decode_error": true
+            "capture_truncated": false, "omitted_bytes": 0, "marker_offset": null, "decode_error": true
         })
     );
 }
@@ -88,7 +89,8 @@ async fn rpc_hashes_both_full_pipes_before_truncation_and_preserves_exit() {
             result["streams"][name],
             json!({
                 "byte_count": size, "sha256": sha256_hex(&vec![0; size]), "end": "eof",
-                "capture_truncated": true, "decode_error": false
+                "capture_truncated": false, "omitted_bytes": size - 32000,
+                "marker_offset": 16000, "decode_error": false
             })
         );
     }
