@@ -327,6 +327,10 @@ impl LiveApp {
                 if let Some(mut sidecar) = self.sidecar.take() {
                     sidecar.reap(Duration::ZERO);
                 }
+                // Even a failed spawn must not present the previous process's
+                // evidence, usage or inspector selection as current.
+                self.presentation = LivePresentation::default();
+                self.state.session_files = None;
                 self.state.restarted();
                 self.spawn();
                 true
@@ -1480,6 +1484,75 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
                 .iter()
                 .any(|e| matches!(e, Entry::Notice(text) if text.contains("does not remember")))
         );
+    }
+
+    #[test]
+    fn restart_retires_evidence_before_spawn_and_keeps_the_transcript() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = LiveApp::start(fake_sidecar(&format!("{HELLO}; exit 4")));
+        pump_until(&mut app, |s| matches!(s.link, Link::Crashed { .. }));
+        app.state
+            .transcript
+            .push(Entry::Notice("previous conversation".into()));
+        let screen = |app: &mut LiveApp| {
+            let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            term.draw(|frame| {
+                render_live_with_presentation(frame, &app.state, &mut app.presentation);
+            })
+            .unwrap();
+            term.backend().to_string()
+        };
+        let seed = |app: &mut LiveApp| {
+            app.presentation.record_turn(
+                Some("prior-id"),
+                Some(&serde_json::json!({"inputTokens":1234,"outputTokens":567})),
+                &serde_json::json!({"outcome":"VERIFIED"}),
+            );
+            let old = screen(app);
+            assert!(old.contains("prior-id") && old.contains("1234 in / 567 out"));
+        };
+        let clean = |app: &mut LiveApp| {
+            let text = screen(app);
+            for stale in ["prior-id", "1234 in / 567 out", "VERIFIED"] {
+                assert!(!text.contains(stale), "{text}");
+            }
+            assert!(app.state.transcript.iter().any(
+                |entry| matches!(entry, Entry::Notice(line) if line == "previous conversation")
+            ));
+        };
+        seed(&mut app);
+        app.spec.program = String::new();
+        assert!(app.handle(Action::Restart));
+        assert!(matches!(app.state.link, Link::Crashed { .. }));
+        clean(&mut app);
+
+        seed(&mut app);
+        app.spec = fake_sidecar(&format!(
+            r#"{HELLO}
+read prompt
+echo '{{"v":1,"type":"turn.result","id":"t1","heading":"Done","line":"fresh","turn":{{"outcome":"NOT_REQUIRED"}},"receipt_id":"fresh-id","usage":{{"inputTokens":88,"outputTokens":22}}}}'
+read shutdown"#
+        ));
+        assert!(app.handle(Action::Restart));
+        pump_until(&mut app, |s| {
+            s.link == Link::Ready && s.session.model == "m"
+        });
+        clean(&mut app);
+        app.state.composer.insert("new");
+        let submit = app
+            .state
+            .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.handle(submit));
+        pump_until(&mut app, |s| !s.session.busy);
+        let fresh = screen(&mut app);
+        assert!(
+            fresh.contains("fresh-id") && fresh.contains("88 in / 22 out"),
+            "{fresh}"
+        );
+        clean(&mut app);
+        assert!(!app.handle(Action::Quit));
     }
 
     #[test]

@@ -90,6 +90,11 @@ impl LivePresentation {
         if state.overlay.is_some() {
             return (false, None);
         }
+        // Crash recovery keys belong to the crash screen, even if the
+        // inspector had focus when the sidecar stopped.
+        if matches!(state.link, Link::Crashed { .. }) {
+            return (false, None);
+        }
         let file_count = inspector_files(state).len();
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('b' | 'B'))
@@ -4402,6 +4407,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn focused_inspector_does_not_capture_crash_recovery() {
+        let mut state = ready();
+        let mut view = LivePresentation::default();
+        let focus = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(view.on_key(&mut state, 140, focus).0);
+        assert!(view.inspector_focus);
+        state.fail("stopped".into(), Some(4), Vec::new());
+        let restart = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(!view.on_key(&mut state, 140, restart).0);
+        assert_eq!(
+            state.on_key(restart),
+            Some(crate::live_state::Action::Restart)
+        );
     }
 
     #[test]
