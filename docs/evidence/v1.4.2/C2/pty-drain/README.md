@@ -33,3 +33,20 @@ The worker itself exited 0 on both calls. Base reported command exit 0, timed_ou
 - An RPC cancel after a readiness marker returned cancelled true on both request and acknowledgement. The command returned timed_out false and the worker exited 0. The independent DR63 change preserves the null signal exit in the combined branch.
 
 `NEXUS_FMT_BASE=415c39d72 make fmt-check` and, in core, `cargo test --workspace --locked --no-run`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo build --locked --bins` exited 0. Automated execution awaits suite coordination. No forced PID reuse, macOS, Windows, remote recovery or installed qualification.
+
+## Cancellation and timeout arbitration
+
+At `ce845df7c`, a PTY leader printed a readiness line, then its TERM handler waited 250 ms and printed a cleanup line before returning to a six-second sleep. Cancel sent 150 ms after readiness on a one-second request returned both cancelled and timed_out after 1563 ms. The cleanup line was lost.
+
+At `823188fae`, the same worker request preserved both lines, reported cancelled true and timed_out false in 2260 ms. Keeping the leader waitable can use the full two-second cancellation grace even on a quick exit. No registry lock is held by the cancelling thread during this wait.
+
+Direct RPC controls using the Python fixture in `core/tests/pty_deadline.rs` with a two-second tool deadline gave the following results.
+
+| Request after readiness | Result |
+|---|---|
+| Cancel immediately | Acknowledged, cancelled true, timed_out false, one cleanup line |
+| Two cancels after 100 ms | Both acknowledged, one cleanup line, cancelled true, timed_out false |
+| Cancel after 2080 ms during timeout cleanup | Refused, cancelled false, timed_out true, one cleanup line |
+| Close worker input after 100 ms | Worker exited 0 after 2170 ms, no reply observed |
+
+Every worker exited 0. All five prior direct controls passed again. The elapsed delays describe the observed run. The automated regression uses the readiness marker and checks output and outcome. The changed-file format check, locked workspace test compilation, strict Clippy and binary build exited 0. Suite execution remains pending. The lifecycle guard covers active Unix PTY requests only. Lingering groups, background services and pipes still need separate identity guarantees.
