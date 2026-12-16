@@ -252,6 +252,7 @@ impl LexicalState {
         };
 
         let mut closable: Option<Vec<u8>> = None;
+        let mut first_token = self.quote.is_none();
         let mut rest = trimmed;
         while !rest.is_empty() {
             if self.block > 0 {
@@ -333,6 +334,14 @@ impl LexicalState {
                 }
                 let previous = self.ts_previous;
                 if typescript {
+                    if first_token && !rest.starts_with(char::is_whitespace) {
+                        // A postfix assertion cannot cross a line terminator.
+                        // Comments before the first token do not change that.
+                        if rest.starts_with('!') {
+                            self.ts_previous = TsToken::Body;
+                        }
+                        first_token = false;
+                    }
                     let consumed = self.ts_token(rest);
                     if consumed > 0 {
                         rest = &rest[consumed..];
@@ -857,6 +866,25 @@ pub async fn live<'a>() {}"###,
         for prefix in ["const ok = !", "return !!", "const x = !!", "x && !"] {
             let code = format!("{prefix} /`/.test(s);\nexport function live() {{}}");
             assert_eq!(parse_cst_content(&code, "a.tsx", None, "tsx").len(), 1);
+        }
+    }
+
+    #[test]
+    fn negation_after_a_line_break_is_not_a_member_assertion() {
+        for tail in [
+            "\n!/`/.test(s);",
+            "\r\n!/`/.test(s);",
+            " // note\n!/`/.test(s);",
+            " /* note\n */ !/`/.test(s);",
+            "! / `x/y`.length;",
+            "\n / `x/y`.length;",
+        ] {
+            let code = format!("obj.value{tail}\nexport function live() {{}}");
+            for limit in [None, Some(10)] {
+                let found = declarations(&code, "a.ts", None, "ts", limit);
+                assert_eq!(found.len(), 1, "{tail:?}");
+                assert_eq!(found[0].name, "live");
+            }
         }
     }
 
