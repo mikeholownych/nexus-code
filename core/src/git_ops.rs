@@ -15,6 +15,7 @@ pub struct GitStatusResult {
     pub untracked: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicted: Vec<String>,
+    /// Category entries, so a path changed in both index and worktree counts twice.
     pub total_changes: usize,
 }
 
@@ -151,15 +152,29 @@ fn status_path(bytes: &[u8]) -> String {
 pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
     let repo = open_workspace_repo(base_dir)?;
 
-    // Read HEAD without resolving it. An unborn branch has no commit yet.
-    let head = repo
+    // Follow symbolic links individually. An unborn branch has no final
+    // reference to resolve, but the last symbolic target still names it.
+    let mut head = repo
         .find_reference("HEAD")
         .map_err(|e| format!("Cannot read HEAD: {e}"))?;
-    let head_branch = match head.symbolic_target_bytes() {
-        Some(target) => status_path(target.strip_prefix(b"refs/heads/").unwrap_or(target)),
-        None => "HEAD (detached)".to_owned(),
-    };
+    let mut head_branch = "HEAD (detached)".to_owned();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(target) = head.symbolic_target_bytes() {
+        head_branch = status_path(target.strip_prefix(b"refs/heads/").unwrap_or(target));
+        let Ok(name) = std::str::from_utf8(target) else {
+            break;
+        };
+        if !visited.insert(name.to_owned()) {
+            return Err("Cyclic symbolic HEAD".to_owned());
+        }
+        match repo.find_reference(name) {
+            Ok(next) => head = next,
+            Err(e) if e.code() == git2::ErrorCode::NotFound => break,
+            Err(e) => return Err(format!("Cannot read symbolic HEAD target: {e}")),
+        }
+    }
 
+    // Rename detection stays off. A staged move is a deletion plus an addition.
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
 
@@ -397,6 +412,61 @@ mod tests {
                 .conflicted
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn chained_head_uses_the_last_target_before_and_after_commit() {
+        let f = Fixture::new();
+        f.git(&["symbolic-ref", "refs/heads/newbranch", "refs/heads/actual"]);
+        assert_eq!(f.status("").branch, "actual");
+        f.commit();
+        assert_eq!(f.status("").branch, "actual");
+        f.git(&["symbolic-ref", "refs/heads/actual", "refs/heads/newbranch"]);
+        assert!(git_status(&f.0).is_err());
+    }
+
+    #[test]
+    fn category_counts_include_both_sides_of_moves_and_mixed_changes() {
+        let f = Fixture::new();
+        fs::write(f.0.join("a"), "original\n").unwrap();
+        f.commit();
+        f.git(&["mv", "a", "b"]);
+        let moved = git_status(&f.0).unwrap();
+        assert_eq!(moved.staged, ["a", "b"]);
+        assert_eq!(moved.total_changes, 2);
+        f.commit();
+        fs::write(f.0.join("b"), "index\n").unwrap();
+        f.git(&["add", "b"]);
+        fs::write(f.0.join("b"), "working tree\n").unwrap();
+        assert_eq!(f.git(&["status", "--porcelain=v1"]), "MM b\n");
+        let mixed = git_status(&f.0).unwrap();
+        assert_eq!(mixed.staged, ["b"]);
+        assert_eq!(mixed.modified, ["b"]);
+        assert_eq!(mixed.total_changes, 2);
+    }
+
+    #[test]
+    fn remaining_conflict_stages_match_porcelain() {
+        for (code, stages) in [("DD", 1), ("AU", 2), ("UA", 4), ("DU", 5)] {
+            let f = Fixture::new();
+            fs::write(f.0.join("a"), "base\n").unwrap();
+            f.commit();
+            let repo = open_workspace_repo(&f.0).unwrap();
+            let mut index = repo.index().unwrap();
+            let path = Path::new("a");
+            let mut entry = index.get_path(path, 0).unwrap();
+            index.remove_path(path).unwrap();
+            for stage in 1..=3 {
+                if stages & (1 << (stage - 1)) != 0 {
+                    entry.flags = (entry.flags & !0x3000) | (stage << 12);
+                    index.add(&entry).unwrap();
+                }
+            }
+            index.write().unwrap();
+            let status = f.status(&format!("{code} a\n"));
+            assert_eq!(status.conflicted, ["a"]);
+            assert!(status.modified.is_empty() && status.staged.is_empty());
+        }
     }
 
     #[test]
