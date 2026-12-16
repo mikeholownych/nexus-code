@@ -143,7 +143,9 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
 
-**[IN_PROGRESS - codex] [owner: codex] DR32 D55** Exact upgrade version comparison after DR28 at `90e99cb3c`. Scope `cli/src/upgrade.ts`, `cli/test/upgrade.test.ts`, `docs/v1.4.2/PLAN.md`.
+**[DONE - codex] [owner: codex] DR32 D55** Exact upgrade version comparison after DR28 at `90e99cb3c`. Scope `cli/src/upgrade.ts`, `cli/test/upgrade.test.ts`, `docs/v1.4.2/PLAN.md`. Implementation 4e3bcf128.
+
+Both Node 22 and 24 passed 17/17 upgrade tests. CLI build exit 0. Reject unsafe core numbers and keep oversized numeric prerelease identifiers in the existing string union for lossless comparison. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 ## Rollback and stop conditions
 
