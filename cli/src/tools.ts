@@ -1344,7 +1344,7 @@ export class RustCoreBridge {
       if (!result.success) {
         throw new Error(`Core engine handshake failed: ${result.error || "Unknown error"}`);
       }
-      let data: any;
+      let data: { protocol: number; version: string; files_only?: boolean };
       try {
         data = JSON.parse(result.output);
       } catch {
