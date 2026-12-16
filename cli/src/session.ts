@@ -469,6 +469,7 @@ export class SessionManager {
         lines.push(line);
         archivedMessages++;
       }
+      const history = { complete: compactions === 0 && !archivedMessages, compactions, archivedMessages, committedCompactions: kept };
       const at = new Date().toISOString();
       const archivePath = this.archivedHistoryPath(id);
       if (lines.length) this.assertSessionArchiveCapacity(lines);
@@ -494,7 +495,7 @@ export class SessionManager {
             kind: "task" as const,
             bindingVersion: WORKTREE_BINDING_VERSION,
           } } : {}),
-          history: { complete: compactions === 0 && !archivedMessages, compactions, archivedMessages, committedCompactions: kept } as any,
+          history,
           ...(source.findings !== undefined ? { findings: source.findings } : {}),
           ...(source.durableNotes !== undefined ? { durableNotes: source.durableNotes } : {}),
           ...(source.activePlan ? { activePlan: source.activePlan } : {}),
