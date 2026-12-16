@@ -11,6 +11,9 @@ import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { previewMemoryIgnore, verifyMemoryIgnore } from "../src/core/memory_ignore.js";
 import { ensureGitExclude, ensureSelfIgnore } from "../src/core/git_exclude.js";
 
+// Keep fixture setup and verification on the same private repository and index.
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+
 describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => {
   let tmpDir: string;
   let gitRepoDir: string;
@@ -20,14 +23,14 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     gitRepoDir = path.join(tmpDir, "repo");
     fs.mkdirSync(gitRepoDir, { recursive: true });
 
-    execFileSync("git", ["init"], { cwd: gitRepoDir });
-    execFileSync("git", ["config", "user.name", "Tester"], { cwd: gitRepoDir });
-    execFileSync("git", ["config", "user.email", "tester@nexus.local"], { cwd: gitRepoDir });
-    execFileSync("git", ["config", "commit.gpgsign", "false"], { cwd: gitRepoDir });
+    execFileSync("git", ["init"], { env: gitEnv, cwd: gitRepoDir });
+    execFileSync("git", ["config", "user.name", "Tester"], { env: gitEnv, cwd: gitRepoDir });
+    execFileSync("git", ["config", "user.email", "tester@nexus.local"], { env: gitEnv, cwd: gitRepoDir });
+    execFileSync("git", ["config", "commit.gpgsign", "false"], { env: gitEnv, cwd: gitRepoDir });
 
     fs.writeFileSync(path.join(gitRepoDir, "README.md"), "# Test Repo\n");
-    execFileSync("git", ["add", "."], { cwd: gitRepoDir });
-    execFileSync("git", ["commit", "-m", "Initial commit"], { cwd: gitRepoDir });
+    execFileSync("git", ["add", "."], { env: gitEnv, cwd: gitRepoDir });
+    execFileSync("git", ["commit", "-m", "Initial commit"], { env: gitEnv, cwd: gitRepoDir });
   });
 
   afterEach(() => {
@@ -39,7 +42,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
   test("ACC-PER-05: Fresh git repo with FlightRecorder writes telemetry but git status --porcelain shows nothing under .nexus/", () => {
     // Baseline: clean working tree
     const initialStatus = execFileSync("git", ["status", "--porcelain"], {
-      cwd: gitRepoDir,
+      env: gitEnv, cwd: gitRepoDir,
       encoding: "utf-8",
     }).trim();
     assert.strictEqual(initialStatus, "");
@@ -57,7 +60,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
 
     // ACC-PER-05 check: git status --porcelain must not show anything under .nexus/
     const status = execFileSync("git", ["status", "--porcelain"], {
-      cwd: gitRepoDir,
+      env: gitEnv, cwd: gitRepoDir,
       encoding: "utf-8",
     }).trim();
 
@@ -104,15 +107,15 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     assert.equal(fs.existsSync(path.join(gitRepoDir, ".nexus", ".gitignore")), true);
     assert.match(fs.readFileSync(path.join(gitRepoDir, ".nexus", ".gitignore"), "utf8"), /^\*\n$/);
     assert.equal(fs.readFileSync(excludePath, "utf8"), "", "read-only Git metadata must remain untouched");
-    execFileSync("git", ["check-ignore", "--quiet", "--no-index", ".nexus/flights/__test__"], { cwd: gitRepoDir });
+    execFileSync("git", ["check-ignore", "--quiet", "--no-index", ".nexus/flights/__test__"], { env: gitEnv, cwd: gitRepoDir });
 
-    const status = execFileSync("git", ["status", "--porcelain"], { cwd: gitRepoDir, encoding: "utf8" }).trim();
+    const status = execFileSync("git", ["status", "--porcelain"], { env: gitEnv, cwd: gitRepoDir, encoding: "utf8" }).trim();
     assert.equal(status, "", `Nexus state must remain ignored when info/exclude is unavailable; found:\n${status}`);
   });
 
   test("Git unavailable in a linked worktree fails closed before creating flight state", () => {
     const linkedWorkspace = path.join(tmpDir, "linked-worktree");
-    execFileSync("git", ["worktree", "add", "--detach", linkedWorkspace, "HEAD"], { cwd: gitRepoDir });
+    execFileSync("git", ["worktree", "add", "--detach", linkedWorkspace, "HEAD"], { env: gitEnv, cwd: gitRepoDir });
     assert.equal(fs.lstatSync(path.join(linkedWorkspace, ".git")).isFile(), true);
     assert.equal(fs.existsSync(path.join(linkedWorkspace, ".git", "info")), false);
 
@@ -133,7 +136,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     fs.mkdirSync(normalNestedWorkspace, { recursive: true });
 
     const linkedWorkspace = path.join(tmpDir, "nested-linked-worktree");
-    execFileSync("git", ["worktree", "add", "--detach", linkedWorkspace, "HEAD"], { cwd: gitRepoDir });
+    execFileSync("git", ["worktree", "add", "--detach", linkedWorkspace, "HEAD"], { env: gitEnv, cwd: gitRepoDir });
     const linkedNestedWorkspace = path.join(linkedWorkspace, "packages", "app");
     fs.mkdirSync(linkedNestedWorkspace, { recursive: true });
 
@@ -166,9 +169,9 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
       assert.equal(result.created, true);
       assert.equal(fs.existsSync(path.join(gitRepoDir, ".nexus", ".gitignore")), true);
       assert.equal(fs.existsSync(path.join(workspace, ".nexus", ".gitignore")), false);
-      execFileSync("git", ["check-ignore", "--quiet", "--no-index", ".nexus/worktrees/nested-workspace-exclude-test"], { cwd: gitRepoDir });
+      execFileSync("git", ["check-ignore", "--quiet", "--no-index", ".nexus/worktrees/nested-workspace-exclude-test"], { env: gitEnv, cwd: gitRepoDir });
 
-      const status = execFileSync("git", ["status", "--porcelain"], { cwd: gitRepoDir, encoding: "utf8" }).trim();
+      const status = execFileSync("git", ["status", "--porcelain"], { env: gitEnv, cwd: gitRepoDir, encoding: "utf8" }).trim();
       assert.equal(status, "", `root worktree state must remain ignored; found:\n${status}`);
     } finally {
       fs.chmodSync(excludePath, 0o600);
@@ -250,7 +253,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     assert.equal(fs.statSync(ignore).ino, before.ino);
     assert.equal(fs.statSync(ignore).mode, before.mode);
     assert.equal(execFileSync("git", ["ls-files", "--others", "--exclude-standard", "--", ".nexus"],
-      { cwd: gitRepoDir, encoding: "utf8" }), ".nexus/.gitignore\n.nexus/memory/facts.jsonl\n");
+      { env: gitEnv, cwd: gitRepoDir, encoding: "utf8" }), ".nexus/.gitignore\n.nexus/memory/facts.jsonl\n");
   });
 
   test("ensureGitExclude is idempotent and does not duplicate entries", () => {
@@ -261,7 +264,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     const selfIgnorePath = path.join(gitRepoDir, ".nexus", ".gitignore");
     assert.strictEqual(fs.readFileSync(selfIgnorePath, "utf-8").trim(), "*");
     assert.doesNotThrow(() => execFileSync("git", ["check-ignore", "--quiet", "--no-index", "--", ".nexus/__probe__"], {
-      cwd: gitRepoDir,
+      env: gitEnv, cwd: gitRepoDir,
       stdio: "ignore",
     }));
   });
