@@ -7,6 +7,10 @@ use std::{process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 async fn run(command: &str, capture: bool) -> Value {
+    run_with_pty(command, capture, false).await
+}
+
+async fn run_with_pty(command: &str, capture: bool, pty: bool) -> Value {
     let mut worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_harness-core"))
         .args(["--workspace", ".", "rpc"])
         .env("NEXUS_MAX_TOOL_TIMEOUT_SECS", "30")
@@ -19,6 +23,9 @@ async fn run(command: &str, capture: bool) -> Value {
     let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
     let mut request = json!({"id": 1, "method": "run_command",
         "params": {"command": command, "timeout_secs": 60}});
+    if pty {
+        request["params"]["pty"] = json!(true);
+    }
     if capture {
         request["params"]["capture_streams"] = json!(true);
     }
@@ -124,5 +131,29 @@ async fn rpc_reports_observed_signals_only_for_verification() {
         assert_eq!(result.get("streams").is_some(), capture);
         assert_eq!(result["cancelled"], false);
         assert_eq!(result["timed_out"], false);
+    }
+}
+
+#[tokio::test]
+async fn rpc_pipe_and_pty_omit_a_scalar_spanning_both_display_cuts() {
+    // Both 16,000-byte windows intersect the same four-byte scalar.
+    let padding = " ".repeat(15_999);
+    let display = format!("{padding}\n\n... [TRUNCATED 4 BYTES] ...\n\n{padding}");
+    for pty in [false, true] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(45),
+            run_with_pty("printf '%15999s🦀%15999s' '' ''", false, pty),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["exit_code"], 0);
+        let stdout = result["stdout"].as_str().unwrap();
+        let output = if stdout.starts_with("[Notice: timeout_secs clamped") {
+            stdout.split_once('\n').unwrap().1
+        } else {
+            stdout
+        };
+        assert_eq!(output, display, "pty={pty}");
+        assert!(result.get("streams").is_none());
     }
 }
