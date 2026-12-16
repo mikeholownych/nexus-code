@@ -94,6 +94,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[IN_PROGRESS - codex] [owner: codex] DR27 D44, D45** Follow DR26 at `da2a30770`. Scope `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve hunk payload by removing only the framing LF. Raw status from DR26 already ignores header-like hunk contents. Test both scopes against Git.
+
 **[IN_PROGRESS - codex] [owner: codex] DR26 D42, D43** Follow DR11 at `e8af9799f`. Scope `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Use NUL-delimited raw Git identity and status independently of patch display. Include binary and mode-only changes, detect unrepresentable names and retain workspace-relative lookups.
 
 **[IN_PROGRESS - codex] [owner: codex] DR11 D21** Follow DR09 and DR10 at `e21c2b984`. Scope `cli/src/file_diff.ts`, `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Validate UTF-8 and preserve byte identity through restart. Refuse unavailable baselines before reverting. Use existing binary ledger representation.

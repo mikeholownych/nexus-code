@@ -336,7 +336,8 @@ function readGitChanges(raw: Buffer, changes: Map<string, GitChange>): void {
     changes.set(name, {
       ...(code === "R" ? { oldPath } : {}),
       status,
-      diff: visibleControls(block.trimEnd()),
+      // Remove Git's framing LF only. The last line can carry whitespace.
+      diff: visibleControls(block.endsWith("\n") ? block.slice(0, -1) : block),
       binary: /^(Binary files |GIT binary patch)/m.test(block),
     });
   }
