@@ -3,7 +3,7 @@
  * comment or an unrelated pattern. `/commit` uses `git add -A`, so state left trackable can be
  * staged into a user commit.
  */
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -16,12 +16,19 @@ import { flockSync } from "fs-ext-extra-prebuilt";
 import { previewMemoryIgnore, previewMemoryRoot, verifyMemoryIgnore } from "../src/core/memory_ignore.js";
 import { ensureGitExclude } from "../src/core/git_exclude.js";
 
-// Keep fixture setup and verification on the same private repository and index.
-const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+// Worktree helpers also spawn Git. Isolate the whole fixture process so
+// neither setup nor the code under test can update a caller-owned index.
+const overrides = Object.entries(process.env).filter(([key]) => /^GIT_/i.test(key));
+before(() => {
+  for (const [key] of overrides) delete process.env[key];
+});
+after(() => {
+  for (const [key, value] of overrides) process.env[key] = value;
+});
 
 function makeRepo(exclude: string | null): { root: string; excludePath: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-git-exclude-"));
-  execFileSync("git", ["init", "-q"], { env: gitEnv, cwd: root });
+  execFileSync("git", ["init", "-q"], { cwd: root });
   const excludePath = path.join(root, ".git", "info", "exclude");
   fs.mkdirSync(path.dirname(excludePath), { recursive: true });
   if (exclude === null) {
@@ -34,7 +41,7 @@ function makeRepo(exclude: string | null): { root: string; excludePath: string }
 
 function isIgnored(root: string, relative: string): boolean {
   try {
-    execFileSync("git", ["check-ignore", "-q", relative], { env: gitEnv, cwd: root, stdio: "pipe" });
+    execFileSync("git", ["check-ignore", "-q", relative], { cwd: root, stdio: "pipe" });
     return true;
   } catch {
     return false;
@@ -132,7 +139,7 @@ test("a nested self-ignore protects Nexus state from higher-priority repository 
 
     fs.mkdirSync(path.join(root, ".nexus", "tasks"), { recursive: true });
     fs.writeFileSync(path.join(root, ".nexus", "tasks", "task.json"), "private state");
-    execFileSync("git", ["check-ignore", "--quiet", "--no-index", ".nexus/tasks/task.json"], { env: gitEnv, cwd: root });
+    execFileSync("git", ["check-ignore", "--quiet", "--no-index", ".nexus/tasks/task.json"], { cwd: root });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -344,7 +351,7 @@ test("DM1 policy previews are lossless outside one block and refuse ambiguous ow
 test("DM1 requires effective sharing, rejects runtime index entries even after deletion, and never stages", () => {
   const { root, excludePath } = makeRepo(".nexus/\n");
   try {
-    const git = (...args: string[]) => execFileSync("git", args, { env: gitEnv, cwd: root, encoding: "utf8" });
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8" });
     const memory = path.join(root, ".nexus", "memory");
     fs.mkdirSync(memory, { recursive: true });
     fs.writeFileSync(path.join(root, ".nexus", ".gitignore"), previewMemoryIgnore("*\n"));
@@ -439,7 +446,7 @@ test("DM1 initialization refuses unsafe inputs and contention before writing", {
   fs.mkdirSync(path.join(dir, "memory"));
   const runtime = ".nexus/memory/working_state.json";
   fs.writeFileSync(path.join(root, runtime), "");
-  execFileSync("git", ["add", "-f", runtime], { env: gitEnv, cwd: root });
+  execFileSync("git", ["add", "-f", runtime], { cwd: root });
   fs.unlinkSync(path.join(root, runtime));
   assert.equal(run(), "MEMORY_IGNORE_UNSAFE");
   assert.equal(fs.readFileSync(file, "utf8"), "*\n");
