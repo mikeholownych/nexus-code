@@ -163,36 +163,27 @@ impl Composer {
         self.place_after_edit(self.cursor + token.len_utf8());
     }
 
+    // A combining mark can join the token. Search both adjacent graphemes,
+    // preferring the left one, but replace only the token itself.
+    fn adjacent_token(&self) -> Option<(usize, char, u32)> {
+        let start = self.previous_boundary().unwrap_or(self.cursor);
+        let end = self.next_boundary().unwrap_or(self.cursor);
+        self.text[start..end]
+            .char_indices()
+            .find_map(|(offset, ch)| token_number(ch).map(|number| (start + offset, ch, number)))
+    }
+
     /// The paste whose placeholder is just before the cursor, else just after it.
     pub fn paste_at_cursor(&self) -> Option<&Paste> {
-        let before = self.text[..self.cursor]
-            .chars()
-            .next_back()
-            .and_then(token_number);
-        let after = self.text[self.cursor..]
-            .chars()
-            .next()
-            .and_then(token_number);
-        before
-            .or(after)
-            .and_then(|number| self.pastes.iter().find(|p| p.number == number))
+        let (_, _, number) = self.adjacent_token()?;
+        self.paste_buffer(number)
     }
 
     /// Replaces the placeholder at the cursor with its content as ordinary, editable draft text.
     pub fn expand_paste_at_cursor(&mut self) -> bool {
-        let before = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .filter(|(_, c)| token_number(*c).is_some());
-        let after = self.text[self.cursor..]
-            .char_indices()
-            .next()
-            .filter(|(_, c)| token_number(*c).is_some())
-            .map(|(i, c)| (self.cursor + i, c));
-        let Some((at, token)) = before.or(after) else {
+        let Some((at, token, number)) = self.adjacent_token() else {
             return false;
         };
-        let number = token_number(token).unwrap_or_default();
         let Some(content) = self
             .pastes
             .iter()
@@ -461,6 +452,7 @@ impl Composer {
     /// An edit can join the text on either side into one grapheme. Keep the caret
     /// after that grapheme so Backspace and Left operate on the full cluster.
     fn place_after_edit(&mut self, at: usize) {
+        debug_assert!(self.text.is_char_boundary(at));
         let mut cursor = GraphemeCursor::new(at, self.text.len(), true);
         self.cursor = if cursor.is_boundary(&self.text, 0).expect("complete draft") {
             at
@@ -623,6 +615,17 @@ mod tests {
         composer.insert("\u{F0001}x");
         assert_eq!(composer.text(), "hellox");
         assert!(composer.pastes().is_empty());
+    }
+
+    #[test]
+    fn paste_actions_preserve_an_attached_combining_mark() {
+        let mut c = Composer::from("\u{301}b");
+        c.line_start();
+        c.paste("x\ny");
+        assert_eq!(c.paste_at_cursor().unwrap().content, "x\ny");
+        assert!(c.expand_paste_at_cursor());
+        assert_eq!(c.text(), "x\ny\u{301}b");
+        assert_eq!(c.cursor(), "x\ny\u{301}".len());
     }
 
     #[test]
