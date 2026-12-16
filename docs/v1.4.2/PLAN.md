@@ -37,6 +37,8 @@ The stages describe when evidence becomes usable. Begin independent red fixtures
 
 **[IN_PROGRESS - codex] [owner: codex] DR56 · D104 and D105** on `da4ac8588`. DR04 landed first in #1419. Recheck its confinement and patch behavior while preserving the exact entry named by the caller. Scope `core/src/file_ops.rs` including tests, `docs/evidence/v1.4.2/defects/DR56/` and this plan. Compare directory entries, link targets and file bytes in disposable workspaces for relative and absolute metadata, reads and mutations. Hold DR57 and DR58 until this boundary is verified.
 
+DR56 approval parity extends the native write boundary only to `cli/src/delete_preview.ts` and `cli/test/delete_preview.test.ts`. Lines 143–150 of the base test explicitly expect an absolute link to delete the referent and trimmed or separator-converted paths to select neighboring files. Shipping that preview alongside the corrected worker would present the wrong entry for approval. Keep the change atomic. Refuse ambiguous edge whitespace and non-native separators because the protection walk in `cli/src/tools.ts:102` trims input. Never redirect a mutation to a different spelling. No RPC, flag or configuration changes.
+
 ## Goal redesign
 
 **GOAL1–4 · Planned · No runtime changes in this specification.** Follow [the design and source audit](../GOAL_REDESIGN_V1_4_2.md) and [qualification matrix](ACCEPTANCE.md#goal-qualification). Use the existing operation scheduler and store. Coordinate the shared files below with the [remediation queue](QUEUE.md). A phase is a delivery milestone, not a single PR.
