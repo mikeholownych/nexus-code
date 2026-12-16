@@ -2477,12 +2477,12 @@ mod tests {
         let bytes = b"one\r\ntwo\n";
         fs::write(root.join("data"), bytes).unwrap();
         fs::write(root.join("binary"), b"\0").unwrap();
-        let read = |name: &str, length| {
+        let read = |name: &str, length: Option<usize>| {
             read_file(
                 ReadFileArgs {
                     path: name.into(),
                     start_line: None,
-                    end_line: Some(1),
+                    end_line: length.is_none().then_some(1),
                     offset: None,
                     length,
                 },
