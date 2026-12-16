@@ -253,6 +253,8 @@ if os.environ["FIXTURE_BUSY"] == "no":
     s.wait_screen(lambda rows: has(rows, "Inspector"), 5, "wide again")
     s.send("y")
     s.wait_screen(lambda rows: has(rows, "draftxy"), 5, "restored composer")
+else:
+    s.wait_screen(lambda rows: has(rows, "to steer"), 10, "busy session")
 s.send("\x02")
 s.send("\x03")
 if os.environ["FIXTURE_BUSY"] == "no":
