@@ -180,12 +180,28 @@ describe("SessionManager.forkSession", () => {
       if (variant === "legacy" || variant === "untagged") {
         const { saved, read, result } = audit(s, s.forkSession(id).id);
         assert.deepEqual((saved.history as any).committedCompactions, ids);
-        assert.equal((saved.history as any).archivedMessages, 1);
+        assert.equal(saved.history?.archivedMessages, 1);
+        assert.equal(saved.history?.compactions, 1);
+        assert.equal(saved.history?.complete, false);
         assert.deepEqual(read.messages, covered);
         assert.deepEqual(read.missingCompactions, []);
         assert.deepEqual(result.notes, []);
       }
       assert.deepEqual(files(s, id).map(digest), before);
+    }
+  });
+
+  test("malformed compaction metadata never turns into a clean fork", () => {
+    const s = mk("bad-history");
+    for (const patch of [{ compactions: "invalid" }, { committedCompactions: [null] }, { committedCompactions: ["c1-aaaa", "c1-aaaa"] }]) {
+      const id = s.generateSessionId();
+      const newId = s.generateSessionId();
+      s.appendArchivedHistory(id, [m("user", "archived")], "c1-aaaa");
+      s.saveSession({ id, workspace: dir, messages: [SUMMARY(1)], history: {
+        complete: false, archivedMessages: 1, compactions: 1, committedCompactions: ["c1-aaaa"], ...patch,
+      } } as any);
+      assert.throws(() => s.forkSession(id, { newId }), /compaction/);
+      assert.ok(files(s, newId).every(file => !fs.existsSync(file)));
     }
   });
 

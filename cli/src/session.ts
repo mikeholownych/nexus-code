@@ -17,7 +17,7 @@ import {
 import { withStateStoreGuard } from "./core/state_store_guard.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { isManagedWorktreePath, isNamedWorktreePath, protectArchivedMessages } from "./core/persistence_protection.js";
-import { insertedBlockPresent, isCompactionRecord } from "./core/compaction_record.js";
+import { auditCompaction, insertedBlockPresent, isCompactionRecord } from "./core/compaction_record.js";
 import { appendLinesDurably, readArchiveLines, type ArchiveRead, ensurePrivateDir, writePrivateFile } from "./core/durable_file.js";
 import { DEFAULT_RETENTION_MAX_SIZE_BYTES } from "./core/retention.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
@@ -90,18 +90,63 @@ function randomBase36Suffix(length: number): string {
 
 /** The longest prefix of `messages` no longer than `n` that does not end inside a tool exchange (a call without all its results). */
 function completeExchangePrefix(messages: ChatMessage[], n: number): number {
-  let end = n;
-  while (end > 1) {
-    let owner = end - 1;
-    while (owner > 0 && messages[owner].role === "tool") owner--;
-    const head = messages[owner];
-    const calls = head.role === "assistant" ? head.tool_calls ?? [] : [];
-    if (!calls.length) return end;
-    const answered = new Set(messages.slice(owner + 1, end).filter((x) => x.role === "tool").map((x) => x.tool_call_id));
-    if (calls.every((c) => answered.has(c.id))) return end;
-    end = owner;
+  const pending = new Set<string>();
+  let end = 0;
+  for (let i = 0; i < n; i++) {
+    const message = messages[i];
+    if (message.role === "tool") {
+      if (!message.tool_call_id || !pending.delete(message.tool_call_id)) break;
+    } else {
+      if (pending.size) break;
+      if (message.role === "assistant" && message.tool_calls) {
+        for (const call of message.tool_calls) {
+          if (typeof call?.id !== "string" || !call.id || pending.has(call.id)) return end;
+          pending.add(call.id);
+        }
+      }
+    }
+    if (!pending.size) end = i + 1;
   }
   return end;
+}
+
+function forkCompactionIds(history?: SessionData["history"] & { committedCompactions?: unknown }): string[] {
+  for (const count of [history?.compactions, history?.archivedMessages]) {
+    if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) {
+      throw new Error("Cannot fork with invalid compaction history counts.");
+    }
+  }
+  const ids = history?.committedCompactions;
+  if (ids === undefined) return [];
+  if (!Array.isArray(ids) || !ids.every(id => typeof id === "string" && id.length) || new Set(ids).size !== ids.length) {
+    throw new Error("Cannot fork with invalid committed compaction IDs.");
+  }
+  return ids;
+}
+
+function retainedCompactions(committed: string[], read: ArchiveRead<ChatMessage>, messages: ChatMessage[], whole: boolean): string[] {
+  if (read.missingCompactions.length || read.unreadableLines) {
+    throw new Error("Cannot fork with missing or unreadable compaction archive data.");
+  }
+  return committed.filter((c) => {
+    const group = read.byCompaction?.get(c);
+    if (!group) throw new Error("Cannot fork without the committed compaction archive.");
+    const { record } = group;
+    // Older archives lack a summary witness. They can be copied intact,
+    // but a partial fork cannot prove which originals precede the cut.
+    if (whole && record === undefined) return true;
+    if (!isCompactionRecord(record) || auditCompaction(c, record, group.messages).status !== "ok") {
+      throw new Error("Cannot verify the compaction archive for this fork.");
+    }
+    const block = record.inserted;
+    if (whole && block === null) return true;
+    if (!block || !Number.isSafeInteger(block.at) || block.at < 0 ||
+        !Number.isSafeInteger(block.count) || block.count < 1 ||
+        typeof block.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(block.sha256)) {
+      throw new Error("Cannot determine the compaction summary boundary for this fork.");
+    }
+    return insertedBlockPresent(record, messages);
+  });
 }
 
 export class SessionManager {
@@ -393,6 +438,7 @@ export class SessionManager {
       const asked = options.atMessage ?? total;
       if (!Number.isInteger(asked) || asked < 1 || asked > total) throw new Error(`The fork point must be a whole number between 1 and ${total}.`);
       const atMessage = completeExchangePrefix(source.messages, asked);
+      if (!atMessage) throw new Error("Cannot fork before the first complete tool exchange.");
       const whole = atMessage === total;
       const messages = source.messages.slice(0, atMessage);
       const id = options.newId ?? this.generateSessionId();
@@ -400,22 +446,25 @@ export class SessionManager {
       if (this.stateManager.hasTaskState(id) || fs.existsSync(this.archivedHistoryPath(id))) throw new Error(`Session ${id} already exists.`);
 
       let forkWorktree: { manager: WorktreeManager; taskId: string; worktreePath: string; branch: string; createdAt: string } | undefined;
-      const committed: string[] = Array.isArray((source.history as any)?.committedCompactions) ? (source.history as any).committedCompactions.filter((c: unknown): c is string => typeof c === "string") : [];
+      const committed = forkCompactionIds(source.history);
       const read = this.readArchivedHistory(source.id, new Set(committed));
-      const kept = committed.filter((c) => {
-        const record = read.byCompaction?.get(c)?.record;
-        return !isCompactionRecord(record) || insertedBlockPresent(record, messages);
-      });
+      const kept = retainedCompactions(committed, read, messages, whole);
+      const legacyCount = Math.max(0, (source.history?.compactions ?? 0) - committed.length);
+      if ((!whole && legacyCount > 0) || ((legacyCount || source.history?.archivedMessages) && !read.messages.length)) {
+        throw new Error("Cannot establish the legacy compaction archive boundary.");
+      }
+      const compactions = kept.length + legacyCount;
       // The archive goes first: a record never names a compaction whose originals are not already on disk.
       const keep = new Set(kept);
       const lines: string[] = [];
       let archivedMessages = 0;
-      let raw = "";
-      try { raw = fs.readFileSync(this.archivedHistoryPath(source.id), "utf8"); } catch {}
+      const raw = read.messages.length ? fs.readFileSync(this.archivedHistoryPath(source.id), "utf8") : "";
       for (const line of raw.split("\n")) {
         if (!line.trim()) continue;
-        let parsed: { compactionId?: string };
-        try { parsed = JSON.parse(line); } catch { continue; }
+        const parsed: { compactionId?: string } = JSON.parse(line);
+        if (!whole && parsed.compactionId === undefined) {
+          throw new Error("Cannot determine a partial fork boundary for an untagged archive.");
+        }
         if (parsed.compactionId !== undefined && !keep.has(parsed.compactionId)) continue;
         lines.push(line);
         archivedMessages++;
@@ -445,7 +494,7 @@ export class SessionManager {
             kind: "task" as const,
             bindingVersion: WORKTREE_BINDING_VERSION,
           } } : {}),
-          history: { complete: kept.length === 0, compactions: kept.length, archivedMessages, committedCompactions: kept } as any,
+          history: { complete: compactions === 0 && !archivedMessages, compactions, archivedMessages, committedCompactions: kept } as any,
           ...(source.findings !== undefined ? { findings: source.findings } : {}),
           ...(source.durableNotes !== undefined ? { durableNotes: source.durableNotes } : {}),
           ...(source.activePlan ? { activePlan: source.activePlan } : {}),
@@ -464,7 +513,7 @@ export class SessionManager {
         throw err;
       }
       return {
-        id, sourceId: source.id, atMessage, compactions: kept.length,
+        id, sourceId: source.id, atMessage, compactions,
         ...(forkWorktree ? { worktreePath: forkWorktree.worktreePath, branch: forkWorktree.branch } : {}),
       };
     });
