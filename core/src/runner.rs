@@ -928,7 +928,9 @@ fn wait_for_background_exit(
 /// Called with an unreaped group leader. As in the TUI sidecar, keep the leader
 /// waitable until the last group signal. Reaping it early can release the PGID
 /// for reuse and cuts short the grace period of descendants still cleaning up.
-/// This does not cover descendants that have left the process group.
+/// A numeric PGID cannot establish identity after a group becomes empty. A
+/// reused ID can refer to an unrelated group. Keep the unreaped leader here
+/// until both signals are sent. Descendants that leave the group escape cleanup.
 fn terminate_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -1618,22 +1620,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn escalation_reaps_a_term_resistant_group_leader() {
+    fn escalation_reaps_the_leader_and_closes_a_term_resistant_descendants_pipe() {
         use std::io::{BufRead, BufReader};
         use std::os::unix::process::{CommandExt, ExitStatusExt};
 
         let mut child = Command::new("bash")
-            .args(["-c", "trap '' TERM; echo ready; exec sleep 10"])
+            .args(["-c", "trap '' TERM; (echo ready; exec sleep 10) & wait"])
             .process_group(0)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let mut pipe = BufReader::new(child.stdout.take().unwrap());
+        pipe.read_line(&mut line).unwrap();
         terminate_process_tree(&mut child);
         assert_eq!(line.trim(), "ready");
+        // A leader-only KILL leaves the descendant holding stdout for ten seconds.
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(pipe.read_line(&mut String::new()));
+        });
+        assert_eq!(
+            recv.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(),
+            0,
+            "expected EOF after group escalation"
+        );
         assert_eq!(
             child.try_wait().unwrap().unwrap().signal(),
             Some(libc::SIGKILL)
