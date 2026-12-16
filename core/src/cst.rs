@@ -73,142 +73,269 @@ pub fn parse_cst_symbols(
     Ok(parse_cst_content(&content, rel_path, query_filter, ext))
 }
 
-/// Parses already-bounded source text, so a caller that has the content (an outline) does not read the file again.
+/// Classify the start of each line before matching declaration headers. Only
+/// retain the active delimiter, even for a comment spanning the entire file.
+#[derive(Clone, Copy)]
+enum SourceLine<'a> {
+    Code(&'a str),
+    Doc(&'a str),
+    Other,
+}
+
+#[derive(Default)]
+struct LexicalState {
+    block: bool,
+    doc: bool,
+    quote: Option<&'static str>,
+}
+
+impl LexicalState {
+    fn classify<'a>(&mut self, line: &'a str, ext: &str) -> SourceLine<'a> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return if self.doc {
+                SourceLine::Doc("")
+            } else {
+                SourceLine::Code(line)
+            };
+        }
+        let python = ext == "py";
+        let starts_in_code = !self.block && self.quote.is_none();
+        if starts_in_code {
+            if let Some(doc) = trimmed
+                .strip_prefix("///")
+                .or_else(|| trimmed.strip_prefix("//!"))
+            {
+                return SourceLine::Doc(doc.trim());
+            }
+            if python && let Some(doc) = trimmed.strip_prefix('#') {
+                return SourceLine::Doc(doc.trim());
+            }
+            self.doc = !python
+                && trimmed.starts_with("/**")
+                && !trimmed.starts_with("/***")
+                && !trimmed.starts_with("/**/");
+        }
+        let result = if self.doc {
+            let text = if starts_in_code {
+                &trimmed[3..]
+            } else {
+                trimmed
+            };
+            let (text, rest) = text.split_once("*/").unwrap_or((text, ""));
+            if rest.trim().is_empty() {
+                SourceLine::Doc(text.trim_start_matches('*').trim())
+            } else {
+                SourceLine::Other
+            }
+        } else if starts_in_code && !trimmed.starts_with("/*") && !trimmed.starts_with("//") {
+            SourceLine::Code(line)
+        } else {
+            SourceLine::Other
+        };
+
+        let mut rest = trimmed;
+        while !rest.is_empty() {
+            if self.block {
+                let Some((_, tail)) = rest.split_once("*/") else {
+                    break;
+                };
+                self.block = false;
+                self.doc = false;
+                rest = tail;
+                continue;
+            }
+            if let Some(end) = self.quote {
+                if let Some(tail) = rest.strip_prefix(end) {
+                    self.quote = None;
+                    rest = tail;
+                    continue;
+                }
+                if let Some(tail) = rest.strip_prefix('\\') {
+                    rest = tail;
+                }
+            } else if (python && rest.starts_with('#')) || (!python && rest.starts_with("//")) {
+                break;
+            } else if !python && rest.starts_with("/*") {
+                self.block = true;
+                rest = &rest[2..];
+                continue;
+            } else {
+                let delimiter = if python && rest.starts_with("\"\"\"") {
+                    Some("\"\"\"")
+                } else if python && rest.starts_with("'''") {
+                    Some("'''")
+                } else if rest.starts_with('"') {
+                    Some("\"")
+                } else if ext != "rs" && rest.starts_with('\'') {
+                    Some("'")
+                } else if rest.starts_with('`') {
+                    Some("`")
+                } else {
+                    None
+                };
+                if let Some(start) = delimiter {
+                    self.quote = Some(start);
+                    rest = &rest[start.len()..];
+                    continue;
+                }
+            }
+            let mut chars = rest.chars();
+            chars.next();
+            rest = chars.as_str();
+        }
+        if matches!(self.quote, Some("'" | "\"")) && ext != "rs" && !trimmed.ends_with('\\') {
+            self.quote = None;
+        }
+        result
+    }
+}
+
+pub(crate) fn search_declarations(
+    file: &Path,
+    rel: &str,
+    query: Option<&str>,
+    limit: usize,
+) -> Result<Vec<CstSymbol>, String> {
+    let content = read_source_file(file)?;
+    let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("");
+    Ok(declarations(&content, rel, query, ext, Some(limit)))
+}
+
 fn parse_cst_content(
     content: &str,
     rel_path: &str,
     query_filter: Option<&str>,
     ext: &str,
 ) -> Vec<CstSymbol> {
-    // Keep only the small signature lookahead window. A line-per-String vector can be many times larger than
-    // the bounded source when the file contains mostly newline bytes.
-    let mut source_lines = content.lines().enumerate();
-    let mut lookahead = VecDeque::with_capacity(9);
+    declarations(content, rel_path, query_filter, ext, None)
+}
+
+/// Search needs only the original first line and stops at its remaining result
+/// budget. CST and outline additionally join at most nine continuation lines.
+fn declarations(
+    content: &str,
+    rel_path: &str,
+    query: Option<&str>,
+    ext: &str,
+    search_limit: Option<usize>,
+) -> Vec<CstSymbol> {
+    static HEADER: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:(pub(?:\([^)]+\))?)\s+)?(?:(export)\s+(?:default\s+)?)?(?:async\s+)?",
+            r"(fn|function|def|class|struct|interface|trait|type|enum|func)\s+([A-Za-z0-9_]+)"
+        ))
+        .unwrap()
+    });
+    let mut lexer = LexicalState::default();
+    let mut source = content
+        .lines()
+        .map(|line| lexer.classify(line, ext))
+        .enumerate();
+    let mut ahead = VecDeque::with_capacity(9);
     let mut symbols = Vec::new();
-
-    let doc_regex = Regex::new(r"^\s*(?://[/!]|\s*\*\s*|#\s*|/\*\*|<!--)(.*)").unwrap();
-    let current_scope: Option<String> = None;
-
-    // Pattern matching declaration headers
-    let decl_regex = Regex::new(
-        r"(?m)^\s*(pub(?:\([^)]+\))?\s+)?(async\s+)?(export\s+)?(default\s+)?(fn|function|def|class|struct|interface|trait|type|enum|func)\s+([A-Za-z0-9_]+)(.*)"
-    ).unwrap();
-
-    let mut pending_doc = String::new();
-
-    while let Some((i, line)) = lookahead.pop_front().or_else(|| source_lines.next()) {
-        let trimmed = line.trim();
-
-        // Accumulate preceding doc comments
-        if (trimmed.starts_with("///")
-            || trimmed.starts_with("//!")
-            || trimmed.starts_with("/**")
-            || (trimmed.starts_with('*') && !trimmed.starts_with("*/"))
-            || (ext == "py" && trimmed.starts_with('#')))
-            && !trimmed.starts_with("/*")
-        {
-            if let Some(caps) = doc_regex.captures(trimmed) {
-                let comment = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-                if !comment.is_empty() {
-                    if !pending_doc.is_empty() {
-                        pending_doc.push('\n');
+    let mut scopes: Vec<(usize, &str)> = Vec::new();
+    let mut doc = String::new();
+    let filter = query.map(str::to_lowercase);
+    while let Some((i, item)) = ahead.pop_front().or_else(|| source.next()) {
+        if search_limit.is_some_and(|limit| symbols.len() >= limit) {
+            break;
+        }
+        let line = match item {
+            SourceLine::Doc(text) => {
+                if !text.is_empty() && search_limit.is_none() {
+                    if !doc.is_empty() {
+                        doc.push('\n');
                     }
-                    pending_doc.push_str(comment);
+                    doc.push_str(text);
                 }
+                continue;
             }
+            SourceLine::Other => {
+                doc.clear();
+                continue;
+            }
+            SourceLine::Code(line) => line,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-
-        if let Some(caps) = decl_regex.captures(trimmed) {
-            let vis_raw = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
-            let export_raw = caps.get(3).map(|m| m.as_str().trim()).unwrap_or("");
-            let kind = caps
-                .get(5)
-                .map(|m| m.as_str().trim())
-                .unwrap_or("unknown")
-                .to_string();
-            let name = caps
-                .get(6)
-                .map(|m| m.as_str().trim())
-                .unwrap_or("")
-                .to_string();
-
-            let visibility = if !vis_raw.is_empty() {
-                vis_raw.to_string()
-            } else if !export_raw.is_empty() {
-                "exported".to_string()
-            } else {
-                "private".to_string()
-            };
-
-            let start_line = i + 1;
-            let mut sig_lines = vec![trimmed.to_string()];
-            let mut end_line = start_line;
-
-            // Multiline signature accumulation until '{', ';', or ':' (python)
-            if !(trimmed.contains('{')
-                || trimmed.contains(';')
-                || ext == "py" && trimmed.ends_with(':'))
-            {
-                while lookahead.len() < 9 {
-                    let Some(next_line) = source_lines.next() else {
-                        break;
-                    };
-                    lookahead.push_back(next_line);
-                }
-                let mut consumed = 0;
-                let mut found_boundary = false;
-                for (j, next_line) in lookahead.iter().take(9) {
-                    let next_trimmed = next_line.trim();
-                    sig_lines.push(next_trimmed.to_string());
-                    if next_trimmed.contains('{')
-                        || next_trimmed.contains(';')
-                        || (ext == "py" && next_trimmed.ends_with(':'))
-                    {
-                        end_line = *j + 1;
-                        consumed += 1;
-                        found_boundary = true;
-                        break;
-                    }
-                    consumed += 1;
-                }
-                if found_boundary {
-                    for _ in 0..consumed {
-                        lookahead.pop_front();
-                    }
-                }
+        let indent = line.len() - line.trim_start().len();
+        if ext == "py" {
+            while scopes.last().is_some_and(|(level, _)| *level >= indent) {
+                scopes.pop();
             }
-
-            let full_sig = sig_lines.join(" ");
-            let doc_text = if !pending_doc.is_empty() {
-                Some(std::mem::take(&mut pending_doc))
-            } else {
-                None
-            };
-
-            let matches_query = match query_filter {
-                Some(q) => name.to_lowercase().contains(&q.to_lowercase()),
-                None => true,
-            };
-
-            if matches_query && !name.is_empty() {
-                symbols.push(CstSymbol {
-                    name,
-                    kind,
-                    visibility,
-                    scope: current_scope.clone(),
-                    file: rel_path.to_string(),
-                    start_line,
-                    end_line,
-                    signature: full_sig,
-                    doc_comment: doc_text,
-                });
-            }
-        } else if !trimmed.is_empty() {
-            pending_doc.clear();
         }
+        let Some(caps) = HEADER.captures(trimmed) else {
+            doc.clear();
+            continue;
+        };
+        let name = caps.get(4).unwrap().as_str();
+        let kind = &caps[3];
+        let scope = scopes.last().map(|(_, owner)| *owner);
+        if ext == "py" && kind == "class" {
+            scopes.push((indent, name));
+        }
+        let doc_comment = (!doc.is_empty()).then(|| std::mem::take(&mut doc));
+        if filter
+            .as_ref()
+            .is_some_and(|q| !name.to_lowercase().contains(q))
+        {
+            continue;
+        }
+        let visibility = caps.get(1).map_or_else(
+            || {
+                if caps.get(2).is_some() {
+                    "exported"
+                } else {
+                    "private"
+                }
+            },
+            |m| m.as_str(),
+        );
+        let start_line = i + 1;
+        let mut end_line = start_line;
+        let mut signature = trimmed.to_owned();
+        let complete = |s: &str| {
+            s.contains(['{', ';'])
+                || (ext == "py"
+                    && (s.ends_with(':')
+                        || s.contains("):")
+                        || (kind == "class" && s.contains(':'))))
+        };
+        if search_limit.is_none() && !complete(trimmed) {
+            while ahead.len() < 9 {
+                let Some(next) = source.next() else { break };
+                ahead.push_back(next);
+            }
+            for (j, item) in &ahead {
+                let SourceLine::Code(next) = item else { break };
+                let next = next.trim();
+                if next.is_empty() || HEADER.is_match(next) {
+                    break;
+                }
+                signature.push(' ');
+                signature.push_str(next);
+                end_line = j + 1;
+                if complete(next) {
+                    break;
+                }
+            }
+            ahead.drain(..end_line - start_line);
+        }
+        symbols.push(CstSymbol {
+            name: name.into(),
+            kind: kind.into(),
+            visibility: visibility.into(),
+            scope: scope.map(str::to_owned),
+            file: rel_path.to_owned(),
+            start_line,
+            end_line,
+            signature,
+            doc_comment,
+        });
     }
-
     symbols
 }
 
@@ -326,6 +453,111 @@ pub fn generate_file_outline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declarations_agree_for_named_and_unfiltered_search_cst_and_outline() {
+        let root = std::env::temp_dir().join(format!("symbol-fixture-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let code = "/*\nexport function load() {}\n*/\nconst text = `\nexport function load() {}\n`;\n/** Public entry */\nexport default async function load() {}\nexport async function other() {}\n";
+        std::fs::write(root.join("sample.ts"), code).unwrap();
+        for query in [None, Some("LOAD".to_string())] {
+            let count = if query.is_some() { 1 } else { 2 };
+            let search = crate::search::search_symbols(
+                crate::search::SearchSymbolsArgs {
+                    query: query.clone(),
+                    max_results: 10,
+                },
+                &root,
+            )
+            .unwrap();
+            assert_eq!(search.total_matches, count);
+            assert_eq!(search.symbols[0].symbol, "load");
+            assert_eq!(search.symbols[0].kind, "function");
+            assert_eq!(search.symbols[0].line_number, 8);
+            for path in ["sample.ts", "."] {
+                let cst = scan_workspace_cst(
+                    &root,
+                    CstParseArgs {
+                        path: path.into(),
+                        query: query.clone(),
+                    },
+                )
+                .unwrap();
+                assert_eq!(cst.total_symbols, count);
+                for (entry, symbol) in search.symbols.iter().zip(&cst.symbols) {
+                    assert_eq!(entry.symbol, symbol.name);
+                    assert_eq!(entry.line_number, symbol.start_line);
+                    assert_eq!(symbol.visibility, "exported");
+                }
+            }
+        }
+        let outline = generate_file_outline(
+            &root,
+            OutlineFileArgs {
+                path: "sample.ts".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(outline.symbol_count, 2);
+        assert!(
+            outline
+                .outline
+                .contains("load (lines 8-8) [exported] - \"Public entry\"")
+        );
+        assert_eq!(
+            search_declarations(&root.join("sample.ts"), "sample.ts", None, 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lookahead_stops_at_the_next_declaration_and_retains_multiline_signatures() {
+        let code = "\n\nexport type Label = string\nexport function after() {}\nexport function long(\n x: number,\n): void;\nexport type Last =\n string";
+        let symbols = parse_cst_content(code, "a.ts", None, "ts");
+        let ranges: Vec<_> = symbols
+            .iter()
+            .map(|s| (s.name.as_str(), s.start_line, s.end_line))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                ("Label", 3, 3),
+                ("after", 4, 4),
+                ("long", 5, 7),
+                ("Last", 8, 9)
+            ]
+        );
+        assert_eq!(symbols[0].signature, "export type Label = string");
+        assert_eq!(symbols[3].signature, "export type Last = string");
+    }
+
+    #[test]
+    fn python_scope_tracks_classes_even_when_query_excludes_them() {
+        let code = "class Owner:\n    async def run(self):\n        pass\n    class Inner:\n        def run(self): pass\n    def more(self): pass\nclass Next:\n    def run(self): pass\ndef top(): pass";
+        let names = parse_cst_content(code, "a.py", Some("run"), "py");
+        assert_eq!(
+            names.iter().map(|s| s.scope.as_deref()).collect::<Vec<_>>(),
+            [Some("Owner"), Some("Inner"), Some("Next")]
+        );
+        let all = parse_cst_content(code, "a.py", None, "py");
+        assert_eq!(all[2].scope.as_deref(), Some("Owner"));
+        assert_eq!(all[4].scope.as_deref(), Some("Owner"));
+        assert_eq!(all.last().unwrap().scope, None);
+    }
+
+    #[test]
+    fn docs_keep_edges_and_do_not_leak_across_code_or_comments() {
+        let code = "/** first\n * middle\n last */\nexport function a() {}\n/** stale */\nconst x = 1;\nfunction b() {}\n/** lost */\n/* ordinary */\nfunction c() {}";
+        let symbols = parse_cst_content(code, "a.ts", None, "ts");
+        assert_eq!(
+            symbols[0].doc_comment.as_deref(),
+            Some("first\nmiddle\nlast")
+        );
+        assert!(symbols[1..].iter().all(|s| s.doc_comment.is_none()));
+    }
 
     #[test]
     fn test_cst_symbol_parsing() {
