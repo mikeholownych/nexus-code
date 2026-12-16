@@ -125,6 +125,23 @@ export function writesCommitMessage(mctx: MergeContextInfo, options: MergeOption
   return (mctx.ahead > 1 && !options.noSquash) || (mctx.ahead === 1 && options.amendSingleCommit === true);
 }
 
+function requireIdleCheckout(dir: string, label: string): void {
+  const busy = inProgress(gitOut(dir, ["rev-parse", "--absolute-git-dir"]));
+  if (busy) throw new WorktreeError(`a ${busy.op} is already in progress in ${label}; finish it (${busy.cmd}) and run merge again`);
+}
+
+function checkedTip(dir: string, label: string, branch: string, expected?: string): string {
+  const ref = git(dir, ["symbolic-ref", "--quiet", "HEAD"], { allowFailure: true });
+  if (ref.status !== 0 || ref.stdout.trim() !== `refs/heads/${branch}`) {
+    throw new WorktreeError(`the ${label} checkout is no longer on ${shownBranch(branch)}; inspect both checkouts before retrying`);
+  }
+  const head = gitOut(dir, ["rev-parse", "--verify", "HEAD"]);
+  if (expected && head !== expected) {
+    throw new WorktreeError(`the ${label} moved while merging; inspect both checkouts before retrying`);
+  }
+  return head;
+}
+
 export function resolveMergeContext(ctx: WorktreeContext, options: MergeOptions = {}): MergeContextInfo {
   const repo = openRepo(ctx.cwd);
   const source = currentEntry(repo);
@@ -146,9 +163,8 @@ export function resolveMergeContext(ctx: WorktreeContext, options: MergeOptions 
     throw new WorktreeError(`target ${shownBranch(targetName)} is a speculative task worktree; speculative worktrees cannot be merged into`);
   }
 
-  const gitDir = gitOut(source.path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
-  const busy = inProgress(gitDir);
-  if (busy) throw new WorktreeError(`a ${busy.op} is already in progress in this worktree; finish it (${busy.cmd}) and run merge again`);
+  requireIdleCheckout(source.path, "this worktree");
+  requireIdleCheckout(targetEntry.path, "the target worktree");
   const targetState = statusOf(targetEntry.path);
   if (targetState.total > 0) throw new WorktreeError(`the target worktree (${shownBranch(targetName)}) has uncommitted changes; commit or stash them first`);
 
@@ -210,6 +226,17 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
   const dirty = state.total > 0;
 
   mergeSeams.preMerge?.({ branch, target: targetName });
+
+  // The receipt authorizes a snapshot. Neither it nor a waiver authorizes another checkout.
+  const checkTarget = () => {
+    checkedTip(targetEntry.path, "target", targetName, targetSha);
+    requireIdleCheckout(targetEntry.path, "the target worktree");
+    if (statusOf(targetEntry.path).total) throw new WorktreeError("the target worktree has uncommitted changes");
+  };
+  checkTarget();
+  requireIdleCheckout(source.path, "this worktree");
+  checkedTip(source.path, "source", branch, gateState.head);
+  if (gateState.head !== source.head) throw new WorktreeError("the source moved during verification; run merge again");
 
   if (!dirty && ahead === 0) {
     notes.push(`Nothing to merge: ${shownBranch(branch)} has no commits beyond ${shownBranch(targetName)}.`);
@@ -288,15 +315,11 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
   }
 
   if (!cancelled && !nothingToMerge) {
-    // Another terminal may have switched the target checkout since it was chosen: never advance another branch under this name.
-    const targetRef = git(targetEntry.path, ["symbolic-ref", "--quiet", "HEAD"], { allowFailure: true }).stdout.trim();
-    if (targetRef !== `refs/heads/${targetName}`) {
-      const targetNow = targetRef.replace(/^refs\/heads\//, "");
-      throw new WorktreeError(`the target checkout ${shownPath(ctx.home, targetEntry.path)} is no longer on ${shownBranch(targetName)} (it is on ${targetNow ? shownBranch(targetNow) : "a detached HEAD"}); nothing was fast-forwarded. The source branch is intact and backed up at ${backupRef(branch)}; switch the target back and run merge again`);
-    }
-    // `refs/heads/<branch>`, not the short name: a tag of the same name would otherwise be what gets merged.
+    checkTarget();
+    // Pin the prepared commit even if another writer moves the branch during fast-forward.
+    const prepared = checkedTip(source.path, "source", branch);
     // `--no-overwrite-ignore` prevents fast-forwarding over an untracked ignored file in the target.
-    const ff = git(targetEntry.path, ["merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", "--end-of-options", `refs/heads/${branch}`], { allowFailure: true, env: NON_INTERACTIVE });
+    const ff = git(targetEntry.path, ["merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", "--end-of-options", prepared], { allowFailure: true, env: NON_INTERACTIVE });
     if (ff.status !== 0) {
       const errDetail = ff.stderr ? printable(redactSecrets(ff.stderr.trim().split("\n")[0] ?? "")) : "";
       if (errDetail && (errDetail.toLowerCase().includes("overwrite") || errDetail.toLowerCase().includes("untracked working tree file"))) {
@@ -304,6 +327,8 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
       }
       throw new WorktreeError(`could not fast-forward ${shownBranch(targetName)} to ${shownBranch(branch)}: ${options.noRebase ? "the branch is not a descendant of the target (merge without --no-rebase)" : "the target moved while merging; run merge again"}`);
     }
+    checkedTip(targetEntry.path, "target", targetName, prepared);
+    checkedTip(source.path, "source", branch, prepared);
     notes.push(`Fast-forwarded ${shownBranch(targetName)}.`);
   }
 

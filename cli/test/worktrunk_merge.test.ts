@@ -1052,3 +1052,36 @@ test("DR94: rebase replays indentation-distinct patches with a receipt or waiver
     }
   }
 });
+
+test("DR95: keep pending target operations distinct from target movement before backup", async () => {
+  const { mergeSeams } = await import("../src/worktrunk/merge.js");
+  for (const scenario of ["pending", "late", "advance", "switch"]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "topic");
+      const source = git(dir, "rev-parse", "HEAD");
+      fs.writeFileSync(path.join(dir, "local"), "staged");
+      git(dir, "add", "local");
+      const index = path.join(git(dir, "rev-parse", "--absolute-git-dir"), "index");
+      const staged = fs.readFileSync(index);
+      const side = git(f.repo, "commit-tree", "-p", "main", "-m", "pending", "main^{tree}");
+      const pending = () => git(f.repo, "merge", "--no-ff", "--no-commit", side);
+      if (scenario === "pending") pending();
+      if (scenario === "late") mergeSeams.preMerge = pending;
+      if (scenario === "advance") mergeSeams.preMerge = () => git(f.repo, "commit", "--allow-empty", "-m", "advanced");
+      if (scenario === "switch") mergeSeams.preMerge = () => git(f.repo, "switch", "-c", "other");
+      const result = wt(f, dir, ["merge", ...W]);
+      assert.equal(result.success, false, result.output);
+      if (scenario === "advance") assert.match(result.output, /target moved/);
+      else if (scenario === "switch") assert.match(result.output, /target checkout is no longer on/);
+      else {
+        assert.match(result.output, /merge is already in progress in the target/);
+        assert.equal(git(f.repo, "rev-parse", "MERGE_HEAD"), side);
+        assert.equal(git(f.repo, "rev-parse", "main"), source);
+      }
+      assert.equal(git(dir, "rev-parse", "topic"), source);
+      assert.deepEqual(fs.readFileSync(index), staged);
+      assert.equal(git(f.repo, "for-each-ref", "refs/nexus-backup"), "");
+    } finally { delete mergeSeams.preMerge; f.cleanup(); }
+  }
+});
