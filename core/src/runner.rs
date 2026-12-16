@@ -43,6 +43,14 @@ pub fn max_tool_timeout_secs() -> u64 {
         .unwrap_or(1800)
 }
 
+fn tool_timeout(requested: u64) -> (u64, Option<String>) {
+    let limit = max_tool_timeout_secs();
+    let notice = (requested > limit).then(|| format!(
+        "[Notice: timeout_secs clamped from {requested} to {limit} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n"
+    ));
+    (requested.min(limit), notice)
+}
+
 fn default_timeout() -> u64 {
     60
 }
@@ -672,32 +680,18 @@ pub fn run_command_tracked(
         args.shell.trim().to_string()
     };
 
-    let max_timeout = max_tool_timeout_secs();
-    let (effective_timeout, clamped) = if args.timeout_secs > max_timeout {
-        (max_timeout, true)
-    } else {
-        (args.timeout_secs, false)
-    };
-    let clamp_notice = if clamped {
-        Some(format!(
-            "[Notice: timeout_secs clamped from {} to {} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n",
-            args.timeout_secs, effective_timeout
-        ))
-    } else {
-        None
-    };
-
     if args.pty {
         return run_command_pty(
             &args.command,
             &working_dir,
-            effective_timeout,
+            args.timeout_secs,
             &shell_name,
             args.argv.as_deref(),
             key,
         );
     }
 
+    let (effective_timeout, clamp_notice) = tool_timeout(args.timeout_secs);
     let start = Instant::now();
 
     // Cross-platform process execution: direct argv if provided, else via shell (REQ-SEC-108)
@@ -1042,13 +1036,7 @@ pub fn run_command_pty(
         _ => None,
     };
 
-    let max_timeout = max_tool_timeout_secs();
-    let (effective_timeout, clamped) = if timeout_secs > max_timeout {
-        (max_timeout, true)
-    } else {
-        (timeout_secs, false)
-    };
-
+    let (effective_timeout, clamp_notice) = tool_timeout(timeout_secs);
     let timeout = Duration::from_secs(effective_timeout);
     let poll_interval = Duration::from_millis(50);
     let mut timed_out = false;
@@ -1075,11 +1063,8 @@ pub fn run_command_pty(
 
     drop(pair.master);
     let mut text = output_handle.join().map(|c| c.render()).unwrap_or_default();
-    if clamped {
-        text = format!(
-            "[Notice: timeout_secs clamped from {} to {} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n{}",
-            timeout_secs, effective_timeout, text
-        );
+    if let Some(notice) = clamp_notice {
+        text.insert_str(0, &notice);
     }
 
     #[cfg(unix)]
@@ -1096,7 +1081,9 @@ pub fn run_command_pty(
     Ok(RunCommandResult {
         command: command_str.to_string(),
         shell: shell_name.to_string(),
-        exit_code: exit_status.map(|s| if s.success() { 0 } else { 1 }),
+        exit_code: exit_status
+            .filter(|s| s.signal().is_none())
+            .map(|s| s.exit_code() as i32),
         stdout: text,
         stderr: String::new(),
         duration_ms: start.elapsed().as_millis(),
@@ -1333,6 +1320,31 @@ mod tests {
 
         assert_eq!(res.exit_code, Some(0));
         assert!(res.stdout.contains("PTY terminal test"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_preserves_exit_codes_and_distinguishes_signals() {
+        let cwd = std::env::current_dir().unwrap();
+        for pty in [false, true] {
+            for expected in [Some(0), Some(1), Some(37), Some(127), None] {
+                let command = expected
+                    .map_or_else(|| "kill -TERM $$".to_owned(), |code| format!("exit {code}"));
+                let result = run_command(
+                    RunCommandArgs {
+                        command,
+                        shell: "sh".into(),
+                        pty,
+                        timeout_secs: 3,
+                        ..Default::default()
+                    },
+                    &cwd,
+                )
+                .unwrap();
+                assert_eq!(result.exit_code, expected, "pty={pty}");
+                assert!(!result.timed_out && !result.cancelled);
+            }
+        }
     }
 
     #[test]
@@ -1670,26 +1682,30 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("NEXUS_MAX_TOOL_TIMEOUT_SECS", "5") };
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command(
-            RunCommandArgs {
-                command: "echo clamped test".to_string(),
-                cwd: None,
-                timeout_secs: 3600,
-                ..Default::default()
-            },
-            &cwd,
-        )
-        .unwrap();
+        let results = [false, true].map(|pty| {
+            run_command(
+                RunCommandArgs {
+                    command: "echo clamped test".to_string(),
+                    timeout_secs: 3600,
+                    pty,
+                    ..Default::default()
+                },
+                &cwd,
+            )
+        });
         unsafe { std::env::remove_var("NEXUS_MAX_TOOL_TIMEOUT_SECS") };
-
-        assert!(
-            res.stdout.contains(
-                "[Notice: timeout_secs clamped from 3600 to 5 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]"
-            ),
-            "stdout was: {}",
-            res.stdout
-        );
-        assert!(res.stdout.contains("clamped test"));
+        for result in results {
+            let res = result.unwrap();
+            let notice =
+                "[Notice: timeout_secs clamped from 3600 to 5 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]";
+            assert_eq!(
+                res.stdout.matches(notice).count(),
+                1,
+                "stdout was: {}",
+                res.stdout
+            );
+            assert!(res.stdout.contains("clamped test"));
+        }
     }
 
     #[cfg(unix)]
