@@ -130,6 +130,35 @@ test("a branch that moved after its worktree was removed is kept, not force-dele
   } finally { f.cleanup(); }
 });
 
+test("DR92: patch-id ignores significant whitespace, so require exact integration evidence", () => {
+  const source = 'if enabled:\n    print("ab")\n    print(2)\n';
+  for (const target of [source.replace("    print(2)", "print(2)"), source.replace("ab", "a b"), source, "unrelated\n"]) {
+    const f = fixture();
+    try {
+      const dir = path.join(f.root, "topic");
+      git(f.repo, "worktree", "add", "-b", "topic", dir);
+      const tip = commitFile(dir, "code.py", source, "original");
+      const main = commitFile(f.repo, "code.py", target, "distinct metadata");
+      if (target.startsWith("if")) assert.match(git(f.repo, "cherry", "main", "topic"), /^-/);
+      const list = JSON.parse(wt(f, f.repo, ["list", "--json"]).output);
+      const item = list.items.find((row: { branch: string }) => row.branch === "topic");
+      assert.equal(item.integrated, target === source ? "same-tree" : null);
+      const preview = wt(f, f.repo, ["prune", "--min-age", "0s", "--dry-run"]);
+      assert.equal(preview.output.includes("would remove topic"), target === source);
+      assert.equal(git(dir, "rev-parse", "HEAD"), tip);
+      const removal = wt(f, f.repo, ["remove", "topic"]);
+      assert.equal(removal.success, target === source, removal.output);
+      if (target !== source) {
+        wt(f, f.repo, ["prune", "--min-age", "0s"]);
+        assert.equal(git(dir, "rev-parse", "HEAD"), tip);
+        assert.equal(git(f.repo, "rev-parse", "topic"), tip);
+        assert.equal(fs.readFileSync(path.join(dir, "code.py"), "utf8"), source);
+      }
+      assert.equal(git(f.repo, "rev-parse", "main"), main);
+    } finally { f.cleanup(); }
+  }
+});
+
 test("patch-id integration is rejected while unmatched merge commits remain", () => {
   const f = fixture();
   try {
@@ -805,33 +834,4 @@ test("a commit that only survives in the HEAD reflog after the guard switch is k
     assert.match(r.output, /reflog|nexus-removed\//);
     assert.equal(git(dir, "rev-parse", "HEAD@{1}"), lost);
   } finally { f.cleanup(); }
-});
-
-test("DR92: patch-id ignores significant whitespace, so require exact integration evidence", () => {
-  const source = 'if enabled:\n    print("ab")\n    print(2)\n';
-  for (const target of [source.replace("    print(2)", "print(2)"), source.replace("ab", "a b"), source, "unrelated\n"]) {
-    const f = fixture();
-    try {
-      const dir = path.join(f.root, "topic");
-      git(f.repo, "worktree", "add", "-b", "topic", dir);
-      const tip = commitFile(dir, "code.py", source, "original");
-      const main = commitFile(f.repo, "code.py", target, "distinct metadata");
-      if (target.startsWith("if")) assert.match(git(f.repo, "cherry", "main", "topic"), /^-/);
-      const list = JSON.parse(wt(f, f.repo, ["list", "--json"]).output);
-      const item = list.items.find((row: { branch: string }) => row.branch === "topic");
-      assert.equal(item.integrated, target === source ? "same-tree" : null);
-      const preview = wt(f, f.repo, ["prune", "--min-age", "0s", "--dry-run"]);
-      assert.equal(preview.output.includes("would remove topic"), target === source);
-      assert.equal(git(dir, "rev-parse", "HEAD"), tip);
-      const removal = wt(f, f.repo, ["remove", "topic"]);
-      assert.equal(removal.success, target === source, removal.output);
-      if (target !== source) {
-        wt(f, f.repo, ["prune", "--min-age", "0s"]);
-        assert.equal(git(dir, "rev-parse", "HEAD"), tip);
-        assert.equal(git(f.repo, "rev-parse", "topic"), tip);
-        assert.equal(fs.readFileSync(path.join(dir, "code.py"), "utf8"), source);
-      }
-      assert.equal(git(f.repo, "rev-parse", "main"), main);
-    } finally { f.cleanup(); }
-  }
 });
