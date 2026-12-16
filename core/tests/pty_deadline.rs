@@ -397,3 +397,53 @@ time.sleep(12)
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn disconnect_during_pipe_drain_ends_the_remaining_group() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("draining-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
+        .current_dir(&dir)
+        .args(["--workspace", ".", "rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    let script = r#"
+import fcntl, os, time
+parent = os.getpid()
+if os.fork():
+    os._exit(23)
+held = open("held", "w")
+fcntl.flock(held, fcntl.LOCK_EX)
+while os.getppid() == parent:
+    time.sleep(.005)
+open("gone", "x").close()
+time.sleep(9)
+"#;
+    let request = json!({"id": 1, "method": "run_command", "params": {
+        "command": "python3", "argv": ["python3", "-I", "-c", script], "timeout_secs": 20
+    }});
+    writeln!(input, "{request}").unwrap();
+    let start = Instant::now();
+    while !dir.join("gone").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Allow the worker to observe leader exit but stay inside its 500 ms drain.
+    std::thread::sleep(Duration::from_millis(180));
+    drop(input);
+    assert!(worker.wait().unwrap().success());
+    let file = std::fs::File::open(dir.join("held")).unwrap();
+    while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        assert!(start.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
