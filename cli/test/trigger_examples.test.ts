@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { cliEntry } from "./helpers/audit_fixture.js";
+import { CLI_DIR, cliEntry, intoSpacedDir, resolveCliEntry } from "./helpers/audit_fixture.js";
 import { makeRepo, startGateway } from "./helpers/fixtures.js";
 import { readReceipt, runnerAlive } from "../src/core/job_runner.js";
 import { listJobs } from "../src/core/runner_store.js";
@@ -18,14 +18,16 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".
 const EXAMPLE = path.join(ROOT, "examples", "triggers");
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 
-async function runExample(mode: "file" | "webhook") {
+async function runExample(mode: "file" | "webhook", entry: string[], spaced = false) {
   const world = runnerWorld();
-  const repo = fs.realpathSync(makeRepo({ "README.md": "This example is run by a trigger.\n" }));
+  const made = fs.realpathSync(makeRepo({ "README.md": "This example is run by a trigger.\n" }));
+  const spacedDir = spaced ? intoSpacedDir(made) : undefined;
+  const repo = spacedDir?.repo ?? made;
   const gateway = await startGateway((n) => n === 1
     ? { kind: "tools", calls: [{ name: "read_file", args: { path: "README.md" } }] }
     : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "The first line says it is run by a trigger." } }] });
   const shim = path.join(world.root, "nexus");
-  fs.writeFileSync(shim, `#!/usr/bin/env bash\nexec ${quote(process.execPath)} ${cliEntry().map(quote).join(" ")} "$@"\n`, { mode: 0o700 });
+  fs.writeFileSync(shim, `#!/usr/bin/env bash\nexec ${quote(process.execPath)} ${entry.map(quote).join(" ")} "$@"\n`, { mode: 0o700 });
   let stdout = "";
   let stderr = "";
   let child: ReturnType<typeof spawn> | undefined;
@@ -64,8 +66,14 @@ async function runExample(mode: "file" | "webhook") {
     await world.cleanup();
     await gateway.close();
     fs.rmSync(repo, { recursive: true, force: true });
+    spacedDir?.cleanup();
   }
 }
 
-test("examples/triggers: a README change fires the approved file-change trigger and the receipt names the trigger and event", { timeout: 240_000 }, () => runExample("file"));
-test("examples/triggers: a signed webhook delivery to the loopback listener fires the approved webhook trigger", { timeout: 240_000 }, () => runExample("webhook"));
+test("examples/triggers: a README change fires the approved file-change trigger and the receipt names the trigger and event", { timeout: 240_000 }, () => runExample("file", cliEntry()));
+test("examples/triggers: a signed webhook delivery to the loopback listener fires the approved webhook trigger", { timeout: 240_000 }, () => runExample("webhook", cliEntry()));
+
+// Forced to the source entry, so a build in `cli/dist` cannot mask a broken loader or entry path; the child runs in a repository with spaces in its path and no node_modules.
+const source = () => resolveCliEntry(CLI_DIR, { forceSource: true });
+test("examples/triggers: the file-change example through the source entry, in a fixture repository with spaces in its path", { timeout: 240_000 }, () => runExample("file", source(), true));
+test("examples/triggers: the webhook example through the source entry, in a fixture repository with spaces in its path", { timeout: 240_000 }, () => runExample("webhook", source(), true));
