@@ -638,6 +638,18 @@ pub fn run_command_tracked(
     base_dir: &Path,
     key: Option<&str>,
 ) -> Result<RunCommandResult, String> {
+    run_with_startup_wait(args, base_dir, key, wait_for_background_exit)
+}
+
+fn run_with_startup_wait(
+    args: RunCommandArgs,
+    base_dir: &Path,
+    key: Option<&str>,
+    wait: impl FnOnce(
+        &mut std::process::Child,
+        Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> Result<RunCommandResult, String> {
     if let Some(reason) = is_dangerous_command(&args.command) {
         return Err(format!(
             "Destructive-command tripwire: Command blocked by safety guard ({reason}): '{}'",
@@ -796,7 +808,7 @@ pub fn run_command_tracked(
     let cancelled = key.map(|k| registry::start(k, pgid));
 
     if args.background {
-        let startup = wait_for_background_exit(&mut child, Duration::from_millis(150));
+        let startup = wait(&mut child, Duration::from_millis(150));
 
         // finish and cancel serialize on the registry lock. Read the flag only
         // after removal so an acknowledged cancellation cannot be missed.
@@ -1782,6 +1794,33 @@ mod tests {
             "registered service was killed on shutdown"
         );
         assert_eq!(list_services().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_during_service_startup_cannot_report_success() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "starting-service";
+        let result = run_with_startup_wait(
+            RunCommandArgs {
+                command: "exec sleep 5".into(),
+                background: true,
+                service_name: Some("stopping".into()),
+                ..Default::default()
+            },
+            &std::env::current_dir().unwrap(),
+            Some(key),
+            |child, grace| {
+                // The group is registered and finish cannot run until this callback returns.
+                assert!(cancel_command(key, Duration::ZERO));
+                wait_for_background_exit(child, grace)
+            },
+        )
+        .unwrap();
+        assert!(result.cancelled);
+        assert_eq!(result.exit_code, None);
+        assert!(!result.stdout.contains(" started "));
+        assert!(!cancel_command(key, Duration::ZERO));
     }
 
     #[cfg(unix)]
