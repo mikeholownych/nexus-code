@@ -282,22 +282,10 @@ function commit(ctx: SlashContext): SlashOutcome {
 
   // V132-12: Never silently stage/commit unowned user/external changes when committing Nexus session work.
   if (hasSessionEdits && !explicitAll) {
-    const snap = tracker.buildReviewSnapshot("session");
-    const conflicts = snap.files.filter((f) => f.conflict || f.ownership !== "session");
-    if (conflicts.length > 0) {
-      return reply(
-        "commit",
-        `Commit refused: session file(s) have concurrent external/user edits (${conflicts.map((f) => f.path).join(", ")}). Review with /diff session, or run /commit --all <message> to commit everything intentionally.`,
-        false,
-      );
-    }
-    const ownedPaths = snap.files.map((f) => f.path);
-    if (ownedPaths.length > 0) {
-      const result = commitChanges(cwd, message, { paths: ownedPaths, rejectUnownedStaged: true });
-      return result.success
-        ? reply("commit", `Committed ${result.hash ?? ""} (${ownedPaths.length} session-owned file(s)): ${message}`)
-        : reply("commit", `Commit failed: ${result.error}`, false);
-    }
+    const result = commitChanges(cwd, message, { sessionTracker: tracker });
+    return result.success
+      ? reply("commit", `Committed ${result.hash ?? ""} (${result.committedPaths?.length} session-owned file(s)): ${message}`)
+      : reply("commit", `Commit failed: ${result.error}`, false);
   }
 
   const result = commitChanges(cwd, message);

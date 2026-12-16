@@ -94,6 +94,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[IN_PROGRESS - codex] [owner: codex] DR09 D14, D15** After DR01 and DR120 at `4d887251e` for the shared command handlers. Scope `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/src/git.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Route session commits through one guarded check of the existing tracker records, index and HEAD before any staging. Refuse empty or incomplete reviews and mixed baselines. Preserve deliberate --all. Review with DR10 before integration.
+
 **[IN_PROGRESS - codex] [owner: codex] DR120 D244–D247** Follow DR119 at `eba5e7154`. Scope `cli/src/checkpoint.ts`, `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/test/checkpoint_git_hook.test.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `cli/test/checkpoint_prune.test.ts`, `docs/v1.4.2/PLAN.md`. Keep metadata through cleanup. Compare and conditionally remove refs, retain failed records, and surface failed IDs, actual retained counts and unsuccessful status.
 
 **[IN_PROGRESS - codex] [owner: codex] DR119 D243** Follow DR118 at `ee334bf3d`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `docs/v1.4.2/PLAN.md`. Reconcile the snapshot and ref only when the record did not publish. Preserve published resources and surface uncertain durability.
