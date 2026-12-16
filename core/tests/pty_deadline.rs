@@ -77,3 +77,63 @@ fn complete_output_survives_normal_exit() {
     assert_eq!(result["timed_out"], false);
     assert_eq!(result["stdout"], "🦀".repeat(3000));
 }
+
+#[test]
+fn cancellation_owns_escalation_and_keeps_cleanup_output() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("pty-cancel-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
+        .current_dir(&dir)
+        .args(["--workspace", ".", "rpc"])
+        .env("NEXUS_MAX_TOOL_TIMEOUT_SECS", "30")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    let script = r#"
+import os, signal, time
+def cleanup(*_):
+    time.sleep(.2)
+    os.write(1, b"cleanup complete\n")
+signal.signal(signal.SIGTERM, cleanup)
+open("ready", "x").close()
+time.sleep(7)
+"#;
+    // The two-second cancel grace crosses the command deadline.
+    let request = json!({"id":7,"method":"run_command","params":{
+        "command":"python3","argv":["python3","-I","-c",script],"pty":true,"timeout_secs":2
+    }});
+    writeln!(input, "{request}").unwrap();
+    let start = Instant::now();
+    while !dir.join("ready").exists() && start.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    writeln!(
+        input,
+        r#"{{"id":8,"method":"cancel","params":{{"request_id":7}}}}"#
+    )
+    .unwrap();
+    let mut replies: Vec<Value> = BufReader::new(worker.stdout.take().unwrap())
+        .lines()
+        .take(2)
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    drop(input);
+    assert!(worker.wait().unwrap().success());
+    std::fs::remove_file(dir.join("ready")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    replies.sort_by_key(|r| r["id"].as_u64());
+    assert_eq!(replies[1]["result"]["cancelled"], true);
+    let result = &replies[0]["result"];
+    assert_eq!(result["cancelled"], true);
+    assert_eq!(result["timed_out"], false);
+    assert_eq!(
+        result["stdout"].as_str().unwrap().trim(),
+        "cleanup complete"
+    );
+}

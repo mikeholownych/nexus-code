@@ -217,9 +217,43 @@ mod registry {
         pub command: String,
     }
 
+    // Only hold this lock during nonblocking polls and state transitions.
+    // The thread signalling the group never sleeps under either lock.
+    #[derive(Default)]
+    pub(super) enum PtyState {
+        #[default]
+        Active,
+        Cancelling,
+        Cancelled,
+        Finished,
+    }
+
     struct Running {
+        pty: Option<Arc<Mutex<PtyState>>>,
         pgid: libc::pid_t,
         cancelled: Arc<AtomicBool>,
+    }
+
+    impl Running {
+        fn begin_cancel(&self, pending: &mut Vec<Arc<Mutex<PtyState>>>) -> bool {
+            if let Some(pty) = &self.pty {
+                let mut phase = pty.lock().unwrap();
+                if !matches!(*phase, PtyState::Active) {
+                    return false;
+                }
+                *phase = PtyState::Cancelling;
+                pending.push(Arc::clone(pty));
+            }
+            self.cancelled.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+
+    fn cancel_groups(pgids: &[libc::pid_t], grace: Duration, pending: Vec<Arc<Mutex<PtyState>>>) {
+        end_groups(pgids, grace);
+        for pty in pending {
+            *pty.lock().unwrap() = PtyState::Cancelled;
+        }
     }
 
     #[derive(Default)]
@@ -262,13 +296,18 @@ mod registry {
         }
     }
 
-    pub fn start(key: &str, pgid: libc::pid_t) -> Arc<AtomicBool> {
+    pub fn start(
+        key: &str,
+        pgid: libc::pid_t,
+        pty: Option<Arc<Mutex<PtyState>>>,
+    ) -> Arc<AtomicBool> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut st = state().lock().unwrap();
         st.lingering.retain(|&p| alive(p));
         st.running.insert(
             key.to_string(),
             Running {
+                pty,
                 pgid,
                 cancelled: Arc::clone(&cancelled),
             },
@@ -331,17 +370,16 @@ mod registry {
 
     /// Ends the command started by request `key`. Returns whether such a command was running.
     pub fn cancel(key: &str, grace: Duration) -> bool {
+        let mut pending = Vec::new();
         let pgid = {
             let st = state().lock().unwrap();
             match st.running.get(key) {
-                Some(run) => {
-                    run.cancelled.store(true, Ordering::SeqCst);
-                    run.pgid
-                }
+                Some(run) if run.begin_cancel(&mut pending) => run.pgid,
+                Some(run) => return run.cancelled.load(Ordering::SeqCst),
                 None => return false,
             }
         };
-        end_groups(&[pgid], grace);
+        cancel_groups(&[pgid], grace, pending);
         true
     }
 
@@ -358,12 +396,15 @@ mod registry {
 
     /// Ends every running command, lingering background group, and registered service (engine shutdown).
     pub fn end_all(grace: Duration) -> usize {
+        let mut pending = Vec::new();
         let pgids: Vec<libc::pid_t> = {
             let mut st = state().lock().unwrap();
-            for run in st.running.values() {
-                run.cancelled.store(true, Ordering::SeqCst);
-            }
-            let mut all: Vec<libc::pid_t> = st.running.values().map(|r| r.pgid).collect();
+            let mut all: Vec<libc::pid_t> = st
+                .running
+                .values()
+                .filter(|run| run.begin_cancel(&mut pending))
+                .map(|run| run.pgid)
+                .collect();
             all.extend(st.lingering.drain());
             for svc in st.services.drain().map(|(_, s)| s.pgid) {
                 if !all.contains(&svc) {
@@ -376,7 +417,7 @@ mod registry {
             all.retain(|&p| alive(p));
             all
         };
-        end_groups(&pgids, grace);
+        cancel_groups(&pgids, grace, pending);
         pgids.len()
     }
 }
@@ -783,7 +824,7 @@ pub fn run_command_tracked(
     }
 
     #[cfg(unix)]
-    let cancelled = key.map(|k| registry::start(k, pgid));
+    let cancelled = key.map(|k| registry::start(k, pgid, None));
 
     if args.background {
         let early_exit = wait_for_background_exit(&mut child, Duration::from_millis(150))
@@ -1075,8 +1116,10 @@ pub fn run_command_pty(
     #[cfg(unix)]
     let pty_pgid = child.process_id().map(|p| p as libc::pid_t);
     #[cfg(unix)]
+    let lifecycle = std::sync::Arc::new(std::sync::Mutex::new(registry::PtyState::Active));
+    #[cfg(unix)]
     let cancelled = match (key, pty_pgid) {
-        (Some(k), Some(pgid)) => Some(registry::start(k, pgid)),
+        (Some(k), Some(pgid)) => Some(registry::start(k, pgid, Some(lifecycle.clone()))),
         _ => None,
     };
 
@@ -1095,21 +1138,41 @@ pub fn run_command_pty(
         // try_wait reaps the leader. Keep its PID reserved until the
         // terminal drains, so an expired deadline still targets our group.
         #[cfg(unix)]
-        if cancelled
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
-        {
-            stop_reader.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut phase = lifecycle.lock().unwrap();
+        #[cfg(unix)]
+        match *phase {
+            registry::PtyState::Cancelling => {
+                // Leave the reader running for TERM handlers and retain the
+                // leader until the cancelling thread has sent its last signal.
+                drop(phase);
+                std::thread::sleep(poll_interval);
+                continue;
+            }
+            registry::PtyState::Cancelled => {
+                drop(phase);
+                stop_reader.store(true, std::sync::atomic::Ordering::Relaxed);
+                break child.wait().ok();
+            }
+            registry::PtyState::Active => {}
+            registry::PtyState::Finished => unreachable!(),
         }
         let status = if cfg!(unix) && !output_handle.is_finished() {
             Ok(None)
         } else {
             child.try_wait()
         };
+        let expired = start.elapsed() > timeout;
+        #[cfg(unix)]
+        {
+            if expired || !matches!(status, Ok(None)) {
+                *phase = registry::PtyState::Finished;
+            }
+            drop(phase);
+        }
         match status {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
-                if start.elapsed() > timeout {
+                if expired {
                     #[cfg(unix)]
                     if let Some(pgid) = pty_pgid {
                         registry::end_groups(&[pgid], Duration::from_millis(500));
