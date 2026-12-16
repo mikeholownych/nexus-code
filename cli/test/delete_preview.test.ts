@@ -197,11 +197,16 @@ describe("D-13: a delete approval says what will be deleted", () => {
     assert.match(file, /▎ a.b {1,4}c\n▎ Only this file is removed\./, "content rows keep their marker");
   });
 
-  test("the engine's trim (Rust White_Space, which includes U+0085) is the preview's trim", () => {
+  test("ambiguous Unicode edge whitespace refuses approval without previewing either entry", () => {
     const ws = workspace();
     fs.writeFileSync(path.join(ws, "f.txt"), "x");
-    assert.match(preview(ws, { path: "f.txt\u0085" }), /file · 1 B/);
-    assert.match(preview(ws, { path: "\u00a0f.txt\u3000" }), /file · 1 B/);
+    for (const name of ["f.txt\u0085", "\u00a0f.txt\u3000", "f.txt\ufeff"]) {
+      fs.writeFileSync(path.join(ws, name), "ambiguous");
+      const text = preview(ws, { path: name });
+      assert.match(text, /ambiguous path spelling/);
+      assert.doesNotMatch(text, /file ·|▎/);
+    }
+    assert.match(preview(ws, { path: "f.txt" }), /file · 1 B/);
   });
 
   test("a private key cut off by the 4 KiB read is not shown", () => {
