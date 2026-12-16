@@ -432,8 +432,8 @@ fn render_activity(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot, stat
     let list = List::new(items)
         .block(
             Block::default()
-                .borders(Borders::LEFT)
-                .border_style(Style::default().fg(theme::HAIRLINE))
+                .borders(Borders::NONE)
+                .style(Style::default().bg(theme::CANVAS))
                 .title(Span::styled(
                     "  RECENT SIGNAL  ",
                     Style::default()

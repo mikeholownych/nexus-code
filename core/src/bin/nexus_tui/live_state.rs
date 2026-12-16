@@ -150,6 +150,12 @@ pub struct ToolRun {
     pub started: Option<Instant>,
     pub duration_ms: Option<u64>,
     pub output: Option<ToolOutput>,
+    /// Number of consecutive identical tool calls collapsed into this row (`0` or `1` = single call).
+    pub repeat_count: u32,
+    /// Cumulative duration across repeated calls for computing average duration.
+    pub total_duration_ms: u64,
+    /// Canonical `(tool_name, normalized_args_summary)` signature for consecutive deduplication.
+    pub canonical_sig: Option<(String, String)>,
 }
 
 impl PartialEq for ToolRun {
@@ -643,6 +649,11 @@ const WHEEL_ROWS: usize = 3;
 /// Tool calls whose result the turn banner already reports.
 const HIDDEN_TOOLS: &[&str] = &["task_completed"];
 
+fn tool_signature(tool: &str, subject: &str) -> (String, String) {
+    let normalized = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    (tool.trim().to_owned(), normalized)
+}
+
 /// The prompt just sent, kept until the turn is accepted: the id, the draft, and the transcript entries pushed for it
 /// (the prompt line, then the paste block when it held paste buffers).
 struct SentPrompt {
@@ -821,6 +832,8 @@ pub struct LiveState {
     pub quit_asked: bool,
     /// Text the live loop is to put on the terminal clipboard before the next frame (written once, then cleared).
     clipboard: Option<String>,
+    /// Verbose tool trace mode (`Ctrl+O` / `Ctrl+T`): expands stdout/stderr on successful tool calls.
+    pub verbose_tools: bool,
 }
 
 impl LiveState {
@@ -876,6 +889,7 @@ impl LiveState {
             pending_approvals: std::collections::VecDeque::new(),
             submit_when_ready: false,
             session_saved: false,
+            verbose_tools: false,
         }
     }
 
@@ -1482,6 +1496,7 @@ impl LiveState {
                 evidence,
             } => {
                 if !HIDDEN_TOOLS.contains(&tool.as_str()) {
+                    let sig = tool_signature(&tool, &subject);
                     let subject = if tool == "spawn_subagent" {
                         profile.unwrap_or(subject)
                     } else if tool == "run_command" {
@@ -1489,19 +1504,51 @@ impl LiveState {
                     } else {
                         subject
                     };
-                    self.transcript.push(Entry::Tool {
-                        call_id,
-                        tool,
-                        subject,
-                        status: ToolStatus::Running,
-                        summary: String::new(),
-                        evidence,
-                        diff: None,
-                        run: Box::new(ToolRun {
-                            started: Some(self.now.max(Instant::now())),
-                            ..ToolRun::default()
-                        }),
-                    });
+                    let collapsed = if tool != "spawn_subagent"
+                        && let Some(Entry::Tool {
+                            call_id: prev_id,
+                            tool: prev_tool,
+                            subject: prev_subject,
+                            status: prev_status,
+                            evidence: prev_evidence,
+                            diff: None,
+                            run,
+                            ..
+                        }) = self.transcript.last_mut()
+                        && *prev_status == ToolStatus::Succeeded
+                        && (run.canonical_sig.as_ref().is_some_and(|prev| prev == &sig)
+                            || (run.canonical_sig.is_none()
+                                && tool_signature(prev_tool, prev_subject) == sig))
+                    {
+                        *prev_id = call_id.clone();
+                        *prev_evidence = evidence.clone();
+                        *prev_status = ToolStatus::Running;
+                        if run.repeat_count <= 1 {
+                            run.total_duration_ms = run.duration_ms.unwrap_or(0);
+                        }
+                        run.repeat_count = run.repeat_count.max(1).saturating_add(1);
+                        run.started = Some(self.now.max(Instant::now()));
+                        true
+                    } else {
+                        false
+                    };
+                    if !collapsed {
+                        self.transcript.push(Entry::Tool {
+                            call_id,
+                            tool,
+                            subject,
+                            status: ToolStatus::Running,
+                            summary: String::new(),
+                            evidence,
+                            diff: None,
+                            run: Box::new(ToolRun {
+                                started: Some(self.now.max(Instant::now())),
+                                repeat_count: 1,
+                                canonical_sig: Some(sig),
+                                ..ToolRun::default()
+                            }),
+                        });
+                    }
                 }
             }
             Event::ToolEnd {
@@ -1572,7 +1619,17 @@ impl LiveState {
                         run.duration_ms = None;
                     } else {
                         *slot = summary;
-                        run.duration_ms = duration_ms;
+                        if run.repeat_count > 1 {
+                            if let Some(ms) = duration_ms {
+                                run.total_duration_ms = run.total_duration_ms.saturating_add(ms);
+                                run.duration_ms = Some(
+                                    run.total_duration_ms / u64::from(run.repeat_count.max(1)),
+                                );
+                            }
+                        } else {
+                            run.duration_ms = duration_ms;
+                            run.total_duration_ms = duration_ms.unwrap_or(0);
+                        }
                     }
                     if let Some(preview) = preview {
                         run.output = Some(ToolOutput {
@@ -2722,6 +2779,14 @@ impl LiveState {
                 }
             }
             KeyCode::Esc => None,
+            KeyCode::Char('t') if ctrl => {
+                self.verbose_tools = !self.verbose_tools;
+                None
+            }
+            KeyCode::Char('o') if ctrl && self.composer.paste_at_cursor().is_none() => {
+                self.verbose_tools = !self.verbose_tools;
+                None
+            }
             _ if self.focus == Focus::Transcript => self.on_transcript_key(key),
             KeyCode::Char('?') if !ctrl && self.composer.is_empty() => {
                 self.overlay = Some(Overlay::Help { scroll: 0 });
