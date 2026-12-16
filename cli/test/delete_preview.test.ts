@@ -140,14 +140,20 @@ describe("D-13: a delete approval says what will be deleted", () => {
       assert.match(text, /will be refused/, name);
       assert.doesNotMatch(text, /Only the link is removed/, name);
     }
-    // An absolute path names its target: the engine canonicalises it, so a link is followed to what it points to.
-    const absolute = preview(ws, { path: path.join(ws, "indirlink"), recursive: true });
-    assert.match(absolute, /directory · /, "the absolute spelling deletes the real folder");
-    assert.doesNotMatch(absolute, /symbolic link/);
+    for (const name of ["indirlink", "infilelink"]) {
+      const text = preview(ws, { path: path.join(ws, name), recursive: true });
+      assert.match(text, /Only the link is removed/);
+      assert.doesNotMatch(text, /contents:|start of the file:/);
+    }
+    const external = path.join(outside, "points-in");
+    fs.symlinkSync(path.join(ws, "file.txt"), external);
+    assert.match(preview(ws, { path: external }), /will be refused/);
     assert.match(preview(ws, { path: path.join(ws, "dangling") }), /will be refused/);
-    // Spellings the engine normalises: trim and backslashes; a name starting with two dots is inside, not outside.
-    assert.match(preview(ws, { path: " file.txt " }), /file · 1 B/);
-    assert.match(preview(ws, { path: "real\\inner\\keep.txt" }), /file · 4 B/);
+    for (const name of [" file.txt", "file.txt ", "\uFEFFfile.txt", ...(process.platform === "win32" ? [] : ["real\\inner\\keep.txt"])]) {
+      const text = preview(ws, { path: name });
+      assert.match(text, /will be refused/);
+      assert.doesNotMatch(text, /start of the file:|file ·/);
+    }
     fs.writeFileSync(path.join(ws, "..cache"), "c");
     assert.match(preview(ws, { path: "..cache" }), /file · 1 B/);
     // The workspace reached through a link (a non-real spelling) still resolves inside it.

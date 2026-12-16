@@ -2426,6 +2426,161 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn entry_identity_is_independent_of_absolute_spelling() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("entry-links-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let ws = root.join("workspace");
+        fs::create_dir(&ws).unwrap();
+        fs::create_dir(ws.join("dir")).unwrap();
+        fs::write(ws.join("dir/file"), "keep").unwrap();
+
+        for absolute in [false, true] {
+            for (name, referent, directory) in
+                [("leaf", "dir/file", false), ("folder", "dir", true)]
+            {
+                let entry = ws.join(name);
+                symlink(referent, &entry).unwrap();
+                let path = if absolute {
+                    entry.to_str().unwrap()
+                } else {
+                    name
+                }
+                .to_string();
+                let info = file_info(FileInfoArgs { path: path.clone() }, &ws).unwrap();
+                assert!(info.is_symlink);
+                assert_eq!(info.is_dir, directory);
+                let mut request = DeleteFileArgs {
+                    path,
+                    recursive: None,
+                    expected_sha256: None,
+                };
+                if directory {
+                    assert!(delete_file(request, &ws).is_err());
+                    assert!(entry.is_symlink());
+                    request = DeleteFileArgs {
+                        path: info.path,
+                        recursive: Some(true),
+                        expected_sha256: None,
+                    };
+                }
+                delete_file(request, &ws).unwrap();
+                assert!(fs::symlink_metadata(entry).is_err());
+                assert_eq!(fs::read(ws.join("dir/file")).unwrap(), b"keep");
+            }
+        }
+        // A link outside the workspace must not become an allowed entry simply
+        // because its referent happens to be inside.
+        let outside = root.join("outside");
+        symlink(ws.join("dir/file"), &outside).unwrap();
+        assert!(
+            delete_file(
+                DeleteFileArgs {
+                    path: outside.to_str().unwrap().into(),
+                    recursive: None,
+                    expected_sha256: None
+                },
+                &ws
+            )
+            .is_err()
+        );
+        assert!(outside.is_symlink());
+        assert_eq!(fs::read(ws.join("dir/file")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_names_never_select_their_neighbors() {
+        let ws = std::env::temp_dir().join(format!("entry-names-{}", std::process::id()));
+        fs::create_dir(&ws).unwrap();
+        fs::create_dir(ws.join("dir")).unwrap();
+        fs::write(ws.join("name"), "old neighbor").unwrap();
+        fs::write(ws.join("dir/name"), "old nested").unwrap();
+        for name in [
+            " name",
+            "name ",
+            "\u{feff}name",
+            "\u{2002}name",
+            #[cfg(unix)]
+            r"dir\name",
+        ] {
+            #[cfg(unix)]
+            fs::write(ws.join(name), "old selected").unwrap();
+            for path in [
+                name.to_string(),
+                ws.join(name).to_str().unwrap().to_string(),
+            ] {
+                assert!(
+                    read_file(
+                        ReadFileArgs {
+                            path: path.clone(),
+                            start_line: None,
+                            end_line: None,
+                            offset: None,
+                            length: None
+                        },
+                        &ws
+                    )
+                    .is_err()
+                );
+                assert!(
+                    write_file(
+                        WriteFileArgs {
+                            path: path.clone(),
+                            content: "new".into(),
+                            overwrite: true,
+                            expected_sha256: None,
+                            expected_absent: None
+                        },
+                        &ws
+                    )
+                    .is_err()
+                );
+                assert!(
+                    edit_file(
+                        EditFileArgs {
+                            path: path.clone(),
+                            old_content: "old".into(),
+                            new_content: "new".into(),
+                            replace_all: None,
+                            expected_sha256: None
+                        },
+                        &ws
+                    )
+                    .is_err()
+                );
+                assert!(
+                    delete_file(
+                        DeleteFileArgs {
+                            path,
+                            recursive: None,
+                            expected_sha256: None
+                        },
+                        &ws
+                    )
+                    .is_err()
+                );
+                assert_eq!(fs::read(ws.join("name")).unwrap(), b"old neighbor");
+                assert_eq!(fs::read(ws.join("dir/name")).unwrap(), b"old nested");
+                #[cfg(unix)]
+                assert_eq!(fs::read(ws.join(name)).unwrap(), b"old selected");
+            }
+        }
+        fs::write(ws.join("雪 day"), "read me").unwrap();
+        assert_eq!(
+            fs::read(resolve_safe_path(&ws, "雪 day").unwrap()).unwrap(),
+            b"read me"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            fs::read(resolve_safe_path(&ws, r"dir\name").unwrap()).unwrap(),
+            b"old nested"
+        );
+        fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
     fn test_resolve_safe_path() {
         let temp_dir = std::env::temp_dir();
         let safe = resolve_safe_path(&temp_dir, "foo/bar.txt");
