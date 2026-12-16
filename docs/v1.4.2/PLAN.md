@@ -48,6 +48,8 @@ The stages describe when evidence becomes usable. Begin independent red fixtures
 
 Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep each original D ID and its regression in the existing ledger. Track redesign coverage separately. Before integration confirm the policy for machine-only goals, legacy migration, proposed cap defaults and handling of main or detached checkouts. If rollout is stopped, preserve newer goal state and reject incompatible writers. Never downgrade an in-progress goal to a weaker finish line.
 
+**[IN_PROGRESS - codex] [owner: codex] DR58 · D109** from `da4ac8588`. Integrate after DR56 (#1424) and DR57 (#1425). Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR58/` and this plan. Recognize JS and TS regular expression delimiters without hiding unmatched syntax in division or JSX. Check refusal before writes.
+
 ## Markdown rules
 
 **RULES1–4 · Planned · No runtime changes in this specification.** Follow the [rules design and audit](../RULES_SYSTEM_V1_4_2.md) and [qualification cases](ACCEPTANCE.md#rules-qualification). Coordinate prompt admission with GOAL2, check authority with GOAL1, and signing and inspector capacity with GOAL3. Keep new acceptance evidence separate from existing DR findings.
