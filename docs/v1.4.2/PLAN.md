@@ -133,6 +133,8 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 
 ## Coordination and review
 
+**[IN_PROGRESS - codex] [owner: codex] Native release evidence inventory** from `b8f23fc22`. Reconcile open Rust PRs and source dependencies in `docs/v1.4.2/LEDGER.md` and this plan. Preserve independent review and qualification gates. The release integrator retains `DEFECTS.csv` and `READINESS.csv`.
+
 1. Fetch `origin/release/v1.4.2` before each slice and record the exact base SHA. Verify the PR targets `release/v1.4.2` and that CI tested its current merge candidate. At the baseline above, [AGENTS.md](../../AGENTS.md#release-branches-from-v130) still names v1.4.1. Reconcile that repository-wide guidance before implementation. Earlier release scope and publication authority remain unchanged.
 2. Assign one accountable integrator to coordinate release, Desktop, runtime/security and remediation reviewers. Estimate after the first representative safety, UI, SSH and packaging slices using measured review and CI times. Report blocked dependencies and observed throughput by track, never a fictitious completion date.
 3. Follow [repository instructions](../../AGENTS.md) and [claims](../v1.0.0/CONCURRENCY.md). Use one dedicated claimed worktree per slice. Serialize shared files, especially sidecar, protocol, agent, CLI routing, operation Git, TUI, test tiers, CI and packaging. Register new shared schemas and lockfiles before parallel writes. Coordinate resource-heavy suites and inference separately.
