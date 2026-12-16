@@ -864,6 +864,49 @@ function summarizeTestRun(command: string, success: boolean, rawOutput: string):
   };
 }
 
+// Parse only direct runner arguments we can attribute to a file. Unknown flags,
+// shell expressions and globs must never become evidence of a full run.
+type TestSelection = { files: string[]; filtered: boolean; runner: "node" | "pytest" };
+function selectedTests(command: string): TestSelection | undefined {
+  const node = /(?:^|[\s/])node(?:\.exe)?\s+(.*?)--test(?=\s|$)/.exec(command);
+  const pytest = /(?:^|[\s/])pytest(?=\s|$)/.exec(command);
+  const match = node ?? pytest;
+  if (!match) return undefined;
+  const runner = node ? "node" : "pytest";
+  const files: string[] = [];
+  const args = command.slice(match.index + match[0].length).trim().split(/\s+/).filter(Boolean);
+  let filtered = false;
+  const unknown: TestSelection = { runner, filtered: true, files: [] };
+  if (/[;&|`$]/.test(command)) return unknown;
+  if (node && !/^(?:--(?:import|require|test-reporter)(?:=|\s+)\S+\s+)*$/.test(node[1])) return unknown;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i].replace(/^(['"])(.*)\1$/, "$2");
+    if (node && /^--(?:test-reporter|test-concurrency|test-timeout|import|require|test-name-pattern|test-skip-pattern)(?:=|$)/.test(token)) {
+      if (/^--test-(?:name|skip)-pattern/.test(token)) filtered = true;
+      if (!token.includes("=") && !args[++i]) return unknown;
+      continue;
+    }
+    if (node && token === "--experimental-test-coverage") continue;
+    if (!node && /^-(?:q+|v+|s|x)$/.test(token)) continue;
+    if (token.startsWith("-") || !/^[\w./-]+$/.test(token)) return unknown;
+    files.push(token);
+  }
+  // A name-only reporter does not identify which of several files supplied a match.
+  if (filtered && files.length !== 1) return unknown;
+  return { runner, files, filtered: files.length > 0 };
+}
+
+// A file with no matching cases can itself contribute a pass to Node's
+// summary. Exclude these wrappers from the count and from file attribution.
+function nodeFileWrappers(output: string): string[] {
+  const wrappers: string[] = [];
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^(?:✔\s+|ok \d+ - )(\S+\.[cm]?[jt]s)(?: \([\d.]+ms\))?$/.exec(line);
+    if (match) wrappers.push(match[1]);
+  }
+  return wrappers;
+}
+
 /**
  * Whether a verifier command runs only part of the suite: a name filter (`-t`, `-k`, `--test-name-pattern`, `--grep`,
  * `-run`, `FILTER=`), a pytest node id (`file.py::test`), or a positional test name for `cargo test`. A filtered run
@@ -871,6 +914,7 @@ function summarizeTestRun(command: string, success: boolean, rawOutput: string):
  */
 export function isFilteredVerifierCommand(command: string): boolean {
   if (!command) return false;
+  if (selectedTests(command)?.filtered) return true;
   if (/(?:^|\s)(?:-t|-k|--grep|-g)(?:\s|=)\S/.test(command)) return true;
   if (/(?:^|\s)(?:--test-name-pattern|--testNamePattern|-run|--run)(?:\s|=)\S/.test(command)) return true;
   if (/(?:^|\s)FILTER=\S/.test(command)) return true;
@@ -878,8 +922,9 @@ export function isFilteredVerifierCommand(command: string): boolean {
   if (/(?:^|\s)--(?:$|\s+[^-]\S*)/.test(command)) return true;
   const cargo = command.match(/\bcargo\s+test\b(.*)$/);
   if (cargo) {
+    if (/(?:^|\s)(?:--(?:tests?|bins?|examples?|bench(?:es)?|lib|doc|exclude|package|manifest-path|ignored|skip|exact)(?:=|\s|$)|-p)/.test(cargo[1])) return true;
     const tokens = cargo[1].trim().split(/\s+/).filter(Boolean);
-    const takesValue = new Set(["--manifest-path", "-p", "--package", "--features", "-F", "--target", "--profile", "-j", "--jobs", "--bin", "--test", "--example", "--bench", "--exclude", "--target-dir", "--color", "--message-format"]);
+    const takesValue = new Set(["--features", "-F", "--target", "--profile", "-j", "--jobs", "--target-dir", "--color", "--message-format"]);
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
       if (token === "--") return tokens.slice(i + 1).some((t) => !t.startsWith("-"));
@@ -912,7 +957,7 @@ export function hasExecutedTests(rawOutput: string): boolean {
     const pass = [...rawOutput.matchAll(/ℹ\s+pass\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const fail = [...rawOutput.matchAll(/ℹ\s+fail\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const hasPassOrFail = /ℹ\s+(?:pass|fail)\s+\d+/.test(rawOutput);
-    if (hasPassOrFail) return pass + fail > 0;
+    if (hasPassOrFail) return pass + fail > nodeFileWrappers(rawOutput).length;
     const skipped = [...rawOutput.matchAll(/ℹ\s+skipped\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const todo = [...rawOutput.matchAll(/ℹ\s+todo\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     return totalTests - skipped - todo > 0;
@@ -925,7 +970,7 @@ export function hasExecutedTests(rawOutput: string): boolean {
   if (nodeTap) {
     const passed = Number(nodeTap[2]);
     const failed = Number(nodeTap[3]);
-    return passed + failed > 0;
+    return passed + failed > nodeFileWrappers(rawOutput).length;
   }
 
   // 2. Cargo (Rust)
@@ -2180,11 +2225,23 @@ export function isVerifierDeliverableBound(
   if (changedTargets.some((file) => !declaredScopeSet.has(file) || !isSafeWorkspaceFile(root, file))) return false;
   const tokens = extractPathTokens(root, `${verifierCommand}\n${testOutput}`);
   const isFiltered = isFilteredVerifierCommand(verifierCommand);
+  const selection = selectedTests(verifierCommand);
+  const wrappers = new Set(nodeFileWrappers(testOutput).map(rel));
   const baselineHasPytestPlugins = [...baselineTests].some(([testFile, content]) =>
     testFile.endsWith(".py") && /\bpytest_plugins\b/.test(stripPythonStringsAndComments(content)),
   );
 
   const testFileExecuted = (testFileRel: string) => {
+    if (wrappers.has(testFileRel)) return false;
+    if (selection?.filtered) {
+      // Neither output text nor a filter value can select an extra file.
+      if (!selection.files.some(file => rel(file) === testFileRel)) return false;
+      if (selection.runner === "pytest") {
+        return isPythonTestExecutionCandidate(root, testFileRel, "pytest", baselineHasPytestPlugins);
+      }
+      return /\.[cm]?[jt]s$/.test(testFileRel);
+    }
+    if (selection?.runner === "node" && !/\.[cm]?[jt]s$/.test(testFileRel)) return false;
     // An unfiltered verifier run that executed tests ran the repository test suite
     if (!isFiltered) {
       if (testFileRel.endsWith(".py")) {

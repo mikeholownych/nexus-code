@@ -61,6 +61,8 @@ Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep 
 
 Write failing controls with each phase. Record results under `docs/evidence/v1.4.2/RULES<n>/<attempt>/`. At intake review the proposed compatibility mode, config authority, budget ceilings and pre-receipt coverage. Serialize shared changes to Git helpers, config, agent, verification, sidecar and inspector modules.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR66 D127–128** from `da4ac8588`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Require test selection and case execution evidence before crediting a declared product.
+
 ## Operator priorities
 
 [Release audit, memory formats and recovery contracts](../DURABLE_MEMORY_V1_4_2.md) · [Qualification](ACCEPTANCE.md#continuity-and-quality-qualification). All work below is planned. The audit compared v1.4.1 with v1.4.0 and checked v1.4.2 through `5e91df7f7`. Reconcile the separate unbounded execution slice before changing state versions.

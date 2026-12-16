@@ -1,3 +1,6 @@
+import { spawnSync } from "node:child_process";
+import { afterToolCall, type ExecutedToolCall } from "../src/core/tool_pipeline.js";
+import { createLedger } from "../src/core/objective.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -5,6 +8,7 @@ import path from "node:path";
 import os from "node:os";
 import {
   hasExecutedTests,
+  isFilteredVerifierCommand,
   isVerifierDeliverableBound,
   discoverVerifier,
   extractPathTokens,
@@ -13,6 +17,84 @@ import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer } from "../src/sidecar.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { startGateway, makeRepo, makeHome, Reply } from "./helpers/fixtures.js";
+
+test("explicit runner targets and unknown selection syntax never qualify as a full suite", () => {
+  for (const command of [
+    "node --test test/other.test.mjs", "node --test --test-shard=1/2", "node --test 'test/*.mjs'",
+    "cargo test --test integration", "cargo test --test=other", "cargo test --lib",
+    "pytest tests/test_other.py", "python -m pytest -q tests/unit",
+  ]) assert.equal(isFilteredVerifierCommand(command), true, command);
+  for (const command of ["node --test", "node --test --test-reporter=tap", "cargo test --workspace", "pytest"]) {
+    assert.equal(isFilteredVerifierCommand(command), false, command);
+  }
+});
+
+test("Node selection and file wrappers constrain the recorded verifier attempt", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-selected-"));
+  const product = "test/product.test.mjs";
+  const other = "test/other.test.mjs";
+  const marker = path.join(root, "ran");
+  const tests = new Map([
+    [product, `import { test } from "node:test";
+import { writeFileSync } from "node:fs";
+import { value } from "../product.mjs";
+test("product case", () => writeFileSync("ran", value));`],
+    [other, 'import { test } from "node:test"; test("other case", () => {});'],
+    ["test/empty.test.mjs", ""],
+    ["test/skip.test.mjs", 'import { test } from "node:test"; test.skip("skip case", () => {});'],
+  ]);
+  const scope = new Set(["product.mjs"]);
+  const env = { ...process.env, NO_COLOR: "1" };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.FORCE_COLOR;
+  try {
+    fs.mkdirSync(path.join(root, "test"));
+    fs.writeFileSync(path.join(root, "product.mjs"), 'export const value = "ok";');
+    for (const [file, text] of tests) fs.writeFileSync(path.join(root, file), text);
+    for (const reporter of ["tap", "spec"]) {
+      const cases: [string[], boolean, boolean][] = [
+        [[other], true, false],
+        [[product], true, true],
+        [[], true, true],
+        [["--test-name-pattern=missing", product], false, false],
+        [["--test-name-pattern=product", product], true, true],
+        [["--test-name-pattern=other", product, other], true, false],
+        [["test/empty.test.mjs"], false, false],
+        [["test/skip.test.mjs"], false, false],
+      ];
+      for (const [selection, executed, bound] of cases) {
+        fs.rmSync(marker, { force: true });
+        const args = ["--test", "--test-reporter=" + reporter, ...selection];
+        const command = "node " + args.join(" ");
+        const run = spawnSync(process.execPath, args, { cwd: root, env, encoding: "utf8", timeout: 15000 });
+        assert.equal(run.status, 0, command + run.stderr);
+        const report = run.stdout;
+        assert.equal(fs.existsSync(marker), bound, command);
+        assert.equal(hasExecutedTests(report), executed, command + report);
+        assert.equal(isVerifierDeliverableBound(root, [], command, report, scope, tests), bound, command + report);
+
+        const objective = createLedger("Verify product");
+        await afterToolCall({
+          objective, config: { workspace: root }, durable: true, modifiedFiles: new Set(),
+          changeBaseline: { tests, trustedDeliverables: scope },
+          verifierState: () => ({ inputs: "baseline" }),
+          pluginManager: { notifyToolResult() {} }, ui: { stopSpinner() {}, printToolResult() {} },
+          turnRemovedObservations: new Set(),
+        }, {
+          call: { id: "run", type: "function", function: { name: "run_tests", arguments: "{}" } },
+          currentStep: 1, toolName: "run_tests", args: {}, dispatch: 1,
+          receipt: { success: true, durationMs: 1, output: JSON.stringify({ command, report, passed: true }) },
+        } as ExecutedToolCall);
+        const attempt = objective.verification.at(-1);
+        assert.equal(attempt?.filtered, selection.length > 0, command);
+        assert.equal(attempt?.status, executed ? "PASSED" : "FAILED", command);
+        assert.equal(attempt?.isDeliverableBound, bound, command);
+      }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("ACC-VER-04: multi-runner hasExecutedTests recognizes real runs and rejects spoof / all-skipped", () => {
   // node:test
