@@ -9,13 +9,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { auditBundleSchemaFile, auditVerifyResultSchemaFile } from "../../scripts/gen_audit_schema.mjs";
 import { AUDIT_BUNDLE_SCHEMA_VERSION, AUDIT_VERIFY_RESULT_SCHEMA_VERSION, auditExitCode, type AuditExitName, type AuditManifest, type AuditVerifyOutput, type AuditVerifyResult } from "../../src/audit_contract.js";
 import { renderAuditVerifyText, verifyAuditBundle, writeAuditBundle, type AuditBundleInput, type VerifyAuditBundleOptions, type WrittenAuditBundle } from "../../src/core/audit_bundle.js";
 import { canonicalJson, linkRecord, type ChainLink } from "../../src/core/hash_chain.js";
 import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DurableStateManager } from "../../src/core/state.js";
 import { WorkspacePath } from "../../src/core/workspace_path.js";
 import { FlightRecorder } from "../../src/flight.js";
@@ -390,17 +390,25 @@ function newestMtime(dir: string): number {
 
 let entry: string[] | undefined;
 /**
- * How to start the CLI: the built entry (`dist/index.js`) when it is at least as new as every file under `src`,
- * otherwise the source entry through tsx. The source entry loads the whole CLI through the TypeScript loader on every
- * start (about 3 s here against 0.65 s for the build), which over this suite's process starts exceeded the 300 s
- * per-file limit on a CI runner. CI builds before it tests; a checkout whose build is missing or older than its
- * source runs the source, so a stale build is never what is tested.
+ * How to start the CLI of the package at `cliDir`: the built entry (`dist/index.js`) when it is at least as new as every
+ * file under `src`, otherwise the source entry through tsx. The source entry loads the whole CLI through the TypeScript
+ * loader on every start (about 3 s here against 0.65 s for the build), which over this suite's process starts exceeded
+ * the 300 s per-file limit on a CI runner. CI builds before it tests; a checkout whose build is missing or older than
+ * its source runs the source, so a stale build is never what is tested.
+ *
+ * The loader and the source entry are absolute and resolved from `cliDir`, so the child may run in any working
+ * directory (an example's fixture repository, which has no `node_modules`).
  */
+export function resolveCliEntry(cliDir: string = CLI_DIR): string[] {
+  const built = path.join(cliDir, "dist", "index.js");
+  const current = fs.existsSync(built) && fs.statSync(built).mtimeMs >= newestMtime(path.join(cliDir, "src"));
+  if (current) return [built];
+  const loader = pathToFileURL(createRequire(path.join(cliDir, "package.json")).resolve("tsx/esm")).href;
+  return ["--import", loader, path.join(cliDir, "src", "index.ts")];
+}
+
 export function cliEntry(): string[] {
-  if (entry) return entry;
-  const built = path.join(CLI_DIR, "dist", "index.js");
-  const current = fs.existsSync(built) && fs.statSync(built).mtimeMs >= newestMtime(path.join(CLI_DIR, "src"));
-  return (entry = current ? [built] : ["--import", "tsx", "src/index.ts"]);
+  return (entry ??= resolveCliEntry());
 }
 
 export interface AuditCliRun { code: number | null; stdout: string; stderr: string; leftovers: string[] }
