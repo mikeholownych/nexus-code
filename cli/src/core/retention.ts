@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFileSync } from "node:child_process";
+import { echoInput } from "./echo_input.js";
 import { envWithoutConfiguredHooks } from "./git_hook_guard.js";
 import { tryStateStoreGuard } from "./state_store_guard.js";
 import { ensurePrivateDir, writePrivateFile, fsyncDirectoryDurably } from "./durable_file.js";
@@ -719,10 +720,40 @@ function captureRecordIdentities(item: RetentionItem): void {
   if (item.primaryIdentity !== item.fileIdentities[item.primaryFile]) item.fileIdentities[item.primaryFile] = "changed-during-scan";
 }
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const BYTES_PER_MIB = 1024 * 1024;
+
+function isWholeLimit(value: unknown, unit: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && Number.isSafeInteger(value * unit);
+}
+
+/** Reject a retention limit that is not a whole, non-negative number whose converted value is still a safe integer. */
+export function assertRetentionLimits(options: Pick<RetentionPolicyOptions, "maxAgeDays" | "maxSizeBytes">): void {
+  const { maxAgeDays, maxSizeBytes } = options;
+  if (maxAgeDays !== undefined && !isWholeLimit(maxAgeDays, MS_PER_DAY)) {
+    throw new RangeError(`Invalid maxAgeDays ${echoInput(maxAgeDays)}: expected a whole number of days from 0 to ${Math.floor(Number.MAX_SAFE_INTEGER / MS_PER_DAY)}.`);
+  }
+  if (maxSizeBytes !== undefined && !isWholeLimit(maxSizeBytes, 1)) {
+    throw new RangeError(`Invalid maxSizeBytes ${echoInput(maxSizeBytes)}: expected a whole number of bytes from 0 to ${Number.MAX_SAFE_INTEGER}.`);
+  }
+}
+
+/** Parse a command-line `--max-age-days` / `--max-size-mb` value: digits only, and safe once converted. */
+export function parseRetentionLimit(raw: string, unit: "days" | "mib"): number {
+  const factor = unit === "days" ? MS_PER_DAY : BYTES_PER_MIB;
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!isWholeLimit(value, factor)) {
+    const max = Math.floor(Number.MAX_SAFE_INTEGER / factor);
+    throw new RangeError(`expected a whole number from 0 to ${max} ${unit === "days" ? "days" : "MiB"}`);
+  }
+  return value;
+}
+
 /**
  * Plan garbage collection according to age, size cap, and test pollution rules (REQ-PER-102, DEC-11).
  */
 export function planRetention(options: RetentionPolicyOptions = {}): RetentionPlan {
+  assertRetentionLimits(options);
   const startTime = Date.now();
   const home = options.home || os.homedir();
   const maxAgeDays = options.maxAgeDays !== undefined ? options.maxAgeDays : DEFAULT_RETENTION_MAX_AGE_DAYS;

@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { echoInput } from "./core/echo_input.js";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFileSync } from "node:child_process";
@@ -91,6 +92,30 @@ class GitIndexLockCheckError extends Error {
     super("Could not inspect the Git index lock; checkpoint creation stopped without changing Git state.");
     this.name = "GitIndexLockCheckError";
   }
+}
+
+export const DEFAULT_CHECKPOINT_KEEP = 20;
+
+export type PruneKeepArgs = { ok: true; keep: number | undefined } | { ok: false; error: string };
+
+/** Whether `value` is a count `pruneCheckpoints` may act on: a non-negative safe integer. */
+export function isValidPruneKeep(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Parse the words after `/checkpoint prune`. No word means "use the default"; a word must be a whole number of
+ * checkpoints to keep, and nothing else is accepted, so a typo can never be read as "keep none".
+ */
+export function parsePruneKeepArgs(args: readonly string[]): PruneKeepArgs {
+  const usage = "Usage: /checkpoint prune [keep-count]";
+  if (args.length > 1) return { ok: false, error: `Invalid arguments: expected at most one keep count, got ${args.length}: ${echoInput(args.join(" "))}. ${usage}` };
+  if (args.length === 0) return { ok: true, keep: undefined };
+  const keep = /^\d+$/.test(args[0]) ? Number(args[0]) : NaN;
+  if (!isValidPruneKeep(keep)) {
+    return { ok: false, error: `Invalid keep count ${echoInput(args[0])}: expected a whole number from 0 to ${Number.MAX_SAFE_INTEGER}. ${usage}` };
+  }
+  return { ok: true, keep };
 }
 
 export class CheckpointManager {
@@ -1176,7 +1201,10 @@ export class CheckpointManager {
     };
   }
 
-  public pruneCheckpoints(keepCount: number = 20): { prunedCount: number; message: string } {
+  public pruneCheckpoints(keepCount: number = DEFAULT_CHECKPOINT_KEEP): { prunedCount: number; message: string } {
+    if (!isValidPruneKeep(keepCount)) {
+      throw new RangeError(`Invalid keep count ${echoInput(keepCount)}: expected a whole number from 0 to ${Number.MAX_SAFE_INTEGER}.`);
+    }
     const checkpoints = this.listCheckpoints();
     if (checkpoints.length <= keepCount) {
       return { prunedCount: 0, message: `No pruning needed (${checkpoints.length} checkpoints <= limit of ${keepCount}).` };
