@@ -847,7 +847,7 @@ fn event_loop(
             }
             // Keep inspector presses separate even when an interior Enter resembles a paste.
             TermEvent::Key(key)
-                if !app.presentation.inspector_focused()
+                if !app.presentation.inspector_owns_input(&app.state)
                     && pasteable(&key)
                     && event::poll(Duration::ZERO)? =>
             {
@@ -1542,7 +1542,7 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
         );
         let now = Instant::now();
         for code in [KeyCode::Char('j'), KeyCode::Enter, KeyCode::Char('k')] {
-            assert!(presentation.inspector_focused());
+            assert!(presentation.inspector_owns_input(&state));
             route_key(
                 &mut presentation,
                 &mut state,
@@ -1551,6 +1551,9 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
             );
         }
         assert_eq!(state.composer.text(), "draft");
+        state.overlay = Some(crate::live_state::Overlay::Help { scroll: 0 });
+        assert!(!presentation.inspector_owns_input(&state));
+        state.overlay = None;
         state.apply(crate::protocol::parse_event(r#"{"v":1,"type":"approval.request","id":"approval-1","turn_id":"t1","tool":"write_file","subject":"x.txt","preview":"{}","review":{"kind":"change","path":"x.txt","before":null,"after":"hi","created":true,"truncated":false}}"#).unwrap());
         state.note_approval_shown(now);
         assert!(matches!(

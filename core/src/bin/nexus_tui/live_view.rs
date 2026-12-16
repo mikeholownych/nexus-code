@@ -54,8 +54,8 @@ pub struct LivePresentation {
 }
 
 impl LivePresentation {
-    pub(super) fn inspector_focused(&self) -> bool {
-        self.inspector_focus
+    pub(super) fn inspector_owns_input(&self, state: &LiveState) -> bool {
+        self.inspector_focus && state.overlay.is_none()
     }
 
     pub fn record_turn(
