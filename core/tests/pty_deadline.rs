@@ -281,3 +281,57 @@ time.sleep(10)
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn duplicate_live_request_cannot_replace_the_original_group() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("duplicate-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
+        .current_dir(&dir)
+        .args(["--workspace", ".", "rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
+    let mut reply = || serde_json::from_str::<Value>(&output.next().unwrap().unwrap()).unwrap();
+    let request = |script: &str, pty| {
+        json!({
+            "id": "same", "method": "run_command", "params": {
+                "command": "python3", "argv": ["python3", "-I", "-c", script],
+                "pty": pty, "timeout_secs": 30
+            }
+        })
+    };
+    let first = "import time; open('ready', 'x').close(); time.sleep(8)";
+    writeln!(input, "{}", request(first, false)).unwrap();
+    let start = Instant::now();
+    while !dir.join("ready").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for pty in [false, true] {
+        writeln!(input, "{}", request("open('unexpected', 'a').close()", pty)).unwrap();
+        let error = reply();
+        assert_eq!(error["error"], "Command request ID already active");
+        assert!(!dir.join("unexpected").exists());
+    }
+    writeln!(
+        input,
+        r#"{{"id":2,"method":"cancel","params":{{"request_id":"same"}}}}"#
+    )
+    .unwrap();
+    for _ in 0..2 {
+        assert_eq!(reply()["result"]["cancelled"], true);
+    }
+    writeln!(input, "{}", request("print('reused')", true)).unwrap();
+    assert_eq!(reply()["result"]["exit_code"], 0);
+    drop(input);
+    assert!(worker.wait().unwrap().success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
