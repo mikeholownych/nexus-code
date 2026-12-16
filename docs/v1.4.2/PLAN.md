@@ -122,7 +122,9 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 - **DX3 · P2 · stages 3–4, after DX1 and Q1.** Extend `protocol.ts`, `sidecar.ts`, `TUI/protocol.rs`, `TUI/live_state.rs`, `TUI/cards.rs`, `TUI/live_view.rs` and `TUI/live.rs`. Open a selected delegate's bounded live stream, inherited rules, authorized inputs, gate and waiver details. Verify concurrent children stay distinct under replay, disconnect, event bursts and compact layouts.
 - **DX4 · P2 · stages 2–4, after operator configuration and GOAL1.** Resolve roles in `config.ts`, `types.ts`, `provider_file.ts`, `provider_safety.ts`, `agent.ts` and `client.ts`. Surface the effective route via `sidecar.ts` and `TUI/inspector.rs`. Prove endpoint selection, credential isolation, route-specific admission and explicit fallback behavior for each role.
 
-**[IN_PROGRESS - codex] [owner: codex] DR213 D426, D427** Scope `cli/src/core/trigger_trust.ts`, `cli/src/triggers_cli.ts`, `cli/test/trigger_trust.test.ts`, `cli/test/triggers_cli.test.ts`, `docs/v1.4.2/PLAN.md`. Missing stores allow first approval. Refuse unreadable or oversized stores and oversized serialized updates before replacing any bytes.
+**[DONE - codex] [owner: codex] DR213 D426, D427** Scope `cli/src/core/trigger_trust.ts`, `cli/src/triggers_cli.ts`, `cli/test/trigger_trust.test.ts`, `cli/test/triggers_cli.test.ts`, `docs/v1.4.2/PLAN.md`. Missing stores allow first approval. Refuse unreadable or oversized stores and oversized serialized updates before replacing any bytes. Implementation b20a39fbd.
+
+Three new regressions failed before implementation. Each Node 22 and 24 run passed 42/42 trigger trust and CLI tests, including transient EIO recovery and exact store capacity. CLI build exit 0. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 ### Output Quality
 
