@@ -14,7 +14,7 @@ Use a Rust toolchain, Python 3 and npm. The original sidecar is `restart.mjs`.
 The historical driver above is available via
 `git show 235cfee58:docs/evidence/v1.4.2/defects/DR81/D160/attempt-1/restart.py`.
 Use the current `restart.py` (SHA-256
-`b55bf4971a8a012dfd34072561ac8e9777de2dcd6c08196a4cdda95db1f141ea`)
+`08e10381bc6929fa333174bc325ddb9fa67f0c1065892b2c336bc0ce06fa169e`)
 for a readiness check before inspecting the idle or failed replacement. The second fixture
 `restart-fixed.mjs` also emits the idle event after the fresh turn
 (SHA-256 `becf11b4417bb6522ae76549d6b331f95b09c70601247659ef1efd7cd4229dc7`).
@@ -48,6 +48,6 @@ and `focus` to show `attempt 2` and viewer exit 0. The driver waits up to eight 
 for count 2 and either model2 with the idle send hint or exit code 9 with
 the crash prompt. A cleanup retry must meet the same condition and still
 fails the control. The transcript
-may retain `history-prior-id`. Reject prior-id in the evidence panel or
+may retain `history-prior-id`. Reject prior-id after the inspector’s Evidence label or
 stale usage (`1234 in`). Both successful modes must reach fresh-id and
 88 input tokens before the driver exits.

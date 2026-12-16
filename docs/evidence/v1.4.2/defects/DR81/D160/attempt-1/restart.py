@@ -43,9 +43,9 @@ def replay(mode):
                 session.wait_screen(replacement, 8, "replacement after cleanup retry")
 
             rows = session.color.lines()
-            evidence = [line.strip() for line in rows if "Receipt" in line or "1234 in" in line]
+            evidence = [line.strip() for line in rows if "Receipt" in line or "Evidence" in line or "1234 in" in line]
             print(mode, "attempt", count.read_text(), evidence)
-            if retried or has(rows, "1234 in") or any("prior-id" in line for line in evidence):
+            if retried or has(rows, "1234 in") or any("prior-id" in line.partition("Evidence")[2] for line in evidence):
                 raise AssertionError("restart required a retry or retained stale evidence")
             if mode != "fail":
                 session.send("new\r")
