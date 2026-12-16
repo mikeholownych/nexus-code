@@ -93,6 +93,8 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR147 D298–299** after DR146 at `e284795fb`. Scope `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Bind uncertain edit retries to the operation and exact pre- and post-edit digests.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR148 D300** after DR147 at `ead71b918`. Scope `cli/src/tools.ts`, `cli/test/engine_handshake.test.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Carry the prepared mutation evidence through typed disconnects and explicitly reconcile before replay.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 ### Completion

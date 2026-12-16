@@ -2265,6 +2265,7 @@ export class RustCoreBridge {
           output: "",
           error: writePrecondition.message || `Conflict detected on '${mutationTarget}'.`,
           denialReason: writePrecondition.code,
+          ...(writePrecondition.outcome === "UNKNOWN" ? { outcomeUnknown: true } : {}),
         };
       }
       peerClaims = this.concurrency.claimPath(mutationTarget);
@@ -2336,8 +2337,17 @@ export class RustCoreBridge {
       }
     } else if (isFileMutation && mutationTarget && writePrecondition) {
       const errText = finalResult.error || "";
-      if (finalResult.timedOut || finalResult.cancelled || /timed out|aborted|EPIPE|worker exited/i.test(errText)) {
-        this.concurrency.recordUncertainOutcome(mutationTarget);
+      if (finalResult.outcomeUnknown || finalResult.timedOut || finalResult.cancelled ||
+          /timed out|aborted|EPIPE|worker exited/i.test(errText)) {
+        // A blind first write has no read baseline. Preserve its pre-dispatch
+        // version so a peer change during disconnect cannot authorize replay.
+        if ((toolName === "write_file" || toolName === "delete_file") &&
+            !this.concurrency.getBaseline(mutationTarget) &&
+            (writePrecondition.expectedAbsent || writePrecondition.expectedSha256)) {
+          this.concurrency.recordWorkerVersion(mutationTarget, "read",
+            writePrecondition.expectedAbsent ? null : writePrecondition.expectedSha256);
+        }
+        this.concurrency.recordUncertainOutcome(mutationTarget, writePrecondition);
       } else {
         const classified = this.concurrency.classifyWriteFailure(toolName, mutationTarget, writePrecondition, errText);
         return {
