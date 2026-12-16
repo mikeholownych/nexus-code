@@ -1569,6 +1569,61 @@ pub struct FileInfoResult {
     pub modified_iso: Option<String>,
 }
 
+/// Format Unix seconds as an ISO 8601 UTC instant for file and Git metadata.
+/// Restrict years to the four-digit civil range supported by strict readers.
+pub fn format_utc_timestamp(seconds: i64) -> Option<String> {
+    fn days_before_year(year: i64) -> i64 {
+        let y = year - 1;
+        365 * y + y / 4 - y / 100 + y / 400
+    }
+
+    let day = seconds.div_euclid(86_400) + days_before_year(1970);
+    if !(0..days_before_year(10_000)).contains(&day) {
+        return None;
+    }
+    // Find the year containing this day without assuming 365-day years.
+    let (mut year, mut end) = (1, 10_000);
+    while end - year > 1 {
+        let mid = (year + end) / 2;
+        if days_before_year(mid) <= day {
+            year = mid;
+        } else {
+            end = mid;
+        }
+    }
+    let mut remaining = day - days_before_year(year);
+    let leap = days_before_year(year + 1) - days_before_year(year) == 366;
+    let feb = if leap { 29 } else { 28 };
+    let months = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 1;
+    for length in months {
+        if remaining < length {
+            break;
+        }
+        remaining -= length;
+        month += 1;
+    }
+    let day = remaining + 1;
+    let clock = seconds.rem_euclid(86_400);
+    let (hour, minute, second) = (clock / 3600, clock / 60 % 60, clock % 60);
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+    ))
+}
+
+fn modified_timestamp(time: std::time::SystemTime) -> Option<String> {
+    let seconds = match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(elapsed) => i64::try_from(elapsed.as_secs()).ok()?,
+        Err(error) => {
+            // Round down, including for subsecond times before the epoch.
+            let early = error.duration();
+            let whole = i64::try_from(early.as_secs()).ok()?;
+            -whole - i64::from(early.subsec_nanos() != 0)
+        }
+    };
+    format_utc_timestamp(seconds)
+}
+
 pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, String> {
     let base_canon = base_dir
         .canonicalize()
@@ -1631,10 +1686,7 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
     #[cfg(not(unix))]
     let perms = None;
 
-    let modified = meta.modified().ok().and_then(|t| {
-        let dur = t.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some(format!("epoch_secs:{}", dur.as_secs()))
-    });
+    let modified = meta.modified().ok().and_then(modified_timestamp);
 
     Ok(FileInfoResult {
         path: args.path,
@@ -2668,6 +2720,28 @@ mod tests {
         );
         assert_eq!(big_binary_info.line_count, None);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dr61_utc_timestamps_cover_epoch_centuries_and_range_limits() {
+        for (seconds, expected) in [
+            (-62_135_596_800, "0001-01-01T00:00:00Z"),
+            (-1, "1969-12-31T23:59:59Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+            (253_402_300_799, "9999-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(format_utc_timestamp(seconds).as_deref(), Some(expected));
+        }
+        for out_of_range in [i64::MIN, -62_135_596_801, 253_402_300_800, i64::MAX] {
+            assert!(format_utc_timestamp(out_of_range).is_none());
+        }
+        let before = std::time::UNIX_EPOCH - std::time::Duration::from_millis(1);
+        assert_eq!(
+            modified_timestamp(before).as_deref(),
+            Some("1969-12-31T23:59:59Z")
+        );
     }
 
     #[test]

@@ -253,7 +253,8 @@ pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String
                 id: id.to_string(),
                 author: commit.author().name().unwrap_or("Unknown").to_string(),
                 summary: summary_str,
-                time_iso: format!("epoch_secs:{time_secs}"),
+                time_iso: harness_core::file_ops::format_utc_timestamp(time_secs)
+                    .ok_or_else(|| format!("Commit {id} timestamp outside ISO calendar range"))?,
             });
         }
     }
@@ -278,6 +279,66 @@ mod tests {
         if let Ok(log) = git_log(GitLogArgs { max_commits: 5 }, repo_path) {
             assert!(log.total_returned <= 5);
         }
+    }
+
+    #[test]
+    fn dr61_git_and_file_times_represent_the_same_instant() {
+        use harness_core::file_ops::{FileInfoArgs, file_info};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!("nexus-iso-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let info = || {
+            file_info(
+                FileInfoArgs {
+                    path: "sample".into(),
+                },
+                &dir,
+            )
+            .unwrap()
+        };
+        assert!(info().modified_iso.is_none());
+        let seconds = 951_827_696; // 2000-02-29T12:34:56Z
+        let file = fs::File::create(dir.join("sample")).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+        drop(file);
+        let repo = Repository::init(&dir).unwrap();
+        let tree = repo
+            .find_tree(repo.treebuilder(None).unwrap().write().unwrap())
+            .unwrap();
+        let time = git2::Time::new(seconds as i64, 345);
+        let who = git2::Signature::new("Fixture", "test@example.invalid", &time).unwrap();
+        repo.commit(Some("HEAD"), &who, &who, "test", &tree, &[])
+            .unwrap();
+        let log = git_log(GitLogArgs { max_commits: 1 }, &dir).unwrap();
+        let modified = info().modified_iso.unwrap();
+        let committed = &log.commits[0].time_iso;
+        assert_eq!(committed, "2000-02-29T12:34:56Z");
+        assert_eq!(&modified, committed);
+        #[cfg(unix)]
+        assert!(
+            std::process::Command::new("python3")
+                .args([
+                    "-I",
+                    "-c",
+                    r#"
+from datetime import datetime, timezone
+import sys
+for text in sys.argv[1:]:
+    value = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    assert value.timestamp() == 951827696
+"#,
+                    committed,
+                    &modified
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        drop(tree);
+        drop(repo);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
