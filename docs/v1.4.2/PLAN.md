@@ -94,7 +94,9 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
-**[IN_PROGRESS - codex] [owner: codex] DR117 D239, D240** Follow DR116 at `07837d9b8`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/STATE_COMPATIBILITY.md`, `docs/v1.4.2/PLAN.md`. Version the snapshot manifest to detect file or link substitution and bind the separate Git index and working trees. Preserve unversioned recovery with an explicit warning.
+**[DONE - codex] [owner: codex] DR117 D239, D240** Follow DR116 at `07837d9b8`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/STATE_COMPATIBILITY.md`, `docs/v1.4.2/PLAN.md`. Version the snapshot manifest to detect file or link substitution and bind the separate Git index and working trees. Preserve unversioned recovery with an explicit warning. Implementation 97af404ed.
+
+Nine regressions reproduced and the clean merge control passed before the fix. All six checkpoint files passed 131/131 per Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree e90d31bfc passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[IN_PROGRESS - codex] [owner: codex] DR116 D235–D238** Follow DR01 (#1397). Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/v1.4.2/PLAN.md`. Resolve exact checkpoint IDs first. Refuse ambiguous requests, protected Git collisions and incompatible restore modes before changing files or index.
 
