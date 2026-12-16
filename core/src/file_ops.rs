@@ -999,6 +999,143 @@ fn replace_occurrences(
     Ok(Some((out, positions.len())))
 }
 
+// This is a delimiter preflight, not a parser. Track the last significant
+// token across whitespace and comments so division cannot swallow syntax.
+#[derive(Default)]
+struct JsTokens {
+    value: bool,
+    member: bool,
+    control: bool,
+    control_depths: Vec<usize>,
+    candidates: Option<Vec<u8>>,
+}
+
+impl JsTokens {
+    fn advance(&mut self, input: &[char], depth: usize, ext: &str) -> usize {
+        let ch = input[0];
+        if ch.is_whitespace() {
+            return 1;
+        }
+        let control = std::mem::take(&mut self.control);
+        let member = std::mem::take(&mut self.member);
+        let word_char = |c: &char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        if word_char(&ch) {
+            let len = input.iter().take_while(|c| word_char(c)).count();
+            self.value = true;
+            if !member && len <= 10 {
+                let word: String = input[..len].iter().collect();
+                self.control = matches!(
+                    word.as_str(),
+                    "if" | "while" | "for" | "with" | "switch" | "catch"
+                );
+                self.value = !matches!(
+                    word.as_str(),
+                    "return"
+                        | "throw"
+                        | "case"
+                        | "delete"
+                        | "void"
+                        | "typeof"
+                        | "instanceof"
+                        | "in"
+                        | "new"
+                        | "else"
+                        | "do"
+                        | "yield"
+                        | "await"
+                );
+            }
+            return len;
+        }
+        if ch == '(' && control {
+            self.control_depths.push(depth);
+        }
+        if ch == ')' && self.control_depths.last() == Some(&depth.saturating_sub(1)) {
+            self.control_depths.pop();
+            self.value = false;
+            return 1;
+        }
+        if matches!(ch, '+' | '-') && input.get(1) == Some(&ch) {
+            // Prefix and postfix ++/-- both preserve the prior context.
+            return 2;
+        }
+        if input.starts_with(&['.', '.', '.']) {
+            self.value = false;
+            return 3;
+        }
+        if ch == '/' && !self.value {
+            let i = input.len() - 1;
+            if let Some(bits) = &self.candidates {
+                if bits[i / 8] & (1 << (i % 8)) == 0 {
+                    return 1;
+                }
+            }
+            if let Some(len) = js_regex_len(input) {
+                self.value = true;
+                return len;
+            }
+            self.candidates
+                .get_or_insert_with(|| js_regex_candidates(input));
+        }
+        self.member = ch == '.';
+        self.value = matches!(ch, ')' | ']' | '}' | '\'' | '"' | '`' | '.')
+            || (ch == '!' && self.value && matches!(ext, "ts" | "tsx"))
+            || (ch == '<' && matches!(ext, "jsx" | "tsx") && input.get(1) == Some(&'/'));
+        1
+    }
+}
+
+// If a probe fails, classify remaining slash candidates once in reverse.
+// Otherwise repeated "/[" prefixes could each scan to the end of the line.
+// Index by remaining length so subsequent suffixes need no absolute offset.
+fn js_regex_candidates(input: &[char]) -> Vec<u8> {
+    let mut bits = vec![0; input.len().div_ceil(8)];
+    let (mut next, mut escaped) = ([false; 2], [false; 2]);
+    for (i, &ch) in input.iter().rev().enumerate() {
+        // Resolve both states: normal pattern text and inside a class.
+        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+            next = [false; 2];
+            escaped = next;
+            continue;
+        }
+        if ch == '/' && next[0] {
+            bits[i / 8] |= 1 << (i % 8);
+        }
+        let here = match ch {
+            '\\' => escaped,
+            '[' => [next[1]; 2],
+            ']' => [next[0]; 2],
+            '/' => [true, next[1]],
+            _ => next,
+        };
+        escaped = next;
+        next = here;
+    }
+    bits
+}
+
+fn js_regex_len(input: &[char]) -> Option<usize> {
+    let mut class = false;
+    let mut escaped = false;
+    for (i, &ch) in input.iter().enumerate().skip(1) {
+        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Pre-flight syntax delimiter validation for source files.
 /// Verifies that braces {}, brackets [], and parentheses () are balanced and properly closed,
 /// taking into account comments, quotes, template literals, and language nuances.
@@ -1010,6 +1147,7 @@ pub fn validate_syntax_delimiters(content: &str, ext: &str) -> Result<(), String
         return Ok(());
     }
 
+    let mut js = matches!(ext, "ts" | "tsx" | "js" | "jsx").then(JsTokens::default);
     let mut stack: Vec<(char, usize, usize)> = Vec::new();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -1103,6 +1241,15 @@ pub fn validate_syntax_delimiters(content: &str, ext: &str) -> Result<(), String
                 in_block_comment = true;
                 i += 2;
                 col += 1;
+                continue;
+            }
+        }
+
+        if let Some(tokens) = &mut js {
+            let width = tokens.advance(&chars[i..], stack.len(), ext);
+            if width > 1 {
+                col += width - 1;
+                i += width;
                 continue;
             }
         }
@@ -2376,6 +2523,23 @@ mod tests {
         assert!(validate_syntax_delimiters("x! / (y / z;", "ts").is_err());
         assert!(validate_syntax_delimiters("<p>{/[)]/.test(s)}</p>", "jsx").is_ok());
         assert!(validate_syntax_delimiters("<><p></p>{f(}</>", "tsx").is_err());
+    }
+
+    #[test]
+    fn unfinished_patterns_do_not_hide_later_regexes() {
+        let incomplete = "/[".repeat(50_000);
+        assert!(validate_syntax_delimiters(&incomplete, "ts").is_err());
+        let chars: Vec<_> = "/[\nlet x = /[)]/; let y = /a\\/b/;".chars().collect();
+        let bits = js_regex_candidates(&chars);
+        for (at, &ch) in chars.iter().enumerate() {
+            if ch == '/' {
+                let i = chars.len() - at - 1;
+                assert_eq!(
+                    bits[i / 8] & (1 << (i % 8)) != 0,
+                    js_regex_len(&chars[at..]).is_some()
+                );
+            }
+        }
     }
 
     #[test]
