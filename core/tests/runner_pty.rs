@@ -17,7 +17,7 @@ fn pty_enforces_the_clamp_and_reports_only_actual_reductions() {
     let mut input = worker.stdin.take().unwrap();
     let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
     for (id, command, seconds, timed_out) in
-        [(1, "printf equal", 3, false), (2, "exec sleep 6", 5, true)]
+        [(1, "printf equal", 3, false), (2, "exec sleep 4", 5, true)]
     {
         let request = json!({"id": id, "method": "run_command",
             "params": {"command": command, "pty": true, "timeout_secs": seconds}});
