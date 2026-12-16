@@ -1909,6 +1909,358 @@ pub struct PatchFileResult {
     pub content_sha256: Option<String>,
 }
 
+const PATCH_NO_EOL_MARKER: &str = "\\ No newline at end of file";
+
+/// Counts from an `@@ -old_start,old_count +new_start,new_count @@` header.
+#[derive(Debug, Clone, Copy)]
+struct PatchHeader {
+    old_start: usize,
+    old_count: usize,
+    new_count: usize,
+}
+
+/// One parsed unified-diff hunk. A bare `@@` or a headerless body has no `header` and is
+/// located by its context instead.
+#[derive(Debug, Default)]
+struct PatchHunk {
+    header: Option<PatchHeader>,
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+    old_no_eol: bool,
+    new_no_eol: bool,
+    /// The last body line was an empty context line (often stray trailing whitespace).
+    ends_with_blank_context: bool,
+}
+
+/// Upper bounds checked before any matching work.
+const MAX_PATCH_HUNKS: usize = 10_000;
+const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum PatchLineKind {
+    Old,
+    New,
+    Context,
+}
+
+/// Parses `-s[,c] +s[,c]` after `@@`. `Ok(None)` means a bare `@@` (headerless hunk); a
+/// line that starts like a header but does not parse is an error.
+fn parse_hunk_header(line: &str) -> Result<Option<PatchHeader>, String> {
+    let rest = line[2..].trim_start();
+    if !rest.starts_with('-') {
+        return Ok(None);
+    }
+    let invalid = || format!("Invalid hunk header: '{line}'");
+    let range = |token: &str, sign: char| -> Result<(usize, usize), String> {
+        let body = token.strip_prefix(sign).ok_or_else(invalid)?;
+        let (start, count) = match body.split_once(',') {
+            Some((start, count)) => (start, Some(count)),
+            None => (body, None),
+        };
+        let start = start.parse::<usize>().map_err(|_| invalid())?;
+        let count = match count {
+            Some(count) => count.parse::<usize>().map_err(|_| invalid())?,
+            None => 1,
+        };
+        Ok((start, count))
+    };
+    let mut tokens = rest.split_whitespace();
+    let (old_start, old_count) = range(tokens.next().unwrap_or(""), '-')?;
+    let (_, new_count) = range(tokens.next().unwrap_or(""), '+')?;
+    Ok(Some(PatchHeader {
+        old_start,
+        old_count,
+        new_count,
+    }))
+}
+
+/// Parses a patch into hunks, validating header counts and `\ No newline at end of file`
+/// markers. Nothing here touches the file.
+fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
+    if patch.len() > MAX_PATCH_BYTES {
+        return Err(format!(
+            "Patch is too large: {} bytes exceeds the 8 MiB limit ({MAX_PATCH_BYTES} bytes).",
+            patch.len()
+        ));
+    }
+    fn finish(hunks: &mut Vec<PatchHunk>, hunk: PatchHunk) -> Result<(), String> {
+        let number = hunks.len() + 1;
+        if hunks.len() >= MAX_PATCH_HUNKS {
+            return Err(format!(
+                "Patch has more than {MAX_PATCH_HUNKS} hunks; split it into smaller patches."
+            ));
+        }
+        if let Some(header) = hunk.header {
+            if hunk.old_lines.is_empty() && hunk.new_lines.is_empty() {
+                return Err(format!(
+                    "Hunk {number} is empty: it has a header but no body lines."
+                ));
+            }
+            if hunk.old_lines.len() != header.old_count || hunk.new_lines.len() != header.new_count
+            {
+                let mut message = format!(
+                    "Hunk {number} header says -{} +{}, body has {} old and {} new lines.",
+                    header.old_count,
+                    header.new_count,
+                    hunk.old_lines.len(),
+                    hunk.new_lines.len()
+                );
+                if hunk.ends_with_blank_context {
+                    message.push_str(
+                        " Note: a trailing empty line counts as a context line; remove it or include it in the header counts.",
+                    );
+                }
+                return Err(message);
+            }
+        } else if hunk.old_lines.is_empty() && hunk.new_lines.is_empty() {
+            return Ok(());
+        }
+        hunks.push(hunk);
+        Ok(())
+    }
+
+    let mut hunks: Vec<PatchHunk> = Vec::new();
+    let mut current: Option<PatchHunk> = None;
+    // Kind of the previous body line; a marker applies to it and only to it.
+    let mut last: Option<PatchLineKind> = None;
+
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            if let Some(done) = current.take() {
+                finish(&mut hunks, done)?;
+            }
+            current = Some(PatchHunk {
+                header: parse_hunk_header(line)?,
+                ..Default::default()
+            });
+            last = None;
+            continue;
+        }
+
+        if line.trim_end() == PATCH_NO_EOL_MARKER {
+            let hunk = current.as_mut().ok_or_else(|| {
+                "Misplaced '\\ No newline at end of file' marker outside a hunk".to_string()
+            })?;
+            let misplaced = || {
+                format!(
+                    "Misplaced '\\ No newline at end of file' marker in hunk {}",
+                    hunks.len() + 1
+                )
+            };
+            match last.take().ok_or_else(misplaced)? {
+                PatchLineKind::Old => hunk.old_no_eol = true,
+                PatchLineKind::New => hunk.new_no_eol = true,
+                PatchLineKind::Context => {
+                    hunk.old_no_eol = true;
+                    hunk.new_no_eol = true;
+                }
+            }
+            continue;
+        }
+
+        let hunk = match current.as_mut() {
+            Some(hunk) => hunk,
+            None => {
+                if line.starts_with("---") || line.starts_with("+++") {
+                    continue;
+                }
+                current.insert(PatchHunk::default())
+            }
+        };
+        let (kind, text) = if let Some(rest) = line.strip_prefix('-') {
+            (PatchLineKind::Old, rest)
+        } else if let Some(rest) = line.strip_prefix('+') {
+            (PatchLineKind::New, rest)
+        } else {
+            (
+                PatchLineKind::Context,
+                line.strip_prefix(' ').unwrap_or(line),
+            )
+        };
+        let on_old = !matches!(kind, PatchLineKind::New);
+        let on_new = !matches!(kind, PatchLineKind::Old);
+        if (on_old && hunk.old_no_eol) || (on_new && hunk.new_no_eol) {
+            return Err(format!(
+                "Hunk {} has lines after a '\\ No newline at end of file' marker",
+                hunks.len() + 1
+            ));
+        }
+        if on_old {
+            hunk.old_lines.push(text.to_string());
+        }
+        if on_new {
+            hunk.new_lines.push(text.to_string());
+        }
+        hunk.ends_with_blank_context = matches!(kind, PatchLineKind::Context) && text.is_empty();
+        last = Some(kind);
+    }
+    if let Some(done) = current.take() {
+        finish(&mut hunks, done)?;
+    }
+
+    if hunks.is_empty() {
+        return Err("No valid patch hunks found in provided patch".to_string());
+    }
+    Ok(hunks)
+}
+
+/// JSON-escapes a file line for an error message, truncated to 80 characters.
+fn quote_for_error(line: &str) -> String {
+    let mut text: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        text.push_str("...");
+    }
+    serde_json::to_string(&text).unwrap_or_else(|_| "\"?\"".to_string())
+}
+
+/// A hunk resolved to a half-open range of the ORIGINAL lines.
+struct PlacedHunk<'a> {
+    start: usize,
+    end: usize,
+    hunk: &'a PatchHunk,
+}
+
+/// Resolves every hunk against the original lines, validates the whole set, then builds the
+/// new content in one pass. Any failure returns before a single byte is produced, so the
+/// caller can never publish a partially applied patch.
+fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Result<String, String> {
+    let lines: Vec<&str> = original.lines().collect();
+    let n = lines.len();
+    let original_unterminated = !original.is_empty() && !original.ends_with('\n');
+    let mismatch = || format!("Hunk failed to match context in {path}. Target snippet not found.");
+
+    let mut placed: Vec<PlacedHunk> = Vec::with_capacity(hunks.len());
+    for (i, hunk) in hunks.iter().enumerate() {
+        let number = i + 1;
+        let old_len = hunk.old_lines.len();
+        // Overflow-safe: `at` may come straight from a header. `all` stops at the first
+        // differing line, so a candidate start costs O(mismatch position), O(old_len) at worst.
+        let fits = |at: usize| old_len <= n && at <= n - old_len;
+        let matches_at = |at: usize| {
+            fits(at)
+                && lines[at..at + old_len]
+                    .iter()
+                    .zip(&hunk.old_lines)
+                    .all(|(have, want)| have == want)
+                && (!hunk.old_no_eol || (at + old_len == n && original_unterminated))
+        };
+        let start = match hunk.header {
+            Some(header) if header.old_count == 0 => {
+                // `-N,0` inserts after line N; 0 is the start of the file.
+                if header.old_start > n {
+                    return Err(format!(
+                        "Hunk {number} inserts after line {} but {path} has only {n} lines",
+                        header.old_start
+                    ));
+                }
+                header.old_start
+            }
+            Some(header) => {
+                let at = header.old_start.checked_sub(1).filter(|&at| fits(at));
+                let at = at.ok_or_else(|| {
+                    format!(
+                        "Hunk failed to match context in {path}: hunk {number} starts at line {} but the file has only {n} lines.",
+                        header.old_start
+                    )
+                })?;
+                if !matches_at(at) {
+                    let mut message = format!(
+                        "Hunk failed to match context in {path}: hunk {number} does not match at line {}; line {} is {}",
+                        header.old_start,
+                        header.old_start,
+                        quote_for_error(lines[at])
+                    );
+                    let mut elsewhere = (0..n).filter(|&other| matches_at(other)).take(2);
+                    if let (Some(found), None) = (elsewhere.next(), elsewhere.next()) {
+                        message.push_str(&format!(
+                            "; the context matches at line {} (header says {})",
+                            found + 1,
+                            header.old_start
+                        ));
+                    }
+                    message.push('.');
+                    return Err(message);
+                }
+                at
+            }
+            None if old_len == 0 => {
+                if n != 0 {
+                    return Err(format!(
+                        "Hunk {number} only adds lines and has no @@ header, so its position in {path} is ambiguous. Add context lines or an @@ -start,count +start,count @@ header."
+                    ));
+                }
+                0
+            }
+            None => {
+                let found: Vec<usize> = (0..n).filter(|&at| matches_at(at)).take(4).collect();
+                match found.as_slice() {
+                    [] => return Err(mismatch()),
+                    [only] => *only,
+                    many => {
+                        let shown: Vec<String> =
+                            many.iter().take(3).map(|at| (at + 1).to_string()).collect();
+                        return Err(format!(
+                            "Hunk {number} matches more than one place in {path} (first matches at lines {}). Add context lines or an @@ -start,count +start,count @@ header.",
+                            shown.join(", ")
+                        ));
+                    }
+                }
+            }
+        };
+        placed.push(PlacedHunk {
+            start,
+            end: start + old_len,
+            hunk,
+        });
+    }
+
+    placed.sort_by_key(|p| (p.start, p.end));
+    for pair in placed.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if b.start < a.end || (a.start == b.start && a.end == b.end) {
+            return Err(format!(
+                "Patch hunks overlap or target the same position in {path}; hunks are matched against the original file."
+            ));
+        }
+    }
+
+    // A new-side marker says the result ends there, so it must be the last change at EOF.
+    let last_index = placed.len() - 1;
+    for (i, p) in placed.iter().enumerate() {
+        if p.hunk.new_no_eol && !(i == last_index && p.end == n) {
+            return Err(format!(
+                "Misplaced '\\ No newline at end of file' marker: a hunk that ends before the end of {path} cannot drop the final newline."
+            ));
+        }
+    }
+    let mut terminated = original.is_empty() || original.ends_with('\n');
+    if let Some(tail) = placed.last().filter(|p| p.end == n) {
+        if tail.hunk.new_no_eol {
+            terminated = false;
+        } else if tail.hunk.old_no_eol {
+            terminated = true;
+        }
+    }
+
+    let mut out: Vec<&str> = Vec::with_capacity(n);
+    let mut cursor = 0;
+    for p in &placed {
+        out.extend_from_slice(&lines[cursor..p.start]);
+        out.extend(p.hunk.new_lines.iter().map(String::as_str));
+        cursor = p.end;
+    }
+    out.extend_from_slice(&lines[cursor..]);
+
+    let mut content = out.join("\n");
+    if terminated && !out.is_empty() {
+        content.push('\n');
+    }
+    if original.contains("\r\n") {
+        content = content.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    Ok(content)
+}
+
 pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResult, String> {
     let base_canon = base_dir
         .canonicalize()
@@ -1956,106 +2308,10 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
     }
 
-    struct Hunk {
-        old_lines: Vec<String>,
-        new_lines: Vec<String>,
-    }
-
-    let mut hunks: Vec<Hunk> = Vec::new();
-    let mut current_old = Vec::new();
-    let mut current_new = Vec::new();
-    let mut in_hunk = false;
-
-    for line in args.patch.lines() {
-        if line.starts_with("@@") {
-            if in_hunk && (!current_old.is_empty() || !current_new.is_empty()) {
-                hunks.push(Hunk {
-                    old_lines: current_old,
-                    new_lines: current_new,
-                });
-                current_old = Vec::new();
-                current_new = Vec::new();
-            }
-            in_hunk = true;
-            continue;
-        }
-
-        if !in_hunk {
-            if line.starts_with("---") || line.starts_with("+++") {
-                continue;
-            }
-            in_hunk = true;
-        }
-
-        if let Some(rest) = line.strip_prefix('-') {
-            current_old.push(rest.to_string());
-        } else if let Some(rest) = line.strip_prefix('+') {
-            current_new.push(rest.to_string());
-        } else if let Some(rest) = line.strip_prefix(' ') {
-            current_old.push(rest.to_string());
-            current_new.push(rest.to_string());
-        } else {
-            current_old.push(line.to_string());
-            current_new.push(line.to_string());
-        }
-    }
-
-    if in_hunk && (!current_old.is_empty() || !current_new.is_empty()) {
-        hunks.push(Hunk {
-            old_lines: current_old,
-            new_lines: current_new,
-        });
-    }
-
-    if hunks.is_empty() {
-        return Err("No valid patch hunks found in provided patch".to_string());
-    }
-
-    let mut file_lines: Vec<String> = original_content.lines().map(|s| s.to_string()).collect();
+    let hunks = parse_unified_patch(&args.patch)?;
     let total_hunks = hunks.len();
-    let mut applied_hunks = 0;
-
-    for hunk in hunks {
-        let old_block = hunk.old_lines;
-        let new_block = hunk.new_lines;
-
-        if old_block.is_empty() {
-            continue;
-        }
-
-        let mut match_idx = None;
-        // A hunk longer than the file can never match; guard the slice so the
-        // `i..i + old_block.len()` range below cannot run past the end and panic.
-        if old_block.len() <= file_lines.len() {
-            for i in 0..=file_lines.len() - old_block.len() {
-                let slice = &file_lines[i..i + old_block.len()];
-                if slice == old_block.as_slice() {
-                    match_idx = Some(i);
-                    break;
-                }
-            }
-        }
-
-        if let Some(idx) = match_idx {
-            file_lines.splice(idx..idx + old_block.len(), new_block);
-            applied_hunks += 1;
-        } else {
-            return Err(format!(
-                "Hunk failed to match context in {}. Target snippet not found.",
-                args.path
-            ));
-        }
-    }
-
-    let mut new_content = file_lines.join("\n");
-    if original_content.ends_with('\n') {
-        new_content.push('\n');
-    }
-
-    let has_crlf = original_content.contains("\r\n");
-    if has_crlf {
-        new_content = new_content.replace("\r\n", "\n").replace('\n', "\r\n");
-    }
+    let new_content = apply_unified_hunks(&original_content, &hunks, &args.path)?;
+    let applied_hunks = total_hunks;
 
     let content_sha256 = sha256_hex(new_content.as_bytes());
     write_file_atomically_checked(
@@ -3581,5 +3837,492 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    // ---- DR04: one atomic unified-diff contract (D04, D05, D07, D08) ----
+
+    const NO_EOL: &str = "\\ No newline at end of file\n";
+
+    /// Applies `patch` to a file holding exactly `initial` and returns the result together
+    /// with the bytes left on disk, so a test can assert both the response and the file.
+    fn run_patch(initial: &[u8], patch: &str) -> (Result<PatchFileResult, String>, Vec<u8>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "test_dr04_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), initial).unwrap();
+        let result = patch_file(
+            PatchFileArgs {
+                path: "f.txt".into(),
+                patch: patch.into(),
+                ..Default::default()
+            },
+            &dir,
+        );
+        let after = fs::read(dir.join("f.txt")).unwrap();
+        fs::remove_dir_all(&dir).ok();
+        (result, after)
+    }
+
+    #[track_caller]
+    fn assert_patch(initial: &[u8], patch: &str, expected: &[u8]) {
+        let (result, after) = run_patch(initial, patch);
+        let result = result.unwrap_or_else(|e| panic!("patch should apply, got error: {e}"));
+        assert_eq!(
+            String::from_utf8_lossy(&after),
+            String::from_utf8_lossy(expected),
+            "wrong bytes for patch {patch:?} on {initial:?}"
+        );
+        assert_eq!(after, expected);
+        assert!(result.total_hunks > 0);
+        assert_eq!(result.applied_hunks, result.total_hunks);
+    }
+
+    #[track_caller]
+    fn assert_patch_rejected(initial: &[u8], patch: &str) {
+        let (result, after) = run_patch(initial, patch);
+        assert!(
+            result.is_err(),
+            "patch {patch:?} on {initial:?} must be rejected, got {result:?}"
+        );
+        assert_eq!(after, initial, "a rejected patch must not change any byte");
+    }
+
+    #[test]
+    fn dr04_d04_header_selects_the_repeated_line() {
+        assert_patch(b"a\nb\na\n", "@@ -3 +3 @@\n-a\n+c\n", b"a\nb\nc\n");
+        assert_patch(b"a\nb\na\n", "@@ -3,1 +3,1 @@\n-a\n+c\n", b"a\nb\nc\n");
+        assert_patch(b"a\nb\na\n", "@@ -1 +1 @@\n-a\n+c\n", b"c\nb\na\n");
+    }
+
+    #[test]
+    fn dr04_d04_hunks_resolve_against_original_lines() {
+        assert_patch(
+            b"a\nb\n",
+            "@@ -1 +1 @@\n-a\n+b\n@@ -2 +2 @@\n-b\n+c\n",
+            b"b\nc\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d04_failed_second_hunk_leaves_original_unchanged() {
+        // Hunk 2's header names line 2 ("b") but its context says "a": reject, never
+        // rematch the "a" that line 3 still holds.
+        assert_patch_rejected(b"a\nb\na\n", "@@ -1 +1 @@\n-a\n+x\n@@ -2 +2 @@\n-a\n+y\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1 @@\n-a\n+x\n@@ -2 +2 @@\n-zzz\n+y\n");
+    }
+
+    #[test]
+    fn dr04_d04_header_coordinates_are_validated() {
+        // Header names a line whose content differs although the snippet exists elsewhere.
+        assert_patch_rejected(b"a\nb\na\n", "@@ -2 +2 @@\n-a\n+c\n");
+        // Out of range, and line zero for a non-empty old range.
+        assert_patch_rejected(b"a\nb\na\n", "@@ -5 +5 @@\n-a\n+c\n");
+        assert_patch_rejected(b"a\nb\na\n", "@@ -0 +0 @@\n-a\n+c\n");
+        assert_patch_rejected(b"a\nb\na\n", "@@ -3,2 +3,2 @@\n-a\n+c\n b\n");
+    }
+
+    #[test]
+    fn dr04_d04_invalid_counts_are_rejected() {
+        assert_patch_rejected(b"a\nb\n", "@@ -1,2 +1,2 @@\n-a\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1,2 @@\n-a\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1 @@\n-a\n-b\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -x +1 @@\n-a\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1,2 @@\n-a\n+x\n");
+    }
+
+    #[test]
+    fn dr04_d04_overlapping_hunks_are_rejected() {
+        assert_patch_rejected(
+            b"a\nb\nc\n",
+            "@@ -1,2 +1,2 @@\n-a\n-b\n+x\n+y\n@@ -2,2 +2,2 @@\n-b\n-c\n+p\n+q\n",
+        );
+        assert_patch_rejected(b"a\nb\n", "@@ -1,0 +2 @@\n+x\n@@ -1,0 +2 @@\n+y\n");
+    }
+
+    #[test]
+    fn dr04_d04_ambiguous_headerless_match_is_rejected_unique_one_applies() {
+        assert_patch_rejected(b"a\nb\na\n", "@@\n-a\n+c\n");
+        assert_patch(b"a\nb\na\n", "@@\n-b\n+c\n", b"a\nc\na\n");
+        // Context makes a repeated line unique.
+        assert_patch(
+            b"a\nb\na\nz\n",
+            "@@\n-a\n+c\n z\n",
+            b"a\nb\nc\nz\n".as_ref(),
+        );
+        // Two headerless hunks with the same snippet must not rematch each other.
+        assert_patch_rejected(b"a\nb\n", "@@\n-a\n+b\n@@\n-a\n+c\n");
+    }
+
+    #[test]
+    fn dr04_d04_standard_patches_keep_working() {
+        assert_patch(
+            b"l1\nl2\nl3\nl4\nl5\n",
+            "--- a/f.txt\n+++ b/f.txt\n@@ -2,3 +2,3 @@\n l2\n-l3\n+L3\n l4\n",
+            b"l1\nl2\nL3\nl4\nl5\n",
+        );
+        // Without any @@ line the whole body is one headerless hunk.
+        assert_patch(b"x\ny\nz\n", "-y\n+Y\n", b"x\nY\nz\n");
+        // Section text after the closing @@ is ignored.
+        assert_patch(b"x\ny\n", "@@ -2 +2 @@ fn foo()\n-y\n+Y\n", b"x\nY\n");
+        assert_patch(
+            b"a\nb\nc\nd\n",
+            "@@ -1 +1 @@\n-a\n+A\n@@ -4 +4 @@\n-d\n+D\n",
+            b"A\nb\nc\nD\n",
+        );
+        // Hunks are located by coordinates, not by their order in the patch text.
+        assert_patch(
+            b"a\nb\nc\nd\n",
+            "@@ -4 +4 @@\n-d\n+D\n@@ -1 +1 @@\n-a\n+A\n",
+            b"A\nb\nc\nD\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d04_crlf_is_preserved_by_header_patches() {
+        assert_patch(
+            b"a\r\nb\r\na\r\n",
+            "@@ -3 +3 @@\n-a\n+c\n",
+            b"a\r\nb\r\nc\r\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d04_expected_hash_mismatch_is_still_refused() {
+        let dir = std::env::temp_dir().join(format!("test_dr04_hash_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "a\n").unwrap();
+        let err = patch_file(
+            PatchFileArgs {
+                path: "f.txt".into(),
+                patch: "@@ -1 +1 @@\n-a\n+b\n".into(),
+                expected_sha256: Some("0".repeat(64)),
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("CONFLICT_TOCTOU"), "{err}");
+        assert_eq!(fs::read(dir.join("f.txt")).unwrap(), b"a\n");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dr04_d05_insertions_apply_at_every_position() {
+        // Into an empty file.
+        assert_patch(b"", "@@ -0,0 +1,2 @@\n+x\n+y\n", b"x\ny\n");
+        assert_patch(b"", "@@\n+x\n", b"x\n");
+        // Before the first line, between lines, at EOF.
+        assert_patch(b"a\nb\n", "@@ -0,0 +1 @@\n+z\n", b"z\na\nb\n");
+        assert_patch(b"a\nb\n", "@@ -1,0 +2 @@\n+m\n", b"a\nm\nb\n");
+        assert_patch(b"a\nb\n", "@@ -2,0 +3 @@\n+e\n", b"a\nb\ne\n");
+        // CRLF files keep their endings.
+        assert_patch(b"a\r\nb\r\n", "@@ -1,0 +2 @@\n+m\n", b"a\r\nm\r\nb\r\n");
+    }
+
+    #[test]
+    fn dr04_d05_replacement_and_insertion_mix() {
+        let (result, after) = run_patch(
+            b"a\nb\nc\n",
+            "@@ -1 +1 @@\n-a\n+A\n@@ -2,0 +3 @@\n+m\n@@ -3 +4 @@\n-c\n+C\n",
+        );
+        let result = result.unwrap();
+        assert_eq!(after, b"A\nb\nm\nC\n");
+        assert_eq!((result.applied_hunks, result.total_hunks), (3, 3));
+        // The same patch with the hunks in another order gives the same bytes.
+        assert_patch(
+            b"a\nb\nc\n",
+            "@@ -2,0 +3 @@\n+m\n@@ -3 +4 @@\n-c\n+C\n@@ -1 +1 @@\n-a\n+A\n",
+            b"A\nb\nm\nC\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d05_invalid_insertion_aborts_every_change() {
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1 @@\n-a\n+A\n@@ -9,0 +10 @@\n+x\n");
+        // Headerless pure insertion has no anchor in a non-empty file.
+        assert_patch_rejected(b"a\nb\n", "@@\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1 @@\n-a\n+A\n@@\n+x\n");
+        // An insertion whose counts disagree with its body.
+        assert_patch_rejected(b"a\nb\n", "@@ -1,0 +2,2 @@\n+x\n");
+        // An insertion into an empty file cannot name a later line.
+        assert_patch_rejected(b"", "@@ -3,0 +4 @@\n+x\n");
+    }
+
+    #[test]
+    fn dr04_d07_deleting_every_line_leaves_an_empty_file() {
+        assert_patch(b"a\n", "@@ -1 +0,0 @@\n-a\n", b"");
+        assert_patch(b"a\nb\n", "@@ -1,2 +0,0 @@\n-a\n-b\n", b"");
+        assert_patch(b"a\r\n", "@@ -1 +0,0 @@\n-a\n", b"");
+        assert_patch(b"a\r\nb\r\n", "@@ -1,2 +0,0 @@\n-a\n-b\n", b"");
+        assert_patch(b"a\n", "@@\n-a\n", b"");
+        assert_patch(b"a", &format!("@@ -1 +0,0 @@\n-a\n{NO_EOL}"), b"");
+    }
+
+    #[test]
+    fn dr04_d07_deleting_one_of_two_blank_lines_keeps_one() {
+        assert_patch(b"\n\n", "@@ -1,2 +1 @@\n-\n \n", b"\n");
+        assert_patch(b"\n\n", "@@ -1 +0,0 @@\n-\n", b"\n");
+        assert_patch(b"\r\n\r\n", "@@ -2 +0,0 @@\n-\n", b"\r\n");
+        assert_patch(b"\n", "@@ -1 +0,0 @@\n-\n", b"");
+        assert_patch(b"\r\n", "@@ -1 +0,0 @@\n-\n", b"");
+    }
+
+    #[test]
+    fn dr04_d08_old_marker_constrains_and_new_terminator_is_written() {
+        // Old side lacked a newline, new side has one.
+        assert_patch(
+            b"a\nb",
+            &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n"),
+            b"a\nc\n",
+        );
+        // CRLF file.
+        assert_patch(
+            b"a\r\nb",
+            &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n"),
+            b"a\r\nc\r\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d08_new_marker_removes_the_terminator() {
+        assert_patch(
+            b"a\nb\n",
+            &format!("@@ -2 +2 @@\n-b\n+c\n{NO_EOL}"),
+            b"a\nc",
+        );
+        assert_patch(
+            b"a\r\nb\r\n",
+            &format!("@@ -2 +2 @@\n-b\n+c\n{NO_EOL}"),
+            b"a\r\nc",
+        );
+    }
+
+    #[test]
+    fn dr04_d08_markers_on_both_sides_and_on_context() {
+        assert_patch(
+            b"a\nb",
+            &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n{NO_EOL}"),
+            b"a\nc",
+        );
+        assert_patch(
+            b"a\r\nb",
+            &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n{NO_EOL}"),
+            b"a\r\nc",
+        );
+        // A context marker belongs to both sides.
+        assert_patch(
+            b"a\nb",
+            &format!("@@ -1,2 +1,2 @@\n-a\n+A\n b\n{NO_EOL}"),
+            b"A\nb",
+        );
+        // Appending to a file without a final newline.
+        assert_patch(
+            b"a\nb",
+            &format!("@@ -1,2 +1,3 @@\n a\n-b\n{NO_EOL}+b\n+c\n{NO_EOL}"),
+            b"a\nb\nc",
+        );
+    }
+
+    #[test]
+    fn dr04_d08_old_marker_must_match_the_end_of_the_file() {
+        // The file ends with a newline, so a patch claiming it does not is rejected.
+        assert_patch_rejected(b"a\nb\n", &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n"));
+        // The marked line is not the last one.
+        assert_patch_rejected(b"a\nb", &format!("@@ -1 +1 @@\n-a\n{NO_EOL}+c\n"));
+        // Headerless: the marker picks the unterminated final "b" over the earlier one.
+        assert_patch(b"x\nb\nb", &format!("@@\n-b\n{NO_EOL}+c\n"), b"x\nb\nc\n");
+    }
+
+    #[test]
+    fn dr04_d08_misplaced_markers_are_rejected_before_mutation() {
+        // Marker before any line.
+        assert_patch_rejected(b"a\nb\n", &format!("@@ -1 +1 @@\n{NO_EOL}-a\n+c\n"));
+        // Marker before the first hunk header.
+        assert_patch_rejected(b"a\nb\n", &format!("{NO_EOL}@@ -1 +1 @@\n-a\n+c\n"));
+        // More old-side lines after an old-side marker.
+        assert_patch_rejected(b"a\nb", &format!("@@ -1,2 +1 @@\n-a\n{NO_EOL}-b\n+c\n"));
+        // New marker where more of the file follows the hunk.
+        assert_patch_rejected(b"a\nb\nc\n", &format!("@@ -1 +1 @@\n-a\n+x\n{NO_EOL}"));
+        // Two markers on one line.
+        assert_patch_rejected(b"a\nb", &format!("@@ -2 +2 @@\n-b\n{NO_EOL}{NO_EOL}+c\n"));
+    }
+
+    #[test]
+    fn dr04_d08_marker_text_is_never_written_as_content() {
+        for (initial, patch) in [
+            (&b"a\nb"[..], format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n")),
+            (&b"a\nb\n"[..], format!("@@ -2 +2 @@\n-b\n+c\n{NO_EOL}")),
+            (
+                &b"a\nb"[..],
+                format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n{NO_EOL}"),
+            ),
+        ] {
+            let (result, after) = run_patch(initial, &patch);
+            result.unwrap();
+            assert!(
+                !String::from_utf8_lossy(&after).contains("No newline"),
+                "marker leaked into {after:?}"
+            );
+        }
+    }
+
+    // ---- DR04 review follow-ups: hostile numbers, retryable errors, caps ----
+
+    #[track_caller]
+    fn assert_patch_error_contains(initial: &[u8], patch: &str, fragments: &[&str]) {
+        let (result, after) = run_patch(initial, patch);
+        let err = result.expect_err("patch must be rejected");
+        for fragment in fragments {
+            assert!(err.contains(fragment), "error {err:?} lacks {fragment:?}");
+        }
+        assert_eq!(after, initial, "a rejected patch must not change any byte");
+    }
+
+    #[test]
+    fn dr04_hostile_header_numbers_are_errors_not_panics() {
+        let max = usize::MAX;
+        let huge_digits = "9".repeat(5000);
+        let patches = [
+            format!("@@ -{max},2 +1,2 @@\n-a\n-b\n+x\n+y\n"),
+            format!("@@ -{max} +1 @@\n-a\n+x\n"),
+            format!("@@ -{},2 +1,2 @@\n-a\n-b\n+x\n+y\n", u64::MAX),
+            format!("@@ -{},0 +1 @@\n+x\n", max),
+            format!("@@ -1,{max} +1,{max} @@\n-a\n+x\n"),
+            "@@ -1,99 +1,99 @@\n-a\n-b\n+x\n+y\n".to_string(),
+            "@@ -0,0 +1,18446744073709551615 @@\n+x\n".to_string(),
+            "@@ -1 +1,99999999 @@\n-a\n+x\n".to_string(),
+            "@@ --1 +1 @@\n-a\n+x\n".to_string(),
+            "@@ -1,-1 +1 @@\n-a\n+x\n".to_string(),
+            "@@ -1 +-1 @@\n-a\n+x\n".to_string(),
+            format!("@@ -{huge_digits} +1 @@\n-a\n+x\n"),
+            format!("@@ -1,{huge_digits} +1 @@\n-a\n+x\n"),
+            format!("@@ -1 +{huge_digits} @@\n-a\n+x\n"),
+            format!("@@ -{},1 +1 @@\n-a\n+x\n", max - 1),
+        ];
+        for patch in &patches {
+            assert_patch_rejected(b"a\nb\n", patch);
+            assert_patch_rejected(b"", patch);
+        }
+    }
+
+    #[test]
+    fn dr04_header_mismatch_names_the_real_line_and_the_unique_match() {
+        assert_patch_error_contains(
+            b"alpha\nbeta\ngamma\n",
+            "@@ -1 +1 @@\n-gamma\n+x\n",
+            &[
+                "Hunk failed to match context",
+                "line 1 is \"alpha\"",
+                "the context matches at line 3 (header says 1)",
+            ],
+        );
+        // Not unique elsewhere: no relocation hint.
+        let (result, _) = run_patch(b"a\nb\na\na\n", "@@ -2 +2 @@\n-a\n+x\n");
+        let err = result.unwrap_err();
+        assert!(err.contains("line 2 is \"b\""), "{err}");
+        assert!(!err.contains("the context matches at line"), "{err}");
+        // Quoted line is JSON-escaped and truncated to 80 characters.
+        let long = format!("q\"{}", "z".repeat(200));
+        let initial = format!("{long}\nb\n");
+        let (result, _) = run_patch(initial.as_bytes(), "@@ -1 +1 @@\n-b\n+x\n");
+        let err = result.unwrap_err();
+        assert!(err.contains("\\\"zzz"), "{err}");
+        assert!(!err.contains(&"z".repeat(81)), "{err}");
+    }
+
+    #[test]
+    fn dr04_count_mismatch_reports_header_and_body_counts() {
+        assert_patch_error_contains(
+            b"a\nb\nc\n",
+            "@@ -1,3 +1,3 @@\n-a\n+x\n",
+            &["header says -3 +3, body has 1 old and 1 new lines"],
+        );
+        assert_patch_error_contains(
+            b"a\nb\nc\n",
+            "@@ -1 +1 @@\n-a\n+x\n\n",
+            &[
+                "header says -1 +1, body has 2 old and 2 new lines",
+                "a trailing empty line counts as a context line",
+            ],
+        );
+    }
+
+    #[test]
+    fn dr04_ambiguous_headerless_lists_the_first_three_matches() {
+        assert_patch_error_contains(
+            b"a\nb\na\nc\na\nd\na\n",
+            "@@\n-a\n+x\n",
+            &["first matches at lines 1, 3, 5"],
+        );
+        assert_patch_error_contains(
+            b"a\nb\na\n",
+            "@@\n-a\n+x\n",
+            &["first matches at lines 1, 3"],
+        );
+    }
+
+    #[test]
+    fn dr04_headed_hunk_with_an_empty_body_is_rejected() {
+        assert_patch_rejected(b"a\n", "@@ -1,0 +1,0 @@\n");
+        assert_patch_rejected(b"a\n", "@@ -1 +1 @@\n-a\n+b\n@@ -1,0 +1,0 @@\n");
+        assert_patch_error_contains(b"a\n", "@@ -0,0 +0,0 @@\n", &["empty"]);
+    }
+
+    #[test]
+    fn dr04_patch_size_is_capped_before_matching() {
+        let hunks = "@@\n-a\n+b\n".repeat(10_001);
+        assert_patch_error_contains(b"a\n", &hunks, &["more than 10000 hunks"]);
+        let big = format!("@@ -1 +1 @@\n-a\n+{}\n", "x".repeat(8 * 1024 * 1024));
+        assert_patch_error_contains(b"a\n", &big, &["8 MiB"]);
+        // At the cap many hunks still resolve (each header names its own line).
+        let n = 10_000;
+        let initial = "a\n".repeat(n);
+        let mut patch = String::new();
+        for i in 1..=n {
+            patch.push_str(&format!("@@ -{i} +{i} @@\n-a\n+b\n"));
+        }
+        assert_patch(initial.as_bytes(), &patch, "b\n".repeat(n).as_bytes());
+    }
+
+    #[test]
+    fn dr04_residual_mixed_endings_are_normalised_to_crlf() {
+        // KNOWN RESIDUAL RISK (pre-existing, outside the DR04 contract): when a file holds
+        // any CRLF, every line ending is rewritten as CRLF, including untouched LF lines.
+        // This test documents the current behaviour; fixing it needs its own defect row.
+        assert_patch(b"a\nb\r\nc\n", "@@ -1 +1 @@\n-a\n+A\n", b"A\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn dr04_crlf_patch_text_markers_and_multi_hunk_crlf_file() {
+        // The patch itself uses CRLF line endings, including the marker line.
+        assert_patch(
+            b"a\nb",
+            "@@ -2 +2 @@\r\n-b\r\n\\ No newline at end of file\r\n+c\r\n",
+            b"a\nc\n",
+        );
+        // A CRLF file patched by several hunks written with LF.
+        assert_patch(
+            b"a\r\nb\r\nc\r\nd\r\n",
+            "@@ -1 +1 @@\n-a\n+A\n@@ -3,2 +3,2 @@\n-c\n-d\n+C\n+D\n",
+            b"A\r\nb\r\nC\r\nD\r\n",
+        );
+    }
+
+    #[test]
+    fn dr04_replacement_followed_by_an_insertion_at_its_end() {
+        assert_patch(
+            b"a\nb\nc\n",
+            "@@ -1,2 +1 @@\n-a\n-b\n+X\n@@ -2,0 +2 @@\n+m\n",
+            b"X\nm\nc\n",
+        );
+        assert_patch(
+            b"a\nb\nc\n",
+            "@@ -2,0 +2 @@\n+m\n@@ -1,2 +1 @@\n-a\n-b\n+X\n",
+            b"X\nm\nc\n",
+        );
     }
 }
