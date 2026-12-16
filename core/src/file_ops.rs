@@ -3163,6 +3163,81 @@ mod tests {
     }
 
     #[test]
+    fn unique_edit_counts_overlaps_and_never_splits_crlf() {
+        for (i, (original, old)) in [
+            ("ababa", "aba"),
+            ("雪雪雪", "雪雪"),
+            ("abc", ""),
+            ("", ""),
+            ("a\r\nb", "\r"),
+            ("a\r\nb\nc", "\nb"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (result, after) = edit_in(&format!("unique_{i}"), "text", original, old, "x");
+            assert!(result.is_err(), "{original:?} {old:?}");
+            assert_eq!(after, original);
+        }
+        for (i, (old, new)) in [
+            ("\nb", "\nc"),
+            ("\r\nb", "\r\nc"),
+            ("b\n", "c\n"),
+            ("\nb\n", "\nc\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (result, after) = edit_in(&format!("crlf_{i}"), "text", "a\r\nb\r\n", old, new);
+            let result = result.unwrap();
+            assert_eq!(after, "a\r\nc\r\n");
+            assert_eq!(result.replacements, 1);
+            assert_eq!(result.content_sha256.unwrap(), sha256_hex(after.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn explicit_replace_all_uses_disjoint_matches_and_refuses_empty_targets() {
+        let dir = std::env::temp_dir().join(format!("edit-all-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("data");
+        for (before, old, new, expected, count) in [
+            ("ababa", "aba", "z", "zba", 1),
+            ("aaaa", "aa", "x", "xx", 2),
+            ("雪雪雪", "雪雪", "z", "z雪", 1),
+            ("a\r\nb\r\nb\r\n", "\nb", "\nc", "a\r\nc\r\nc\r\n", 2),
+            ("aba", "b", "", "aa", 1),
+            ("abc", "", "x", "abc", 0),
+            ("雪", "", "x", "雪", 0),
+            ("", "", "x", "", 0),
+        ] {
+            fs::write(&path, before).unwrap();
+            let result = edit_file(
+                EditFileArgs {
+                    path: "data".into(),
+                    old_content: old.into(),
+                    new_content: new.into(),
+                    replace_all: Some(true),
+                    ..Default::default()
+                },
+                &dir,
+            );
+            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+            if count == 0 {
+                assert!(result.is_err());
+            } else {
+                let edit = result.unwrap();
+                assert_eq!(edit.replacements, count);
+                assert_eq!(
+                    edit.content_sha256.unwrap(),
+                    sha256_hex(expected.as_bytes())
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_trimmed_snippet_matches_whole_lines_only() {
         // Blank lines and surrounding whitespace around the snippet are tolerated...
         let (res, after) = edit_in(
