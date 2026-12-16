@@ -13,7 +13,19 @@ import {
 } from "./core/persistence_protection.js";
 import { ensurePrivateDir, writePrivateFile } from "./core/durable_file.js";
 
+interface SnapshotEntry {
+  kind: "file" | "symlink";
+  sha256: string;
+}
+
+interface SnapshotManifest {
+  entries: Record<string, SnapshotEntry>;
+  git?: { source: "head" | "stash"; worktree: string; index: string };
+}
+
 export interface CheckpointInfo {
+  schemaVersion?: 1;
+  snapshotManifest?: SnapshotManifest;
   id: string;
   name: string;
   timestamp: string;
@@ -221,6 +233,17 @@ export class CheckpointManager {
       }
       if (ignored) throw new Error("Checkpoint restore refuses to remove a staged addition ignored by current Git rules (untracked collision); workspace was not changed");
     }
+  }
+
+  private snapshotTrees(ref: string, source: "head" | "stash"): NonNullable<SnapshotManifest["git"]> {
+    // A clean HEAD can itself be a merge. Only stash create assigns index
+    // semantics to the second parent.
+    const specs = [`${ref}^{tree}`];
+    if (source === "stash") specs.push(`${ref}^2^{tree}`);
+    const [worktree, index = worktree] = execFileSync("git", ["rev-parse", ...specs], {
+      cwd: this.workspace, encoding: "utf8",
+    }).trim().split(/\r?\n/);
+    return { source, worktree, index };
   }
 
   private restoreGitIndex(gitRef: string, hookGuardEnv: NodeJS.ProcessEnv): void {
@@ -651,13 +674,34 @@ export class CheckpointManager {
     }
   }
 
-  private assertUntrackedSnapshotSafe(relativePaths: string[], snapshotDir: string, allowSensitive: boolean): void {
+  private snapshotEntries(paths: string[], root: string): SnapshotManifest["entries"] {
+    const entries: SnapshotManifest["entries"] = Object.create(null);
+    for (const name of paths) {
+      const file = path.join(root, name);
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() && !stat.isSymbolicLink()) throw new Error("Unexpected checkpoint snapshot type");
+      const kind = stat.isFile() ? "file" : "symlink";
+      const bytes = kind === "file" ? fs.readFileSync(file) : fs.readlinkSync(file, { encoding: "buffer" });
+      entries[name] = { kind, sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
+    }
+    return entries;
+  }
+
+  private assertUntrackedSnapshotSafe(relativePaths: string[], snapshotDir: string, allowSensitive: boolean, manifest?: SnapshotManifest): void {
     const root = fs.realpathSync(snapshotDir);
     for (const relativePath of relativePaths) {
       const parent = fs.realpathSync(path.dirname(path.join(root, relativePath)));
       if (parent !== root && !parent.startsWith(root + path.sep)) throw new Error("Checkpoint snapshot path escapes its root");
     }
     this.assertUntrackedEntriesSafe(relativePaths, root, allowSensitive);
+    if (manifest) {
+      const actual = this.snapshotEntries(relativePaths, root);
+      for (const name of relativePaths) {
+        const saved = manifest.entries[name];
+        if (saved.kind !== actual[name].kind || saved.sha256 !== actual[name].sha256)
+          throw new Error("Checkpoint snapshot integrity mismatch");
+      }
+    }
   }
 
   private assertLegacyUntrackedRestoreSafe(gitRef: string): void {
@@ -990,6 +1034,7 @@ export class CheckpointManager {
     const desc = redactForPersistence(name || `Checkpoint at ${new Date().toLocaleTimeString()}`);
     const timestamp = new Date().toISOString();
 
+    const snapshotManifest: SnapshotManifest = { entries: Object.create(null) };
     let gitRef: string | undefined;
     let snapshotDir: string | undefined;
     let untrackedPaths: string[] = [];
@@ -1011,28 +1056,18 @@ export class CheckpointManager {
         // commands can raise while keeping traditional hooks off with the argv override.
         const hookGuardEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
         const stashCommit = execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "stash", "create"], { cwd: this.workspace, encoding: "utf-8", env: hookGuardEnv }).trim();
-        if (stashCommit) {
-          // Catch a Git operation that began during validation or stash creation.
-          // This is a point-in-time guard; Git exposes no atomic lock spanning
-          // stash creation and publication of this separate checkpoint ref.
-          this.assertGitIndexUnlocked();
-          execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", `refs/nexus/checkpoints/${id}`, stashCommit], {
-            cwd: this.workspace,
-            stdio: "ignore",
-            env: hookGuardEnv,
-          });
-          gitRef = stashCommit;
-        } else {
-          // Working tree was clean; record HEAD
-          const headCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: this.workspace, encoding: "utf-8" }).trim();
-          this.assertGitIndexUnlocked();
-          execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", `refs/nexus/checkpoints/${id}`, headCommit], {
-            cwd: this.workspace,
-            stdio: "ignore",
-            env: hookGuardEnv,
-          });
-          gitRef = headCommit;
-        }
+        const captured = stashCommit || execFileSync("git", ["rev-parse", "HEAD"], { cwd: this.workspace, encoding: "utf-8" }).trim();
+        snapshotManifest.git = this.snapshotTrees(captured, stashCommit ? "stash" : "head");
+        // Catch a Git operation that began during validation or stash creation.
+        // This is a point-in-time guard; Git exposes no atomic lock spanning
+        // stash creation and publication of this separate checkpoint ref.
+        this.assertGitIndexUnlocked();
+        execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", `refs/nexus/checkpoints/${id}`, captured], {
+          cwd: this.workspace,
+          stdio: "ignore",
+          env: hookGuardEnv,
+        });
+        gitRef = captured;
       } catch (error) {
         if (
           error instanceof SensitivePersistenceError ||
@@ -1056,6 +1091,7 @@ export class CheckpointManager {
           untrackedFileModes = this.captureUntrackedFileModes(untrackedPaths, this.workspace);
           this.copyUntrackedEntries(untrackedPaths, this.workspace, snapTarget, allowSensitive);
         }
+        snapshotManifest.entries = this.snapshotEntries(untrackedPaths, snapTarget);
         snapshotDir = snapTarget;
       } catch (error) {
         try {
@@ -1067,6 +1103,8 @@ export class CheckpointManager {
     }
 
     const checkpoint: CheckpointInfo = {
+      schemaVersion: 1,
+      snapshotManifest,
       id,
       name: desc,
       timestamp,
@@ -1143,6 +1181,25 @@ export class CheckpointManager {
         modes[filePath] = mode as number;
       }
       checkpoint.untrackedFileModes = modes;
+    }
+    if (raw.schemaVersion !== undefined || raw.snapshotManifest !== undefined) {
+      const manifest = raw.snapshotManifest;
+      if (raw.schemaVersion !== 1 || !checkpoint.untrackedFiles || !manifest ||
+          !manifest.entries || typeof manifest.entries !== "object" || Array.isArray(manifest.entries) ||
+          Object.keys(manifest.entries).length !== checkpoint.untrackedFiles.length) return null;
+      for (const name of checkpoint.untrackedFiles) {
+        if (!Object.hasOwn(manifest.entries, name)) return null;
+        const entry = manifest.entries[name];
+        if (!entry || !["file", "symlink"].includes(entry.kind) ||
+            typeof entry.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(entry.sha256)) return null;
+      }
+      const trees = manifest.git;
+      if (checkpoint.gitRef) {
+        if (!trees || !["head", "stash"].includes(trees.source) ||
+            ![trees.worktree, trees.index].every(id => typeof id === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) return null;
+      } else if (trees !== undefined) return null;
+      checkpoint.schemaVersion = 1;
+      checkpoint.snapshotManifest = manifest;
     }
     if (Array.isArray(raw.files)) checkpoint.files = raw.files;
     return checkpoint;
@@ -1319,8 +1376,15 @@ export class CheckpointManager {
       return { success: false, message: `Rollback failed: checkpoint '${cp.id}' requires its Git repository metadata; workspace was not changed` };
     }
 
+    const warning = cp.snapshotManifest ? "" : " (legacy checkpoint, integrity unverified)";
     try {
       if (this.isGit && cp.gitRef) {
+        const trees = cp.snapshotManifest?.git;
+        if (trees) {
+          const actual = this.snapshotTrees(cp.gitRef, trees.source);
+          if (trees.worktree !== actual.worktree || trees.index !== actual.index)
+            throw new Error("Checkpoint Git tree integrity mismatch; workspace was not changed");
+        }
         const hookGuardEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
         const postCheckpointAdditions = this.trackedPathsAddedSince(cp.gitRef);
         const deletedPaths = this.gitRefDeletedPaths(cp.gitRef);
@@ -1330,13 +1394,13 @@ export class CheckpointManager {
         if (cp.untrackedFiles !== undefined && cp.untrackedFiles.length > 0) {
           if (!cp.snapshotDir) return { success: false, message: `Rollback failed: checkpoint '${cp.id}' is missing its untracked snapshot; workspace was not changed` };
           try {
-            this.assertUntrackedSnapshotSafe(cp.untrackedFiles, cp.snapshotDir, cp.allowSensitive === true);
+            this.assertUntrackedSnapshotSafe(cp.untrackedFiles, cp.snapshotDir, cp.allowSensitive === true, cp.snapshotManifest);
             this.assertUntrackedDestinationSafe(cp.untrackedFiles, this.workspace);
           } catch (error) {
             if (error instanceof Error && error.message === NESTED_GIT_REPOSITORY_ERROR) {
               return { success: false, message: `Rollback failed: checkpoint '${cp.id}' has a destination in a nested Git repository; workspace was not changed` };
             }
-            return { success: false, message: `Rollback failed: checkpoint '${cp.id}' has an unsafe untracked snapshot or destination; workspace was not changed` };
+            return { success: false, message: `Rollback failed: checkpoint '${cp.id}' has an unsafe untracked snapshot, integrity failure or unsafe destination; workspace was not changed` };
           }
         }
         // Validate every path that restore may write or remove before read-tree
@@ -1379,22 +1443,25 @@ export class CheckpointManager {
           if (cp.untrackedFiles.length > 0) {
             this.copyUntrackedEntries(cp.untrackedFiles, cp.snapshotDir!, this.workspace, cp.allowSensitive === true, cp.untrackedFileModes);
           }
-          return { success: true, message: `Restored workspace to checkpoint '${cp.name}' (${cp.id})` };
+          // Clean and checkout use the saved working tree. Restore
+          // staging last so an unstaged deletion stays absent on disk.
+          if (trees && trees.index !== trees.worktree) this.restoreGitIndex(trees.index, hookGuardEnv);
+          return { success: true, message: `Restored workspace to checkpoint '${cp.name}' (${cp.id})${warning}` };
         }
-        return { success: true, message: `Restored tracked workspace to checkpoint '${cp.name}' (${cp.id}); legacy untracked files were not captured and were left unchanged` };
+        return { success: true, message: `Restored tracked workspace to checkpoint '${cp.name}' (${cp.id}); legacy untracked files were not captured and were left unchanged${warning}` };
       }
 
       if (cp.snapshotDir && cp.untrackedFiles !== undefined) {
         try {
-          this.assertUntrackedSnapshotSafe(cp.untrackedFiles, cp.snapshotDir, cp.allowSensitive === true);
+          this.assertUntrackedSnapshotSafe(cp.untrackedFiles, cp.snapshotDir, cp.allowSensitive === true, cp.snapshotManifest);
           this.assertUntrackedDestinationSafe([...cp.untrackedFiles, ...this.workspaceSnapshotPaths(this.workspace)], this.workspace);
           this.assertSnapshotTargetsReplaceable(cp.untrackedFiles);
         } catch {
-          return { success: false, message: `Rollback failed: checkpoint '${cp.id}' has an incomplete or unsafe snapshot or destination; workspace was not changed` };
+          return { success: false, message: `Rollback failed: checkpoint '${cp.id}' has an incomplete or unsafe snapshot, integrity failure or unsafe destination; workspace was not changed` };
         }
         this.removeNonSnapshotEntries(cp.untrackedFiles);
         this.copyUntrackedEntries(cp.untrackedFiles, cp.snapshotDir, this.workspace, cp.allowSensitive === true, cp.untrackedFileModes);
-        return { success: true, message: `Restored workspace files from snapshot '${cp.name}' (${cp.id})` };
+        return { success: true, message: `Restored workspace files from snapshot '${cp.name}' (${cp.id})${warning}` };
       }
 
       if (cp.snapshotDir && fs.existsSync(cp.snapshotDir)) {
@@ -1406,7 +1473,7 @@ export class CheckpointManager {
         }
         this.assertUntrackedDestinationSafe([...snapshotFiles, ...snapshotDirectories], this.workspace);
         this.copyDirFiltered(cp.snapshotDir, this.workspace, cp.allowSensitive === true);
-        return { success: true, message: `Restored workspace files from legacy snapshot '${cp.name}' (${cp.id}); other entries were left unchanged` };
+        return { success: true, message: `Restored workspace files from legacy snapshot '${cp.name}' (${cp.id}); other entries were left unchanged${warning}` };
       }
 
       return { success: false, message: `Cannot restore checkpoint: no valid snapshot recorded.` };

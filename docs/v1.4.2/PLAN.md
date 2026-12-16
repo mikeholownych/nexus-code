@@ -94,6 +94,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[IN_PROGRESS - codex] [owner: codex] DR117 D239, D240** Follow DR116 at `07837d9b8`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/STATE_COMPATIBILITY.md`, `docs/v1.4.2/PLAN.md`. Version the snapshot manifest to detect file or link substitution and bind the separate Git index and working trees. Preserve unversioned recovery with an explicit warning.
+
 **[IN_PROGRESS - codex] [owner: codex] DR116 D235–D238** Follow DR01 (#1397). Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/v1.4.2/PLAN.md`. Resolve exact checkpoint IDs first. Refuse ambiguous requests, protected Git collisions and incompatible restore modes before changing files or index.
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
