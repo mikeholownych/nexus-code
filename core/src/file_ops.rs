@@ -3582,4 +3582,335 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&outside);
     }
+
+    // ---- DR04: one atomic unified-diff contract (D04, D05, D07, D08) ----
+
+    const NO_EOL: &str = "\\ No newline at end of file\n";
+
+    /// Applies `patch` to a file holding exactly `initial` and returns the result together
+    /// with the bytes left on disk, so a test can assert both the response and the file.
+    fn run_patch(initial: &[u8], patch: &str) -> (Result<PatchFileResult, String>, Vec<u8>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "test_dr04_{}_{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), initial).unwrap();
+        let result = patch_file(
+            PatchFileArgs {
+                path: "f.txt".into(),
+                patch: patch.into(),
+                ..Default::default()
+            },
+            &dir,
+        );
+        let after = fs::read(dir.join("f.txt")).unwrap();
+        fs::remove_dir_all(&dir).ok();
+        (result, after)
+    }
+
+    #[track_caller]
+    fn assert_patch(initial: &[u8], patch: &str, expected: &[u8]) {
+        let (result, after) = run_patch(initial, patch);
+        let result = result.unwrap_or_else(|e| panic!("patch should apply, got error: {e}"));
+        assert_eq!(
+            String::from_utf8_lossy(&after),
+            String::from_utf8_lossy(expected),
+            "wrong bytes for patch {patch:?} on {initial:?}"
+        );
+        assert_eq!(after, expected);
+        assert!(result.total_hunks > 0);
+        assert_eq!(result.applied_hunks, result.total_hunks);
+    }
+
+    #[track_caller]
+    fn assert_patch_rejected(initial: &[u8], patch: &str) {
+        let (result, after) = run_patch(initial, patch);
+        assert!(
+            result.is_err(),
+            "patch {patch:?} on {initial:?} must be rejected, got {result:?}"
+        );
+        assert_eq!(after, initial, "a rejected patch must not change any byte");
+    }
+
+    #[test]
+    fn dr04_d04_header_selects_the_repeated_line() {
+        assert_patch(b"a\nb\na\n", "@@ -3 +3 @@\n-a\n+c\n", b"a\nb\nc\n");
+        assert_patch(b"a\nb\na\n", "@@ -3,1 +3,1 @@\n-a\n+c\n", b"a\nb\nc\n");
+        assert_patch(b"a\nb\na\n", "@@ -1 +1 @@\n-a\n+c\n", b"c\nb\na\n");
+    }
+
+    #[test]
+    fn dr04_d04_hunks_resolve_against_original_lines() {
+        assert_patch(
+            b"a\nb\n",
+            "@@ -1 +1 @@\n-a\n+b\n@@ -2 +2 @@\n-b\n+c\n",
+            b"b\nc\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d04_failed_second_hunk_leaves_original_unchanged() {
+        // Hunk 2's header names line 2 ("b") but its context says "a": reject, never
+        // rematch the "a" that line 3 still holds.
+        assert_patch_rejected(b"a\nb\na\n", "@@ -1 +1 @@\n-a\n+x\n@@ -2 +2 @@\n-a\n+y\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1 @@\n-a\n+x\n@@ -2 +2 @@\n-zzz\n+y\n");
+    }
+
+    #[test]
+    fn dr04_d04_header_coordinates_are_validated() {
+        // Header names a line whose content differs although the snippet exists elsewhere.
+        assert_patch_rejected(b"a\nb\na\n", "@@ -2 +2 @@\n-a\n+c\n");
+        // Out of range, and line zero for a non-empty old range.
+        assert_patch_rejected(b"a\nb\na\n", "@@ -5 +5 @@\n-a\n+c\n");
+        assert_patch_rejected(b"a\nb\na\n", "@@ -0 +0 @@\n-a\n+c\n");
+        assert_patch_rejected(b"a\nb\na\n", "@@ -3,2 +3,2 @@\n-a\n+c\n b\n");
+    }
+
+    #[test]
+    fn dr04_d04_invalid_counts_are_rejected() {
+        assert_patch_rejected(b"a\nb\n", "@@ -1,2 +1,2 @@\n-a\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1,2 @@\n-a\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1 @@\n-a\n-b\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -x +1 @@\n-a\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1,2 @@\n-a\n+x\n");
+    }
+
+    #[test]
+    fn dr04_d04_overlapping_hunks_are_rejected() {
+        assert_patch_rejected(
+            b"a\nb\nc\n",
+            "@@ -1,2 +1,2 @@\n-a\n-b\n+x\n+y\n@@ -2,2 +2,2 @@\n-b\n-c\n+p\n+q\n",
+        );
+        assert_patch_rejected(b"a\nb\n", "@@ -1,0 +2 @@\n+x\n@@ -1,0 +2 @@\n+y\n");
+    }
+
+    #[test]
+    fn dr04_d04_ambiguous_headerless_match_is_rejected_unique_one_applies() {
+        assert_patch_rejected(b"a\nb\na\n", "@@\n-a\n+c\n");
+        assert_patch(b"a\nb\na\n", "@@\n-b\n+c\n", b"a\nc\na\n");
+        // Context makes a repeated line unique.
+        assert_patch(
+            b"a\nb\na\nz\n",
+            "@@\n-a\n z\n+c\n z\n",
+            b"a\nb\nc\nz\n".as_ref(),
+        );
+        // Two headerless hunks with the same snippet must not rematch each other.
+        assert_patch_rejected(b"a\nb\n", "@@\n-a\n+b\n@@\n-a\n+c\n");
+    }
+
+    #[test]
+    fn dr04_d04_standard_patches_keep_working() {
+        assert_patch(
+            b"l1\nl2\nl3\nl4\nl5\n",
+            "--- a/f.txt\n+++ b/f.txt\n@@ -2,3 +2,3 @@\n l2\n-l3\n+L3\n l4\n",
+            b"l1\nl2\nL3\nl4\nl5\n",
+        );
+        // Without any @@ line the whole body is one headerless hunk.
+        assert_patch(b"x\ny\nz\n", "-y\n+Y\n", b"x\nY\nz\n");
+        // Section text after the closing @@ is ignored.
+        assert_patch(b"x\ny\n", "@@ -2 +2 @@ fn foo()\n-y\n+Y\n", b"x\nY\n");
+        assert_patch(
+            b"a\nb\nc\nd\n",
+            "@@ -1 +1 @@\n-a\n+A\n@@ -4 +4 @@\n-d\n+D\n",
+            b"A\nb\nc\nD\n",
+        );
+        // Hunks are located by coordinates, not by their order in the patch text.
+        assert_patch(
+            b"a\nb\nc\nd\n",
+            "@@ -4 +4 @@\n-d\n+D\n@@ -1 +1 @@\n-a\n+A\n",
+            b"A\nb\nc\nD\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d04_crlf_is_preserved_by_header_patches() {
+        assert_patch(
+            b"a\r\nb\r\na\r\n",
+            "@@ -3 +3 @@\n-a\n+c\n",
+            b"a\r\nb\r\nc\r\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d04_expected_hash_mismatch_is_still_refused() {
+        let dir = std::env::temp_dir().join(format!("test_dr04_hash_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "a\n").unwrap();
+        let err = patch_file(
+            PatchFileArgs {
+                path: "f.txt".into(),
+                patch: "@@ -1 +1 @@\n-a\n+b\n".into(),
+                expected_sha256: Some("0".repeat(64)),
+            },
+            &dir,
+        )
+        .unwrap_err();
+        assert!(err.contains("CONFLICT_TOCTOU"), "{err}");
+        assert_eq!(fs::read(dir.join("f.txt")).unwrap(), b"a\n");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dr04_d05_insertions_apply_at_every_position() {
+        // Into an empty file.
+        assert_patch(b"", "@@ -0,0 +1,2 @@\n+x\n+y\n", b"x\ny\n");
+        assert_patch(b"", "@@\n+x\n", b"x\n");
+        // Before the first line, between lines, at EOF.
+        assert_patch(b"a\nb\n", "@@ -0,0 +1 @@\n+z\n", b"z\na\nb\n");
+        assert_patch(b"a\nb\n", "@@ -1,0 +2 @@\n+m\n", b"a\nm\nb\n");
+        assert_patch(b"a\nb\n", "@@ -2,0 +3 @@\n+e\n", b"a\nb\ne\n");
+        // CRLF files keep their endings.
+        assert_patch(b"a\r\nb\r\n", "@@ -1,0 +2 @@\n+m\n", b"a\r\nm\r\nb\r\n");
+    }
+
+    #[test]
+    fn dr04_d05_replacement_and_insertion_mix() {
+        let (result, after) = run_patch(
+            b"a\nb\nc\n",
+            "@@ -1 +1 @@\n-a\n+A\n@@ -2,0 +3 @@\n+m\n@@ -3 +4 @@\n-c\n+C\n",
+        );
+        let result = result.unwrap();
+        assert_eq!(after, b"A\nb\nm\nC\n");
+        assert_eq!((result.applied_hunks, result.total_hunks), (3, 3));
+        // The same patch with the hunks in another order gives the same bytes.
+        assert_patch(
+            b"a\nb\nc\n",
+            "@@ -2,0 +3 @@\n+m\n@@ -3 +4 @@\n-c\n+C\n@@ -1 +1 @@\n-a\n+A\n",
+            b"A\nb\nm\nC\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d05_invalid_insertion_aborts_every_change() {
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1 @@\n-a\n+A\n@@ -9,0 +10 @@\n+x\n");
+        // Headerless pure insertion has no anchor in a non-empty file.
+        assert_patch_rejected(b"a\nb\n", "@@\n+x\n");
+        assert_patch_rejected(b"a\nb\n", "@@ -1 +1 @@\n-a\n+A\n@@\n+x\n");
+        // An insertion whose counts disagree with its body.
+        assert_patch_rejected(b"a\nb\n", "@@ -1,0 +2,2 @@\n+x\n");
+        // An insertion into an empty file cannot name a later line.
+        assert_patch_rejected(b"", "@@ -3,0 +4 @@\n+x\n");
+    }
+
+    #[test]
+    fn dr04_d07_deleting_every_line_leaves_an_empty_file() {
+        assert_patch(b"a\n", "@@ -1 +0,0 @@\n-a\n", b"");
+        assert_patch(b"a\nb\n", "@@ -1,2 +0,0 @@\n-a\n-b\n", b"");
+        assert_patch(b"a\r\n", "@@ -1 +0,0 @@\n-a\n", b"");
+        assert_patch(b"a\r\nb\r\n", "@@ -1,2 +0,0 @@\n-a\n-b\n", b"");
+        assert_patch(b"a\n", "@@\n-a\n", b"");
+        assert_patch(b"a", &format!("@@ -1 +0,0 @@\n-a\n{NO_EOL}"), b"");
+    }
+
+    #[test]
+    fn dr04_d07_deleting_one_of_two_blank_lines_keeps_one() {
+        assert_patch(b"\n\n", "@@ -1,2 +1 @@\n-\n \n", b"\n");
+        assert_patch(b"\n\n", "@@ -1 +0,0 @@\n-\n", b"\n");
+        assert_patch(b"\r\n\r\n", "@@ -2 +0,0 @@\n-\n", b"\r\n");
+        assert_patch(b"\n", "@@ -1 +0,0 @@\n-\n", b"");
+        assert_patch(b"\r\n", "@@ -1 +0,0 @@\n-\n", b"");
+    }
+
+    #[test]
+    fn dr04_d08_old_marker_constrains_and_new_terminator_is_written() {
+        // Old side lacked a newline, new side has one.
+        assert_patch(
+            b"a\nb",
+            &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n"),
+            b"a\nc\n",
+        );
+        // CRLF file.
+        assert_patch(
+            b"a\r\nb",
+            &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n"),
+            b"a\r\nc\r\n",
+        );
+    }
+
+    #[test]
+    fn dr04_d08_new_marker_removes_the_terminator() {
+        assert_patch(
+            b"a\nb\n",
+            &format!("@@ -2 +2 @@\n-b\n+c\n{NO_EOL}"),
+            b"a\nc",
+        );
+        assert_patch(
+            b"a\r\nb\r\n",
+            &format!("@@ -2 +2 @@\n-b\n+c\n{NO_EOL}"),
+            b"a\r\nc",
+        );
+    }
+
+    #[test]
+    fn dr04_d08_markers_on_both_sides_and_on_context() {
+        assert_patch(
+            b"a\nb",
+            &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n{NO_EOL}"),
+            b"a\nc",
+        );
+        assert_patch(
+            b"a\r\nb",
+            &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n{NO_EOL}"),
+            b"a\r\nc",
+        );
+        // A context marker belongs to both sides.
+        assert_patch(
+            b"a\nb",
+            &format!("@@ -1,2 +1,2 @@\n-a\n+A\n b\n{NO_EOL}"),
+            b"A\nb",
+        );
+        // Appending to a file without a final newline.
+        assert_patch(
+            b"a\nb",
+            &format!("@@ -1,2 +1,3 @@\n a\n b\n{NO_EOL}+c\n{NO_EOL}"),
+            b"a\nb",
+        );
+    }
+
+    #[test]
+    fn dr04_d08_old_marker_must_match_the_end_of_the_file() {
+        // The file ends with a newline, so a patch claiming it does not is rejected.
+        assert_patch_rejected(b"a\nb\n", &format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n"));
+        // The marked line is not the last one.
+        assert_patch_rejected(b"a\nb", &format!("@@ -1 +1 @@\n-a\n{NO_EOL}+c\n"));
+        // Headerless: the marker picks the unterminated final "b" over the earlier one.
+        assert_patch(b"x\nb\nb", &format!("@@\n-b\n{NO_EOL}+c\n"), b"x\nb\nc\n");
+    }
+
+    #[test]
+    fn dr04_d08_misplaced_markers_are_rejected_before_mutation() {
+        // Marker before any line.
+        assert_patch_rejected(b"a\nb\n", &format!("@@ -1 +1 @@\n{NO_EOL}-a\n+c\n"));
+        // Marker before the first hunk header.
+        assert_patch_rejected(b"a\nb\n", &format!("{NO_EOL}@@ -1 +1 @@\n-a\n+c\n"));
+        // More old-side lines after an old-side marker.
+        assert_patch_rejected(b"a\nb", &format!("@@ -1,2 +1 @@\n-a\n{NO_EOL}-b\n+c\n"));
+        // New marker where more of the file follows the hunk.
+        assert_patch_rejected(b"a\nb\nc\n", &format!("@@ -1 +1 @@\n-a\n+x\n{NO_EOL}"));
+        // Two markers on one line.
+        assert_patch_rejected(b"a\nb", &format!("@@ -2 +2 @@\n-b\n{NO_EOL}{NO_EOL}+c\n"));
+    }
+
+    #[test]
+    fn dr04_d08_marker_text_is_never_written_as_content() {
+        for (initial, patch) in [
+            (&b"a\nb"[..], format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n")),
+            (&b"a\nb\n"[..], format!("@@ -2 +2 @@\n-b\n+c\n{NO_EOL}")),
+            (
+                &b"a\nb"[..],
+                format!("@@ -2 +2 @@\n-b\n{NO_EOL}+c\n{NO_EOL}"),
+            ),
+        ] {
+            let (result, after) = run_patch(initial, &patch);
+            result.unwrap();
+            assert!(
+                !String::from_utf8_lossy(&after).contains("No newline"),
+                "marker leaked into {after:?}"
+            );
+        }
+    }
 }
