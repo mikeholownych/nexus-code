@@ -84,9 +84,32 @@ enum SourceLine<'a> {
 
 #[derive(Default)]
 struct LexicalState {
-    block: bool,
+    block: usize,
+    raw_hashes: Option<usize>,
+    py_depth: usize,
+    py_join: bool,
+    py_colon: bool,
     doc: bool,
     quote: Option<&'static str>,
+}
+
+// Only called at expression starts. Slashes inside character classes and
+// escaped slashes cannot close a JavaScript regular expression.
+fn after_regex_literal(input: &str) -> Option<&str> {
+    let mut class = false;
+    let mut bytes = input.bytes().enumerate().skip(1);
+    while let Some((at, b)) = bytes.next() {
+        match b {
+            b'\\' => {
+                bytes.next();
+            }
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return Some(&input[at + 1..]),
+            _ => {}
+        }
+    }
+    None
 }
 
 impl LexicalState {
@@ -100,7 +123,7 @@ impl LexicalState {
             };
         }
         let python = ext == "py";
-        let starts_in_code = !self.block && self.quote.is_none();
+        let starts_in_code = self.block == 0 && self.quote.is_none() && self.raw_hashes.is_none();
         if starts_in_code {
             if let Some(doc) = trimmed
                 .strip_prefix("///")
@@ -136,13 +159,35 @@ impl LexicalState {
 
         let mut rest = trimmed;
         while !rest.is_empty() {
-            if self.block {
-                let Some((_, tail)) = rest.split_once("*/") else {
+            if self.block > 0 {
+                if ext == "rs" && rest.starts_with("/*") {
+                    self.block += 1;
+                    rest = &rest[2..];
+                } else if rest.starts_with("*/") {
+                    self.block -= 1;
+                    if self.block == 0 {
+                        self.doc = false;
+                    }
+                    rest = &rest[2..];
+                } else {
+                    rest = &rest[rest.chars().next().unwrap().len_utf8()..];
+                }
+                continue;
+            }
+            if let Some(count) = self.raw_hashes {
+                let Some((_, tail)) = rest.split_once('"') else {
                     break;
                 };
-                self.block = false;
-                self.doc = false;
-                rest = tail;
+                if tail
+                    .as_bytes()
+                    .get(..count)
+                    .is_some_and(|prefix| prefix.iter().all(|b| *b == b'#'))
+                {
+                    self.raw_hashes = None;
+                    rest = &tail[count..];
+                } else {
+                    rest = tail;
+                }
                 continue;
             }
             if let Some(end) = self.quote {
@@ -157,10 +202,53 @@ impl LexicalState {
             } else if (python && rest.starts_with('#')) || (!python && rest.starts_with("//")) {
                 break;
             } else if !python && rest.starts_with("/*") {
-                self.block = true;
+                self.block = 1;
                 rest = &rest[2..];
                 continue;
             } else {
+                if ext == "rs" {
+                    if let Some(after) = rest.strip_prefix('r') {
+                        let tail = after.trim_start_matches('#');
+                        if let Some(body) = tail.strip_prefix('"') {
+                            self.raw_hashes = Some(after.len() - tail.len());
+                            rest = body;
+                            continue;
+                        }
+                    }
+                    // Apostrophes also start lifetimes. Consume only a closed
+                    // single scalar or escaped character here.
+                    if let Some(after) = rest.strip_prefix('\'') {
+                        let mut chars = after.strip_prefix('\\').unwrap_or(after).chars();
+                        if chars.next().is_some()
+                            && let Some(tail) = chars.as_str().strip_prefix('\'')
+                        {
+                            rest = tail;
+                            continue;
+                        }
+                    }
+                }
+                if python {
+                    match rest.as_bytes()[0] {
+                        b'(' | b'[' | b'{' => self.py_depth += 1,
+                        b')' | b']' | b'}' => self.py_depth = self.py_depth.saturating_sub(1),
+                        b':' if self.py_depth == 0 => self.py_colon = true,
+                        b'\\' if rest.len() == 1 => self.py_join = true,
+                        _ => {}
+                    }
+                }
+                if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+                    && rest.starts_with('/')
+                {
+                    let prefix = trimmed[..trimmed.len() - rest.len()].trim_end();
+                    if (prefix.is_empty()
+                        || prefix.ends_with(['=', '(', ':', ',', '[', '!', '?', '>'])
+                        || prefix.ends_with("return"))
+                        && let Some(tail) = after_regex_literal(rest)
+                    {
+                        rest = tail;
+                        continue;
+                    }
+                }
                 let delimiter = if python && rest.starts_with("\"\"\"") {
                     Some("\"\"\"")
                 } else if python && rest.starts_with("'''") {
@@ -197,7 +285,20 @@ pub(crate) fn search_declarations(
     query: Option<&str>,
     limit: usize,
 ) -> Result<Vec<CstSymbol>, String> {
-    let content = read_source_file(file)?;
+    // Search may use the complete lines of a bounded prefix. CST and
+    // outline still require the entire source to fit.
+    let mut bytes = Vec::new();
+    File::open(file)
+        .and_then(|f| f.take(MAX_READ_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("Failed to read source: {e}"))?;
+    if bytes.len() > MAX_READ_BYTES {
+        let end = bytes[..MAX_READ_BYTES]
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |i| i + 1);
+        bytes.truncate(end);
+    }
+    let content = String::from_utf8_lossy(&bytes);
     let ext = file.extension().and_then(|s| s.to_str()).unwrap_or("");
     Ok(declarations(&content, rel, query, ext, Some(limit)))
 }
@@ -230,16 +331,27 @@ fn declarations(
     let mut lexer = LexicalState::default();
     let mut source = content
         .lines()
-        .map(|line| lexer.classify(line, ext))
+        .map(|line| {
+            let continuation = lexer.py_depth > 0 || lexer.py_join;
+            lexer.py_join = false;
+            lexer.py_colon = false;
+            let item = lexer.classify(line, ext);
+            (item, continuation, lexer.py_colon)
+        })
         .enumerate();
+    // Borrow a bounded window. A String per line can dwarf the source
+    // budget on files made mostly of newlines.
     let mut ahead = VecDeque::with_capacity(9);
     let mut symbols = Vec::new();
     let mut scopes: Vec<(usize, &str)> = Vec::new();
     let mut doc = String::new();
     let filter = query.map(str::to_lowercase);
-    while let Some((i, item)) = ahead.pop_front().or_else(|| source.next()) {
+    while let Some((i, (item, continuation, colon))) = ahead.pop_front().or_else(|| source.next()) {
         if search_limit.is_some_and(|limit| symbols.len() >= limit) {
             break;
+        }
+        if continuation {
+            continue;
         }
         let line = match item {
             SourceLine::Doc(text) => {
@@ -297,20 +409,32 @@ fn declarations(
         let start_line = i + 1;
         let mut end_line = start_line;
         let mut signature = trimmed.to_owned();
-        let complete = |s: &str| {
-            s.contains(['{', ';'])
-                || (ext == "py"
-                    && (s.ends_with(':')
-                        || s.contains("):")
-                        || (kind == "class" && s.contains(':'))))
+        let complete = |s: &str, colon: bool| {
+            if ext == "py" {
+                colon
+            } else {
+                s.contains(['{', ';'])
+            }
         };
-        if search_limit.is_none() && !complete(trimmed) {
+        let alias_done = kind == "type"
+            && trimmed.split_once('=').is_some_and(|(_, rhs)| {
+                !rhs.trim().is_empty() && !rhs.trim_end().ends_with(['|', '&', '(', '[', '<'])
+            });
+        if search_limit.is_none() && !alias_done && !complete(trimmed, colon) {
             while ahead.len() < 9 {
                 let Some(next) = source.next() else { break };
                 ahead.push_back(next);
             }
-            for (j, item) in &ahead {
-                let SourceLine::Code(next) = item else { break };
+            for (j, (item, continued, colon)) in &ahead {
+                let SourceLine::Code(next) = item else {
+                    if signature.contains('(') {
+                        continue;
+                    }
+                    break;
+                };
+                if ext == "py" && !continued && next.len() - next.trim_start().len() <= indent {
+                    break;
+                }
                 let next = next.trim();
                 if next.is_empty() || HEADER.is_match(next) {
                     break;
@@ -318,7 +442,7 @@ fn declarations(
                 signature.push(' ');
                 signature.push_str(next);
                 end_line = j + 1;
-                if complete(next) {
+                if complete(next, *colon) {
                     break;
                 }
             }
@@ -509,6 +633,84 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn literal_and_comment_contents_do_not_change_declarations() {
+        for (ext, code) in [
+            (
+                "rs",
+                r###"const QUOTE: char = '"';
+/* outer
+/* inner */
+pub fn ghost() {}
+*/
+const RAW: &str = r##"say "
+pub fn ghost() {}
+"# still inside
+"##;
+pub async fn live<'a>() {}"###,
+            ),
+            (
+                "ts",
+                "const slash = /[/*]/;\nconst tick = /`/;\nexport async function live() {}",
+            ),
+            ("go", "var text = `\nfunc ghost() {}\n`\nfunc live() {}"),
+            (
+                "py",
+                "\"\"\"\ndef ghost(): pass\n\"\"\"\nasync def live(): pass",
+            ),
+        ] {
+            for query in [None, Some("live")] {
+                for limit in [None, Some(10)] {
+                    let found = declarations(code, "fixture", query, ext, limit);
+                    assert_eq!(found.len(), 1, "{ext} {found:?}");
+                    assert_eq!(found[0].name, "live");
+                    assert_eq!(found[0].start_line, code.lines().count());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn logical_statements_bound_signatures_and_python_scopes() {
+        let ts = "export type A = string\nexport const x = 1;\nexport function load(\n// timeout in ms\nms: number,\n): void;";
+        let symbols = parse_cst_content(ts, "a.ts", None, "ts");
+        assert_eq!(symbols[0].end_line, 1);
+        assert_eq!(symbols[1].end_line, 6);
+        let py = "class Owner:\n    values = (\n0,\n    )\n    def run(self) -> int: # note\n        return 1\n    def quick(self) -> int: return 2\noutside = 3\ndef top(): pass";
+        let symbols = parse_cst_content(py, "a.py", None, "py");
+        assert_eq!(symbols[1].scope.as_deref(), Some("Owner"));
+        assert_eq!(symbols[1].end_line, 5);
+        assert_eq!(symbols[2].end_line, 7);
+        assert_eq!(symbols[3].scope, None);
+    }
+
+    #[test]
+    fn symbol_search_preserves_complete_lines_within_the_read_budget() {
+        let root = std::env::temp_dir().join(format!("search-prefix-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut bytes = b"pub fn first() {}\n// \xff\npub fn second() {}\n".to_vec();
+        bytes.resize(MAX_READ_BYTES - 5, b'\n');
+        bytes.extend_from_slice(b"fn partial() {}\nfn beyond() {}\n");
+        std::fs::write(root.join("source.rs"), bytes).unwrap();
+        let found = crate::search::search_symbols(
+            crate::search::SearchSymbolsArgs {
+                query: None,
+                max_results: 10,
+            },
+            &root,
+        )
+        .unwrap();
+        assert_eq!(
+            found
+                .symbols
+                .iter()
+                .map(|s| s.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
         );
         std::fs::remove_dir_all(root).unwrap();
     }

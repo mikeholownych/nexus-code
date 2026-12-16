@@ -5,3 +5,17 @@ Linux with an isolated home. Base `b8f23fc226b88daa809210d5b376d30233a3cacb`, so
 Place export function hidden() {} on line 2 inside a block comment and on line 5 inside a backtick string. Base search, CST and outline reported both. Patched output contained neither, while preserving live functions. Inline controls also use the same name in non-code and live code.
 
 These are bounded lexical checks. Nested string interpolation and arbitrary language grammar remain outside the fixture coverage. Independent review, CI and installed acceptance pending.
+
+## Replay
+
+The shared [driver](../../demo.py) creates both source files and invokes all five combinations. The recorded hash above identifies the original Python source. The checked-in copy spells the fixture's trailing space as a hexadecimal escape to keep the same fixture bytes without trailing source whitespace. Run from the PR root with Cargo and Rustup configured. Supply the binary from each build to the PR copy of the driver.
+
+```sh
+(
+set -eu
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export HOME="$(mktemp -d)" CARGO_TARGET_DIR="$(mktemp -d)"
+cargo build --locked --manifest-path core/Cargo.toml --bin harness-core
+python3 -B docs/evidence/v1.4.2/defects/DR16/demo.py "$CARGO_TARGET_DIR/debug/harness-core"
+)
+```

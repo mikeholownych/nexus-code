@@ -5,3 +5,17 @@ Linux with an isolated home. Base `b8f23fc226b88daa809210d5b376d30233a3cacb`, so
 Query run under Owner, nested Inner and sibling Next. Base returned null scopes. The patch returned Owner, Inner and Next respectively, even though the query excluded class names. Additional controls showed an outer method after the inner class returned to Owner and top after dedent had null scope.
 
 These are bounded lexical checks. Nested string interpolation and arbitrary language grammar remain outside the fixture coverage. Independent review, CI and installed acceptance pending.
+
+## Replay
+
+The shared [driver](../../demo.py) creates both source files and invokes all five combinations. The recorded hash above identifies the original Python source. The checked-in copy spells the fixture's trailing space as a hexadecimal escape to keep the same fixture bytes without trailing source whitespace. Run from the PR root with Cargo and Rustup configured. Supply the binary from each build to the PR copy of the driver.
+
+```sh
+(
+set -eu
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export HOME="$(mktemp -d)" CARGO_TARGET_DIR="$(mktemp -d)"
+cargo build --locked --manifest-path core/Cargo.toml --bin harness-core
+python3 -B docs/evidence/v1.4.2/defects/DR16/demo.py "$CARGO_TARGET_DIR/debug/harness-core"
+)
+```
