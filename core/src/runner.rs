@@ -241,6 +241,7 @@ impl Foreground {
         &self,
         start: Instant,
         timeout: Duration,
+        _drain_after_exit: bool,
         try_wait: impl FnOnce() -> Result<Option<T>, E>,
     ) -> Result<CommandPoll<T>, E> {
         #[cfg(unix)]
@@ -250,7 +251,9 @@ impl Foreground {
             registry::ForegroundState::Cancelling => return Ok(CommandPoll::Running),
             registry::ForegroundState::Cancelled => return Ok(CommandPoll::Cancelled),
             registry::ForegroundState::Active => {}
-            registry::ForegroundState::Expiring | registry::ForegroundState::Finished => {
+            registry::ForegroundState::Draining
+            | registry::ForegroundState::Expiring
+            | registry::ForegroundState::Finished => {
                 unreachable!()
             }
         }
@@ -264,6 +267,8 @@ impl Foreground {
         {
             *phase = if matches!(result, Ok(CommandPoll::Expired)) {
                 registry::ForegroundState::Expiring
+            } else if _drain_after_exit && matches!(result, Ok(CommandPoll::Exited(_))) {
+                registry::ForegroundState::Draining
             } else {
                 registry::ForegroundState::Finished
             };
@@ -296,6 +301,7 @@ mod registry {
         Active,
         Cancelling,
         Expiring,
+        Draining,
         Cancelled,
         Finished,
     }
@@ -307,10 +313,12 @@ mod registry {
     }
 
     impl Running {
-        fn begin_cancel(&self, pending: &mut Vec<Arc<super::Foreground>>) -> bool {
+        fn begin_cancel(&self, shutdown: bool, pending: &mut Vec<Arc<super::Foreground>>) -> bool {
             if let Some(foreground) = &self.foreground {
                 let mut phase = foreground.phase.lock().unwrap();
-                if !matches!(*phase, ForegroundState::Active) {
+                if !(matches!(*phase, ForegroundState::Active)
+                    || shutdown && matches!(*phase, ForegroundState::Draining))
+                {
                     return false;
                 }
                 *phase = ForegroundState::Cancelling;
@@ -388,8 +396,36 @@ mod registry {
         cancelled
     }
 
-    pub fn finish(key: &str) {
+    // waitid observed an exited leader. Serialize its nonblocking reap and
+    // transfer to lingering ownership with the shutdown snapshot. If shutdown
+    // already owns the group, leave the leader waitable until its last signal.
+    pub(super) fn reap_drained(
+        key: &str,
+        child: &mut std::process::Child,
+        foreground: &super::Foreground,
+    ) -> std::io::Result<std::process::ExitStatus> {
         let mut st = state().lock().unwrap();
+        if st
+            .running
+            .get(key)
+            .is_some_and(|run| run.cancelled.load(Ordering::SeqCst))
+        {
+            drop(st);
+            foreground.wait_for_cleanup();
+            let result = child.wait();
+            finish(key);
+            return result;
+        }
+        let result = child.wait();
+        finish_locked(&mut st, key);
+        result
+    }
+
+    pub fn finish(key: &str) {
+        finish_locked(&mut state().lock().unwrap(), key);
+    }
+
+    fn finish_locked(st: &mut State, key: &str) {
         if let Some(run) = st.running.remove(key) {
             if alive(run.pgid) && !st.services.values().any(|s| s.pgid == run.pgid) {
                 st.lingering.insert(run.pgid);
@@ -447,7 +483,7 @@ mod registry {
         let pgid = {
             let st = state().lock().unwrap();
             match st.running.get(key) {
-                Some(run) if run.begin_cancel(&mut pending) => run.pgid,
+                Some(run) if run.begin_cancel(false, &mut pending) => run.pgid,
                 Some(run) => return run.cancelled.load(Ordering::SeqCst),
                 None => return false,
             }
@@ -521,7 +557,7 @@ mod registry {
                 .running
                 .values()
                 .filter(|run| {
-                    if run.begin_cancel(&mut pending) {
+                    if run.begin_cancel(true, &mut pending) {
                         return true;
                     }
                     settling.extend(run.foreground.iter().cloned());
@@ -1045,22 +1081,23 @@ fn run_command_inner(
 
     let timeout = Duration::from_secs(effective_timeout);
     let poll_interval = Duration::from_millis(50);
-    let mut timed_out = false;
-
-    let exit_status = loop {
-        match foreground.poll(start, timeout, || child.try_wait()) {
-            Ok(CommandPoll::Exited(status)) => break Some(status),
+    let timed_out = loop {
+        match foreground.poll(start, timeout, true, || pipe_exit(&mut child)) {
+            Ok(CommandPoll::Exited(())) => break false,
             Ok(CommandPoll::Running) => std::thread::sleep(poll_interval),
             Ok(CommandPoll::Expired) => {
                 terminate_process_tree(&mut child);
                 #[cfg(unix)]
                 foreground.complete(registry::ForegroundState::Finished);
-                timed_out = true;
-                break None;
+                break true;
             }
             #[cfg(unix)]
-            Ok(CommandPoll::Cancelled) => break child.wait().ok(),
+            Ok(CommandPoll::Cancelled) => break false,
             Err(e) => {
+                #[cfg(unix)]
+                if let Some(k) = key {
+                    registry::finish(k);
+                }
                 return Err(format!("Error waiting for process: {e}"));
             }
         }
@@ -1083,14 +1120,25 @@ fn run_command_inner(
     let stderr_text = stderr_buf.lock().unwrap().render();
     let duration_ms = start.elapsed().as_millis();
 
-    #[cfg(unix)]
-    let was_cancelled = match (key, cancelled) {
-        (Some(k), Some(flag)) => {
+    let exit_status = if timed_out {
+        #[cfg(unix)]
+        if let Some(k) = key {
             registry::finish(k);
-            flag.load(std::sync::atomic::Ordering::SeqCst)
         }
-        _ => false,
+        None
+    } else {
+        #[cfg(unix)]
+        let status = match key {
+            Some(k) => registry::reap_drained(k, &mut child, &foreground),
+            None => child.wait(),
+        };
+        #[cfg(not(unix))]
+        let status = child.wait();
+        Some(status.map_err(|e| format!("Error reaping command: {e}"))?)
     };
+    #[cfg(unix)]
+    let was_cancelled =
+        cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
     #[cfg(not(unix))]
     let was_cancelled = false;
 
@@ -1104,6 +1152,35 @@ fn run_command_inner(
         timed_out,
         cancelled: was_cancelled,
     })
+}
+
+// Observe exit without releasing a Unix group leader while its pipes
+// drain. On other platforms Child::wait returns the cached status.
+fn pipe_exit(child: &mut std::process::Child) -> std::io::Result<Option<()>> {
+    #[cfg(unix)]
+    {
+        // SAFETY: the worker owns this child. As in the TUI sidecar, a
+        // zeroed siginfo lets us distinguish no event from SIGCHLD.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Ok((info.si_signo == libc::SIGCHLD).then_some(()))
+    }
+    #[cfg(not(unix))]
+    child.try_wait().map(|status| status.map(drop))
 }
 
 fn wait_for_background_exit(
@@ -1296,7 +1373,7 @@ pub fn run_command_pty(
     let exit_status = loop {
         // try_wait reaps the leader. Keep its PID reserved until the
         // terminal drains, so an expired deadline still targets our group.
-        match foreground.poll(start, timeout, || {
+        match foreground.poll(start, timeout, false, || {
             if cfg!(unix) && !output_handle.is_finished() {
                 Ok(None)
             } else {
