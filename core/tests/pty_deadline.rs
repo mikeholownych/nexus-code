@@ -5,10 +5,14 @@ use serde_json::{Value, json};
 use std::process::Command;
 
 fn run(script: &str, timeout: u64) -> Value {
+    run_with_transport(script, timeout, true)
+}
+
+fn run_with_transport(script: &str, timeout: u64, pty: bool) -> Value {
     let params = json!({
         "command": "python3",
         "argv": ["python3", "-I", "-c", script],
-        "pty": true,
+        "pty": pty,
         "timeout_secs": timeout,
     });
     let output = Command::new(env!("CARGO_BIN_EXE_harness-core"))
@@ -216,4 +220,31 @@ time.sleep(12)
     wait(&released, Duration::from_secs(1));
     assert_eq!(std::fs::read(dir.join("term")).unwrap(), b"T");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pipe_leader_exit_does_not_cut_short_descendant_cleanup() {
+    let result = run_with_transport(
+        r#"
+import os,signal,time
+r,w=os.pipe()
+if os.fork()==0:
+ os.close(r)
+ def cleanup(*_):
+  time.sleep(.15)
+  os.write(1,b"descendant-cleanup\n")
+ signal.signal(signal.SIGTERM,cleanup)
+ os.write(w,b"1")
+ time.sleep(6)
+ os._exit(0)
+os.close(w)
+assert os.read(r,1)==b"1"
+time.sleep(6)
+"#,
+        2,
+        false,
+    );
+    assert_eq!(result["timed_out"], true);
+    assert_eq!(result["cancelled"], false);
+    assert_eq!(result["stdout"], "descendant-cleanup\n");
 }
