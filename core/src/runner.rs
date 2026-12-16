@@ -492,8 +492,16 @@ mod registry {
         true
     }
 
+    // A sweep owns the groups it removes from the registry until its last signal.
+    // Track that lifetime independently of launch admission and the registry mutex.
+    static SWEEPS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     /// Ends background processes that finished commands left running. Returns how many groups were ended.
     pub fn end_lingering(grace: Duration) -> usize {
+        let _sweep = SWEEPS.read().unwrap();
+        if *CLOSED.read().unwrap() {
+            return 0;
+        }
         let pgids: Vec<libc::pid_t> = {
             let mut st = state().lock().unwrap();
             st.lingering.retain(|&p| alive(p));
@@ -543,7 +551,11 @@ mod registry {
         static DRAINED: OnceLock<usize> = OnceLock::new();
         *DRAINED.get_or_init(|| {
             *CLOSED.write().unwrap() = true;
-            end_all(grace)
+            let ended = end_all(grace);
+            // Signal the other groups first. Sweeps admitted before closure may
+            // still be escalating groups absent from the shutdown snapshot.
+            drop(SWEEPS.write().unwrap());
+            ended
         })
     }
 
