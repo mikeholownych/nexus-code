@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
+import { syncBuiltinESMExports } from "node:module";
 import type { ChatMessage } from "../src/types.js";
 import { appendTaskMessages, MAX_TASK_MESSAGE_LOG_BYTES, readTaskMessages, TaskMessageLogError, TaskMessageLogLimitError, type TaskMessageCursor } from "../src/core/task_message_log.js";
 
@@ -230,4 +231,32 @@ test("displaced-offset recovery scans oversized orphan lines without accumulatin
   } finally { Buffer.concat = originalConcat; }
   t.diagnostic(`orphan_bytes_per_scan=${orphanBytes} scans=2 concatenated_bytes=${copiedBytes}`);
   assert.ok(copiedBytes <= orphanBytes * 2, `Recovery recopied ${copiedBytes} bytes while scanning two ${orphanBytes}-byte orphan lines`);
+}));
+
+test("the journal path must still name the synced file before returning a cursor", () => fixture((file, root) => {
+  const saved = path.join(root, "original");
+  const initial = [message("keep")];
+  const parent = appendTaskMessages(file, task, null, [], initial);
+  assert.ok(parent);
+  const sync = fs.fsyncSync;
+  let replaced = false;
+  fs.fsyncSync = fd => {
+    sync(fd);
+    if (!replaced && fs.fstatSync(fd).isFile()) {
+      fs.renameSync(file, saved);
+      fs.writeFileSync(file, "replacement", { mode: 0o600 });
+      replaced = true;
+    }
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => appendTaskMessages(file, task, parent, initial, [...initial, message("pending")]),
+      /journal changed during publication/);
+  } finally {
+    fs.fsyncSync = sync;
+    syncBuiltinESMExports();
+  }
+  assert.equal(replaced, true);
+  assert.equal(fs.readFileSync(file, "utf8"), "replacement");
+  assert.deepEqual(readTaskMessages(saved, task, parent), initial);
 }));

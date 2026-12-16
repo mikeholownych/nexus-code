@@ -499,3 +499,45 @@ for (const operation of ["recordMilestone", "recordCandidateAndReceipt", "recove
     else assert.equal(recovered.status, "interrupted");
   }));
 }
+
+for (const code of ["EINVAL", "ENOTSUP", "EIO"]) {
+  test(`journal directory ${code} blocks first publication, retry and subsequent updates`, () => fixture((manager, state) => {
+    const primary = manager.getStateFilePath(state.taskId);
+    const log = manager.getMessageLogFilePath(state.taskId);
+    const sync = fs.fsyncSync;
+    let failures = 0;
+    const failDirectory = (fd: number) => {
+      if (fs.fstatSync(fd).isDirectory()) {
+        failures++;
+        throw Object.assign(new Error("injected journal directory sync failure"), { code });
+      }
+      sync(fd);
+    };
+    const attempt = (next: DurableTaskState) => {
+      fs.fsyncSync = failDirectory;
+      syncBuiltinESMExports();
+      try {
+        assert.throws(() => manager.saveTaskState(next), TaskStateWriteError);
+      } finally {
+        fs.fsyncSync = sync;
+        syncBuiltinESMExports();
+      }
+    };
+    // File existence after an interrupted creation cannot prove that its directory entry was synced.
+    for (let i = 1; i <= 2; i++) {
+      attempt({ ...state });
+      assert.equal(failures, i);
+      assert.ok(fs.existsSync(log));
+      assert.equal(fs.existsSync(primary), false);
+    }
+    manager.saveTaskState(state);
+    const before = fs.readFileSync(primary);
+    attempt({ ...state, messages: [...state.messages, { role: "assistant", content: "unpublished" }] });
+    assert.equal(failures, 3);
+    assert.deepEqual(fs.readFileSync(primary), before);
+    assert.deepEqual(manager.loadTaskState(state.taskId).messages, state.messages);
+    const retry: DurableTaskState = { ...state, messages: [...state.messages, { role: "assistant", content: "retry" }] };
+    manager.saveTaskState(retry);
+    assert.deepEqual(manager.loadTaskState(state.taskId).messages, retry.messages);
+  }));
+}
