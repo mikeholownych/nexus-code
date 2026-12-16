@@ -29,16 +29,26 @@ fn run(script: &str, timeout: u64) -> Value {
 }
 
 #[test]
-fn leader_exit_does_not_disable_timeout_for_an_inherited_terminal() {
+fn leader_exit_with_an_inherited_terminal() {
+    inherited_terminal(false);
+}
+
+#[test]
+fn descendant_holds_terminal_after_leader_closes_its_descriptors() {
+    inherited_terminal(true);
+}
+
+fn inherited_terminal(keep_session: bool) {
     // Keep the leader until the child has installed both dispositions.
     // A finite sleep also bounds the fixture on the unfixed worker.
-    let result = run(
-        r#"
+    let script = r#"
 import os, signal, time
 r, w = os.pipe()
 if os.fork() == 0:
     os.close(r)
-    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    # On Darwin let the kernel end this child when the tty is revoked.
+    if keep_session or os.uname().sysname != "Darwin":
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, lambda *_: os.write(1, b"term-seen\n"))
     os.write(1, b"child-ready\n")
     os.write(w, b"1")
@@ -47,12 +57,27 @@ if os.fork() == 0:
     os._exit(0)
 os.close(w)
 assert os.read(r, 1) == b"1"
+if keep_session:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    os.closerange(0, 3)
+    os.wait()
 os._exit(0)
-"#,
-        2,
-    );
+"#;
+    let keep = if keep_session { "True" } else { "False" };
+    let result = run(&format!("keep_session = {keep}\n{script}"), 2);
     let out = result["stdout"].as_str().unwrap();
     assert!(out.contains("child-ready"), "{result}");
+    // Darwin revokes the controlling tty on session leader exit (XNU
+    // kern_exit.c, VNOP_REVOKE). There is then no terminal left to drain.
+    // The companion case keeps the session alive with only the child
+    // holding the slave and requires TERM and timeout on every platform.
+    if cfg!(target_os = "macos") && !keep_session {
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["timed_out"], false, "{result}");
+        assert_eq!(result["cancelled"], false, "{result}");
+        assert!(!out.contains("natural-exit"), "{result}");
+        return;
+    }
     assert!(out.contains("term-seen"), "{result}");
     assert!(!out.contains("natural-exit"), "{result}");
     assert_eq!(result["timed_out"], true);
