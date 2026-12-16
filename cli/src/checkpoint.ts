@@ -807,15 +807,29 @@ export class CheckpointManager {
     const directoryTargets = relativePaths.filter((relativePath) =>
       lstatOrAbsent(path.join(this.workspace, relativePath))?.isDirectory(),
     );
-    if (directoryTargets.length === 0) return;
-
-    const changedPaths = gitNulEntries(execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-renames", "--name-only", "-z", gitRef, "--"], {
+    // Checkout can change which files clean -fd may remove even without
+    // a directory obstruction. Check the current rules before any mutation.
+    const changedPaths = gitNulEntries(execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-renames", "--name-only", "-z", gitRef, "--", "."], {
       cwd: this.workspace,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
     })).map((entry) => entry.toString("utf8"));
     if (changedPaths.some((relativePath) => path.basename(relativePath) === ".gitignore")) {
       throw new Error("Checkpoint Git ignore rules differ from the current worktree");
+    }
+
+    // An ignored file can occupy a path removed from the index after capture.
+    // Ask Git for ignored *untracked* entries so ordinary tracked edits remain
+    // restorable even when an exclude pattern now matches their names.
+    const ignored = new Set(gitNulEntries(execFileSync("git", [
+      "-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored",
+      "--exclude-standard", "--directory", "-z", "--", ".",
+    ], { cwd: this.workspace, encoding: "buffer", maxBuffer: 64 * 1024 * 1024 }))
+      .map(entry => entry.toString("utf8").replace(/\/$/, "")));
+    for (const target of relativePaths) {
+      for (let part = target; part && part !== "."; part = path.posix.dirname(part)) {
+        if (ignored.has(part)) throw new Error("Checkpoint restore refuses an ignored untracked collision; workspace was not changed");
+      }
     }
 
     for (const relativePath of directoryTargets) {
@@ -1154,10 +1168,13 @@ export class CheckpointManager {
     const list = this.listCheckpoints();
     if (list.length === 0) return null;
     const cleanId = id.trim().toLowerCase();
-    const found = list.find(
-      (cp) => cp.id.toLowerCase() === cleanId || cp.id.toLowerCase().includes(cleanId) || cp.name.toLowerCase().includes(cleanId)
+    if (!cleanId) return null;
+    const exact = list.find(cp => cp.id.toLowerCase() === cleanId);
+    if (exact) return exact;
+    const matches = list.filter(cp =>
+      cp.id.toLowerCase().includes(cleanId) || cp.name.toLowerCase().includes(cleanId)
     );
-    return found || null;
+    return matches.length === 1 ? matches[0] : null;
   }
 
   public getDiff(checkpointId: string, baseCheckpointId?: string): { success: boolean; diff: string; error?: string } {
@@ -1170,7 +1187,7 @@ export class CheckpointManager {
 
     if (this.isGit && cpTarget.gitRef) {
       try {
-        if (baseCheckpointId) {
+        if (baseCheckpointId !== undefined) {
           const cpBase = this.getCheckpoint(baseCheckpointId);
           if (!cpBase || !cpBase.gitRef) {
             return { success: false, diff: "", error: `Base checkpoint '${baseCheckpointId}' not found.` };
@@ -1285,11 +1302,18 @@ export class CheckpointManager {
   }
 
   public restore(id: string): { success: boolean; message: string } {
+    // The manager can outlive a git init or the removal of repository metadata.
+    this.checkGit();
+    this.repositoryRootCache = undefined;
+    this.workspacePrefixCache = undefined;
     const untrusted = this.untrustedReason();
     if (untrusted) return { success: false, message: `Rollback refused: ${this.workspace} is not a trusted worktree (${untrusted}); the workspace was not changed` };
     const cp = this.getCheckpoint(id);
     if (!cp) {
       return { success: false, message: `Checkpoint '${id}' not found.` };
+    }
+    if (!cp.gitRef && this.isGit) {
+      return { success: false, message: "Rollback refused: a plain directory checkpoint cannot replace a Git workspace; workspace was not changed" };
     }
     if (cp.gitRef && !this.isGit) {
       return { success: false, message: `Rollback failed: checkpoint '${cp.id}' requires its Git repository metadata; workspace was not changed` };
