@@ -53,6 +53,7 @@ import {
   auditPathProblem,
   auditWorkspaceSha256,
   buildAuditManifest,
+  hasFlightRecordingGap,
   readChainedLogRecords,
   writeAuditBundle,
   type AuditBundleArtefact,
@@ -441,6 +442,10 @@ function flightArtefact(stem: string, read: Buffer, selection: "explicit" | "tim
 
   let bundled = whole;
   if (whole.length > copyBytes) {
+    // The current manifest records the source head and size, but the verifier
+    // can only inspect the bundled bytes for recording gaps and broken links.
+    const failure = hasFlightRecordingGap(source.records) ? "a recording gap" : verdict.status === "broken" ? "a broken chain" : undefined;
+    if (failure) throw new AuditExportError("error", `${artefactPath} contains ${failure}. A bounded excerpt cannot preserve the source failure. Nothing was exported.`);
     const cut = whole.lastIndexOf(10, copyBytes - 1);
     if (cut === -1) return left(`its first record alone is larger than the ${copyBytes} bytes a bundle copies of a flight log`);
     bundled = whole.subarray(0, cut + 1);
@@ -511,22 +516,30 @@ function collectFlights(
     return none(`the workspace's .nexus/flights could not be listed (${errorCode(err)})`);
   }
   let selected = 0;
+  let indeterminate = false;
   for (const name of names) {
     const stem = name.slice(0, -".flightlog".length);
     if (auditIdProblem(stem) !== undefined) continue;
     const result = readOnce(path.join(flightsDir!, name), AUDIT_LIMITS.fileBytes, {
       firstLine: (line) => {
         const at = flightStart(line);
-        return at !== undefined && at >= window.from && at <= window.to;
+        if (at === undefined) {
+          indeterminate = true;
+          return false;
+        }
+        return at >= window.from && at <= window.to;
       },
     });
     if ("declined" in result) continue;
     if ("bytes" in result) {
       selected++;
       add(flightArtefact(stem, result.bytes, "time_window", copyBytes));
-    } else omitted.push({ artefact: "flights", reason: `a flight log of the workspace was not read (${result.detail}), so whether it belongs to this subject is not known` });
+    } else {
+      omitted.push({ artefact: "flights", reason: `a flight log of the workspace was not read (${result.detail}), so whether it belongs to this subject is not known` });
+    }
   }
-  if (selected === 0) return none(`no flight log in the workspace started between ${window.text} (the time window of this subject); name one with --flight if it should be included`);
+  if (indeterminate) omitted.push({ artefact: "flights", reason: "at least one flight was left out because its start time could not be determined from its first record; name it with --flight to include it explicitly" });
+  if (selected === 0 && omitted.length === 0) return none(`no flight log in the workspace started between ${window.text} (the time window of this subject); name one with --flight if it should be included`);
   return { logs, omitted };
 }
 
