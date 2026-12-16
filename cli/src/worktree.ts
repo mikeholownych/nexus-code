@@ -605,43 +605,28 @@ export class WorktreeManager {
   /**
    * Completely destroys an ephemeral worktree without affecting the main working tree.
    */
-  public discardWorktree(taskId: string): { success: boolean; error?: string } {
+  public discardWorktree(taskId: string): { success: boolean; error?: string; checkoutRemoved?: true } {
     const worktreePath = path.join(this.getWorktreesBaseDir(), taskId);
     const branch = `nexus/${taskId}`;
 
     try {
-      // Force remove worktree
-      if (fs.existsSync(worktreePath)) {
-        try {
-          execFileSync("git", ["worktree", "remove", "--force", worktreePath], {
-            cwd: this.gitRoot,
-            encoding: "utf-8",
-            stdio: ["ignore", "pipe", "pipe"],
-          });
-        } catch {
-          // If worktree command fails, remove directory manually and prune
-          fs.rmSync(worktreePath, { recursive: true, force: true });
-          execFileSync("git", ["worktree", "prune"], { cwd: this.gitRoot, stdio: "ignore" });
-        }
+      const entry = openRepo(this.gitRoot).entries.find(item => item.path === worktreePath);
+      if (!entry || entry.isMain || entry.branch !== branch || !this.isLinkedWorktree(worktreePath)) {
+        return { success: false, error: `Cannot discard: expected a registered task checkout on ${printable(branch)}.` };
       }
 
-      // Force delete speculative branch
+      // A single --force permits dirty task files but respects Git's worktree lock.
+      // Never bypass a refusal or prune unrelated, temporarily unavailable checkouts.
+      pinnedGit(this.gitRoot, ["worktree", "remove", "--force", "--end-of-options", worktreePath]);
       try {
-        execFileSync("git", ["branch", "-D", branch], {
-          cwd: this.gitRoot,
-          encoding: "utf-8",
-          stdio: ["ignore", "pipe", "ignore"],
-        });
-      } catch {
-        // Branch may have already been deleted
+        pinnedGit(this.gitRoot, ["branch", "-D", "--", branch]);
+      } catch (err) {
+        return {
+          success: false,
+          checkoutRemoved: true,
+          error: `Task checkout removed, but deleting branch ${printable(branch)} failed: ${String(err)}`,
+        };
       }
-
-      // Run prune
-      execFileSync("git", ["worktree", "prune"], {
-        cwd: this.gitRoot,
-        stdio: "ignore",
-      });
-
       return { success: true };
     } catch (err: any) {
       return { success: false, error: err.message };

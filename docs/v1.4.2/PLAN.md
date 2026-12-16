@@ -131,6 +131,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR87 · D173** after #1434 at `42db7a301`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Reject destination drift before preparing a commit. Preserve task staging through failed preparation. At `2e9867a76`, direct probes passed 10/10 per Node version (base 5/10). Use a private index and an unattached commit to preserve source HEAD through conflicts. Pass -S when commit.gpgSign is enabled because commit-tree alone ignores that setting. Automated execution pending.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR88 · D174–175** after #1437 at `fa76e604a`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve Git refusals and unrelated registrations. Add optional `checkoutRemoved?: true` on discard failure after checkout removal so the agent can distinguish a retained branch from a live checkout without parsing Git errors. **Integration gate for Claude** in `cli/src/agent.ts:1409–1415` return on success or checkoutRemoved before restoring a binding. D176 merge recovery and durable restart tests remain open.
+
 ### Integration order
 
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.
