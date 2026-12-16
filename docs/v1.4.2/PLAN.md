@@ -108,6 +108,8 @@ Implement [bounded storage and schemas](../DURABLE_MEMORY_V1_4_2.md#bounded-stor
 
 Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification) with Node 22/24, Rust codec and inspector tests, disposable linked worktrees and isolated operator homes. Cover local and SSH separation. Require a current receipt after changing a project fact or promoting a rule. Preserve protected records on rollback and refuse incompatible active-state writes.
 
+**[IN_PROGRESS - codex] [owner: codex] DM1 conversation journal** from `da4ac8588`. Scope `cli/src/core/task_message_log.ts`, `cli/test/task_message_log.test.ts`, `cli/test/task_state_v2.test.ts`, `docs/evidence/v1.4.2/DM1/journal/README.md` and `docs/v1.4.2/PLAN.md`. The sidecar owns persistence per DURABLE_MEMORY_V1_4_2.md lines 31 and 85–91. Require a durable journal before publishing its cursor, including a retry after incomplete creation. Keep the schema 2 envelope and cursor unchanged. Archive and envelope durability remain separate.
+
 #### Priority coverage
 
 - **M1 · P0 · GOAL2–3, stages 0–2.** Extend `core/state.ts`, `session.ts`, `core/durable_file.ts`, `core/operation_runner_persistence.ts`, `core/objective.ts` and `agent.ts`. Rebuild the same working set after two compactions, restart, `--resume` and `--continue`. Compare IDs, outstanding checks, edits, blockers and opt-in usage. Kill between archive, operation and session commits. Require a consistent revision or an explicit recovery stop, zero duplicate effects and no charge for downtime.
