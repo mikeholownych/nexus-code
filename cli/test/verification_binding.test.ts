@@ -19,6 +19,36 @@ import { SidecarServer } from "../src/sidecar.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { startGateway, makeRepo, makeHome, Reply } from "./helpers/fixtures.js";
 
+test("a node test glob binds the baseline files it names and not the rest of the tree", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-glob-bind-"));
+  fs.writeFileSync(path.join(root, "slugify.js"), "exports.slugify = (t) => t;\n");
+  const slug = 'const { slugify } = require("../slugify.js");\n';
+  const nested = 'const { slugify } = require("../../slugify.js");\n';
+  const tests = new Map([
+    ["test/slugify.test.js", slug],
+    ["test/other.test.js", 'const test = require("node:test");\n'],
+    ["test/nested/slugify.test.js", nested],
+  ]);
+  const report = "# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1\n";
+  const scope = new Set(["slugify.js"]);
+  const onlyNested = new Map([
+    ["test/other.test.js", 'const test = require("node:test");\n'],
+    ["test/nested/slugify.test.js", nested],
+  ]);
+  try {
+    const bound = (command: string, baseline = tests) => isVerifierDeliverableBound(root, ["slugify.js"], command, report, scope, baseline);
+    assert.equal(bound("node --test test/*.test.js"), true);
+    assert.equal(bound("env -u NODE_TEST_CONTEXT node --test test/*.test.js"), true);
+    assert.equal(bound("node --test 'test/slug*.test.js'"), true);
+    assert.equal(bound("node --test test/other*.test.js"), false);
+    assert.equal(bound("node --test test/*.test.js", onlyNested), false);
+    assert.equal(bound("node --test test/nested/*.test.js", onlyNested), true);
+    assert.equal(isFilteredVerifierCommand("node --test test/*.test.js"), true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("explicit runner targets and unknown selection syntax never qualify as a full suite", () => {
   for (const command of [
     "node --test test/other.test.mjs", "node --test --test-shard=1/2", "node --test 'test/*.mjs'",

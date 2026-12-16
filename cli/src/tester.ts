@@ -864,9 +864,50 @@ function summarizeTestRun(command: string, success: boolean, rawOutput: string):
   };
 }
 
-// Parse only direct runner arguments we can attribute to a file. Unknown flags,
-// shell expressions and globs must never become evidence of a full run.
+// Parse only direct runner arguments we can attribute to a file. Unknown flags
+// and shell expressions must never become evidence of a full run. A `*` or `?`
+// path is a filtered selection of the files it names, not every test in the tree.
 type TestSelection = { files: string[]; filtered: boolean; runner: "node" | "pytest" };
+
+/** One path segment of a `*` / `?` glob. `*` does not cross `/`. No RegExp is built from the pattern. */
+function segmentGlobMatches(filename: string, pattern: string): boolean {
+  let fi = 0;
+  let pi = 0;
+  let starFi = -1;
+  let starPi = -1;
+  while (fi < filename.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === filename[fi])) {
+      fi++;
+      pi++;
+      continue;
+    }
+    if (pi < pattern.length && pattern[pi] === "*") {
+      starPi = pi++;
+      starFi = fi;
+      continue;
+    }
+    if (starPi !== -1) {
+      pi = starPi + 1;
+      fi = ++starFi;
+      continue;
+    }
+    return false;
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi++;
+  return pi === pattern.length;
+}
+
+function pathGlobMatches(pattern: string, file: string): boolean {
+  const normalize = (value: string) => value.replace(/\\/g, "/").replace(/^\.\//, "");
+  const left = normalize(pattern);
+  const right = normalize(file);
+  if (!left || !right || left.length > 256 || right.length > 512 || left.includes("..")) return false;
+  const pat = left.split("/");
+  const parts = right.split("/");
+  if (pat.length !== parts.length) return false;
+  return pat.every((segment, index) => segmentGlobMatches(parts[index], segment));
+}
+
 function selectedTests(command: string): TestSelection | undefined {
   const node = /(?:^|[\s/])node(?:\.exe)?\s+(.*?)--test(?=\s|$)/.exec(command);
   const pytest = /(?:^|[\s/])pytest(?=\s|$)/.exec(command);
@@ -888,7 +929,7 @@ function selectedTests(command: string): TestSelection | undefined {
     }
     if (node && token === "--experimental-test-coverage") continue;
     if (!node && /^-(?:q+|v+|s|x)$/.test(token)) continue;
-    if (token.startsWith("-") || !/^[\w./-]+$/.test(token)) return unknown;
+    if (token.startsWith("-") || !/^[\w./?*\-]+$/.test(token)) return unknown;
     files.push(token);
   }
   // A name-only reporter does not identify which of several files supplied a match.
@@ -2238,7 +2279,7 @@ export function isVerifierDeliverableBound(
     if (wrappers.has(testFileRel)) return false;
     if (selection?.filtered) {
       // Neither output text nor a filter value can select an extra file.
-      if (!selection.files.some(file => rel(file) === testFileRel)) return false;
+      if (!selection.files.some(file => pathGlobMatches(rel(file), testFileRel))) return false;
       if (selection.runner === "pytest") {
         return isPythonTestExecutionCandidate(root, testFileRel, "pytest", baselineHasPytestPlugins);
       }
