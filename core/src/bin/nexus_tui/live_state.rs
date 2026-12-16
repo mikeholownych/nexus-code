@@ -2078,7 +2078,10 @@ impl LiveState {
         let before = self.composer.text().to_owned();
         let result = change(self);
         // An explicit submit during completion confirms the new draft itself.
-        self.submit_when_ready |= self.composer.text() == before;
+        // A protocol failure cancels the queue even when the text is unchanged.
+        if !matches!(self.link, Link::Crashed { .. }) {
+            self.submit_when_ready |= self.composer.text() == before;
+        }
         result
     }
 
@@ -4940,6 +4943,22 @@ mod tests {
             assert_eq!(state.composer.text(), draft);
             assert!(state.take_outbox().is_empty());
         }
+    }
+
+    #[test]
+    fn incompatible_hello_cancels_confirmation_across_restart() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "x");
+        state.on_key(key(KeyCode::Enter));
+        assert!(state.submit_when_ready);
+        state.apply(ev(r#"{"v":1,"type":"hello","protocol":2,"pid":1}"#));
+        assert!(matches!(state.link, Link::Crashed { .. }));
+        assert!(!state.submit_when_ready);
+        state.restarted();
+        state.apply(hello_with(&[]));
+        state.apply(ev(IDLE_STATE));
+        assert_eq!(state.composer, "x");
+        assert!(state.take_outbox().is_empty());
     }
 
     #[test]
