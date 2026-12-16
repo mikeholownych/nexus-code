@@ -1,6 +1,6 @@
 //! Multi-line prompt editor for the live composer: a text buffer with a grapheme-aware cursor, readline-style
 //! editing, and in-memory prompt history. Pure; the view asks it for a wrapped layout.
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 const HISTORY_LIMIT: usize = 200;
@@ -160,7 +160,7 @@ impl Composer {
         let token = char::from_u32(TOKEN_BASE + number).expect("private-use code point");
         self.edited();
         self.text.insert(self.cursor, token);
-        self.cursor += token.len_utf8();
+        self.place_after_edit(self.cursor + token.len_utf8());
     }
 
     /// The paste whose placeholder is just before the cursor, else just after it.
@@ -203,7 +203,7 @@ impl Composer {
         };
         self.edited();
         self.text.replace_range(at..at + token.len_utf8(), &content);
-        self.cursor = at + content.len();
+        self.place_after_edit(at + content.len());
         true
     }
 
@@ -270,7 +270,7 @@ impl Composer {
         }
         self.edited();
         self.text.insert_str(self.cursor, &clean);
-        self.cursor += clean.len();
+        self.place_after_edit(self.cursor + clean.len());
     }
 
     pub fn backspace(&mut self) {
@@ -426,10 +426,14 @@ impl Composer {
             }
             if offset == self.cursor {
                 if used >= room {
-                    rows.push(String::new());
-                    used = 0;
+                    // A following newline already supplies the next row.
+                    cursor = (rows.len(), 0);
+                    if offset == self.text.len() {
+                        rows.push(String::new());
+                    }
+                } else {
+                    cursor = (rows.len() - 1, column(used));
                 }
-                cursor = (rows.len() - 1, column(used));
             }
         }
         ComposerLayout { rows, cursor }
@@ -450,8 +454,22 @@ impl Composer {
         if start < end {
             self.edited();
             self.text.replace_range(start..end, "");
-            self.cursor = start;
+            self.place_after_edit(start);
         }
+    }
+
+    /// An edit can join the text on either side into one grapheme. Keep the caret
+    /// after that grapheme so Backspace and Left operate on the full cluster.
+    fn place_after_edit(&mut self, at: usize) {
+        let mut cursor = GraphemeCursor::new(at, self.text.len(), true);
+        self.cursor = if cursor.is_boundary(&self.text, 0).expect("complete draft") {
+            at
+        } else {
+            cursor
+                .next_boundary(&self.text, 0)
+                .expect("complete draft")
+                .unwrap_or(self.text.len())
+        };
     }
 
     fn previous_boundary(&self) -> Option<usize> {
@@ -788,6 +806,83 @@ mod tests {
             "second!",
             "editing a recalled prompt makes it the draft"
         );
+    }
+
+    fn assert_position(c: &Composer, byte: usize, row: usize, column: u16) {
+        assert_eq!(c.cursor(), byte);
+        assert_eq!(c.layout(20).cursor, (row, column));
+    }
+
+    #[test]
+    fn edits_joining_graphemes_keep_the_cursor_after_the_cluster() {
+        let mut c = typed("a👩💻");
+        c.left();
+        assert_position(&c, 5, 0, 3);
+        c.insert("\u{200d}");
+        assert_position(&c, 12, 0, 3);
+        c.left();
+        assert_position(&c, 1, 0, 1);
+        c.right();
+        assert_position(&c, 12, 0, 3);
+        c.backspace();
+        assert_eq!(c.text(), "a");
+        assert_position(&c, 1, 0, 1);
+
+        let mut c = typed("a👩\u{200d}\n💻");
+        c.left();
+        assert_position(&c, 9, 1, 0);
+        c.backspace();
+        assert_position(&c, 12, 0, 3);
+
+        let mut c = typed("a\n\u{301}b");
+        c.line_start();
+        assert_position(&c, 2, 1, 0);
+        c.left();
+        assert_position(&c, 1, 0, 1);
+        c.delete();
+        assert_position(&c, 3, 0, 1);
+        c.left();
+        assert_position(&c, 0, 0, 0);
+        c.right();
+        assert_position(&c, 3, 0, 1);
+    }
+
+    #[test]
+    fn expanding_a_paste_can_join_the_following_emoji() {
+        let mut c = typed("💻");
+        c.left();
+        assert_position(&c, 0, 0, 0);
+        c.paste("a\n👩\u{200d}");
+        assert_eq!(c.cursor(), 4);
+        assert_eq!(
+            c.layout(80).cursor,
+            (0, c.pastes()[0].row_label().width() as u16)
+        );
+        assert!(c.expand_paste_at_cursor());
+        assert_position(&c, 13, 1, 2);
+        c.left();
+        assert_position(&c, 2, 1, 0);
+        c.right();
+        assert_position(&c, 13, 1, 2);
+    }
+
+    #[test]
+    fn full_line_before_a_newline_does_not_gain_a_cursor_row() {
+        for first in ["abc", "a界"] {
+            let mut c = Composer::from(format!("{first}\nxyz").as_str());
+            assert_eq!(c.layout(5).rows, [first, "xyz", ""]);
+            assert_eq!(c.layout(5).cursor, (2, 0));
+            c.up();
+            c.line_end();
+            for byte in [first.len(), first.len() + 1] {
+                assert_eq!(c.cursor(), byte);
+                assert_eq!(c.layout(5).rows, [first, "xyz"]);
+                assert_eq!(c.layout(5).cursor, (1, 0));
+                c.right();
+            }
+            assert_eq!(c.cursor(), first.len() + 2);
+            assert_eq!(c.layout(5).cursor, (1, 1));
+        }
     }
 
     #[test]
