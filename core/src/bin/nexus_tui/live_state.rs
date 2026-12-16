@@ -3267,6 +3267,19 @@ impl LiveState {
             ),
             _ => (false, DiffViewMode::Unified, false, true),
         };
+        // Refresh replaces the request ID, but an unresolved inspector selection
+        // still belongs to the session that supplied it, even after reconnect.
+        let mut session_id = self.session.session_id.clone().unwrap_or_default();
+        let mut requested_path = None;
+        if refresh
+            && scope == SessionScope::Session
+            && let Some(Overlay::Review(review)) = &self.overlay
+            && let Some(session) = &review.session
+            && let Some(path) = &session.requested_path
+        {
+            requested_path = Some(path.clone());
+            session_id.clone_from(&session.snapshot.session_id);
+        }
         self.panel_seq += 1;
         let request = format!("d{}", self.panel_seq);
         let unavailable = self.link != Link::Ready;
@@ -3286,11 +3299,11 @@ impl LiveState {
             view_mode,
             compact_context,
             session: Some(Box::new(SessionReviewData {
-                requested_path: None,
+                requested_path,
                 snapshot: diff_view::SessionDiffSnapshot {
                     version: 1,
                     scope: scope.as_arg().into(),
-                    session_id: self.session.session_id.clone().unwrap_or_default(),
+                    session_id,
                     turn_id: None,
                     workspace: self.session.workspace_name.clone(),
                     freshness: if self.session.busy {
@@ -8023,6 +8036,36 @@ mod tests {
             r#"{"v":1,"type":"error","id":"t2","code":"INTERNAL","message":"boom"}"#,
         ));
         assert!(state.sent_prompt.is_none());
+    }
+
+    #[test]
+    fn refreshing_an_unanswered_inspector_request_preserves_its_original_session() {
+        let mut state = ready();
+        state.session.session_id = Some("s1".into());
+        let Some(Action::Send(Command::Slash { id: first, .. })) =
+            state.open_inspector_review("wanted.ts".into())
+        else {
+            panic!("missing inspector request");
+        };
+        state.session.session_id = Some("s2".into());
+        let Some(Action::Send(Command::Slash { id, args, .. })) =
+            state.on_key(key(KeyCode::Char('r')))
+        else {
+            panic!("missing refresh");
+        };
+        assert_ne!(first, id);
+        assert_eq!(args, "--review-json session --refresh");
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("review closed");
+        };
+        let session = review.session.as_ref().unwrap();
+        assert_eq!(session.requested_path.as_deref(), Some("wanted.ts"));
+        assert_eq!(session.snapshot.session_id, "s1");
+        state.open_session_review(SessionScope::Working, false);
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("review closed");
+        };
+        assert!(review.session.as_ref().unwrap().requested_path.is_none());
     }
 
     #[test]
