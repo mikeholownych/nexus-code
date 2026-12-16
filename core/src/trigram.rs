@@ -137,6 +137,7 @@ impl TrigramIndex {
         }
         for window in folded.as_bytes().windows(3) {
             let key = [window[0], window[1], window[2]];
+            // Enforce the aggregate entry budget: once full, do not add new trigram keys.
             if !self.index.contains_key(&key) && self.index.len() >= self.max_index_entries {
                 self.scan_always.insert(path.to_owned());
                 break;
