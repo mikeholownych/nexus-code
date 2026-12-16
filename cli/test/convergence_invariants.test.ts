@@ -182,7 +182,7 @@ const COVERING = 'test -s impl.txt && echo "✔ impl.txt has content" && echo "�
 const VERIFIED_FIXTURE_FILES = {
   "test/impl.test.mjs": 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { value } from "../impl.mjs";\ntest("implementation deliverable", () => assert.equal(value, "updated"));\n',
 };
-const VERIFIED_FIXTURE_VERIFIER = "node --test test/impl.test.mjs && echo 'ℹ tests 1'";
+const VERIFIED_FIXTURE_VERIFIER = "node --test test/impl.test.mjs";
 const writeImplementation = (): Reply => ({ tools: [{ name: "write_file", args: { path: "impl.mjs", content: 'export const value = "updated";\n' } }] });
 
 const BEHAVIOURS: Record<string, { script: (r: Req) => Reply; verifier?: string; files?: Record<string, string>; deliverables?: string[]; succeeds: boolean; outcome: string; reason?: string }> = {
