@@ -1,3 +1,4 @@
+import { judgeIndependenceImpl } from "../src/core/completion_oracle.js";
 import { spawnSync } from "node:child_process";
 import { afterToolCall, type ExecutedToolCall } from "../src/core/tool_pipeline.js";
 import { createLedger } from "../src/core/objective.js";
@@ -90,6 +91,52 @@ test("product case", () => writeFileSync("ran", value));`],
         assert.equal(attempt?.status, executed ? "PASSED" : "FAILED", command);
         assert.equal(attempt?.isDeliverableBound, bound, command);
       }
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("independence requires an executed case in a complete runner report", async () => {
+  const tap = (passed: number, skipped: number) =>
+    `# tests ${passed + skipped}\n# suites 0\n# pass ${passed}\n# fail 0\n# cancelled 0\n# skipped ${skipped}\n# todo 0\n`;
+  const skip = "Ran 1 test in 0.001s\n\nOK (skipped=1)\n";
+  const pass = "Ran 1 test in 0.001s\n\nOK\n";
+  const cases: [string, boolean][] = [
+    [skip + skip, false], [skip + pass, true], [pass + skip, true],
+    [skip + "Ran 2 tests in 0.002s\n\nOK (skipped=1, expected failures=1)", true],
+    [skip + "Ran 1 test in 0.001s\n", false],
+    [tap(0, 1) + tap(1, 0), true], [tap(1, 0) + tap(0, 1), true],
+    [(tap(0, 0) + tap(1, 0)).replaceAll("\n", "\r\n"), true],
+    [tap(0, 0) + tap(0, 1), false],
+    [tap(0, 1) + "# tests 1\n# suites 0\n# pass 1\n", false],
+    ["ok 1 - test/empty.test.mjs\n" + tap(1, 0) + tap(1, 0), true],
+    ["2 passed in 0.01s", true], ["2 passed, 1 warning in 0.12s", true],
+    ["1 failed, 2 skipped in 1.00s", true], ["1 skipped in 0.12s", false],
+    ["no tests ran in 0.03s", false], ["He said 2 passed in 0.01s", false],
+    ["2 passed in 0.01s according to the log", false],
+    ["==== 1 passed in 0.03s ====", true],
+  ];
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-reports-"));
+  try {
+    fs.writeFileSync(path.join(root, "test.js"), "// edited");
+    const makefile = "test:\n\ttrue\n";
+    fs.writeFileSync(path.join(root, "Makefile"), makefile);
+    for (const [report, executed] of cases) {
+      assert.equal(hasExecutedTests(report), executed, report);
+      // Force the baseline-copy path. Isolate execution evidence from exit status.
+      const decision = await judgeIndependenceImpl.call({
+        config: { workspace: root },
+        changeBaseline: {
+          command: "make test", failed: true,
+          tests: new Map([["test.js", "// before"]]),
+          verifier: new Map([["Makefile", makefile]]),
+        },
+        ensureVerifierApproved: async () => true,
+        activity() {},
+        bridge: { executeTool: async () => ({ success: true, output: JSON.stringify({ exit_code: 0, stdout: report }) }) },
+      }, "make test", 5);
+      assert.equal(decision.independent, executed, report);
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

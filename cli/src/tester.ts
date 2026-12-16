@@ -964,14 +964,16 @@ export function hasExecutedTests(rawOutput: string): boolean {
   }
 
   // Node 20's default node:test reporter uses TAP summary lines; Node 22+ may emit the spec summary above.
-  const nodeTap = rawOutput.match(
-    /(?:^|\n)# tests (\d+)\r?\n# suites \d+\r?\n# pass (\d+)\r?\n# fail (\d+)\r?\n# cancelled (\d+)\r?\n# skipped (\d+)\r?\n# todo (\d+)(?:\r?\n# duration_ms [\d.]+)?(?=\r?\n|$)/
+  const nodeTap = rawOutput.matchAll(
+    /(?:^|\n)# tests (\d+)\r?\n# suites \d+\r?\n# pass (\d+)\r?\n# fail (\d+)\r?\n# cancelled (\d+)\r?\n# skipped (\d+)\r?\n# todo (\d+)(?:\r?\n# duration_ms [\d.]+)?(?=\r?\n|$)/g
   );
-  if (nodeTap) {
-    const passed = Number(nodeTap[2]);
-    const failed = Number(nodeTap[3]);
-    return passed + failed > nodeFileWrappers(rawOutput).length;
+  let start = 0;
+  for (const summary of nodeTap) {
+    const report = rawOutput.slice(start, summary.index);
+    if (Number(summary[2]) + Number(summary[3]) > nodeFileWrappers(report).length) return true;
+    start = summary.index + summary[0].length;
   }
+  if (start > 0) return false;
 
   // 2. Cargo (Rust)
   const cargo = [...rawOutput.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed/g)];
@@ -997,25 +999,26 @@ export function hasExecutedTests(rawOutput: string): boolean {
     return false;
   }
 
-  // 5. Pytest
-  if (/collected 0 items|no tests ran/i.test(rawOutput)) return false;
-  const pytestPassed = rawOutput.match(/=+\s+.*?(\d+)\s+passed/);
-  const pytestFailed = rawOutput.match(/=+\s+.*?(\d+)\s+failed/);
-  if (pytestPassed || pytestFailed) {
-    const passed = Number(pytestPassed ? pytestPassed[1] : 0);
-    const failed = Number(pytestFailed ? pytestFailed[1] : 0);
-    return passed + failed > 0;
+  // 5. Pytest. Quiet and decorated reporters share the same counts and
+  // elapsed time. Match the complete line so prose cannot supply a pass.
+  const pytest = /^(?:=+ )?(\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|warnings?|errors?)(?:, \d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|warnings?|errors?))*) in \d+(?:\.\d+)?s(?: \([\d:]+\))?(?: =+)?$/gm;
+  let sawPytest = false;
+  for (const summary of rawOutput.matchAll(pytest)) {
+    sawPytest = true;
+    if (/\b[1-9]\d* (?:passed|failed)\b/.test(summary[1])) return true;
   }
-  if (/=+\s+\d+\s+skipped.*?=+/i.test(rawOutput)) return false;
+  if (sawPytest || /collected 0 items|no tests ran/i.test(rawOutput)) return false;
 
-  // 6. Python unittest: "Ran 3 tests in 0.001s" (it also prints "Ran 0 tests" when discovery finds nothing)
-  const unittest = [...rawOutput.matchAll(/^Ran (\d+) tests? in /gm)];
-  if (unittest.length) {
-    const totalRan = unittest.reduce((sum, m) => sum + Number(m[1]), 0);
-    const skippedMatch = rawOutput.match(/OK\s*\((?:.*?,\s*)?skipped=(\d+)\)/);
-    const skipped = skippedMatch ? Number(skippedMatch[1]) : 0;
-    return totalRan - skipped > 0;
+  // 6. Pair each unittest run with its own outcome, including any skipped
+  // count. A trailing "Ran" line alone does not establish execution.
+  const unittest = /^Ran (\d+) tests? in [\d.]+s\r?\n(?:\r?\n)*(?:OK|FAILED)(?: \(([^)\r\n]*)\))?$/gm;
+  let sawUnittest = false;
+  for (const run of rawOutput.matchAll(unittest)) {
+    sawUnittest = true;
+    const skipped = Number(run[2]?.match(/\bskipped=(\d+)/)?.[1] ?? 0);
+    if (Number(run[1]) > skipped) return true;
   }
+  if (sawUnittest) return false;
 
   // 7. Mocha
   const mochaPass = rawOutput.match(/^\s*(\d+)\s+passing\b/m);
