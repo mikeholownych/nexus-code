@@ -925,23 +925,16 @@ fn wait_for_background_exit(
     child.try_wait()
 }
 
-/// Best-effort process-group cleanup: SIGTERM first, then SIGKILL after a grace period. A numeric
-/// PGID does not identify the original group after it becomes empty. A reused ID may already refer
-/// to another group before a signal, or may be reused between signals, so cleanup can target a
-/// different group. This is best-effort cleanup, not an identity-preserving isolation boundary.
-/// Always reaps the shell.
+/// Called with an unreaped group leader. As in the TUI sidecar, keep the leader
+/// waitable until the last group signal. Reaping it early can release the PGID
+/// for reuse and cuts short the grace period of descendants still cleaning up.
+/// This does not cover descendants that have left the process group.
 fn terminate_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pgid = child.id() as libc::pid_t;
         unsafe { libc::killpg(pgid, libc::SIGTERM) };
-        let grace = Instant::now();
-        while grace.elapsed() < Duration::from_millis(500) {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        std::thread::sleep(Duration::from_millis(500));
         unsafe { libc::killpg(pgid, libc::SIGKILL) };
     }
     #[cfg(not(unix))]
@@ -1599,6 +1592,52 @@ mod tests {
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stdout).lines().count()
+    }
+
+    /// A shell can exit immediately on TERM while a descendant is still flushing state.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_allows_descendant_cleanup_after_shell_exit() {
+        let result = run_command(
+            RunCommandArgs {
+                command: "echo before; (trap 'sleep 0.15; echo saved; exit 0' TERM; echo ready; while :; do sleep 10; done) & wait".into(),
+                shell: "bash".into(),
+                timeout_secs: 1,
+                ..Default::default()
+            },
+            &std::env::current_dir().unwrap(),
+        )
+        .unwrap();
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, None);
+        assert_eq!(
+            result.stdout.lines().collect::<Vec<_>>(),
+            ["before", "ready", "saved"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escalation_reaps_a_term_resistant_group_leader() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let mut child = Command::new("bash")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 10"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        terminate_process_tree(&mut child);
+        assert_eq!(line.trim(), "ready");
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
     }
 
     /// D3: a timeout must end the whole process group, not only the shell; a descendant that inherited the
