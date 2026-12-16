@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -219,6 +220,19 @@ export class WorktreeManager {
     // With rename detection disabled, additions in the index-to-worktree
     // diff are intent-to-add entries. Ordinary untracked files are absent.
     const intent = gitBytes(source.worktreePath, [...diff, "--name-only", "--diff-filter=A", "-z"], { maxBuffer: maxPatchBytes }).stdout;
+    const intentModes = new Map<string, string>();
+    if (intent.length) {
+      const index = gitBytes(source.worktreePath, ["ls-files", "--stage", "-z"], { maxBuffer: maxPatchBytes }).stdout;
+      // Compare raw path bytes. Only decode entries actually needed for the fork.
+      const names = new Set(intent.toString("latin1").split("\0").filter(Boolean));
+      for (const entry of index.toString("latin1").split("\0")) {
+        const tab = entry.indexOf("\t");
+        if (tab < 0 || !names.delete(entry.slice(tab + 1))) continue;
+        const name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.from(entry.slice(tab + 1), "latin1"));
+        intentModes.set(name, entry.slice(0, 6));
+      }
+      if (names.size) throw new Error("Cannot fork worktree: intent entries changed during capture.");
+    }
     const untracked = pinnedGit(source.worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"], { maxBuffer: maxPatchBytes }).stdout;
     const created = this.createWorktree(forkTaskId, actualBranch);
     try {
@@ -228,11 +242,28 @@ export class WorktreeManager {
       if (staged.length) gitBytes(created.worktreePath, ["apply", "--index", "--binary", "--whitespace=nowarn", "-"], { input: staged, maxBuffer: maxPatchBytes });
       if (unstaged.length) gitBytes(created.worktreePath, ["apply", "--binary", "--whitespace=nowarn", "-"], { input: unstaged, maxBuffer: maxPatchBytes });
       if (intent.length) {
-        // The original index can contain ignored paths. Force only this
-        // literal, NUL-delimited set, never a directory scan or a glob.
-        gitBytes(created.worktreePath, [
-          "--literal-pathspecs", "add", "-N", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
-        ], { input: intent, maxBuffer: maxPatchBytes });
+        // add -N takes the mode from disk. Supply a private worktree of
+        // placeholders so later chmod or type changes stay unstaged.
+        const modes = fs.mkdtempSync(path.join(tmpdir(), "nexus-intent-"));
+        try {
+          for (const [name, mode] of intentModes) {
+            if (path.isAbsolute(name) || name.split("/").some(p => !p || p === "." || p === "..") ||
+                (process.platform === "win32" && /[\\:]/.test(name))) throw new Error("Invalid intent path");
+            const target = path.join(modes, name);
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            if (mode === "120000") fs.symlinkSync("placeholder", target);
+            else if (mode === "100644" || mode === "100755") {
+              fs.writeFileSync(target, "", { flag: "wx" });
+              fs.chmodSync(target, mode === "100755" ? 0o755 : 0o644);
+            } else throw new Error("Unsupported intent entry mode");
+          }
+          gitBytes(created.worktreePath, [
+            "--work-tree", modes, "-c", "core.fileMode=true", "--literal-pathspecs",
+            "add", "-N", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
+          ], { input: intent, maxBuffer: maxPatchBytes });
+        } finally {
+          fs.rmSync(modes, { recursive: true, force: true });
+        }
       }
       copyForkUntrackedFiles(source.worktreePath, created.worktreePath, untracked, trackedBytes);
       return created;

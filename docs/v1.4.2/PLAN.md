@@ -133,6 +133,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.
 
+**[IN_PROGRESS - codex] [owner: codex] DR90 review follow-up** #1434 comment 4951273456. Scope `cli/src/worktree.ts`, `cli/test/session_fork.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve the original intent entry mode separately from the final worktree type and permissions.
+
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR90 · D179–181** from `da4ac8588`. Scope `cli/src/worktree.ts`, `cli/src/worktrunk/git.ts`, `cli/test/session_fork.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve staged and unstaged patch bytes, raw symlink targets and intent-to-add in bounded session forks. In `af7e85406`, `gitBytes` shares the pinned Git path and accepts raw input so patch bytes never pass through UTF-8. Direct Node 22 and 24 probes each improved from 5/14 to 14/14, with 9/9 additional edge cases. Full execution pending.
 
 ## Coordination and review

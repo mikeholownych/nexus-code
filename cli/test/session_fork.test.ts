@@ -176,6 +176,29 @@ describe("bound session snapshots", () => {
     assert.deepEqual(capture(fork.worktreePath), before);
   });
 
+  test("DR90 fork keeps intent modes separate from later executable and symlink changes", { skip: process.platform === "win32" }, () => {
+    const { manager, source, src, git } = snapshotFixture("modes");
+    git(src, "config", "core.fileMode", "true");
+    git(src, "config", "core.symlinks", "true");
+    for (const name of ["executable", "link"]) fs.writeFileSync(path.join(src, name), "initial\n", { mode: 0o644 });
+    git(src, "add", "-N", "executable", "link");
+    fs.chmodSync(path.join(src, "executable"), 0o755);
+    fs.unlinkSync(path.join(src, "link"));
+    fs.symlinkSync("file", path.join(src, "link"));
+    const capture = (cwd: string) => [
+      git(cwd, "ls-files", "--stage", "-z"),
+      git(cwd, "diff", "--cached", "--binary"),
+      git(cwd, "diff", "--binary"),
+      git(cwd, "status", "--porcelain=v1", "-z"),
+      fs.statSync(path.join(cwd, "executable")).mode & 0o111,
+      fs.readlinkSync(path.join(cwd, "link")),
+    ];
+    const before = capture(src);
+    const fork = manager.createSessionForkWorktree(source, "copy");
+    assert.deepEqual(capture(src), before);
+    assert.deepEqual(capture(fork.worktreePath), before);
+  });
+
   test("untracked link targets are copied as bytes even when dangling", { skip: process.platform === "win32" }, () => {
     const { manager, source, src } = snapshotFixture("links");
     const targets = [Buffer.from("file"), Buffer.from("missing"), Buffer.from([97, 254, 98])];
