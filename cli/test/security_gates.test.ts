@@ -185,6 +185,63 @@ ${bodies[report]}
     }
   });
 
+  test("DR165: Cargo inventories belong to one generator even on failure and interruption", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-sbom-"));
+    try {
+      for (const sub of ["scripts", "core/src", "tmp"]) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+      const script = path.join(dir, "scripts/generate_sbom.sh");
+      fs.copyFileSync(path.join(scriptsDir, "generate_sbom.sh"), script);
+      for (const file of ["Cargo.toml", "Cargo.lock"]) {
+        fs.copyFileSync(path.join(rootDir, "core", file), path.join(dir, "core", file));
+      }
+      const previous = path.join(dir, "core/harness-core.cdx.json");
+      const bytes = Buffer.from([0, 255, 10, 13, 42]);
+      fs.writeFileSync(previous, bytes);
+      const stub = (name: string, body: string) =>
+        fs.writeFileSync(path.join(dir, name), "#!/bin/bash\nset -eu\n" + body, { mode: 0o755 });
+      stub("cargo", `
+        if [[ $1 == tree ]]; then echo 'sample v1'; exit; fi
+        if [[ $MODE == fail ]]; then exit 29; fi
+        echo '{"metadata":{"component":{"purl":"pkg:cargo/sample@1","bom-ref":"root"}}}' > harness-core.cdx.json
+        if [[ $MODE == interrupt ]]; then kill -TERM "$$"; fi
+        if [[ $MODE == a || $MODE == b ]]; then
+          pwd > "$FIXTURE/$MODE.cwd"
+          for i in {1..500}; do
+            if [[ -s "$FIXTURE/a.cwd" && -s "$FIXTURE/b.cwd" ]]; then exit 0; fi
+            sleep 0.01
+          done
+          exit 30
+        fi
+      `);
+      stub("npm", "echo '{}'");
+      stub("cyclonedx", 'if [[ $1 == merge ]]; then cp "$3" "$6"; fi');
+      const run = (command: string) => spawnSync("bash", ["-c", command], {
+        cwd: dir, encoding: "utf8",
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, TMPDIR: path.join(dir, "tmp"),
+          FIXTURE: dir, SOURCE_DATE_EPOCH: "1" },
+      });
+      for (const [mode, expected] of [["fail", 29], ["interrupt", 143], ["success", 0]] as const) {
+        const result = run(`MODE=${mode} bash scripts/generate_sbom.sh ${mode}.json`);
+        assert.equal(result.status, expected, result.stderr);
+        assert.deepEqual(fs.readFileSync(previous), bytes);
+        assert.deepEqual(fs.readdirSync(path.join(dir, "tmp")), []);
+      }
+      const both = run(`
+        MODE=a bash scripts/generate_sbom.sh a.json & a=$!
+        MODE=b bash scripts/generate_sbom.sh b.json & b=$!
+        wait "$a"; first=$?
+        wait "$b" && exit "$first"
+      `);
+      assert.equal(both.status, 0, both.stderr);
+      assert.notEqual(fs.readFileSync(path.join(dir, "a.cwd"), "utf8"), fs.readFileSync(path.join(dir, "b.cwd"), "utf8"));
+      for (const name of ["success", "a", "b"]) assert.ok(fs.existsSync(path.join(dir, name + ".json.sha256")));
+      assert.deepEqual(fs.readFileSync(previous), bytes);
+      assert.deepEqual(fs.readdirSync(path.join(dir, "tmp")), []);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("REL-001, REL-002, REL-003: SBOM generator creates CycloneDX specification and SHA-256 digest", () => {
     const scriptPath = path.join(scriptsDir, "generate_sbom.sh");
     assert.strictEqual(fs.existsSync(scriptPath), true, "generate_sbom.sh must exist");

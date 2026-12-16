@@ -13,13 +13,17 @@ WORK=$(mktemp -d)
 RUST_TARGET="x86_64-unknown-linux-gnu"
 cleanup() {
   rm -rf "$WORK"
-  rm -f "${ROOT_DIR}/core/harness-core.cdx.json"
 }
 trap cleanup EXIT
 
 # 1. Generate Rust SBOM for the exact platform shipped by package-linux.sh.
-(cd "${ROOT_DIR}/core" && cargo cyclonedx --format json --spec-version 1.5 --target "$RUST_TARGET")
-mv "${ROOT_DIR}/core/harness-core.cdx.json" "$WORK/cargo.cdx.json"
+# cargo-cyclonedx writes beside the manifest. Stage the standalone crate
+# inputs so even interrupted or overlapping runs own only private files.
+mkdir "$WORK/core"
+cp "${ROOT_DIR}/core/Cargo.toml" "${ROOT_DIR}/core/Cargo.lock" "$WORK/core/"
+cp -R "${ROOT_DIR}/core/src" "$WORK/core/"
+(cd "$WORK/core" && cargo cyclonedx --format json --spec-version 1.5 --target "$RUST_TARGET")
+mv "$WORK/core/harness-core.cdx.json" "$WORK/cargo.cdx.json"
 
 # cargo-cyclonedx can include compile-only dependencies in its package graph.
 # ACC-SUP-02 is defined over the lockfile production closure for the shipped
