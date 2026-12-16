@@ -1564,7 +1564,7 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
         ]
         .map(|code| KeyEvent::new(code, KeyModifiers::NONE));
         assert_eq!(route_burst(&mut presentation, &mut state, 110, &keys), None);
-        assert_eq!(state.composer.expand(state.composer.text()), "go\n");
+        assert_eq!(state.composer.take(), "go\n");
     }
 
     #[test]
