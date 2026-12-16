@@ -38,6 +38,9 @@ else {
     clearInterval(timer);
     ready();
   }, 25);
+  // On a failed launch test the TUI can disappear before readiness.
+  // Let stdin EOF end this fixture even while the gate is closed.
+  timer.unref();
 }
 `);
     const args = ["--live", "--sidecar", fixture, "--node", process.execPath];
