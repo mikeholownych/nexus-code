@@ -933,3 +933,35 @@ test("a worktree reached through a symbolic link is recognised as removed after 
     assert.equal(relocationAfter(afterMerge as any, f.repo), undefined);
   } finally { f.cleanup(); }
 });
+
+test("DR92: removal pins the integration target through branch deletion", () => {
+  for (const command of [["remove", "topic"], ["prune", "--min-age", "0s"]]) {
+    for (const when of ["beforeLock", "beforeGitRemove", "beforeBranchDeletion", "advance", "stable"] as const) {
+      const f = fixture();
+      try {
+        const dir = feature(f, "topic");
+        commitFile(dir, "topic.txt", "value", "topic");
+        git(f.repo, "merge", "--ff-only", "topic");
+        const tip = git(dir, "rev-parse", "HEAD");
+        const seam = when === "advance" ? "beforeLock" : when;
+        let moved = false;
+        if (seam !== "stable") removeSeams[seam] = () => {
+          if (when === "advance") git(f.repo, "commit", "--allow-empty", "-m", "advance");
+          else git(f.repo, "reset", "--hard", "HEAD~1");
+          moved = true;
+        };
+        const result = wt(f, f.repo, command);
+        assert.equal(moved, when !== "stable");
+        assert.equal(fs.existsSync(dir), when !== "stable" && when !== "beforeBranchDeletion", result.output);
+        if (when === "stable") assert.equal(git(f.repo, "branch", "--list", "topic"), "");
+        else assert.equal(git(f.repo, "rev-parse", "topic"), tip);
+        if (when === "beforeBranchDeletion") assert.match(result.output, /kept/);
+      } finally {
+        delete removeSeams.beforeLock;
+        delete removeSeams.beforeGitRemove;
+        delete removeSeams.beforeBranchDeletion;
+        f.cleanup();
+      }
+    }
+  }
+});

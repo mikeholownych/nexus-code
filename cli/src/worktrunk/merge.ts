@@ -413,7 +413,7 @@ export function pruneWorktrees(ctx: WorktreeContext, options: PruneOptions = {})
         if (entry.detached && now - stamp < minAge) { counts.young++; continue; }
         const reason = entry.detached ? integratedReason(repo, entry.head, targetSha) : "branch kept";
         if (!reason) { keep(entry, `stale, but its detached HEAD is not merged into ${shownBranch(target!)}`); continue; }
-        if (!options.dryRun) clearStaleEntry(repo, entry);
+        if (!options.dryRun) clearStaleEntry(repo, entry, { target: target!, targetSha });
         counts.stale++;
         counts.removed++;
         lines.push(`${options.dryRun ? "would clear" : "cleared"} stale ${label(entry)} (${reason})`);
@@ -439,9 +439,9 @@ export function pruneWorktrees(ctx: WorktreeContext, options: PruneOptions = {})
         lines.push(`would remove ${label(entry)} (integrated: ${reason})`);
         continue;
       }
-      removeOne(ctx, entry.path, { discardIgnored: dirty.ignored > 0 });
+      const removal = removeOne(ctx, entry.path, { discardIgnored: dirty.ignored > 0 });
       counts.removed++;
-      lines.push(`removed ${label(entry)} (integrated: ${reason})`);
+      lines.push(`${removal} (integrated: ${reason})`);
     } catch (err) {
       keep(entry, redactSecrets((err as Error).message).slice(0, 160));
     }

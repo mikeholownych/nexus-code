@@ -98,8 +98,10 @@ command and leaves the rebase open in the worktree. Ignored leftovers (build cac
 a successful merge, but never while tracked, staged, untracked or submodule changes remain: then the worktree is kept
 and the command says so. When `merge` removes the worktree an interactive session (`/worktree merge ^` in the REPL or the TUI) is standing in, the session moves to the worktree of the branch it was merged into and its checkpoints and session saves keep working.
 
+Patch-ID matches alone cannot authorize removal. Git ignores whitespace in those comparisons, including indentation and spaces inside strings. Automatic branch deletion verifies both the checked branch and the integration target in one Git transaction. If the target moves after checkout removal, inspect the retained branch before retrying.
+
 `prune` removes worktrees whose HEAD is already integrated into the default branch (same commit, ancestor, empty diff,
-same tree or patch-id equivalent), that have no changes or untracked files, and that were last touched longer ago than
+or identical tree), that have no changes or untracked files, and that were last touched longer ago than
 `--min-age` (default `1d`). It never touches the main checkout, the worktree you are in, locked worktrees or speculative
 task worktrees; worktrees holding ignored files are kept unless `--discard-ignored`; `--limit` bounds one run (default 100). `--discard-ignored` removes ignored files only: tracked, staged and untracked changes are checked again under the removal lock, so an edit made while prune waited keeps the worktree. Worktrees whose directory was deleted by hand are judged too: a detached one is cleared only if its HEAD is integrated and old enough (its administrative HEAD may be the only reference to its commits), a branch one always (the branch stays), and only the selected entries are cleared, never every stale one at once.
 
