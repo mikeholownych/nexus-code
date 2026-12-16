@@ -106,3 +106,21 @@ async fn ordinary_commands_keep_raw_digests_out_of_stall_comparisons() {
     assert_eq!(result["stderr"], "broken attempt 1");
     assert!(result.get("streams").is_none());
 }
+
+#[tokio::test]
+async fn rpc_reports_observed_signals_only_for_verification() {
+    for (command, capture, code, signal) in [
+        ("kill -TERM $$", true, None, Some(libc::SIGTERM)),
+        ("exit 143", true, Some(143), None),
+        ("kill -TERM $$", false, None, None),
+    ] {
+        let result = tokio::time::timeout(Duration::from_secs(45), run(command, capture))
+            .await
+            .unwrap();
+        assert_eq!(result.get("exit_code"), Some(&json!(code)));
+        assert_eq!(result.get("signal").cloned(), signal.map(|s| json!(s)));
+        assert_eq!(result.get("streams").is_some(), capture);
+        assert_eq!(result["cancelled"], false);
+        assert_eq!(result["timed_out"], false);
+    }
+}

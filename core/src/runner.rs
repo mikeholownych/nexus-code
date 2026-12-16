@@ -140,6 +140,9 @@ pub struct RunCommandResult {
     pub command: String,
     pub shell: String,
     pub exit_code: Option<i32>,
+    /// Observed Unix termination signal for opt-in foreground pipe evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u128,
@@ -925,6 +928,7 @@ pub fn run_command_tracked(
                 }
             }
             return Ok(RunCommandResult {
+                signal: None,
                 streams: None,
                 command: args.command,
                 shell: shell_name,
@@ -943,6 +947,7 @@ pub fn run_command_tracked(
             out = format!("{notice}{out}");
         }
         return Ok(RunCommandResult {
+            signal: None,
             streams: None,
             command: args.command,
             shell: shell_name,
@@ -1013,7 +1018,16 @@ pub fn run_command_tracked(
     #[cfg(not(unix))]
     let was_cancelled = false;
 
+    #[cfg(unix)]
+    let signal = streams.as_ref().and_then(|_| {
+        use std::os::unix::process::ExitStatusExt;
+        exit_status.as_ref().and_then(ExitStatusExt::signal)
+    });
+    #[cfg(not(unix))]
+    let signal = None;
+
     Ok(RunCommandResult {
+        signal,
         streams,
         command: args.command,
         shell: shell_name,
@@ -1211,6 +1225,7 @@ pub fn run_command_pty(
     let was_cancelled = false;
 
     Ok(RunCommandResult {
+        signal: None,
         streams: None,
         command: command_str.to_string(),
         shell: shell_name.to_string(),
@@ -1312,6 +1327,7 @@ mod tests {
         let old = serde_json::json!({"command":"true","shell":"sh","exit_code":0,"stdout":"","stderr":"","duration_ms":1,"timed_out":false});
         let result: RunCommandResult = serde_json::from_value(old).unwrap();
         assert!(result.streams.is_none());
+        assert!(result.signal.is_none());
         assert!(
             serde_json::to_value(result)
                 .unwrap()
