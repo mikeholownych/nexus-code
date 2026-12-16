@@ -254,3 +254,53 @@ test("DR155 repairs only managed paths and refuses mixed contents or redirected 
   assert.equal(fs.readlinkSync(provenance), outside);
   assert.equal(fs.readlinkSync(f.link), oldTarget);
 });
+
+for (const fault of ["move", "interrupt", "provenance", "launcher"] as const) {
+  test("DR156 restores the working install after " + fault + " failure and supports retry", t => {
+    const f = archiveFixture(t);
+    f.pack(f.rows);
+    f.run(true);
+    const oldTarget = fs.readlinkSync(f.link);
+    const oldInode = fs.statSync(f.link).ino;
+    const launcher = fs.readFileSync(f.link);
+    const original = fs.readFileSync(path.join(f.installRoot, ".provenance.json"));
+    const wrapper = path.join(f.home, "commands");
+    fs.mkdirSync(wrapper);
+    const realMove = spawnSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).stdout.trim();
+    const move = path.join(wrapper, "mv");
+    const injection = fault === "interrupt" ? '"$REAL_MOVE" "$@" || exit 18; kill -TERM "$PPID"; exit 0' : "exit 19";
+    fs.writeFileSync(move, [
+      "#!/bin/sh",
+      'for arg do dest=$arg; done',
+      'if [ "$dest" = "$FAULT_DEST" ]; then ' + injection + '; fi',
+      'exec "$REAL_MOVE" "$@"', "",
+    ].join("\n"), { mode: 0o755 });
+    const preload = path.join(f.home, "fail-provenance.cjs");
+    fs.writeFileSync(preload, [
+      'const fs = require("node:fs");',
+      'const write = fs.writeFileSync;',
+      'fs.writeFileSync = function(file, ...args) {',
+      '  if (String(file).endsWith("/.provenance.json")) throw new Error("injected provenance failure");',
+      '  return write.call(this, file, ...args);',
+      '};',
+    ].join("\n"));
+    const result = spawnSync("sh", [path.join(root, "install.sh"), "--binary", f.archive, "--prefix",
+      path.dirname(path.dirname(f.link)), "--force"], {
+      cwd: f.home, encoding: "utf8", env: {
+        HOME: f.home, PATH: wrapper + ":" + process.env.PATH, REAL_MOVE: realMove,
+        FAULT_DEST: fault === "launcher" ? f.link : fault === "provenance" ? "" : f.installRoot,
+        NODE_OPTIONS: fault === "provenance" ? "--require=" + preload : "",
+      },
+    });
+    assert.equal(result.status, fault === "interrupt" ? 143 : fault === "provenance" ? 1 : 19, result.stderr);
+    assert.equal(fs.readlinkSync(f.link), oldTarget);
+    assert.deepEqual(fs.readFileSync(f.link), launcher);
+    assert.equal(fs.statSync(f.link).ino, oldInode);
+    assert.deepEqual(fs.readFileSync(path.join(f.installRoot, ".provenance.json")), original);
+    assert.equal(spawnSync(f.link, ["--version"], { encoding: "utf8" }).stdout, "1.2.3 fixture\n");
+    assert.deepEqual(fs.readdirSync(path.dirname(f.installRoot)), ["v1.2.3"]);
+    assert.deepEqual(fs.readdirSync(path.dirname(f.link)), ["nexus"]);
+    f.run(true, true);
+    assert.equal(spawnSync(f.link, ["--version"], { encoding: "utf8" }).stdout, "1.2.3 fixture\n");
+  });
+}

@@ -506,7 +506,49 @@ fi
 
 URL="$BASE/download/$VERSION"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-install.XXXXXX") || fail "could not create temporary directory."
-cleanup() { rm -rf "$TMP"; }
+STAGE=
+NEXT=
+OLD=
+ACTIVATING=0
+restore_install() {
+  node - "$STAGE" "$VERSION_DIR" "$LINK" "$OLD" "$NEXT" <<'NODE'
+const fs = require("node:fs");
+const [stage, root, link, old, next] = process.argv.slice(2);
+// Use the actual rename results. A signal can arrive before the shell
+// records success. Never discard the prior tree if recovery itself fails.
+if (stage) {
+  if (!fs.existsSync(stage + "/unpack/nexus") && fs.existsSync(root)) {
+    fs.renameSync(root, stage + "/rejected");
+  }
+  if (fs.existsSync(stage + "/previous")) fs.renameSync(stage + "/previous", root);
+}
+if (next && !fs.existsSync(next)) {
+  let current;
+  try { current = fs.readlinkSync(link); }
+  catch (err) { if (err.code !== "ENOENT") throw err; }
+  if (current === root + "/bin/nexus" && current !== old) {
+    if (old) {
+      fs.symlinkSync(old, next);
+      fs.renameSync(next, link);
+    } else fs.unlinkSync(link);
+  }
+}
+NODE
+}
+cleanup() {
+  trap '' HUP INT TERM
+  if [ "$ACTIVATING" = 1 ]; then
+    if restore_install; then
+      sync
+    else
+      warn "could not restore the previous installation; retained recovery files in $STAGE"
+      STAGE=
+    fi
+  fi
+  if [ -n "$NEXT" ]; then rm -f "$NEXT"; fi
+  if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+  rm -rf "$TMP"
+}
 trap 'cleanup; release_install_lock' EXIT
 arm_signal_exits
 
@@ -685,9 +727,10 @@ NODE
 fi
 
 if [ "$NEEDS_EXTRACT" = "1" ]; then
-  mkdir -p "$TMP/unpack"
-  tar -xzf "$LOCAL_ARCHIVE" -C "$TMP/unpack" || fail "archive extraction failed."
-  PACKAGE="$TMP/unpack/nexus"
+  STAGE=$(mktemp -d "$PREFIX/lib/nexus/.install.XXXXXX") || fail "cannot stage the package beside its destination."
+  mkdir "$STAGE/unpack"
+  tar -xzf "$LOCAL_ARCHIVE" -C "$STAGE/unpack" || fail "archive extraction failed."
+  PACKAGE="$STAGE/unpack/nexus"
   [ -x "$PACKAGE/bin/nexus" ] && [ -x "$PACKAGE/lib/core/harness-core" ] && [ -x "$PACKAGE/lib/core/nexus-tui" ] && [ "$(cat "$PACKAGE/VERSION" 2>/dev/null || true)" = "$VERSION" ] || fail "release archive is incomplete or has a mismatched version."
   check_inventory "$PACKAGE" candidate || fail "release archive is missing a complete, valid manifest."
   if [ "$SHA256_TOOL" = "sha256sum" ]; then
@@ -721,13 +764,7 @@ NODE
   if [ -e "$VERSION_DIR" ] || [ -L "$VERSION_DIR" ]; then
     owned_install "$PACKAGE" 2>/dev/null || fail "cannot establish ownership of all contents of $VERSION_DIR; left it unchanged."
   fi
-  # A rename persists the directory entry, not file data: flush the extracted
-  # package before it replaces anything, or a power loss can leave 0-byte files.
-  sync
-  rm -rf "$VERSION_DIR"
-  mv "$PACKAGE" "$VERSION_DIR"
-fi
-node - "$VERSION_DIR/compatibility.json" "$VERSION" "$PREFIX" "$VERSION_DIR" "$LINK" "$ARCHIVE" "$ARCHIVE_SHA256" "$VERSION_DIR/.provenance.json" <<'NODE'
+  node - "$PACKAGE/compatibility.json" "$VERSION" "$PREFIX" "$VERSION_DIR" "$LINK" "$ARCHIVE" "$ARCHIVE_SHA256" "$PACKAGE/.provenance.json" <<'NODE'
 const fs = require("node:fs");
 const [metadataPath, version, prefix, installedPath, binPath, archive, archiveSha256, output] = process.argv.slice(2);
 let metadata = null;
@@ -749,15 +786,25 @@ const record = {
 fs.writeFileSync(output, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o644 });
 fs.chmodSync(output, 0o644);
 NODE
-# Make the package move and provenance durable before the launcher points at
-# them, then make the launcher switch itself durable.
-sync
-NEXT="$BIN_DIR/.nexus-link.$$"
+  # Flush package data and provenance before activation. Keep the old
+  # tree under the private staging directory until the real launcher works.
+  sync
+  ACTIVATING=1
+  if [ -d "$VERSION_DIR" ]; then
+    mv "$VERSION_DIR" "$STAGE/previous"
+    sync
+  fi
+  mv "$PACKAGE" "$VERSION_DIR"
+  sync
+fi
+ACTIVATING=1
+NEXT="$BIN_DIR/.nexus-link.$LOCK_TOKEN"
 ln -s "$VERSION_DIR/bin/nexus" "$NEXT"
 mv -f "$NEXT" "$LINK"
 sync
 VERSION_OUTPUT=$("$LINK" --version) || fail "installed launcher failed its version check."
 [ "$(printf '%s\n' "$VERSION_OUTPUT" | sed -n '1s/[[:space:]].*$//p')" = "$NORMALIZED_VERSION" ] || fail "installed launcher reported a different version."
+ACTIVATING=0
 good "Installed Nexus Code $VERSION in $VERSION_DIR"
 
 # INS-1: PATH setup is opt-in. Default prints a hint and writes nothing.
