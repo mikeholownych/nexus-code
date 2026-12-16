@@ -1178,6 +1178,13 @@ impl LiveState {
     }
 
     pub fn apply(&mut self, event: Event) {
+        // Only locally outstanding steering can change the transcript or draft.
+        // Terminal acknowledgements remove this ID, so replays need no tombstones.
+        if let Event::SteerAck { id, .. } = &event
+            && !self.steer_texts.contains_key(id)
+        {
+            return;
+        }
         if matches!(
             event,
             Event::ToolStart { .. } | Event::FileDiff { .. } | Event::SessionResumed { .. }
@@ -1433,7 +1440,7 @@ impl LiveState {
                 id,
                 status,
                 message,
-                text,
+                ..
             } => {
                 let state = SteerState::from_ack(&status);
                 if let Some(Entry::Steer {
@@ -1446,15 +1453,20 @@ impl LiveState {
                     .rev()
                     .find(|entry| matches!(entry, Entry::Steer { id: sent, .. } if *sent == id))
                 {
-                    *slot = state;
-                    *note = message.clone();
-                }
-                if !state.open() {
-                    let kept = self.steer_texts.remove(&id);
-                    if matches!(state, SteerState::Cancelled | SteerState::Rejected) {
-                        let returned = text.or(kept).unwrap_or_default();
-                        self.restore_draft(&returned);
+                    // A resend can produce queued -> duplicate -> applied.
+                    // The duplicate concerns the resend, not the pending original.
+                    if state == SteerState::Duplicate && *slot != SteerState::Sending {
+                        return;
                     }
+                    *slot = state;
+                    *note = message;
+                }
+                if !state.open()
+                    && let Some(original) = self.steer_texts.remove(&id)
+                    && matches!(state, SteerState::Cancelled | SteerState::Rejected)
+                {
+                    // The wire echo is sanitized and may have been truncated.
+                    self.restore_draft(&original);
                 }
             }
             // One entry per model reply: text after a new step (a tool call, a continuation) starts a new one.
@@ -1736,12 +1748,13 @@ impl LiveState {
                 }
                 if code == "NO_PROVIDER" {
                     // The sidecar refused a prompt that could only fail: the message says why, and the draft is not lost.
-                    if let Some(sent) = self.sent_prompt.take() {
-                        if id.as_deref() == Some(sent.id.as_str()) {
-                            self.mark_unsent(&sent);
-                            if self.composer.is_empty() {
-                                self.composer.restore_draft(&sent.draft);
-                            }
+                    if let Some(sent) = self
+                        .sent_prompt
+                        .take_if(|sent| id.as_ref() == Some(&sent.id))
+                    {
+                        self.mark_unsent(&sent);
+                        if self.composer.is_empty() {
+                            self.composer.restore_draft(&sent.draft);
                         }
                     }
                     self.transcript.push(Entry::Notice(message));
@@ -4563,6 +4576,59 @@ mod tests {
             "line one\nline two",
             "text kept by the client when the ack carries none"
         );
+    }
+
+    #[test]
+    fn terminal_steering_restores_only_the_local_message_once() {
+        for len in [63_997, 64_000, 65_003] {
+            let mut state = busy();
+            let original = format!("{}END", "x".repeat(len - 3));
+            state.on_paste(&original);
+            state.on_key(key(KeyCode::Enter));
+            let echo = if len > 64_000 {
+                format!("{}…[truncated 1003 chars]", &original[..64_000])
+            } else {
+                original.clone()
+            };
+            let cancelled = serde_json::json!({
+                "v":1, "type":"steer.ack", "id":"g1", "status":"cancelled",
+                "message":"Not applied", "text":echo
+            })
+            .to_string();
+            for _ in 0..2 {
+                state.apply(ev(&cancelled));
+            }
+            state.apply(ev(
+                r#"{"v":1,"type":"steer.ack","id":"g1","status":"queued","message":"late"}"#,
+            ));
+            assert_eq!(steer_state(&state, "g1"), Some(SteerState::Cancelled));
+            assert_eq!(state.composer.expand(), original);
+            assert!(state.steer_texts.is_empty());
+            assert!(
+                state
+                    .transcript
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Steer {text,..} if text.len() < 100))
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_resend_does_not_settle_the_original_or_reopen_an_applied_message() {
+        let mut state = busy();
+        type_text(&mut state, "original");
+        state.on_key(key(KeyCode::Enter));
+        for status in ["queued", "duplicate", "applied", "cancelled", "deferred"] {
+            state.apply(ev(&serde_json::json!({
+                "v":1, "type":"steer.ack", "id":"g1", "status":status,
+                "message":"result", "text":"stale"
+            })
+            .to_string()));
+        }
+        state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"other","status":"rejected","message":"unknown","text":"foreign"}"#));
+        assert_eq!(steer_state(&state, "g1"), Some(SteerState::Applied));
+        assert!(state.composer.is_empty());
+        assert!(state.steer_texts.is_empty());
     }
 
     #[test]
@@ -7858,6 +7924,11 @@ mod tests {
         type_text(&mut state, "see ");
         state.on_paste("line one\nline two");
         state.on_key(key(KeyCode::Enter));
+        state.apply(ev(
+            r#"{"v":1,"type":"error","id":"other","code":"NO_PROVIDER","message":"unrelated"}"#,
+        ));
+        assert!(state.composer.is_empty());
+        assert_eq!(state.pending.as_deref(), Some("t1"));
         state.apply(ev(r#"{"v":1,"type":"error","id":"t1","code":"NO_PROVIDER","message":"No model is connected."}"#));
         assert_eq!(state.composer.display(), "see [Pasted text #1: 2 lines]");
         assert_eq!(state.composer.expand(), "see line one\nline two");
