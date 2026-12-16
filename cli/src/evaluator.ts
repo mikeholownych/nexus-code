@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { AutonomousAgent } from "./agent.js";
-import { HarnessConfig } from "./types.js";
+import { HarnessConfig, MAX_CONTINUATION_STEPS } from "./types.js";
 import { runTestSuiteWithExecutor } from "./tester.js";
 import { WorktreeManager, WorktreeCreateResult } from "./worktree.js";
 import pc from "picocolors";
@@ -155,41 +155,57 @@ export class BenchmarkEvaluator {
     baseConfig: HarnessConfig,
   ): Promise<EvaluationResult> {
     const t0 = Date.now();
-    const worktreeManager = new WorktreeManager(this.workspace);
-    const isGit = worktreeManager.isGitRepo();
+    const taskId = `eval-${(instance.instance_id || "instance").replace(/[^a-zA-Z0-9_.-]/g, "_")}-${randomUUID()}`;
+    let manager: WorktreeManager | undefined;
     let wt: WorktreeCreateResult | undefined;
-    const taskId = `eval-${(instance.instance_id || "instance").replace(/[^a-zA-Z0-9_.-]/g, "_")}-${randomUUID().slice(0, 6)}`;
-
-    if (isGit) {
-      try {
-        wt = worktreeManager.createWorktree(taskId, instance.base_commit || "HEAD");
-      } catch {
-        if (instance.base_commit) {
-          try {
-            wt = worktreeManager.createWorktree(taskId, "HEAD");
-          } catch {}
-        }
+    let agent: AutonomousAgent | undefined;
+    let result: EvaluationResult | undefined;
+    const failures: string[] = [];
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
+      cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const checkBinding = (checkout: WorktreeCreateResult) => {
+      if (!manager || !checkout.created || checkout.taskId !== taskId || checkout.branch !== "nexus/" + taskId ||
+          checkout.worktreePath !== path.join(manager.getWorktreesBaseDir(), taskId) ||
+          fs.lstatSync(checkout.worktreePath).isSymbolicLink() ||
+          git(checkout.worktreePath, "symbolic-ref", "HEAD") !== "refs/heads/" + checkout.branch ||
+          fs.realpathSync(git(checkout.worktreePath, "rev-parse", "--show-toplevel")) !== fs.realpathSync(checkout.worktreePath) ||
+          git(checkout.worktreePath, "rev-parse", "--path-format=absolute", "--git-common-dir") !==
+            git(this.workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")) {
+        throw new Error("Evaluation worktree ownership could not be established");
       }
-    }
-
-    const evalWorkspace = wt ? wt.worktreePath : this.workspace;
-
-    const config: HarnessConfig = {
-      ...baseConfig,
-      workspace: evalWorkspace,
-      worktree: false, // Sandboxed directly in the eval worktree; never mutate operator workspace
-      recordFlight: true,
     };
 
-    const agent = new AutonomousAgent(config, 0, undefined, { durable: true });
-
     try {
+      if (baseConfig.maxSteps !== undefined && (!Number.isSafeInteger(baseConfig.maxSteps) ||
+          baseConfig.maxSteps < 1 || baseConfig.maxSteps > MAX_CONTINUATION_STEPS)) {
+        throw new Error("Invalid evaluation step budget");
+      }
+      manager = new WorktreeManager(this.workspace);
+      if (!manager.isGitRepo()) throw new Error("Evaluation requires an isolated Git worktree");
+      const diffBase = git(this.workspace, "rev-parse", "--verify", "--end-of-options", (instance.base_commit ?? "HEAD") + "^{commit}");
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(diffBase)) throw new Error("Invalid evaluation base");
+      // git worktree add -b can leave a branch behind if its parent path
+      // is unusable. Reject files and links before Git creates any ref.
+      const root = manager.getWorktreesBaseDir();
+      for (const parent of [path.dirname(root), root]) {
+        const stat = fs.lstatSync(parent, { throwIfNoEntry: false });
+        if (stat && !stat.isDirectory()) throw new Error("Evaluation worktree parent is not a directory");
+      }
+      wt = manager.createWorktree(taskId, diffBase);
+      checkBinding(wt);
+      const evalWorkspace = wt.worktreePath;
+      if (git(evalWorkspace, "rev-parse", "--verify", "HEAD") !== diffBase) throw new Error("Evaluation HEAD differs from its base");
+      const config: HarnessConfig = { ...baseConfig, workspace: evalWorkspace, worktree: false, recordFlight: true };
+      agent = new AutonomousAgent(config, 0, undefined, { durable: true });
+
       console.log(pc.bold(pc.cyan(`\n🧪 Evaluating SWE-bench Instance: ${instance.instance_id}`)));
-      console.log(`Repository: ${pc.bold(instance.repo)} | Base Commit: ${pc.dim(instance.base_commit || "HEAD")}`);
+      console.log(`Repository: ${pc.bold(instance.repo)} | Base Commit: ${pc.dim(diffBase)}`);
       console.log(`Problem: ${pc.white(instance.problem_statement.slice(0, 100).replace(/\n/g, " "))}...`);
 
       // 1. Run agent on problem statement
-      await agent.run(instance.problem_statement);
+      const turn = await agent.run(instance.problem_statement);
+      if (turn?.execution === "INTERRUPTED") throw new Error("Evaluation interrupted");
 
       // 2. Inspect candidate identity and patch diff directly from evaluated candidate workspace
       let patchDiff = "";
@@ -205,7 +221,6 @@ export class BenchmarkEvaluator {
         console.log(pc.yellow(candidateIdentityIssue));
       }
 
-      const diffBase = instance.base_commit || "HEAD";
       try {
         patchDiff = execFileSync("git", ["diff", `${diffBase}..HEAD`], {
           cwd: evalWorkspace,
@@ -263,7 +278,7 @@ export class BenchmarkEvaluator {
       const hasCodeChanges = patchDiff.trim().length > 0;
       const resolved = Boolean(validationReceipt) && testsPassed && (hasCodeChanges || testRes.command === "none");
 
-      const result: EvaluationResult = {
+      result = {
         instanceId: instance.instance_id,
         repo: instance.repo,
         resolved,
@@ -278,29 +293,41 @@ export class BenchmarkEvaluator {
         validationReceipt,
       };
 
-      const statusBadge = resolved ? pc.bold(pc.green("✔ RESOLVED")) : pc.bold(pc.red("✘ UNRESOLVED"));
-      console.log(`\nResult: ${statusBadge} in ${(durationMs / 1000).toFixed(1)}s (${tokensConsumed.total} tokens consumed)`);
-
-      return result;
-    } catch (err: any) {
+    } catch (err) {
+      failures.push(redactDiagnosticForOutput(err instanceof Error ? err.message : String(err)));
+    } finally {
+      try {
+        await agent?.shutdown();
+      } catch {
+        failures.push("Evaluation agent shutdown failed");
+      }
+      if (wt && manager) {
+        try {
+          checkBinding(wt);
+          if (!manager.discardWorktree(taskId).success ||
+              fs.existsSync(wt.worktreePath) || git(this.workspace, "branch", "--list", wt.branch)) {
+            failures.push("Evaluation worktree cleanup failed");
+          }
+        } catch {
+          failures.push("Evaluation worktree cleanup failed or ownership changed");
+        }
+      }
+    }
+    if (!result || failures.length) {
       return {
         instanceId: instance.instance_id,
         repo: instance.repo,
         resolved: false,
         status: "ERROR",
         durationMs: Date.now() - t0,
-        tokensConsumed: agent.getTokenStats(),
-        stepsTaken: agent.getHistoryCount(),
-        error: err.message,
+        tokensConsumed: agent?.getTokenStats() ?? { prompt: 0, completion: 0, total: 0 },
+        stepsTaken: agent?.getHistoryCount() ?? 0,
+        error: failures.join("; "),
       };
-    } finally {
-      agent.shutdown();
-      if (wt) {
-        try {
-          worktreeManager.discardWorktree(wt.taskId);
-        } catch {}
-      }
     }
+    const statusBadge = result.resolved ? pc.bold(pc.green("✔ RESOLVED")) : pc.bold(pc.red("✘ UNRESOLVED"));
+    console.log(`\nResult: ${statusBadge} in ${(result.durationMs / 1000).toFixed(1)}s (${result.tokensConsumed.total} tokens consumed)`);
+    return result;
   }
 
   /**

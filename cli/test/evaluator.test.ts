@@ -13,6 +13,8 @@ import { execFileSync } from "node:child_process";
 import { BenchmarkEvaluator, recordEvaluationReceiptIfIdentified, SweBenchInstance } from "../src/evaluator.js";
 import { CandidateTracker } from "../src/core/candidate.js";
 import { WorktreeManager } from "../src/worktree.js";
+import { AutonomousAgent } from "../src/agent.js";
+import { buildConfig } from "../src/config.js";
 
 describe("WP-04: Evaluator Candidate Binding (VER-001, VER-005, F-02)", () => {
   const tmpRoot = path.join(os.tmpdir(), `nexus-eval-test-${Date.now()}-${process.pid}`);
@@ -160,3 +162,99 @@ describe("WP-04: Evaluator Candidate Binding (VER-001, VER-005, F-02)", () => {
     assert.match(scorecard, /no validation receipt was recorded/);
   });
 });
+
+for (const scenario of ["non-Git", "blocked", "foreign", "missing", "invalid config", "init throws", "interrupted", "shutdown throws", "cleanup fails", "moved branch", "older", "omitted"]) {
+  test("DR18 isolated evaluation: " + scenario, async t => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "isolated-eval-")));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    const original = path.join(repo, "file");
+    fs.writeFileSync(original, "old\n");
+    let older = "";
+    if (scenario !== "non-Git") {
+      git("init", "-q", "-b", "main");
+      git("config", "user.name", "Fixture");
+      git("config", "user.email", "test@example.invalid");
+      git("add", "file");
+      git("commit", "-qm", "old");
+      older = git("rev-parse", "HEAD").trim();
+      git("branch", "moving", older);
+      fs.writeFileSync(original, "new\n");
+      git("commit", "-qam", "new");
+      fs.writeFileSync(original, "operator\n");
+      git("add", "file");
+      fs.appendFileSync(original, "unstaged\n");
+    }
+    fs.writeFileSync(path.join(repo, "loose"), "untouched");
+    if (scenario === "blocked") {
+      fs.mkdirSync(path.join(repo, ".nexus"));
+      fs.writeFileSync(path.join(repo, ".nexus", "worktrees"), "occupied");
+    }
+    if (scenario === "foreign") {
+      const manager = new WorktreeManager(repo);
+      const foreign = manager.createWorktree("preexisting");
+      fs.writeFileSync(path.join(foreign.worktreePath, "foreign"), "preserve");
+      t.mock.method(WorktreeManager.prototype, "createWorktree", () => foreign);
+    }
+    const inventory = () => ({
+      foreign: scenario === "foreign" ? fs.readFileSync(path.join(new WorktreeManager(repo).getWorktreesBaseDir(), "preexisting", "foreign"), "utf8") : null,
+      file: fs.readFileSync(original, "utf8"),
+      loose: fs.readFileSync(path.join(repo, "loose"), "utf8"),
+      marker: fs.existsSync(path.join(repo, "marker")),
+      ...(scenario === "non-Git" ? {} : {
+        head: git("rev-parse", "HEAD"), index: git("ls-files", "--stage"),
+        worktrees: git("worktree", "list", "--porcelain"), branches: git("branch", "--format=%(refname)"),
+      }),
+    });
+    const before = inventory();
+    let dispatched = 0;
+    let observed = "";
+    const shutdown = AutonomousAgent.prototype.shutdown;
+    t.mock.method(AutonomousAgent.prototype, "run", async function (this: AutonomousAgent) {
+      dispatched++;
+      const cwd = this.getConfig().workspace;
+      observed = fs.readFileSync(path.join(cwd, "file"), "utf8");
+      fs.writeFileSync(path.join(cwd, "marker"), "ran");
+      fs.writeFileSync(path.join(cwd, "file"), "changed\n");
+      if (scenario === "moved branch") git("branch", "-f", "moving", "HEAD");
+      return { execution: scenario === "interrupted" ? "INTERRUPTED" : "COMPLETED" };
+    });
+    if (scenario === "shutdown throws") t.mock.method(AutonomousAgent.prototype, "shutdown", function (this: AutonomousAgent) {
+      shutdown.call(this);
+      throw new Error("shutdown failed");
+    });
+    if (scenario === "cleanup fails") {
+      const discard = WorktreeManager.prototype.discardWorktree;
+      t.mock.method(WorktreeManager.prototype, "discardWorktree", function (this: WorktreeManager, id: string) {
+        discard.call(this, id);
+        return { success: false, error: "cleanup failed" };
+      });
+    }
+    const instance = {
+      instance_id: "sample", repo: "fixture", problem_statement: "edit",
+      base_commit: scenario === "missing" ? "missing" : scenario === "moved branch" ? "moving" :
+        scenario === "omitted" ? undefined : older || "HEAD",
+    };
+    const config = buildConfig({ workspace: repo, model: "fixture", endpoint: "http://127.0.0.1:1/v1" });
+    if (scenario === "invalid config") config.maxSteps = 0;
+    if (scenario === "init throws") Object.defineProperty(config, "model", { enumerable: true, get() { throw new Error("initialization failed"); } });
+    const evaluator = new BenchmarkEvaluator(repo);
+    const allowed = ["older", "omitted", "moved branch"].includes(scenario);
+    const dispatch = allowed || ["interrupted", "shutdown throws", "cleanup fails"].includes(scenario);
+    for (let i = 0; i < (scenario === "blocked" ? 2 : 1); i++) {
+      const result = await evaluator.evaluateInstance(instance, config);
+      assert.equal(dispatched, Number(dispatch));
+      if (dispatch) assert.equal(observed, scenario === "omitted" ? "new\n" : "old\n");
+      if (allowed) {
+        assert.notEqual(result.status, "ERROR", result.error);
+        assert.ok(result.patchDiff?.includes(scenario === "omitted" ? "-new" : "-old"));
+      } else {
+        assert.equal(result.status, "ERROR");
+        assert.equal(result.resolved, false);
+        assert.equal(result.validationReceipt, undefined);
+        assert.ok(result.error);
+      }
+      assert.deepEqual(inventory(), before);
+    }
+  });
+}
