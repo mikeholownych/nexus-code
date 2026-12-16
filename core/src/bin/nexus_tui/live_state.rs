@@ -4699,6 +4699,11 @@ mod tests {
         );
         assert_eq!(steer_state(&state, "g1"), Some(SteerState::Lost));
         assert_eq!(state.composer.text(), "add tests too");
+        assert!(state.steer_texts.is_empty());
+        state.restarted();
+        state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"g1","status":"applied","message":"late","text":"stale"}"#));
+        assert_eq!(steer_state(&state, "g1"), Some(SteerState::Lost));
+        assert_eq!(state.composer.text(), "add tests too");
     }
 
     #[test]
