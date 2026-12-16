@@ -85,3 +85,28 @@ races, already reaped leaders, service ownership and remote disconnects
 need separate evidence.
 
 The integration check found the same pipe timeout fix already implemented in #1416. Removed the duplicate helper change and redundant test from this branch. Apply #1416 first. The pipe leader cleanup guarantee requires that dependency.
+
+## Terminal admission
+
+At d5575b804 the eight disconnect checks passed again. A second probe
+started a finite command that recorded TERM, sent SIGTERM to the worker,
+then submitted a new command only after observing the marker. Both the
+pipe and PTY child started and retained a file lock beyond worker exit.
+The probe waited for each child to finish naturally.
+
+At 4cba95514e30894891a4e306f1277a8fb17276fa both late calls returned the
+shutdown error and neither created its marker. On a separate worker,
+ordinary cancellation was followed by successful pipe and PTY requests.
+All eight disconnect probes still passed. The four automated integration
+scenarios for disconnect plus one late-launch scenario compile with the
+workspace. Full suite execution remains pending.
+
+The admission lock spans launch through group registration. Terminal
+shutdown takes exclusive access to close admission before sweeping groups.
+Multiple terminal notifications wait for one sweep. Unit fixtures that
+only exercise registry cleanup call the reusable sweep directly to avoid
+closing admission in the shared test process. No CLI or wire additions.
+This does not address missing or duplicate request IDs or previously
+detached sessions. XERJ found runner.rs:360 on main and Goose
+crates/goose/src/agents/extension_manager/stdio.rs:37. That excerpt
+covered stdio setup and offered no shutdown barrier to reuse.
