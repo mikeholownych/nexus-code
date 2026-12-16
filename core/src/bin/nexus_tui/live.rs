@@ -264,7 +264,10 @@ impl LiveApp {
                         sidecar.forget_stderr();
                     }
                     for action in self.state.take_outbox() {
-                        self.handle(action);
+                        if !self.handle(action) {
+                            self.state.closing = true;
+                            return true;
+                        }
                     }
                     if matches!(self.state.link, Link::Crashed { .. })
                         && let Some(mut sidecar) = self.sidecar.take()
@@ -766,6 +769,10 @@ fn event_loop(
             return Ok(());
         }
         let (changed, _) = pump_guarding_approvals(app, &mut pending);
+        if app.state.closing {
+            draw(terminal, app)?;
+            return Ok(());
+        }
         redraw |= changed;
         // Between frames, on this thread, through the writer the frames use: never inside a draw.
         write_clipboard(terminal.backend_mut(), &mut app.state)?;
@@ -798,6 +805,10 @@ fn event_loop(
                 // Sidecar messages that arrived while waiting are applied before this input: if they opened an
                 // approval, the input was typed before the panel existed and is discarded with the rest.
                 let (changed, opened) = pump_guarding_approvals(app, &mut pending);
+                if app.state.closing {
+                    draw(terminal, app)?;
+                    return Ok(());
+                }
                 redraw |= changed;
                 if opened && !matches!(event, TermEvent::Resize(..)) {
                     if is_typing(&event) {

@@ -1210,7 +1210,7 @@ impl LiveState {
                 | Event::SteerAck { .. }
                 | Event::History { .. }
         );
-        self.apply_event(event);
+        self.guard_queued_draft(|state| state.apply_event(event));
         self.promote_pending_approval();
         if self.submit_when_ready && self.link == Link::Ready && !self.connecting() {
             self.submit_when_ready = false;
@@ -2068,7 +2068,26 @@ impl LiveState {
         self.on_paste_at(text, Instant::now());
     }
 
+    // An early Enter confirms only the draft as it stood then. Compare on every
+    // edit, so undoing a change cannot silently re-arm the original Enter.
+    // Cursor movement leaves the draft intact. No copy on the normal ready path.
+    fn guard_queued_draft<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        if !self.submit_when_ready {
+            return change(self);
+        }
+        let before = self.composer.text().to_owned();
+        let result = change(self);
+        if self.composer.text() != before {
+            self.submit_when_ready = false;
+        }
+        result
+    }
+
     pub fn on_paste_at(&mut self, text: &str, now: Instant) {
+        self.guard_queued_draft(|state| state.handle_paste(text, now));
+    }
+
+    fn handle_paste(&mut self, text: &str, now: Instant) {
         // A paste is input just like typing: an approval panel that appears right after it starts with its guard on.
         self.last_key = Some(now);
         self.quit_asked = false;
@@ -2601,7 +2620,7 @@ impl LiveState {
 
     pub fn on_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let before = self.scroll_back;
-        let action = self.handle_key(key, now);
+        let action = self.guard_queued_draft(|state| state.handle_key(key, now));
         // Typing keys (characters, Enter, Tab, Backspace, Delete), including the Enter that sent a prompt and the key that
         // answered an approval: an approval panel that appears right after them starts with its guard on.
         if matches!(
@@ -4898,6 +4917,48 @@ mod tests {
                 id: "t2".into(),
                 text: "again".into()
             }))
+        );
+    }
+
+    #[test]
+    fn clearing_or_editing_a_queued_draft_requires_another_enter() {
+        for edit in [
+            ctrl('c'),
+            ctrl('l'),
+            key(KeyCode::Backspace),
+            key(KeyCode::Char('y')),
+        ] {
+            let mut state = LiveState::new();
+            type_text(&mut state, "x");
+            assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+            assert!(state.submit_when_ready);
+            assert_eq!(state.on_key(edit), None);
+            assert!(!state.submit_when_ready);
+            type_text(&mut state, "unsent");
+            let draft = state.composer.text().to_owned();
+            state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
+            state.apply(ev(IDLE_STATE));
+            assert_eq!(state.composer.text(), draft);
+            assert!(state.take_outbox().is_empty());
+        }
+    }
+
+    #[test]
+    fn paste_disarms_startup_enter_and_reconfirmation_sends_once() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "x");
+        state.on_key(key(KeyCode::Enter));
+        state.on_paste("yz");
+        assert!(!state.submit_when_ready);
+        state.on_key(key(KeyCode::Enter));
+        state.on_key(key(KeyCode::Left));
+        assert!(state.submit_when_ready);
+        state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
+        state.apply(ev(IDLE_STATE));
+        state.apply(ev(IDLE_STATE));
+        let actions = state.take_outbox();
+        assert!(
+            matches!(actions.as_slice(), [Action::Send(Command::PromptSubmit { text, .. })] if text == "xyz")
         );
     }
 
