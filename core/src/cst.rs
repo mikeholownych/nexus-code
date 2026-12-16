@@ -112,6 +112,31 @@ fn after_regex_literal(input: &str) -> Option<&str> {
     None
 }
 
+// A division can look like a regex start. After a failed scan, compute
+// which suffixes can close a fresh regex once, backwards. Each bit answers
+// the question immediately after a candidate slash. Only successful probes
+// then scan forwards, and their input is consumed by the lexer.
+fn regex_suffixes(line: &str) -> Vec<u8> {
+    let mut bits = vec![0; line.len().div_ceil(8)];
+    let (mut next, mut after_escape) = ([false; 2], [false; 2]);
+    for (at, byte) in line.bytes().enumerate().rev() {
+        // State 0 is ordinary regex text, state 1 is a character class.
+        let here = match byte {
+            b'\\' => after_escape,
+            b'[' => [next[1]; 2],
+            b']' => [next[0]; 2],
+            b'/' => [true, next[1]],
+            _ => next,
+        };
+        if byte == b'/' && next[0] {
+            bits[at / 8] |= 1 << (at % 8);
+        }
+        after_escape = next;
+        next = here;
+    }
+    bits
+}
+
 impl LexicalState {
     fn classify<'a>(&mut self, line: &'a str, ext: &str) -> SourceLine<'a> {
         let trimmed = line.trim();
@@ -157,7 +182,7 @@ impl LexicalState {
             SourceLine::Other
         };
 
-        let mut probe_regex = true;
+        let mut closable: Option<Vec<u8>> = None;
         let mut rest = trimmed;
         while !rest.is_empty() {
             if self.block > 0 {
@@ -237,26 +262,27 @@ impl LexicalState {
                         _ => {}
                     }
                 }
-                if probe_regex
-                    && matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+                if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
                     && rest.starts_with('/')
                 {
-                    let prefix = trimmed[..trimmed.len() - rest.len()].trim_end();
-                    if prefix.is_empty()
-                        || prefix.ends_with(['=', '(', ':', ',', '[', '!', '?', '>'])
-                        || prefix.strip_suffix("return").is_some_and(|before| {
-                            !before.ends_with(|c: char| {
-                                c.is_alphanumeric() || matches!(c, '_' | '$' | '.')
-                            })
-                        })
+                    let at = trimmed.len() - rest.len();
+                    let prefix = trimmed[..at].trim_end();
+                    if closable
+                        .as_ref()
+                        .is_none_or(|bits| bits[at / 8] & (1 << (at % 8)) != 0)
+                        && (prefix.is_empty()
+                            || prefix.ends_with(['=', '(', ':', ',', '[', '!', '?', '>'])
+                            || prefix.strip_suffix("return").is_some_and(|before| {
+                                !before.ends_with(|c: char| {
+                                    c.is_alphanumeric() || matches!(c, '_' | '$' | '.')
+                                })
+                            }))
                     {
                         if let Some(tail) = after_regex_literal(rest) {
                             rest = tail;
                             continue;
                         }
-                        // The failed probe already examined the entire suffix.
-                        // Keep processing quotes and comments after a division.
-                        probe_regex = false;
+                        closable = Some(regex_suffixes(trimmed));
                     }
                 }
                 let delimiter = if python && rest.starts_with("\"\"\"") {
@@ -431,6 +457,7 @@ fn declarations(
         let mut depth = 0usize;
         let mut ends_operand = |rhs: &str| {
             let mut quote = None;
+            let mut last = None;
             let mut chars = rhs.chars().peekable();
             while let Some(c) = chars.next() {
                 if let Some(end) = quote {
@@ -441,8 +468,23 @@ fn declarations(
                     }
                     continue;
                 }
+                if c == '/' && chars.peek() == Some(&'/') {
+                    break;
+                }
+                if c == '/' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if !c.is_whitespace() {
+                    last = Some(c);
+                }
                 match c {
-                    '/' if chars.peek() == Some(&'/') => break,
                     '=' if chars.peek() == Some(&'>') => {
                         chars.next();
                     }
@@ -452,7 +494,7 @@ fn declarations(
                     _ => {}
                 }
             }
-            depth == 0 && !rhs.trim().is_empty() && !rhs.trim_end().ends_with(['|', '&', ','])
+            depth == 0 && !matches!(last, None | Some('|' | '&' | ','))
         };
         let alias = kind == "type" && trimmed.contains('=');
         let mut alias_done = alias
@@ -726,6 +768,38 @@ pub async fn live<'a>() {}"###,
         let symbols = parse_cst_content(&code, "a.ts", None, "ts");
         assert_eq!(symbols.len(), 1);
         assert_eq!(symbols[0].name, "live");
+    }
+
+    #[test]
+    fn a_later_regex_can_still_close_after_an_unsuccessful_probe() {
+        let code = "const n = 4; const value = n! / \"[\".length; const re = /`/;\nexport function live() {}";
+        for limit in [None, Some(10)] {
+            let found = declarations(code, "a.ts", None, "ts", limit);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].name, "live");
+        }
+        // Compare every candidate against the forward scanner, including escapes.
+        for line in [r"/[/]/ /a\\/ /[\\]]/ /[", r"🦀 /x/ /[/] /\\/ /[////", code] {
+            let bits = regex_suffixes(line);
+            for (at, _) in line.match_indices('/') {
+                assert_eq!(
+                    bits[at / 8] & (1 << (at % 8)) != 0,
+                    after_regex_literal(&line[at..]).is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn block_comments_do_not_open_or_close_type_delimiters() {
+        for delimiter in ["<", "(", "["] {
+            let code = format!(
+                "export type Value = string /* {delimiter} */\nexport const unrelated = 1;"
+            );
+            assert_eq!(parse_cst_content(&code, "a.ts", None, "ts")[0].end_line, 1);
+        }
+        let code = "export type Value = Promise< /* > */\n string\n>;";
+        assert_eq!(parse_cst_content(code, "a.ts", None, "ts")[0].end_line, 3);
     }
 
     #[test]
