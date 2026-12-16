@@ -617,24 +617,21 @@ export class McpConnection {
 
       // Legacy servers can return plain text. Standard results must carry
       // an explicit content array, which may legitimately be empty.
-      if (typeof res !== "string" && (!rpcObject(res) || !Array.isArray(res.content) ||
-          !res.content.every(validToolContent) || ("isError" in res && typeof res.isError !== "boolean"))) {
+      if (typeof res === "string") return { success: true, output: res };
+      if (!rpcObject(res) || !Array.isArray(res.content) ||
+          !res.content.every(validToolContent) || ("isError" in res && typeof res.isError !== "boolean")) {
         throw new McpOutcomeUnknownError("the server returned an invalid tool result");
       }
 
       let textOutput = "";
-      if (Array.isArray(res.content)) {
-        for (const item of res.content) {
-          if (item.type === "text") {
-            textOutput += (textOutput ? "\n" : "") + item.text;
-          } else if (item.type === "image") {
-            textOutput += (textOutput ? "\n" : "") + `[MCP Image Content (${item.mimeType || "image"})]`;
-          } else {
-            textOutput += (textOutput ? "\n" : "") + JSON.stringify(item);
-          }
+      for (const item of res.content) {
+        if (item.type === "text") {
+          textOutput += (textOutput ? "\n" : "") + item.text;
+        } else if (item.type === "image") {
+          textOutput += (textOutput ? "\n" : "") + `[MCP Image Content (${item.mimeType || "image"})]`;
+        } else {
+          textOutput += (textOutput ? "\n" : "") + JSON.stringify(item);
         }
-      } else {
-        textOutput = typeof res === "string" ? res : JSON.stringify(res, null, 2);
       }
 
       const isError = res.isError === true;
