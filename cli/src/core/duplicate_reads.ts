@@ -1,4 +1,4 @@
-import { fileSignature } from "./observation_identity.js";
+import { fileSignature, shellReadDependency } from "./observation_identity.js";
 import type { ToolCall } from "../types.js";
 import { READ_ONLY_TOOLS } from "./agent_support.js";
 import { isSafeReadOnlyCommand } from "./authority.js";
@@ -33,10 +33,10 @@ export function readFingerprint(call: ToolCall, workspace: string, stateIdentity
   try {
     const args = JSON.parse(raw);
     if (name === "run_command") {
-      for (const token of String(args?.command ?? "").split(/\s+/).slice(1)) {
-        const operand = token.replace(/^["']|["']$/g, "");
-        if (operand && !operand.startsWith("-")) candidates.push(operand);
-      }
+      if (typeof args?.command !== "string" || (args.cwd !== undefined && typeof args.cwd !== "string")) return undefined;
+      const operand = shellReadDependency(args.command, workspace, args.cwd ?? ".");
+      if (!operand) return undefined;
+      candidates.push(operand);
     } else {
       for (const key of PATH_ARGUMENTS) {
         const value = args?.[key];
@@ -53,7 +53,7 @@ export function readFingerprint(call: ToolCall, workspace: string, stateIdentity
   for (const candidate of candidates) {
     const signature = fileSignature(workspace, candidate);
     if (signature) stats.push([candidate, signature]);
-    else if (name !== "run_command") return undefined;
+    else return undefined;
   }
   return stats.length ? JSON.stringify([workspace, stats]) : stateIdentity();
 }

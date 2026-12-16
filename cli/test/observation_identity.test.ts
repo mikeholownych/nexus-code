@@ -26,6 +26,21 @@ describe("read requests across interfaces", () => {
     assert.deepEqual(readRequests("run_command", { command: "cd cli && sed -n 10,20p src/doctor.ts" }, WS), [{ path: "cli/src/doctor.ts", start: 10, end: 20 }]);
   });
 
+  test("DR152 quoted shell operands keep leading and trailing spaces", () => {
+    for (const name of [" x", "x ", "x", "x y"]) {
+      for (const command of [`cat '${name}'`, `head -n 2 "${name}"`, `sed -n 1p '${name}'`]) {
+        assert.equal(shellReadRequest(command, WS)?.path, name);
+      }
+    }
+    for (const [first, second] of [[" x", "x"], ["x", " x"], ["x ", "x"], ["x", "x "]]) {
+      const read = (name: string) => readCoverage("run_command", { command: `cat '${name}'` }, JSON.stringify({ exit_code: 0, stdout: name + "\n" }), WS);
+      const previous = read(first)!;
+      assert.equal(previous[0].path, first);
+      assert.notEqual(previous[0].path, read(second)![0].path);
+      assert.deepEqual(previous, read(first));
+    }
+  });
+
   test("anything else is not a classifiable read (never judged equivalent)", () => {
     for (const command of [
       "cat cli/src/doctor.ts | head -5", "cat a.ts b.ts", "cat *.ts", "cat $FILE", "cat a.ts > /tmp/x", "tail -n 5 a.ts", "awk 'NR<5' a.ts",

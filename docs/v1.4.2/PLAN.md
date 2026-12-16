@@ -103,6 +103,8 @@ DR149 compatibility rationale — A partial page cannot prove the file line coun
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR151 D306–308** after DR149, stacked on DR150 at `2fc3b5769`. Scope `cli/src/core/duplicate_reads.ts`, `cli/test/repeated_calls.test.ts` and `docs/v1.4.2/PLAN.md`. Suppress only reads with evidence for every operand. Decline reuse for directory listings and batches above the synchronous stat limit.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR152 D309–310** after DR151 at `e08121e35`. Scope `cli/src/core/duplicate_reads.ts`, `cli/src/core/observation_identity.ts`, `cli/test/repeated_calls.test.ts`, `cli/test/observation_identity.test.ts` and `docs/v1.4.2/PLAN.md`. Preserve literal shell operands and respect the command working directory.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 ### Completion
