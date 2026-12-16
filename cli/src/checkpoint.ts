@@ -828,7 +828,7 @@ export class CheckpointManager {
       .map(entry => entry.toString("utf8").replace(/\/$/, "")));
     for (const target of relativePaths) {
       for (let part = target; part && part !== "."; part = path.posix.dirname(part)) {
-        if (ignored.has(part)) throw new Error("Checkpoint restore refuses an ignored untracked collision; workspace was not changed");
+        if (ignored.has(part)) throw new Error("Checkpoint restore refuses an ignored untracked collision at the destination; workspace was not changed");
       }
     }
 
