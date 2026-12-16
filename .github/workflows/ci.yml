@@ -56,6 +56,9 @@ jobs:
         run: |
           root=/mnt/nexus-eval-ci
           sudo install -d -o "$USER" -g "$USER" -m 0711 "$root"
+          # A persistent self-hosted runner keeps the previous job's mount: unmount it, or the mounts stack and the
+          # evaluator refuses an ambiguous storage boundary. On a fresh hosted runner nothing is mounted.
+          while findmnt -rn "$root" >/dev/null; do sudo umount "$root" || sudo umount -l "$root"; done
           sudo mount -t tmpfs -o size=128m,mode=0711,uid="$(id -u)",gid="$(id -g)" nexus-eval-ci "$root"
           echo "NEXUS_EVAL_TEST_WORKSPACE_ROOT=$root" >> "$GITHUB_ENV"
           runtime_root=/opt/nexus-eval-ci-runtime
@@ -153,6 +156,9 @@ jobs:
         run: |
           root=/mnt/nexus-eval-ci
           sudo install -d -o "$USER" -g "$USER" -m 0711 "$root"
+          # A persistent self-hosted runner keeps the previous job's mount: unmount it, or the mounts stack and the
+          # evaluator refuses an ambiguous storage boundary. On a fresh hosted runner nothing is mounted.
+          while findmnt -rn "$root" >/dev/null; do sudo umount "$root" || sudo umount -l "$root"; done
           sudo mount -t tmpfs -o size=128m,mode=0711,uid="$(id -u)",gid="$(id -g)" nexus-eval-ci "$root"
           echo "NEXUS_EVAL_TEST_WORKSPACE_ROOT=$root" >> "$GITHUB_ENV"
           runtime_root=/opt/nexus-eval-ci-runtime
@@ -325,6 +331,9 @@ jobs:
         run: |
           root=/mnt/nexus-eval-ci
           sudo install -d -o "$USER" -g "$USER" -m 0711 "$root"
+          # A persistent self-hosted runner keeps the previous job's mount: unmount it, or the mounts stack and the
+          # evaluator refuses an ambiguous storage boundary. On a fresh hosted runner nothing is mounted.
+          while findmnt -rn "$root" >/dev/null; do sudo umount "$root" || sudo umount -l "$root"; done
           sudo mount -t tmpfs -o size=128m,mode=0711,uid="$(id -u)",gid="$(id -g)" nexus-eval-ci "$root"
           echo "NEXUS_EVAL_TEST_WORKSPACE_ROOT=$root" >> "$GITHUB_ENV"
           runtime_root=/opt/nexus-eval-ci-runtime
