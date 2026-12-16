@@ -1531,7 +1531,8 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
         app.spec = fake_sidecar(&format!(
             r#"{HELLO}
 read prompt
-echo '{{"v":1,"type":"turn.result","id":"t1","heading":"Done","line":"fresh","turn":{{"outcome":"NOT_REQUIRED"}},"receipt_id":"fresh-id","usage":{{"inputTokens":88,"outputTokens":22}}}}'
+echo '{{"v":1,"type":"turn.result","turn_id":"t1","heading":"Done","line":"fresh","turn":{{"execution":"COMPLETED","outcome":"NOT_REQUIRED"}},"receipt_id":"fresh-id","usage":{{"inputTokens":88,"outputTokens":22}}}}'
+echo '{{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"auto","git":null,"busy":false}}'
 read shutdown"#
         ));
         assert!(app.handle(Action::Restart));
@@ -1545,7 +1546,13 @@ read shutdown"#
             .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
         assert!(app.handle(submit));
-        pump_until(&mut app, |s| !s.session.busy);
+        // The result supplies evidence. A separate session state releases the composer.
+        pump_until(&mut app, |s| {
+            !s.session.busy
+                && s.transcript
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Banner { line, .. } if line == "fresh"))
+        });
         let fresh = screen(&mut app);
         assert!(
             fresh.contains("fresh-id") && fresh.contains("88 in / 22 out"),
