@@ -133,7 +133,7 @@ test("stable promotion accepts only RC + synchronized version change", () => {
   }
 });
 
-test("DR157: every required version is present and tagged checks detect Cargo drift", () => {
+function versionFixture() {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "version-fields-"));
   const env = { ...process.env, HOME: repo };
   const run = (...args: string[]) => spawnSync(process.execPath, ["scripts/sync-version.mjs", ...args], {
@@ -142,11 +142,22 @@ test("DR157: every required version is present and tagged checks detect Cargo dr
   const files = ["package.json", "cli/package.json", "cli/package-lock.json", "core/Cargo.toml", "core/Cargo.lock"];
   const read = (file: string) => fs.readFileSync(path.join(repo, file), "utf8");
   const write = (file: string, value: string) => fs.writeFileSync(path.join(repo, file), value);
+  const cleanup = () => fs.rmSync(repo, { recursive: true, force: true });
   try {
     for (const dir of ["scripts", "cli", "core"]) fs.mkdirSync(path.join(repo, dir));
     for (const file of [...files, "scripts/sync-version.mjs"]) {
       fs.copyFileSync(path.join(ROOT, file), path.join(repo, file));
     }
+    return { files, run, read, write, cleanup };
+  } catch (error) {
+    cleanup();
+    throw error;
+  }
+}
+
+test("DR157: every required version is present and tagged checks detect Cargo drift", () => {
+  const { files, run, read, write, cleanup } = versionFixture();
+  try {
     const version = JSON.parse(read("package.json")).version;
     const check = () => run("--check", "--tag", "v" + version);
     const originals = files.map(read);
@@ -195,6 +206,51 @@ test("DR157: every required version is present and tagged checks detect Cargo dr
     assert.equal(run().status, 0);
     assert.deepEqual(files.map(read), originals);
   } finally {
-    fs.rmSync(repo, { recursive: true, force: true });
+    cleanup();
+  }
+});
+
+test("DR158 requires exactly one tag value when supplied", t => {
+  const { files, run, read, write, cleanup } = versionFixture();
+  t.after(cleanup);
+  const tag = "v" + JSON.parse(read("package.json")).version;
+  assert.equal(run("--check").status, 0);
+  assert.equal(run("--tag", tag, "--check").status, 0);
+  assert.equal(run("--check", "--tag", tag).status, 0);
+  for (const args of [["--tag"], ["--tag", ""], ["--tag", "--check"], ["--tag", tag, "--tag", tag],
+    ["--tag", tag, "--tag"], ["--tag", "v0.0.0"], ["--tag", tag, "other"]]) {
+    assert.equal(run("--check", ...args).status, 1, args.join(" "));
+  }
+  write("package.json", JSON.stringify({ version: "9.8.7" }));
+  const before = files.map(read);
+  assert.equal(run("--tag").status, 1);
+  assert.deepEqual(files.map(read), before);
+});
+
+test("DR158 checks component syntax before writing and applies release tag policy separately", t => {
+  const { files, run, read, write, cleanup } = versionFixture();
+  t.after(cleanup);
+  for (const version of ["1.4.1-rc..1", "1.4.1-rc.01", "01.4.1", "1.04.1", "1.4.01", "1.4.1+build..1",
+    "v1.4.1", "1.4.1-rc.", "1.4.1-9007199254740992", "9007199254740992.4.1"]) {
+    write("package.json", JSON.stringify({ version }));
+    const before = files.map(read);
+    assert.equal(run().status, 1, version);
+    assert.deepEqual(files.map(read), before);
+  }
+  for (const version of ["1.4.1", "1.4.1-rc.0", "1.4.1-beta-test.1", "1.4.1+build.1", "1.4.1-rc.1+build.01"]) {
+    write("package.json", JSON.stringify({ version }));
+    const before = files.map(read);
+    if (version.includes("+")) {
+      const tagged = run("--tag", "v" + version);
+      assert.equal(tagged.status, 1);
+      assert.match(tagged.stderr, /build metadata/);
+      assert.deepEqual(files.map(read), before);
+    }
+    assert.equal(run().status, 0, version);
+    const after = files.map(read);
+    assert.equal(run("--check").status, 0);
+    if (!version.includes("+")) assert.equal(run("--check", "--tag", "v" + version).status, 0);
+    assert.deepEqual(files.map(read), after);
+    assert.ok(after.every(file => file.includes('"' + version + '"')));
   }
 });

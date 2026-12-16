@@ -7,12 +7,35 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const args = process.argv.slice(2);
-const check = args.includes("--check");
-const tagIndex = args.indexOf("--tag");
-const tag = tagIndex >= 0 ? args[tagIndex + 1] : undefined;
+let check = false;
+let tag;
+for (let i = 0; i < args.length; i++) {
+  const flag = args[i];
+  if (flag === "--check") {
+    check = true;
+  } else if (flag === "--tag") {
+    if (tag !== undefined || !args[i + 1]?.trim() || args[i + 1].startsWith("-")) {
+      throw new Error("--tag requires exactly one nonempty release tag");
+    }
+    tag = args[++i];
+  } else {
+    throw new Error("unexpected version synchronization argument: " + flag);
+  }
+}
+
+// This script runs before npm ci. Match the component compatibility parser's
+// numeric range and identifiers without depending on the compiled CLI.
+function validComponentVersion(value) {
+  if (typeof value !== "string") return false;
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(value);
+  if (!match || !match.slice(1, 4).every(n => Number.isSafeInteger(Number(n)))) return false;
+  const identifiers = match[4]?.split(".") ?? [];
+  return identifiers.every(id => !/^\d+$/.test(id) || (!/^0\d/.test(id) && Number.isSafeInteger(Number(id))));
+}
 
 const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
-if (typeof version !== "string" || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(version)) throw new Error(`package.json version '${version}' is not SemVer`);
+if (!validComponentVersion(version)) throw new Error("package.json version is not supported SemVer");
+if (tag !== undefined && version.includes("+")) throw new Error("release tags exclude build metadata");
 
 const drift = new Map();
 const update = (rel, transform) => {
