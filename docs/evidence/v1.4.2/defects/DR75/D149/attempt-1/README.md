@@ -11,6 +11,8 @@ An extended display probe on the patched build substituted a界 for abc. It reta
 Run from the PR root with Cargo and Rustup configured. Use an empty, dedicated target directory to isolate the locked build. The first source omits the two additional display cases on lines 5 and 6. Check its digest against the original above. The extended source has SHA-256 `6566a0e7da9b1d8aa773973c465d6366c7b219ad88de622742ad844c42ff3d32`.
 
 ```sh
+(
+set -eu
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export HOME="$(mktemp -d)" CARGO_TARGET_DIR="$(mktemp -d)"
 cargo build --locked --manifest-path core/Cargo.toml --bin nexus-tui
@@ -29,4 +31,5 @@ for rev in b8f23fc22 634e34926; do
     "$HOME/display"
   done
 done
+)
 ```
