@@ -94,6 +94,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[IN_PROGRESS - codex] [owner: codex] DR118 D241, D242** Follow DR117 at `97af404ed`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `cli/test/slash_router.test.ts`, `docs/v1.4.2/PLAN.md`. Compare saved and current entry types, content hashes and modes without printing untracked bytes. Restrict tracked comparisons to the literal workspace and disclose incomplete coverage. The slash handler already relays nonempty comparisons, so verify it through the router without changing its interface.
+
 **[IN_PROGRESS - codex] [owner: codex] DR117 D239, D240** Follow DR116 at `07837d9b8`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/STATE_COMPATIBILITY.md`, `docs/v1.4.2/PLAN.md`. Version the snapshot manifest to detect file or link substitution and bind the separate Git index and working trees. Preserve unversioned recovery with an explicit warning.
 
 **[IN_PROGRESS - codex] [owner: codex] DR116 D235–D238** Follow DR01 (#1397). Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/v1.4.2/PLAN.md`. Resolve exact checkpoint IDs first. Refuse ambiguous requests, protected Git collisions and incompatible restore modes before changing files or index.

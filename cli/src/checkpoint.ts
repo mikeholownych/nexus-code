@@ -8,6 +8,7 @@ import { nestedRepositoryReason, printable, UntrustedCheckoutError } from "./wor
 import crypto from "node:crypto";
 import {
   assertNoSensitivePersistenceContent,
+  redactDiagnosticForOutput,
   redactForPersistence,
   SensitivePersistenceError,
 } from "./core/persistence_protection.js";
@@ -1234,45 +1235,86 @@ export class CheckpointManager {
     return matches.length === 1 ? matches[0] : null;
   }
 
+  private compareSnapshotFiles(before: CheckpointInfo, after?: CheckpointInfo): string {
+    const saved = before.snapshotManifest?.entries;
+    if (!saved || (after && !after.snapshotManifest))
+      return "Incomplete comparison: a legacy checkpoint lacks file digests or separate staging information.\n";
+    const current = after?.snapshotManifest?.entries;
+    const paths = current ? Object.keys(current) : this.isGit ? this.gitUntrackedPaths() : this.workspaceSnapshotPaths(this.workspace);
+    const present = new Set(paths);
+    const lines: string[] = [];
+    let remaining = 64 * 1024 * 1024;
+    for (const name of [...new Set([...Object.keys(saved), ...paths])].sort()) {
+      const previous = Object.hasOwn(saved, name) ? saved[name] : undefined;
+      let change: string;
+      if (!previous) change = "added";
+      else if (!present.has(name)) change = "removed";
+      else {
+        let next: SnapshotEntry;
+        let mode: number | undefined;
+        if (current) {
+          next = current[name];
+          mode = after?.untrackedFileModes?.[name];
+        } else {
+          const file = path.join(this.workspace, name);
+          const stat = fs.lstatSync(file);
+          remaining -= stat.size;
+          if (remaining < 0) {
+            lines.push("Incomplete comparison: file content exceeded the 64 MiB comparison limit.");
+            break;
+          }
+          next = this.snapshotEntries([name], this.workspace)[name];
+          if (stat.isFile()) mode = stat.mode & 0o777;
+        }
+        if (previous.kind !== next.kind) change = "type changed";
+        else if (previous.sha256 !== next.sha256) change = "modified";
+        else if (previous.kind === "file" && (mode === undefined || before.untrackedFileModes?.[name] === undefined))
+          change = "incomplete comparison of mode";
+        else if (before.untrackedFileModes?.[name] !== mode) change = "mode changed";
+        else continue;
+      }
+      lines.push(`Snapshot ${change}: ${redactDiagnosticForOutput(printable(name))}`);
+      if (lines.length === 1000) {
+        lines.push("Incomplete comparison: snapshot change list limited to 1000 entries.");
+        break;
+      }
+    }
+    return lines.length ? lines.join("\n") + "\n" : "";
+  }
+
   public getDiff(checkpointId: string, baseCheckpointId?: string): { success: boolean; diff: string; error?: string } {
     const untrusted = this.untrustedReason();
     if (untrusted) return { success: false, diff: "", error: `${this.workspace} is not a trusted worktree (${untrusted})` };
-    const cpTarget = this.getCheckpoint(checkpointId);
-    if (!cpTarget) {
-      return { success: false, diff: "", error: `Checkpoint '${checkpointId}' not found.` };
-    }
+    const target = this.getCheckpoint(checkpointId);
+    if (!target) return { success: false, diff: "", error: `Checkpoint '${checkpointId}' not found.` };
+    const base = baseCheckpointId === undefined ? undefined : this.getCheckpoint(baseCheckpointId);
+    if (base === null) return { success: false, diff: "", error: `Base checkpoint '${baseCheckpointId}' not found.` };
+    if (Boolean(target.gitRef) !== this.isGit || (base && Boolean(base.gitRef) !== this.isGit))
+      return { success: false, diff: "", error: "Checkpoint and workspace use different repository modes." };
 
-    if (this.isGit && cpTarget.gitRef) {
-      try {
-        if (baseCheckpointId !== undefined) {
-          const cpBase = this.getCheckpoint(baseCheckpointId);
-          if (!cpBase || !cpBase.gitRef) {
-            return { success: false, diff: "", error: `Base checkpoint '${baseCheckpointId}' not found.` };
-          }
-          const out = execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpBase.gitRef, cpTarget.gitRef], {
-            cwd: this.workspace,
-            encoding: "utf-8",
-            maxBuffer: 10 * 1024 * 1024,
-          });
-          return { success: true, diff: out };
-        } else {
-          // Diff checkpoint ref against current working tree
-          const out = execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpTarget.gitRef], {
-            cwd: this.workspace,
-            encoding: "utf-8",
-            maxBuffer: 10 * 1024 * 1024,
-          });
-          return { success: true, diff: out };
-        }
-      } catch (err: any) {
-        return { success: false, diff: "", error: `Failed to compute diff: ${err.message}` };
+    try {
+      let tracked = "";
+      if (target.gitRef) {
+        const refs = base?.gitRef ? [base.gitRef, target.gitRef] : [target.gitRef];
+        tracked = execFileSync("git", [
+          "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", ...refs, "--", ".",
+        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
       }
+      const index = target.snapshotManifest?.git?.index;
+      const baseIndex = base?.snapshotManifest?.git?.index;
+      if (index && (!base || baseIndex)) {
+        const refs = baseIndex ? [baseIndex, index] : ["--cached", index];
+        const staged = execFileSync("git", [
+          "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv",
+          "--no-renames", "--name-status", ...refs, "--", ".",
+        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+        if (staged) tracked += "Staging changes:\n" + redactDiagnosticForOutput(staged);
+      }
+      const snapshot = base ? this.compareSnapshotFiles(base, target) : this.compareSnapshotFiles(target);
+      return { success: true, diff: tracked + snapshot };
+    } catch {
+      return { success: false, diff: "", error: "Incomplete comparison: unable to read Git or snapshot files." };
     }
-
-    return {
-      success: true,
-      diff: `[Non-git checkpoint '${cpTarget.id}' - ${cpTarget.name} created at ${cpTarget.timestamp}]`,
-    };
   }
 
   public pruneCheckpoints(keepCount: number = DEFAULT_CHECKPOINT_KEEP): { prunedCount: number; message: string } {

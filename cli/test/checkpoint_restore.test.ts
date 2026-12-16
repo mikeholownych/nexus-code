@@ -2326,3 +2326,87 @@ test("DR117 plain snapshots reject corruption before cleanup", t => {
   assert.equal(fs.readFileSync(path.join(repo, "draft"), "utf8"), "saved");
   assert.equal(fs.readFileSync(path.join(repo, "later"), "utf8"), "keep");
 });
+
+test("DR118 both comparison modes report untracked content, mode and membership without printing bytes", t => {
+  const { repo } = gitRepo();
+  t.after(() => cleanupGitRepo(repo));
+  const manager = new CheckpointManager(repo);
+  const draft = path.join(repo, "draft file");
+  const binary = path.join(repo, "binary");
+  const mode = path.join(repo, "mode");
+  fs.writeFileSync(draft, "private first");
+  fs.writeFileSync(binary, Buffer.from([0, 1]));
+  fs.writeFileSync(mode, "same", { mode: 0o600 });
+  fs.writeFileSync(path.join(repo, "removed"), "old");
+  const first = manager.createCheckpoint("first");
+  assert.equal(manager.getDiff(first.id).diff, "");
+  fs.writeFileSync(draft, "private later");
+  fs.writeFileSync(binary, Buffer.from([0, 2]));
+  fs.chmodSync(mode, 0o755);
+  fs.rmSync(path.join(repo, "removed"));
+  fs.writeFileSync(path.join(repo, "added\nline"), "new");
+  const second = manager.createCheckpoint("second");
+  for (const result of [manager.getDiff(first.id), manager.getDiff(second.id, first.id)]) {
+    assert.ok(result.success, result.error);
+    assert.match(result.diff, /modified.*draft file/);
+    assert.match(result.diff, /modified.*binary/);
+    assert.match(result.diff, /mode.*mode/);
+    assert.match(result.diff, /removed.*removed/);
+    assert.match(result.diff, /added.*added\\u000aline/);
+    assert.doesNotMatch(result.diff, /private first|private later|added\nline/);
+  }
+  assert.equal(manager.getDiff(second.id).diff, "");
+});
+
+test("DR118 both Git comparisons ignore siblings of a literal workspace with pathspec characters", t => {
+  const { repo, git } = gitRepo();
+  t.after(() => cleanupGitRepo(repo));
+  const workspace = path.join(repo, "sub[1]");
+  fs.mkdirSync(workspace);
+  const file = path.join(workspace, "with space");
+  fs.writeFileSync(file, "base\n");
+  git("add", ".");
+  git("commit", "-qm", "subdir");
+  const manager = new CheckpointManager(workspace);
+  const first = manager.createCheckpoint("start");
+  fs.writeFileSync(path.join(repo, "tracked.txt"), "sibling-only\n");
+  const second = manager.createCheckpoint("sibling");
+  assert.equal(manager.getDiff(first.id).diff, "");
+  assert.equal(manager.getDiff(second.id, first.id).diff, "");
+  fs.writeFileSync(file, "inside\n");
+  const third = manager.createCheckpoint("local");
+  for (const result of [manager.getDiff(first.id), manager.getDiff(third.id, first.id)]) {
+    assert.ok(result.success, result.error);
+    assert.match(result.diff, /with space/);
+    assert.match(result.diff, /\+inside/);
+    assert.doesNotMatch(result.diff, /sibling-only|tracked\.txt/);
+  }
+});
+
+test("DR118 compares staging even when working bytes match", t => {
+  const { repo, git } = gitRepo();
+  t.after(() => cleanupGitRepo(repo));
+  const manager = new CheckpointManager(repo);
+  const first = manager.createCheckpoint("first");
+  const file = path.join(repo, "tracked.txt");
+  fs.writeFileSync(file, "private staged content\n");
+  git("add", "tracked.txt");
+  fs.writeFileSync(file, "base\n");
+  const next = manager.createCheckpoint("different index");
+  for (const result of [manager.getDiff(first.id), manager.getDiff(next.id, first.id)]) {
+    assert.ok(result.success, result.error);
+    assert.match(result.diff, /Staging[\s\S]*tracked\.txt/);
+    assert.doesNotMatch(result.diff, /private staged content/);
+  }
+});
+
+test("DR118 discloses incomplete comparison of a large draft", t => {
+  const { repo } = gitRepo();
+  t.after(() => cleanupGitRepo(repo));
+  const manager = new CheckpointManager(repo);
+  const file = path.join(repo, "draft");
+  fs.writeFileSync(file, "small");
+  const first = manager.createCheckpoint("small");
+  fs.truncateSync(file, 64 * 1024 * 1024 + 1);
+  assert.match(manager.getDiff(first.id).diff, /incomplete comparison/i);
+});
