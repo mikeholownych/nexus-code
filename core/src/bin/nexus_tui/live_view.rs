@@ -4334,12 +4334,37 @@ mod tests {
         }
         assert_eq!(inspector_transcript_index(&state, 0), Some(2));
         assert_eq!(inspector_transcript_index(&state, 1), Some(1));
-        state.session_files = Some(crate::protocol::SessionFiles {
-            total: 0,
-            added: Some(0),
-            removed: Some(0),
-            files: vec![],
-        });
+        let mut ui = LivePresentation::default();
+        ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let (handled, action) = ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(handled);
+        assert!(matches!(
+            action,
+            Some(crate::live_state::Action::Send(crate::protocol::Command::ToolDetail { evidence, .. })) if evidence == "e3"
+        ));
+        let panel = draw_with_presentation(&state, &mut ui, 140, 35);
+        assert!(panel.contains("this operation only"), "{panel}");
+        state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let restored = IDLE.replace(
+            "\"busy\":false",
+            r#""busy":false,"session_files":{"total":0,"added":0,"removed":0,"files":[]}"#,
+        );
+        feed(&mut state, &[&restored]);
+        assert!(state.session_files.is_some());
+        let (_, action) = ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(action.is_none());
         assert!(
             inspector_files(&state).is_empty(),
             "restored files are not session changes"

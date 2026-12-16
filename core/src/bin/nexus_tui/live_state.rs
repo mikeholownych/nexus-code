@@ -3378,6 +3378,23 @@ impl LiveState {
                             review.content = Loaded::Failed("Session changed. Reopen the inspector to review the current changes.".into());
                             return true;
                         }
+                        // The sidecar projects session paths through capText at 512
+                        // UTF-16 units. A prefix and length cannot identify a file.
+                        if path
+                            .rsplit_once("…[truncated ")
+                            .is_some_and(|(prefix, suffix)| {
+                                prefix.encode_utf16().count() == 512
+                                    && suffix
+                                        .strip_suffix(" chars]")
+                                        .is_some_and(|n| n.parse::<usize>().is_ok())
+                            })
+                        {
+                            review.content = Loaded::Failed(
+                                "Inspector path was truncated. Open /diff to select the full path."
+                                    .into(),
+                            );
+                            return true;
+                        }
                         let mut matches = snapshot
                             .files
                             .iter()
@@ -8010,7 +8027,14 @@ mod tests {
 
     #[test]
     fn inspector_review_never_substitutes_another_file() {
+        let long_path = format!("{}a", "x".repeat(512));
         for (paths, scope, session, reason) in [
+            (
+                vec![long_path.as_str()],
+                "session",
+                "s1",
+                "path was truncated",
+            ),
             (vec!["other"], "session", "s1", "no longer listed"),
             (vec!["a", "a"], "session", "s1", "More than one"),
             (vec!["a"], "working", "s1", "Session changed"),
@@ -8019,7 +8043,11 @@ mod tests {
             let mut state = ready();
             state.session.session_id = Some("s1".into());
             let Some(Action::Send(Command::Slash { id, .. })) =
-                state.open_inspector_review("a".into())
+                state.open_inspector_review(if reason == "path was truncated" {
+                    format!("{}…[truncated 1 chars]", "x".repeat(512))
+                } else {
+                    "a".into()
+                })
             else {
                 panic!("missing session request");
             };
