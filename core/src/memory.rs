@@ -180,7 +180,7 @@ fn relative(path: &str) -> bool {
         && path.split('/').all(|c| !matches!(c, "" | "." | ".."))
 }
 
-// Keep aligned with cli/src/rules/scope.ts globError.
+// Apply cli/src/rules/scope.ts globError in addition to memory's ban on C1 controls.
 fn scopes(paths: &[String]) -> bool {
     paths.len() <= 64
         && paths.windows(2).all(|p| p[0] < p[1])
@@ -188,7 +188,7 @@ fn scopes(paths: &[String]) -> bool {
             p.len() <= 512
                 && relative(p)
                 && !p.starts_with('!')
-                && !p.contains(['[', ']', '{', '}', '(', ')'])
+                && !p.contains(['\u{2028}', '\u{2029}', '[', ']', '{', '}', '(', ')'])
                 && p.split('/').all(|c| c == "**" || !c.contains("**"))
         })
 }

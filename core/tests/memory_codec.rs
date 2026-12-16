@@ -102,7 +102,19 @@ fn jsonl_checks_every_record_and_preserves_line_numbers() {
 #[test]
 fn reject_unsafe_paths_ids_and_invalid_calendar_times() {
     for glob in [
-        "../x", "/etc", "D:/x", "a//b", "./x", "!x", "a**", "a/[x]", "a\\b", "a/(x)",
+        "../x",
+        "/etc",
+        "D:/x",
+        "a//b",
+        "./x",
+        "!x",
+        "a**",
+        "a/[x]",
+        "a\\b",
+        "a/(x)",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{90}b",
     ] {
         let invalid = CANDIDATE.replace("[]", &serde_json::to_string(&[glob]).unwrap());
         assert!(MemoryCandidate::decode(invalid.as_bytes()).is_err());
@@ -110,16 +122,15 @@ fn reject_unsafe_paths_ids_and_invalid_calendar_times() {
     for name in ["CON", "lpt1", "a.b", "é", "", &"a".repeat(129)] {
         assert!(WorkingState::decode(STATE.replace("s1", name).as_bytes()).is_err());
     }
-    for date in [
-        "2023-02-29",
-        "2024-04-31",
-        "2024-13-01",
-        "2024-00-00",
-        "2024-03-01",
-    ] {
-        let invalid = FACT.replacen("2024-02-29", date, 1);
+    for date in ["2023-02-29", "2024-04-31", "2024-13-01", "2024-00-00"] {
+        // Equal dates isolate the calendar check from chronological ordering.
+        let invalid = FACT.replace("2024-02-29", date);
         assert!(FactTier::Project.decode(invalid.as_bytes()).is_err());
     }
+    let march = FACT.replace("2024-02-29", "2024-03-01");
+    assert!(FactTier::Project.decode(march.as_bytes()).is_ok());
+    let reversed = FACT.replacen("2024-02-29", "2024-03-01", 1);
+    assert!(FactTier::Project.decode(reversed.as_bytes()).is_err());
     for time in [
         "24:00:00.000Z",
         "01:60:00.000Z",
