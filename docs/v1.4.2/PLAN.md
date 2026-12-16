@@ -37,7 +37,7 @@ The stages describe when evidence becomes usable. Begin independent red fixtures
 
 ## Goal redesign
 
-**[IN_PROGRESS - codex] [owner: codex] GOAL1 / C1 native stream capture** on `110713629`. Scope `core/src/runner.rs`, `core/Cargo.toml`, `core/Cargo.lock`, `docs/v1.4.2/PLAN.md`. Use streaming SHA-256 to bound memory. Preserve display text separately from optional foreground pipe metadata. The sidecar owns redaction, excerpt limits and verdicts. Target `release/v1.4.2` per owner direction over older branch guidance.
+**[IN_PROGRESS - codex] [owner: codex] GOAL1 / C1 native stream capture** on `110713629`. Scope `core/src/runner.rs`, `core/tests/runner_streams.rs`, `core/Cargo.toml`, `core/Cargo.lock`, `docs/v1.4.2/PLAN.md`. Use streaming SHA-256 to bound memory. Preserve display text separately from optional foreground pipe metadata. The sidecar owns redaction, excerpt limits and verdicts. Target `release/v1.4.2` per owner direction over older branch guidance.
 
 Native producer `853b863bb` on `codex/v1.4.2-streams` (local). Each optional `streams` pair contains `stdout` and `stderr`, each with `byte_count`, `sha256`, `end`, `capture_truncated` and `decode_error`. Reject missing streams and any end other than `eof`. On `read_error` or `drain_timeout` the digest covers only observed bytes. The deterministic executor must validate the raw RPC result before formatting, distinguish transport success from exit status, exclude clamp notices and truncation markers, redact and cap each excerpt at 8 KiB per end, and reject incomplete report evidence. No completion path enabled.
 
