@@ -108,6 +108,8 @@ Implement [bounded storage and schemas](../DURABLE_MEMORY_V1_4_2.md#bounded-stor
 
 Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification) with Node 22/24, Rust codec and inspector tests, disposable linked worktrees and isolated operator homes. Cover local and SSH separation. Require a current receipt after changing a project fact or promoting a rule. Preserve protected records on rollback and refuse incompatible active-state writes.
 
+**[IN_PROGRESS - codex] [owner: codex] DM1 · Preserve newer worktree bindings** from `da4ac8588`. Scope `cli/src/core/state.ts`, `cli/test/task_state_v2.test.ts`, `docs/v1.4.2/PLAN.md`. Refuse incompatible binding versions before migration, journal changes, quarantine or replacement. Keep schema definitions unchanged.
+
 #### Priority coverage
 
 - **M1 · P0 · GOAL2–3, stages 0–2.** Extend `core/state.ts`, `session.ts`, `core/durable_file.ts`, `core/operation_runner_persistence.ts`, `core/objective.ts` and `agent.ts`. Rebuild the same working set after two compactions, restart, `--resume` and `--continue`. Compare IDs, outstanding checks, edits, blockers and opt-in usage. Kill between archive, operation and session commits. Require a consistent revision or an explicit recovery stop, zero duplicate effects and no charge for downtime.
