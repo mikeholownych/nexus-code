@@ -87,10 +87,19 @@ struct LexicalState {
     block: usize,
     raw_hashes: Option<usize>,
     py_depth: usize,
+    ts_control_parens: Vec<bool>,
+    ts_control_keyword: bool,
+    ts_body: bool,
     py_join: bool,
     py_colon: bool,
     doc: bool,
     quote: Option<&'static str>,
+}
+
+fn ends_keyword(prefix: &str, word: &str) -> bool {
+    prefix.strip_suffix(word).is_some_and(|rest| {
+        !rest.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+    })
 }
 
 // A TypeScript postfix assertion still ends an expression, so the slash
@@ -102,11 +111,7 @@ fn can_start_regex(prefix: &str, typescript: bool) -> bool {
             before = rest.trim_end();
         }
     }
-    let keyword = |word| {
-        before.strip_suffix(word).is_some_and(|rest| {
-            !rest.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
-        })
-    };
+    let keyword = |word| ends_keyword(before, word);
     before.is_empty()
         || before.ends_with(['=', '(', ':', ',', '[', '!', '?', '>'])
         || keyword("return")
@@ -162,6 +167,31 @@ fn regex_suffixes(line: &str) -> Vec<u8> {
 }
 
 impl LexicalState {
+    // Track control headers during the existing forward scan. Looking back for
+    // a matching '(' would rescan nested expressions and count quoted parens.
+    fn ts_token(&mut self, prefix: &str, ch: char) {
+        if ch.is_whitespace() {
+            return;
+        }
+        self.ts_body = match ch {
+            '(' => {
+                self.ts_control_parens.push(self.ts_control_keyword);
+                false
+            }
+            ')' => self.ts_control_parens.pop().unwrap_or(false),
+            '!' => self.ts_body,
+            'e' => ends_keyword(prefix, "else"),
+            'o' => ends_keyword(prefix, "do"),
+            _ => false,
+        };
+        self.ts_control_keyword = match ch {
+            'f' => ends_keyword(prefix, "if"),
+            'r' => ends_keyword(prefix, "for"),
+            'e' => ends_keyword(prefix, "while"),
+            _ => false,
+        };
+    }
+
     fn classify<'a>(&mut self, line: &'a str, ext: &str) -> SourceLine<'a> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -172,6 +202,7 @@ impl LexicalState {
             };
         }
         let python = ext == "py";
+        let typescript = matches!(ext, "ts" | "tsx");
         let starts_in_code = self.block == 0 && self.quote.is_none() && self.raw_hashes.is_none();
         if starts_in_code {
             if let Some(doc) = trimmed
@@ -286,6 +317,11 @@ impl LexicalState {
                         _ => {}
                     }
                 }
+                let at_body = typescript && self.ts_body;
+                if typescript {
+                    let ch = rest.chars().next().unwrap();
+                    self.ts_token(&trimmed[..trimmed.len() - rest.len() + ch.len_utf8()], ch);
+                }
                 if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
                     && rest.starts_with('/')
                 {
@@ -294,7 +330,7 @@ impl LexicalState {
                     if closable
                         .as_ref()
                         .is_none_or(|bits| bits[at / 8] & (1 << (at % 8)) != 0)
-                        && can_start_regex(prefix, matches!(ext, "ts" | "tsx"))
+                        && (at_body || can_start_regex(prefix, typescript))
                     {
                         if let Some(tail) = after_regex_literal(rest) {
                             rest = tail;
@@ -790,7 +826,7 @@ pub async fn live<'a>() {}"###,
 
     #[test]
     fn postfix_assertions_divide_while_negation_permits_regexes() {
-        for expr in ["a!", "a!!", "arr[0]!", "f() !", "obj.return!"] {
+        for expr in ["a!", "a!!", "arr[0]!", "f() !", "obj.return!", "obj.if(a)!"] {
             let code = format!(
                 "const n = 4; const a = 4;\nconst bad = n! / \"[\".length; const r = {expr} / `x/y`.length;\nexport function live() {{}}"
             );
@@ -803,6 +839,28 @@ pub async fn live<'a>() {}"###,
         for prefix in ["const ok = !", "return !!", "const x = !!", "x && !"] {
             let code = format!("{prefix} /`/.test(s);\nexport function live() {{}}");
             assert_eq!(parse_cst_content(&code, "a.tsx", None, "tsx").len(), 1);
+        }
+    }
+
+    #[test]
+    fn negated_regex_after_control_header_does_not_start_a_template() {
+        for header in [
+            "if (ok)",
+            "if (ok) f(); else",
+            "if (test(\")\"))",
+            "while (ok)",
+            "for (;ok;)",
+            "if (\nok\n)",
+            "if /* header */ (ok) /* body */",
+        ] {
+            let code = format!(
+                "const ok = true; const s = \"\";\n{header} !/`/.test(s);\nexport function live() {{}}"
+            );
+            for limit in [None, Some(10)] {
+                let found = declarations(&code, "a.ts", None, "ts", limit);
+                assert_eq!(found.len(), 1, "{header}");
+                assert_eq!(found[0].name, "live");
+            }
         }
     }
 
