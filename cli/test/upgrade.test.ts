@@ -120,6 +120,46 @@ describe("SemVer 2.0.0 parser and comparator", () => {
     assert.equal(parseSemver(""), null);
   });
 
+  it("DR32 keeps annotated launcher output separate from strict release tags", () => {
+    for (const tag of ["v01.2.3", "v1.02.3", "v1.2.03", "v1.2.3-rc..1", "v1.2.3-rc.01",
+      "v1.2.3-.rc", "v1.2.3-rc.", "v9007199254740992.0.0"]) {
+      assert.equal(isValidTag(tag), false, tag);
+      assert.equal(parseSemver(tag), null, tag);
+    }
+    assert.equal(parseSemver("1.2.3+build..1"), null);
+    assert.equal(parseSemver("1.2.3+build.01")?.build, "build.01");
+    assert.equal(isValidTag("v1.2.3+build.01"), false);
+    assert.equal(isValidTag("v1.2.3-beta-test.0"), true);
+    assert.equal(isValidTag("v1.2.3 (revision)"), false);
+    assert.deepEqual(parseSemver("1.2.3-rc.2 (revision)")?.prerelease, ["rc", 2]);
+  });
+
+  it("DR32 orders large prerelease identifiers exactly and selects the corresponding action", () => {
+    const versions = ["rc.9", "rc.9007199254740991", "rc.9007199254740992", "rc.9007199254740993",
+      "rc.10000000000000000", "rc.1a"].map(id => "v1.2.3-" + id).concat("v1.2.3");
+    const installed = (version: string): InstalledProductInfo => ({
+      version, normalizedVersion: version, semver: parseSemver(version), isPrerelease: version.includes("-"),
+      provenance: "packaged", installRoot: "/fake/lib/nexus/" + version, prefix: "/fake",
+      binLink: "/fake/bin/nexus", writable: true,
+    });
+    const target = (tag_name: string): PublishedRelease => ({
+      tag_name, prerelease: tag_name.includes("-"), draft: false, assets: [],
+    });
+    for (const [i, a] of versions.entries()) {
+      const current = installed(a);
+      assert.ok(current.semver);
+      for (const [j, b] of versions.entries()) {
+        assert.equal(compareSemver(current.semver, parseSemver(b)!), Math.sign(i - j), a + " vs " + b);
+        assert.equal(compareInstallationWithRelease(current, target(b)).action,
+          i === j ? "none" : i < j ? "upgrade" : "downgrade", a + " to " + b);
+      }
+    }
+    for (const tag of ["v1.2.3-rc..1", "v1.2.3 (revision)", "v1.2.3+build.1"]) {
+      assert.throws(() => compareInstallationWithRelease(installed(versions[0]), target(tag)), /not valid SemVer/);
+    }
+  });
+
+
   it("correctly orders semantic versions according to SemVer 2.0.0 rules", () => {
     const v010a1 = parseSemver("0.1.0-alpha.1")!;
     const v010a2 = parseSemver("0.1.0-alpha.2")!;
