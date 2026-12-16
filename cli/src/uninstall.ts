@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { readJournal } from "./upgrade_journal.js";
+import { acquireReclaimGuard, readJournal, releaseReclaimGuard } from "./upgrade_journal.js";
 
 type ManifestFile = { relativePath: string; sha256: string };
 type UninstallLock = { path: string; fd: number; ino: number; token: string };
@@ -187,6 +187,8 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
     throw new Error("Install directory is redirected or not a real directory; nothing was removed.");
   }
   const lock = acquireUninstallLock(libNexus);
+  let guard: ReturnType<typeof acquireReclaimGuard> = null;
+  let retainedGuard: fs.Stats | undefined;
   let result: { removedLauncher: boolean; purgedState: string[] };
   try {
     const packages: string[] = [];
@@ -215,6 +217,16 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
       }
       const stat = fs.lstatSync(candidate);
       if (stat.isSymbolicLink()) throw new Error(`Install tree contains a symbolic link (${name}); nothing was removed.`);
+      if (name === ".upgrade.lock.guard") {
+        if (!stat.isFile() || stat.size !== 0) throw new Error("Invalid reclaim guard; nothing was removed.");
+        guard = acquireReclaimGuard(candidate);
+        if (!guard) throw new Error("The reclaim guard is active; nothing was removed.");
+        retainedGuard = fs.fstatSync(guard.fd);
+        if (retainedGuard.ino !== stat.ino || retainedGuard.dev !== stat.dev || retainedGuard.size !== 0) {
+          throw new Error("Reclaim guard changed during uninstall; nothing was removed.");
+        }
+        continue;
+      }
       if (stat.isDirectory() && (/^v\d+\.\d+\.\d+(?:-[-0-9A-Za-z.]+)?$/.test(name) || /^\.(?:rollback|failed)-[A-Za-z0-9._-]+$/.test(name))) {
         verifyInstall(candidate, prefix);
         packages.push(candidate);
@@ -256,14 +268,16 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
     // Validate every potentially destructive target before the first mutation.
     const purgeTargets = options.purge ? [path.join(home, ".nexus"), path.join(home, ".config", "nexus")] : [];
     if (options.purge && fs.realpathSync(home) !== home) throw new Error("Operator home is redirected; state purge was refused.");
-    const configParent = path.join(home, ".config");
-    try {
-      const configStat = fs.lstatSync(configParent);
-      if (!configStat.isDirectory() || configStat.isSymbolicLink() || fs.realpathSync(configParent) !== configParent) {
-        throw new Error("Operator config directory is redirected; state purge was refused.");
+    if (options.purge) {
+      const configParent = path.join(home, ".config");
+      try {
+        const configStat = fs.lstatSync(configParent);
+        if (!configStat.isDirectory() || configStat.isSymbolicLink() || fs.realpathSync(configParent) !== configParent) {
+          throw new Error("Operator config directory is redirected; state purge was refused.");
+        }
+      } catch (error: any) {
+        if (error?.code !== "ENOENT") throw error;
       }
-    } catch (error: any) {
-      if (error?.code !== "ENOENT") throw error;
     }
     for (const target of purgeTargets) {
       try { fs.lstatSync(target); } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
@@ -278,11 +292,22 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
     const purgedState = options.purge ? removeUserState(home) : [];
     result = { removedLauncher: removeLauncher, purgedState };
   } finally {
-    releaseUninstallLock(lock);
+    try { releaseReclaimGuard(guard); }
+    finally { releaseUninstallLock(lock); }
   }
   try { fs.rmdirSync(libNexus); }
   catch (error: any) {
     if (error?.code !== "ENOTEMPTY" && error?.code !== "EEXIST") throw error;
+    // The permanent guard inode must survive for future reclaimers.
+    if (retainedGuard) {
+      const entries = fs.readdirSync(libNexus);
+      if (entries.length === 1 && entries[0] === ".upgrade.lock.guard") {
+        const current = fs.lstatSync(path.join(libNexus, entries[0]));
+        if (current.dev === retainedGuard.dev && current.ino === retainedGuard.ino) {
+          return { removedInstall: installRoot, ...result };
+        }
+      }
+    }
     throw new Error("The install directory changed during uninstall; verified packages and launcher were removed, but the directory now contains a concurrent upgrade. Inspect it before retrying.");
   }
   return { removedInstall: installRoot, ...result };

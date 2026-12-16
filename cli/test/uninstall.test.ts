@@ -6,7 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { execFile } from "node:child_process";
 import { uninstallManagedInstall } from "../src/uninstall.js";
-import { writeJournal, type UpgradeJournalEntry } from "../src/upgrade_journal.js";
+import { acquireReclaimGuard, releaseReclaimGuard, recoverUpgrade, writeJournal, type UpgradeJournalEntry } from "../src/upgrade_journal.js";
 
 function fixture(): { root: string; home: string; install: string; workspace: string } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-uninstall-"));
@@ -61,6 +61,63 @@ function addOlderInstall(install: string): string {
   fs.writeFileSync(path.join(old, "MANIFEST.sha256"), `${rows.join("\n")}\n`);
   return old;
 }
+
+test("DR29 linked settings prevent purge but ordinary uninstall preserves them", () => {
+  const f = fixture();
+  try {
+    const settings = path.join(f.home, ".config");
+    const external = path.join(f.root, "settings");
+    fs.renameSync(settings, external);
+    fs.symlinkSync(external, settings);
+    const options = { installRoot: f.install, home: f.home };
+    assert.throws(() => uninstallManagedInstall({ ...options, purge: true }), /state purge was refused/);
+    assert.equal(fs.readFileSync(path.join(f.install, "VERSION"), "utf8"), "v1.2.1\n");
+    assert.equal(uninstallManagedInstall(options).removedLauncher, true);
+    assert.equal(fs.existsSync(f.install), false);
+    assert.equal(fs.readlinkSync(settings), external);
+    assert.equal(fs.readFileSync(path.join(external, "nexus/config.env"), "utf8"), "NEXUS_TEST=1\n");
+    assert.equal(fs.readFileSync(path.join(f.home, ".nexus/tasks/task.json"), "utf8"), "{}\n");
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("DR29 recovered install retains only the permanent guard and refuses contention", () => {
+  const f = fixture();
+  try {
+    const lib = path.dirname(f.install);
+    const guardPath = path.join(lib, ".upgrade.lock.guard");
+    fs.writeFileSync(path.join(lib, ".upgrade.lock"), JSON.stringify({ pid: 2147483647, token: "stale" }));
+    assert.equal(recoverUpgrade(path.join(f.root, "prefix")).action, "none");
+    const inode = fs.lstatSync(guardPath).ino;
+    const options = { installRoot: f.install, home: f.home };
+    const guard = acquireReclaimGuard(guardPath);
+    assert.ok(guard);
+    try {
+      assert.throws(() => uninstallManagedInstall(options), /reclaim guard is active/i);
+      assert.equal(fs.existsSync(f.install), true);
+    } finally {
+      releaseReclaimGuard(guard);
+    }
+    const unrelated = path.join(lib, "unknown");
+    fs.writeFileSync(unrelated, "preserve");
+    assert.throws(() => uninstallManagedInstall(options), /unrecognized entry/);
+    assert.equal(fs.readFileSync(unrelated, "utf8"), "preserve");
+    fs.unlinkSync(unrelated);
+    fs.chmodSync(guardPath, 0o644);
+    assert.throws(() => uninstallManagedInstall(options), /unsafe permissions/);
+    fs.chmodSync(guardPath, 0o600);
+    fs.writeFileSync(guardPath, "not a guard");
+    assert.throws(() => uninstallManagedInstall(options), /invalid reclaim guard/i);
+    assert.equal(fs.existsSync(f.install), true);
+    fs.truncateSync(guardPath);
+    assert.equal(uninstallManagedInstall(options).removedLauncher, true);
+    assert.deepEqual(fs.readdirSync(lib), [".upgrade.lock.guard"]);
+    assert.equal(fs.lstatSync(guardPath).ino, inode);
+  } finally {
+    fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
 
 test("uninstall removes only the verified install and launcher by default", () => {
   const f = fixture();
