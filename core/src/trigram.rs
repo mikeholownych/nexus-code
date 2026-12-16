@@ -49,6 +49,8 @@ pub struct TrigramSearchResult {
 pub struct TrigramIndex {
     index: HashMap<[u8; 3], HashSet<PathBuf>>,
     indexed_files: HashSet<PathBuf>,
+    /// Admitted files whose trigrams cannot safely rule out a match.
+    scan_always: HashSet<PathBuf>,
     indexed_bytes: usize,
     max_index_bytes: usize,
     max_index_entries: usize,
@@ -74,6 +76,7 @@ impl TrigramIndex {
         Self {
             index: HashMap::new(),
             indexed_files: HashSet::new(),
+            scan_always: HashSet::new(),
             indexed_bytes: 0,
             max_index_bytes,
             max_index_entries,
@@ -120,19 +123,23 @@ impl TrigramIndex {
 
     pub fn index_file(&mut self, path: &Path, content: &[u8]) {
         self.indexed_files.insert(path.to_path_buf());
-        if content.len() < 3 {
+        // Match the final line scan's Unicode lowercase mapping. Invalid UTF-8
+        // can coexist with valid lines. If folding expands the admitted byte
+        // count, scan this file directly instead of growing the index budget.
+        let Ok(text) = std::str::from_utf8(content) else {
+            self.scan_always.insert(path.to_owned());
+            return;
+        };
+        let folded = text.to_lowercase();
+        if folded.len() > content.len() {
+            self.scan_always.insert(path.to_owned());
             return;
         }
-
-        for window in content.windows(3) {
-            let key = [
-                window[0].to_ascii_lowercase(),
-                window[1].to_ascii_lowercase(),
-                window[2].to_ascii_lowercase(),
-            ];
-            // Enforce the aggregate entry budget: once full, do not add new trigram keys.
+        for window in folded.as_bytes().windows(3) {
+            let key = [window[0], window[1], window[2]];
             if !self.index.contains_key(&key) && self.index.len() >= self.max_index_entries {
-                continue;
+                self.scan_always.insert(path.to_owned());
+                break;
             }
             self.index
                 .entry(key)
@@ -142,28 +149,28 @@ impl TrigramIndex {
     }
 
     pub fn find_candidate_files(&self, query: &str) -> Option<HashSet<PathBuf>> {
-        let q_bytes = query.as_bytes();
+        let folded = query.to_lowercase();
+        let q_bytes = folded.as_bytes();
         if q_bytes.len() < 3 {
             return None;
         }
 
         let mut candidate_set: Option<HashSet<PathBuf>> = None;
         for window in q_bytes.windows(3) {
-            let key = [
-                window[0].to_ascii_lowercase(),
-                window[1].to_ascii_lowercase(),
-                window[2].to_ascii_lowercase(),
-            ];
+            let key = [window[0], window[1], window[2]];
             if let Some(matches) = self.index.get(&key) {
                 candidate_set = match candidate_set {
                     None => Some(matches.clone()),
                     Some(prev) => Some(prev.intersection(matches).cloned().collect()),
                 };
             } else {
-                return Some(HashSet::new());
+                return Some(self.scan_always.clone());
             }
         }
 
+        if let Some(files) = &mut candidate_set {
+            files.extend(self.scan_always.iter().cloned());
+        }
         candidate_set
     }
 }
@@ -255,6 +262,70 @@ mod tests {
         let candidates_inv = index.find_candidate_files("invoice").unwrap();
         assert!(candidates_inv.contains(&path2));
         assert!(!candidates_inv.contains(&path1));
+    }
+
+    #[test]
+    fn unicode_candidates_agree_with_direct_lowercase_search() {
+        let root = std::env::temp_dir().join(format!("trigram_unicode_{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let inside = root.join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let lines = ["École", "CAFÉ", "Kite", "ΟΣ", "xy", "İstanbul", "i\u{307}"];
+        std::fs::write(root.join("outside.rs"), "École").unwrap();
+        for (n, text) in lines.iter().enumerate() {
+            std::fs::write(inside.join(format!("{n}.rs")), text).unwrap();
+        }
+        for query in [
+            "é",
+            "École",
+            "école",
+            "éCOLE",
+            "café",
+            "kite",
+            "KITE",
+            "ΟΣ",
+            "ος",
+            "xy",
+            "İ",
+            "İSTANBUL",
+            "i\u{307}s",
+            "missing",
+        ] {
+            let result = execute_trigram_search(
+                TrigramSearchArgs {
+                    query: query.into(),
+                    path: Some("inside".into()),
+                    max_results: 50,
+                },
+                &root,
+            )
+            .unwrap();
+            let mut actual: Vec<_> = result.matches.iter().map(|m| m.line.as_str()).collect();
+            let mut expected: Vec<_> = lines
+                .iter()
+                .copied()
+                .filter(|line| line.to_lowercase().contains(&query.to_lowercase()))
+                .collect();
+            actual.sort();
+            expected.sort();
+            assert_eq!(actual, expected, "{query}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incomplete_indexes_keep_only_admitted_fallbacks_in_the_candidate_set() {
+        let mut index = TrigramIndex::with_limits(256, 1, 3);
+        index.index_file(Path::new("complete.rs"), b"aaa");
+        index.index_file(Path::new("partial.rs"), b"aaabbb");
+        index.index_file(Path::new("mixed.rs"), b"\xff\nbbb");
+        for query in ["bbb", "aaabbb"] {
+            assert_eq!(
+                index.find_candidate_files(query).unwrap(),
+                HashSet::from([PathBuf::from("partial.rs"), PathBuf::from("mixed.rs")])
+            );
+        }
+        assert_eq!(index.index.len(), 1);
     }
 
     #[test]
