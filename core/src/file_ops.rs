@@ -1919,13 +1919,20 @@ struct PatchHeader {
     new_count: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PatchEnding {
+    Original(usize),
+    Git { crlf: bool },
+}
+
 /// One parsed unified-diff hunk. A bare `@@` or a headerless body has no `header` and is
 /// located by its context instead.
 #[derive(Debug, Default)]
 struct PatchHunk {
     header: Option<PatchHeader>,
     old_lines: Vec<String>,
-    new_lines: Vec<String>,
+    new_lines: Vec<(String, PatchEnding)>,
+    ends_in_deletion: bool,
     old_no_eol: bool,
     new_no_eol: bool,
     /// The last body line was an empty context line (often stray trailing whitespace).
@@ -1974,9 +1981,53 @@ fn parse_hunk_header(line: &str) -> Result<Option<PatchHeader>, String> {
     }))
 }
 
+// A Git preamble must describe a single ordinary text file. Its paths
+// corroborate the RPC target and never select a file to write.
+fn git_patch_body<'a>(patch: &'a str, path: &Path) -> Result<&'a str, String> {
+    if !patch.starts_with("diff --git ") {
+        return Ok(patch);
+    }
+    let invalid = || "Unsupported Git patch metadata or mismatched file path".to_owned();
+    let (header, mut rest) = patch.split_once('\n').ok_or_else(invalid)?;
+    if let Some(index) = rest.strip_prefix("index ") {
+        let (index, tail) = index.split_once('\n').ok_or_else(invalid)?;
+        let mut fields = index.split_whitespace();
+        let (a, b) = fields
+            .next()
+            .and_then(|ids| ids.split_once(".."))
+            .ok_or_else(invalid)?;
+        if ![a, b]
+            .iter()
+            .all(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+            || !matches!(fields.next(), None | Some("100644" | "100755"))
+            || fields.next().is_some()
+        {
+            return Err(invalid());
+        }
+        rest = tail;
+    }
+    if rest.starts_with("Binary files ") || rest.starts_with("GIT binary patch") {
+        return Err("Unsupported binary patch".into());
+    }
+    let (old, rest) = rest.split_once('\n').ok_or_else(invalid)?;
+    let (new, body) = rest.split_once('\n').ok_or_else(invalid)?;
+    let name = old
+        .trim_end_matches(['\r', '\t'])
+        .strip_prefix("--- a/")
+        .ok_or_else(invalid)?;
+    if Path::new(name) != path
+        || header.trim_end_matches('\r') != format!("diff --git a/{name} b/{name}")
+        || new.trim_end_matches(['\r', '\t']) != format!("+++ b/{name}")
+        || !body.starts_with("@@ -")
+    {
+        return Err(invalid());
+    }
+    Ok(body)
+}
+
 /// Parses a patch into hunks, validating header counts and `\ No newline at end of file`
 /// markers. Nothing here touches the file.
-fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
+fn parse_unified_patch(patch: &str, path: &Path) -> Result<Vec<PatchHunk>, String> {
     if patch.len() > MAX_PATCH_BYTES {
         return Err(format!(
             "Patch is too large: {} bytes exceeds the 8 MiB limit ({MAX_PATCH_BYTES} bytes).",
@@ -2024,7 +2075,30 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
     // Kind of the previous body line; a marker applies to it and only to it.
     let mut last: Option<PatchLineKind> = None;
 
-    for line in patch.lines() {
+    let mut replacement = None;
+    let git = patch.starts_with("diff --git ");
+    let mut lines = git_patch_body(patch, path)?
+        .split_terminator('\n')
+        .peekable();
+    while let Some(raw) = lines.next() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("diff --git ") {
+            return Err("Unsupported multi-file patch".into());
+        }
+        if line == "GIT binary patch" || line.starts_with("Binary files ") {
+            return Err("Unsupported binary patch".into());
+        }
+        if line.starts_with("--- ") && lines.peek().is_some_and(|s| s.starts_with("+++ ")) {
+            if let Some(hunk) = &current {
+                // Within a counted body, these can also be real deleted and added text.
+                if hunk.header.is_none_or(|header| {
+                    hunk.old_lines.len() >= header.old_count
+                        || hunk.new_lines.len() >= header.new_count
+                }) {
+                    return Err("Unsupported multi-file patch".into());
+                }
+            }
+        }
         if line.starts_with("@@") {
             if let Some(done) = current.take() {
                 finish(&mut hunks, done)?;
@@ -2034,6 +2108,7 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
                 ..Default::default()
             });
             last = None;
+            replacement = None;
             continue;
         }
 
@@ -2085,12 +2160,37 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
                 hunks.len() + 1
             ));
         }
+        let row = hunk.old_lines.len();
+        match kind {
+            PatchLineKind::Old => {
+                if !matches!(last, Some(PatchLineKind::Old)) {
+                    replacement = Some(row);
+                }
+            }
+            PatchLineKind::New => {
+                let source = replacement.unwrap_or(row);
+                // Git emits the actual bytes of added lines. Handwritten
+                // hunks use the destination file's local line endings.
+                let ending = if git {
+                    PatchEnding::Git {
+                        crlf: raw.len() != line.len(),
+                    }
+                } else {
+                    PatchEnding::Original(source)
+                };
+                hunk.new_lines.push((text.to_owned(), ending));
+                replacement = (source + 1 < row).then_some(source + 1);
+            }
+            PatchLineKind::Context => {
+                hunk.new_lines
+                    .push((text.to_owned(), PatchEnding::Original(row)));
+                replacement = None;
+            }
+        }
         if on_old {
             hunk.old_lines.push(text.to_string());
         }
-        if on_new {
-            hunk.new_lines.push(text.to_string());
-        }
+        hunk.ends_in_deletion = matches!(kind, PatchLineKind::Old);
         hunk.ends_with_blank_context = matches!(kind, PatchLineKind::Context) && text.is_empty();
         last = Some(kind);
     }
@@ -2237,26 +2337,51 @@ fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Resul
     if let Some(tail) = placed.last().filter(|p| p.end == n) {
         if tail.hunk.new_no_eol {
             terminated = false;
-        } else if tail.hunk.old_no_eol {
+        } else if tail.hunk.old_no_eol || tail.hunk.ends_in_deletion {
             terminated = true;
         }
     }
 
-    let mut out: Vec<&str> = Vec::with_capacity(n);
+    // Context rows keep their original endings even when earlier
+    // insertions shift them. Replacements inherit deleted rows in order.
+    let mut crlf: Vec<bool> = original
+        .split_inclusive('\n')
+        .map(|line| line.ends_with("\r\n"))
+        .collect();
+    if original_unterminated && n > 1 {
+        crlf[n - 1] = crlf[n - 2];
+    }
+    let mut content = String::with_capacity(original.len());
     let mut cursor = 0;
+    let mut last_ending = 0;
+    let mut emit = |text: &str, use_crlf: bool| {
+        content.push_str(text);
+        let ending = if use_crlf { "\r\n" } else { "\n" };
+        content.push_str(ending);
+        last_ending = ending.len();
+    };
     for p in &placed {
-        out.extend_from_slice(&lines[cursor..p.start]);
-        out.extend(p.hunk.new_lines.iter().map(String::as_str));
+        for (i, line) in lines.iter().enumerate().take(p.start).skip(cursor) {
+            emit(line, crlf[i]);
+        }
+        for (text, ending) in &p.hunk.new_lines {
+            let use_crlf = match *ending {
+                PatchEnding::Git { crlf } => crlf,
+                PatchEnding::Original(row) => crlf
+                    .get(p.start + row)
+                    .or_else(|| crlf.last())
+                    .copied()
+                    .unwrap_or(false),
+            };
+            emit(text, use_crlf);
+        }
         cursor = p.end;
     }
-    out.extend_from_slice(&lines[cursor..]);
-
-    let mut content = out.join("\n");
-    if terminated && !out.is_empty() {
-        content.push('\n');
+    for (i, line) in lines.iter().enumerate().skip(cursor) {
+        emit(line, crlf[i]);
     }
-    if original.contains("\r\n") {
-        content = content.replace("\r\n", "\n").replace('\n', "\r\n");
+    if !terminated {
+        content.truncate(content.len() - last_ending);
     }
     Ok(content)
 }
@@ -2308,7 +2433,10 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
     }
 
-    let hunks = parse_unified_patch(&args.patch)?;
+    let hunks = parse_unified_patch(
+        &args.patch,
+        target.strip_prefix(&base_canon).unwrap_or(&target),
+    )?;
     let total_hunks = hunks.len();
     let new_content = apply_unified_hunks(&original_content, &hunks, &args.path)?;
     let applied_hunks = total_hunks;

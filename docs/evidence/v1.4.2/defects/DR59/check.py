@@ -61,6 +61,18 @@ with tempfile.TemporaryDirectory() as root:
         check("two-files", b"a\nb\n", "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+A\n"
               "--- a/g.txt\n+++ b/g.txt\n@@ -2 +2 @@\n-b\n+B\n", None)
         check("body-prefix", b"-- a/foo\n", "@@ -1 +1 @@\n--- a/foo\n+++ b/bar\n", b"++ b/bar\n")
+        check("crlf-eof", b"a\r\nb", "@@ -2 +2 @@\n-b\n\\ No newline at end of file\n+B\n", b"a\r\nB\r\n")
+        check("delete-tail", b"a\r\nb", "@@ -1,2 +1 @@\n a\n-b\n", b"a\r\n")
+        before = b"a\r\nb\nc\n"
+        expected = b"a\r\nnew\r\nb\nc\n"
+        target.write_bytes(before)
+        git("add", target.name)
+        target.write_bytes(expected)
+        diff = git("diff", "--", target.name).decode()
+        native = call("git_diff", path_filter=target.name)["result"]["diff"]
+        check("insert-git", before, diff, expected)
+        check("insert-worker", before, native, expected)
+        check("wrong-target", before, diff.replace("f.txt", "g.txt"), None)
     finally:
         worker.stdin.close()
         assert worker.wait(timeout=10) == 0
