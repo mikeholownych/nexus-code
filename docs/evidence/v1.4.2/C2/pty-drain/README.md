@@ -110,3 +110,21 @@ This does not address missing or duplicate request IDs or previously
 detached sessions. XERJ found runner.rs:360 on main and Goose
 crates/goose/src/agents/extension_manager/stdio.rs:37. That excerpt
 covered stdio setup and offered no shutdown barrier to reuse.
+
+## Command ID ownership
+
+At 35477a3a9, a second RPC command with the same active ID ran and displaced
+the first group. The first child held its lock beyond EOF in both transports.
+Separate calls with no ID also survived EOF. All four controls failed (exit 1).
+Each fixture waited for its finite child to exit.
+
+At 3fa6df7b5753c7bc809a2acf5d4c718973fb81e0 both duplicate-ID EOF controls
+passed (2/2). For each transport, a failed spawn allowed retry, both pipe
+and PTY duplicates returned an error before their marker was created,
+cancellation still reached the first group, and subsequent reuse exited
+successfully. The eight disconnect cases, two terminal refusals and two
+post-cancel launches passed. Changed-file formatting, workspace test
+compilation, strict Clippy and binary build exited 0.
+
+Missing or null IDs still need an internal registration identity at RPC
+dispatch. Do not infer coverage of these requests from the duplicate fix.
