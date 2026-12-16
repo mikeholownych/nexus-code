@@ -184,45 +184,7 @@ where
                     if key.kind != KeyEventKind::Press {
                         continue;
                     }
-                    match state.overlay {
-                        Overlay::Detail | Overlay::Help | Overlay::Validation => match key.code {
-                            KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                state.scroll = state.scroll.saturating_sub(1)
-                            }
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                state.scroll = state.scroll.saturating_add(1)
-                            }
-                            _ => {}
-                        },
-                        Overlay::None => match key.code {
-                            KeyCode::Char('q') | KeyCode::Esc => state.done = true,
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                state.selected = state.selected.saturating_sub(1);
-                                state.scroll = 0;
-                            }
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                state.selected = (state.selected + 1)
-                                    .min(snapshot.activity.len().saturating_sub(1));
-                                state.scroll = 0;
-                            }
-                            KeyCode::Enter | KeyCode::Char('d')
-                                if !snapshot.activity.is_empty() =>
-                            {
-                                state.overlay = Overlay::Detail;
-                                state.scroll = 0;
-                            }
-                            KeyCode::Char('v') if snapshot.validation.is_some() => {
-                                state.overlay = Overlay::Validation;
-                                state.scroll = 0;
-                            }
-                            KeyCode::Char('?') | KeyCode::F(1) => {
-                                state.overlay = Overlay::Help;
-                                state.scroll = 0;
-                            }
-                            _ => {}
-                        },
-                    }
+                    handle_key(&mut state, snapshot, key.code);
                     draw_snapshot(terminal, snapshot, &mut state, depth)?;
                 }
                 _ => {}
@@ -230,6 +192,42 @@ where
         }
     }
     Ok(())
+}
+
+fn handle_key(state: &mut AppState, snapshot: &Snapshot, code: KeyCode) {
+    match state.overlay {
+        Overlay::Detail | Overlay::Help | Overlay::Validation => match code {
+            KeyCode::Esc | KeyCode::Char('q') => state.overlay = Overlay::None,
+            KeyCode::Up | KeyCode::Char('k') => state.scroll = state.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => state.scroll = state.scroll.saturating_add(1),
+            _ => {}
+        },
+        Overlay::None => match code {
+            KeyCode::Char('q') | KeyCode::Esc => state.done = true,
+            KeyCode::Up | KeyCode::Char('k') => {
+                state.selected = state.selected.saturating_sub(1);
+                state.scroll = 0;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                state.selected =
+                    (state.selected + 1).min(snapshot.activity.len().saturating_sub(1));
+                state.scroll = 0;
+            }
+            KeyCode::Enter | KeyCode::Char('d') if !snapshot.activity.is_empty() => {
+                state.overlay = Overlay::Detail;
+                state.scroll = 0;
+            }
+            KeyCode::Char('v') if snapshot.validation.is_some() => {
+                state.overlay = Overlay::Validation;
+                state.scroll = 0;
+            }
+            KeyCode::Char('?') | KeyCode::F(1) => {
+                state.overlay = Overlay::Help;
+                state.scroll = 0;
+            }
+            _ => {}
+        },
+    }
 }
 
 fn snapshot_depth(snapshot: &Snapshot, depth: theme::Depth) -> theme::Depth {
@@ -539,15 +537,16 @@ fn render_context(frame: &mut ratatui::Frame, area: Rect, data: &Snapshot) {
             Style::default().fg(MUTED),
         )));
     } else {
-        for item in data
+        // Prefer the tail when idle. Shift the window just enough to include
+        // the active milestone, accounting for shorter stacked layouts.
+        let capacity = usize::from(area.height).saturating_sub(lines.len()).min(5);
+        let tail = data.plan.len().saturating_sub(capacity);
+        let start = data
             .plan
             .iter()
-            .rev()
-            .take(5)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-        {
+            .position(|item| item.status == "in_progress")
+            .map_or(tail, |active| active.min(tail));
+        for item in data.plan.iter().skip(start).take(capacity) {
             let (glyph, color) = match item.status.as_str() {
                 "completed" => ("✓", theme::PASS),
                 "in_progress" => ("●", theme_accent(&data.theme)),
@@ -620,37 +619,27 @@ fn render_dock(frame: &mut ratatui::Frame, area: Rect, actions: &[(&str, &str)])
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_detail(frame: &mut ratatui::Frame, data: &Snapshot, state: &AppState) {
+fn render_detail(frame: &mut ratatui::Frame, data: &Snapshot, state: &mut AppState) {
     let Some(item) = data.activity.get(state.selected) else {
         return;
     };
-    let detail_width = 84usize.saturating_sub(4).max(1);
-    let detail = item
-        .detail
-        .split('\n')
-        .map(diff_view::safe_text)
-        .collect::<Vec<_>>();
-    let detail_rows = detail
-        .iter()
-        .map(|line| {
-            unicode_width::UnicodeWidthStr::width(line.as_str())
-                .max(1)
-                .div_ceil(detail_width)
-        })
-        .sum::<usize>();
-    let detail_height = detail_rows.saturating_add(4).clamp(7, 18) as u16;
-    let area = centered(frame.area(), 84, detail_height);
+    let paragraph = Paragraph::new(Text::from(
+        item.detail
+            .split('\n')
+            .map(|line| Line::from(diff_view::safe_text(line)))
+            .collect::<Vec<_>>(),
+    ))
+    .wrap(Wrap { trim: false });
+    let inner_width = centered(frame.area(), 84, 18).width.saturating_sub(2);
+    let rows = paragraph.line_count(inner_width);
+    let height = rows.saturating_add(4).clamp(7, 18) as u16;
+    let area = centered(frame.area(), 84, height);
+    let visible = usize::from(area.height.saturating_sub(2));
+    let last = u16::try_from(rows.saturating_sub(visible)).unwrap_or(u16::MAX);
+    state.scroll = state.scroll.min(last);
     frame.render_widget(Clear, area);
     frame.render_widget(
-        Paragraph::new(Text::from(
-            detail
-                .iter()
-                .map(|line| Line::from(line.as_str()))
-                .collect::<Vec<_>>(),
-        ))
-        .scroll((state.scroll, 0))
-        .wrap(Wrap { trim: false })
-        .block(
+        paragraph.scroll((state.scroll, 0)).block(
             Block::default()
                 .title(format!(
                     "  {} · evidence · Esc close · ↑↓ scroll  ",
@@ -748,6 +737,77 @@ mod tests {
           "validation":{"status":"PASSED","candidate_id":"candidate-123456","verifier":"cargo test"},
           "context":"18 messages","status":"IDLE"
         }"#).unwrap()
+    }
+
+    #[test]
+    fn plan_window_keeps_active_item_visible_across_sizes() {
+        for active in [Some(0), Some(3), Some(7), None] {
+            let mut data = fixture();
+            data.plan = (0..8)
+                .map(|i| Milestone {
+                    name: format!("Step{i}"),
+                    status: if active == Some(i) {
+                        "in_progress"
+                    } else {
+                        "pending"
+                    }
+                    .into(),
+                })
+                .collect();
+            for (width, height) in [(58, 14), (80, 24), (96, 24), (120, 40)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal
+                    .draw(|frame| render(frame, &data, &mut AppState::default()))
+                    .unwrap();
+                let screen = terminal.backend().to_string();
+                if let Some(i) = active {
+                    assert!(screen.contains(&format!("Step{i}")), "{screen}");
+                } else if width == 58 {
+                    assert!(screen.contains("No active milestone"), "{screen}");
+                } else {
+                    assert!(screen.contains("Step7"), "{screen}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn evidence_scroll_tracks_wrapping_resize_and_selection() {
+        let mut data = fixture();
+        let mut long = data.activity[0].clone();
+        long.detail = format!("{}EndMarker", "wrap ".repeat(230));
+        data.activity.push(long);
+        let mut state = AppState::default();
+        let mut terminal = Terminal::new(TestBackend::new(58, 14)).unwrap();
+        let draw = |term: &mut Terminal<TestBackend>, state: &mut AppState| {
+            term.draw(|frame| render(frame, &data, state)).unwrap();
+            term.backend().to_string()
+        };
+        handle_key(&mut state, &data, KeyCode::Enter);
+        handle_key(&mut state, &data, KeyCode::Down);
+        handle_key(&mut state, &data, KeyCode::Down);
+        assert!(draw(&mut terminal, &mut state).contains("Complete evidence line one"));
+        assert_eq!(state.scroll, 0);
+        for key in [KeyCode::Esc, KeyCode::Down, KeyCode::Enter] {
+            handle_key(&mut state, &data, key);
+        }
+        for _ in 0..50 {
+            handle_key(&mut state, &data, KeyCode::Down);
+            draw(&mut terminal, &mut state);
+        }
+        assert!(draw(&mut terminal, &mut state).contains("EndMarker"));
+        let narrow = state.scroll;
+        assert!(narrow > 0);
+        handle_key(&mut state, &data, KeyCode::Up);
+        draw(&mut terminal, &mut state);
+        assert_eq!(state.scroll, narrow - 1);
+        terminal.backend_mut().resize(120, 40);
+        assert!(draw(&mut terminal, &mut state).contains("EndMarker"));
+        assert_eq!(state.scroll, 0);
+        for key in [KeyCode::Esc, KeyCode::Up, KeyCode::Enter] {
+            handle_key(&mut state, &data, key);
+        }
+        assert!(draw(&mut terminal, &mut state).contains("Complete evidence line two"));
     }
 
     #[test]
