@@ -335,3 +335,65 @@ fn duplicate_live_request_cannot_replace_the_original_group() {
     assert!(worker.wait().unwrap().success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn anonymous_requests_are_distinct_and_owned_until_shutdown() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("anonymous-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
+        .current_dir(&dir)
+        .args(["--workspace", ".", "rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
+    let script = r#"
+import fcntl, signal, sys, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+held = open(sys.argv[1], "x")
+fcntl.flock(held, fcntl.LOCK_EX)
+open(sys.argv[1] + ".ready", "x").close()
+time.sleep(12)
+"#;
+    for (name, pty) in [("pipe", false), ("terminal", true)] {
+        let mut request = json!({"method": "run_command", "params": {
+            "command": "python3", "argv": ["python3", "-I", "-c", script, name],
+            "pty": pty, "timeout_secs": 30
+        }});
+        if pty {
+            request["id"] = Value::Null;
+        }
+        writeln!(input, "{request}").unwrap();
+    }
+    let start = Instant::now();
+    while !dir.join("pipe.ready").exists() || !dir.join("terminal.ready").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Neither null nor a string spelling the internal key can address a private group.
+    for target in [Value::Null, json!("@anonymous:0"), json!("@anonymous:1")] {
+        let cancel = json!({"id": 3, "method": "cancel", "params": {"request_id": target}});
+        writeln!(input, "{cancel}").unwrap();
+        let reply: Value = serde_json::from_str(&output.next().unwrap().unwrap()).unwrap();
+        assert_eq!(reply["result"]["cancelled"], false);
+    }
+    drop(input);
+    assert!(worker.wait().unwrap().success());
+    assert!(start.elapsed() < Duration::from_secs(9));
+    for name in ["pipe", "terminal"] {
+        let file = std::fs::File::open(dir.join(name)).unwrap();
+        assert_eq!(
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0,
+            "{name}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
