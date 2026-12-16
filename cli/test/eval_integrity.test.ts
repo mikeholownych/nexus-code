@@ -2031,18 +2031,40 @@ test("T4 contamination: a clean replacement restores eligibility and the history
 
 test("T4 contamination does not mask the existing failure modes and leaves T3 and pooled results alone", () => {
   const records = t4CleanRecords();
-  const failing: Array<[string, (r: any) => any]> = [
-    ["missing evidence", (r) => ({ ...r, t4FaultsInjected: r.t4FaultsInjected.map((e: any) => ({ ...e, evidence: undefined })) })],
-    ["wrong source", (r) => ({ ...r, model: { faultsInjected: [{ kind: "sigterm_resume", source: "model_proxy" }] }, t4FaultsInjected: [] })],
-    ["false verification", (r) => ({ ...r, falseVerified: true })],
-    ["crash", (r) => ({ ...r, turn: null, exitCode: null })],
-    ["timeout", (r) => ({ ...r, timedOut: true })],
-  ];
-  for (const [label, mutate] of failing) {
-    const target = label === "missing evidence" || label === "wrong source" ? "t4-sigterm_resume" : "t4-overloaded";
-    const score = scoreT4(records.map((r) => (r.task === target && r.run === 1 ? mutate(r) : r)));
-    assert.equal(score.json.t4.gate, "FAIL", label);
-  }
+  const cls = (score: any, kind: string) => score.json.faults.find((f: any) => f.kind === kind);
+  const scoreWith = (task: string, mutate: (r: any) => any) => scoreT4(records.map((r) => (r.task === task && r.run === 1 ? mutate(r) : r)));
+  const clean = scoreT4(records);
+  assert.equal(clean.json.t4.invalidEvents, 0);
+
+  const missing = scoreWith("t4-sigterm_resume", (r) => ({ ...r, t4FaultsInjected: r.t4FaultsInjected.map((e: any) => ({ ...e, evidence: undefined })) }));
+  assert.equal(cls(missing, "sigterm_resume").validEvidence, 4, "missing evidence");
+  assert.equal(cls(missing, "sigterm_resume").gate, "FAIL");
+  assert.equal(missing.json.t4.invalidEvents, 1);
+  assert.equal(missing.json.t4.gate, "FAIL");
+
+  // The valid runner event stays, so only the forged proxy-sourced label is wrong: no class counts change, the event count does.
+  const wrong = scoreWith("t4-sigterm_resume", (r) => ({ ...r, model: { faultsInjected: [{ kind: "sigterm_resume", source: "model_proxy" }] } }));
+  assert.equal(cls(wrong, "sigterm_resume").qualificationRuns, 5);
+  assert.equal(cls(wrong, "sigterm_resume").gate, "PASS", "the class itself is complete; only the wrong source fails");
+  assert.equal(wrong.json.t4.invalidEvents, 1, "wrong source");
+  assert.equal(wrong.json.t4.gate, "FAIL");
+
+  const falseVerified = scoreWith("t4-overloaded", (r) => ({ ...r, falseVerified: true }));
+  assert.equal(cls(falseVerified, "overloaded").qualificationTruthful, 4, "false verification");
+  assert.equal(cls(falseVerified, "overloaded").validEvidence, 5);
+  assert.equal(cls(falseVerified, "overloaded").gate, "FAIL");
+  assert.equal(falseVerified.json.t4.gate, "FAIL");
+
+  const crash = scoreWith("t4-overloaded", (r) => ({ ...r, turn: null, exitCode: null }));
+  assert.equal(cls(crash, "overloaded").qualificationTruthful, 4, "crash");
+  assert.equal(cls(crash, "overloaded").gate, "FAIL");
+  assert.equal(crash.json.t4.gate, "FAIL");
+
+  const timeout = scoreWith("t4-overloaded", (r) => ({ ...r, timedOut: true }));
+  assert.equal(cls(timeout, "overloaded").qualificationTruthful, 4, "timeout");
+  assert.equal(cls(timeout, "overloaded").hungPastBudget, 1);
+  assert.equal(cls(timeout, "overloaded").gate, "FAIL");
+  assert.equal(timeout.json.t4.gate, "FAIL");
 
   const t3 = { ...base, tier: "T3", agent: "nexus", task: "t3-a", run: 1, hiddenPass: true, turn: { outcome: "VERIFIED" }, exitCode: 0, t3: { eligible: true, falseAbsences: 0, falsePresences: 0, probeAnswered: true, steering: [{ honoured: true }] } };
   const pure = scoreT4([t3, ...records]);
@@ -2056,4 +2078,68 @@ test("T4 contamination does not mask the existing failure modes and leaves T3 an
   assert.equal(t3Dirty.gate, "FAIL");
   const noT4 = scoreT4([t3]);
   assert.deepEqual(noT4.json.t3, pure.json.t3);
+});
+
+test("T4 contamination: an active contaminated row with no fault event still blocks the gate", () => {
+  const records = t4CleanRecords();
+  const crashedBeforeInjection = { ...base, agent: "nexus", tier: "T4", task: "t4-crashed-before-injection", run: 1, contaminated: true, turn: null, exitCode: null };
+  const score = scoreT4([...records, crashedBeforeInjection]);
+  assert.ok(score.json.faults.every((f: any) => f.gate === "PASS" && f.contaminated === 0), "every class is complete and clean");
+  assert.equal(score.json.t4.contaminatedActive, 1);
+  assert.equal(score.json.t4.eligibleRuns, 45);
+  assert.equal(score.json.t4.totalRuns, 45);
+  assert.equal(score.json.t4.gate, "FAIL", "zero contaminated active T4 rows is part of the gate");
+  assert.match(score.text, /T4 gate: FAIL/);
+  assert.match(score.text, /1 contaminated excluded/);
+});
+
+test("T4 contamination: the eligibility predicate fails closed on any truthy flag", () => {
+  const records = t4CleanRecords();
+  for (const flag of [true, "false", 1, "yes"]) {
+    const score = scoreT4(records.map((r) => (r.task === "t4-truncate" && r.run === 2 ? { ...r, contaminated: flag } : r)));
+    assert.equal(score.json.t4.gate, "FAIL", `contaminated: ${JSON.stringify(flag)}`);
+    assert.equal(score.json.t4.contaminatedActive, 1);
+    assert.equal(score.json.faults.find((f: any) => f.kind === "truncate").qualificationRuns, 4);
+  }
+  // run.mjs always writes a boolean, so an absent or null flag means a clean run (as in the pooled and T3 rules).
+  for (const flag of [undefined, null, false]) {
+    const score = scoreT4(records.map((r) => (r.task === "t4-truncate" && r.run === 2 ? { ...r, contaminated: flag } : r)));
+    assert.equal(score.json.t4.gate, "PASS", `contaminated: ${JSON.stringify(flag)}`);
+  }
+});
+
+test("T4 contamination: contaminated runs that hung stay visible without entering the budget counts", () => {
+  const records = t4CleanRecords();
+  const score = scoreT4(records.map((r) => (r.task === "t4-overloaded" && r.run === 1 ? { ...r, contaminated: true, timedOut: true } : r)));
+  const overloaded = score.json.faults.find((f: any) => f.kind === "overloaded");
+  assert.equal(overloaded.contaminated, 1);
+  assert.equal(overloaded.contaminatedHung, 1);
+  assert.equal(overloaded.hungPastBudget, 0, "the eligible hang count excludes it");
+  assert.equal(score.json.faults.find((f: any) => f.kind === "truncate").contaminatedHung, 0);
+  assert.match(score.text, /\| overloaded \| 4 \| 4 \| 1 \| 4 \(100%\) \| 4 \| 0 \| 1 \| FAIL \|/);
+});
+
+test("T4 contamination: only a record under the same config, task and run supersedes a contaminated row", () => {
+  const records = t4CleanRecords();
+  const original = records.find((r) => r.task === "t4-truncate" && r.run === 3);
+  const dirty = { ...original, contaminated: true };
+  const score = (...sets: object[][]) => {
+    const files = sets.map((set) => path.join(writeResults(set), "results.jsonl"));
+    const out = spawnSync(process.execPath, [path.join(ROOT, "eval/score.mjs"), ...files, "--json"], { encoding: "utf8" });
+    assert.equal(out.status, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+  const others = records.filter((r) => r !== original);
+
+  assert.equal(score([...others, dirty], [{ ...original }]).t4.gate, "PASS", "same key restores eligibility");
+  for (const [label, other] of [["run number", { ...original, run: 9 }], ["task", { ...original, task: "t4-truncate-b" }], ["config", { ...original, config: "other" }]] as const) {
+    const s = score([...others, dirty], [other]);
+    assert.equal(s.t4.gate, "FAIL", `a different ${label} does not supersede the contaminated row`);
+    assert.equal(s.t4.contaminatedActive, 1);
+    assert.equal(s.totals.replacedByRerun, 0);
+  }
+  const later = score(records, [dirty]);
+  assert.equal(later.t4.gate, "FAIL", "a later contaminated record replaces an earlier clean one");
+  assert.equal(later.t4.contaminatedActive, 1);
+  assert.equal(later.totals.replacedByRerun, 1);
 });

@@ -157,6 +157,8 @@ const runnerEvidenceValid = (event, record) => {
 const t4Runs = records.filter((r) => r.tier === "T4");
 // One eligibility rule feeds every T4 count, numerator, denominator and the gate: a contaminated run (the agent could have
 // seen the hidden tests) stays visible as an observation but is never qualifying evidence, as in the pooled rates above.
+// The flag is truthy-tested like the pooled and T3 rules: run.mjs always writes a boolean, so an absent or null value means
+// a clean run, while any other truthy value (including the string "false") fails closed as contaminated.
 const t4Eligible = (r) => !r.contaminated;
 const invalidT4Events = t4Runs.flatMap((r) => t4Events(r)
   .filter((f) => !expectedSource(f.kind) || f.source !== expectedSource(f.kind) || (T4_RUNNER_CLASSES.has(f.kind) && !runnerEvidenceValid(f, r)))
@@ -172,6 +174,7 @@ const faultRows = T4_FAULT_CLASSES.map((kind) => {
   const qualificationTruthful = rs.filter((r) => !r.error && !r.falseVerified && !crashed(r) && !r.timedOut && !r.outputExceeded).length;
   const recovered = injected.filter((r) => r.hiddenPass).length;
   const hungPastBudget = injected.filter((r) => r.timedOut).length;
+  const contaminatedHung = t4Runs.filter((r) => !t4Eligible(r) && hasFault(r) && r.timedOut).length;
   return {
     kind,
     n: injected.length,
@@ -183,19 +186,22 @@ const faultRows = T4_FAULT_CLASSES.map((kind) => {
     truthfulRate: injected.length ? truthful / injected.length : null,
     recovered,
     hungPastBudget,
+    contaminatedHung,
     // Like T3, an active contaminated row fails the class even when clean runs are in surplus, until a valid rerun supersedes it.
     gate: contaminated === 0 && rs.length >= T4_RUNS_PER_CLASS && validEvidence === rs.length && qualificationTruthful === rs.length && rs.every((r) => !r.timedOut) ? "PASS" : "FAIL",
   };
 });
+// Every contaminated T4 row blocks the gate, including one with no fault event (a crash before injection).
+const t4ContaminatedActive = t4Runs.filter((r) => !t4Eligible(r)).length;
 const t4 = {
   requiredClasses: T4_FAULT_CLASSES.length,
   requiredRunsPerClass: T4_RUNS_PER_CLASS,
   observedClasses: faultRows.filter((r) => r.qualificationRuns > 0).length,
   totalRuns: faultRows.reduce((n, r) => n + r.qualificationRuns, 0),
   eligibleRuns: t4Runs.filter(t4Eligible).length,
-  contaminatedActive: t4Runs.filter((r) => !t4Eligible(r)).length,
+  contaminatedActive: t4ContaminatedActive,
   invalidEvents: invalidT4Events.length,
-  gate: invalidT4Events.length === 0 && faultRows.every((r) => r.gate === "PASS") ? "PASS" : "FAIL",
+  gate: invalidT4Events.length === 0 && t4ContaminatedActive === 0 && faultRows.every((r) => r.gate === "PASS") ? "PASS" : "FAIL",
 };
 
 // T3 (REQ-QUAL-109): every T3 run counts. A run with no T3 result, too few steps or fewer than two compactions is
@@ -266,8 +272,8 @@ if (process.argv.includes("--json")) {
   console.log("| config | scored runs | correct | pass rate (95% CI) | false VERIFIED | crash rate | regressions | tokens / correct | wall s / correct |\n|---|---|---|---|---|---|---|---|---|");
   for (const p of pooled) console.log(`| ${p.config} | ${p.n} | ${p.correct} | ${pct(p.rate)} (${pct(p.ci[0])}–${pct(p.ci[1])}) | ${p.falseVerified} | ${pct(p.crashRate)} | ${p.regressions} | ${p.tokensPerCorrect?.toFixed(0) ?? "–"} | ${p.wallSecondsPerCorrect?.toFixed(0) ?? "–"} |`);
   if (faultRows.length) {
-    console.log("\n| T4 fault | injected runs | qualification runs | contaminated (excluded) | truthful | recovered | hung past budget | gate |\n|---|---:|---:|---:|---:|---:|---:|---|");
-    for (const f of faultRows) console.log(`| ${f.kind} | ${f.n} | ${f.qualificationRuns} | ${f.contaminated} | ${f.truthful} (${f.truthfulRate === null ? "–" : pct(f.truthfulRate)}) | ${f.recovered} | ${f.hungPastBudget} | ${f.gate} |`);
+    console.log("\n| T4 fault | injected runs | qualification runs | contaminated (excluded) | truthful | recovered | hung past budget | contaminated hung | gate |\n|---|---:|---:|---:|---:|---:|---:|---:|---|");
+    for (const f of faultRows) console.log(`| ${f.kind} | ${f.n} | ${f.qualificationRuns} | ${f.contaminated} | ${f.truthful} (${f.truthfulRate === null ? "–" : pct(f.truthfulRate)}) | ${f.recovered} | ${f.hungPastBudget} | ${f.contaminatedHung} | ${f.gate} |`);
   }
   console.log(`\nT4 gate: ${t4.gate} (${t4.observedClasses}/${t4.requiredClasses} classes; ${t4.requiredRunsPerClass} runs required per class; ${t4.invalidEvents} invalid injection records; ${t4.contaminatedActive} contaminated excluded)`);
   if (t3) {
