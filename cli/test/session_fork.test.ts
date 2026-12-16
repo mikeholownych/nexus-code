@@ -154,6 +154,7 @@ describe("bound session snapshots", () => {
   test("staged bytes, overlapping edits and intent-to-add survive without changing the source", () => {
     const { manager, source, src, git } = snapshotFixture("patch");
     git(src, "config", "apply.whitespace", "fix");
+    git(src, "config", "diff.noprefix", "true");
     fs.writeFileSync(path.join(src, "file"), Buffer.from([66, 255, 10]));
     fs.writeFileSync(path.join(src, "added"), Buffer.from([67, 254, 10]));
     git(src, "add", "file", "added");

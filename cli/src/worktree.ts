@@ -13,7 +13,7 @@ import { WORKTREE_BINDING_VERSION } from "./core/state_schema.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { ensureWorktree } from "./worktrunk/core.js";
 import { openRepo } from "./worktrunk/repo.js";
-import { git as pinnedGit, nestedRepositoryReason, printable } from "./worktrunk/git.js";
+import { git as pinnedGit, gitBytes, nestedRepositoryReason, printable } from "./worktrunk/git.js";
 import { validateBranchName } from "./worktrunk/paths.js";
 import { withGitMutationGuard } from "./core/git_coordination.js";
 export { ensureGitExclude };
@@ -204,20 +204,36 @@ export class WorktreeManager {
 
     // Capture the content before creating the sibling checkout. No stash, index update, or source-side write is used.
     const maxPatchBytes = MAX_FORK_SNAPSHOT_BYTES;
-    const staged = pinnedGit(source.worktreePath, ["diff", "--cached", "--binary", "HEAD"], { maxBuffer: maxPatchBytes }).stdout;
-    const unstaged = pinnedGit(source.worktreePath, ["diff", "--binary"], { maxBuffer: maxPatchBytes }).stdout;
-    const trackedBytes = Buffer.byteLength(staged) + Buffer.byteLength(unstaged);
+    // Git can emit arbitrary bytes even for a text hunk. Keep intent entries
+    // out of the staged patch and restore them separately after applying both patches.
+    const diff = [
+      "diff", "--binary", "--no-textconv", "--no-ext-diff", "--no-renames", "--ita-invisible-in-index",
+      "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+    ];
+    const staged = gitBytes(source.worktreePath, [...diff, "--cached", "HEAD"], { maxBuffer: maxPatchBytes }).stdout;
+    const unstaged = gitBytes(source.worktreePath, diff, { maxBuffer: maxPatchBytes }).stdout;
+    const trackedBytes = staged.length + unstaged.length;
     if (trackedBytes > MAX_FORK_SNAPSHOT_BYTES) {
       throw new Error(`Cannot fork worktree: tracked changes exceed the ${MAX_FORK_SNAPSHOT_BYTES} byte snapshot limit; commit or reduce them before forking.`);
     }
+    // With rename detection disabled, additions in the index-to-worktree
+    // diff are intent-to-add entries. Ordinary untracked files are absent.
+    const intent = gitBytes(source.worktreePath, [...diff, "--name-only", "--diff-filter=A", "-z"], { maxBuffer: maxPatchBytes }).stdout;
     const untracked = pinnedGit(source.worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"], { maxBuffer: maxPatchBytes }).stdout;
     const created = this.createWorktree(forkTaskId, actualBranch);
     try {
       // Applying only to the index leaves the checkout at HEAD. The unstaged diff is based on the staged tree,
       // so overlapping staged and unstaged edits would then fail to apply to the stale worktree. Keep index and
       // worktree aligned before applying the unstaged patch.
-      if (staged) pinnedGit(created.worktreePath, ["apply", "--index", "--binary", "-"], { input: staged, maxBuffer: maxPatchBytes });
-      if (unstaged) pinnedGit(created.worktreePath, ["apply", "--binary", "-"], { input: unstaged, maxBuffer: maxPatchBytes });
+      if (staged.length) gitBytes(created.worktreePath, ["apply", "--index", "--binary", "--whitespace=nowarn", "-"], { input: staged, maxBuffer: maxPatchBytes });
+      if (unstaged.length) gitBytes(created.worktreePath, ["apply", "--binary", "--whitespace=nowarn", "-"], { input: unstaged, maxBuffer: maxPatchBytes });
+      if (intent.length) {
+        // The original index can contain ignored paths. Force only this
+        // literal, NUL-delimited set, never a directory scan or a glob.
+        gitBytes(created.worktreePath, [
+          "--literal-pathspecs", "add", "-N", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
+        ], { input: intent, maxBuffer: maxPatchBytes });
+      }
       copyForkUntrackedFiles(source.worktreePath, created.worktreePath, untracked, trackedBytes);
       return created;
     } catch (err) {
@@ -689,7 +705,8 @@ function copyForkUntrackedFiles(sourceRoot: string, targetRoot: string, nulList:
     if (!sourceStat.isFile() && !sourceStat.isSymbolicLink()) {
       throw new Error(`untracked path ${relative} is not a regular file or symlink`);
     }
-    bytes += sourceStat.isSymbolicLink() ? Buffer.byteLength(fs.readlinkSync(source)) : sourceStat.size;
+    const linkTarget = sourceStat.isSymbolicLink() ? fs.readlinkSync(source, { encoding: "buffer" }) : undefined;
+    bytes += linkTarget?.length ?? sourceStat.size;
     if (bytes > MAX_FORK_SNAPSHOT_BYTES) {
       throw new Error(`the tracked and untracked workspace snapshot exceeds the ${MAX_FORK_SNAPSHOT_BYTES} byte fork limit; commit, ignore, or reduce files before forking`);
     }
@@ -709,8 +726,8 @@ function copyForkUntrackedFiles(sourceRoot: string, targetRoot: string, nulList:
     if (fs.existsSync(target) || (() => { try { fs.lstatSync(target); return true; } catch { return false; } })()) {
       throw new Error(`untracked path ${relative} already exists in the fork checkout`);
     }
-    if (sourceStat.isSymbolicLink()) {
-      fs.symlinkSync(fs.readlinkSync(source), target);
+    if (linkTarget) {
+      fs.symlinkSync(linkTarget, target);
     } else {
       fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
       fs.chmodSync(target, sourceStat.mode & 0o777);
