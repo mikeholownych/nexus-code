@@ -80,6 +80,12 @@ fn complete_output_survives_normal_exit() {
 
 #[test]
 fn cancellation_owns_escalation_and_keeps_cleanup_output() {
+    for pty in [true, false] {
+        check_cancellation(pty);
+    }
+}
+
+fn check_cancellation(pty: bool) {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -106,7 +112,7 @@ time.sleep(7)
 "#;
     // The two-second cancel grace crosses the command deadline.
     let request = json!({"id":7,"method":"run_command","params":{
-        "command":"python3","argv":["python3","-I","-c",script],"pty":true,"timeout_secs":2
+        "command":"python3","argv":["python3","-I","-c",script],"pty":pty,"timeout_secs":2
     }});
     writeln!(input, "{request}").unwrap();
     let start = Instant::now();
