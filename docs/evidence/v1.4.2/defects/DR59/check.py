@@ -1,15 +1,20 @@
 """Compare patch_file bytes with native git_diff and git diff on disposable files."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+# Keep Git and libgit2 on the same disposable repository even if invoked
+# from a Git hook or an integration build using an alternate index.
+env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
 failed = 0
 with tempfile.TemporaryDirectory() as root:
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=root)
+        return subprocess.check_output(["git", *args], cwd=root, env=env)
 
     git("init", "-q")
     git("config", "core.autocrlf", "false")
@@ -18,7 +23,7 @@ with tempfile.TemporaryDirectory() as root:
     other.write_bytes(b"other\n")
     git("add", "g.txt")
     worker = subprocess.Popen([sys.argv[1], "--workspace", root, "--files-only", "rpc"],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                              env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     def call(method, **params):
         print(json.dumps(dict(id=1, method=method, params=params)), file=worker.stdin, flush=True)
         return json.loads(worker.stdout.readline())

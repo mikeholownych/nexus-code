@@ -31,3 +31,10 @@ No CLI, RPC or configuration changes. Preambles with quoted or renamed paths, mo
 ## Reference coding
 
 XERJ found the main-branch patch_file definition and Goose crates/goose-cli/src/commands/review/handler.rs:1064. The peer excerpt concerned untracked files and offered no reusable hunk parser. Extended the DR04 parser in core/src/file_ops.rs:2025 and checked real native output from core/src/git_ops.rs:192–218. No peer code copied.
+
+The first combined replay inherited an alternate Git index. Eight native
+diff cases received empty patches because Git staged fixtures outside the
+temporary repository. Clearing the override restored 32/32. The replay
+now strips inherited Git variables for both processes. With explicit
+alternate index, worktree and repository overrides, the combined worker
+passed 32/32 and the overrides were untouched.
