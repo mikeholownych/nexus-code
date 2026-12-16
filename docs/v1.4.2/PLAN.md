@@ -94,7 +94,9 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
-**[IN_PROGRESS - codex] [owner: codex] DR25 D41** Scope `cli/src/core/provider_recovery.ts`, `cli/test/provider_recovery.test.ts`, `cli/test/provider_recovery_agent.test.ts`, `docs/v1.4.2/PLAN.md`. Require complete token counts and explicit worker capacity before lowering the retry budget. Ambiguous counts leave the existing generic compaction fallback in control. Keep one retry and clear the cap after the turn.
+**[DONE - codex] [owner: codex] DR25 D41** Scope `cli/src/core/provider_recovery.ts`, `cli/test/provider_recovery.test.ts`, `cli/test/provider_recovery_agent.test.ts`, `docs/v1.4.2/PLAN.md`. Require complete token counts and explicit worker capacity before lowering the retry budget. Ambiguous counts leave the existing generic compaction fallback in control. Keep one retry and clear the cap after the turn. Implementation 09c535764.
+
+Provider recovery and agent suites passed 50/50 on each Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree d214c558d passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
 
