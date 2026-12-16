@@ -12,6 +12,8 @@ Start with [the release specification](SPEC.md). Ship one compatible Nexus relea
 - Require progress past prior defaults, interrupt propagation, normalized failure and unchanged candidate stops, active-only resume accounting and no invented ceiling in status or receipts. Qualify upgraded and legacy records separately. Tool deadlines and rule text budgets remain independent.
 - Verify operator opt-in boundaries at N−1, N and N+1 and check generated JSON schemas before release.
 
+**[IN_PROGRESS - codex] [owner: codex] DR23 D39** from `da4ac8588`. Scope `cli/scripts/run_tests_driver.mjs`, `scripts/flake_report.mjs`, `cli/test/flake_report.test.ts` and `docs/v1.4.2/PLAN.md`. Attribute failures at each worker before the human-readable summaries interleave. Keep the legacy parser for archived logs.
+
 | If you are working on… | Read first | Record results in |
 |---|---|---|
 | Desktop interaction and visual identity | [Workbench](WORKBENCH.md), [diagram](WORKSPACE.svg) | WP06–13 evidence and installed journeys |
@@ -132,8 +134,6 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 ### Integration order
 
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.
-
-**[IN_PROGRESS - codex] [owner: codex] DR23 D39** from `da4ac8588`. Scope `cli/scripts/run_tests_driver.mjs`, `scripts/flake_report.mjs`, `cli/test/flake_report.test.ts` and `docs/v1.4.2/PLAN.md`. Attribute failures at each worker before the human-readable summaries interleave. Keep the legacy parser for archived logs.
 
 ## Coordination and review
 
