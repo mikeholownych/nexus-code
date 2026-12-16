@@ -2433,10 +2433,20 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
     }
 
-    let hunks = parse_unified_patch(
-        &args.patch,
-        target.strip_prefix(&base_canon).unwrap_or(&target),
-    )?;
+    // `target` keeps the caller's spelling. On macOS that is `/var/...` while
+    // `base_canon` is `/private/var/...`, so stripping the canonical base fails
+    // and a Git preamble for the right relative path is rejected. Compare the
+    // canonical workspace-relative name instead.
+    let target_canon = target
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve file: {e}"))?;
+    let relative = target_canon.strip_prefix(&base_canon).map_err(|_| {
+        format!(
+            "Security Violation: Path escapes workspace jail: {}",
+            args.path
+        )
+    })?;
+    let hunks = parse_unified_patch(&args.patch, relative)?;
     let total_hunks = hunks.len();
     let new_content = apply_unified_hunks(&original_content, &hunks, &args.path)?;
     let applied_hunks = total_hunks;
@@ -4450,6 +4460,33 @@ mod tests {
             "@@ -1 +1 @@\n--- a/foo\n+++ b/bar\n",
             b"++ b/bar\n",
         );
+    }
+
+    #[test]
+    fn dr59_git_preamble_matches_through_a_non_canonical_workspace() {
+        // macOS canonicalizes /var to /private/var. A workspace reached through a
+        // symlink must still match `a/f.txt` to the relative name, not the absolute path.
+        let real = std::env::temp_dir().join(format!("test_dr59_real_{}", std::process::id()));
+        let link = std::env::temp_dir().join(format!("test_dr59_link_{}", std::process::id()));
+        fs::create_dir_all(&real).unwrap();
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::write(link.join("f.txt"), b"a\n").unwrap();
+        let patch = "diff --git a/f.txt b/f.txt\nindex 1234567..abcdef0 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+A\n";
+        let result = patch_file(
+            PatchFileArgs {
+                path: "f.txt".into(),
+                patch: patch.into(),
+                ..Default::default()
+            },
+            &link,
+        );
+        let after = fs::read(real.join("f.txt")).unwrap_or_default();
+        let _ = fs::remove_dir_all(&real);
+        let _ = fs::remove_file(&link);
+        let result = result.unwrap_or_else(|e| panic!("patch should apply, got error: {e}"));
+        assert_eq!(after, b"A\n");
+        assert_eq!(result.applied_hunks, 1);
     }
 
     #[test]
