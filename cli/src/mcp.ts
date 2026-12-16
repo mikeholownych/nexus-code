@@ -115,6 +115,38 @@ class McpRequestCancelledError extends Error {
   }
 }
 
+function rpcObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function rpcResult(reply: unknown, id: number): unknown {
+  if (!rpcObject(reply) || reply.jsonrpc !== "2.0" || reply.id !== id || "method" in reply ||
+      ("error" in reply) === ("result" in reply)) {
+    throw new McpOutcomeUnknownError("invalid or unrelated JSON-RPC reply");
+  }
+  if ("error" in reply) {
+    const error = reply.error;
+    if (!rpcObject(error) || !Number.isInteger(error.code) || typeof error.message !== "string") {
+      throw new McpOutcomeUnknownError("invalid JSON-RPC error");
+    }
+    throw new Error(error.message || "MCP server rejected the request");
+  }
+  return reply.result;
+}
+
+function validToolContent(item: unknown): boolean {
+  if (!rpcObject(item)) return false;
+  switch (item.type) {
+    case "text": return typeof item.text === "string";
+    case "audio":
+    case "image": return typeof item.mimeType === "string" && typeof item.data === "string";
+    case "resource_link": return typeof item.uri === "string" && typeof item.name === "string";
+    case "resource": return rpcObject(item.resource) && typeof item.resource.uri === "string" &&
+      (typeof item.resource.text === "string" || typeof item.resource.blob === "string");
+    default: return false;
+  }
+}
+
 /** These responses identify a missing/unsupported route and allow the legacy endpoint to be tried. */
 const MCP_ROUTE_ABSENT = new Set([404, 405, 501]);
 
@@ -124,6 +156,7 @@ export class McpConnection {
   public transport: "stdio" | "sse" | "websocket" | "http" = "stdio";
   private child: ChildProcess | null = null;
   private ws: any = null;
+  private httpEndpoint?: string;
   private nextRequestId: number = 1;
   private pendingRequests: Map<number, { resolve: (val: any) => void; reject: (err: any) => void }> = new Map();
   private tools: McpToolSchema[] = [];
@@ -164,7 +197,7 @@ export class McpConnection {
       if (this.transport === "websocket" && this.config.url) {
         return await this.connectWebSocket(this.config.url);
       } else if ((this.transport === "sse" || this.transport === "http") && this.config.url) {
-        return await this.connectHttp(this.config.url);
+        return await this.connectHttp();
       } else {
         return await this.connectStdio();
       }
@@ -201,36 +234,12 @@ export class McpConnection {
     return await this.performHandshake();
   }
 
-  private async connectHttp(url: string): Promise<boolean> {
-    try {
-      const cleanUrl = url.replace(/\/+$/, "");
-      const res = await fetch(`${cleanUrl}/sse`, {
-        headers: { Accept: "text/event-stream" },
-        signal: AbortSignal.timeout(2000),
-      }).catch(async () => {
-        return await fetch(cleanUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "ping",
-            params: {},
-          }),
-          signal: AbortSignal.timeout(2000),
-        });
-      });
-
-      if (!res || !res.ok) {
-        this.connected = false;
-        return false;
-      }
-
-      return await this.performHandshake();
-    } catch {
-      this.connected = false;
-      return false;
-    }
+  private async connectHttp(): Promise<boolean> {
+    // Negotiate with initialize itself. An unrelated SSE probe cannot prove
+    // that a server accepts requests on either POST endpoint.
+    this.httpEndpoint = undefined;
+    this.connected = false;
+    return this.performHandshake();
   }
 
   private async connectWebSocket(url: string): Promise<boolean> {
@@ -342,15 +351,24 @@ export class McpConnection {
   private handleJsonRpcMessage(raw: string): void {
     try {
       const msg = JSON.parse(raw);
-      if (msg.id !== undefined && this.pendingRequests.has(msg.id)) {
-        const { resolve, reject } = this.pendingRequests.get(msg.id)!;
-        this.pendingRequests.delete(msg.id);
-
-        if (msg.error) {
-          reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-        } else {
-          resolve(msg.result);
+      if (!rpcObject(msg)) return;
+      if ("method" in msg) {
+        if (msg.jsonrpc === "2.0" && msg.method === "ping" &&
+            (typeof msg.id === "number" || typeof msg.id === "string")) {
+          const response = JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} });
+          if (this.transport === "websocket") this.ws?.send(response);
+          else this.child?.stdin?.write(response + "\n");
         }
+        return;
+      }
+      if (typeof msg.id !== "number") return;
+      const pending = this.pendingRequests.get(msg.id);
+      if (!pending) return;
+      this.pendingRequests.delete(msg.id);
+      try {
+        pending.resolve(rpcResult(msg, msg.id));
+      } catch (error) {
+        pending.reject(error);
       }
     } catch {
       // Ignore non-JSON line output from MCP servers (logs, etc.)
@@ -411,19 +429,22 @@ export class McpConnection {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: payload,
+        redirect: "error",
         signal: requestController.signal,
       });
       const execute = async (): Promise<any> => {
+        let endpoint = this.httpEndpoint ?? `${cleanUrl}/message`;
         let res: Response;
         if (method === "tools/call") {
           // A lost response does not prove the server did not perform the effect. Never retransmit an ambiguous call.
           let first: Response;
           try {
-            first = await post(`${cleanUrl}/message`);
+            first = await post(endpoint);
           } catch (err: any) {
             throw new McpOutcomeUnknownError(`tools/call to '${this.serverName}' got no answer (${err?.message ?? err})`);
           }
-          if (MCP_ROUTE_ABSENT.has(first.status)) {
+          if (!this.httpEndpoint && MCP_ROUTE_ABSENT.has(first.status)) {
+            await first.body?.cancel().catch(() => {});
             try {
               res = await post(cleanUrl);
             } catch (err: any) {
@@ -440,7 +461,18 @@ export class McpConnection {
           }
         } else {
           // Discovery and other read requests retain legacy fallback behavior.
-          res = await post(`${cleanUrl}/message`).catch(async () => await post(cleanUrl));
+          try {
+            res = await post(endpoint);
+          } catch (error) {
+            if (this.httpEndpoint || requestController.signal.aborted) throw error;
+            endpoint = cleanUrl;
+            res = await post(endpoint);
+          }
+          if (!this.httpEndpoint && endpoint !== cleanUrl && MCP_ROUTE_ABSENT.has(res.status)) {
+            await res.body?.cancel().catch(() => {});
+            endpoint = cleanUrl;
+            res = await post(endpoint);
+          }
         }
 
         if (!res.ok) {
@@ -455,10 +487,12 @@ export class McpConnection {
           }
           throw err;
         }
-        if (data.error) {
-          throw new Error(data.error.message || JSON.stringify(data.error));
+        const result = rpcResult(data, id);
+        if (method === "initialize") {
+          if (!rpcObject(result)) throw new Error("Invalid MCP initialization result");
+          this.httpEndpoint = endpoint;
         }
-        return data.result;
+        return result;
       };
       return execute().finally(() => {
         clearTimeout(timeout);
@@ -506,8 +540,8 @@ export class McpConnection {
       else if ((this.transport === "sse" || this.transport === "http") && this.config.url) {
         const cleanUrl = this.config.url.replace(/\/+$/, "");
         const options = { method: "POST", headers: { "Content-Type": "application/json" }, body: payload, signal: AbortSignal.timeout(500) };
-        void fetch(`${cleanUrl}/message`, options).then(async (response) => {
-          if (MCP_ROUTE_ABSENT.has(response.status)) await fetch(cleanUrl, options).then((fallback) => fallback.body?.cancel()).catch(() => {});
+        void fetch(this.httpEndpoint ?? `${cleanUrl}/message`, options).then(async (response) => {
+          if (!this.httpEndpoint && MCP_ROUTE_ABSENT.has(response.status)) await fetch(cleanUrl, options).then((fallback) => fallback.body?.cancel()).catch(() => {});
           else await response.body?.cancel();
         }).catch(() => {});
       }
@@ -532,11 +566,11 @@ export class McpConnection {
 
     if ((this.transport === "sse" || this.transport === "http") && this.config.url) {
       const cleanUrl = this.config.url.replace(/\/+$/, "");
-      fetch(`${cleanUrl}/message`, {
+      fetch(this.httpEndpoint ?? `${cleanUrl}/message`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: payload,
-      }).catch(() => {});
+      }).then(response => response.body?.cancel()).catch(() => {});
       return;
     }
 
@@ -581,14 +615,17 @@ export class McpConnection {
         arguments: args,
       }, timeoutMs, signal);
 
-      if (!res) {
-        return { success: false, output: "", outcomeUnknown: true, error: "MCP call outcome unknown: the server returned no result; the tool may have run, so check its effect before retrying." };
+      // Legacy servers can return plain text. Standard results must carry
+      // an explicit content array, which may legitimately be empty.
+      if (typeof res !== "string" && (!rpcObject(res) || !Array.isArray(res.content) ||
+          !res.content.every(validToolContent) || ("isError" in res && typeof res.isError !== "boolean"))) {
+        throw new McpOutcomeUnknownError("the server returned an invalid tool result");
       }
 
       let textOutput = "";
       if (Array.isArray(res.content)) {
         for (const item of res.content) {
-          if (item.type === "text" && item.text) {
+          if (item.type === "text") {
             textOutput += (textOutput ? "\n" : "") + item.text;
           } else if (item.type === "image") {
             textOutput += (textOutput ? "\n" : "") + `[MCP Image Content (${item.mimeType || "image"})]`;
