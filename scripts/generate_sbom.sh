@@ -142,6 +142,24 @@ for dependency in bom.get("dependencies", []):
     filtered_dependencies.append(dependency)
 bom["dependencies"] = filtered_dependencies
 
+# Cargo embeds its private staging path in root and binary references.
+# Map the whole family together so the merged graph remains connected.
+if root_ref.startswith("path+file:"):
+    aliases = {ref: root_purl + ref[len(root_ref):] for ref in metadata_refs
+               if ref == root_ref or ref.startswith(root_ref + " ")}
+    if set(aliases.values()) & all_refs:
+        raise SystemExit("Cargo SBOM stable root references collide with existing components")
+    def stabilize(component):
+        ref = component.get("bom-ref")
+        if ref in aliases:
+            component["bom-ref"] = aliases[ref]
+        for child in component.get("components", []):
+            stabilize(child)
+    stabilize(root)
+    for dependency in filtered_dependencies:
+        dependency["ref"] = aliases.get(dependency["ref"], dependency["ref"])
+        dependency["dependsOn"] = [aliases.get(ref, ref) for ref in dependency["dependsOn"]]
+
 with open(sbom_path, "w", encoding="utf-8") as f:
     json.dump(bom, f, indent=2)
     f.write("\n")

@@ -205,6 +205,8 @@ ${bodies[report]}
         echo '{"metadata":{"component":{"purl":"pkg:cargo/sample@1","bom-ref":"root"}}}' > harness-core.cdx.json
         if [[ $MODE == interrupt ]]; then kill -TERM "$$"; fi
         if [[ $MODE == a || $MODE == b ]]; then
+          ref="path+file://$PWD#sample@1"
+          echo '{"metadata":{"component":{"purl":"pkg:cargo/sample@1","bom-ref":"'"$ref"'","components":[{"bom-ref":"'"$ref"' bin"}]}},"dependencies":[{"ref":"'"$ref"'","dependsOn":["'"$ref"' bin"]}]}' > harness-core.cdx.json
           pwd > "$FIXTURE/$MODE.cwd"
           for i in {1..500}; do
             if [[ -s "$FIXTURE/a.cwd" && -s "$FIXTURE/b.cwd" ]]; then exit 0; fi
@@ -234,6 +236,12 @@ ${bodies[report]}
       `);
       assert.equal(both.status, 0, both.stderr);
       assert.notEqual(fs.readFileSync(path.join(dir, "a.cwd"), "utf8"), fs.readFileSync(path.join(dir, "b.cwd"), "utf8"));
+      const inventory = fs.readFileSync(path.join(dir, "a.json"), "utf8");
+      assert.equal(inventory, fs.readFileSync(path.join(dir, "b.json"), "utf8"));
+      const { metadata, dependencies } = JSON.parse(inventory);
+      assert.equal(metadata.component["bom-ref"], "pkg:cargo/sample@1");
+      assert.equal(metadata.component.components[0]["bom-ref"], "pkg:cargo/sample@1 bin");
+      assert.deepEqual(dependencies, [{ ref: "pkg:cargo/sample@1", dependsOn: ["pkg:cargo/sample@1 bin"] }]);
       for (const name of ["success", "a", "b"]) assert.ok(fs.existsSync(path.join(dir, name + ".json.sha256")));
       assert.deepEqual(fs.readFileSync(previous), bytes);
       assert.deepEqual(fs.readdirSync(path.join(dir, "tmp")), []);

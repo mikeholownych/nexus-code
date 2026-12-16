@@ -4,6 +4,8 @@
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
+**[IN_PROGRESS - codex] [owner: codex] DR165 CI follow-up** Job 153594514398 failed at byte 506 of the second inventory. Bring the staged Cargo root reference normalization forward from DR166 a48cee704 into #1462 to keep the isolation change reproducible on its own. Keep production edge checks and serial generation in DR166. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts`, `docs/v1.4.2/PLAN.md`.
+
 **[DONE - codex] [owner: codex] DR165 D331** from `da4ac8588`. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts` and `docs/v1.4.2/PLAN.md`. Generate the Cargo inventory in private per-run storage and preserve existing checkout files through failure, interruption and concurrent generation. Implementation 9564312f7, dc5e0e184.
 
 Security gates passed 11/11 on Node 22 and 24 including the real generator and four fixture cases. Both suites and the CLI build exited 0. Combined Rust tree d8fa7afba passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
