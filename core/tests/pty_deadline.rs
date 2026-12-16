@@ -143,3 +143,77 @@ time.sleep(7)
         "cleanup complete"
     );
 }
+
+#[test]
+fn disconnect_waits_for_foreground_escalation() {
+    for pty in [true, false] {
+        for cancel in [true, false] {
+            check_disconnect(pty, cancel);
+        }
+    }
+}
+
+fn check_disconnect(pty: bool, cancel: bool) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir =
+        std::env::temp_dir().join(format!("disconnect-{}-{pty}-{cancel}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
+        .current_dir(&dir)
+        .args(["--workspace", ".", "rpc"])
+        .env("NEXUS_MAX_TOOL_TIMEOUT_SECS", "30")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = worker.stdin.take().unwrap();
+    // Observe actual process lifetime without signalling or polling a reusable PID.
+    let script = r#"
+import fcntl, os, signal, time
+held = open("held", "w")
+fcntl.flock(held, fcntl.LOCK_EX)
+mark = os.open("term", os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGTERM, lambda *_: os.write(mark, b"T"))
+open("ready", "x").close()
+time.sleep(12)
+"#;
+    let timeout = if cancel { 30 } else { 2 };
+    let request = json!({"id":1,"method":"run_command","params":{
+        "command":"python3","argv":["python3","-I","-c",script],"pty":pty,"timeout_secs":timeout
+    }});
+    writeln!(input, "{request}").unwrap();
+    let wait = |condition: &dyn Fn() -> bool, limit: Duration| {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < limit, "pty={pty} cancel={cancel}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    wait(&|| dir.join("ready").exists(), Duration::from_secs(5));
+    if cancel {
+        writeln!(
+            input,
+            r#"{{"id":2,"method":"cancel","params":{{"request_id":1}}}}"#
+        )
+        .unwrap();
+    }
+    wait(
+        &|| std::fs::metadata(dir.join("term")).is_ok_and(|m| m.len() > 0),
+        Duration::from_secs(5),
+    );
+    let held = std::fs::File::open(dir.join("held")).unwrap();
+    let released = || unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 };
+    assert!(!released());
+    let start = Instant::now();
+    drop(input);
+    assert!(worker.wait().unwrap().success());
+    assert!(start.elapsed() < Duration::from_secs(6));
+    wait(&released, Duration::from_secs(1));
+    assert_eq!(std::fs::read(dir.join("term")).unwrap(), b"T");
+    std::fs::remove_dir_all(dir).unwrap();
+}
