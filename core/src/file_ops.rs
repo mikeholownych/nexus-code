@@ -1909,6 +1909,303 @@ pub struct PatchFileResult {
     pub content_sha256: Option<String>,
 }
 
+const PATCH_NO_EOL_MARKER: &str = "\\ No newline at end of file";
+
+/// Counts from an `@@ -old_start,old_count +new_start,new_count @@` header.
+#[derive(Debug, Clone, Copy)]
+struct PatchHeader {
+    old_start: usize,
+    old_count: usize,
+    new_count: usize,
+}
+
+/// One parsed unified-diff hunk. A bare `@@` or a headerless body has no `header` and is
+/// located by its context instead.
+#[derive(Debug, Default)]
+struct PatchHunk {
+    header: Option<PatchHeader>,
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+    old_no_eol: bool,
+    new_no_eol: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PatchLineKind {
+    Old,
+    New,
+    Context,
+}
+
+/// Parses `-s[,c] +s[,c]` after `@@`. `Ok(None)` means a bare `@@` (headerless hunk); a
+/// line that starts like a header but does not parse is an error.
+fn parse_hunk_header(line: &str) -> Result<Option<PatchHeader>, String> {
+    let rest = line[2..].trim_start();
+    if !rest.starts_with('-') {
+        return Ok(None);
+    }
+    let invalid = || format!("Invalid hunk header: '{line}'");
+    let range = |token: &str, sign: char| -> Result<(usize, usize), String> {
+        let body = token.strip_prefix(sign).ok_or_else(invalid)?;
+        let (start, count) = match body.split_once(',') {
+            Some((start, count)) => (start, Some(count)),
+            None => (body, None),
+        };
+        let start = start.parse::<usize>().map_err(|_| invalid())?;
+        let count = match count {
+            Some(count) => count.parse::<usize>().map_err(|_| invalid())?,
+            None => 1,
+        };
+        Ok((start, count))
+    };
+    let mut tokens = rest.split_whitespace();
+    let (old_start, old_count) = range(tokens.next().unwrap_or(""), '-')?;
+    let (_, new_count) = range(tokens.next().unwrap_or(""), '+')?;
+    Ok(Some(PatchHeader {
+        old_start,
+        old_count,
+        new_count,
+    }))
+}
+
+/// Parses a patch into hunks, validating header counts and `\ No newline at end of file`
+/// markers. Nothing here touches the file.
+fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
+    fn finish(hunks: &mut Vec<PatchHunk>, hunk: PatchHunk) -> Result<(), String> {
+        if let Some(header) = hunk.header {
+            if hunk.old_lines.len() != header.old_count || hunk.new_lines.len() != header.new_count
+            {
+                return Err(format!(
+                    "Hunk {} header says {} old and {} new lines but its body has {} and {}",
+                    hunks.len() + 1,
+                    header.old_count,
+                    header.new_count,
+                    hunk.old_lines.len(),
+                    hunk.new_lines.len()
+                ));
+            }
+        } else if hunk.old_lines.is_empty() && hunk.new_lines.is_empty() {
+            return Ok(());
+        }
+        hunks.push(hunk);
+        Ok(())
+    }
+
+    let mut hunks: Vec<PatchHunk> = Vec::new();
+    let mut current: Option<PatchHunk> = None;
+    // Kind of the previous body line; a marker applies to it and only to it.
+    let mut last: Option<PatchLineKind> = None;
+
+    for line in patch.lines() {
+        if line.starts_with("@@") {
+            if let Some(done) = current.take() {
+                finish(&mut hunks, done)?;
+            }
+            current = Some(PatchHunk {
+                header: parse_hunk_header(line)?,
+                ..Default::default()
+            });
+            last = None;
+            continue;
+        }
+
+        if line.trim_end() == PATCH_NO_EOL_MARKER {
+            let hunk = current.as_mut().ok_or_else(|| {
+                "Misplaced '\\ No newline at end of file' marker outside a hunk".to_string()
+            })?;
+            let misplaced = || {
+                format!(
+                    "Misplaced '\\ No newline at end of file' marker in hunk {}",
+                    hunks.len() + 1
+                )
+            };
+            match last.take().ok_or_else(misplaced)? {
+                PatchLineKind::Old => hunk.old_no_eol = true,
+                PatchLineKind::New => hunk.new_no_eol = true,
+                PatchLineKind::Context => {
+                    hunk.old_no_eol = true;
+                    hunk.new_no_eol = true;
+                }
+            }
+            continue;
+        }
+
+        let hunk = match current.as_mut() {
+            Some(hunk) => hunk,
+            None => {
+                if line.starts_with("---") || line.starts_with("+++") {
+                    continue;
+                }
+                current.insert(PatchHunk::default())
+            }
+        };
+        let (kind, text) = if let Some(rest) = line.strip_prefix('-') {
+            (PatchLineKind::Old, rest)
+        } else if let Some(rest) = line.strip_prefix('+') {
+            (PatchLineKind::New, rest)
+        } else {
+            (
+                PatchLineKind::Context,
+                line.strip_prefix(' ').unwrap_or(line),
+            )
+        };
+        let on_old = !matches!(kind, PatchLineKind::New);
+        let on_new = !matches!(kind, PatchLineKind::Old);
+        if (on_old && hunk.old_no_eol) || (on_new && hunk.new_no_eol) {
+            return Err(format!(
+                "Hunk {} has lines after a '\\ No newline at end of file' marker",
+                hunks.len() + 1
+            ));
+        }
+        if on_old {
+            hunk.old_lines.push(text.to_string());
+        }
+        if on_new {
+            hunk.new_lines.push(text.to_string());
+        }
+        last = Some(kind);
+    }
+    if let Some(done) = current.take() {
+        finish(&mut hunks, done)?;
+    }
+
+    if hunks.is_empty() {
+        return Err("No valid patch hunks found in provided patch".to_string());
+    }
+    Ok(hunks)
+}
+
+/// A hunk resolved to a half-open range of the ORIGINAL lines.
+struct PlacedHunk<'a> {
+    start: usize,
+    end: usize,
+    hunk: &'a PatchHunk,
+}
+
+/// Resolves every hunk against the original lines, validates the whole set, then builds the
+/// new content in one pass. Any failure returns before a single byte is produced, so the
+/// caller can never publish a partially applied patch.
+fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Result<String, String> {
+    let lines: Vec<&str> = original.lines().collect();
+    let n = lines.len();
+    let original_unterminated = !original.is_empty() && !original.ends_with('\n');
+    let mismatch = || format!("Hunk failed to match context in {path}. Target snippet not found.");
+
+    let mut placed: Vec<PlacedHunk> = Vec::with_capacity(hunks.len());
+    for (i, hunk) in hunks.iter().enumerate() {
+        let number = i + 1;
+        let old_len = hunk.old_lines.len();
+        let matches_at = |at: usize| {
+            at + old_len <= n
+                && lines[at..at + old_len]
+                    .iter()
+                    .zip(&hunk.old_lines)
+                    .all(|(have, want)| have == want)
+                && (!hunk.old_no_eol || (at + old_len == n && original_unterminated))
+        };
+        let start = match hunk.header {
+            Some(header) if header.old_count == 0 => {
+                // `-N,0` inserts after line N; 0 is the start of the file.
+                if header.old_start > n {
+                    return Err(format!(
+                        "Hunk {number} inserts after line {} but {path} has only {n} lines",
+                        header.old_start
+                    ));
+                }
+                header.old_start
+            }
+            Some(header) => {
+                let at = header
+                    .old_start
+                    .checked_sub(1)
+                    .filter(|at| at + old_len <= n);
+                let at = at.ok_or_else(|| {
+                    format!(
+                        "Hunk failed to match context in {path}: hunk {number} starts at line {} but the file has only {n} lines.",
+                        header.old_start
+                    )
+                })?;
+                if !matches_at(at) {
+                    return Err(format!(
+                        "Hunk failed to match context in {path}: hunk {number} does not match at line {}.",
+                        header.old_start
+                    ));
+                }
+                at
+            }
+            None if old_len == 0 => {
+                if n != 0 {
+                    return Err(format!(
+                        "Hunk {number} only adds lines and has no @@ header, so its position in {path} is ambiguous. Add context lines or an @@ -start,count +start,count @@ header."
+                    ));
+                }
+                0
+            }
+            None => {
+                let mut found = (0..n).filter(|&at| matches_at(at));
+                let first = found.next().ok_or_else(mismatch)?;
+                if found.next().is_some() {
+                    return Err(format!(
+                        "Hunk {number} matches more than one place in {path}. Add context lines or an @@ -start,count +start,count @@ header."
+                    ));
+                }
+                first
+            }
+        };
+        placed.push(PlacedHunk {
+            start,
+            end: start + old_len,
+            hunk,
+        });
+    }
+
+    placed.sort_by_key(|p| (p.start, p.end));
+    for pair in placed.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if b.start < a.end || (a.start == b.start && a.end == b.end) {
+            return Err(format!(
+                "Patch hunks overlap or target the same position in {path}; hunks are matched against the original file."
+            ));
+        }
+    }
+
+    // A new-side marker says the result ends there, so it must be the last change at EOF.
+    let last_index = placed.len() - 1;
+    for (i, p) in placed.iter().enumerate() {
+        if p.hunk.new_no_eol && !(i == last_index && p.end == n) {
+            return Err(format!(
+                "Misplaced '\\ No newline at end of file' marker: a hunk that ends before the end of {path} cannot drop the final newline."
+            ));
+        }
+    }
+    let mut terminated = original.is_empty() || original.ends_with('\n');
+    if let Some(tail) = placed.last().filter(|p| p.end == n) {
+        if tail.hunk.new_no_eol {
+            terminated = false;
+        } else if tail.hunk.old_no_eol {
+            terminated = true;
+        }
+    }
+
+    let mut out: Vec<&str> = Vec::with_capacity(n);
+    let mut cursor = 0;
+    for p in &placed {
+        out.extend_from_slice(&lines[cursor..p.start]);
+        out.extend(p.hunk.new_lines.iter().map(String::as_str));
+        cursor = p.end;
+    }
+    out.extend_from_slice(&lines[cursor..]);
+
+    let mut content = out.join("\n");
+    if terminated && !out.is_empty() {
+        content.push('\n');
+    }
+    if original.contains("\r\n") {
+        content = content.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    Ok(content)
+}
+
 pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResult, String> {
     let base_canon = base_dir
         .canonicalize()
@@ -1956,106 +2253,10 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
     }
 
-    struct Hunk {
-        old_lines: Vec<String>,
-        new_lines: Vec<String>,
-    }
-
-    let mut hunks: Vec<Hunk> = Vec::new();
-    let mut current_old = Vec::new();
-    let mut current_new = Vec::new();
-    let mut in_hunk = false;
-
-    for line in args.patch.lines() {
-        if line.starts_with("@@") {
-            if in_hunk && (!current_old.is_empty() || !current_new.is_empty()) {
-                hunks.push(Hunk {
-                    old_lines: current_old,
-                    new_lines: current_new,
-                });
-                current_old = Vec::new();
-                current_new = Vec::new();
-            }
-            in_hunk = true;
-            continue;
-        }
-
-        if !in_hunk {
-            if line.starts_with("---") || line.starts_with("+++") {
-                continue;
-            }
-            in_hunk = true;
-        }
-
-        if let Some(rest) = line.strip_prefix('-') {
-            current_old.push(rest.to_string());
-        } else if let Some(rest) = line.strip_prefix('+') {
-            current_new.push(rest.to_string());
-        } else if let Some(rest) = line.strip_prefix(' ') {
-            current_old.push(rest.to_string());
-            current_new.push(rest.to_string());
-        } else {
-            current_old.push(line.to_string());
-            current_new.push(line.to_string());
-        }
-    }
-
-    if in_hunk && (!current_old.is_empty() || !current_new.is_empty()) {
-        hunks.push(Hunk {
-            old_lines: current_old,
-            new_lines: current_new,
-        });
-    }
-
-    if hunks.is_empty() {
-        return Err("No valid patch hunks found in provided patch".to_string());
-    }
-
-    let mut file_lines: Vec<String> = original_content.lines().map(|s| s.to_string()).collect();
+    let hunks = parse_unified_patch(&args.patch)?;
     let total_hunks = hunks.len();
-    let mut applied_hunks = 0;
-
-    for hunk in hunks {
-        let old_block = hunk.old_lines;
-        let new_block = hunk.new_lines;
-
-        if old_block.is_empty() {
-            continue;
-        }
-
-        let mut match_idx = None;
-        // A hunk longer than the file can never match; guard the slice so the
-        // `i..i + old_block.len()` range below cannot run past the end and panic.
-        if old_block.len() <= file_lines.len() {
-            for i in 0..=file_lines.len() - old_block.len() {
-                let slice = &file_lines[i..i + old_block.len()];
-                if slice == old_block.as_slice() {
-                    match_idx = Some(i);
-                    break;
-                }
-            }
-        }
-
-        if let Some(idx) = match_idx {
-            file_lines.splice(idx..idx + old_block.len(), new_block);
-            applied_hunks += 1;
-        } else {
-            return Err(format!(
-                "Hunk failed to match context in {}. Target snippet not found.",
-                args.path
-            ));
-        }
-    }
-
-    let mut new_content = file_lines.join("\n");
-    if original_content.ends_with('\n') {
-        new_content.push('\n');
-    }
-
-    let has_crlf = original_content.contains("\r\n");
-    if has_crlf {
-        new_content = new_content.replace("\r\n", "\n").replace('\n', "\r\n");
-    }
+    let new_content = apply_unified_hunks(&original_content, &hunks, &args.path)?;
+    let applied_hunks = total_hunks;
 
     let content_sha256 = sha256_hex(new_content.as_bytes());
     write_file_atomically_checked(
@@ -3695,7 +3896,7 @@ mod tests {
         // Context makes a repeated line unique.
         assert_patch(
             b"a\nb\na\nz\n",
-            "@@\n-a\n z\n+c\n z\n",
+            "@@\n-a\n+c\n z\n",
             b"a\nb\nc\nz\n".as_ref(),
         );
         // Two headerless hunks with the same snippet must not rematch each other.
@@ -3866,8 +4067,8 @@ mod tests {
         // Appending to a file without a final newline.
         assert_patch(
             b"a\nb",
-            &format!("@@ -1,2 +1,3 @@\n a\n b\n{NO_EOL}+c\n{NO_EOL}"),
-            b"a\nb",
+            &format!("@@ -1,2 +1,3 @@\n a\n-b\n{NO_EOL}+b\n+c\n{NO_EOL}"),
+            b"a\nb\nc",
         );
     }
 
