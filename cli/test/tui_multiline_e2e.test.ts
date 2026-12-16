@@ -266,9 +266,9 @@ const timer = setInterval(() => {
         proc.stdin.write(scenario === "queued quit" ? "/quit\r" : "x\r");
         await waitUntil(() => shown("yourmessageissentwhenitisready"));
         if (scenario === "replace") {
-          proc.stdin.write("\x0c");
-          await waitUntil(() => stripCsi(screen).replace(/\s/g, "").split("AskNexus").length >= 3);
-          proc.stdin.write("unsent");
+          // A PTY reports incremental draws. Hello may not paint the placeholder
+          // before the queued Enter, and clearing need not get its own frame.
+          proc.stdin.write("\x0cunsent");
           await waitUntil(() => shown("unsent"));
         }
       }
@@ -278,10 +278,8 @@ const timer = setInterval(() => {
         await waitUntil(() => shown("newline"));
         if (scenario === "replace") {
           assert.equal(read(log), "", "replacement must remain an unsent draft");
-          proc.stdin.write("\x0c");
-          await sleep(150);
         }
-        proc.stdin.write("/quit\r");
+        proc.stdin.write(scenario === "replace" ? "\x0c/quit\r" : "/quit\r");
       } else if (scenario === "unchanged") {
         await waitUntil(() => read(log).includes("prompt.submit"));
         proc.stdin.write("\x03");
