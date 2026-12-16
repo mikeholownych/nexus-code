@@ -12,16 +12,15 @@ const tagIndex = args.indexOf("--tag");
 const tag = tagIndex >= 0 ? args[tagIndex + 1] : undefined;
 
 const version = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")).version;
-if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(version)) throw new Error(`package.json version '${version}' is not SemVer`);
+if (typeof version !== "string" || !/^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/.test(version)) throw new Error(`package.json version '${version}' is not SemVer`);
 
-const drift = [];
+const drift = new Map();
 const update = (rel, transform) => {
   const file = path.join(root, rel);
   const before = fs.readFileSync(file, "utf8");
   const after = transform(before);
   if (after === before) return;
-  drift.push(rel);
-  if (!check) fs.writeFileSync(file, after);
+  drift.set(rel, after);
 };
 
 const jsonVersion = (text, paths) => {
@@ -29,22 +28,67 @@ const jsonVersion = (text, paths) => {
   for (const p of paths) {
     let node = data;
     for (const key of p.slice(0, -1)) node = node?.[key];
-    if (node && typeof node === "object" && p[p.length - 1] in node) node[p[p.length - 1]] = version;
+    const key = p.at(-1);
+    if (!node || Array.isArray(node) || typeof node !== "object" || !Object.hasOwn(node, key) ||
+        typeof node[key] !== "string" || !node[key].trim()) {
+      throw new Error("missing or invalid version at " + JSON.stringify(p));
+    }
+    node[key] = version;
   }
   return JSON.stringify(data, null, 2) + "\n";
 };
 
 update("cli/package.json", (t) => jsonVersion(t, [["version"]]));
 update("cli/package-lock.json", (t) => jsonVersion(t, [["version"], ["packages", "", "version"]]));
-update("core/Cargo.toml", (t) => t.replace(/^(\[package\][^[]*?\nversion = )"[^"]*"/s, `$1"${version}"`));
-update("core/Cargo.lock", (t) => t.replace(/(\[\[package\]\]\nname = "harness-core"\nversion = )"[^"]*"/, `$1"${version}"`));
+// This also runs in a detached RC checkout before npm ci. Support the
+// repository's single-line Cargo fields and refuse ambiguous layouts.
+function cargoVersion(text, lock) {
+  const lines = text.split("\n");
+  const packages = [];
+  let current;
+  for (const [index, line] of lines.entries()) {
+    if (/^\s*(?:#|$)/.test(line)) continue;
+    if (/"""|'''/.test(line)) throw new Error("unsupported multiline Cargo string");
+    if (/^\s*\[/.test(line)) {
+      current = undefined;
+      const header = line.split("#", 1)[0].replace(/\s+/g, "");
+      if (header === (lock ? "[[package]]" : "[package]")) {
+        current = {};
+        packages.push(current);
+      } else if (lock || !/^\[\[?[\w.-]+(?:'[^']+'[\w.-]*)?\]\]?$/.test(header)) {
+        throw new Error("unsupported Cargo table");
+      }
+      continue;
+    }
+    if (!current) continue;
+    const field = /^\s*(name|version)\s*=\s*(["'])([^"']+)\2\s*(?:#.*)?$/.exec(line);
+    if (!field) {
+      if (/^\s*["']?(?:name|version)["']?\s*[.=]/.test(line)) throw new Error("unsupported Cargo package field");
+      continue;
+    }
+    const [, key, quote, value] = field;
+    if (Object.hasOwn(current, key)) throw new Error("duplicate Cargo package field");
+    current[key] = { index, quote, value };
+  }
+  const matches = packages.filter(pkg => pkg.name?.value === "harness-core");
+  if ((!lock && packages.length !== 1) || matches.length !== 1 || !matches[0].version) {
+    throw new Error("expected exactly one harness-core package with a version");
+  }
+  const { index, quote, value } = matches[0].version;
+  lines[index] = lines[index].replace(quote + value + quote, quote + version + quote);
+  return lines.join("\n");
+}
+
+update("core/Cargo.toml", (text) => cargoVersion(text, false));
+update("core/Cargo.lock", (text) => cargoVersion(text, true));
 
 if (tag !== undefined && tag !== `v${version}`) {
   console.error(`tag ${tag} does not match package.json version ${version}`);
   process.exit(1);
 }
-if (drift.length) {
-  console.error(`${check ? "version drift" : "updated to " + version}: ${drift.join(", ")}`);
+if (drift.size) {
+  if (!check) for (const [rel, text] of drift) fs.writeFileSync(path.join(root, rel), text);
+  console.error(`${check ? "version drift" : "updated to " + version}: ${[...drift.keys()].join(", ")}`);
   if (check) process.exit(1);
 } else {
   console.log(`all components at ${version}`);

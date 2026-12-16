@@ -2,6 +2,8 @@
 
 **Planning only · 15 December 2026 · 0 of 513 defect contracts qualified here · Desktop unimplemented**
 
+**[IN_PROGRESS - codex] [owner: codex] DR157 D318–319** from `da4ac8588`. Scope `scripts/sync-version.mjs`, `scripts/check-version-only-diff.mjs`, `cli/test/version_only_diff.test.ts` and `docs/v1.4.2/PLAN.md`. Require explicit version fields across CLI and Cargo files. Validate the RC and generated candidate before comparing the stable tree.
+
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
 Start with [the release specification](SPEC.md). Ship one compatible Nexus release with an optional Desktop installation, a bundled multi-platform runtime, Linux SSH support and the complete December 15 remediation scope. The implementation backlog is [16 Desktop packages](DESKTOP_IMPLEMENTATION.md), [four goal phases](#goal-redesign), [four rules phases](#markdown-rules), [13 priority enhancements](#operator-priorities) and [259 remediation slices](QUEUE.md). The slice count does not predict calendar duration or establish 259 confirmed fixes.
