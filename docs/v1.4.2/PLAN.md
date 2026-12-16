@@ -99,6 +99,8 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 DR149 compatibility rationale — A partial page cannot prove the file line count without an unbounded prefix and suffix scan. Both result structs therefore use `total_lines: Option<usize>` (unchanged numbers for line reads, JSON null for byte pages) and optional `byte_page: Option<BytePage>` with zero-based `offset`, `end_exclusive`, `next_offset` (null at EOF) and `page_lines`. Existing numbered content remains page-relative. Invalid or mixed ranges now return errors to prevent widening. Splitting a valid scalar or CRLF reports safe boundaries. Positive byte lengths ensure progress. No flag or configuration changes.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR150 D305** after #1455 at `6d1de7383`. Scope `core/src/file_ops.rs` with inline regression tests and `docs/v1.4.2/PLAN.md`. DR145 bounded collection when adding batch digests. Exercise growth after metadata and verify per-entry recovery, exact-limit and unterminated lines.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 ### Completion

@@ -1805,6 +1805,14 @@ fn read_all_lines<R: Read>(reader: R) -> io::Result<(Vec<String>, String)> {
 }
 
 pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResult, String> {
+    batch_read_with_collector(args, base_dir, read_all_lines)
+}
+
+fn batch_read_with_collector(
+    args: BatchReadArgs,
+    base_dir: &Path,
+    mut collect: impl FnMut(BufReader<File>) -> io::Result<(Vec<String>, String)>,
+) -> Result<BatchReadResult, String> {
     let base_canon = base_dir
         .canonicalize()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
@@ -1933,7 +1941,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                         }
 
                         let reader = BufReader::new(file);
-                        let (all_lines, digest) = match read_all_lines(reader) {
+                        let (all_lines, digest) = match collect(reader) {
                             Ok(lines) => lines,
                             Err(e) => {
                                 results.push(BatchReadFileEntry {
@@ -2523,6 +2531,57 @@ mod tests {
             Some(sha256_hex(b""))
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn batch_growth_after_stat_fails_one_entry_and_continues() {
+        let dir = std::env::temp_dir().join(format!("nexus-batch-growth-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let growing = dir.join("growing");
+        fs::write(&growing, "start").unwrap();
+        fs::write(dir.join("next"), "ok\nlast").unwrap();
+        let mut first = true;
+        let result = batch_read_with_collector(
+            BatchReadArgs {
+                paths: vec!["growing".into(), "next".into()],
+                max_lines_per_file: Some(2),
+                offset: None,
+                length: None,
+            },
+            &dir,
+            |reader| {
+                if first {
+                    first = false;
+                    assert_eq!(reader.get_ref().metadata()?.len(), 5);
+                    let mut append = OpenOptions::new().append(true).open(&growing)?;
+                    io::copy(
+                        &mut io::repeat(b'x').take(MAX_READ_BYTES as u64 + 1),
+                        &mut append,
+                    )?;
+                }
+                read_all_lines(reader)
+            },
+        )
+        .unwrap();
+        assert_eq!(result.files.len(), 2);
+        let failed = &result.files[0];
+        assert!(!failed.success);
+        assert!(failed.error.as_deref().unwrap().contains("read limit"));
+        assert!(failed.content.is_empty() && failed.content_sha256.is_none());
+        let next = &result.files[1];
+        assert!(next.success);
+        assert_eq!(next.content, "    1 | ok\n    2 | last\n");
+        assert_eq!(next.content_sha256, Some(sha256_hex(b"ok\nlast")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batch_accepts_exact_limit_without_final_newline() {
+        let bytes = vec![b'x'; MAX_READ_BYTES];
+        let (lines, digest) = read_all_lines(bytes.as_slice()).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].as_bytes(), bytes);
+        assert_eq!(digest, sha256_hex(&bytes));
     }
 
     #[test]
