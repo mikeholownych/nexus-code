@@ -145,6 +145,7 @@ describe("D-13: a delete approval says what will be deleted", () => {
       assert.match(text, /Only the link is removed/);
       assert.doesNotMatch(text, /contents:|start of the file:/);
     }
+    assert.match(preview(ws, { path: path.join(ws, "indirlink") + "/.", recursive: true }), /Only the link is removed/);
     const external = path.join(outside, "points-in");
     fs.symlinkSync(path.join(ws, "file.txt"), external);
     assert.match(preview(ws, { path: external }), /will be refused/);
