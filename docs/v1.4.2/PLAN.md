@@ -85,6 +85,8 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
+**[IN_PROGRESS - codex] [owner: codex] DR80 · D158–159** from `b8f23fc22`. Integrate after #1410 and #1413. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_diff_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR80 evidence. Resolve the selected session row by path.
+
 ### Completion
 
 - **C1 · P0 · GOAL2, stages 1–2.** Extend `core/tool_output_mask.ts`, `core/findings.ts`, `core/compaction_record.ts`, `core/duplicate_reads.ts`, `agent.ts` and `core/run_turn.ts`. Consume the stream contract from `core/src/runner.rs`. Replay a large search and two different compiler failures through a shrinking window. Assert bounded latest diagnostics, intact call pairing, exact protected retrieval, safe rereads, no extra inference for summaries and unchanged stall decisions. Run past the historical default limits with simulated clocks and useful progress. Ctrl+C must still interrupt.
