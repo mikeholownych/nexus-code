@@ -1928,7 +1928,13 @@ struct PatchHunk {
     new_lines: Vec<String>,
     old_no_eol: bool,
     new_no_eol: bool,
+    /// The last body line was an empty context line (often stray trailing whitespace).
+    ends_with_blank_context: bool,
 }
+
+/// Upper bounds checked before any matching work.
+const MAX_PATCH_HUNKS: usize = 10_000;
+const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 enum PatchLineKind {
@@ -1971,18 +1977,40 @@ fn parse_hunk_header(line: &str) -> Result<Option<PatchHeader>, String> {
 /// Parses a patch into hunks, validating header counts and `\ No newline at end of file`
 /// markers. Nothing here touches the file.
 fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
+    if patch.len() > MAX_PATCH_BYTES {
+        return Err(format!(
+            "Patch is too large: {} bytes exceeds the 8 MiB limit ({MAX_PATCH_BYTES} bytes).",
+            patch.len()
+        ));
+    }
     fn finish(hunks: &mut Vec<PatchHunk>, hunk: PatchHunk) -> Result<(), String> {
+        let number = hunks.len() + 1;
+        if hunks.len() >= MAX_PATCH_HUNKS {
+            return Err(format!(
+                "Patch has more than {MAX_PATCH_HUNKS} hunks; split it into smaller patches."
+            ));
+        }
         if let Some(header) = hunk.header {
+            if hunk.old_lines.is_empty() && hunk.new_lines.is_empty() {
+                return Err(format!(
+                    "Hunk {number} is empty: it has a header but no body lines."
+                ));
+            }
             if hunk.old_lines.len() != header.old_count || hunk.new_lines.len() != header.new_count
             {
-                return Err(format!(
-                    "Hunk {} header says {} old and {} new lines but its body has {} and {}",
-                    hunks.len() + 1,
+                let mut message = format!(
+                    "Hunk {number} header says -{} +{}, body has {} old and {} new lines.",
                     header.old_count,
                     header.new_count,
                     hunk.old_lines.len(),
                     hunk.new_lines.len()
-                ));
+                );
+                if hunk.ends_with_blank_context {
+                    message.push_str(
+                        " Note: a trailing empty line counts as a context line; remove it or include it in the header counts.",
+                    );
+                }
+                return Err(message);
             }
         } else if hunk.old_lines.is_empty() && hunk.new_lines.is_empty() {
             return Ok(());
@@ -2063,6 +2091,7 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
         if on_new {
             hunk.new_lines.push(text.to_string());
         }
+        hunk.ends_with_blank_context = matches!(kind, PatchLineKind::Context) && text.is_empty();
         last = Some(kind);
     }
     if let Some(done) = current.take() {
@@ -2073,6 +2102,15 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
         return Err("No valid patch hunks found in provided patch".to_string());
     }
     Ok(hunks)
+}
+
+/// JSON-escapes a file line for an error message, truncated to 80 characters.
+fn quote_for_error(line: &str) -> String {
+    let mut text: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        text.push_str("...");
+    }
+    serde_json::to_string(&text).unwrap_or_else(|_| "\"?\"".to_string())
 }
 
 /// A hunk resolved to a half-open range of the ORIGINAL lines.
@@ -2095,8 +2133,11 @@ fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Resul
     for (i, hunk) in hunks.iter().enumerate() {
         let number = i + 1;
         let old_len = hunk.old_lines.len();
+        // Overflow-safe: `at` may come straight from a header. `all` stops at the first
+        // differing line, so a candidate start costs O(mismatch position), O(old_len) at worst.
+        let fits = |at: usize| old_len <= n && at <= n - old_len;
         let matches_at = |at: usize| {
-            at + old_len <= n
+            fits(at)
                 && lines[at..at + old_len]
                     .iter()
                     .zip(&hunk.old_lines)
@@ -2115,10 +2156,7 @@ fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Resul
                 header.old_start
             }
             Some(header) => {
-                let at = header
-                    .old_start
-                    .checked_sub(1)
-                    .filter(|at| at + old_len <= n);
+                let at = header.old_start.checked_sub(1).filter(|&at| fits(at));
                 let at = at.ok_or_else(|| {
                     format!(
                         "Hunk failed to match context in {path}: hunk {number} starts at line {} but the file has only {n} lines.",
@@ -2126,10 +2164,22 @@ fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Resul
                     )
                 })?;
                 if !matches_at(at) {
-                    return Err(format!(
-                        "Hunk failed to match context in {path}: hunk {number} does not match at line {}.",
-                        header.old_start
-                    ));
+                    let mut message = format!(
+                        "Hunk failed to match context in {path}: hunk {number} does not match at line {}; line {} is {}",
+                        header.old_start,
+                        header.old_start,
+                        quote_for_error(lines[at])
+                    );
+                    let mut elsewhere = (0..n).filter(|&other| matches_at(other)).take(2);
+                    if let (Some(found), None) = (elsewhere.next(), elsewhere.next()) {
+                        message.push_str(&format!(
+                            "; the context matches at line {} (header says {})",
+                            found + 1,
+                            header.old_start
+                        ));
+                    }
+                    message.push('.');
+                    return Err(message);
                 }
                 at
             }
@@ -2142,14 +2192,19 @@ fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Resul
                 0
             }
             None => {
-                let mut found = (0..n).filter(|&at| matches_at(at));
-                let first = found.next().ok_or_else(mismatch)?;
-                if found.next().is_some() {
-                    return Err(format!(
-                        "Hunk {number} matches more than one place in {path}. Add context lines or an @@ -start,count +start,count @@ header."
-                    ));
+                let found: Vec<usize> = (0..n).filter(|&at| matches_at(at)).take(4).collect();
+                match found.as_slice() {
+                    [] => return Err(mismatch()),
+                    [only] => *only,
+                    many => {
+                        let shown: Vec<String> =
+                            many.iter().take(3).map(|at| (at + 1).to_string()).collect();
+                        return Err(format!(
+                            "Hunk {number} matches more than one place in {path} (first matches at lines {}). Add context lines or an @@ -start,count +start,count @@ header.",
+                            shown.join(", ")
+                        ));
+                    }
                 }
-                first
             }
         };
         placed.push(PlacedHunk {
