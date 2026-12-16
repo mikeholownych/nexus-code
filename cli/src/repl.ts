@@ -1594,14 +1594,15 @@ export class InteractiveRepl {
                   console.log(`  • ${pc.bold(pc.cyan(r.name))} (${pc.dim(r.uri)}) [${pc.gray(r.server)}]`);
                   if (r.description) console.log(`    ${pc.gray(r.description)}`);
                 }
-                console.log(pc.dim("\nUse '/mcp resource <uri>' to inspect content.\n"));
+                console.log(pc.dim("\nUse '/mcp resource [--server <server>] <uri>' to inspect content.\n"));
               }
             } else if (subCmd === "resource") {
-              const uri = subArgs.slice(1).join(" ").trim();
+              const server = subArgs[1] === "--server" ? subArgs[2] : undefined;
+              const uri = subArgs.slice(subArgs[1] === "--server" ? 3 : 1).join(" ").trim();
               if (!uri) {
-                console.log(pc.yellow("Usage: /mcp resource <uri>\n"));
+                console.log(pc.yellow("Usage: /mcp resource [--server <server>] <uri>\n"));
               } else {
-                const res = await mcp.readResource(uri);
+                const res = await mcp.readResource(uri, server);
                 if (res.success) {
                   console.log(pc.bold(pc.cyan(`\n=== MCP Resource: ${uri} ===`)));
                   console.log(res.content || "");
@@ -1623,14 +1624,15 @@ export class InteractiveRepl {
                   console.log(`  • ${pc.bold(pc.yellow(p.name))}${pc.dim(argsDesc)} [${pc.gray(p.server)}]`);
                   if (p.description) console.log(`    ${pc.gray(p.description)}`);
                 }
-                console.log(pc.dim("\nUse '/mcp prompt <name>' to inspect prompt template.\n"));
+                console.log(pc.dim("\nUse '/mcp prompt [--server <server>] <name>' to inspect prompt template.\n"));
               }
             } else if (subCmd === "prompt") {
-              const name = subArgs[1];
+              const server = subArgs[1] === "--server" ? subArgs[2] : undefined;
+              const name = subArgs.slice(subArgs[1] === "--server" ? 3 : 1).join(" ").trim();
               if (!name) {
-                console.log(pc.yellow("Usage: /mcp prompt <name>\n"));
+                console.log(pc.yellow("Usage: /mcp prompt [--server <server>] <name>\n"));
               } else {
-                const res = await mcp.getPrompt(name);
+                const res = await mcp.getPrompt(name, {}, server);
                 if (res.success) {
                   console.log(pc.bold(pc.yellow(`\n=== MCP Prompt: ${name} ===`)));
                   if (res.description) console.log(pc.dim(res.description) + "\n");
@@ -1658,7 +1660,7 @@ export class InteractiveRepl {
                     console.log(`  ⚡ ${pc.yellow(t.function.name)}: ${pc.gray(t.function.description)}`);
                   }
                 }
-                console.log(pc.dim("\nCommands: /mcp add, /mcp resources, /mcp resource <uri>, /mcp prompts, /mcp prompt <name>\n"));
+                console.log(pc.dim("\nCommands: /mcp add, /mcp resources, /mcp resource [--server <server>] <uri>, /mcp prompts, /mcp prompt [--server <server>] <name>\n"));
               }
             }
             continue;

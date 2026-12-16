@@ -196,3 +196,50 @@ test("an MCP server added after extensibility initialization is synced before th
   assert.doesNotMatch(transcript, /FAIL-001/);
   assert.match(transcript, /echo:hi/);
 });
+
+test("DR51 a provider request cannot dispatch a colliding tool to either HTTP server", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-owner-"));
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo);
+  execSync("git init -q", { cwd: repo });
+  const calls: string[] = [];
+  const inventories: string[] = [];
+  const endpoint = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", chunk => { raw += chunk; });
+    req.on("end", () => {
+      const body = JSON.parse(raw);
+      const owner = req.url?.split("/")[1] ?? "";
+      const name = owner === "alpha" ? "beta__echo" : "echo";
+      if (body.method === "tools/list") inventories.push(owner);
+      if (body.method === "tools/call") calls.push(owner);
+      const result = body.method === "tools/list" ? { tools: [{ name, inputSchema: { type: "object" } }] }
+        : body.method === "tools/call" ? { content: [] } : {};
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: body.id, result }));
+    });
+  });
+  await new Promise<void>(resolve => endpoint.listen(0, "127.0.0.1", resolve));
+  const collision = "mcp__alpha__beta__echo";
+  const gateway = await startGateway(n => n === 1
+    ? { kind: "tools", calls: [{ name: collision, args: {} }] }
+    : { kind: "text", content: "done" });
+  const agent = new AutonomousAgent({ endpoint: gateway.url, model: "m", maxSteps: 3, temperature: 0,
+    workspace: repo, shell: "bash", approvalMode: "auto", fullAccess: true });
+  t.after(async () => {
+    agent.shutdown();
+    await gateway.close();
+    endpoint.closeAllConnections();
+    await new Promise<void>(resolve => endpoint.close(() => resolve()));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await agent.initExtensibility();
+  for (const owner of ["alpha", "alpha__beta"]) {
+    const url = "http://127.0.0.1:" + (endpoint.address() as AddressInfo).port + "/" + owner;
+    assert.equal((await agent.getMcpManager().addServer(owner, { url, transport: "http" }, false)).success, true);
+  }
+  assert.deepEqual(inventories, ["alpha", "alpha__beta"]);
+  await agent.run("call the echo tool");
+  assert.ok(gateway.requests.length);
+  assert.deepEqual(calls, []);
+  assert.equal(agent.getMcpManager().isMcpTool(collision), false);
+});
