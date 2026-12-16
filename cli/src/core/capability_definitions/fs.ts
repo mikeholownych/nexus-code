@@ -12,7 +12,7 @@ export const readFileCapability: CanonicalCapability = {
     "type": "function",
     "function": {
       "name": "read_file",
-      "description": "Read the contents of a file with line numbers. Use start_line and end_line for specific ranges, or offset and length to page through large files (>8 MB limit).",
+      "description": "Read the contents of a file with line numbers. Use inclusive one-based lines (end clamped at EOF), or byte paging, never both. Byte pages number lines from 1 locally, set total_lines to null and return byte_page with offset, end_exclusive, page_lines and next_offset (null at EOF). Empty reads have line bounds 0, 0.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -30,11 +30,11 @@ export const readFileCapability: CanonicalCapability = {
           },
           "offset": {
             "type": "number",
-            "description": "Byte offset from the start of the file to begin reading (optional; required if file exceeds 8 MB)."
+            "description": "Zero-based byte offset (defaults to 0 with length). Avoid splitting UTF-8 characters or CRLF at either boundary."
           },
           "length": {
             "type": "number",
-            "description": "Maximum number of bytes to read (optional; maximum 8 MB)."
+            "description": "Positive byte count, capped at 8 MiB. Either offset or length selects byte paging."
           }
         },
         "required": [
@@ -280,11 +280,11 @@ export const batchReadCapability: CanonicalCapability = {
           },
           "offset": {
             "type": "number",
-            "description": "Byte offset to begin reading each file (optional; required if file exceeds 8 MB)."
+            "description": "Zero-based byte offset per file. Page lines are relative, total_lines is null. Use byte_page.next_offset per file (null at EOF), including after line truncation. byte_page also reports offset, end_exclusive and page_lines."
           },
           "length": {
             "type": "number",
-            "description": "Maximum number of bytes to read per file (optional; maximum 8 MB)."
+            "description": "Positive byte count per file, capped at 8 MiB. Avoid splitting UTF-8 characters or CRLF. Supplying length alone starts at byte 0."
           }
         },
         "required": [
