@@ -23,9 +23,15 @@ concurrency:
 # The required checks are `test-matrix (22)`, `test-matrix (24)` and `linux-x86_64`. `test-matrix` aggregates the
 # gates that are not the CLI suite (`test-gates`), four CLI shard legs per Node version, source-complete changed-line
 # coverage (`diff-coverage`), and the macOS arm64 Rust plus CLI unit tier. cli/test/release_workflow_parity.test.ts pins this structure.
+# Runner placement. The Linux jobs run on the self-hosted runner, except for a pull request from a fork: that runs on a
+# GitHub-hosted runner, so a contributor's code never reaches the self-hosted host. This is a public repository, and the
+# first_time_contributors approval policy lets anyone with a merged change run workflows without approval. macos-arm64
+# stays on macos-15 because the self-hosted runner is Linux x86_64. The Linux jobs install packages with sudo, replace
+# /usr/bin/node and mount a tmpfs, so they need a dedicated runner host that tolerates that, and one runner at a time:
+# two runners on one host would overwrite each other's Node version and tmpfs mount.
 jobs:
   test-gates:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-22.04' || 'self-hosted' }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -121,7 +127,7 @@ jobs:
         run: npm --prefix cli run test:scope
 
   test-shard:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-22.04' || 'self-hosted' }}
     timeout-minutes: 50
     strategy:
       fail-fast: false # a failing leg must not hide the failures of the others
@@ -272,7 +278,7 @@ jobs:
   test-matrix:
     needs: [test-gates, test-shard, diff-coverage, macos-arm64]
     if: ${{ always() }}
-    runs-on: ubuntu-22.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-22.04' || 'self-hosted' }}
     timeout-minutes: 5
     strategy:
       fail-fast: false
@@ -296,7 +302,7 @@ jobs:
           test "$MACOS_RESULT" = success
 
   linux-x86_64:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-22.04' || 'self-hosted' }}
     timeout-minutes: 120
     env:
       NEXUS_BUILD_CONTAINER_IMAGE: rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb
@@ -409,7 +415,7 @@ jobs:
   # for the cumulative v1.4.0 source diff against v1.3.2; see docs/evidence/Q1_STATIC_QUALITY_BASELINE.md.
   diff-coverage:
     name: diff coverage
-    runs-on: ubuntu-22.04
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-22.04' || 'self-hosted' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
