@@ -240,12 +240,13 @@ impl LexicalState {
                     && rest.starts_with('/')
                 {
                     let prefix = trimmed[..trimmed.len() - rest.len()].trim_end();
-                    if (prefix.is_empty()
+                    if prefix.is_empty()
                         || prefix.ends_with(['=', '(', ':', ',', '[', '!', '?', '>'])
-                        || prefix.ends_with("return"))
-                        && let Some(tail) = after_regex_literal(rest)
+                        || prefix.ends_with("return")
                     {
-                        rest = tail;
+                        // A JS regex cannot cross a physical newline. An unclosed
+                        // candidate already scanned this suffix, so consume it once.
+                        rest = after_regex_literal(rest).unwrap_or_default();
                         continue;
                     }
                 }
@@ -416,11 +417,15 @@ fn declarations(
                 s.contains(['{', ';'])
             }
         };
-        let alias_done = kind == "type"
-            && trimmed.split_once('=').is_some_and(|(_, rhs)| {
-                !rhs.trim().is_empty() && !rhs.trim_end().ends_with(['|', '&', '(', '[', '<'])
-            });
-        if search_limit.is_none() && !alias_done && !complete(trimmed, colon) {
+        let ends_operand = |rhs: &str| {
+            !rhs.trim().is_empty() && !rhs.trim_end().ends_with(['|', '&', '(', '[', '<'])
+        };
+        let alias = kind == "type" && trimmed.contains('=');
+        let mut alias_done = alias
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(_, rhs)| ends_operand(rhs));
+        if search_limit.is_none() && !complete(trimmed, colon) {
             while ahead.len() < 9 {
                 let Some(next) = source.next() else { break };
                 ahead.push_back(next);
@@ -439,6 +444,10 @@ fn declarations(
                 if next.is_empty() || HEADER.is_match(next) {
                     break;
                 }
+                if alias_done && !next.starts_with(['|', '&']) {
+                    break;
+                }
+                alias_done = alias && ends_operand(next);
                 signature.push(' ');
                 signature.push_str(next);
                 end_line = j + 1;
@@ -672,6 +681,30 @@ pub async fn live<'a>() {}"###,
                 }
             }
         }
+    }
+
+    #[test]
+    fn incomplete_regex_consumes_the_line_once_and_preserves_later_declarations() {
+        let code = format!(
+            "const broken = {}\nconst ratio = a / b; const re = /[/*]/;\nexport function live() {{}}",
+            "/[".repeat(100_000)
+        );
+        let symbols = parse_cst_content(&code, "a.ts", None, "ts");
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "live");
+    }
+
+    #[test]
+    fn leading_union_and_intersection_continue_aliases_without_swallowing_statements() {
+        let code = "export type Choice = string\n | number;\nexport type Both = A\n & B\nexport const x = 1;";
+        let symbols = parse_cst_content(code, "a.ts", None, "ts");
+        assert_eq!(
+            symbols[0].signature,
+            "export type Choice = string | number;"
+        );
+        assert_eq!(symbols[0].end_line, 2);
+        assert_eq!(symbols[1].signature, "export type Both = A & B");
+        assert_eq!(symbols[1].end_line, 4);
     }
 
     #[test]
