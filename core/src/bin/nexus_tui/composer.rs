@@ -32,7 +32,11 @@ impl Paste {
             let unit = if lines == 1 { "line" } else { "lines" };
             format!("[Pasted text #{}: {lines} {unit}]", self.number)
         } else {
-            format!("[Pasted text #{}: {} chars]", self.number, self.content.chars().count())
+            format!(
+                "[Pasted text #{}: {} chars]",
+                self.number,
+                self.content.chars().count()
+            )
         }
     }
 
@@ -43,9 +47,17 @@ impl Paste {
         if !self.content.contains('\n') || self.content.lines().count() > PREVIEW_MAX_LINES {
             return label;
         }
-        match self.content.lines().map(str::trim).find(|line| !line.is_empty()) {
+        match self
+            .content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+        {
             Some(first) => {
-                let first: String = first.chars().filter(|c| !c.is_control() || *c == '\t').collect();
+                let first: String = first
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\t')
+                    .collect();
                 format!("{label} {}…", first.replace('\t', " "))
             }
             None => label,
@@ -153,8 +165,14 @@ impl Composer {
 
     /// The paste whose placeholder is just before the cursor, else just after it.
     pub fn paste_at_cursor(&self) -> Option<&Paste> {
-        let before = self.text[..self.cursor].chars().next_back().and_then(token_number);
-        let after = self.text[self.cursor..].chars().next().and_then(token_number);
+        let before = self.text[..self.cursor]
+            .chars()
+            .next_back()
+            .and_then(token_number);
+        let after = self.text[self.cursor..]
+            .chars()
+            .next()
+            .and_then(token_number);
         before
             .or(after)
             .and_then(|number| self.pastes.iter().find(|p| p.number == number))
@@ -175,7 +193,12 @@ impl Composer {
             return false;
         };
         let number = token_number(token).unwrap_or_default();
-        let Some(content) = self.pastes.iter().find(|p| p.number == number).map(|p| p.content.clone()) else {
+        let Some(content) = self
+            .pastes
+            .iter()
+            .find(|p| p.number == number)
+            .map(|p| p.content.clone())
+        else {
             return false;
         };
         self.edited();
@@ -186,28 +209,35 @@ impl Composer {
 
     /// The draft with each placeholder replaced by its paste, exactly as it will be submitted.
     pub fn expand(&self, text: &str) -> String {
-        text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
-            match token_number(c).and_then(|n| self.pastes.iter().find(|p| p.number == n)) {
-                Some(paste) => out.push_str(&paste.content),
-                None => out.push(c),
-            }
-            out
-        })
+        text.chars()
+            .fold(String::with_capacity(text.len()), |mut out, c| {
+                match token_number(c).and_then(|n| self.pastes.iter().find(|p| p.number == n)) {
+                    Some(paste) => out.push_str(&paste.content),
+                    None => out.push(c),
+                }
+                out
+            })
     }
 
     /// The draft with each placeholder shown as its label, for the transcript.
     pub fn display(&self, text: &str) -> String {
-        text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
-            match token_number(c).and_then(|n| self.pastes.iter().find(|p| p.number == n)) {
-                Some(paste) => out.push_str(&paste.label()),
-                None => out.push(c),
-            }
-            out
-        })
+        text.chars()
+            .fold(String::with_capacity(text.len()), |mut out, c| {
+                match token_number(c).and_then(|n| self.pastes.iter().find(|p| p.number == n)) {
+                    Some(paste) => out.push_str(&paste.label()),
+                    None => out.push(c),
+                }
+                out
+            })
     }
 
     pub fn snapshot_draft(&self) -> Draft {
-        Draft { text: self.text.clone(), pastes: self.pastes.clone(), paste_seq: self.paste_seq, cursor: self.cursor }
+        Draft {
+            text: self.text.clone(),
+            pastes: self.pastes.clone(),
+            paste_seq: self.paste_seq,
+            cursor: self.cursor,
+        }
     }
 
     /// Puts a snapshot back; the recall history, kept for the whole session, is left as it is.
@@ -525,11 +555,18 @@ mod tests {
         composer.insert("typed while waiting");
         composer.take();
         composer.restore_draft(&draft);
-        assert_eq!(composer.display(composer.text()), "see [Pasted text #1: 2 lines]");
+        assert_eq!(
+            composer.display(composer.text()),
+            "see [Pasted text #1: 2 lines]"
+        );
         assert_eq!(composer.expand(composer.text()), "see line one\nline two");
         composer.clear();
         composer.up();
-        assert_eq!(composer.text(), "typed while waiting", "the entry made while the gate ran is still there");
+        assert_eq!(
+            composer.text(),
+            "typed while waiting",
+            "the entry made while the gate ran is still there"
+        );
     }
 
     #[test]
@@ -544,10 +581,20 @@ mod tests {
         assert_eq!(composer.pastes().len(), 2);
         assert_eq!(
             composer.display(composer.text()),
-            format!("fix [Pasted text #1: 5 lines] and [Pasted text #2: {} chars] done", PASTE_BUFFER_CHARS + 1)
+            format!(
+                "fix [Pasted text #1: 5 lines] and [Pasted text #2: {} chars] done",
+                PASTE_BUFFER_CHARS + 1
+            )
         );
-        let expected = format!("fix   é—中文 🦀\ttab\nline two  \n\n/exit\nlast and {} done", "y".repeat(PASTE_BUFFER_CHARS + 1));
-        assert_eq!(composer.take(), expected, "CRLF from the terminal becomes LF; everything else is exact");
+        let expected = format!(
+            "fix   é—中文 🦀\ttab\nline two  \n\n/exit\nlast and {} done",
+            "y".repeat(PASTE_BUFFER_CHARS + 1)
+        );
+        assert_eq!(
+            composer.take(),
+            expected,
+            "CRLF from the terminal becomes LF; everything else is exact"
+        );
         assert!(composer.pastes().is_empty());
     }
 
@@ -569,13 +616,25 @@ mod tests {
         composer.left();
         assert_eq!(composer.paste_at_cursor().map(|p| p.number), Some(1));
         composer.left();
-        assert_eq!(composer.cursor(), 1, "one Left crosses the whole placeholder");
+        assert_eq!(
+            composer.cursor(),
+            1,
+            "one Left crosses the whole placeholder"
+        );
         composer.right();
         composer.backspace();
-        assert_eq!(composer.expand(composer.text()), "ab", "backspace removes the buffer");
+        assert_eq!(
+            composer.expand(composer.text()),
+            "ab",
+            "backspace removes the buffer"
+        );
         composer.paste("x\ny");
         assert!(composer.expand_paste_at_cursor());
-        assert_eq!(composer.text(), "ax\nyb", "ctrl+x leaves ordinary, editable text");
+        assert_eq!(
+            composer.text(),
+            "ax\nyb",
+            "ctrl+x leaves ordinary, editable text"
+        );
         assert!(composer.paste_at_cursor().is_none());
     }
 
@@ -584,10 +643,17 @@ mod tests {
         let mut composer = Composer::default();
         composer.paste("1\n2\n3");
         let layout = composer.layout(80);
-        assert_eq!(layout.rows, vec!["[Pasted text #1: 3 lines] 1…".to_string()]);
+        assert_eq!(
+            layout.rows,
+            vec!["[Pasted text #1: 3 lines] 1…".to_string()]
+        );
         assert_eq!(layout.cursor, (0, 28));
         let narrow = composer.layout(14);
-        assert!(narrow.rows.iter().all(|row| row.width() <= 12), "{:?}", narrow.rows);
+        assert!(
+            narrow.rows.iter().all(|row| row.width() <= 12),
+            "{:?}",
+            narrow.rows
+        );
     }
 
     #[test]
@@ -595,17 +661,35 @@ mod tests {
         // D-25: a short paste used to show only the label.
         let mut composer = Composer::default();
         composer.paste("\n  alpha one\nbeta\ngamma\ndelta");
-        assert_eq!(composer.layout(80).rows, vec!["[Pasted text #1: 5 lines] alpha one…".to_string()]);
-        assert_eq!(composer.display(composer.text()), "[Pasted text #1: 5 lines]", "the label alone is what is sent and shown in the transcript");
+        assert_eq!(
+            composer.layout(80).rows,
+            vec!["[Pasted text #1: 5 lines] alpha one…".to_string()]
+        );
+        assert_eq!(
+            composer.display(composer.text()),
+            "[Pasted text #1: 5 lines]",
+            "the label alone is what is sent and shown in the transcript"
+        );
         let mut long = Composer::default();
         long.paste(&"row\n".repeat(24));
-        assert_eq!(long.layout(80).rows, vec!["[Pasted text #1: 24 lines]".to_string()]);
+        assert_eq!(
+            long.layout(80).rows,
+            vec!["[Pasted text #1: 24 lines]".to_string()]
+        );
         let mut coloured = Composer::default();
         coloured.paste("\u{1b}[31merror\u{7}\nnext");
-        assert_eq!(coloured.layout(80).rows, vec!["[Pasted text #1: 2 lines] [31merror…".to_string()], "control characters never reach the row");
+        assert_eq!(
+            coloured.layout(80).rows,
+            vec!["[Pasted text #1: 2 lines] [31merror…".to_string()],
+            "control characters never reach the row"
+        );
         let mut narrow = Composer::default();
         narrow.paste("alpha one\nbeta");
-        assert_eq!(narrow.layout(20).rows, vec!["[Pasted text #1: …".to_string(), String::new()], "the row is cut to the room, label first");
+        assert_eq!(
+            narrow.layout(20).rows,
+            vec!["[Pasted text #1: …".to_string(), String::new()],
+            "the row is cut to the room, label first"
+        );
     }
 
     fn typed(text: &str) -> Composer {
