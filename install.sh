@@ -615,6 +615,42 @@ if (files.size) reject();
 NODE
 }
 
+# Only an installer-owned tree may be reused or repaired. A damaged tree
+# can be a subset of the incoming package, never a container for other data.
+owned_install() {
+  node - "$VERSION_DIR" "$PREFIX" "$LINK" "$VERSION" "$1" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [root, prefix, link, version, candidate] = process.argv.slice(2);
+const reject = () => process.exit(1);
+if (!fs.lstatSync(root).isDirectory()) reject();
+const provenance = path.join(root, ".provenance.json");
+if (!fs.lstatSync(provenance).isFile() || fs.lstatSync(provenance).nlink !== 1) reject();
+const record = JSON.parse(fs.readFileSync(provenance, "utf8"));
+if (record.formatVersion !== 1 || record.product !== "nexus-code" ||
+    !["installer", "upgrade"].includes(record.method) || record.managed !== true ||
+    record.prefix !== prefix || record.installedPath !== root ||
+    record.version !== version || record.binPath !== link ||
+    !/^[0-9a-f]{64}$/.test(record.archiveSha256)) reject();
+if (candidate) {
+  function check(dir) {
+    for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+      const name = path.join(dir, entry.name);
+      if (name === ".provenance.json") continue;
+      const expected = fs.lstatSync(path.join(candidate, name));
+      if (entry.isDirectory() && expected.isDirectory()) check(name);
+      else if (!entry.isFile() || !expected.isFile()) reject();
+    }
+  }
+  check("");
+}
+NODE
+}
+
+if [ -e "$VERSION_DIR" ] || [ -L "$VERSION_DIR" ]; then
+  owned_install "" 2>/dev/null || fail "cannot establish ownership of $VERSION_DIR; left it unchanged."
+fi
+
 NEEDS_EXTRACT=1
 if [ -d "$VERSION_DIR" ] && [ "$FORCE" != "1" ]; then
   if [ -x "$VERSION_DIR/bin/nexus" ] && \
@@ -681,6 +717,9 @@ const compatible = data.schemaVersion === 1 && data.product === "nexus-code" &&
   data.compatibility.minSupportedStateVersion <= data.compatibility.stateSchemaVersion;
 if (!compatible) process.exit(1);
 NODE
+  fi
+  if [ -e "$VERSION_DIR" ] || [ -L "$VERSION_DIR" ]; then
+    owned_install "$PACKAGE" 2>/dev/null || fail "cannot establish ownership of all contents of $VERSION_DIR; left it unchanged."
   fi
   # A rename persists the directory entry, not file data: flush the extracted
   # package before it replaces anything, or a power loss can leave 0-byte files.

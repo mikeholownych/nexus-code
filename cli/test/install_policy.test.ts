@@ -146,8 +146,8 @@ function archiveFixture(t: import("node:test").TestContext) {
     assert.equal(tar.status, 0, String(tar.stderr));
     if (checksum) fs.writeFileSync(archive + ".sha256", digest(archive) + "\n");
   }
-  function run(success: boolean) {
-    const result = spawnSync("sh", [path.join(root, "install.sh"), "--binary", archive, "--prefix", prefix], {
+  function run(success: boolean, force = false) {
+    const result = spawnSync("sh", [path.join(root, "install.sh"), "--binary", archive, "--prefix", prefix, ...(force ? ["--force"] : [])], {
       cwd: home, env: { PATH: process.env.PATH, HOME: home, SHELL: "/bin/bash" }, encoding: "utf8",
     });
     const output = result.stdout + result.stderr;
@@ -202,4 +202,55 @@ test("DR31 repairs incomplete same-version inventory and supports uninstall", t 
   assert.equal(fs.readFileSync(manifest, "utf8"), f.rows.join("\n") + "\n");
   assert.equal(uninstallManagedInstall({ installRoot: f.installRoot, home: f.home }).removedLauncher, true);
   assert.equal(fs.existsSync(f.installRoot), false);
+});
+
+test("DR155 refuses an unowned destination even with force", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  fs.mkdirSync(f.installRoot, { recursive: true });
+  const note = path.join(f.installRoot, "notes.txt");
+  fs.writeFileSync(note, "user data\n");
+  fs.mkdirSync(path.dirname(f.link), { recursive: true });
+  const previous = path.resolve(f.installRoot, "../v1.2.2/bin/nexus");
+  fs.mkdirSync(path.dirname(previous), { recursive: true });
+  fs.writeFileSync(previous, "old launcher\n");
+  fs.symlinkSync(previous, f.link);
+  for (const force of [false, true]) {
+    assert.match(f.run(false, force), /ownership/);
+    assert.equal(fs.readFileSync(note, "utf8"), "user data\n");
+    assert.equal(fs.readlinkSync(f.link), previous);
+    assert.equal(fs.readFileSync(f.link, "utf8"), "old launcher\n");
+  }
+});
+
+test("DR155 repairs only managed paths and refuses mixed contents or redirected provenance", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  f.run(true);
+  const oldTarget = fs.readlinkSync(f.link);
+  const oldBytes = fs.readFileSync(f.link);
+  const inode = fs.statSync(f.link).ino;
+  f.run(true);
+  assert.equal(fs.statSync(f.link).ino, inode);
+  fs.writeFileSync(f.link, "damaged\n");
+  const note = path.join(f.installRoot, "lib/core/note");
+  fs.writeFileSync(note, "keep\n");
+  for (const force of [false, true]) {
+    assert.match(f.run(false, force), /ownership/);
+    assert.equal(fs.readFileSync(note, "utf8"), "keep\n");
+    assert.equal(fs.readlinkSync(f.link), oldTarget);
+    assert.equal(fs.readFileSync(f.link, "utf8"), "damaged\n");
+  }
+  fs.unlinkSync(note);
+  f.run(true);
+  assert.deepEqual(fs.readFileSync(f.link), oldBytes);
+  const provenance = path.join(f.installRoot, ".provenance.json");
+  const outside = path.join(f.home, "metadata");
+  fs.renameSync(provenance, outside);
+  fs.symlinkSync(outside, provenance);
+  const bytes = fs.readFileSync(outside);
+  assert.match(f.run(false), /ownership/);
+  assert.deepEqual(fs.readFileSync(outside), bytes);
+  assert.equal(fs.readlinkSync(provenance), outside);
+  assert.equal(fs.readlinkSync(f.link), oldTarget);
 });
