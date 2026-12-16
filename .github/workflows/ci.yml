@@ -30,6 +30,8 @@ concurrency:
 # jobs install packages with sudo, replace /usr/bin/node and mount a tmpfs, so they need a dedicated runner host that
 # tolerates that, and one runner at a time: two runners on one host would overwrite each other's Node version and mount.
 # macos-arm64 needs rustup on the runner. The release workflow stays on GitHub-hosted runners.
+# The cargo-tools caches include runner.environment in their key: actions/cache stores a path outside the workspace relative
+# to it, so a cache saved on a hosted runner restores into the wrong directory on a self-hosted one, whose workspace is deeper.
 jobs:
   test-gates:
     runs-on: ${{ fromJSON(github.event.pull_request.head.repo.fork && '["ubuntu-22.04"]' || '["self-hosted","Linux","X64"]') }}
@@ -214,7 +216,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin
-          key: cargo-tools-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-audit-0.22.2-deny-0.20.2-cyclonedx-rust-0.5.9-cyclonedx-cli-0.33.1
+          key: cargo-tools-ci-${{ runner.os }}-${{ runner.environment }}-${{ hashFiles('rust-toolchain.toml') }}-audit-0.22.2-deny-0.20.2-cyclonedx-rust-0.5.9-cyclonedx-cli-0.33.1
       - name: Add Cargo tools to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install pinned security and SBOM test tools
@@ -365,7 +367,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin
-          key: cargo-tools-linux-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-audit-0.22.2-deny-0.20.2-about-0.9.2-cyclonedx-rust-0.5.9-cyclonedx-cli-0.33.1
+          key: cargo-tools-linux-${{ runner.os }}-${{ runner.environment }}-${{ hashFiles('rust-toolchain.toml') }}-audit-0.22.2-deny-0.20.2-about-0.9.2-cyclonedx-rust-0.5.9-cyclonedx-cli-0.33.1
       - name: Add Cargo tools to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install cargo tools (audit, deny, about, cyclonedx)
