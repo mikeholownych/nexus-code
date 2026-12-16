@@ -122,3 +122,166 @@ describe("PR-10 per-provider limits", () => {
     }
   });
 });
+
+// ---- DR06 D09/D10 ----------------------------------------------------------------------------------------------
+type Scope = "global" | "provider";
+const scoped = (scope: Scope, cap: Record<string, number>): UsageLedger => {
+  const l = new UsageLedger();
+  l.limits = scope === "global" ? cap : {};
+  l.providerLimits = scope === "provider" ? { vendor: cap } : {};
+  return l;
+};
+function proto(protocol: string, usage: InferenceReceipt["usage"], over: Partial<InferenceReceipt> = {}): InferenceReceipt {
+  return {
+    at: new Date().toISOString(), requestId: `r${Math.random()}`, role: "main", providerId: "vendor", selectedModel: "m", endpointOrigin: "https://x", protocol,
+    disclosure: "cloud", outcome: "completed", usage, usageConfidence: "provider", costConfidence: usage?.costUsd !== undefined ? "provider-reported" : "unknown", ...over,
+  } as InferenceReceipt;
+}
+const admitV = (l: UsageLedger, id: string, est: number, reported = true) => l.admit(id, est, reported, "vendor", "m");
+
+describe("DR06 D09 charged input is computed once per protocol", () => {
+  for (const scope of ["global", "provider"] as const) {
+    for (const protocol of ["anthropic-messages", "bedrock-converse"]) {
+      test(`${scope}: ${protocol} counts base + cache reads + cache writes (100+300+100+10 = 510)`, () => {
+        const l = scoped(scope, { maxTokens: 500 });
+        l.record(proto(protocol, { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }));
+        const refusal = admitV(l, "x", 5) ?? "";
+        assert.match(refusal, /token limit would be exceeded/);
+        assert.match(refusal, /510 used/);
+        assert.equal(l.cloudTotals().inputTokens + l.cloudTotals().outputTokens, 510);
+      });
+    }
+    test(`${scope}: cache writes count even when no cache reads were reported`, () => {
+      const l = scoped(scope, { maxTokens: 500 });
+      l.record(proto("anthropic-messages", { inputTokens: 100, outputTokens: 10, cacheWriteTokens: 100 }));
+      assert.match(admitV(l, "x", 391) ?? "", /210 used/);
+      assert.equal(admitV(l, "y", 290), undefined, "210 + 290 = 500 fits exactly");
+    });
+    test(`${scope}: cache reads count when no cache writes were reported`, () => {
+      const l = scoped(scope, { maxTokens: 500 });
+      l.record(proto("bedrock-converse", { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300 }));
+      assert.match(admitV(l, "x", 91) ?? "", /410 used/);
+    });
+    for (const protocol of ["openai-chat", "openai-responses", "gemini"]) {
+      test(`${scope}: ${protocol} input already includes cached tokens, so 500 inclusive + 10 = 510`, () => {
+        const l = scoped(scope, { maxTokens: 500 });
+        l.record(proto(protocol, { inputTokens: 500, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }));
+        assert.match(admitV(l, "x", 5) ?? "", /510 used/);
+        assert.equal(l.cloudTotals().inputTokens, 500);
+      });
+    }
+    test(`${scope}: exact-limit equality is admitted, one more is refused`, () => {
+      const l = scoped(scope, { maxTokens: 520 });
+      l.record(proto("anthropic-messages", { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }));
+      assert.equal(admitV(l, "fits", 10), undefined, "510 + 10 = 520 is not over 520");
+      l.release("fits");
+      assert.match(admitV(l, "over", 11) ?? "", /token limit would be exceeded/);
+    });
+    test(`${scope}: reservations add to cache-inclusive usage and release frees them`, () => {
+      const l = scoped(scope, { maxTokens: 520 });
+      l.record(proto("anthropic-messages", { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }));
+      assert.equal(admitV(l, "a", 6), undefined);
+      assert.match(admitV(l, "b", 5) ?? "", /510 used, 6 reserved/);
+      l.release("a");
+      assert.equal(admitV(l, "b", 5), undefined);
+      l.record(proto("anthropic-messages", { inputTokens: 1, outputTokens: 1 }, { requestId: "b" }));
+      assert.equal(admitV(l, "c", 8), undefined, "512 + 8 = 520 fits exactly");
+      l.release("c");
+      assert.match(admitV(l, "d", 9) ?? "", /512 used/);
+    });
+    test(`${scope}: receipt opt-out keeps charged cache tokens in admission, not in visible receipts`, () => {
+      const prior = process.env.NEXUS_RECEIPTS;
+      process.env.NEXUS_RECEIPTS = "0";
+      try {
+        const l = scoped(scope, { maxTokens: 500 });
+        l.record(proto("anthropic-messages", { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: 100 }));
+        assert.equal(l.all().length, 0);
+        assert.match(admitV(l, "x", 5) ?? "", /510 used/);
+      } finally {
+        if (prior === undefined) delete process.env.NEXUS_RECEIPTS;
+        else process.env.NEXUS_RECEIPTS = prior;
+      }
+    });
+  }
+});
+
+describe("DR06 D10 an unknown earlier cost makes a global USD cap unenforceable", () => {
+  const cap = () => scoped("global", { maxCostUsd: 1 });
+  const known = (usd: number, over: Partial<InferenceReceipt> = {}) => proto("openrouter", { inputTokens: 1, outputTokens: 1, costUsd: usd }, { providerId: "openrouter", ...over });
+  const ask = (l: UsageLedger, id = "next") => l.admit(id, 1, true, "openrouter", "m");
+  const pending = (l: UsageLedger) => [(l as any).reserved.size, (l as any).reservedBy.size];
+
+  test("completed request with usage but no cost refuses the next request, names the limit and count, not request data", () => {
+    const l = cap();
+    l.record(proto("openrouter", { inputTokens: 7, outputTokens: 9 }, { providerId: "openrouter", requestId: "secret-request-id", selectedModel: "secret-model" }));
+    const refusal = ask(l) ?? "";
+    assert.match(refusal, /NEXUS_CLOUD_MAX_COST_USD/);
+    assert.match(refusal, /cannot be enforced/);
+    assert.match(refusal, /1 earlier cloud request\(s\) have no known cost/);
+    assert.doesNotMatch(refusal, /secret|openrouter|\b7\b|\b9\b/, "no request data");
+    assert.deepEqual(pending(l), [0, 0], "a refusal creates no reservation");
+  });
+  test("a receipt claiming provider-reported cost with no amount is unknown", () => {
+    const l = cap();
+    l.record(proto("openrouter", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter", costConfidence: "provider-reported" }));
+    assert.match(ask(l) ?? "", /no known cost/);
+    assert.equal(l.cloudTotals().unpricedRequests, 1);
+  });
+  test("interrupted request (aborted, no usage, uncertain) refuses the next request", () => {
+    const l = cap();
+    l.record(proto("openrouter", undefined, { providerId: "openrouter", outcome: "aborted", usageConfidence: "uncertain", costConfidence: "unknown" }));
+    assert.match(ask(l) ?? "", /1 earlier cloud request\(s\) have no known cost/);
+    assert.deepEqual(pending(l), [0, 0]);
+  });
+  test("a reported zero is a known cost: next request is admitted", () => {
+    const l = cap();
+    l.record(known(0));
+    assert.equal(ask(l), undefined);
+    assert.equal(l.cloudTotals().unpricedRequests, 0);
+  });
+  test("known cost below the cap admits; at the cap refuses with the cost limit", () => {
+    const below = cap();
+    below.record(known(0.99));
+    assert.equal(ask(below), undefined);
+    const at = cap();
+    at.record(known(1));
+    assert.match(ask(at) ?? "", /cloud cost limit reached/);
+    assert.deepEqual(pending(at), [0, 0]);
+  });
+  test("without a global cap an unknown cost does not refuse", () => {
+    const l = scoped("global", { maxTokens: 1000 });
+    l.record(proto("openrouter", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter" }));
+    assert.equal(ask(l), undefined);
+  });
+  test("receipt suppression keeps the unknown-cost refusal", () => {
+    const prior = process.env.NEXUS_RECEIPTS;
+    process.env.NEXUS_RECEIPTS = "0";
+    try {
+      const l = cap();
+      l.record(proto("openrouter", { inputTokens: 1, outputTokens: 1 }, { providerId: "openrouter" }));
+      assert.equal(l.all().length, 0);
+      assert.match(ask(l) ?? "", /no known cost/);
+    } finally {
+      if (prior === undefined) delete process.env.NEXUS_RECEIPTS;
+      else process.env.NEXUS_RECEIPTS = prior;
+    }
+  });
+  test("local calls and pre-send refusals do not consume budget or make cost unknown", () => {
+    const l = cap();
+    l.record(proto("openai-chat", { inputTokens: 5, outputTokens: 5 }, { disclosure: "local" }));
+    l.record(proto("openrouter", { inputTokens: 5, outputTokens: 5 }, { providerId: "openrouter", outcome: "failed", failureKind: "policy_denied", usageConfidence: "none" }));
+    l.record(proto("openrouter", { inputTokens: 5, outputTokens: 5 }, { providerId: "openrouter", outcome: "failed", failureKind: "configuration_error", usageConfidence: "none" }));
+    assert.equal(ask(l), undefined);
+    assert.equal(l.cloudTotals().requests, 0);
+  });
+  test("a provider-only snapshot estimate is preserved and does not leak into the global total", () => {
+    const l = new UsageLedger();
+    l.limits = {};
+    l.providerLimits = { [PRICED.provider]: { maxCostUsd: 1 } };
+    l.record(receipt(PRICED.provider, PRICED.model, { inputTokens: 1_000_000, outputTokens: 1_000_000 }, false, "a"));
+    assert.equal(l.cloudTotals(PRICED.provider).estimatedRequests, 1);
+    assert.equal(l.cloudTotals().costUsd, 0, "no global price substitution");
+    assert.equal(l.cloudTotals().unpricedRequests, 1);
+    assert.match(l.admit("b", 1, false, PRICED.provider, PRICED.model) ?? "", /\$1\.3860 spent, 1 request\(s\) estimated/);
+  });
+});

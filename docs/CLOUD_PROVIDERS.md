@@ -227,7 +227,19 @@ Process-wide limits, shared by all roles and subagents and enforced before each 
 `--endpoint` that happens to be a cloud host is disclosure-gated but neither metered nor limited):
 `NEXUS_CLOUD_MAX_REQUESTS`, `NEXUS_CLOUD_MAX_TOKENS` (reported tokens plus in-flight reservations),
 `NEXUS_CLOUD_MAX_COST_USD` (only for providers that report cost; with any other provider the request is refused
-rather than guessed). These are budgets, not a guarantee of the provider's invoice.
+rather than guessed). If an earlier cloud request that may have been billed has no known cost (the provider reported usage
+without a cost, or the request was interrupted before usage arrived), the next cloud request is refused with
+`NEXUS_CLOUD_MAX_COST_USD cannot be enforced: N earlier cloud request(s) have no known cost`; the message gives only the limit
+name and a count, and the refusal reserves nothing. A reported cost of zero is a known cost. Local calls and requests refused
+before sending are not counted. The global cap never substitutes a price from the models snapshot. These are budgets, not a
+guarantee of the provider's invoice.
+
+Token limits count the input the provider charged, once per protocol. Anthropic and Bedrock report input apart from cache reads
+and cache writes, so base input, cache reads and cache writes are all counted (writes count even when no reads were reported);
+protocols whose input already includes cached tokens (OpenAI, Gemini and the other chat protocols) are counted once. For example,
+100 base + 300 read + 100 written + 10 output is 510 tokens, and so is an inclusive report of 500 input + 10 output. The same
+charged input is used by the process-wide and per-provider limits, with receipts on or off (`NEXUS_RECEIPTS=0`), and it is the
+`input` figure in the usage summary and `cloudUsage`.
 
 Prompt caching is opt-in: with `NEXUS_PROMPT_CACHE=1`, the built-in Anthropic provider (the only one that declares `promptCache: "anthropic"`) sends `cache_control` breakpoints on the system prompt and the pinned ledger. It has not been verified against the live API and Anthropic ignores a prefix below its minimum cacheable length, so a short prompt shows no cache hits. Other protocols cache automatically on the provider side (OpenAI, Gemini) or need provider-specific markers not implemented here (Bedrock `cachePoint`). The usage summary reports `cached N of M input tokens (P%)` whenever a provider reported cache counts.
 
