@@ -133,6 +133,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.
 
+**[IN_PROGRESS - codex] [owner: codex] DR23 D39** from `da4ac8588`. Scope `cli/scripts/run_tests_driver.mjs`, `scripts/flake_report.mjs`, `cli/test/flake_report.test.ts` and `docs/v1.4.2/PLAN.md`. Attribute failures at each worker before the human-readable summaries interleave. Keep the legacy parser for archived logs.
+
 ## Coordination and review
 
 1. Fetch `origin/release/v1.4.2` before each slice and record the exact base SHA. Verify the PR targets `release/v1.4.2` and that CI tested its current merge candidate. At the baseline above, [AGENTS.md](../../AGENTS.md#release-branches-from-v130) still names v1.4.1. Reconcile that repository-wide guidance before implementation. Earlier release scope and publication authority remain unchanged.
