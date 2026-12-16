@@ -94,7 +94,9 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
-**[IN_PROGRESS - codex] [owner: codex] DR13 D20** Follow DR11 at `e8af9799f`. Scope `cli/src/file_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Limit the working frontier and retained copies to 8 MiB before allocation. Fall back to an exact replacement and verify operation and session output.
+**[DONE - codex] [owner: codex] DR13 D20** Follow DR11 at `e8af9799f`. Scope `cli/src/file_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Limit the working frontier and retained copies to 8 MiB before allocation. Fall back to an exact replacement and verify operation and session output. Implementation cc4b022af.
+
+Test commit cf38963f8 detected the over-budget allocation. Diff and session tests passed 19/19 per Node 22.24.0 and 24.11.1 with the matching Rust worker. CLI build exit 0. Combined Rust tree bbcb686fd passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[IN_PROGRESS - codex] [owner: codex] DR11 D21** Follow DR09 and DR10 at `e21c2b984`. Scope `cli/src/file_diff.ts`, `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Validate UTF-8 and preserve byte identity through restart. Refuse unavailable baselines before reverting. Use existing binary ledger representation.
 
