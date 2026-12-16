@@ -311,6 +311,28 @@ mod tests {
             expected.sort();
             assert_eq!(actual, expected, "{query}");
         }
+        // Literal expectations independently distinguish lowercasing from
+        // full case folding and final sigma from the medial form.
+        std::fs::write(inside.join("more.rs"), "Straße\nΟΣΑ\nΤΕΛΟΣ\n").unwrap();
+        for (query, expected) in [
+            ("STRAẞE", vec!["Straße"]),
+            ("STRASSE", vec![]),
+            ("οσα", vec!["ΟΣΑ"]),
+            ("τελος", vec!["ΤΕΛΟΣ"]),
+            ("τελοσ", vec![]),
+        ] {
+            let result = execute_trigram_search(
+                TrigramSearchArgs {
+                    query: query.into(),
+                    path: Some("inside".into()),
+                    max_results: 50,
+                },
+                &root,
+            )
+            .unwrap();
+            let actual: Vec<_> = result.matches.iter().map(|m| m.line.as_str()).collect();
+            assert_eq!(actual, expected, "{query}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
