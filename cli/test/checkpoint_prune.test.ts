@@ -101,21 +101,35 @@ async function slashRig(fx: Fixture): Promise<{ run(args: string): Promise<Slash
   };
 }
 
+/** The parent's environment without any colour forcing, so a CI that exports FORCE_COLOR cannot change the child's output. */
+function childEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
+  delete env.FORCE_COLOR;
+  delete env.CLICOLOR_FORCE;
+  return env;
+}
+
+/** Remove CSI and OSC escape sequences so the helper reads the same text with or without colour. */
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "").replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
+}
+
 /** Drive the real interactive REPL one line at a time and return everything it printed. */
 async function replSession(fx: Fixture, lines: string[]): Promise<string> {
   const child = spawn(process.execPath, ["--import", "tsx", "src/index.ts", "repl", "--workspace", fx.workspace, "--endpoint", "http://127.0.0.1:9/v1", "--model", "m"], {
     cwd: cliRoot,
-    env: { ...process.env, HOME: fx.home, XDG_CONFIG_HOME: path.join(fx.home, ".config"), NODE_ENV: "test", NEXUS_GC: "" },
+    env: childEnv({ HOME: fx.home, XDG_CONFIG_HOME: path.join(fx.home, ".config"), NODE_ENV: "test", NEXUS_GC: "", NO_COLOR: "1" }),
     stdio: ["pipe", "pipe", "pipe"],
   });
   let out = "";
   child.stdout.on("data", (chunk) => { out += chunk; });
   child.stderr.on("data", (chunk) => { out += chunk; });
-  const prompts = () => out.split("❯ ").length - 1;
+  const plain = () => stripAnsi(out);
+  const prompts = () => plain().split("❯ ").length - 1;
   const waitForPrompts = async (n: number) => {
     const deadline = Date.now() + 60_000;
     while (prompts() < n) {
-      if (Date.now() > deadline) { child.kill("SIGKILL"); throw new Error(`REPL did not reach prompt ${n}:\n${out}`); }
+      if (Date.now() > deadline) { child.kill("SIGKILL"); throw new Error(`REPL did not reach prompt ${n}:\n${plain()}`); }
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   };
@@ -129,7 +143,7 @@ async function replSession(fx: Fixture, lines: string[]): Promise<string> {
   child.stdin.write("/exit\n");
   await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 15_000))]);
   if (child.exitCode === null) child.kill("SIGKILL");
-  return out;
+  return plain();
 }
 
 for (const git of [false, true]) {
