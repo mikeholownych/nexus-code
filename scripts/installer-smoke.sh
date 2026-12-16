@@ -141,6 +141,13 @@ assert.equal(record.archive, archive);
 assert.match(record.archiveSha256, /^[a-f0-9]{64}$/);
 assert.equal(record.archiveSha256, crypto.createHash("sha256").update(fs.readFileSync(archivePath)).digest("hex"));
 NODE
+# A subset of valid checksums must not authorize reuse of a managed install.
+manifest="$TMP/prefix/lib/nexus/$VERSION/MANIFEST.sha256"
+cp "$manifest" "$TMP/full-manifest"
+sed '1d' "$TMP/full-manifest" > "$manifest"
+run_installer
+cmp "$TMP/full-manifest" "$manifest" || { echo "incomplete manifest was reused" >&2; exit 1; }
+
 # A same-version install is reused only when its recorded package digest matches the downloaded archive.
 node - "$TMP/prefix/lib/nexus/$VERSION/.provenance.json" <<'NODE'
 const fs = require("node:fs");

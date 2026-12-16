@@ -553,7 +553,7 @@ else
 fi
 
 if [ "$BINARY_MODE" = "1" ]; then
-  note "build provenance attestation skipped in --binary mode; the SHA-256 checksum was verified."
+  note "build provenance attestation skipped in --binary mode."
 elif [ "$VERIFY_ATTESTATION" != "0" ] && [ -n "$TRUSTED_GH" ]; then
   if "$TRUSTED_GH" attestation verify "$LOCAL_ARCHIVE" -R "$REPO" >/dev/null 2>&1 && \
      "$TRUSTED_GH" attestation verify "$SHA_PATH" -R "$REPO" >/dev/null 2>&1; then
@@ -577,13 +577,51 @@ if [ -L "$LINK" ]; then
   case "$OLD" in "$PREFIX/lib/nexus/"*) ;; *) fail "$LINK points outside the Nexus installation; left it unchanged." ;; esac
 fi
 
+# A checksum tool checks listed rows only. Match the managed uninstaller's
+# complete file inventory before trusting either the candidate or a cached copy.
+check_inventory() {
+  node - "$1" "$2" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [root, mode] = process.argv.slice(2);
+const manifest = "MANIFEST.sha256";
+const provenance = ".provenance.json";
+const reject = () => process.exit(1);
+if (!fs.lstatSync(root).isDirectory()) reject();
+const files = new Set();
+function visit(dir) {
+  for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+    const name = path.join(dir, entry.name);
+    if (entry.isDirectory()) visit(name);
+    else if (entry.isFile()) files.add(name);
+    else reject(); // Release packages contain regular files and directories only.
+  }
+}
+visit("");
+if (!files.delete(manifest)) reject();
+if (mode === "reuse") {
+  if (!files.delete(provenance)) reject();
+} else if (fs.existsSync(path.join(root, provenance))) reject();
+const rows = fs.readFileSync(path.join(root, manifest), "utf8").split(/\r?\n/);
+for (const row of rows) {
+  if (!row) continue;
+  const match = row.match(/^[0-9a-f]{64} [ *](.+)$/i);
+  if (!match) reject();
+  const name = match[1].replace(/^\.\//, "");
+  // Exact membership rejects escapes, aliases, duplicate and reserved rows.
+  if (name.includes("\\") || !files.delete(name)) reject();
+}
+if (files.size) reject();
+NODE
+}
+
 NEEDS_EXTRACT=1
 if [ -d "$VERSION_DIR" ] && [ "$FORCE" != "1" ]; then
   if [ -x "$VERSION_DIR/bin/nexus" ] && \
      [ -x "$VERSION_DIR/lib/core/harness-core" ] && \
      [ -x "$VERSION_DIR/lib/core/nexus-tui" ] && \
      [ "$(cat "$VERSION_DIR/VERSION" 2>/dev/null || true)" = "$VERSION" ]; then
-    if [ -f "$VERSION_DIR/MANIFEST.sha256" ]; then
+    if check_inventory "$VERSION_DIR" reuse; then
       if [ "$SHA256_TOOL" = "sha256sum" ]; then
         if (cd "$VERSION_DIR" && sha256sum --check --status MANIFEST.sha256 2>/dev/null); then
           NEEDS_EXTRACT=0
@@ -615,12 +653,11 @@ if [ "$NEEDS_EXTRACT" = "1" ]; then
   tar -xzf "$LOCAL_ARCHIVE" -C "$TMP/unpack" || fail "archive extraction failed."
   PACKAGE="$TMP/unpack/nexus"
   [ -x "$PACKAGE/bin/nexus" ] && [ -x "$PACKAGE/lib/core/harness-core" ] && [ -x "$PACKAGE/lib/core/nexus-tui" ] && [ "$(cat "$PACKAGE/VERSION" 2>/dev/null || true)" = "$VERSION" ] || fail "release archive is incomplete or has a mismatched version."
-  if [ -f "$PACKAGE/MANIFEST.sha256" ]; then
-    if [ "$SHA256_TOOL" = "sha256sum" ]; then
-      (cd "$PACKAGE" && sha256sum --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
-    else
-      (cd "$PACKAGE" && shasum -a 256 --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
-    fi
+  check_inventory "$PACKAGE" candidate || fail "release archive is missing a complete, valid manifest."
+  if [ "$SHA256_TOOL" = "sha256sum" ]; then
+    (cd "$PACKAGE" && sha256sum --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
+  else
+    (cd "$PACKAGE" && shasum -a 256 --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
   fi
   PACKAGE_VERSION_OUTPUT=$("$PACKAGE/bin/nexus" --version 2>&1) || fail "release binary failed its pre-install self-test."
   PACKAGE_VERSION_REPORTED=$(printf '%s\n' "$PACKAGE_VERSION_OUTPUT" | sed -n '1s/[[:space:]].*$//p')
