@@ -1026,6 +1026,7 @@ program
   .option("--json", "Output results as machine-readable JSON")
   .action(async (options: any) => {
     const { runRetentionGc, acknowledgeDailyGc, parseRetentionLimit } = await import("./core/retention.js");
+    const { echoInput } = await import("./core/echo_input.js");
     // Validate before anything is planned or changed, in real and dry-run mode alike.
     let maxAgeDays: number | undefined;
     let maxSizeMb: number | undefined;
@@ -1035,7 +1036,9 @@ program
         const parsed = parseRetentionLimit(String(raw), unit);
         if (unit === "days") maxAgeDays = parsed; else maxSizeMb = parsed;
       } catch (error) {
-        console.error(`error: option '${flag}' argument '${String(raw)}' is invalid. ${error instanceof Error ? error.message : String(error)}`);
+        const message = `option '${flag}' argument ${echoInput(raw)} is invalid. ${error instanceof Error ? error.message : String(error)}`;
+        if (options.json) console.log(JSON.stringify({ error: message }));
+        else console.error(`error: ${message}`);
         process.exitCode = 1;
         return;
       }

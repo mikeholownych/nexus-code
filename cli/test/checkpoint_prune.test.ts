@@ -192,14 +192,44 @@ for (const git of [false, true]) {
       } finally { rig.shutdown(); }
     });
 
-    test("/checkpoint prune (REPL) rejects bad counts and surplus arguments and deletes nothing", { timeout: 180_000 }, async () => {
+    test("/checkpoint prune (REPL) rejects bad counts and surplus arguments, echoes each rejection, and deletes nothing", { timeout: 180_000 }, async () => {
       const fx = fixture(git);
       const before = state(fx);
       const bad = ["oops", "1.5", "-1", "2 3", "9007199254740993"];
       const out = await replSession(fx, bad.map((arg) => `/checkpoint prune ${arg}`));
       assert.deepEqual(state(fx), before, `the REPL deleted checkpoints for a bad count:\n${out}`);
-      assert.equal((out.match(/invalid|usage: \/checkpoint prune/gi) ?? []).length >= bad.length, true, `every bad count is reported:\n${out}`);
+      for (const arg of bad) {
+        const expected = arg.includes(" ")
+          ? `Invalid arguments: expected at most one keep count, got ${arg.split(" ").length}: ${JSON.stringify(arg)}`
+          : `Invalid keep count ${JSON.stringify(arg)}`;
+        assert.equal(out.split(expected).length - 1, 1, `exactly one rejection line for ${JSON.stringify(arg)} (${expected}):\n${out}`);
+      }
+      assert.equal((out.match(/Invalid (keep count|arguments)/g) ?? []).length, bad.length, `one rejection line per bad input:\n${out}`);
       assert.doesNotMatch(out, /Pruned \d+ old checkpoints/, out);
+    });
+
+    test("rejection messages quote the input, strip control characters and truncate a huge argument", async () => {
+      const fx = fixture(git);
+      const before = state(fx);
+      const rig = await slashRig(fx);
+      try {
+        for (const hostile of ["\u001b[31mred\u009b2J\u001b]0;title\u0007", "A".repeat(10 * 1024), `${"B".repeat(100)} 2`]) {
+          const reply = await rig.run(hostile);
+          assert.equal(reply.success, false);
+          assert.doesNotMatch(reply.output, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/, "no control character is echoed");
+          assert.ok(reply.output.length < 400, `message must not echo a huge argument in full (${reply.output.length} chars)`);
+          if (hostile.length > 64) assert.match(reply.output, /…/);
+          assert.deepEqual(state(fx), before);
+        }
+      } finally { rig.shutdown(); }
+      for (const hostile of ["\u001b[2J", "C".repeat(10 * 1024)]) {
+        assert.throws(() => fx.manager.pruneCheckpoints(hostile as unknown as number), (error: Error) => {
+          assert.doesNotMatch(error.message, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+          assert.ok(error.message.length < 400);
+          return error instanceof RangeError && error.message.startsWith("Invalid keep count ");
+        });
+      }
+      assert.deepEqual(state(fx), before);
     });
 
     test("/checkpoint prune (REPL) keeps the default with no count and the newest two with 2", { timeout: 180_000 }, async () => {

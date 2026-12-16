@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { echoInput } from "./core/echo_input.js";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFileSync } from "node:child_process";
@@ -108,11 +109,11 @@ export function isValidPruneKeep(value: unknown): value is number {
  */
 export function parsePruneKeepArgs(args: readonly string[]): PruneKeepArgs {
   const usage = "Usage: /checkpoint prune [keep-count]";
-  if (args.length > 1) return { ok: false, error: `Invalid arguments: expected at most one keep count, got ${args.length}. ${usage}` };
+  if (args.length > 1) return { ok: false, error: `Invalid arguments: expected at most one keep count, got ${args.length}: ${echoInput(args.join(" "))}. ${usage}` };
   if (args.length === 0) return { ok: true, keep: undefined };
   const keep = /^\d+$/.test(args[0]) ? Number(args[0]) : NaN;
   if (!isValidPruneKeep(keep)) {
-    return { ok: false, error: `Invalid keep count '${args[0]}': expected a whole number from 0 to ${Number.MAX_SAFE_INTEGER}. ${usage}` };
+    return { ok: false, error: `Invalid keep count ${echoInput(args[0])}: expected a whole number from 0 to ${Number.MAX_SAFE_INTEGER}. ${usage}` };
   }
   return { ok: true, keep };
 }
@@ -1202,7 +1203,7 @@ export class CheckpointManager {
 
   public pruneCheckpoints(keepCount: number = DEFAULT_CHECKPOINT_KEEP): { prunedCount: number; message: string } {
     if (!isValidPruneKeep(keepCount)) {
-      throw new RangeError(`Invalid keep count ${String(keepCount)}: expected a whole number from 0 to ${Number.MAX_SAFE_INTEGER}.`);
+      throw new RangeError(`Invalid keep count ${echoInput(keepCount)}: expected a whole number from 0 to ${Number.MAX_SAFE_INTEGER}.`);
     }
     const checkpoints = this.listCheckpoints();
     if (checkpoints.length <= keepCount) {
