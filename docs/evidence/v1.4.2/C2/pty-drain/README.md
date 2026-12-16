@@ -149,3 +149,28 @@ also passed the failure/retry and reuse sequence in each transport, two
 late refusals, two launches after ordinary cancellation, and eight
 disconnect cases. Formatting, workspace test compilation, strict Clippy
 and binary build exited 0. Full automated execution remains pending.
+
+## Pipe drain and shutdown handoff
+
+At af7a46f61 disconnecting 180 ms after a Python leader exited, while its
+descendant held the pipe, left the descendant holding a file lock. The same
+probe waited for natural cleanup. Disconnect after the RPC response did
+release the lock (1/2, exit 1).
+
+At d43db2a994043703ce498a7055bb8075298015a3 both disconnect points passed
+for exits 0 and 23 (4/4, exit 0). The completed commands returned their
+original statuses in 552 and 551 ms. A late cancel during drain was refused.
+Shutdown during drain used the existing two-second cancellation grace.
+The child lock was released in all four cases. See the regression in
+core/tests/pty_deadline.rs:402. All four ID checks, both concurrent anonymous
+shutdown scenarios, both retry/reuse sequences, two late-launch refusals,
+two launches after ordinary cancellation and eight escalation checks passed.
+Formatting, workspace test compilation, strict Clippy and binary build
+exited 0.
+
+As in core/src/bin/nexus_tui/sidecar.rs:165–180, the Unix runner observes
+exit with waitid and WNOWAIT (core/src/runner.rs:1159). Terminal shutdown
+can still signal the group during drain. The ordinary reap and transfer
+to the lingering set share the shutdown registry lock (runner.rs:402).
+When a signal owner already exists, the reap waits outside that lock.
+Already lingering groups retain the existing numeric identity limitation.
