@@ -2950,7 +2950,10 @@ impl LiveState {
                 || (typed.starts_with('/') && typed.contains(char::is_whitespace))
         });
         let invocation = if name_is_typed {
-            slash::parse(&expanded)
+            // Quit has no arguments. Never silently discard a buffered objective.
+            slash::parse(&expanded).filter(|command| {
+                !matches!(command, Invocation::Quit) || self.composer.before_first_paste().is_none()
+            })
         } else {
             None
         };
@@ -4762,6 +4765,22 @@ mod tests {
         assert!(
             matches!(state.on_key(key(KeyCode::Enter)), Some(Action::Send(Command::Slash { command, args, .. })) if command == "commit" && args == "title\nbody")
         );
+    }
+
+    #[test]
+    fn a_buffered_single_line_after_quit_is_prompt_data() {
+        for prefix in ["/exit ", "/q ", "/quit "] {
+            let mut state = ready();
+            type_text(&mut state, prefix);
+            let body = "x".repeat(4096);
+            state.on_paste(&body);
+            assert!(state.composer.before_first_paste().is_some());
+            assert!(matches!(
+                state.on_key(key(KeyCode::Enter)),
+                Some(Action::Send(Command::PromptSubmit { text, .. }))
+                    if text == format!("{prefix}{body}")
+            ));
+        }
     }
 
     #[test]

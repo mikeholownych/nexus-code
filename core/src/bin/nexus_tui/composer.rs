@@ -195,10 +195,12 @@ impl Composer {
 
     /// Prefer the object immediately before the cursor.
     pub fn paste_at_cursor(&self) -> Option<&Paste> {
-        self.cursor
-            .checked_sub(OBJECT.len())
-            .and_then(|at| self.paste_at(at))
-            .or_else(|| self.paste_at(self.cursor))
+        // An adjacent grapheme may include both a paste and a combining mark.
+        // Only tracked offsets denote objects, even next to literal U+FFFC.
+        let start = self.previous_boundary().unwrap_or(self.cursor);
+        let end = self.next_boundary().unwrap_or(self.cursor);
+        let index = self.pastes.partition_point(|p| p.offset < start);
+        self.pastes.get(index).filter(|p| p.offset < end)
     }
 
     pub fn expand_paste_at_cursor(&mut self) -> bool {
@@ -457,6 +459,7 @@ impl Composer {
     /// An edit can join the text on either side into one grapheme. Keep the caret
     /// after that grapheme so Backspace and Left operate on the full cluster.
     fn place_after_edit(&mut self, at: usize) {
+        debug_assert!(self.text.is_char_boundary(at));
         let mut cursor = GraphemeCursor::new(at, self.text.len(), true);
         self.cursor = if cursor.is_boundary(&self.text, 0).expect("complete draft") {
             at
@@ -652,6 +655,17 @@ mod tests {
         c.delete();
         assert!(c.pastes().is_empty());
         assert_eq!(c.take(), "\u{fffc}\u{f0002}\nfirst");
+    }
+
+    #[test]
+    fn paste_actions_preserve_an_attached_combining_mark() {
+        let mut c = Composer::from("\u{301}b");
+        c.line_start();
+        c.paste("x\ny");
+        assert_eq!(c.paste_at_cursor().unwrap().content, "x\ny");
+        assert!(c.expand_paste_at_cursor());
+        assert_eq!(c.text(), "x\ny\u{301}b");
+        assert_eq!(c.cursor(), "x\ny\u{301}".len());
     }
 
     #[test]
