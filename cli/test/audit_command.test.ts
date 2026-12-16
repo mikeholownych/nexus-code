@@ -309,3 +309,29 @@ test("`--json` prints one document of the published schema for every outcome, wi
   assert.match(unknownText.stderr, /^error: no task or session has the id no-such-task/);
   assert.deepEqual(fs.readdirSync(path.join(subject.root, "out")).sort(), ["json", "taken"], "no failed export left a bundle or a partial one");
 });
+
+test("DR241 CLI reports published output and uncertain durability in text and JSON", async () => {
+  const subject = savedSubject();
+  const hook = path.join(subject.root, "parent-sync.cjs");
+  fs.writeFileSync(hook, `
+    const fs = require("node:fs");
+    const sync = fs.fsyncSync;
+    fs.fsyncSync = fd => {
+      if (fs.existsSync(process.env.PUBLISHED_MANIFEST)) throw Object.assign(new Error("sync failed"), { code: "EIO" });
+      sync(fd);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  for (const json of [false, true]) {
+    const out = subject.out(json ? "published-json" : "published-text");
+    const run = await runAudit(["export", subject.id, "--out", out, ...(json ? ["--json"] : [])], {
+      ...stateEnv(subject), NODE_OPTIONS: "--require=" + JSON.stringify(hook), PUBLISHED_MANIFEST: path.join(out, "manifest.json"),
+    });
+    assert.equal(run.code, 1, run.stderr);
+    const message = json ? consume(run).error : run.stderr;
+    assert.match(message, /published.*durability.*EIO/);
+    assert.ok(message.includes(out), message);
+    assert.doesNotMatch(message, /not written/);
+    assertManifestValid(readManifest(out));
+  }
+});
