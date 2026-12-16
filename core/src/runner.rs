@@ -466,6 +466,29 @@ mod registry {
         pgids.len()
     }
 
+    // Concurrent launches can share admission. Terminal shutdown waits for
+    // each admitted spawn to register its group before taking the snapshot.
+    // Never hold admission during the command lifetime or grace period.
+    static CLOSED: std::sync::RwLock<bool> = std::sync::RwLock::new(false);
+
+    pub(super) fn admit_launch() -> Result<std::sync::RwLockReadGuard<'static, bool>, String> {
+        let admission = CLOSED.read().unwrap();
+        if *admission {
+            return Err("Cannot launch command: worker is shutting down".to_owned());
+        }
+        Ok(admission)
+    }
+
+    pub fn shutdown(grace: Duration) -> usize {
+        // EOF and multiple termination signals can race. Only the first
+        // caller sweeps, and the others must wait before process::exit.
+        static DRAINED: OnceLock<usize> = OnceLock::new();
+        *DRAINED.get_or_init(|| {
+            *CLOSED.write().unwrap() = true;
+            end_all(grace)
+        })
+    }
+
     /// Ends every running command, lingering background group, and registered service (engine shutdown).
     pub fn end_all(grace: Duration) -> usize {
         let mut settling = Vec::new();
@@ -510,9 +533,8 @@ mod registry {
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use registry::{
-    ServiceInfo, cancel as cancel_command, end_all as end_all_commands,
-    end_lingering as end_background_commands, list_services, pgid_alive, register_service,
-    unregister_service,
+    ServiceInfo, cancel as cancel_command, end_lingering as end_background_commands, list_services,
+    pgid_alive, register_service, shutdown as end_all_commands, unregister_service,
 };
 
 #[cfg(not(unix))]
@@ -870,6 +892,8 @@ pub fn run_command_tracked(
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
+    #[cfg(unix)]
+    let admission = registry::admit_launch()?;
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to execute '{}' via {shell_name}: {e}", args.command))?;
@@ -912,6 +936,9 @@ pub fn run_command_tracked(
     #[cfg(unix)]
     let cancelled =
         key.map(|k| registry::start(k, pgid, (!args.background).then(|| foreground.clone())));
+
+    #[cfg(unix)]
+    drop(admission);
 
     if args.background {
         let early_exit = wait_for_background_exit(&mut child, Duration::from_millis(150))
@@ -1168,6 +1195,8 @@ pub fn run_command_pty(
         .try_clone_reader()
         .map_err(|e| format!("Failed to clone PTY master reader: {e}"))?;
 
+    #[cfg(unix)]
+    let admission = registry::admit_launch()?;
     let mut child = pair
         .slave
         .spawn_command(cmd)
@@ -1210,6 +1239,8 @@ pub fn run_command_pty(
         (Some(k), Some(pgid)) => Some(registry::start(k, pgid, Some(foreground.clone()))),
         _ => None,
     };
+    #[cfg(unix)]
+    drop(admission);
 
     let max_timeout = max_tool_timeout_secs();
     let (effective_timeout, clamped) = if timeout_secs > max_timeout {
@@ -1920,8 +1951,8 @@ mod tests {
             "registered service survived turn cancel"
         );
 
-        // Shutdown sweep (end_all_commands) DOES kill registered services
-        assert!(end_all_commands(Duration::from_millis(500)) >= 1);
+        // Exercise the group sweep without permanently closing the shared test process.
+        assert!(registry::end_all(Duration::from_millis(500)) >= 1);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
             count_exact(marker),
@@ -1980,7 +2011,7 @@ mod tests {
             "dead service must not remain registered"
         );
         assert_eq!(
-            end_all_commands(Duration::from_millis(500)),
+            registry::end_all(Duration::from_millis(500)),
             0,
             "no stale service group remains"
         );
@@ -2014,7 +2045,7 @@ mod tests {
         );
         assert!(list_services().iter().any(|s| s.name == "desc_service"));
         assert_eq!(count_exact(marker), 1, "descendant is running");
-        assert!(end_all_commands(Duration::from_millis(500)) >= 1);
+        assert!(registry::end_all(Duration::from_millis(500)) >= 1);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
             count_exact(marker),
