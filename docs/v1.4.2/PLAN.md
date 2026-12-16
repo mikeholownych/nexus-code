@@ -116,13 +116,13 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 ### DX
 
-**[IN_PROGRESS - codex] [owner: codex] DR82 D161–163** from `da4ac8588`. Scope `cli/src/tui.ts`, `cli/test/app.test.ts` and `docs/v1.4.2/PLAN.md`. Share visible prose and tool outcomes across dashboard snapshots and preserve grapheme boundaries.
-
 - **DX1 · P1 · M1–3 and RULES4, stages 3–4.** Extend `knowledge_command.ts`, `slash/catalog.ts`, `protocol.ts`, `sidecar.ts` and `TUI/protocol.rs`, `TUI/live_state.rs`, `TUI/live_view.rs`, `TUI/inspector.rs`. Verify `/memory` inclusion reasons and costs, persistent fact pins, dry-run pruning, confirmed pinned deletion, archive purge and legacy suppression across restart, confirmed promotion, concurrent target edits and cancellation. Test old peers and compact PTYs with goal, rule, receipt and waiver states visible or accessible.
 - **DX2 · P1 · fold into RULES4 and GOAL4, stages 3–4.** Extend the existing initializer in `slash/session_commands.ts`, `repl.ts` and `git.ts`. Use `slash/catalog.ts`, `goal_command.ts`, `sidecar.ts` and the DX1 Rust surfaces. Preview `/init` against Cargo, package and CI fixtures. Show proposed goal checks and their sources via `/rules`. Require no manifest execution, no automatic goal start, no overwrite, no changes on a second run and identical rule counts in CLI and inspector.
 
 - **DX3 · P2 · stages 3–4, after DX1 and Q1.** Extend `protocol.ts`, `sidecar.ts`, `TUI/protocol.rs`, `TUI/live_state.rs`, `TUI/cards.rs`, `TUI/live_view.rs` and `TUI/live.rs`. Open a selected delegate's bounded live stream, inherited rules, authorized inputs, gate and waiver details. Verify concurrent children stay distinct under replay, disconnect, event bursts and compact layouts.
 - **DX4 · P2 · stages 2–4, after operator configuration and GOAL1.** Resolve roles in `config.ts`, `types.ts`, `provider_file.ts`, `provider_safety.ts`, `agent.ts` and `client.ts`. Surface the effective route via `sidecar.ts` and `TUI/inspector.rs`. Prove endpoint selection, credential isolation, route-specific admission and explicit fallback behavior for each role.
+
+**[IN_PROGRESS - codex] [owner: codex] DR82 D161–163** from `da4ac8588`. Scope `cli/src/tui.ts`, `cli/test/app.test.ts` and `docs/v1.4.2/PLAN.md`. Share visible prose and tool outcomes across dashboard snapshots and preserve grapheme boundaries.
 
 ### Output Quality
 
