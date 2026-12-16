@@ -201,6 +201,82 @@ impl BoundedCapture {
     }
 }
 
+#[derive(Default)]
+struct Foreground {
+    #[cfg(unix)]
+    phase: std::sync::Mutex<registry::ForegroundState>,
+    #[cfg(unix)]
+    settled: std::sync::Condvar,
+}
+
+enum CommandPoll<T> {
+    Running,
+    Exited(T),
+    Expired,
+    #[cfg(unix)]
+    Cancelled,
+}
+
+impl Foreground {
+    #[cfg(unix)]
+    fn complete(&self, state: registry::ForegroundState) {
+        *self.phase.lock().unwrap() = state;
+        self.settled.notify_all();
+    }
+
+    #[cfg(unix)]
+    fn wait_for_cleanup(&self) {
+        use registry::ForegroundState::{Cancelling, Expiring};
+        let _phase = self
+            .settled
+            .wait_while(self.phase.lock().unwrap(), |state| {
+                matches!(*state, Cancelling | Expiring)
+            })
+            .unwrap();
+    }
+
+    // try_wait can release the group ID. Serialize it with cancellation,
+    // leaving readers active until the last signal has been sent.
+    fn poll<T, E>(
+        &self,
+        start: Instant,
+        timeout: Duration,
+        _drain_after_exit: bool,
+        try_wait: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<CommandPoll<T>, E> {
+        #[cfg(unix)]
+        let mut phase = self.phase.lock().unwrap();
+        #[cfg(unix)]
+        match *phase {
+            registry::ForegroundState::Cancelling => return Ok(CommandPoll::Running),
+            registry::ForegroundState::Cancelled => return Ok(CommandPoll::Cancelled),
+            registry::ForegroundState::Active => {}
+            registry::ForegroundState::Draining
+            | registry::ForegroundState::Expiring
+            | registry::ForegroundState::Finished => {
+                unreachable!()
+            }
+        }
+        let result = match try_wait() {
+            Ok(Some(status)) => Ok(CommandPoll::Exited(status)),
+            Ok(None) if start.elapsed() > timeout => Ok(CommandPoll::Expired),
+            Ok(None) => return Ok(CommandPoll::Running),
+            Err(error) => Err(error),
+        };
+        #[cfg(unix)]
+        {
+            *phase = if matches!(result, Ok(CommandPoll::Expired)) {
+                registry::ForegroundState::Expiring
+            } else if _drain_after_exit && matches!(result, Ok(CommandPoll::Exited(_))) {
+                registry::ForegroundState::Draining
+            } else {
+                registry::ForegroundState::Finished
+            };
+        }
+        result
+    }
+}
+
 /// Process groups of commands started over RPC, so a cancel request or the engine's shutdown can end them (and
 /// everything they started) instead of leaving them running: REQ-AGT-109 / REQ-SEC-106.
 #[cfg(unix)]
@@ -217,13 +293,52 @@ mod registry {
         pub command: String,
     }
 
+    // Only hold this lock during nonblocking polls and state transitions.
+    // The thread signalling the group never sleeps under either lock.
+    #[derive(Default)]
+    pub(super) enum ForegroundState {
+        #[default]
+        Active,
+        Cancelling,
+        Expiring,
+        Draining,
+        Cancelled,
+        Finished,
+    }
+
     struct Running {
+        foreground: Option<Arc<super::Foreground>>,
         pgid: libc::pid_t,
         cancelled: Arc<AtomicBool>,
     }
 
+    impl Running {
+        fn begin_cancel(&self, shutdown: bool, pending: &mut Vec<Arc<super::Foreground>>) -> bool {
+            if let Some(foreground) = &self.foreground {
+                let mut phase = foreground.phase.lock().unwrap();
+                if !(matches!(*phase, ForegroundState::Active)
+                    || shutdown && matches!(*phase, ForegroundState::Draining))
+                {
+                    return false;
+                }
+                *phase = ForegroundState::Cancelling;
+                pending.push(Arc::clone(foreground));
+            }
+            self.cancelled.store(true, Ordering::SeqCst);
+            true
+        }
+    }
+
+    fn cancel_groups(pgids: &[libc::pid_t], grace: Duration, pending: Vec<Arc<super::Foreground>>) {
+        end_groups(pgids, grace);
+        for foreground in pending {
+            foreground.complete(ForegroundState::Cancelled);
+        }
+    }
+
     #[derive(Default)]
     struct State {
+        launching: HashSet<String>,
         running: HashMap<String, Running>,
         /// Groups still alive after their command returned (a `server &` the command started).
         lingering: HashSet<libc::pid_t>,
@@ -262,13 +377,18 @@ mod registry {
         }
     }
 
-    pub fn start(key: &str, pgid: libc::pid_t) -> Arc<AtomicBool> {
+    pub(super) fn start(
+        key: &str,
+        pgid: libc::pid_t,
+        foreground: Option<Arc<super::Foreground>>,
+    ) -> Arc<AtomicBool> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut st = state().lock().unwrap();
         st.lingering.retain(|&p| alive(p));
         st.running.insert(
             key.to_string(),
             Running {
+                foreground,
                 pgid,
                 cancelled: Arc::clone(&cancelled),
             },
@@ -276,8 +396,36 @@ mod registry {
         cancelled
     }
 
-    pub fn finish(key: &str) {
+    // waitid observed an exited leader. Serialize its nonblocking reap and
+    // transfer to lingering ownership with the shutdown snapshot. If shutdown
+    // already owns the group, leave the leader waitable until its last signal.
+    pub(super) fn reap_drained(
+        key: &str,
+        child: &mut std::process::Child,
+        foreground: &super::Foreground,
+    ) -> std::io::Result<std::process::ExitStatus> {
         let mut st = state().lock().unwrap();
+        if st
+            .running
+            .get(key)
+            .is_some_and(|run| run.cancelled.load(Ordering::SeqCst))
+        {
+            drop(st);
+            foreground.wait_for_cleanup();
+            let result = child.wait();
+            finish(key);
+            return result;
+        }
+        let result = child.wait();
+        finish_locked(&mut st, key);
+        result
+    }
+
+    pub fn finish(key: &str) {
+        finish_locked(&mut state().lock().unwrap(), key);
+    }
+
+    fn finish_locked(st: &mut State, key: &str) {
         if let Some(run) = st.running.remove(key) {
             if alive(run.pgid) && !st.services.values().any(|s| s.pgid == run.pgid) {
                 st.lingering.insert(run.pgid);
@@ -331,17 +479,16 @@ mod registry {
 
     /// Ends the command started by request `key`. Returns whether such a command was running.
     pub fn cancel(key: &str, grace: Duration) -> bool {
+        let mut pending = Vec::new();
         let pgid = {
             let st = state().lock().unwrap();
             match st.running.get(key) {
-                Some(run) => {
-                    run.cancelled.store(true, Ordering::SeqCst);
-                    run.pgid
-                }
+                Some(run) if run.begin_cancel(false, &mut pending) => run.pgid,
+                Some(run) => return run.cancelled.load(Ordering::SeqCst),
                 None => return false,
             }
         };
-        end_groups(&[pgid], grace);
+        cancel_groups(&[pgid], grace, pending);
         true
     }
 
@@ -356,14 +503,68 @@ mod registry {
         pgids.len()
     }
 
+    // Concurrent launches can share admission. Terminal shutdown waits for
+    // each admitted spawn to register its group before taking the snapshot.
+    // Never hold admission during the command lifetime or grace period.
+    static CLOSED: std::sync::RwLock<bool> = std::sync::RwLock::new(false);
+
+    pub(super) struct Admission<'a> {
+        _guard: std::sync::RwLockReadGuard<'static, bool>,
+        key: Option<&'a str>,
+    }
+
+    impl Drop for Admission<'_> {
+        fn drop(&mut self) {
+            if let Some(key) = self.key {
+                state().lock().unwrap().launching.remove(key);
+            }
+        }
+    }
+
+    pub(super) fn admit_launch(key: Option<&str>) -> Result<Admission<'_>, String> {
+        let guard = CLOSED.read().unwrap();
+        if *guard {
+            return Err("Cannot launch command: worker is shutting down".to_owned());
+        }
+        // Reserve before spawning. Registration takes over exclusion on
+        // success, and dropping the guard releases failed launches too.
+        if let Some(key) = key {
+            let mut st = state().lock().unwrap();
+            if st.running.contains_key(key) || !st.launching.insert(key.to_owned()) {
+                return Err("Command request ID already active".to_owned());
+            }
+        }
+        Ok(Admission { _guard: guard, key })
+    }
+
+    pub fn shutdown(grace: Duration) -> usize {
+        // EOF and multiple termination signals can race. Only the first
+        // caller sweeps, and the others must wait before process::exit.
+        static DRAINED: OnceLock<usize> = OnceLock::new();
+        *DRAINED.get_or_init(|| {
+            *CLOSED.write().unwrap() = true;
+            end_all(grace)
+        })
+    }
+
     /// Ends every running command, lingering background group, and registered service (engine shutdown).
     pub fn end_all(grace: Duration) -> usize {
+        let mut settling = Vec::new();
+        let mut pending = Vec::new();
         let pgids: Vec<libc::pid_t> = {
             let mut st = state().lock().unwrap();
-            for run in st.running.values() {
-                run.cancelled.store(true, Ordering::SeqCst);
-            }
-            let mut all: Vec<libc::pid_t> = st.running.values().map(|r| r.pgid).collect();
+            let mut all: Vec<libc::pid_t> = st
+                .running
+                .values()
+                .filter(|run| {
+                    if run.begin_cancel(true, &mut pending) {
+                        return true;
+                    }
+                    settling.extend(run.foreground.iter().cloned());
+                    false
+                })
+                .map(|run| run.pgid)
+                .collect();
             all.extend(st.lingering.drain());
             for svc in st.services.drain().map(|(_, s)| s.pgid) {
                 if !all.contains(&svc) {
@@ -376,7 +577,13 @@ mod registry {
             all.retain(|&p| alive(p));
             all
         };
-        end_groups(&pgids, grace);
+        cancel_groups(&pgids, grace, pending);
+        // RPC shutdown exits the whole process immediately on return. Let an
+        // existing timeout or cancel finish escalation without a second TERM.
+        // Never wait under the registry lock or delay signalling other groups.
+        for foreground in settling {
+            foreground.wait_for_cleanup();
+        }
         pgids.len()
     }
 }
@@ -384,9 +591,8 @@ mod registry {
 #[cfg(unix)]
 #[allow(unused_imports)]
 pub use registry::{
-    ServiceInfo, cancel as cancel_command, end_all as end_all_commands,
-    end_lingering as end_background_commands, list_services, pgid_alive, register_service,
-    unregister_service,
+    ServiceInfo, cancel as cancel_command, end_lingering as end_background_commands, list_services,
+    pgid_alive, register_service, shutdown as end_all_commands, unregister_service,
 };
 
 #[cfg(not(unix))]
@@ -616,14 +822,32 @@ pub fn is_dangerous_command(cmd: &str) -> Option<&'static str> {
     None
 }
 
-#[allow(dead_code)]
-pub fn run_command(args: RunCommandArgs, base_dir: &Path) -> Result<RunCommandResult, String> {
-    run_command_tracked(args, base_dir, None)
+/// Track every RPC command for shutdown, including requests without a
+/// cancellable client ID. The one-shot CLI also calls this entry point but
+/// does not perform an RPC shutdown sweep.
+pub fn run_command_tracked(
+    args: RunCommandArgs,
+    base_dir: &Path,
+    key: Option<&str>,
+) -> Result<RunCommandResult, String> {
+    #[cfg(unix)]
+    if key.is_none() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // main serializes client IDs (including cancellation targets) as
+        // JSON. No serialized value starts with @, even a string ID.
+        let private = format!("@anonymous:{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        return run_command_inner(args, base_dir, Some(&private));
+    }
+    run_command_inner(args, base_dir, key)
 }
 
-/// Runs a command; with `key` (the RPC request id) its process group is registered so `cancel_command(key)` and the
-/// engine's shutdown can end it.
-pub fn run_command_tracked(
+#[allow(dead_code)]
+pub fn run_command(args: RunCommandArgs, base_dir: &Path) -> Result<RunCommandResult, String> {
+    run_command_inner(args, base_dir, None)
+}
+
+fn run_command_inner(
     args: RunCommandArgs,
     base_dir: &Path,
     key: Option<&str>,
@@ -744,6 +968,8 @@ pub fn run_command_tracked(
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
+    #[cfg(unix)]
+    let admission = registry::admit_launch(key)?;
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to execute '{}' via {shell_name}: {e}", args.command))?;
@@ -782,8 +1008,13 @@ pub fn run_command_tracked(
         }
     }
 
+    let foreground = std::sync::Arc::new(Foreground::default());
     #[cfg(unix)]
-    let cancelled = key.map(|k| registry::start(k, pgid));
+    let cancelled =
+        key.map(|k| registry::start(k, pgid, (!args.background).then(|| foreground.clone())));
+
+    #[cfg(unix)]
+    drop(admission);
 
     if args.background {
         let early_exit = wait_for_background_exit(&mut child, Duration::from_millis(150))
@@ -850,20 +1081,23 @@ pub fn run_command_tracked(
 
     let timeout = Duration::from_secs(effective_timeout);
     let poll_interval = Duration::from_millis(50);
-    let mut timed_out = false;
-
-    let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    terminate_process_tree(&mut child);
-                    timed_out = true;
-                    break None;
-                }
-                std::thread::sleep(poll_interval);
+    let timed_out = loop {
+        match foreground.poll(start, timeout, true, || pipe_exit(&mut child)) {
+            Ok(CommandPoll::Exited(())) => break false,
+            Ok(CommandPoll::Running) => std::thread::sleep(poll_interval),
+            Ok(CommandPoll::Expired) => {
+                terminate_process_tree(&mut child);
+                #[cfg(unix)]
+                foreground.complete(registry::ForegroundState::Finished);
+                break true;
             }
+            #[cfg(unix)]
+            Ok(CommandPoll::Cancelled) => break false,
             Err(e) => {
+                #[cfg(unix)]
+                if let Some(k) = key {
+                    registry::finish(k);
+                }
                 return Err(format!("Error waiting for process: {e}"));
             }
         }
@@ -886,14 +1120,25 @@ pub fn run_command_tracked(
     let stderr_text = stderr_buf.lock().unwrap().render();
     let duration_ms = start.elapsed().as_millis();
 
-    #[cfg(unix)]
-    let was_cancelled = match (key, cancelled) {
-        (Some(k), Some(flag)) => {
+    let exit_status = if timed_out {
+        #[cfg(unix)]
+        if let Some(k) = key {
             registry::finish(k);
-            flag.load(std::sync::atomic::Ordering::SeqCst)
         }
-        _ => false,
+        None
+    } else {
+        #[cfg(unix)]
+        let status = match key {
+            Some(k) => registry::reap_drained(k, &mut child, &foreground),
+            None => child.wait(),
+        };
+        #[cfg(not(unix))]
+        let status = child.wait();
+        Some(status.map_err(|e| format!("Error reaping command: {e}"))?)
     };
+    #[cfg(unix)]
+    let was_cancelled =
+        cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
     #[cfg(not(unix))]
     let was_cancelled = false;
 
@@ -907,6 +1152,35 @@ pub fn run_command_tracked(
         timed_out,
         cancelled: was_cancelled,
     })
+}
+
+// Observe exit without releasing a Unix group leader while its pipes
+// drain. On other platforms Child::wait returns the cached status.
+fn pipe_exit(child: &mut std::process::Child) -> std::io::Result<Option<()>> {
+    #[cfg(unix)]
+    {
+        // SAFETY: the worker owns this child. As in the TUI sidecar, a
+        // zeroed siginfo lets us distinguish no event from SIGCHLD.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                child.id(),
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        Ok((info.si_signo == libc::SIGCHLD).then_some(()))
+    }
+    #[cfg(not(unix))]
+    child.try_wait().map(|status| status.map(drop))
 }
 
 fn wait_for_background_exit(
@@ -1010,12 +1284,43 @@ pub fn run_command_pty(
     }
     cmd.cwd(working_dir);
 
+    // On Unix the reader is a dup of the master. Make only that open
+    // file description nonblocking before launch, so cleanup can stop a
+    // read even if a process outside the group inherited the slave.
+    #[cfg(unix)]
+    let stop_reader = {
+        let fd = pair
+            .master
+            .as_raw_fd()
+            .ok_or("Missing PTY master descriptor")?;
+        // SAFETY: pair.master owns fd throughout both fcntl calls. The
+        // slave is a separate open file description and stays blocking.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(format!(
+                "Failed to configure PTY master: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+    };
+    #[cfg(unix)]
+    let stopped = stop_reader.clone();
+    #[cfg(unix)]
+    let mut reader = pair
+        .master
+        .try_clone_reader()
+        .map_err(|e| format!("Failed to clone PTY master reader: {e}"))?;
+
+    #[cfg(unix)]
+    let admission = registry::admit_launch(key)?;
     let mut child = pair
         .slave
         .spawn_command(cmd)
         .map_err(|e| format!("Failed to spawn PTY child: {e}"))?;
     drop(pair.slave); // Required to ensure EOF when command terminates
 
+    #[cfg(not(unix))]
     let mut reader = pair
         .master
         .try_clone_reader()
@@ -1025,7 +1330,16 @@ pub fn run_command_pty(
         let mut capture = BoundedCapture::new();
         let mut chunk = [0u8; 8192];
         loop {
+            #[cfg(unix)]
+            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             match std::io::Read::read(&mut reader, &mut chunk) {
+                #[cfg(unix)]
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
                 Ok(n) => capture.push(&chunk[..n]),
             }
@@ -1036,11 +1350,14 @@ pub fn run_command_pty(
     // The PTY child leads its own session, so its pid is its process group: a timeout or cancel ends the group.
     #[cfg(unix)]
     let pty_pgid = child.process_id().map(|p| p as libc::pid_t);
+    let foreground = std::sync::Arc::new(Foreground::default());
     #[cfg(unix)]
     let cancelled = match (key, pty_pgid) {
-        (Some(k), Some(pgid)) => Some(registry::start(k, pgid)),
+        (Some(k), Some(pgid)) => Some(registry::start(k, pgid, Some(foreground.clone()))),
         _ => None,
     };
+    #[cfg(unix)]
+    drop(admission);
 
     let max_timeout = max_tool_timeout_secs();
     let (effective_timeout, clamped) = if timeout_secs > max_timeout {
@@ -1054,20 +1371,35 @@ pub fn run_command_pty(
     let mut timed_out = false;
 
     let exit_status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    #[cfg(unix)]
-                    if let Some(pgid) = pty_pgid {
-                        registry::end_groups(&[pgid], Duration::from_millis(500));
-                    }
-                    let _ = child.kill();
-                    timed_out = true;
-                    let _ = child.wait();
-                    break None;
+        // try_wait reaps the leader. Keep its PID reserved until the
+        // terminal drains, so an expired deadline still targets our group.
+        match foreground.poll(start, timeout, false, || {
+            if cfg!(unix) && !output_handle.is_finished() {
+                Ok(None)
+            } else {
+                child.try_wait()
+            }
+        }) {
+            Ok(CommandPoll::Exited(status)) => break Some(status),
+            Ok(CommandPoll::Running) => std::thread::sleep(poll_interval),
+            #[cfg(unix)]
+            Ok(CommandPoll::Cancelled) => {
+                stop_reader.store(true, std::sync::atomic::Ordering::Relaxed);
+                break child.wait().ok();
+            }
+            Ok(CommandPoll::Expired) => {
+                #[cfg(unix)]
+                if let Some(pgid) = pty_pgid {
+                    registry::end_groups(&[pgid], Duration::from_millis(500));
                 }
-                std::thread::sleep(poll_interval);
+                #[cfg(unix)]
+                stop_reader.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = child.kill();
+                #[cfg(unix)]
+                foreground.complete(registry::ForegroundState::Finished);
+                timed_out = true;
+                let _ = child.wait();
+                break None;
             }
             Err(_) => break None,
         }
@@ -1736,8 +2068,8 @@ mod tests {
             "registered service survived turn cancel"
         );
 
-        // Shutdown sweep (end_all_commands) DOES kill registered services
-        assert!(end_all_commands(Duration::from_millis(500)) >= 1);
+        // Exercise the group sweep without permanently closing the shared test process.
+        assert!(registry::end_all(Duration::from_millis(500)) >= 1);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
             count_exact(marker),
@@ -1796,7 +2128,7 @@ mod tests {
             "dead service must not remain registered"
         );
         assert_eq!(
-            end_all_commands(Duration::from_millis(500)),
+            registry::end_all(Duration::from_millis(500)),
             0,
             "no stale service group remains"
         );
@@ -1830,7 +2162,7 @@ mod tests {
         );
         assert!(list_services().iter().any(|s| s.name == "desc_service"));
         assert_eq!(count_exact(marker), 1, "descendant is running");
-        assert!(end_all_commands(Duration::from_millis(500)) >= 1);
+        assert!(registry::end_all(Duration::from_millis(500)) >= 1);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
             count_exact(marker),
