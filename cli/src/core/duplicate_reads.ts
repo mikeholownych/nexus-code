@@ -1,5 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
+import { fileSignature } from "./observation_identity.js";
 import type { ToolCall } from "../types.js";
 import { READ_ONLY_TOOLS } from "./agent_support.js";
 import { isSafeReadOnlyCommand } from "./authority.js";
@@ -24,11 +23,12 @@ const PATH_ARGUMENTS = ["path", "file_path", "paths", "files", "dir", "directory
 /**
  * What a read depends on that the agent did not change itself. A repeat of the same call is a duplicate only while this
  * is the same: a log that a background job appended to, or a file an editor rewrote, makes the same call a new read.
- * Reads of named files and directories are judged by their size and modification time; a read with no file operand
- * (`git_status`, a search) by the workspace state identity.
+ * Require a signature for every named file. Directory metadata does not describe
+ * the displayed children, so listings are always fresh. Undefined declines reuse.
  */
-export function readFingerprint(call: ToolCall, workspace: string, stateIdentity: () => string): string {
+export function readFingerprint(call: ToolCall, workspace: string, stateIdentity: () => string): string | undefined {
   const { name, arguments: raw } = call.function;
+  if (name === "list_dir" || name === "file_tree") return undefined;
   const candidates: string[] = [];
   try {
     const args = JSON.parse(raw);
@@ -41,18 +41,21 @@ export function readFingerprint(call: ToolCall, workspace: string, stateIdentity
       for (const key of PATH_ARGUMENTS) {
         const value = args?.[key];
         if (typeof value === "string") candidates.push(value);
-        else if (Array.isArray(value)) candidates.push(...value.filter((entry): entry is string => typeof entry === "string"));
+        else if (Array.isArray(value)) {
+          if (value.length > FINGERPRINT_PATHS || !value.every(entry => typeof entry === "string")) return undefined;
+          candidates.push(...value);
+        }
       }
     }
-  } catch { /* an unreadable argument string has no operands */ }
-  const stats: string[] = [];
-  for (const candidate of candidates.slice(0, FINGERPRINT_PATHS)) {
-    try {
-      const info = fs.statSync(path.resolve(workspace, candidate));
-      stats.push(`${candidate}:${info.size}:${info.mtimeMs}`);
-    } catch { /* not a file: a pattern, a missing path */ }
+  } catch { return undefined; }
+  if (candidates.length > FINGERPRINT_PATHS) return undefined;
+  const stats: [string, string][] = [];
+  for (const candidate of candidates) {
+    const signature = fileSignature(workspace, candidate);
+    if (signature) stats.push([candidate, signature]);
+    else if (name !== "run_command") return undefined;
   }
-  return stats.length ? stats.join("|") : stateIdentity();
+  return stats.length ? JSON.stringify([workspace, stats]) : stateIdentity();
 }
 
 /** One instance per operator prompt. Reserve synchronously so parallel reads cannot race. */
@@ -76,10 +79,15 @@ export class DuplicateReads {
   }
 
   /** `fingerprint` is asked for only by a read: see `readFingerprint`. */
-  before(call: ToolCall, fingerprint: () => string = () => ""): string | undefined {
+  before(call: ToolCall, fingerprint: () => string | undefined = () => ""): string | undefined {
     const { name, arguments: args } = call.function;
     if (isRead(name, args)) {
-      const key = callKey(name, args) + "\u0000" + fingerprint();
+      const evidence = fingerprint();
+      if (evidence === undefined) {
+        this.consecutive = 0;
+        return undefined;
+      }
+      const key = callKey(name, args) + "\u0000" + evidence;
       if (this.seen.has(key)) {
         return ++this.consecutive === 1 ? DUPLICATE_READ : STOP_READING;
       }
