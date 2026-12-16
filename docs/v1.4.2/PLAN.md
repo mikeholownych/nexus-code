@@ -122,6 +122,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 - **DX3 · P2 · stages 3–4, after DX1 and Q1.** Extend `protocol.ts`, `sidecar.ts`, `TUI/protocol.rs`, `TUI/live_state.rs`, `TUI/cards.rs`, `TUI/live_view.rs` and `TUI/live.rs`. Open a selected delegate's bounded live stream, inherited rules, authorized inputs, gate and waiver details. Verify concurrent children stay distinct under replay, disconnect, event bursts and compact layouts.
 - **DX4 · P2 · stages 2–4, after operator configuration and GOAL1.** Resolve roles in `config.ts`, `types.ts`, `provider_file.ts`, `provider_safety.ts`, `agent.ts` and `client.ts`. Surface the effective route via `sidecar.ts` and `TUI/inspector.rs`. Prove endpoint selection, credential isolation, route-specific admission and explicit fallback behavior for each role.
 
+**[IN_PROGRESS - codex] [owner: codex] DR213 D426, D427** Scope `cli/src/core/trigger_trust.ts`, `cli/src/triggers_cli.ts`, `cli/test/trigger_trust.test.ts`, `cli/test/triggers_cli.test.ts`, `docs/v1.4.2/PLAN.md`. Missing stores allow first approval. Refuse unreadable or oversized stores and oversized serialized updates before replacing any bytes.
+
 ### Output Quality
 
 - **Q1 · P0 · RULES2–3, stages 1–3.** Extend `core/delegation_preflight.ts`, `core/specialist_inputs.ts`, `core/spine_handlers.ts`, `core/run_turn.ts`, `core/operation_runner_execution.ts` and `agent.ts`. Compare transient and durable children across matching and unrelated paths, test/release stages and frozen reviews. Reject a stale scope before batch launch. Assert no sibling data leakage or silent removal of obligations. Add optional M2 facts only after isolation passes.
