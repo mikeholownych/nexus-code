@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -521,33 +522,14 @@ export class WorktreeManager {
     try {
       return withGitMutationGuard(this.gitRoot, () => {
         // 1. Re-check destination HEAD movement before mutating destination refs (V132-12)
-        let currentDestinationHead: string | undefined;
-        try {
-          currentDestinationHead = pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim() || undefined;
-        } catch {}
-
-        // Capture worktree status and commit any uncommitted worktree changes onto the speculative branch first
-        const statusOut = pinnedGit(worktreePath, ["status", "--porcelain"]).stdout.trim();
-
-        let hasCommits = false;
-        if (statusOut.length > 0) {
-          pinnedGit(worktreePath, ["add", "-A"]);
-          pinnedGit(worktreePath, ["commit", "-m", commitMessage]);
-          hasCommits = true;
-        }
-
-        // Exact patch summary for operator visibility
-        let patchSummary = "";
-        try {
-          patchSummary = pinnedGit(this.checkoutRoot, ["diff", "--stat", "--end-of-options", `HEAD...refs/heads/${branch}`]).stdout.trim();
-        } catch {}
-
-        if (
-          options?.expectedDestinationHead &&
-          currentDestinationHead &&
-          currentDestinationHead !== options.expectedDestinationHead &&
-          !options.allowDestinationAdvance
-        ) {
+        const currentDestinationHead = pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim();
+        if (options?.expectedDestinationHead && currentDestinationHead !== options.expectedDestinationHead && !options.allowDestinationAdvance) {
+          // A preview must include untracked files without publishing objects or
+          // disturbing the original index. Movement remains decisive if preview fails.
+          let patchSummary = "";
+          try {
+            patchSummary = prepareTaskMerge(worktreePath, branch, currentDestinationHead).patchSummary;
+          } catch {}
           return {
             success: false,
             conflict: true,
@@ -562,18 +544,16 @@ export class WorktreeManager {
           };
         }
 
-        // Check commit count on branch relative to destination HEAD
-        let commitCount = hasCommits ? 1 : 0;
-        try {
-          const countOut = pinnedGit(this.checkoutRoot, ["rev-list", "--count", "--end-of-options", `HEAD..refs/heads/${branch}`]).stdout.trim();
-          commitCount = Math.max(commitCount, parseInt(countOut, 10) || 0);
-        } catch {}
+        const { tip, patchSummary } = prepareTaskMerge(worktreePath, branch, currentDestinationHead, commitMessage);
+        const countOut = pinnedGit(this.checkoutRoot, ["rev-list", "--count", "--end-of-options", `HEAD..${tip}`]).stdout.trim();
+        const commitCount = Number(countOut);
+        if (!countOut || !Number.isSafeInteger(commitCount) || commitCount < 0) throw new Error("Cannot count task commits.");
 
-        // 2. Merge speculative branch into the active branch of the originating checkout.
+        // 2. Merge the prepared commit into the active branch of the originating checkout.
         // On textual conflict, ALWAYS abort the merge so the user's checkout is NEVER left stuck in MERGING state!
         if (commitCount > 0) {
           try {
-            pinnedGit(this.checkoutRoot, ["merge", "--no-ff", "-m", commitMessage, "--end-of-options", `refs/heads/${branch}`]);
+            pinnedGit(this.checkoutRoot, ["merge", "--no-ff", "-m", commitMessage, "--end-of-options", tip]);
           } catch (mergeErr: any) {
             let conflictingFiles: string[] = [];
             try {
@@ -675,6 +655,49 @@ export class WorktreeManager {
     const worktreePath = path.join(this.getWorktreesBaseDir(), taskId);
     const t = tracker || new CandidateTracker();
     return t.computeCandidateIdentitySync(worktreePath);
+  }
+}
+
+/**
+ * Prepare the exact working tree using a private copy of the task index.
+ * The new commit becomes reachable through the destination merge. Until
+ * that succeeds, neither the task branch nor its index needs to change.
+ * Omitting the message requests a read-only destination-drift preview.
+ */
+function prepareTaskMerge(dir: string, branch: string, destination: string, message?: string): { tip: string; patchSummary: string } {
+  const ref = pinnedGit(dir, ["symbolic-ref", "--quiet", "HEAD"]).stdout.trim();
+  if (ref !== `refs/heads/${branch}`) throw new Error("The task worktree is no longer on its original branch.");
+  const head = pinnedGit(dir, ["rev-parse", "--verify", "HEAD"]).stdout.trim();
+  const base = pinnedGit(dir, ["merge-base", destination, head]).stdout.trim();
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-task-merge-"));
+  try {
+    const env: Record<string, string> = { GIT_INDEX_FILE: path.join(scratch, "index") };
+    if (message === undefined) {
+      const objects = pinnedGit(dir, ["rev-parse", "--path-format=absolute", "--git-path", "objects"]).stdout.trimEnd();
+      env.GIT_OBJECT_DIRECTORY = path.join(scratch, "objects");
+      fs.mkdirSync(env.GIT_OBJECT_DIRECTORY);
+      env.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(objects);
+    }
+    const index = pinnedGit(dir, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).stdout.trimEnd();
+    fs.copyFileSync(index, env.GIT_INDEX_FILE, fs.constants.COPYFILE_EXCL);
+    const run = (args: string[]) => pinnedGit(dir, args, { env }).stdout.trim();
+    const dirty = run(["status", "--porcelain"]).length > 0;
+    if (dirty) run(["add", "-A"]);
+    const tree = run(["write-tree"]);
+    const patchSummary = run(["diff", "--stat", "--end-of-options", base, tree]);
+    if (message === undefined || !dirty) return { tip: head, patchSummary };
+    if (!message.trim()) throw new Error("Cannot prepare a task commit with an empty message.");
+    if (tree === run(["rev-parse", "HEAD^{tree}"])) {
+      throw new Error("No working changes to commit. Resolve the staged task changes before merging.");
+    }
+    // commit-tree needs an explicit -S even when commit.gpgSign is set.
+    const signing = pinnedGit(dir, ["config", "--bool", "--get", "commit.gpgSign"], { allowFailure: true });
+    if (signing.status !== 0 && signing.status !== 1) throw new Error("Cannot read task commit signing policy.");
+    const sign = signing.stdout.trim() === "true" ? ["-S"] : [];
+    const tip = run(["commit-tree", tree, "-p", head, ...sign, "-m", message]);
+    return { tip, patchSummary };
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
 
