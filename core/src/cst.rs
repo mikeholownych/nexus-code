@@ -157,6 +157,7 @@ impl LexicalState {
             SourceLine::Other
         };
 
+        let mut probe_regex = true;
         let mut rest = trimmed;
         while !rest.is_empty() {
             if self.block > 0 {
@@ -236,18 +237,26 @@ impl LexicalState {
                         _ => {}
                     }
                 }
-                if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+                if probe_regex
+                    && matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
                     && rest.starts_with('/')
                 {
                     let prefix = trimmed[..trimmed.len() - rest.len()].trim_end();
                     if prefix.is_empty()
                         || prefix.ends_with(['=', '(', ':', ',', '[', '!', '?', '>'])
-                        || prefix.ends_with("return")
+                        || prefix.strip_suffix("return").is_some_and(|before| {
+                            !before.ends_with(|c: char| {
+                                c.is_alphanumeric() || matches!(c, '_' | '$' | '.')
+                            })
+                        })
                     {
-                        // A JS regex cannot cross a physical newline. An unclosed
-                        // candidate already scanned this suffix, so consume it once.
-                        rest = after_regex_literal(rest).unwrap_or_default();
-                        continue;
+                        if let Some(tail) = after_regex_literal(rest) {
+                            rest = tail;
+                            continue;
+                        }
+                        // The failed probe already examined the entire suffix.
+                        // Keep processing quotes and comments after a division.
+                        probe_regex = false;
                     }
                 }
                 let delimiter = if python && rest.starts_with("\"\"\"") {
@@ -417,8 +426,33 @@ fn declarations(
                 s.contains(['{', ';'])
             }
         };
-        let ends_operand = |rhs: &str| {
-            !rhs.trim().is_empty() && !rhs.trim_end().ends_with(['|', '&', '(', '[', '<'])
+        // A type can span several operands before its enclosing generic,
+        // tuple or parenthesized expression closes. Scan each line only once.
+        let mut depth = 0usize;
+        let mut ends_operand = |rhs: &str| {
+            let mut quote = None;
+            let mut chars = rhs.chars().peekable();
+            while let Some(c) = chars.next() {
+                if let Some(end) = quote {
+                    if c == '\\' {
+                        chars.next();
+                    } else if c == end {
+                        quote = None;
+                    }
+                    continue;
+                }
+                match c {
+                    '/' if chars.peek() == Some(&'/') => break,
+                    '=' if chars.peek() == Some(&'>') => {
+                        chars.next();
+                    }
+                    '"' | '\'' | '`' => quote = Some(c),
+                    '<' | '[' | '(' => depth += 1,
+                    '>' | ']' | ')' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            depth == 0 && !rhs.trim().is_empty() && !rhs.trim_end().ends_with(['|', '&', ','])
         };
         let alias = kind == "type" && trimmed.contains('=');
         let mut alias_done = alias
@@ -692,6 +726,35 @@ pub async fn live<'a>() {}"###,
         let symbols = parse_cst_content(&code, "a.ts", None, "ts");
         assert_eq!(symbols.len(), 1);
         assert_eq!(symbols[0].name, "live");
+    }
+
+    #[test]
+    fn division_does_not_discard_a_later_template_delimiter() {
+        for lhs in ["myreturn", "value!", "obj.return"] {
+            let code = format!(
+                "const value = {lhs} / 2; const text = `\nexport function ghost() {{}}\n`;\nexport function live() {{}}"
+            );
+            for limit in [None, Some(10)] {
+                let symbols = declarations(&code, "a.ts", None, "ts", limit);
+                assert_eq!(symbols.len(), 1);
+                assert_eq!(symbols[0].name, "live");
+            }
+        }
+    }
+
+    #[test]
+    fn alias_ranges_include_closing_delimiters() {
+        for rhs in [
+            "Promise<\n string\n>",
+            "(\n string\n | number\n)",
+            "[\n number,\n string\n]",
+            "Promise<\n () => '>'\n>",
+        ] {
+            let code = format!("export type Value = {rhs};\nexport const unrelated = 1;");
+            let symbols = parse_cst_content(&code, "a.ts", None, "ts");
+            assert_eq!(symbols[0].end_line, rhs.lines().count());
+            assert!(symbols[0].signature.ends_with(';'));
+        }
     }
 
     #[test]
