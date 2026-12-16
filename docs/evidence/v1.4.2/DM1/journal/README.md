@@ -23,6 +23,28 @@ The twelve cases cover EINVAL, ENOTSUP and EIO on first creation, a second faile
 
 Process interruption used SIGKILL on a disposable child after file sync, before directory sync, after directory sync, before progress rename and after progress rename. Only the last boundary exposed the new conversation. Each retry recovered one copy of the new turn. This measures process death, without simulating power loss.
 
-The CLI build, focused strict TypeScript check, Rust workspace test compilation, strict Clippy and debug binary build exited 0. The focused type-check initially found TS7022 in the existing long ancestry fixture on both base and branch. A Buffer annotation resolves it. Full automated execution awaits suite coordination.
+The CLI build, focused strict TypeScript check, Rust workspace test compilation, strict Clippy and debug binary build exited 0. The focused type-check initially found TS7022 in the existing long ancestry fixture on both base and branch. A Buffer annotation resolves it. The focused execution results follow below.
 
 The store guard serializes cooperating writers. It cannot stop external modification after verification. Separate work remains for strict durability of the progress envelope, archive publication and linked operation references.
+
+## Replay
+
+Use a disposable Linux checkout at `4d3b67360` with CLI dependencies installed. Run the following from its root once with Node 22.24.0 and once with Node 24.11.1. Each probe loads the built CLI from the current directory. The crash probe terminates its own fixture child. The sync probes inspect Linux file descriptors through procfs.
+
+```bash
+set -eu
+export HOME="$(mktemp -d)"
+export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache"
+export XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+cd cli
+npm run build
+./node_modules/.bin/tsc --ignoreConfig --noEmit --strict --skipLibCheck --target ES2022 --module NodeNext --moduleResolution NodeNext --esModuleInterop test/task_message_log.test.ts test/task_state_v2.test.ts
+for probe in probe locking swap crash; do
+  node "../docs/evidence/v1.4.2/DM1/journal/$probe.mjs"
+done
+node --import tsx --test --test-reporter=spec test/{task_message_log,task_state_v2}.test.ts
+```
+
+In Bash on each version the build and strict TypeScript check exited 0. The four programs reported 12/12, 2/2, 3/3 and 5/5 respectively, each exit 0. The two test files passed 49/49 with no skips, exit 0. The initial replay omitted `--ignoreConfig` and stopped at TS5112 on Node 22 before any probe ran.
+
+For the two historical base controls, retain these scripts outside the checkout, build `da4ac8588` in a separate disposable checkout, and run the retained `probe.mjs` and `locking.mjs` by absolute path from that checkout's `cli` directory with the same home isolation.
