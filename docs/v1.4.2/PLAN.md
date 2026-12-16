@@ -145,7 +145,9 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
 
-**[IN_PROGRESS - codex] [owner: codex] DR241 D472** Follow DR240 at `36f1a52f2`. Scope `cli/src/core/audit_bundle.ts`, `cli/test/audit_bundle.test.ts`, `cli/test/audit_command.test.ts`, `docs/v1.4.2/PLAN.md`. Rename publishes the directory. A failed parent sync must leave it available for inspection and report uncertain durability with its path.
+**[DONE - codex] [owner: codex] DR241 D472** Follow DR240 at `36f1a52f2`. Scope `cli/src/core/audit_bundle.ts`, `cli/test/audit_bundle.test.ts`, `cli/test/audit_command.test.ts`, `docs/v1.4.2/PLAN.md`. Rename publishes the directory. A failed parent sync must leave it available for inspection and report uncertain durability with its path. Implementation 3b2f473e6.
+
+Library and CLI publication tests reproduced the misleading failure. Both affected suites passed 35/35 per Node 22.24.0 and 24.11.1, build exit 0. Combined Rust tree 335674f1e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 ## Rollback and stop conditions
 
