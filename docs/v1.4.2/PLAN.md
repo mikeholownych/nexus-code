@@ -50,6 +50,8 @@ Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep 
 
 ## Markdown rules
 
+**[IN_PROGRESS - codex] [owner: codex] DR78 · D155** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/live.rs`, `cli/test/tui_surface_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR78 evidence. Integrate after DR74 (#1401). Route ordinary queued keys through the same presentation handler as single keys.
+
 **RULES1–4 · Planned · No runtime changes in this specification.** Follow the [rules design and audit](../RULES_SYSTEM_V1_4_2.md) and [qualification cases](ACCEPTANCE.md#rules-qualification). Coordinate prompt admission with GOAL2, check authority with GOAL1, and signing and inspector capacity with GOAL3. Keep new acceptance evidence separate from existing DR findings.
 
 | Phase and integration stage | Implementation tasks | Dependencies and exit |

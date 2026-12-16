@@ -719,6 +719,18 @@ fn burst_text(keys: &[KeyEvent]) -> Option<String> {
     )
 }
 
+/// Ordinary key presses have the same focus owner whether or not the
+/// terminal delivered more than one in this poll.
+fn route_key(
+    presentation: &mut LivePresentation,
+    state: &mut LiveState,
+    width: u16,
+    key: KeyEvent,
+) -> Option<Action> {
+    let (handled, action) = presentation.on_key(state, width, key);
+    if handled { action } else { state.on_key(key) }
+}
+
 fn is_wheel(mouse: &MouseEvent) -> bool {
     matches!(
         mouse.kind,
@@ -849,26 +861,19 @@ fn event_loop(
                         None
                     }
                     None => {
-                        let mut last = None;
-                        for key in keys {
-                            if let Some(action) = app.state.on_key(key) {
-                                last = Some(action);
-                                break;
-                            }
-                        }
-                        last
+                        let width = terminal.size()?.width;
+                        keys.into_iter().find_map(|key| {
+                            route_key(&mut app.presentation, &mut app.state, width, key)
+                        })
                     }
                 }
             }
-            TermEvent::Key(key) if key.kind == KeyEventKind::Press => {
-                let width = terminal.size()?.width;
-                let (handled, action) = app.presentation.on_key(&mut app.state, width, key);
-                if handled {
-                    action
-                } else {
-                    app.state.on_key(key)
-                }
-            }
+            TermEvent::Key(key) if key.kind == KeyEventKind::Press => route_key(
+                &mut app.presentation,
+                &mut app.state,
+                terminal.size()?.width,
+                key,
+            ),
             TermEvent::Paste(text) => {
                 app.state.on_paste(&text);
                 None
@@ -1492,6 +1497,26 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
             |s| matches!(&s.link, Link::Crashed { reason, .. } if reason.contains("not part of the protocol")),
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn queued_keys_follow_focus_changes_without_editing_the_draft() {
+        let mut presentation = LivePresentation::default();
+        let mut state = LiveState::new();
+        state.apply(crate::protocol::parse_event(r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"auto","git":null,"busy":false}"#).unwrap());
+        state.composer.insert("draft");
+        let focus = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        route_key(&mut presentation, &mut state, 110, focus);
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Char('x'),
+        ] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert_eq!(route_key(&mut presentation, &mut state, 110, key), None);
+        }
+        assert_eq!(state.composer.text(), "draftx");
     }
 
     #[test]
