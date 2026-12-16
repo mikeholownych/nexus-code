@@ -575,6 +575,56 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
     }
   });
 
+  test("DR87: a refused task merge preserves the exact task index, working bytes and source HEAD", () => {
+    for (const scenario of ["moved", "only-index", "signing", "conflict", "success"]) {
+      const repo = path.join(tmpRoot, "staging-" + scenario);
+      initGitRepo(repo);
+      const manager = new WorktreeManager(repo);
+      const task = manager.createWorktree("staging");
+      const src = task.worktreePath;
+      const git = (cwd: string, ...args: string[]) => execFileSync("git", ["--no-optional-locks", ...args], { cwd });
+      const file = path.join(src, "README.md");
+      const original = fs.readFileSync(file, "utf8");
+      fs.writeFileSync(file, "staged\n");
+      git(src, "add", "README.md");
+      fs.writeFileSync(file, scenario === "only-index" ? original : "worktree\n");
+      if (scenario === "moved" || scenario === "success") fs.writeFileSync(path.join(src, "added.txt"), "new\n");
+      if (scenario === "moved" || scenario === "conflict") {
+        fs.writeFileSync(path.join(repo, scenario === "moved" ? "other.txt" : "README.md"), "destination\n");
+        git(repo, "add", "-A");
+        git(repo, "commit", "-qm", "advance");
+      }
+      if (scenario === "signing") {
+        git(repo, "config", "commit.gpgsign", "true");
+        git(repo, "config", "gpg.program", path.join(tmpRoot, "missing-signing-program"));
+      }
+      const index = git(src, "rev-parse", "--path-format=absolute", "--git-path", "index").toString().trim();
+      const capture = () => [
+        git(src, "rev-parse", "HEAD"), fs.readFileSync(index), git(src, "ls-files", "--stage", "-z"),
+        fs.readFileSync(file), git(repo, "rev-parse", "HEAD"), fs.readFileSync(path.join(repo, "README.md")),
+      ];
+      const before = capture();
+      const result = manager.mergeWorktree(task.taskId, "prepare", undefined, undefined, {
+        expectedDestinationHead: task.baseHead, allowDestinationAdvance: scenario === "conflict",
+        locksDir: path.join(tmpRoot, "staging-locks"),
+      });
+      if (scenario === "success") {
+        assert.ok(result.success, result.error);
+        assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "worktree\n");
+        assert.equal(fs.readFileSync(path.join(repo, "added.txt"), "utf8"), "new\n");
+        assert.equal(fs.existsSync(src), false);
+      } else {
+        assert.equal(result.success, false, scenario);
+        assert.deepStrictEqual(capture(), before, scenario);
+        if (scenario === "moved") {
+          assert.equal(result.code, "DESTINATION_MOVED");
+          assert.match(result.patchSummary ?? "", /added\.txt/);
+        }
+        if (scenario === "conflict") assert.equal(result.code, "MERGE_CONFLICT");
+      }
+    }
+  });
+
   test("CAND-004: Merge is refused if root repository is dirty or has uncommitted changes", () => {
     const worktreeManager = new WorktreeManager(rootGit);
     const wt = worktreeManager.createWorktree("task-dirty-root");
