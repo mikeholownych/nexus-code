@@ -96,6 +96,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · Lingering command shutdown** after #1423 at `33f69ee77`. Scope `core/src/runner.rs`, `core/tests/lingering_shutdown.rs`, `docs/evidence/v1.4.2/C2/lingering/README.md` and `docs/v1.4.2/PLAN.md`. Keep a running end_background sweep alive across EOF and termination signals, without a second TERM or delaying the initial cancellation of unrelated active commands. At `a40171391` active sweeps hold a shared lock through escalation. Shutdown waits outside the registry after signalling the other groups. No service registration, deadline or interface changes.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · Service startup cancellation** after #1411 and #1431 at `f17836803`. Scope `core/src/runner.rs`, `core/tests/service_shutdown.rs`, `docs/v1.4.2/PLAN.md`. Serialize startup handoff with cancellation and shutdown and retain the leader until escalation ends.
+
 ### Effective Durable Memory
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
