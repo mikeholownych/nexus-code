@@ -89,6 +89,8 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR145 D291–294** after #1446 at `362b0fa55`. Integrate with #1424 before acceptance. Scope `core/src/file_ops.rs`, `cli/src/tools.ts`, `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Extend read results and successful batch entries with optional `content_sha256` of the whole descriptor contents. Use the existing string error channel with an exact `FILE_NOT_FOUND` tag for verified absence. Older replies and byte slices without a digest cannot refresh a content baseline. If no prior version is known, require a full read before overwrite or delete. Worker observations use zero for unavailable size and mtime. A metadata read can prove absence only. The extra evidence closes a post-response race that could otherwise authorize overwriting peer data. No new operator configuration.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR146 D295–297** after #1451 at `2abcab788`. Scope `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Reject destructive writes and deletes without a verified live digest or absence. Treat parent components and ordinary dot-prefixed filenames separately.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 ### Completion

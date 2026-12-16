@@ -91,8 +91,23 @@ interface WorkspaceClaimsFile {
   claims: ActiveSessionClaim[];
 }
 
-function sha256Buffer(buf: Buffer): string {
-  return createHash("sha256").update(buf).digest("hex");
+// A file can grow after stat. Read at most the limit plus one overflow byte.
+function boundedDigest(abs: string): string | undefined {
+  const fd = fs.openSync(abs, "r");
+  try {
+    const hash = createHash("sha256");
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let remaining = MAX_HASH_BYTES;
+    while (true) {
+      const count = fs.readSync(fd, buf, 0, Math.min(buf.length, remaining + 1), null);
+      if (count === 0) return hash.digest("hex");
+      if (count > remaining) return undefined;
+      hash.update(buf.subarray(0, count));
+      remaining -= count;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function sha256String(text: string): string {
@@ -104,8 +119,16 @@ function normalizeRelPath(workspace: string, filePath: string): string | null {
   const abs = path.isAbsolute(filePath) ? path.normalize(filePath) : path.resolve(ws, filePath);
   if (pathEscapesRoot(abs, ws)) return null;
   const rel = path.relative(ws, abs).split(path.sep).join("/");
-  if (!rel || rel === "." || rel.startsWith("..")) return null;
+  if (!rel || rel === ".") return null;
   return rel;
+}
+
+function isDirectory(abs: string): boolean {
+  try {
+    return fs.lstatSync(abs).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -130,22 +153,10 @@ export function captureFileBaseline(
   try {
     const stat = fs.statSync(abs);
     if (!stat.isFile()) return null;
-    if (stat.size > MAX_HASH_BYTES) {
-      return {
-        relPath: rel,
-        exists: true,
-        sha256: undefined,
-        size: stat.size,
-        mtimeMs: stat.mtimeMs,
-        capturedAt,
-        source,
-      };
-    }
-    const buf = fs.readFileSync(abs);
     return {
       relPath: rel,
       exists: true,
-      sha256: sha256Buffer(buf),
+      sha256: stat.size > MAX_HASH_BYTES ? undefined : boundedDigest(abs),
       size: stat.size,
       mtimeMs: stat.mtimeMs,
       capturedAt,
@@ -316,16 +327,26 @@ export class WorkspaceConcurrencyCoordinator {
     if (!rel) return { allow: true, outcome: "NOT_APPLIED" };
     const abs = path.resolve(this.workspace, rel);
     const live = captureFileBaseline(this.workspace, abs, "probe");
-    if (!live) return { allow: true, outcome: "NOT_APPLIED", relPath: rel };
-
     const baseline = this.baselines.get(rel);
+    const destructive = toolName === "write_file" || toolName === "delete_file";
+    if (!live) {
+      // Directory deletion has a separate worker contract. Never allow a
+      // directory to replace a previously observed file or missing path.
+      if (!destructive || (!baseline && toolName === "delete_file" && isDirectory(abs))) {
+        return { allow: true, outcome: "NOT_APPLIED", relPath: rel };
+      }
+      return {
+        allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_READ", relPath: rel,
+        message: `CONFLICT_STALE_READ: Cannot verify the current file at '${rel}'.`,
+      };
+    }
     const diskKey = live.exists ? (live.sha256 || `size:${live.size}`) : "ABSENT";
     const peerClaims = this.getPeerClaims(rel);
 
     // 1. Idempotent retry check after an uncertain/unknown outcome or explicit retry
     if (options.isRetry || this.uncertainPaths.has(rel)) {
       if (detectIdempotentRetry(toolName, abs, args, live)) {
-        this.recordWriteSuccess(abs);
+        this.recordWorkerVersion(abs, "write", live.exists ? live.sha256 : null);
         return {
           allow: false,
           outcome: "ALREADY_APPLIED",
@@ -376,7 +397,13 @@ export class WorkspaceConcurrencyCoordinator {
       ((baseline.exists !== live.exists) || (baseline.exists && live.exists && baseline.sha256 && live.sha256 && baseline.sha256 !== live.sha256)),
     );
 
-    if (baseline?.exists && !baseline.sha256 && (toolName === "write_file" || toolName === "delete_file")) {
+    if (destructive && live.exists && !live.sha256) {
+      return {
+        allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_READ", relPath: rel, peerClaims,
+        message: `CONFLICT_STALE_READ: Cannot verify '${rel}' within the ${MAX_HASH_BYTES}-byte limit.`,
+      };
+    }
+    if (destructive && baseline?.exists && !baseline.sha256) {
       return {
         allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_READ", relPath: rel, peerClaims,
         message: `CONFLICT_STALE_READ: No whole-file version was established for '${rel}'. Read the full file before modifying it.`,
@@ -437,6 +464,22 @@ export class WorkspaceConcurrencyCoordinator {
 
     // 5. Stale delete protection (`delete_file`)
     if (toolName === "delete_file") {
+      // A delete has no expected_absent worker guard. Dispatching here
+      // could remove a file created after the absence check.
+      if (!live.exists) {
+        return {
+          allow: false, outcome: "CONFLICTED", code: "CONFLICT_CONCURRENT_DELETE", relPath: rel, peerClaims,
+          message: `CONFLICT_CONCURRENT_DELETE: Path does not exist: ${rel}`,
+        };
+      }
+      if (baseline && !baseline.exists && live.exists) {
+        this.bumpConflictStreak(rel, diskKey);
+        return {
+          allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_DELETE", relPath: rel, peerClaims,
+          currentSha256: live.sha256,
+          message: `CONFLICT_STALE_DELETE: '${rel}' was created after Nexus observed absence. Read it before deleting.`,
+        };
+      }
       if (baseline && baseline.exists && live.exists && baseline.sha256 && live.sha256 && baseline.sha256 !== live.sha256) {
         this.bumpConflictStreak(rel, diskKey);
         return {
