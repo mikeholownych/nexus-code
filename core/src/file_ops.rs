@@ -2349,6 +2349,65 @@ mod tests {
     use std::fs::OpenOptions;
     use std::io::Write;
 
+    #[test]
+    fn regex_contents_do_not_participate_in_delimiter_checks() {
+        for ext in ["js", "jsx", "ts", "tsx"] {
+            for source in [
+                r"const a = /[)]/;",
+                r"const a = /\)\/[\/\]]/gu;",
+                r"function f() { return /* ] */ /[/*)]/; }",
+                r"if (f(x)) /[)]/.test(x);",
+                r"let x = y / /[)]/.test(s);",
+                r"let x = y / (z + 1) / 2;",
+            ] {
+                assert_eq!(validate_syntax_delimiters(source, ext), Ok(()), "{source}");
+            }
+            for source in [
+                "let x = /[)]/; f(;",
+                "f(x) / (a / b;",
+                "a++ / (b / c;",
+                "a.return / (b / c;",
+                "a /* ok */ / (b / c;",
+            ] {
+                assert!(validate_syntax_delimiters(source, ext).is_err(), "{source}");
+            }
+        }
+        assert!(validate_syntax_delimiters("let a = /[)]/;", "rs").is_err());
+        assert!(validate_syntax_delimiters("x! / (y / z;", "ts").is_err());
+        assert!(validate_syntax_delimiters("<p>{/[)]/.test(s)}</p>", "jsx").is_ok());
+        assert!(validate_syntax_delimiters("<><p></p>{f(}</>", "tsx").is_err());
+    }
+
+    #[test]
+    fn regex_edit_checks_real_delimiters_before_mutation() {
+        let dir = std::env::temp_dir().join(format!("dr58-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("entry.ts");
+        fs::write(&path, "const a = /[)]/;\nlet b=1;").unwrap();
+        let edit = |new: &str| {
+            edit_file(
+                EditFileArgs {
+                    path: "entry.ts".into(),
+                    old_content: "b=1".into(),
+                    new_content: new.into(),
+                    replace_all: None,
+                    expected_sha256: None,
+                },
+                &dir,
+            )
+        };
+        assert!(edit("b=(").is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "const a = /[)]/;\nlet b=1;"
+        );
+        edit("b=2").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "const a = /[)]/;\nlet b=2;"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
     struct FailsAfterFirstRead(bool);
 
     impl Read for FailsAfterFirstRead {
