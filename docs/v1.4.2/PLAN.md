@@ -133,13 +133,13 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 
 ## Coordination and review
 
-**[IN_PROGRESS - codex] [owner: codex] Native release evidence inventory** from `b8f23fc22`. Reconcile open Rust PRs and source dependencies in `docs/v1.4.2/LEDGER.md` and this plan. Preserve independent review and qualification gates. The release integrator retains `DEFECTS.csv` and `READINESS.csv`.
-
 1. Fetch `origin/release/v1.4.2` before each slice and record the exact base SHA. Verify the PR targets `release/v1.4.2` and that CI tested its current merge candidate. At the baseline above, [AGENTS.md](../../AGENTS.md#release-branches-from-v130) still names v1.4.1. Reconcile that repository-wide guidance before implementation. Earlier release scope and publication authority remain unchanged.
 2. Assign one accountable integrator to coordinate release, Desktop, runtime/security and remediation reviewers. Estimate after the first representative safety, UI, SSH and packaging slices using measured review and CI times. Report blocked dependencies and observed throughput by track, never a fictitious completion date.
 3. Follow [repository instructions](../../AGENTS.md) and [claims](../v1.0.0/CONCURRENCY.md). Use one dedicated claimed worktree per slice. Serialize shared files, especially sidecar, protocol, agent, CLI routing, operation Git, TUI, test tiers, CI and packaging. Register new shared schemas and lockfiles before parallel writes. Coordinate resource-heavy suites and inference separately.
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
+
+**[IN_PROGRESS - codex] [owner: codex] Native release evidence inventory** from `b8f23fc22`. Reconcile open Rust PRs and source dependencies in `docs/v1.4.2/LEDGER.md` and this plan. Preserve independent review and qualification gates. The release integrator retains `DEFECTS.csv` and `READINESS.csv`.
 
 ## Rollback and stop conditions
 
