@@ -1339,15 +1339,17 @@ export class CheckpointManager {
     }
   }
 
-  public pruneCheckpoints(keepCount: number = DEFAULT_CHECKPOINT_KEEP): { prunedCount: number; message: string } {
+  public pruneCheckpoints(keepCount: number = DEFAULT_CHECKPOINT_KEEP): { prunedCount: number; retainedCount: number; failedIds: string[]; message: string } {
     if (!isValidPruneKeep(keepCount)) {
       throw new RangeError(`Invalid keep count ${echoInput(keepCount)}: expected a whole number from 0 to ${Number.MAX_SAFE_INTEGER}.`);
     }
     const checkpoints = this.listCheckpoints();
     if (checkpoints.length <= keepCount) {
-      return { prunedCount: 0, message: `No pruning needed (${checkpoints.length} checkpoints <= limit of ${keepCount}).` };
+      return { prunedCount: 0, retainedCount: checkpoints.length, failedIds: [], message: `No pruning needed (${checkpoints.length} checkpoints <= limit of ${keepCount}).` };
     }
 
+    this.checkGit();
+    const failedIds: string[] = [];
     const toPrune = checkpoints.slice(keepCount);
     let count = 0;
     const failures: string[] = [];
@@ -1358,35 +1360,45 @@ export class CheckpointManager {
       const ref = cp.gitRef ? `refs/nexus/checkpoints/${cp.id}` : undefined;
       try {
         const jsonPath = path.join(this.checkpointDir, `${cp.id}.json`);
-        if (this.isGit && ref) {
+        if (ref && cp.gitRef) {
+          if (!this.isGit) throw new Error("Git repository unavailable, retry when it is restored");
+          const untrusted = this.untrustedReason();
+          if (untrusted) throw new Error(`Untrusted Git repository (${untrusted})`);
           // Resolve hook suppression before mutating checkpoint state. Git 2.54 cannot
           // suppress every configured hook without a discovery race, so retain the record.
           hookEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction"]);
+          let exists = true;
           try {
-            deletedRefTarget = execFileSync("git", ["show-ref", "--hash", "--verify", ref], {
-              cwd: this.workspace,
-              env: hookEnv,
-              encoding: "utf8",
-              stdio: ["ignore", "pipe", "ignore"],
-            }).trim();
+            execFileSync("git", ["show-ref", "--verify", "--quiet", ref], {
+              cwd: this.workspace, env: hookEnv, stdio: "ignore",
+            });
           } catch (error: any) {
             if (error?.status !== 1) throw error;
+            exists = false; // A prior attempt may already have removed it.
           }
-          if (deletedRefTarget) {
-            execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "-d", ref, deletedRefTarget], {
-              cwd: this.workspace,
-              stdio: "ignore",
-              env: hookEnv,
-            });
+          if (exists) {
+            // Compare with the captured object inside Git's ref transaction.
+            // A freshly observed value could already belong to somebody else.
+            try {
+              execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "-d", ref, cp.gitRef], {
+                cwd: this.workspace, stdio: "ignore", env: hookEnv,
+              });
+              deletedRefTarget = cp.gitRef;
+            } catch {
+              throw new Error("Git ref conflict: the checkpoint ref changed or could not be locked");
+            }
           }
         }
 
         try {
-          if (fs.existsSync(jsonPath)) fs.unlinkSync(jsonPath);
+          // Keep the record as the cleanup inventory until all dependencies
+          // have been removed. A missing snapshot on retry is already clean.
+          if (cp.snapshotDir) fs.rmSync(cp.snapshotDir, { recursive: true, force: true });
+          fs.unlinkSync(jsonPath);
         } catch (error) {
           if (deletedRefTarget && ref && hookEnv) {
             try {
-              execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", ref, deletedRefTarget, "0".repeat(deletedRefTarget.length)], {
+              execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", ref, deletedRefTarget, "0".repeat(deletedRefTarget.length)], {
                 cwd: this.workspace,
                 stdio: "ignore",
                 env: hookEnv,
@@ -1397,18 +1409,19 @@ export class CheckpointManager {
           }
           throw error;
         }
-        if (cp.snapshotDir && fs.existsSync(cp.snapshotDir)) {
-          fs.rmSync(cp.snapshotDir, { recursive: true, force: true });
-        }
         count++;
       } catch (error: any) {
+        failedIds.push(cp.id);
         failures.push(`${cp.id}: ${error?.message || String(error)}`);
       }
     }
 
-    const message = `Pruned ${count} old checkpoints (retained ${keepCount} most recent).`;
+    const retainedCount = checkpoints.length - count;
+    const message = `Pruned ${count} old checkpoints (retained ${retainedCount}).`;
     return {
       prunedCount: count,
+      retainedCount,
+      failedIds,
       message: failures.length === 0 ? message : `${message} ${failures.length} checkpoint(s) could not be pruned: ${failures.join("; ")}`,
     };
   }

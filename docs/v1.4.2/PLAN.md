@@ -94,6 +94,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[IN_PROGRESS - codex] [owner: codex] DR120 D244–D247** Follow DR119 at `eba5e7154`. Scope `cli/src/checkpoint.ts`, `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/test/checkpoint_git_hook.test.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `cli/test/checkpoint_prune.test.ts`, `docs/v1.4.2/PLAN.md`. Keep metadata through cleanup. Compare and conditionally remove refs, retain failed records, and surface failed IDs, actual retained counts and unsuccessful status.
+
 **[IN_PROGRESS - codex] [owner: codex] DR119 D243** Follow DR118 at `ee334bf3d`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `docs/v1.4.2/PLAN.md`. Reconcile the snapshot and ref only when the record did not publish. Preserve published resources and surface uncertain durability.
 
 **[IN_PROGRESS - codex] [owner: codex] DR118 D241, D242** Follow DR117 at `97af404ed`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `cli/test/slash_router.test.ts`, `docs/v1.4.2/PLAN.md`. Compare saved and current entry types, content hashes and modes without printing untracked bytes. Restrict tracked comparisons to the literal workspace and disclose incomplete coverage. The slash handler already relays nonempty comparisons, so verify it through the router without changing its interface.
