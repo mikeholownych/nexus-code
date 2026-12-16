@@ -4,7 +4,9 @@
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
-**[IN_PROGRESS - codex] [owner: codex] DR49 D87–89, D95, D102** Follow DR48 at `2eb55b15e`. Scope `cli/src/mcp.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Decode child output incrementally, drain stderr, settle pending requests on transport loss and dispose rejected or replaced connections.
+**[DONE - codex] [owner: codex] DR49 D87–89, D95, D102** Follow DR48 at `2eb55b15e`. Scope `cli/src/mcp.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Decode child output incrementally, drain stderr, settle pending requests on transport loss and dispose rejected or replaced connections. Implementation ed427bcfc.
+
+Six initial regressions failed on the parent. Three MCP suites passed 48/48 per Node 22.24.0 and 24.11.1. Explicit any policy and CLI build exit 0. Combined Rust tree 26cb5be73 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[DONE - codex] [owner: codex] DR48 D84–86, D103** Scope `cli/src/mcp.ts`, `cli/test/mcp_http_delivery.test.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Select the message or direct POST endpoint during initialization and reuse it for effects and notifications. Require a matching JSON-RPC reply with supported content for success. Matching errors reject. Lost or invalid effect replies are uncertain and must not trigger a retry. Handle inbound pings separately. Implementation 58a863add and 7335902b8.
 
