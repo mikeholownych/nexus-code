@@ -12,7 +12,7 @@ import {
   redactForPersistence,
   SensitivePersistenceError,
 } from "./core/persistence_protection.js";
-import { ensurePrivateDir, fsyncDirectoryDurably, writePrivateFile } from "./core/durable_file.js";
+import { createNewPrivateDir, ensurePrivateDir, fsyncDirectoryDurably, writePrivateFile } from "./core/durable_file.js";
 
 interface SnapshotEntry {
   kind: "file" | "symlink";
@@ -1096,19 +1096,22 @@ export class CheckpointManager {
       }
     }
 
+    if (!this.isGit) {
+      // Refuse a sensitive tree before creating a snapshot directory. A later
+      // rollback would remove the snapshot id and still leave `snapshots/`.
+      untrackedPaths = this.workspaceSnapshotPaths(this.workspace);
+      this.assertUntrackedEntriesSafe(untrackedPaths, this.workspace, allowSensitive);
+      untrackedFileModes = this.captureUntrackedFileModes(untrackedPaths, this.workspace);
+    }
+
     try {
       if (untrackedPaths.length > 0 || !gitRef) {
         const parent = path.join(this.checkpointDir, "snapshots");
         ensurePrivateDir(parent);
         const snapTarget = path.join(parent, id);
         // Own the directory before populating it or considering it for rollback.
-        fs.mkdirSync(snapTarget, { mode: 0o700 });
+        createNewPrivateDir(snapTarget);
         snapshotDir = snapTarget;
-        if (!gitRef) {
-          untrackedPaths = this.workspaceSnapshotPaths(this.workspace);
-          this.assertUntrackedEntriesSafe(untrackedPaths, this.workspace, allowSensitive);
-          untrackedFileModes = this.captureUntrackedFileModes(untrackedPaths, this.workspace);
-        }
         this.copyUntrackedEntries(untrackedPaths, this.workspace, snapTarget, allowSensitive);
         snapshotManifest.entries = this.snapshotEntries(untrackedPaths, snapTarget);
       }
