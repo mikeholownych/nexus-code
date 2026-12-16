@@ -53,7 +53,17 @@ test("stable promotion accepts only RC + synchronized version change", () => {
     assert.match(mismatchedPromotion.stderr, /stable version 9\.9\.10 does not match RC 9\.9\.9-rc\.1/);
 
     git("reset", "-q", "--hard", rc);
-    setVersion("09.9.9-rc.01");
+    // The synchronizer now rejects malformed versions. Construct invalid
+    // commits directly to exercise the independent promotion check.
+    const corruptRcVersion = (value: string) => {
+      for (const rel of ["package.json", "cli/package.json", "cli/package-lock.json", "core/Cargo.toml", "core/Cargo.lock"]) {
+        const file = path.join(repo, rel);
+        const before = fs.readFileSync(file, "utf8");
+        assert.ok(before.includes('"9.9.9-rc.1"'), rel);
+        fs.writeFileSync(file, before.replaceAll('"9.9.9-rc.1"', JSON.stringify(value)));
+      }
+    };
+    corruptRcVersion("09.9.9-rc.01");
     git("commit", "-qam", "invalid RC with leading zeroes");
     const malformedRc = git("rev-parse", "HEAD");
     setVersion("9.9.9");
@@ -61,7 +71,7 @@ test("stable promotion accepts only RC + synchronized version change", () => {
     assert.match(check(malformedRc, "HEAD").stderr, /RC version .* is not a release-candidate SemVer/);
 
     git("reset", "-q", "--hard", rc);
-    setVersion("09.9.9");
+    corruptRcVersion("09.9.9");
     git("commit", "-qam", "invalid stable version with leading zero");
     assert.match(check(rc, "HEAD").stderr, /stable version .* is not a stable SemVer/);
 
