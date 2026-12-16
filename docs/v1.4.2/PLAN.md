@@ -4,7 +4,9 @@
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
-**[IN_PROGRESS - codex] [owner: codex] DR166 D332–334** Follow DR165. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts`, `docs/v1.4.2/PLAN.md`. Verify production dependency edges and derive deterministic identity from the retained inventory and release.
+**[DONE - codex] [owner: codex] DR166 D332–334** Follow DR165. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts`, `docs/v1.4.2/PLAN.md`. Verify production dependency edges and derive deterministic identity from the retained inventory and release. Implementation a48cee704.
+
+Node 22 and 24 passed 12/12 security gates each. Build and two real merged CycloneDX validations exited 0 with 140 components and identical SHA-256 58793f4ba5d3fbf3d3698bac896a100ee8c9727147488a8fc5a6bd9c9ed0fce8 at epoch 1700000000. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[DONE - codex] [owner: codex] DR165 D331** from `da4ac8588`. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts` and `docs/v1.4.2/PLAN.md`. Generate the Cargo inventory in private per-run storage and preserve existing checkout files through failure, interruption and concurrent generation. Implementation 9564312f7, dc5e0e184.
 
