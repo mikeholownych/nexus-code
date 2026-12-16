@@ -118,7 +118,7 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 On both Node 22 and 24, DR28 passed 112/112 upgrade checks and DR29 passed 13/13 uninstall checks. CLI builds and the installer smoke with the verified v1.4.0 Linux archive exited 0. Combined Rust tree f3b34d34e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
-**[DONE - codex] [owner: codex] DR28 D50, D54** from `da4ac8588`. Scope `install.sh`, `cli/src/upgrade.ts`, `cli/src/upgrade_journal.ts`, `scripts/installer-smoke.sh`, `cli/test/upgrade.test.ts`, `cli/test/upgrade_transaction_recovery.test.ts` and `docs/v1.4.2/PLAN.md`. All launcher writers use exclusive `lib/nexus/.upgrade.lock` ownership with PID and token before inspecting mutable state. Only the matching owner releases the lock. Keep stale recovery under the existing reclaim guard. Implementation d4ec4fd05.
+**[DONE - codex] [owner: codex] DR28 D50, D54** from `da4ac8588`. Scope `install.sh`, `cli/src/upgrade.ts`, `cli/src/upgrade_journal.ts`, `scripts/installer-smoke.sh`, `cli/test/upgrade.test.ts`, `cli/test/upgrade_transaction_recovery.test.ts` and `docs/v1.4.2/PLAN.md`. All launcher writers use exclusive `lib/nexus/.upgrade.lock` ownership with PID and token before inspecting mutable state. Only the matching owner releases the lock. Keep stale recovery under the existing reclaim guard. Implementation d4ec4fd05. Scope also includes `cli/test/install_policy.test.ts` at 90e99cb3c and f03d24cc5. The source check expected a trap reset that would drop ownership. It passed 4/5 before on Node 24 and 5/5 after on both Node versions.
 
 ### DX
 
