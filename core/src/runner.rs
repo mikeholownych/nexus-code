@@ -279,39 +279,54 @@ impl BoundedCapture {
         }
         self.total += bytes.len() as u64;
         let mut rest = bytes;
-        if self.head.len() < Self::HALF {
-            let take = rest.len().min(Self::HALF - self.head.len());
+        // A four-byte UTF-8 scalar may extend three bytes beyond either display cut.
+        const RETAIN: usize = BoundedCapture::HALF + 3;
+        if self.head.len() < RETAIN {
+            let take = rest.len().min(RETAIN - self.head.len());
             self.head.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
         }
-        if rest.len() >= Self::HALF {
+        if rest.len() >= RETAIN {
             self.tail.clear();
-            self.tail.extend(&rest[rest.len() - Self::HALF..]);
+            self.tail.extend(&rest[rest.len() - RETAIN..]);
         } else {
-            let overflow = (self.tail.len() + rest.len()).saturating_sub(Self::HALF);
+            let overflow = (self.tail.len() + rest.len()).saturating_sub(RETAIN);
             self.tail.drain(..overflow);
             self.tail.extend(rest);
         }
     }
 
-    /// The captured text: whole when it fit, otherwise head and tail around a count of the bytes left out.
-    fn render(&self) -> String {
-        let (tail, _) = self.tail.as_slices();
-        let mut tail_bytes = tail.to_vec();
-        tail_bytes.extend_from_slice(self.tail.as_slices().1);
-        let kept = (self.head.len() + tail_bytes.len()) as u64;
-        if kept >= self.total {
-            let mut whole = self.head.clone();
-            whole.extend_from_slice(&tail_bytes);
-            String::from_utf8_lossy(&whole).into_owned()
-        } else {
-            let head = String::from_utf8_lossy(&self.head);
-            let tail = String::from_utf8_lossy(&tail_bytes);
-            format!(
-                "{head}\n\n... [TRUNCATED {} BYTES] ...\n\n{tail}",
-                self.total - kept
-            )
+    // Look only at the three bytes on each side. Never join bytes across the
+    // discarded middle or hide malformed input elsewhere in the captured text.
+    fn split_scalar(bytes: &[u8], cut: usize) -> std::ops::Range<usize> {
+        for start in cut - 3..cut {
+            let mut chunks = bytes[start..cut + 3].utf8_chunks();
+            if let Some(ch) = chunks.next().and_then(|chunk| chunk.valid().chars().next()) {
+                let end = start + ch.len_utf8();
+                if end > cut {
+                    return start..end;
+                }
+            }
         }
+        cut..cut
+    }
+
+    fn render(&self) -> String {
+        let mut bytes = Vec::with_capacity(self.head.len() + self.tail.len());
+        bytes.extend_from_slice(&self.head);
+        let (first, second) = self.tail.as_slices();
+        bytes.extend_from_slice(first);
+        bytes.extend_from_slice(second);
+        if self.total <= MAX_OUTPUT_CHARS as u64 {
+            return String::from_utf8_lossy(&bytes).into_owned();
+        }
+
+        let head_end = Self::split_scalar(&bytes, Self::HALF).start;
+        let tail_start = Self::split_scalar(&bytes, bytes.len() - Self::HALF).end;
+        let omitted = self.total - (head_end + bytes.len() - tail_start) as u64;
+        let head = String::from_utf8_lossy(&bytes[..head_end]);
+        let tail = String::from_utf8_lossy(&bytes[tail_start..]);
+        format!("{head}\n\n... [TRUNCATED {omitted} BYTES] ...\n\n{tail}")
     }
 }
 
@@ -1270,6 +1285,52 @@ mod tests {
             assert_eq!(text.contains("TRUNCATED"), meta.capture_truncated);
             assert!(!meta.decode_error);
         }
+    }
+
+    #[test]
+    fn display_cuts_omit_whole_utf8_scalars_and_count_their_bytes() {
+        for scalar in ["é", "雪", "🦀"] {
+            for split in 1..scalar.len() {
+                let left = "x".repeat(BoundedCapture::HALF - split);
+                let right = "y".repeat(BoundedCapture::HALF - (scalar.len() - split));
+                for gap in ["-", "a much longer discarded middle"] {
+                    let data = format!("{left}{scalar}{gap}{scalar}{right}");
+                    let mut cap = foreground_capture();
+                    for chunk in data.as_bytes().chunks(113) {
+                        cap.push(chunk);
+                    }
+                    let (text, meta) = cap.finish(StreamEnd::Eof);
+                    let omitted = gap.len() + 2 * scalar.len();
+                    assert_eq!(
+                        text,
+                        format!("{left}\n\n... [TRUNCATED {omitted} BYTES] ...\n\n{right}")
+                    );
+                    assert_eq!(meta.sha256, crate::file_ops::sha256_hex(data.as_bytes()));
+                    assert!(!meta.decode_error);
+                    assert!(meta.capture_truncated);
+                }
+            }
+        }
+        // Both cuts can land inside the same scalar when just one byte exceeds the cap.
+        let mut cap = BoundedCapture::new();
+        let left = "x".repeat(BoundedCapture::HALF - 1);
+        let right = "y".repeat(BoundedCapture::HALF - 2);
+        cap.push(format!("{left}🦀{right}").as_bytes());
+        assert_eq!(
+            cap.render(),
+            format!("{left}\n\n... [TRUNCATED 4 BYTES] ...\n\n{right}")
+        );
+    }
+
+    #[test]
+    fn malformed_boundary_bytes_are_not_silently_discarded() {
+        let mut cap = foreground_capture();
+        cap.push(&[b'x'; BoundedCapture::HALF - 1]);
+        cap.push(&[0xf0, b'-', 0x80]);
+        cap.push(&[b'y'; BoundedCapture::HALF - 1]);
+        let (text, meta) = cap.finish(StreamEnd::Eof);
+        assert!(meta.decode_error);
+        assert!(text.contains("�\n\n... [TRUNCATED 1 BYTES] ...\n\n�"));
     }
 
     #[test]
