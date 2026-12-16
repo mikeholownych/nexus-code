@@ -320,6 +320,7 @@ impl BoundedCapture {
         cut..cut
     }
 
+    /// The captured text: whole when it fit, otherwise head and tail around a count of the bytes left out.
     fn render(&self) -> String {
         self.display_parts().0
     }
