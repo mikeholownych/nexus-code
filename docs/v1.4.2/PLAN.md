@@ -133,6 +133,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR88 · D174–175** after #1437 at `fa76e604a`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve Git refusals and unrelated registrations. Add optional `checkoutRemoved?: true` on discard failure after checkout removal so the agent can distinguish a retained branch from a live checkout without parsing Git errors. **Integration gate for Claude** in `cli/src/agent.ts:1409–1415` return on success or checkoutRemoved before restoring a binding. D176 merge recovery and durable restart tests remain open.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR89 · D177–178** after #1438 at `9bc6a63fb`. Scope `cli/src/worktree.ts`, `cli/test/worktrunk_review.test.ts`, `docs/v1.4.2/PLAN.md`. Require positive checkout identity before reporting a clean task and show direct task registrations with actual branch and lock state. Add optional WorktreeInfo.isDetached to distinguish a detached display label from a branch with that literal name. Manual checks rose from 6/12 to 12/12 per Node version.
+
 ### Integration order
 
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.

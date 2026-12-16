@@ -806,3 +806,54 @@ test("a commit that only survives in the HEAD reflog after the guard switch is k
     assert.equal(git(dir, "rev-parse", "HEAD@{1}"), lost);
   } finally { f.cleanup(); }
 });
+
+test("DR89: retain unavailable, renamed and detached tasks in the post-turn decision", () => {
+  const f = fixture();
+  try {
+    const manager = new WorktreeManager(f.repo);
+    const task = manager.createWorktree("retain");
+    const dir = task.worktreePath;
+    const retain = () => manager.hasChanges(task.taskId);
+    assert.equal(retain(), false);
+    fs.writeFileSync(path.join(dir, "untracked"), "dirty");
+    assert.equal(retain(), true);
+    fs.unlinkSync(path.join(dir, "untracked"));
+
+    git(dir, "switch", "--detach");
+    const head = commitFile(dir, "only-here", "preserve", "detached work");
+    if (!retain()) manager.discardWorktree(task.taskId);
+    assert.equal(retain(), true);
+    assert.equal(git(dir, "rev-parse", "HEAD"), head);
+    assert.equal(fs.readFileSync(path.join(dir, "only-here"), "utf8"), "preserve");
+    const [detached] = manager.listWorktrees();
+    assert.equal(detached.isDetached, true);
+    assert.equal(detached.branch, "(detached)");
+    assert.equal(detached.headSha, head);
+
+    git(dir, "switch", "-c", "other", task.branch);
+    assert.equal(retain(), true);
+    assert.equal(manager.listWorktrees()[0].branch, "other");
+    git(dir, "switch", task.branch);
+    fs.renameSync(dir, dir + "-away");
+    assert.equal(retain(), true);
+    fs.renameSync(dir + "-away", dir);
+    assert.equal(retain(), false);
+  } finally { f.cleanup(); }
+});
+
+test("DR89: inventory reports locked direct tasks and excludes adjacent and nested paths", () => {
+  const f = fixture();
+  try {
+    const manager = new WorktreeManager(f.repo);
+    const task = manager.createWorktree("direct");
+    const base = manager.getWorktreesBaseDir();
+    git(f.repo, "worktree", "add", "--detach", path.join(base + "-other", "extra"));
+    git(f.repo, "worktree", "add", "--detach", path.join(base, "under", "nested"));
+    git(f.repo, "worktree", "lock", "--reason", "keep", task.worktreePath);
+    const entries = manager.listWorktrees();
+    assert.deepEqual(entries.map(entry => entry.taskId), [task.taskId]);
+    assert.equal(entries[0].branch, task.branch);
+    assert.equal(entries[0].isLocked, true);
+    assert.equal(entries[0].isDetached, false);
+  } finally { f.cleanup(); }
+});
