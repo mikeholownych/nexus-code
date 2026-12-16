@@ -275,8 +275,8 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
         if (!configStat.isDirectory() || configStat.isSymbolicLink() || fs.realpathSync(configParent) !== configParent) {
           throw new Error("Operator config directory is redirected; state purge was refused.");
         }
-      } catch (error: any) {
-        if (error?.code !== "ENOENT") throw error;
+      } catch (error) {
+        if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
       }
     }
     for (const target of purgeTargets) {
