@@ -48,6 +48,17 @@ function contentSignature(workspace: string, candidate: string, signature: strin
   } catch { return undefined; }
 }
 
+function fingerprintFiles(workspace: string, stats: [string, string][]): string | undefined {
+  let remaining = FINGERPRINT_BYTES;
+  for (const entry of stats) {
+    const evidence = contentSignature(workspace, entry[0], entry[1], remaining);
+    if (!evidence) return undefined;
+    remaining -= evidence.size;
+    entry[1] = evidence.key;
+  }
+  return JSON.stringify([workspace, stats]);
+}
+
 const PATH_ARGUMENTS = ["path", "file_path", "paths", "files", "dir", "directory"];
 
 /**
@@ -85,14 +96,7 @@ export function readFingerprint(call: ToolCall, workspace: string, stateIdentity
     if (signature) stats.push([candidate, signature]);
     else if (name !== "run_command") return undefined;
   }
-  let remaining = FINGERPRINT_BYTES;
-  for (const entry of stats) {
-    const evidence = contentSignature(workspace, entry[0], entry[1], remaining);
-    if (!evidence) return undefined;
-    remaining -= evidence.size;
-    entry[1] = evidence.key;
-  }
-  return stats.length ? JSON.stringify([workspace, stats]) : stateIdentity();
+  return stats.length ? fingerprintFiles(workspace, stats) : stateIdentity();
 }
 
 /** One instance per operator prompt. Reserve synchronously so parallel reads cannot race. */
