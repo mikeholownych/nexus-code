@@ -133,7 +133,7 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 
 ## Coordination and review
 
-**[IN_PROGRESS - codex] [owner: codex] DR74 · D145–147** from `b8f23fc22`. Integrate only after DR73 (#1400) passes. Scope `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_state.rs`, `docs/v1.4.2/PLAN.md` and DR74 evidence. Preserve drafts and forwarded arguments. Require the new sidecar’s session state before submitting.
+**[IN_PROGRESS - codex] [owner: codex] DR74 · D145–147** from `b8f23fc22`. Integrate only after DR73 (#1400) passes. Scope `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_state.rs`, `cli/test/tui_startup_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR74 evidence. Preserve drafts and forwarded arguments. Require the new sidecar’s session state before submitting.
 
 1. Fetch `origin/release/v1.4.2` before each slice and record the exact base SHA. Verify the PR targets `release/v1.4.2` and that CI tested its current merge candidate. At the baseline above, [AGENTS.md](../../AGENTS.md#release-branches-from-v130) still names v1.4.1. Reconcile that repository-wide guidance before implementation. Earlier release scope and publication authority remain unchanged.
 2. Assign one accountable integrator to coordinate release, Desktop, runtime/security and remediation reviewers. Estimate after the first representative safety, UI, SSH and packaging slices using measured review and CI times. Report blocked dependencies and observed throughput by track, never a fictitious completion date.
