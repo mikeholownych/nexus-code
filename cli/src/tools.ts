@@ -834,7 +834,6 @@ interface WorkerChannel {
   pending: Map<number, { resolve: (res: ExecutionResult) => void; timeoutTimer: NodeJS.Timeout; toolName: string }>;
   buffer: string;
   handshakePromise: Promise<{ version: string; protocol: number }> | null;
-  handshakeError: Error | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
   cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
@@ -845,7 +844,7 @@ interface FallbackWorker {
   stopped: Promise<void>;
 }
 
-const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null, cleanupByProcess: new Map() });
+const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, cleanupByProcess: new Map() });
 
 function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform !== "win32" && worker.pid !== undefined) {
@@ -1221,7 +1220,6 @@ export class RustCoreBridge {
     }
     channel.pending.clear();
     channel.handshakePromise = null;
-    channel.handshakeError = null;
 
     try {
       worker.stdin?.end();
@@ -1326,7 +1324,6 @@ export class RustCoreBridge {
   public resetHandshake(): void {
     for (const channel of [this.channels.primary, this.channels.files]) {
       channel.handshakePromise = null;
-      channel.handshakeError = null;
     }
   }
 
@@ -1335,55 +1332,51 @@ export class RustCoreBridge {
    * version and release version via the `hello` JSON-RPC method.
    */
   public async ensureHandshake(channel: WorkerChannel = this.channelFor("read_file")): Promise<{ version: string; protocol: number }> {
-    if (channel.handshakeError) {
-      throw channel.handshakeError;
-    }
     if (channel.handshakePromise) {
       return channel.handshakePromise;
     }
 
-    channel.handshakePromise = (async () => {
-      try {
-        const result = await this.executeViaRpc("hello", {}, { ignoreTurnSignal: true, channel });
-        if (!result) {
-          throw new Error("Failed to communicate with core engine during startup handshake.");
-        }
-        if (!result.success) {
-          throw new Error(`Core engine handshake failed: ${result.error || "Unknown error"}`);
-        }
-        let data: any;
-        try {
-          data = JSON.parse(result.output);
-        } catch {
-          throw new Error(`Invalid JSON in core engine hello handshake response: ${result.output}`);
-        }
-        const coreProtocol = data.protocol;
-        const coreVersion = data.version;
-        const expectedVersion = getBuildIdentity().version;
-
-        if (coreProtocol !== CORE_PROTOCOL_VERSION) {
-          throw new Error(
-            `Engine protocol mismatch: core engine reports protocol ${coreProtocol}, but CLI expects ${CORE_PROTOCOL_VERSION}. Run 'make build' to update.`
-          );
-        }
-        if (expectedVersion !== "unknown" && coreVersion !== expectedVersion) {
-          throw new Error(
-            `Engine version mismatch: core engine reports version ${coreVersion}, but CLI is ${expectedVersion}. Run 'make build' to update.`
-          );
-        }
-        // CS-10 phase 2: a worker launched as the files worker must say it refuses commands. A core that ignores
-        // `--files-only` would otherwise be trusted with the role.
-        if (this.roleOf(channel) === "files" && data.files_only !== true) {
-          throw new Error("Engine role mismatch: the files worker did not report files-only mode. Run 'make build' to update the core.");
-        }
-        return { version: coreVersion, protocol: coreProtocol };
-      } catch (err: any) {
-        channel.handshakeError = err;
-        this.cleanupChannel(channel);
-        throw err;
+    const handshake = (async () => {
+      const result = await this.executeViaRpc("hello", {}, { ignoreTurnSignal: true, channel });
+      if (!result) {
+        throw new Error("Failed to communicate with core engine during startup handshake.");
       }
-    })();
+      if (!result.success) {
+        throw new Error(`Core engine handshake failed: ${result.error || "Unknown error"}`);
+      }
+      let data: any;
+      try {
+        data = JSON.parse(result.output);
+      } catch {
+        throw new Error(`Invalid JSON in core engine hello handshake response: ${result.output}`);
+      }
+      const coreProtocol = data.protocol;
+      const coreVersion = data.version;
+      const expectedVersion = getBuildIdentity().version;
 
+      if (coreProtocol !== CORE_PROTOCOL_VERSION) {
+        throw new Error(
+          `Engine protocol mismatch: core engine reports protocol ${coreProtocol}, but CLI expects ${CORE_PROTOCOL_VERSION}. Run 'make build' to update.`
+        );
+      }
+      if (expectedVersion !== "unknown" && coreVersion !== expectedVersion) {
+        throw new Error(
+          `Engine version mismatch: core engine reports version ${coreVersion}, but CLI is ${expectedVersion}. Run 'make build' to update.`
+        );
+      }
+      // CS-10 phase 2: a worker launched as the files worker must say it refuses commands. A core that ignores
+      // `--files-only` would otherwise be trusted with the role.
+      if (this.roleOf(channel) === "files" && data.files_only !== true) {
+        throw new Error("Engine role mismatch: the files worker did not report files-only mode. Run 'make build' to update the core.");
+      }
+      return { version: coreVersion, protocol: coreProtocol };
+    })().catch((error: unknown) => {
+      // Disconnect may already have cleared this generation and started another.
+      if (channel.handshakePromise === handshake) this.cleanupChannel(channel);
+      throw error;
+    });
+
+    channel.handshakePromise = handshake;
     return channel.handshakePromise;
   }
 
@@ -1448,6 +1441,10 @@ export class RustCoreBridge {
         await this.ensureHandshake(channel);
       } catch (err: any) {
         return { success: false, output: "", error: err.message };
+      }
+      // Hello is shared, but this caller may have been cancelled while it waited.
+      if (signal?.aborted) {
+        return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
       }
     }
 
