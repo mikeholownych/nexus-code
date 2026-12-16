@@ -96,6 +96,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
 
+**[IN_PROGRESS - codex] [owner: codex] DM1 cross-codec parity** from `415c39d72` after #1399. Scope `core/tests/memory_parity.rs`, `core/tests/fixtures/memory_v1.json`, `cli/src/core/memory_schema.ts`, `cli/test/memory_schema.test.ts`, `docs/evidence/v1.4.2/DM1/parity/` and `docs/v1.4.2/PLAN.md`. Validate the four Rust formats against the strict sidecar mirror using shared bytes. No store, trust, admission, prompt or session changes.
+
 Implement [bounded storage and schemas](../DURABLE_MEMORY_V1_4_2.md#bounded-storage-and-recovery), [retention](../DURABLE_MEMORY_V1_4_2.md#deterministic-writes-and-retention) and [admission and isolation](../DURABLE_MEMORY_V1_4_2.md#prompt-admission-and-operator-control) in the phases below. DM1–5 deliver M1–3, C3, Q1 and DX1 within the existing 13 priorities. Keep execution unlimited by default. Every phase starts with failing controls and ends with independent evidence in `docs/evidence/v1.4.2/DM<n>/<attempt>/`.
 
 | Phase | Targets and dependencies | Required unit and integration exit |
