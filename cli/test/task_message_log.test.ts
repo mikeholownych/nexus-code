@@ -6,7 +6,9 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import type { ChatMessage } from "../src/types.js";
-import { appendTaskMessages, MAX_TASK_MESSAGE_LOG_BYTES, readTaskMessages, TaskMessageLogError, TaskMessageLogLimitError, type TaskMessageCursor } from "../src/core/task_message_log.js";
+import { acquireFileGuard, releaseFileGuard } from "../src/core/file_guard.js";
+import { STATE_STORE_GUARD_FILE } from "../src/core/state_store_guard.js";
+import { appendTaskMessages, updateTaskMessages, MAX_TASK_MESSAGE_LOG_BYTES, readTaskMessages, TaskMessageLogError, TaskMessageLogLimitError, type TaskMessageCursor } from "../src/core/task_message_log.js";
 
 const task = "message-log-fixture";
 const message = (content: string): ChatMessage => ({ role: "user", content });
@@ -179,7 +181,7 @@ test("append-heavy ancestry recovery visits introduced messages without repeated
   let cursor: TaskMessageCursor | null = null;
   let offset = 0;
   for (let index = 0; index < revisions; index++) {
-    const bytes = Buffer.from(JSON.stringify({ schemaVersion: 2, taskId: task, revision: `revision-${index}`,
+    const bytes: Buffer = Buffer.from(JSON.stringify({ schemaVersion: 2, taskId: task, revision: `revision-${index}`,
       parent: cursor, keep: index, append: [message(`complexity-entry-${index}`)] }));
     parts.push(Buffer.from("\n"), bytes, Buffer.from("\n"));
     cursor = { schemaVersion: 2, sha256: createHash("sha256").update(bytes).digest("hex"), offset: offset + 1, bytes: bytes.length, count: index + 1 };
@@ -258,5 +260,63 @@ test("the journal path must still name the synced file before returning a cursor
   }
   assert.equal(replaced, true);
   assert.equal(fs.readFileSync(file, "utf8"), "replacement");
+  assert.deepEqual(readTaskMessages(saved, task, parent), initial);
+}));
+
+test("direct appenders hold the store guard while authenticating their parent", () => fixture(file => {
+  const lock = path.join(path.dirname(file), STATE_STORE_GUARD_FILE);
+  const initial = [message("first")];
+  const next = [...initial, message("second")];
+  const parent = appendTaskMessages(file, task, null, [], initial);
+  assert.ok(parent);
+  const open = fs.openSync;
+  for (const append of [
+    () => appendTaskMessages(file, task, parent, initial, next),
+    () => updateTaskMessages(file, task, parent, next),
+  ]) {
+    let observed = false;
+    fs.openSync = (name, flags, mode) => {
+      if (name === file && !observed) {
+        observed = true;
+        const competing = acquireFileGuard(lock);
+        try { assert.equal(competing, null); }
+        finally { releaseFileGuard(competing); }
+      }
+      return open(name, flags, mode);
+    };
+    syncBuiltinESMExports();
+    let committed: TaskMessageCursor | null;
+    try { committed = append(); }
+    finally { fs.openSync = open; syncBuiltinESMExports(); }
+    assert.equal(observed, true);
+    assert.deepEqual(readTaskMessages(file, task, committed), next);
+    const after = acquireFileGuard(lock);
+    try { assert.ok(after); }
+    finally { releaseFileGuard(after); }
+  }
+}));
+
+test("a replacement between parent verification and append receives no child delta", () => fixture((file, root) => {
+  const saved = path.join(root, "committed");
+  const initial = [message("first")];
+  const parent = appendTaskMessages(file, task, null, [], initial);
+  assert.ok(parent);
+  const open = fs.openSync;
+  fs.openSync = (name, flags, mode) => {
+    if (name === file && typeof flags === "number" && (flags & fs.constants.O_APPEND)) {
+      fs.renameSync(file, saved);
+      fs.writeFileSync(file, "foreign\n", { mode: 0o600 });
+    }
+    return open(name, flags, mode);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => updateTaskMessages(file, task, parent, [...initial, message("second")]),
+      /journal changed during publication/);
+  } finally {
+    fs.openSync = open;
+    syncBuiltinESMExports();
+  }
+  assert.equal(fs.readFileSync(file, "utf8"), "foreign\n");
   assert.deepEqual(readTaskMessages(saved, task, parent), initial);
 }));
