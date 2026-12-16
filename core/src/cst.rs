@@ -88,12 +88,21 @@ struct LexicalState {
     raw_hashes: Option<usize>,
     py_depth: usize,
     ts_control_parens: Vec<bool>,
-    ts_control_keyword: bool,
-    ts_body: bool,
+    ts_previous: TsToken,
     py_join: bool,
     py_colon: bool,
     doc: bool,
     quote: Option<&'static str>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum TsToken {
+    #[default]
+    Other,
+    Dot,
+    Member,
+    Control,
+    Body,
 }
 
 fn ends_keyword(prefix: &str, word: &str) -> bool {
@@ -169,27 +178,32 @@ fn regex_suffixes(line: &str) -> Vec<u8> {
 impl LexicalState {
     // Track control headers during the existing forward scan. Looking back for
     // a matching '(' would rescan nested expressions and count quoted parens.
-    fn ts_token(&mut self, prefix: &str, ch: char) {
-        if ch.is_whitespace() {
-            return;
+    fn ts_token(&mut self, rest: &str) -> usize {
+        // Consume the whole identifier so a property after a dot cannot be
+        // mistaken for a keyword, even across whitespace, comments or lines.
+        let word = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$');
+        let len = rest.len() - rest.trim_start_matches(word).len();
+        if len > 0 {
+            self.ts_previous = match &rest[..len] {
+                _ if self.ts_previous == TsToken::Dot => TsToken::Member,
+                "if" | "for" | "while" => TsToken::Control,
+                "else" | "do" => TsToken::Body,
+                _ => TsToken::Other,
+            };
+            return len;
         }
-        self.ts_body = match ch {
+        self.ts_previous = match rest.chars().next().unwrap() {
+            ch if ch.is_whitespace() || ch == '!' => self.ts_previous,
+            '.' => TsToken::Dot,
             '(' => {
-                self.ts_control_parens.push(self.ts_control_keyword);
-                false
+                self.ts_control_parens
+                    .push(self.ts_previous == TsToken::Control);
+                TsToken::Other
             }
-            ')' => self.ts_control_parens.pop().unwrap_or(false),
-            '!' => self.ts_body,
-            'e' => ends_keyword(prefix, "else"),
-            'o' => ends_keyword(prefix, "do"),
-            _ => false,
+            ')' if self.ts_control_parens.pop().unwrap_or(false) => TsToken::Body,
+            _ => TsToken::Other,
         };
-        self.ts_control_keyword = match ch {
-            'f' => ends_keyword(prefix, "if"),
-            'r' => ends_keyword(prefix, "for"),
-            'e' => ends_keyword(prefix, "while"),
-            _ => false,
-        };
+        0
     }
 
     fn classify<'a>(&mut self, line: &'a str, ext: &str) -> SourceLine<'a> {
@@ -317,10 +331,13 @@ impl LexicalState {
                         _ => {}
                     }
                 }
-                let at_body = typescript && self.ts_body;
+                let previous = self.ts_previous;
                 if typescript {
-                    let ch = rest.chars().next().unwrap();
-                    self.ts_token(&trimmed[..trimmed.len() - rest.len() + ch.len_utf8()], ch);
+                    let consumed = self.ts_token(rest);
+                    if consumed > 0 {
+                        rest = &rest[consumed..];
+                        continue;
+                    }
                 }
                 if matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
                     && rest.starts_with('/')
@@ -330,7 +347,8 @@ impl LexicalState {
                     if closable
                         .as_ref()
                         .is_none_or(|bits| bits[at / 8] & (1 << (at % 8)) != 0)
-                        && (at_body || can_start_regex(prefix, typescript))
+                        && previous != TsToken::Member
+                        && (previous == TsToken::Body || can_start_regex(prefix, typescript))
                     {
                         if let Some(tail) = after_regex_literal(rest) {
                             rest = tail;
@@ -839,6 +857,22 @@ pub async fn live<'a>() {}"###,
         for prefix in ["const ok = !", "return !!", "const x = !!", "x && !"] {
             let code = format!("{prefix} /`/.test(s);\nexport function live() {{}}");
             assert_eq!(parse_cst_content(&code, "a.tsx", None, "tsx").len(), 1);
+        }
+    }
+
+    #[test]
+    fn control_words_after_member_access_still_divide() {
+        for gap in [" ", " /* comment */ ", "\n", " // comment\n"] {
+            for member in ["do", "else", "if(a)", "for(a)", "while(a)", "return"] {
+                let code = format!(
+                    "const value = obj.{gap}{member} / `x/y`.length;\nexport function live() {{}}"
+                );
+                for limit in [None, Some(10)] {
+                    let found = declarations(&code, "a.ts", None, "ts", limit);
+                    assert_eq!(found.len(), 1, "{gap:?} {member}");
+                    assert_eq!(found[0].name, "live");
+                }
+            }
         }
     }
 
