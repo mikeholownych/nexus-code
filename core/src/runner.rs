@@ -1055,13 +1055,25 @@ fn wait_for_background_exit(
     child.try_wait()
 }
 
-/// Keep the leader unreaped until escalation completes. A successful
-/// try_wait during grace could both release the numeric process group ID
-/// before KILL and cut short a surviving descendant's TERM handler.
-/// This does not cover descendants that leave the original group.
+/// Best-effort process-group cleanup: SIGTERM first, then SIGKILL after a grace period. A numeric
+/// PGID does not identify the original group after it becomes empty. A reused ID may already refer
+/// to another group before a signal, or may be reused between signals, so cleanup can target a
+/// different group. This is best-effort cleanup, not an identity-preserving isolation boundary.
+/// Always reaps the shell.
 fn terminate_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
-    registry::end_groups(&[child.id() as libc::pid_t], Duration::from_millis(500));
+    {
+        let pgid = child.id() as libc::pid_t;
+        unsafe { libc::killpg(pgid, libc::SIGTERM) };
+        let grace = Instant::now();
+        while grace.elapsed() < Duration::from_millis(500) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    }
     #[cfg(not(unix))]
     {
         let _ = child.kill();

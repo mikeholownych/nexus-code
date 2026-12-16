@@ -75,11 +75,13 @@ active commands before waiting. The Rust regression checks EOF on each
 transport for both cleanup owners.
 
 With a pipe leader that exits on TERM and a descendant that writes a line
-after 150 ms, the first disconnect fix lost that line at 1025 ms. The final
-worker preserved the line and timed out at 1516 ms for the same one-second
+after 150 ms, the first disconnect fix lost that line at 1025 ms. The intermediate
+worker at 8744b9cdc preserved the line and timed out at 1516 ms for the same one-second
 deadline. Reserving the pipe leader can consume the full existing 500 ms
 grace even on prompt leader exit. The changed-file formatting gate, locked
 workspace test compilation, binary build and strict Clippy exited 0.
 This verifies existing registered foreground requests on Linux. Launch
 races, already reaped leaders, service ownership and remote disconnects
 need separate evidence.
+
+The integration check found the same pipe timeout fix already implemented in #1416. Removed the duplicate helper change and redundant test from this branch. Apply #1416 first. The pipe leader cleanup guarantee requires that dependency.
