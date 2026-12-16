@@ -56,3 +56,30 @@ Every worker exited 0. All five prior direct controls passed again. The elapsed 
 On combined tree `d66ba0b8611ec4314b4ff0c6e789b9f2911a39ea` the same fixture with pty false reported both cancellation and timeout in all three timing cases. A cancel after 2080 ms was accepted and two cleanup lines were observed. The worker exited 0 in each case.
 
 At `1792287a0b4fd12152f190f1da160f6074330861` the four controls above passed for both pipes and PTYs, including a single cleanup line and refused late cancellation in each mode. All eight workers exited 0. The foreground guard now spans both modes. Long-lived services, lingering groups, detached sessions and remote hosts remain outside this guarantee. The locked workspace test compilation, strict Clippy, binary build and changed-file format check exited 0. Full local execution remains pending.
+
+## Disconnect during escalation
+
+At 2a10b1d9b, direct RPC calls used a finite Python child holding an exclusive
+file lock. It ignored HUP and appended a byte on TERM. After observing TERM,
+close input or send SIGTERM to the worker during cancel or timeout. Both
+pipes and PTYs failed all four permutations. Each worker exited while the
+lock was still held (0/8, replay exit 1). The fixture waited for natural
+child exit. An earlier input-close control had covered an active command
+before cancellation started.
+
+At 8744b9cdca4dbbb931fbc24cb8ef4263afe9a283 all eight permutations passed
+(exit 0). The lock was available after worker exit and exactly one TERM
+byte was present. Worker status was 0 on EOF and 143 on SIGTERM. Shutdown
+waits outside the registry lock for existing escalation. It signals other
+active commands before waiting. The Rust regression checks EOF on each
+transport for both cleanup owners.
+
+With a pipe leader that exits on TERM and a descendant that writes a line
+after 150 ms, the first disconnect fix lost that line at 1025 ms. The final
+worker preserved the line and timed out at 1516 ms for the same one-second
+deadline. Reserving the pipe leader can consume the full existing 500 ms
+grace even on prompt leader exit. The changed-file formatting gate, locked
+workspace test compilation, binary build and strict Clippy exited 0.
+This verifies existing registered foreground requests on Linux. Launch
+races, already reaped leaders, service ownership and remote disconnects
+need separate evidence.
