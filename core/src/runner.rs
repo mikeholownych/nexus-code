@@ -1798,6 +1798,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn startup_wait_error_reaps_the_child_and_forgets_the_service() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "failed-service";
+        let mut pid = None;
+        let failure = run_with_startup_wait(
+            RunCommandArgs {
+                command: "exec sleep 5".into(),
+                background: true,
+                service_name: Some(key.into()),
+                ..Default::default()
+            },
+            &std::env::current_dir().unwrap(),
+            Some(key),
+            |child, _| {
+                pid = Some(child.id() as libc::pid_t);
+                Err(std::io::Error::other("simulated wait failure"))
+            },
+        )
+        .unwrap_err();
+        assert!(failure.contains("simulated wait failure"));
+        assert_eq!(unsafe { libc::kill(pid.unwrap(), 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        assert!(!cancel_command(key, Duration::ZERO));
+        assert!(list_services().iter().all(|service| service.name != key));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cancellation_during_service_startup_cannot_report_success() {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let key = "starting-service";
