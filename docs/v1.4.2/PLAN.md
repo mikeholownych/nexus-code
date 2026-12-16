@@ -1,5 +1,7 @@
 # Nexus Code v1.4.2 — implementation plan
 
+**[IN_PROGRESS - codex] [owner: codex] DR12 D18, D19** Scope `action/action.yml`, `action/verify/action.yml`, `cli/test/examples.test.ts`, `cli/test/verify_action.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve CLI status under runner errexit, isolate each default artifact, and advertise only a newly created or changed receipt.
+
 **Planning only · 15 December 2026 · 0 of 513 defect contracts qualified here · Desktop unimplemented**
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
