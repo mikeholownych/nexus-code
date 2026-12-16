@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -86,6 +87,31 @@ export function recordEvaluationReceiptIfIdentified(
     },
     materialDependencies: [],
   });
+}
+
+/** Capture the final pre-test tree without staging anything in the agent's
+ * index. Starting from its index retains forced additions and staged deletes. */
+function evaluationPatch(cwd: string, base: string): string {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), "eval-index-"));
+  try {
+    const index = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+      { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trimEnd();
+    const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, "index") };
+    fs.copyFileSync(index, env.GIT_INDEX_FILE);
+    const options = { cwd, env, stdio: "pipe" as const };
+    const paths = ["--", ".", ":(top,exclude).nexus"];
+    // A literal .nexus prefix makes git add reject the ignored directory.
+    // Start with a glob so Git prunes state without an explicit ignored path.
+    execFileSync("git", ["add", "-A", "--", ".", ":(top,exclude,glob)[.]nexus/**"], options);
+    const patch = execFileSync("git", ["diff", "--cached", "--binary", "--full-index",
+      "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
+      base, ...paths], options);
+    return new TextDecoder("utf-8", { fatal: true }).decode(patch);
+  } catch {
+    throw new Error("Evaluation candidate patch could not be captured");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /** SWE-bench accepts lists or JSON-encoded lists of exact test names.
@@ -233,7 +259,6 @@ export class BenchmarkEvaluator {
       if (turn?.execution === "INTERRUPTED") throw new Error("Evaluation interrupted");
 
       // 2. Inspect candidate identity and patch diff directly from evaluated candidate workspace
-      let patchDiff = "";
       let candidateIdentity: CandidateIdentity | undefined;
       let candidateIdentityIssue: string | undefined;
       let validationReceipt: ValidationReceipt | undefined;
@@ -246,20 +271,9 @@ export class BenchmarkEvaluator {
         console.log(pc.yellow(candidateIdentityIssue));
       }
 
-      try {
-        patchDiff = execFileSync("git", ["diff", `${diffBase}..HEAD`], {
-          cwd: evalWorkspace,
-          encoding: "utf-8",
-          stdio: ["ignore", "pipe", "ignore"],
-        });
-        if (!patchDiff.trim()) {
-          patchDiff = execFileSync("git", ["diff", diffBase], {
-            cwd: evalWorkspace,
-            encoding: "utf-8",
-            stdio: ["ignore", "pipe", "ignore"],
-          });
-        }
-      } catch {}
+      // 3. Freeze the complete candidate before injecting benchmark tests.
+      checkBinding(wt);
+      const patchDiff = evaluationPatch(evalWorkspace, diffBase);
 
       // 4. If gold test patch exists, apply test patch to verify fix
       if (instance.test_patch) {

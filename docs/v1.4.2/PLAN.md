@@ -4,6 +4,8 @@
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
+**[IN_PROGRESS - codex] [owner: codex] DR20 D35** Follow DR19 at `fada6cfc3`. Scope `cli/src/evaluator.ts`, `cli/test/evaluator.test.ts`, `docs/v1.4.2/PLAN.md`. Capture the complete candidate before injecting tests and report capture errors.
+
 **[IN_PROGRESS - codex] [owner: codex] DR19 D33, D34** Follow DR18 at `5bcec6ab2`. Scope `cli/src/evaluator.ts`, `cli/test/evaluator.test.ts`, `docs/v1.4.2/PLAN.md`. Require an identified change, verifier exit 0, actual test evidence and successful gold test application before recording a pass. Preserve the pre-test candidate patch.
 
 **[IN_PROGRESS - codex] [owner: codex] DR18 D30–32** Scope `cli/src/evaluator.ts`, `cli/test/evaluator.test.ts`, `docs/v1.4.2/PLAN.md`. Require an isolated checkout at the frozen base before dispatch. Validate checkout ownership during cleanup and propagate setup and disposal errors. Keep legacy scores unqualified pending DR19–20.

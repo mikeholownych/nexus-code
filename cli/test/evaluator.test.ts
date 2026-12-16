@@ -326,3 +326,71 @@ for (const scenario of ["no verifier", "no changes", "empty", "skipped", "timeou
     assert.equal(fs.readFileSync(spec, "utf8"), "// base\n");
   });
 }
+
+for (const scenario of ["older", "omitted", "untracked", "no-op", "unavailable"]) {
+  test("DR20 candidate replay: " + scenario, async t => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "candidate-")));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "config", "user.name", "Fixture");
+    git(repo, "config", "user.email", "fixture@example.invalid");
+    for (const name of ["old", "delete", "edit", "commit"]) fs.writeFileSync(path.join(repo, name), name + "\n");
+    fs.writeFileSync(path.join(repo, ".gitignore"), "*.local\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "base");
+    const base = git(repo, "rev-parse", "HEAD").trim();
+    if (scenario === "older") {
+      fs.writeFileSync(path.join(repo, "later"), "later");
+      git(repo, "add", "-A");
+      git(repo, "commit", "-qm", "later");
+    }
+    let expected = git(repo, "rev-parse", base + "^{tree}");
+    t.mock.method(AutonomousAgent.prototype, "run", async function (this: AutonomousAgent) {
+      const cwd = this.getConfig().workspace;
+      const write = (name: string, content: string | Buffer) => fs.writeFileSync(path.join(cwd, name), content);
+      fs.mkdirSync(path.join(cwd, ".nexus"), { recursive: true });
+      write(".nexus/runtime", "private");
+      write("ignored.local", "cache");
+      if (scenario === "unavailable") {
+        fs.writeFileSync(git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index").trim(), "broken");
+      } else if (scenario !== "no-op") {
+        if (scenario !== "untracked") {
+          write("commit", "committed\n");
+          git(cwd, "commit", "-qm", "candidate", "--", "commit");
+          git(cwd, "mv", "old", "new name");
+          write("forced.local", "intended");
+          git(cwd, "add", "-f", "forced.local");
+          fs.unlinkSync(path.join(cwd, "delete"));
+          write("edit", "final\n");
+        }
+        write("added.bin", Buffer.from([0, 255, 1]));
+        const index = path.join(repo, "expected-index");
+        fs.copyFileSync(git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index").trim(), index);
+        const env = { ...process.env, GIT_INDEX_FILE: index };
+        execFileSync("git", ["add", "-A", "--", "added.bin", ...(scenario === "untracked" ? [] : ["edit", "delete"])], { cwd, env });
+        expected = execFileSync("git", ["write-tree"], { cwd, env, encoding: "utf8" });
+        fs.unlinkSync(index);
+      }
+      return { execution: "COMPLETED" };
+    });
+    const summary = await new BenchmarkEvaluator(repo).runBenchmark([{
+      instance_id: "candidate", repo: "fixture", problem_statement: "edit",
+      base_commit: scenario === "older" ? base : undefined,
+    }], buildConfig({ workspace: repo, model: "fixture", endpoint: "http://127.0.0.1:1/v1" }));
+    const [row] = summary.results;
+    assert.equal(git(repo, "status", "--porcelain"), "");
+    assert.equal(row.validationReceipt, undefined);
+    if (scenario === "unavailable") {
+      assert.match(row.error ?? "", /candidate patch/i);
+      return;
+    }
+    assert.equal(row.error, undefined);
+    const patch = row.patchDiff!;
+    assert.doesNotMatch(patch, /\.nexus|ignored\.local/);
+    if (scenario === "no-op") return assert.equal(patch, "");
+    git(repo, "read-tree", base);
+    execFileSync("git", ["apply", "--cached", "-"], { cwd: repo, input: patch });
+    assert.equal(git(repo, "write-tree"), expected);
+  });
+}
