@@ -35,6 +35,8 @@ The stages describe when evidence becomes usable. Begin independent red fixtures
 | 4 · Integration | WP14, accessibility, upgrades, failure recovery, operations and docs | Complete all 131 batch exits, including automation, benchmarks, installers and release tooling. Reconcile delayed findings individually. | Source and merge CI green on the combined head, open risks explicitly listed. Freeze only after readiness review. |
 | 5 · Qualification | WP15, workflow artifacts, installed matrix and independent acceptance | Revalidate applicable defects against exact packages, record test-only dispositions and audit totals | Follow [release gates](ACCEPTANCE.md). Candidate acceptance, stable promotion, publication and post-publication verification are separate decisions. |
 
+**[IN_PROGRESS - codex] [owner: codex] DR56 · D104 and D105** on `da4ac8588`. DR04 landed first in #1419. Recheck its confinement and patch behavior while preserving the exact entry named by the caller. Scope `core/src/file_ops.rs` including tests, `docs/evidence/v1.4.2/defects/DR56/` and this plan. Compare directory entries, link targets and file bytes in disposable workspaces for relative and absolute metadata, reads and mutations. Hold DR57 and DR58 until this boundary is verified.
+
 ## Goal redesign
 
 **GOAL1–4 · Planned · No runtime changes in this specification.** Follow [the design and source audit](../GOAL_REDESIGN_V1_4_2.md) and [qualification matrix](ACCEPTANCE.md#goal-qualification). Use the existing operation scheduler and store. Coordinate the shared files below with the [remediation queue](QUEUE.md). A phase is a delivery milestone, not a single PR.
