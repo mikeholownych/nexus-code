@@ -122,6 +122,73 @@ describe("SessionManager.forkSession", () => {
     assert.equal(s.forkSession(source, { atMessage: 5 }).atMessage, 5, "with its result included the exchange is complete");
   });
 
+  test("the first incomplete exchange bounds the cut even when followed by user text", () => {
+    const s = mk("exchanges");
+    const a = call("a");
+    const parallel = { ...a, tool_calls: [...a.tool_calls!, ...call("b").tool_calls!] };
+    const answer = (id: string) => m("tool", "ok", { tool_call_id: id, name: "read_file" });
+    const user = m("user", "question");
+    const cases: [ChatMessage[], number, number][] = [
+      [[a, answer("a")], 1, 0],
+      [[a, user], 2, 0],
+      [[a, answer("a")], 2, 2],
+      [[user, a, user], 3, 1],
+      [[user, parallel, answer("a"), answer("b")], 3, 1],
+      [[parallel, answer("b"), answer("a"), user], 4, 4],
+      [[user, parallel, answer("a"), answer("a"), user], 5, 1],
+      [[user, a, answer("b")], 3, 1],
+      [[answer("a"), user], 2, 0],
+    ];
+    for (const [messages, atMessage, expected] of cases) {
+      const id = s.generateSessionId();
+      s.saveSession({ id, workspace: dir, messages });
+      const before = files(s, id).map(digest);
+      const newId = s.generateSessionId();
+      const fork = () => s.forkSession(id, { newId, atMessage });
+      if (!expected) {
+        assert.throws(fork, /exchange/);
+        assert.ok(files(s, newId).every(file => !fs.existsSync(file)));
+      } else {
+        assert.equal(fork().atMessage, expected);
+        const { saved, result } = audit(s, newId);
+        assert.deepEqual(saved.messages, messages.slice(0, expected));
+        assert.deepEqual(result.notes, []);
+      }
+      assert.deepEqual(files(s, id).map(digest), before);
+    }
+  });
+
+  test("ambiguous compaction cuts never publish history or a fork, and legacy whole forks still reload", () => {
+    const s = mk("ambiguous");
+    const covered = [m("user", "original")];
+    const messages = [m("system", "sys"), SUMMARY(1), m("user", "later")];
+    const record = buildCompactionRecord({ trigger: "auto", covered, inserted: [messages[1]], insertedAt: 1, beforeTokens: 9, afterTokens: 3 });
+    for (const variant of ["missing", "legacy", "malformed", "no-block", "bad-count", "damaged", "untagged"]) {
+      const id = s.generateSessionId();
+      const newId = s.generateSessionId();
+      const ids = variant === "untagged" ? [] : ["c1-aaaa"];
+      const evidence = variant === "malformed" ? { v: 1 }
+        : variant === "no-block" ? { ...record, inserted: null }
+        : variant === "bad-count" ? { ...record, inserted: { ...record.inserted, count: -1 } }
+        : variant === "damaged" ? { ...record, coveredSha256: "0".repeat(64) }
+        : undefined;
+      if (variant !== "missing") s.appendArchivedHistory(id, covered, ids[0], evidence);
+      s.saveSession({ id, workspace: dir, messages, history: { complete: false, compactions: 1, archivedMessages: 1, committedCompactions: ids } } as any);
+      const before = files(s, id).map(digest);
+      assert.throws(() => s.forkSession(id, { atMessage: 1, newId }), /archive|compaction/i, variant);
+      assert.ok(files(s, newId).every(file => !fs.existsSync(file)));
+      if (variant === "legacy" || variant === "untagged") {
+        const { saved, read, result } = audit(s, s.forkSession(id).id);
+        assert.deepEqual((saved.history as any).committedCompactions, ids);
+        assert.equal((saved.history as any).archivedMessages, 1);
+        assert.deepEqual(read.messages, covered);
+        assert.deepEqual(read.missingCompactions, []);
+        assert.deepEqual(result.notes, []);
+      }
+      assert.deepEqual(files(s, id).map(digest), before);
+    }
+  });
+
   test("refuses an unknown source, an out-of-range point, an unsafe or existing id; nothing is created", () => {
     const s = mk("e");
     const source = s.generateSessionId();
