@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{process::Stdio, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-async fn run(command: &str) -> Value {
+async fn run(command: &str, capture: bool) -> Value {
     let mut worker = tokio::process::Command::new(env!("CARGO_BIN_EXE_harness-core"))
         .args(["--workspace", ".", "rpc"])
         .env("NEXUS_MAX_TOOL_TIMEOUT_SECS", "30")
@@ -17,8 +17,11 @@ async fn run(command: &str) -> Value {
         .unwrap();
     let mut input = worker.stdin.take().unwrap();
     let mut output = BufReader::new(worker.stdout.take().unwrap()).lines();
-    let request = json!({"id": 1, "method": "run_command",
+    let mut request = json!({"id": 1, "method": "run_command",
         "params": {"command": command, "timeout_secs": 60}});
+    if capture {
+        request["params"]["capture_streams"] = json!(true);
+    }
     input
         .write_all(format!("{request}\n").as_bytes())
         .await
@@ -40,7 +43,7 @@ async fn run(command: &str) -> Value {
 async fn rpc_streams_exclude_notices_and_preserve_binary_bytes() {
     let result = tokio::time::timeout(
         Duration::from_secs(45),
-        run(r"printf '\377' >&2; printf done"),
+        run(r"printf '\377' >&2; printf done", true),
     )
     .await
     .unwrap();
@@ -71,7 +74,10 @@ async fn rpc_streams_exclude_notices_and_preserve_binary_bytes() {
 async fn rpc_hashes_both_full_pipes_before_truncation_and_preserves_exit() {
     let result = tokio::time::timeout(
         Duration::from_secs(45),
-        run("head -c 100000 /dev/zero & head -c 170000 /dev/zero >&2; wait; exit 7"),
+        run(
+            "head -c 100000 /dev/zero & head -c 170000 /dev/zero >&2; wait; exit 7",
+            true,
+        ),
     )
     .await
     .unwrap();
@@ -86,4 +92,17 @@ async fn rpc_hashes_both_full_pipes_before_truncation_and_preserves_exit() {
             })
         );
     }
+}
+
+#[tokio::test]
+async fn ordinary_commands_keep_raw_digests_out_of_stall_comparisons() {
+    let result = tokio::time::timeout(
+        Duration::from_secs(45),
+        run("printf 'broken attempt 1' >&2; exit 1", false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["exit_code"], 1);
+    assert_eq!(result["stderr"], "broken attempt 1");
+    assert!(result.get("streams").is_none());
 }

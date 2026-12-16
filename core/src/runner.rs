@@ -14,6 +14,10 @@ pub struct RunCommandArgs {
     pub shell: String,
     #[serde(default)]
     pub pty: bool,
+    /// Request raw stream metadata for a deterministic check. Ordinary tool
+    /// output must stay stable for normalized repeat detection.
+    #[serde(default)]
+    pub capture_streams: bool,
     #[serde(default)]
     pub argv: Option<Vec<String>>,
     #[serde(default)]
@@ -30,6 +34,7 @@ impl Default for RunCommandArgs {
             timeout_secs: default_timeout(),
             shell: default_shell(),
             pty: false,
+            capture_streams: false,
             argv: None,
             background: false,
             service_name: None,
@@ -142,7 +147,7 @@ pub struct RunCommandResult {
     /// The operator's cancel (or the engine's shutdown) ended the command.
     #[serde(default)]
     pub cancelled: bool,
-    /// Absent for legacy results, merged PTYs and background services.
+    /// Only available on request for foreground commands with separate pipes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub streams: Option<CommandStreams>,
 }
@@ -860,7 +865,7 @@ pub fn run_command_tracked(
     // Readers append to shared buffers, so output already read is kept even if a pipe stays open past the drain.
     let reader = |pipe: Box<dyn std::io::Read + Send>| {
         let mut buffer = BoundedCapture::new();
-        buffer.digest = (!args.background).then(PipeDigest::default);
+        buffer.digest = (args.capture_streams && !args.background).then(PipeDigest::default);
         let collected = std::sync::Arc::new(std::sync::Mutex::new(buffer));
         let sink = std::sync::Arc::clone(&collected);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -981,8 +986,17 @@ pub fn run_command_tracked(
     let drain_deadline = Instant::now() + drain;
     let out_end = drain_end(stdout_done, drain_deadline);
     let err_end = drain_end(stderr_done, drain_deadline);
-    let (mut stdout_text, stdout) = stdout_buf.lock().unwrap().finish(out_end);
-    let (stderr_text, stderr) = stderr_buf.lock().unwrap().finish(err_end);
+    let (mut stdout_text, stderr_text, streams) = if args.capture_streams {
+        let (out, stdout) = stdout_buf.lock().unwrap().finish(out_end);
+        let (err, stderr) = stderr_buf.lock().unwrap().finish(err_end);
+        (out, err, Some(CommandStreams { stdout, stderr }))
+    } else {
+        (
+            stdout_buf.lock().unwrap().render(),
+            stderr_buf.lock().unwrap().render(),
+            None,
+        )
+    };
     if let Some(ref notice) = clamp_notice {
         stdout_text = format!("{notice}{stdout_text}");
     }
@@ -1000,7 +1014,7 @@ pub fn run_command_tracked(
     let was_cancelled = false;
 
     Ok(RunCommandResult {
-        streams: Some(CommandStreams { stdout, stderr }),
+        streams,
         command: args.command,
         shell: shell_name,
         exit_code: exit_status.and_then(|s| s.code()),
@@ -1446,6 +1460,7 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let result = run_command(
             RunCommandArgs {
+                capture_streams: true,
                 command: r"head -c 100000 /dev/zero; printf abc >&2; exit 7".into(),
                 ..Default::default()
             },
@@ -1476,6 +1491,7 @@ mod tests {
         let started = Instant::now();
         let result = run_command(
             RunCommandArgs {
+                capture_streams: true,
                 command: "echo before; sleep 3 & echo after".into(),
                 cwd: None,
                 timeout_secs: 30,
@@ -1546,6 +1562,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let res = run_command(
             RunCommandArgs {
+                capture_streams: true,
                 command: "echo 'PTY terminal test'".to_string(),
                 cwd: None,
                 timeout_secs: 5,
@@ -1996,6 +2013,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let res = run_command_tracked(
             RunCommandArgs {
+                capture_streams: true,
                 command: "true".into(),
                 cwd: None,
                 background: true,
