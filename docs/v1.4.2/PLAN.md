@@ -2,7 +2,9 @@
 
 **Planning only · 15 December 2026 · 0 of 513 defect contracts qualified here · Desktop unimplemented**
 
-**[IN_PROGRESS - codex] [owner: codex] DR158 D320, D321** Follow DR157 and DR32. Scope `scripts/sync-version.mjs`, `cli/test/version_only_diff.test.ts`, `docs/v1.4.2/PLAN.md`. Component versions support build metadata. Release tags continue to exclude it per the upgrade tag contract.
+**[DONE - codex] [owner: codex] DR158 D320, D321** Follow DR157 and DR32. Scope `scripts/sync-version.mjs`, `cli/test/version_only_diff.test.ts`, `docs/v1.4.2/PLAN.md`. Component versions support build metadata. Release tags continue to exclude it per the upgrade tag contract. Implementation 87b0d1746, 9eb79afaf.
+
+Two new regressions failed before implementation. The existing invalid version fixture was changed to construct malformed commits directly. Promotion and compatibility tests passed 19/19 per Node 22 and 24. CLI build exit 0. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[DONE - codex] [owner: codex] DR157 D318–319** from `da4ac8588`. Scope `scripts/sync-version.mjs`, `scripts/check-version-only-diff.mjs`, `cli/test/version_only_diff.test.ts` and `docs/v1.4.2/PLAN.md`. Require explicit version fields across CLI and Cargo files. Validate the RC and generated candidate before comparing the stable tree. Implementation e9ea17ff6.
 
