@@ -106,6 +106,16 @@ export function ensurePrivateDir(dirPath: string): void {
   }
 }
 
+/** Create only `dirPath`, mode 0700 after umask. Throws if it already exists. Parents must exist. */
+export function createNewPrivateDir(dirPath: string): void {
+  fs.mkdirSync(dirPath, { mode: 0o700 });
+  try {
+    fs.chmodSync(dirPath, 0o700);
+  } catch {
+    // Ignore on filesystems that do not support POSIX chmod
+  }
+}
+
 export interface WritePrivateFileOptions {
   durable?: boolean;
   mode?: number;
