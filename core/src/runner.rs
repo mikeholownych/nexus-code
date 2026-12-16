@@ -786,14 +786,32 @@ pub fn is_dangerous_command(cmd: &str) -> Option<&'static str> {
     None
 }
 
-#[allow(dead_code)]
-pub fn run_command(args: RunCommandArgs, base_dir: &Path) -> Result<RunCommandResult, String> {
-    run_command_tracked(args, base_dir, None)
+/// Track every RPC command for shutdown, including requests without a
+/// cancellable client ID. The one-shot CLI also calls this entry point but
+/// does not perform an RPC shutdown sweep.
+pub fn run_command_tracked(
+    args: RunCommandArgs,
+    base_dir: &Path,
+    key: Option<&str>,
+) -> Result<RunCommandResult, String> {
+    #[cfg(unix)]
+    if key.is_none() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        // main serializes client IDs (including cancellation targets) as
+        // JSON. No serialized value starts with @, even a string ID.
+        let private = format!("@anonymous:{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        return run_command_inner(args, base_dir, Some(&private));
+    }
+    run_command_inner(args, base_dir, key)
 }
 
-/// Runs a command; with `key` (the RPC request id) its process group is registered so `cancel_command(key)` and the
-/// engine's shutdown can end it.
-pub fn run_command_tracked(
+#[allow(dead_code)]
+pub fn run_command(args: RunCommandArgs, base_dir: &Path) -> Result<RunCommandResult, String> {
+    run_command_inner(args, base_dir, None)
+}
+
+fn run_command_inner(
     args: RunCommandArgs,
     base_dir: &Path,
     key: Option<&str>,
