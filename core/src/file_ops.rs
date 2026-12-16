@@ -4114,4 +4114,160 @@ mod tests {
             );
         }
     }
+
+    // ---- DR04 review follow-ups: hostile numbers, retryable errors, caps ----
+
+    #[track_caller]
+    fn assert_patch_error_contains(initial: &[u8], patch: &str, fragments: &[&str]) {
+        let (result, after) = run_patch(initial, patch);
+        let err = result.expect_err("patch must be rejected");
+        for fragment in fragments {
+            assert!(err.contains(fragment), "error {err:?} lacks {fragment:?}");
+        }
+        assert_eq!(after, initial, "a rejected patch must not change any byte");
+    }
+
+    #[test]
+    fn dr04_hostile_header_numbers_are_errors_not_panics() {
+        let max = usize::MAX;
+        let huge_digits = "9".repeat(5000);
+        let patches = [
+            format!("@@ -{max},2 +1,2 @@\n-a\n-b\n+x\n+y\n"),
+            format!("@@ -{max} +1 @@\n-a\n+x\n"),
+            format!("@@ -{},2 +1,2 @@\n-a\n-b\n+x\n+y\n", u64::MAX),
+            format!("@@ -{},0 +1 @@\n+x\n", max),
+            format!("@@ -1,{max} +1,{max} @@\n-a\n+x\n"),
+            "@@ -1,99 +1,99 @@\n-a\n-b\n+x\n+y\n".to_string(),
+            "@@ -0,0 +1,18446744073709551615 @@\n+x\n".to_string(),
+            "@@ -1 +1,99999999 @@\n-a\n+x\n".to_string(),
+            "@@ --1 +1 @@\n-a\n+x\n".to_string(),
+            "@@ -1,-1 +1 @@\n-a\n+x\n".to_string(),
+            "@@ -1 +-1 @@\n-a\n+x\n".to_string(),
+            format!("@@ -{huge_digits} +1 @@\n-a\n+x\n"),
+            format!("@@ -1,{huge_digits} +1 @@\n-a\n+x\n"),
+            format!("@@ -1 +{huge_digits} @@\n-a\n+x\n"),
+            format!("@@ -{},1 +1 @@\n-a\n+x\n", max - 1),
+        ];
+        for patch in &patches {
+            assert_patch_rejected(b"a\nb\n", patch);
+            assert_patch_rejected(b"", patch);
+        }
+    }
+
+    #[test]
+    fn dr04_header_mismatch_names_the_real_line_and_the_unique_match() {
+        assert_patch_error_contains(
+            b"alpha\nbeta\ngamma\n",
+            "@@ -1 +1 @@\n-gamma\n+x\n",
+            &[
+                "Hunk failed to match context",
+                "line 1 is \"alpha\"",
+                "the context matches at line 3 (header says 1)",
+            ],
+        );
+        // Not unique elsewhere: no relocation hint.
+        let (result, _) = run_patch(b"a\nb\na\na\n", "@@ -2 +2 @@\n-a\n+x\n");
+        let err = result.unwrap_err();
+        assert!(err.contains("line 2 is \"b\""), "{err}");
+        assert!(!err.contains("the context matches at line"), "{err}");
+        // Quoted line is JSON-escaped and truncated to 80 characters.
+        let long = format!("q\"{}", "z".repeat(200));
+        let initial = format!("{long}\nb\n");
+        let (result, _) = run_patch(initial.as_bytes(), "@@ -1 +1 @@\n-b\n+x\n");
+        let err = result.unwrap_err();
+        assert!(err.contains("\\\"zzz"), "{err}");
+        assert!(!err.contains(&"z".repeat(81)), "{err}");
+    }
+
+    #[test]
+    fn dr04_count_mismatch_reports_header_and_body_counts() {
+        assert_patch_error_contains(
+            b"a\nb\nc\n",
+            "@@ -1,3 +1,3 @@\n-a\n+x\n",
+            &["header says -3 +3, body has 1 old and 1 new lines"],
+        );
+        assert_patch_error_contains(
+            b"a\nb\nc\n",
+            "@@ -1 +1 @@\n-a\n+x\n\n",
+            &[
+                "header says -1 +1, body has 2 old and 2 new lines",
+                "a trailing empty line counts as a context line",
+            ],
+        );
+    }
+
+    #[test]
+    fn dr04_ambiguous_headerless_lists_the_first_three_matches() {
+        assert_patch_error_contains(
+            b"a\nb\na\nc\na\nd\na\n",
+            "@@\n-a\n+x\n",
+            &["first matches at lines 1, 3, 5"],
+        );
+        assert_patch_error_contains(
+            b"a\nb\na\n",
+            "@@\n-a\n+x\n",
+            &["first matches at lines 1, 3"],
+        );
+    }
+
+    #[test]
+    fn dr04_headed_hunk_with_an_empty_body_is_rejected() {
+        assert_patch_rejected(b"a\n", "@@ -1,0 +1,0 @@\n");
+        assert_patch_rejected(b"a\n", "@@ -1 +1 @@\n-a\n+b\n@@ -1,0 +1,0 @@\n");
+        assert_patch_error_contains(b"a\n", "@@ -0,0 +0,0 @@\n", &["empty"]);
+    }
+
+    #[test]
+    fn dr04_patch_size_is_capped_before_matching() {
+        let hunks = "@@\n-a\n+b\n".repeat(10_001);
+        assert_patch_error_contains(b"a\n", &hunks, &["more than 10000 hunks"]);
+        let big = format!("@@ -1 +1 @@\n-a\n+{}\n", "x".repeat(8 * 1024 * 1024));
+        assert_patch_error_contains(b"a\n", &big, &["8 MiB"]);
+        // At the cap many hunks still resolve (each header names its own line).
+        let n = 10_000;
+        let initial = "a\n".repeat(n);
+        let mut patch = String::new();
+        for i in 1..=n {
+            patch.push_str(&format!("@@ -{i} +{i} @@\n-a\n+b\n"));
+        }
+        assert_patch(initial.as_bytes(), &patch, "b\n".repeat(n).as_bytes());
+    }
+
+    #[test]
+    fn dr04_residual_mixed_endings_are_normalised_to_crlf() {
+        // KNOWN RESIDUAL RISK (pre-existing, outside the DR04 contract): when a file holds
+        // any CRLF, every line ending is rewritten as CRLF, including untouched LF lines.
+        // This test documents the current behaviour; fixing it needs its own defect row.
+        assert_patch(b"a\nb\r\nc\n", "@@ -1 +1 @@\n-a\n+A\n", b"A\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn dr04_crlf_patch_text_markers_and_multi_hunk_crlf_file() {
+        // The patch itself uses CRLF line endings, including the marker line.
+        assert_patch(
+            b"a\nb",
+            "@@ -2 +2 @@\r\n-b\r\n\\ No newline at end of file\r\n+c\r\n",
+            b"a\nc\n",
+        );
+        // A CRLF file patched by several hunks written with LF.
+        assert_patch(
+            b"a\r\nb\r\nc\r\nd\r\n",
+            "@@ -1 +1 @@\n-a\n+A\n@@ -3,2 +3,2 @@\n-c\n-d\n+C\n+D\n",
+            b"A\r\nb\r\nC\r\nD\r\n",
+        );
+    }
+
+    #[test]
+    fn dr04_replacement_followed_by_an_insertion_at_its_end() {
+        assert_patch(
+            b"a\nb\nc\n",
+            "@@ -1,2 +1 @@\n-a\n-b\n+X\n@@ -2,0 +2 @@\n+m\n",
+            b"X\nm\nc\n",
+        );
+        assert_patch(
+            b"a\nb\nc\n",
+            "@@ -2,0 +2 @@\n+m\n@@ -1,2 +1 @@\n-a\n-b\n+X\n",
+            b"X\nm\nc\n",
+        );
+    }
 }
