@@ -22,6 +22,8 @@ Start with [the release specification](SPEC.md). Ship one compatible Nexus relea
 | A December 15 finding | [Remediation procedure](REMEDIATION.md), [queue](QUEUE.md), [frozen contracts](DEFECT_REMEDIATION_PLAN.md) | [Per-ID ledger](DEFECTS.csv) |
 | Release integration | [Acceptance](ACCEPTANCE.md), [initial readiness register](READINESS.csv) | Exact-candidate evidence and owner disposition |
 
+**[IN_PROGRESS - codex] [owner: codex] DR59 · D110–111** from `da4ac8588` including DR04. Integrate after #1424, #1425 and #1426. Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR59/` and this plan. Replace the DR04 residual normalization expectation with byte preservation. Round-trip native and Git single-file diffs, refusing unsupported metadata before mutation.
+
 ## Integrated delivery sequence
 
 The stages describe when evidence becomes usable. Begin independent red fixtures and interface work early. Do not block a prototype on an unrelated issue. Keep integration prerequisites visible and never use a known unreliable path as its own oracle.
