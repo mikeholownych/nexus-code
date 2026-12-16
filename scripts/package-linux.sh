@@ -74,8 +74,54 @@ if [[ -n "${NEXUS_BUILD_CONTAINER_IMAGE:-}" ]]; then
     cargo build --locked --release --manifest-path /nexus-source/core/Cargo.toml --bin harness-core --bin nexus-tui
   RUST_CORE_TARGET="$WORK/rust-build/target/release"
 else
-  cargo build --locked --release --manifest-path "$ROOT/core/Cargo.toml" --bin harness-core --bin nexus-tui
-  RUST_CORE_TARGET="$ROOT/core/target/release"
+  host=$(uname -m)
+  case "$host" in
+    x86_64|amd64) native=x86_64 ;;
+    aarch64|arm64) native=arm64 ;;
+    *) native=unsupported ;;
+  esac
+  if [[ "$(uname -s)" != Linux || "$native" != "$TARGET_ARCH_CANON" ]]; then
+    echo "Linux host architecture $host cannot build $PLATFORM_KEY natively" >&2
+    exit 2
+  fi
+  # Cargo resolves target-dir, relative paths and target triples. Consume this
+  # invocation's executable paths, even for fresh (cached) artifacts.
+  cargo build --locked --release --manifest-path "$ROOT/core/Cargo.toml" --bin harness-core --bin nexus-tui \
+    --message-format=json-render-diagnostics > "$WORK/artifacts.jsonl"
+  RUST_CORE_TARGET="$WORK/native"
+  mkdir "$RUST_CORE_TARGET"
+  node --input-type=module - "$WORK/artifacts.jsonl" "$RUST_CORE_TARGET" "$native" <<'EOF'
+import fs from 'node:fs';
+import path from 'node:path';
+const [messages, destination, arch] = process.argv.slice(2);
+const names = ['harness-core', 'nexus-tui'];
+const outputs = new Map();
+for (const line of fs.readFileSync(messages, 'utf8').split('\n')) {
+  if (!line) continue;
+  const { reason, target, executable } = JSON.parse(line);
+  if (reason !== 'compiler-artifact' || !target.kind.includes('bin') || !names.includes(target.name) || !executable) continue;
+  if (outputs.has(target.name)) throw new Error('ambiguous Cargo executable for ' + target.name);
+  outputs.set(target.name, executable);
+}
+for (const name of names) {
+  const file = outputs.get(name);
+  if (!file) throw new Error('missing Cargo executable for ' + name);
+  const copy = path.join(destination, name);
+  fs.copyFileSync(file, copy);
+  const fd = fs.openSync(copy, 'r');
+  try {
+    // ELF64 little endian, ET_EXEC or ET_DYN (PIE), EM_X86_64 or EM_AARCH64.
+    const header = Buffer.alloc(64);
+    if (fs.readSync(fd, header) !== header.length || header.readUInt32BE(0) !== 0x7f454c46 ||
+        header[4] !== 2 || header[5] !== 1 || ![2, 3].includes(header.readUInt16LE(16)) ||
+        header.readUInt16LE(18) !== (arch === 'x86_64' ? 62 : 183)) {
+      throw new Error(name + ' does not match Linux architecture ' + arch);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+EOF
 fi
 
 PKG="$WORK/nexus"
