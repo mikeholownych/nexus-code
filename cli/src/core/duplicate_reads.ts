@@ -1,4 +1,8 @@
 import { fileSignature, shellReadDependency } from "./observation_identity.js";
+import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { openVerified } from "../safe_fs.js";
 import type { ToolCall } from "../types.js";
 import { READ_ONLY_TOOLS } from "./agent_support.js";
 import { isSafeReadOnlyCommand } from "./authority.js";
@@ -18,6 +22,34 @@ function isRead(name: string, args: string): boolean {
 }
 
 const FINGERPRINT_PATHS = 16;
+const FINGERPRINT_BYTES = 1024 * 1024;
+
+// Stat timestamps can coincide even at nanosecond precision. Hash only complete
+// regular files within one shared budget, never links or external operands.
+function contentSignature(workspace: string, candidate: string, remaining: number) {
+  const signature = fileSignature(workspace, candidate);
+  if (!signature) return undefined;
+  try {
+    const fd = openVerified(workspace, path.resolve(workspace, candidate), "file", undefined, { nonBlocking: true });
+    try {
+      const size = fs.fstatSync(fd).size;
+      if (size > remaining) return undefined;
+      const bytes = Buffer.allocUnsafe(size + 1);
+      let offset = 0;
+      while (offset <= size) {
+        const count = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+        if (!count) break;
+        offset += count;
+      }
+      if (offset !== size || fileSignature(workspace, candidate) !== signature) return undefined;
+      const digest = createHash("sha256").update(bytes.subarray(0, size)).digest("hex");
+      return { size, key: `${signature}:${digest}` };
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch { return undefined; }
+}
+
 const PATH_ARGUMENTS = ["path", "file_path", "paths", "files", "dir", "directory"];
 
 /**
@@ -50,10 +82,13 @@ export function readFingerprint(call: ToolCall, workspace: string, stateIdentity
   } catch { return undefined; }
   if (candidates.length > FINGERPRINT_PATHS) return undefined;
   const stats: [string, string][] = [];
+  let remaining = FINGERPRINT_BYTES;
   for (const candidate of candidates) {
-    const signature = fileSignature(workspace, candidate);
-    if (signature) stats.push([candidate, signature]);
-    else return undefined;
+    const evidence = contentSignature(workspace, candidate, remaining);
+    if (evidence) {
+      remaining -= evidence.size;
+      stats.push([candidate, evidence.key]);
+    } else return undefined;
   }
   return stats.length ? JSON.stringify([workspace, stats]) : stateIdentity();
 }
