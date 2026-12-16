@@ -130,6 +130,39 @@ test("a branch that moved after its worktree was removed is kept, not force-dele
   } finally { f.cleanup(); }
 });
 
+test("DR96: conditional deletion retires only the deleted branch settings", async () => {
+  const { removeSeams } = await import("../src/worktrunk/core.js");
+  for (const scenario of ["deleted", "replaced", "busy"]) {
+    const f = fixture();
+    try {
+      assert.ok(wt(f, f.repo, ["switch", "-c", "topic", "--no-copy"]).success);
+      git(f.repo, "branch", "--set-upstream-to=main", "topic");
+      git(f.repo, "config", "branch.topic.description", "obsolete");
+      git(f.repo, "config", "branch.topic.extra.description", "unrelated");
+      const lock = path.join(f.repo, ".git", "config.lock");
+      if (scenario === "busy") fs.writeFileSync(lock, "held");
+      if (scenario === "replaced") removeSeams.beforeBranchDeletion = () => {
+        git(f.repo, "branch", "-D", "topic");
+        git(f.repo, "branch", "topic");
+        git(f.repo, "config", "branch.topic.description", "replacement");
+      };
+      const result = wt(f, f.repo, ["remove", "topic"]);
+      assert.ok(result.success, result.output);
+      if (scenario === "deleted") {
+        assert.ok(wt(f, f.repo, ["switch", "-c", "topic", "--no-copy"]).success);
+        assert.equal(git(f.repo, "for-each-ref", "--format=%(upstream)", "refs/heads/topic"), "");
+        assert.throws(() => git(f.repo, "config", "--get", "branch.topic.description"));
+      } else {
+        assert.match(result.output, /kept/);
+        assert.equal(git(f.repo, "branch", "--list", "topic"), "topic");
+        assert.equal(git(f.repo, "config", "branch.topic.description"), scenario === "busy" ? "obsolete" : "replacement");
+        if (scenario === "busy") assert.equal(fs.readFileSync(lock, "utf8"), "held");
+      }
+      assert.equal(git(f.repo, "config", "branch.topic.extra.description"), "unrelated");
+    } finally { delete removeSeams.beforeBranchDeletion; f.cleanup(); }
+  }
+});
+
 test("DR93: ordinary removal preserves ignored files that appear after the initial inspection", async () => {
   const { removeSeams } = await import("../src/worktrunk/core.js");
   for (const seam of ["beforeRemove", "beforeGitRemove"] as const) {

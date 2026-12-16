@@ -205,6 +205,20 @@ function ownerOf(repo: Repo): string {
   return sanitizeBranch(match?.[1] ?? "local");
 }
 
+/** A registered path can be offline, or a plain directory inside the main checkout. */
+function requireAvailable(repo: Repo, entry: WorktreeEntry): void {
+  if (entry.prunable || !fs.existsSync(entry.path)) {
+    throw new WorktreeError("the registered worktree is unavailable; restore its directory before switching");
+  }
+  if (!entry.isMain) verifiedWorktreeDir(repo, entry);
+  if (entry.branch && gitOut(entry.path, ["symbolic-ref", "HEAD"]) !== `refs/heads/${entry.branch}`) {
+    throw new WorktreeError("the checkout changed branches; run the command again");
+  }
+  if (gitOut(entry.path, ["rev-parse", "--verify", "HEAD"]) !== entry.head) {
+    throw new WorktreeError("the checkout moved; run the command again");
+  }
+}
+
 export function switchWorktree(ctx: WorktreeContext, branchToken: string, options: SwitchOptions = {}): CommandResult {
   const repo = openRepo(ctx.cwd);
   const name = resolveBranchName(repo, branchToken);
@@ -212,6 +226,7 @@ export function switchWorktree(ctx: WorktreeContext, branchToken: string, option
   const here = currentEntry(repo);
   if (existing) {
     if (options.create) throw new WorktreeError(`branch ${shownBranch(name)} already has a worktree; drop -c to switch to it`);
+    requireAvailable(repo, existing);
     rememberPrevious(repo, here?.branch, name);
     return { success: true, output: `Worktree for ${shownBranch(name)} is at ${shownPath(ctx.home, existing.path)}`, data: { branch: name, path: existing.path, created: false } };
   }
@@ -292,6 +307,7 @@ export function ensureWorktree(ctx: WorktreeContext, branch: string): { branch: 
 export function pathOf(ctx: WorktreeContext, token: string): CommandResult {
   const repo = openRepo(ctx.cwd);
   const entry = findEntry(repo, token, ctx.home);
+  requireAvailable(repo, entry);
   return { success: true, output: entry.path, data: { path: entry.path, branch: entry.branch } };
 }
 
@@ -469,6 +485,7 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
   // The lock is taken before anything is deleted and held through the branch and registry bookkeeping, so a
   // concurrent `switch` (which holds it across its checkout) either finishes first or waits; a lock that cannot be
   // had fails here with the worktree, branch and registry untouched.
+  const configBefore = configIdentity(repo);
   let branchNote = "";
   let guardBranch = "";
   let guardHead = "";
@@ -587,7 +604,7 @@ export function removeOne(ctx: WorktreeContext, token: string, options: RemoveOp
       if (!stillCheckedOut) {
         // Only the commit that passed the integration check may be deleted. A commit made by another session in the
         // meantime (its `/commit`, for example) moves the branch, and `branch -D` would make it unreachable.
-        branchNote = deleteBranchAt(repo, entry.branch, entry.head, proof) ? " and deleted its branch" : "; the final ref check failed and its branch was kept";
+        branchNote = retireBranch(repo, entry.branch, entry.head, configBefore, proof) ? " and deleted its branch" : "; the final ref or configuration check failed and its branch was kept";
       }
     }
     dropFromRegistry();
@@ -638,6 +655,47 @@ function removeStaleRegistration(repo: Repo, entry: WorktreeEntry, proof?: Integ
     if (guard && !deleteBranchAt(repo, guard, entry.head, proof)) {
       throw new WorktreeError(`the final ref check failed; inspect the retained branch ${guard}`);
     }
+  }
+}
+
+function configIdentity(repo: Repo): string {
+  const stat = fs.lstatSync(path.join(repo.commonDir, "config"), { bigint: true });
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.ctimeNs}`;
+}
+
+/**
+ * update-ref checks both tips but leaves branch settings behind. Prepare the
+ * local config under Git's own lock and publish only after conditional deletion.
+ * Keep a same-tip replacement if another writer changed the configuration.
+ */
+function retireBranch(repo: Repo, branch: string, head: string, configBefore: string, proof?: IntegrationTarget): boolean {
+  if (configIdentity(repo) !== configBefore) return false;
+  const config = path.join(repo.commonDir, "config");
+  const section = `branch.${branch}`;
+  const keys = git(repo.cwd, ["config", "--local", "--no-includes", "--name-only", "--list", "-z"]).stdout;
+  if (!keys.split("\0").some(key => key.slice(0, key.lastIndexOf(".")) === section)) {
+    return deleteBranchAt(repo, branch, head, proof);
+  }
+
+  const stat = fs.lstatSync(config);
+  if (!stat.isFile() || stat.nlink !== 1) return false;
+  const lock = config + ".lock";
+  try {
+    fs.copyFileSync(config, lock, fs.constants.COPYFILE_EXCL);
+  } catch {
+    return false; // Never unlink another Git writer's lock.
+  }
+  let published = false;
+  try {
+    if (configIdentity(repo) !== configBefore) return false;
+    git(repo.cwd, ["config", "--file", lock, "--remove-section", section]);
+    fs.chmodSync(lock, stat.mode & 0o777);
+    if (!deleteBranchAt(repo, branch, head, proof)) return false;
+    fs.renameSync(lock, config);
+    published = true;
+    return true;
+  } finally {
+    if (!published) fs.unlinkSync(lock);
   }
 }
 
