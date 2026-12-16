@@ -356,6 +356,18 @@ describe("duplicate read guard: a read of something that changed is a new read",
     assert.match(read("6")!, /^Duplicate/);
   });
 
+  test("DR151 declines partial evidence when the combined byte limit is exceeded", () => {
+    const guard = new DuplicateReads();
+    const paths = ["first.bin", "second.bin"];
+    for (const file of paths) fs.writeFileSync(path.join(dir, file), Buffer.alloc(512 * 1024));
+    const read = (id: string) => asked(guard, call(id, "batch_read", { paths }));
+    assert.equal(read("1"), undefined);
+    assert.match(read("2")!, /^Duplicate/);
+    fs.appendFileSync(path.join(dir, paths[1]), "x");
+    assert.equal(read("3"), undefined);
+    assert.equal(read("4"), undefined);
+  });
+
   test("DR151 checks every batch operand or declines reuse", () => {
     const guard = new DuplicateReads();
     const paths = Array.from({ length: 17 }, (_, i) => "entry-" + i);
