@@ -5,7 +5,7 @@ import mutableFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawnSync } from "node:child_process";
 import { SessionManager } from "../src/session.js";
 import { CheckpointManager } from "../src/checkpoint.js";
 import { FlightRecorder } from "../src/flight.js";
@@ -516,3 +516,128 @@ test("metadata reads remain bounded when a small envelope is replaced after stat
   }
 });
 
+
+// D02: day and MiB limits are whole, non-negative, and cannot overflow once converted. A bad value is rejected before
+// anything is planned or deleted, in real and dry-run mode, at the CLI and through the API.
+describe("D02: retention limits are validated before planning or deletion", () => {
+  const cliRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const DAY = 24 * 60 * 60 * 1000;
+
+  /** Disposable HOME: four old sessions (one pinned), two recent ones. Returns paths by role. */
+  function seed(): { home: string; old: string[]; recent: string[]; pinned: string; all: string[] } {
+    const home = tmp("d02-home-");
+    const dir = path.join(home, ".nexus", "sessions");
+    fs.mkdirSync(dir, { recursive: true });
+    const write = (id: string, ageDays: number, pinned = false): string => {
+      const file = path.join(dir, `${id}.json`);
+      const at = new Date(Date.now() - ageDays * DAY);
+      fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, sessionId: id, taskId: id, id, title: id, workspace: "/home/user/w", updatedAt: at.toISOString(), pinned, pad: "x".repeat(2048) }));
+      fs.utimesSync(file, at, at);
+      return file;
+    };
+    const old = ["s-old-1", "s-old-2", "s-old-3"].map((id, i) => write(id, 120 + i));
+    const pinned = write("s-old-pinned", 200, true);
+    const recent = ["s-new-1", "s-new-2"].map((id, i) => write(id, 1 + i));
+    return { home, old: [...old, pinned], recent, pinned, all: [...old, pinned, ...recent] };
+  }
+
+  function snapshot(files: string[]): Record<string, string | null> {
+    return Object.fromEntries(files.map((f) => [path.basename(f), fs.existsSync(f) ? `${fs.statSync(f).mtimeMs}:${fs.readFileSync(f, "utf8").length}` : null]));
+  }
+
+  function gc(home: string, ...args: string[]): { status: number | null; out: string } {
+    const r = spawnSync(process.execPath, ["--import", "tsx", "src/index.ts", "gc", ...args], {
+      cwd: cliRoot, encoding: "utf8", timeout: 120_000,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NODE_ENV: "test" },
+    });
+    return { status: r.status, out: `${r.stdout}${r.stderr}` };
+  }
+
+  const BAD_CLI: Array<[string, RegExp]> = [
+    ["--max-age-days=-1", /max-age-days/],
+    ["--max-age-days=1.5", /max-age-days/],
+    ["--max-age-days=12junk", /max-age-days/],
+    ["--max-age-days=", /max-age-days/],
+    ["--max-age-days=1e3", /max-age-days/],
+    ["--max-age-days=99999999999", /max-age-days/],
+    ["--max-size-mb=-1", /max-size-mb/],
+    ["--max-size-mb=0.5", /max-size-mb/],
+    ["--max-size-mb=12junk", /max-size-mb/],
+    ["--max-size-mb=", /max-size-mb/],
+    ["--max-size-mb=9007199254740991", /max-size-mb/],
+  ];
+
+  for (const dryRun of [false, true]) {
+    test(`gc ${dryRun ? "--dry-run " : ""}rejects every malformed limit with a nonzero exit and deletes nothing`, { timeout: 600_000 }, () => {
+      const fx = seed();
+      try {
+        const before = snapshot(fx.all);
+        for (const [flag, message] of BAD_CLI) {
+          const r = gc(fx.home, ...(dryRun ? ["--dry-run"] : []), flag);
+          assert.notEqual(r.status, 0, `${flag} must exit nonzero:\n${r.out}`);
+          assert.match(r.out, message, `${flag} must name the option:\n${r.out}`);
+          assert.deepEqual(snapshot(fx.all), before, `${flag} must delete nothing`);
+        }
+      } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+    });
+  }
+
+  test("the API rejects invalid day and byte limits before planning or mutation", () => {
+    const fx = seed();
+    try {
+      const before = snapshot(fx.all);
+      const bad: unknown[] = [NaN, Infinity, -Infinity, -1, 0.5, 1e300, 2 ** 53, "90", null];
+      for (const dryRun of [false, true]) for (const value of bad) {
+        for (const key of ["maxAgeDays", "maxSizeBytes"] as const) {
+          const options = { home: fx.home, dryRun, [key]: value } as any;
+          assert.throws(() => planRetention(options), RangeError, `planRetention ${key}=${String(value)}`);
+          assert.throws(() => runRetentionGc(options), RangeError, `runRetentionGc ${key}=${String(value)} dryRun=${dryRun}`);
+          assert.deepEqual(snapshot(fx.all), before, `${key}=${String(value)} must delete nothing`);
+        }
+      }
+      assert.throws(() => planRetention({ home: fx.home, maxAgeDays: Number.MAX_SAFE_INTEGER }), RangeError, "days overflow once converted to milliseconds");
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+
+  test("controls: defaults, explicit zero, valid limits and pinned/current exclusions", () => {
+    const fx = seed();
+    try {
+      const names = (plan: ReturnType<typeof planRetention>) => plan.reclaimableItems.map((i) => i.id).sort();
+      assert.deepEqual(names(planRetention({ home: fx.home })), ["s-old-1", "s-old-2", "s-old-3"], "the 90-day default reclaims only unpinned old sessions");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxAgeDays: 150 })), [], "a valid age limit older than every unpinned record reclaims nothing");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxAgeDays: 121 })), ["s-old-2", "s-old-3"], "a valid age limit moves the cutoff");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxAgeDays: 0 })), ["s-new-1", "s-new-2", "s-old-1", "s-old-2", "s-old-3"], "explicit zero days reclaims everything unpinned");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxAgeDays: 0, currentSessionId: "s-new-1" })), ["s-new-2", "s-old-1", "s-old-2", "s-old-3"], "the current session is excluded");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxSizeBytes: 0 })), ["s-new-1", "s-new-2", "s-old-1", "s-old-2", "s-old-3"], "explicit zero bytes reclaims everything unpinned");
+      assert.equal(planRetention({ home: fx.home, maxSizeBytes: 1024 * 1024 * 1024 }).reclaimableCount, 3, "a generous size cap leaves only the age rule");
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+
+  test("controls: CLI dry-run previews exactly what a real run on an identical fixture deletes", { timeout: 300_000 }, () => {
+    const preview = seed();
+    const real = seed();
+    try {
+      for (const limits of [[], ["--max-age-days=121"], ["--max-age-days=0"], ["--max-size-mb=0"], ["--max-age-days=0", "--max-size-mb=2048"]]) {
+        const dry = gc(preview.home, "--dry-run", "--json", ...limits);
+        assert.equal(dry.status, 0, dry.out);
+        const dryJson = JSON.parse(dry.out);
+        const run = gc(real.home, "--json", ...limits);
+        assert.equal(run.status, 0, run.out);
+        const runJson = JSON.parse(run.out);
+        assert.equal(dryJson.dryRun, true);
+        assert.equal(runJson.dryRun, false);
+        assert.equal(runJson.deletedCount, dryJson.deletedCount, `${limits.join(" ") || "defaults"}: preview and execution agree on count`);
+        assert.equal(runJson.deletedBytes, dryJson.deletedBytes, `${limits.join(" ") || "defaults"}: preview and execution agree on bytes`);
+        assert.equal(fs.existsSync(preview.pinned), true, "pinned survives");
+        assert.equal(fs.existsSync(real.pinned), true, "pinned survives a real run");
+        for (const f of preview.all) assert.equal(fs.existsSync(f) , true, "dry-run deletes nothing");
+        // restore the real fixture so the next limits start identical
+        fs.rmSync(real.home, { recursive: true, force: true });
+        Object.assign(real, seed());
+      }
+    } finally {
+      fs.rmSync(preview.home, { recursive: true, force: true });
+      fs.rmSync(real.home, { recursive: true, force: true });
+    }
+  });
+});

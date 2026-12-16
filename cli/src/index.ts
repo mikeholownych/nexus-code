@@ -1020,12 +1020,26 @@ program
   .description("Clean up old sessions, tasks, checkpoints, and flights according to retention policy (REQ-PER-102, DEC-11)")
   .option("--dry-run", "Report what would be deleted without deleting")
   .option("--only-test-pollution", "Only delete records from temporary test runs (/tmp/nexus-app-test-*)")
-  .option("--max-age-days <days>", "Retention age limit in days (default: 90)", (val) => parseInt(val, 10))
-  .option("--max-size-mb <mb>", "Retention size limit in megabytes (default: 2048)", (val) => parseInt(val, 10))
+  .option("--max-age-days <days>", "Retention age limit in whole days (default: 90)")
+  .option("--max-size-mb <mb>", "Retention size limit in whole MiB (default: 2048)")
   .option("--ack", "Acknowledge and enable automatic daily background GC")
   .option("--json", "Output results as machine-readable JSON")
   .action(async (options: any) => {
-    const { runRetentionGc, acknowledgeDailyGc } = await import("./core/retention.js");
+    const { runRetentionGc, acknowledgeDailyGc, parseRetentionLimit } = await import("./core/retention.js");
+    // Validate before anything is planned or changed, in real and dry-run mode alike.
+    let maxAgeDays: number | undefined;
+    let maxSizeMb: number | undefined;
+    for (const [flag, raw, unit] of [["--max-age-days <days>", options.maxAgeDays, "days"], ["--max-size-mb <mb>", options.maxSizeMb, "mib"]] as const) {
+      if (raw === undefined) continue;
+      try {
+        const parsed = parseRetentionLimit(String(raw), unit);
+        if (unit === "days") maxAgeDays = parsed; else maxSizeMb = parsed;
+      } catch (error) {
+        console.error(`error: option '${flag}' argument '${String(raw)}' is invalid. ${error instanceof Error ? error.message : String(error)}`);
+        process.exitCode = 1;
+        return;
+      }
+    }
     if (options.ack) {
       acknowledgeDailyGc();
       if (options.json) {
@@ -1036,11 +1050,11 @@ program
       return;
     }
 
-    const maxSizeBytes = options.maxSizeMb !== undefined ? options.maxSizeMb * 1024 * 1024 : undefined;
+    const maxSizeBytes = maxSizeMb !== undefined ? maxSizeMb * 1024 * 1024 : undefined;
     const result = runRetentionGc({
       dryRun: Boolean(options.dryRun),
       onlyTestPollution: Boolean(options.onlyTestPollution),
-      maxAgeDays: options.maxAgeDays,
+      maxAgeDays,
       maxSizeBytes,
     });
 

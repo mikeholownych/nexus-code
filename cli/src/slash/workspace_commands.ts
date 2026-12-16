@@ -15,6 +15,7 @@ import { providerCompleter } from "../worktrunk/provider.js";
 import { assessContextMaturity, buildContextInventory, compareWorkspaceState, inventorySourcesFromMessagesBounded, isContextInventorySnapshot, renderContextInventoryText, renderContextMaturityText, type BoundedContextSourceItems, type ContextSourceItemInput, type ContextSourceStatus, type ContextSourceOutcome } from "../core/context_inventory.js";
 import { formatContextEvidenceMap } from "../core/context_discovery.js";
 import { NOT_A_REPO, SlashContext, SlashHandler, SlashOutcome, errorText, reply } from "./catalog.js";
+import { parsePruneKeepArgs } from "../checkpoint.js";
 import { MAX_PASTE, MAX_SLASH_OUTPUT } from "../protocol.js";
 import { formatSessionDiffText, type DiffReviewScope } from "../core/session_diff.js";
 import {
@@ -316,8 +317,9 @@ function checkpoint(ctx: SlashContext): SlashOutcome {
       : reply("checkpoint", `No changes between ${id} and ${base ?? "the working tree"}.`);
   }
   if (sub?.toLowerCase() === "prune") {
-    const keep = Number.parseInt(rest[0] ?? "20", 10);
-    return reply("checkpoint", manager.pruneCheckpoints(Number.isNaN(keep) ? 20 : keep).message);
+    const parsed = parsePruneKeepArgs(rest);
+    if (!parsed.ok) return reply("checkpoint", parsed.error, false);
+    return reply("checkpoint", manager.pruneCheckpoints(parsed.keep).message);
   }
   const created = manager.createCheckpoint(ctx.args.trim() || undefined);
   return reply("checkpoint", `Checkpoint saved: ${created.name} (${created.id})`);

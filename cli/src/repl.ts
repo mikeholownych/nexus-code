@@ -1,3 +1,4 @@
+import { parsePruneKeepArgs } from "./checkpoint.js";
 import { isLegacyWorktreeArgs, isReadOnlyWorktreeArgs, relocationAfter, runWorktreeCommandAsync, tokenizeWorktreeArgs } from "./worktrunk/command.js";
 import { providerCompleter } from "./worktrunk/provider.js";
 import * as readline from "node:readline/promises";
@@ -2078,9 +2079,13 @@ export class InteractiveRepl {
                 }
               }
             } else if (subCmd === "prune") {
-              const keepCount = subArgs[1] ? parseInt(subArgs[1], 10) : 20;
-              const res = this.app.getCheckpointManager().pruneCheckpoints(keepCount);
-              console.log(pc.green(`✔ ${res.message}\n`));
+              const parsed = parsePruneKeepArgs(subArgs.slice(1));
+              if (!parsed.ok) {
+                console.log(pc.red(`${parsed.error}\n`));
+              } else {
+                const res = this.app.getCheckpointManager().pruneCheckpoints(parsed.keep);
+                console.log(pc.green(`✔ ${res.message}\n`));
+              }
             } else {
               const cpName = arg ? arg : undefined;
               try {
