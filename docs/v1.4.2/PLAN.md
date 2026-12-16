@@ -129,7 +129,7 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 ### Integration order
 
-**[IN_PROGRESS - codex] [owner: codex] DR63 · D120–121** from `b8f23fc22`. Integrate after #1398 which joins retained bytes for D119. Scope `core/src/runner.rs`, `docs/v1.4.2/PLAN.md` and DR63 evidence. Preserve PTY exit codes and report an explicit tool clamp once. Tool deadlines remain independent of unlimited agent time and turns.
+**[IN_PROGRESS - codex] [owner: codex] DR63 · D120–121** from `b8f23fc22`. Integrate after #1398 which joins retained bytes for D119. Scope `core/src/runner.rs`, `core/tests/runner_pty.rs`, `docs/v1.4.2/PLAN.md` and DR63 evidence. Preserve PTY exit codes and report an explicit tool clamp once. Tool deadlines remain independent of unlimited agent time and turns.
 
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.
 
