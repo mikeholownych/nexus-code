@@ -94,6 +94,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[IN_PROGRESS - codex] [owner: codex] DM1 · Preserve newer worktree bindings** from `da4ac8588`. Scope `cli/src/core/state.ts`, `cli/test/task_state_v2.test.ts`, `docs/v1.4.2/PLAN.md`. Refuse incompatible binding versions before migration, journal changes, quarantine or replacement. Keep schema definitions unchanged. Direct probes at `0a1446a26` passed 36/36 version checks and 15/15 compatibility controls on both Node 22 and 24. Workspace execution pending.
+
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
 
 Implement [bounded storage and schemas](../DURABLE_MEMORY_V1_4_2.md#bounded-storage-and-recovery), [retention](../DURABLE_MEMORY_V1_4_2.md#deterministic-writes-and-retention) and [admission and isolation](../DURABLE_MEMORY_V1_4_2.md#prompt-admission-and-operator-control) in the phases below. DM1–5 deliver M1–3, C3, Q1 and DX1 within the existing 13 priorities. Keep execution unlimited by default. Every phase starts with failing controls and ends with independent evidence in `docs/evidence/v1.4.2/DM<n>/<attempt>/`.
@@ -107,8 +109,6 @@ Implement [bounded storage and schemas](../DURABLE_MEMORY_V1_4_2.md#bounded-stor
 | **DM5 · P1 · stages 3–5** | After DM4, integrate DX1 with RULES4 and GOAL3 using `slash/catalog.ts`, `knowledge_command.ts`, `protocol.ts`, `sidecar.ts`, `TUI/protocol.rs`, `TUI/live_state.rs`, `TUI/live_view.rs` and `TUI/inspector.rs`. | Test every command including declined edits, stale promotion, ambiguous child and pruning. Compare inventory totals to actual rendered prompts. Run old-peer and malformed-event fixtures plus installed PTYs at 85/119/120/140 columns and reduced height. Confirm all four counters, visible warnings and preserved receipt priority. Update help, manual and migration guidance. |
 
 Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification) with Node 22/24, Rust codec and inspector tests, disposable linked worktrees and isolated operator homes. Cover local and SSH separation. Require a current receipt after changing a project fact or promoting a rule. Preserve protected records on rollback and refuse incompatible active-state writes.
-
-**[IN_PROGRESS - codex] [owner: codex] DM1 · Preserve newer worktree bindings** from `da4ac8588`. Scope `cli/src/core/state.ts`, `cli/test/task_state_v2.test.ts`, `docs/v1.4.2/PLAN.md`. Refuse incompatible binding versions before migration, journal changes, quarantine or replacement. Keep schema definitions unchanged.
 
 #### Priority coverage
 
