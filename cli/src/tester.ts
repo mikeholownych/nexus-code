@@ -879,7 +879,6 @@ function summarizeTestRun(command: string, success: boolean, rawOutput: string):
 // and shell expressions must never become evidence of a full run. A `*` or `?`
 // path is a filtered selection of the files it names, not every test in the tree.
 type TestSelection = { files: string[]; filtered: boolean; runner: "node" | "pytest" };
-
 /** One path segment of a `*` / `?` glob. `*` does not cross `/`. No RegExp is built from the pattern. */
 function segmentGlobMatches(filename: string, pattern: string): boolean {
   let fi = 0;
@@ -910,15 +909,15 @@ function segmentGlobMatches(filename: string, pattern: string): boolean {
 
 function pathGlobMatches(pattern: string, file: string): boolean {
   const normalize = (value: string) => value.replace(/\\/g, "/").replace(/^\.\//, "");
-  const left = normalize(pattern);
+  const left = normalize(pattern).replace(/\/+$/, "");
   const right = normalize(file);
   if (!left || !right || left.length > 256 || right.length > 512 || left.includes("..")) return false;
+  if (!/[?*]/.test(left) && right.startsWith(`${left}/`)) return true;
   const pat = left.split("/");
   const parts = right.split("/");
   if (pat.length !== parts.length) return false;
   return pat.every((segment, index) => segmentGlobMatches(parts[index], segment));
 }
-
 function selectedTests(command: string): TestSelection | undefined {
   const node = /(?:^|[\s/])node(?:\.exe)?\s+(.*?)--test(?=\s|$)/.exec(command);
   const pytest = /(?:^|[\s/])pytest(?=\s|$)/.exec(command);
@@ -944,7 +943,7 @@ function selectedTests(command: string): TestSelection | undefined {
     files.push(token);
   }
   // A name-only reporter does not identify which of several files supplied a match.
-  if (filtered && files.length !== 1) return unknown;
+  if (filtered && (files.length !== 1 || /[?*]/.test(files[0]))) return unknown;
   return { runner, files, filtered: files.length > 0 };
 }
 
@@ -974,9 +973,9 @@ export function isFilteredVerifierCommand(command: string): boolean {
   if (/(?:^|\s)--(?:$|\s+[^-]\S*)/.test(command)) return true;
   const cargo = command.match(/\bcargo\s+test\b(.*)$/);
   if (cargo) {
-    if (/(?:^|\s)(?:--(?:tests?|bins?|examples?|bench(?:es)?|lib|doc|exclude|package|manifest-path|ignored|skip|exact)(?:=|\s|$)|-p)/.test(cargo[1])) return true;
+    if (/(?:^|\s)(?:--(?:tests?|bins?|examples?|bench(?:es)?|lib|doc|exclude|package|ignored|skip|exact)(?:=|\s|$)|-p)/.test(cargo[1])) return true;
     const tokens = cargo[1].trim().split(/\s+/).filter(Boolean);
-    const takesValue = new Set(["--features", "-F", "--target", "--profile", "-j", "--jobs", "--target-dir", "--color", "--message-format"]);
+    const takesValue = new Set(["--manifest-path", "--features", "-F", "--target", "--profile", "-j", "--jobs", "--target-dir", "--color", "--message-format"]);
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
       if (token === "--") return tokens.slice(i + 1).some((t) => !t.startsWith("-"));
@@ -1054,23 +1053,17 @@ export function hasExecutedTests(rawOutput: string): boolean {
   // 5. Pytest. Quiet and decorated reporters share the same counts and
   // elapsed time. Match the complete line so prose cannot supply a pass.
   const pytest = /^(?:=+ )?(\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|warnings?|errors?)(?:, \d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|warnings?|errors?))*) in \d+(?:\.\d+)?s(?: \([\d:]+\))?(?: =+)?$/gm;
-  let sawPytest = false;
   for (const summary of rawOutput.matchAll(pytest)) {
-    sawPytest = true;
     if (/\b[1-9]\d* (?:passed|failed)\b/.test(summary[1])) return true;
   }
-  if (sawPytest || /collected 0 items|no tests ran/i.test(rawOutput)) return false;
 
   // 6. Pair each unittest run with its own outcome, including any skipped
   // count. A trailing "Ran" line alone does not establish execution.
   const unittest = /^Ran (\d+) tests? in [\d.]+s\r?\n(?:\r?\n)*(?:OK|FAILED)(?: \(([^)\r\n]*)\))?$/gm;
-  let sawUnittest = false;
   for (const run of rawOutput.matchAll(unittest)) {
-    sawUnittest = true;
     const skipped = Number(run[2]?.match(/\bskipped=(\d+)/)?.[1] ?? 0);
     if (Number(run[1]) > skipped) return true;
   }
-  if (sawUnittest) return false;
 
   // 7. Mocha
   const mochaPass = rawOutput.match(/^\s*(\d+)\s+passing\b/m);
@@ -2294,9 +2287,9 @@ export function isVerifierDeliverableBound(
       if (selection.runner === "pytest") {
         return isPythonTestExecutionCandidate(root, testFileRel, "pytest", baselineHasPytestPlugins);
       }
-      return /\.[cm]?[jt]s$/.test(testFileRel);
+      return /\.[cm]?[jt]sx?$/.test(testFileRel);
     }
-    if (selection?.runner === "node" && !/\.[cm]?[jt]s$/.test(testFileRel)) return false;
+    if (selection?.runner === "node" && !/\.[cm]?[jt]sx?$/.test(testFileRel)) return false;
     // An unfiltered verifier run that executed tests ran the repository test suite
     if (!isFiltered) {
       if (testFileRel.endsWith(".py")) {

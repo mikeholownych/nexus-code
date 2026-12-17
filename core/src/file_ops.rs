@@ -1440,7 +1440,19 @@ pub fn delete_file(args: DeleteFileArgs, base_dir: &Path) -> Result<DeleteFileRe
         path.strip_prefix(&base_canon)
             .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == ".git"))
     };
+    // The final link can point back into the workspace from an unowned
+    // directory. Verify its containing directory before unlinking the entry.
+    let parent = target
+        .parent()
+        .ok_or("Missing entry parent")?
+        .canonicalize()
+        .map_err(|e| format!("Invalid entry parent: {e}"))?;
+    if !parent.starts_with(&base_canon) {
+        return Err("Security Violation: Entry parent escapes workspace jail".into());
+    }
     if inside_git(&canon)
+        || inside_git(&parent)
+        || inside_git(&target)
         || target
             .strip_prefix(base_dir)
             .is_ok_and(|rel| rel.components().any(|c| c.as_os_str() == ".git"))
@@ -1475,26 +1487,54 @@ pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::P
     if rel_path.contains('\0') {
         return Err("Security Violation: Path contains NUL byte".to_string());
     }
-    // Cross-platform path normalization (Candidate #50)
-    let clean_rel = rel_path.trim().replace('\\', "/");
+    // Approval and protection checks trim input. Reject ambiguous spellings
+    // instead of selecting another entry. On Unix a backslash is a filename
+    // byte, so converting it into a separator can select an unrelated file.
+    let path = Path::new(rel_path);
+    let ambiguous = |s: &str| s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') != s;
+    if ambiguous(rel_path)
+        || path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(ambiguous)
+        || (cfg!(unix) && rel_path.contains('\\'))
+    {
+        return Err("Ambiguous path: use native separators and no edge whitespace".into());
+    }
     let base_canon = base_dir
         .canonicalize()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
 
-    let clean_path = std::path::Path::new(&clean_rel);
-    if clean_path.is_absolute() {
-        let path = std::path::PathBuf::from(&clean_rel);
-        if let Ok(path_canon) = path.canonicalize() {
-            if path_canon.starts_with(&base_canon) {
-                return Ok(path_canon);
+    if path.is_absolute() {
+        // Check both the referent and the directory that owns the entry.
+        // Returning the canonical referent here would make unlink delete it.
+        if let Ok(canon) = path.canonicalize()
+            && canon.starts_with(&base_canon)
+        {
+            if canon == base_canon && !path.is_symlink() {
+                return Ok(canon);
+            }
+            if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name())
+                && let Ok(parent) = parent.canonicalize()
+                && parent.starts_with(&base_canon)
+            {
+                return Ok(parent.join(leaf));
             }
         }
         return Err(format!(
-            "Security Violation: Path escapes workspace jail: {clean_rel}"
+            "Security Violation: Path escapes workspace jail: {rel_path}"
         ));
     }
+    if path.has_root()
+        || matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        return Err("Security Violation: Ambiguous workspace-relative path".into());
+    }
 
-    let joined = base_dir.join(clean_rel);
+    let joined = base_dir.join(path);
     let mut normalized = std::path::PathBuf::new();
     for comp in joined.components() {
         match comp {
@@ -1507,7 +1547,7 @@ pub fn resolve_safe_path(base_dir: &Path, rel_path: &str) -> Result<std::path::P
             }
             std::path::Component::Normal(c) => normalized.push(c),
             std::path::Component::RootDir => normalized.push("/"),
-            std::path::Component::Prefix(_) => {}
+            std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
             std::path::Component::CurDir => {}
         }
     }
@@ -2423,6 +2463,195 @@ mod tests {
                 .contains("read limit")
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn entry_identity_is_independent_of_absolute_spelling() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("entry-links-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let ws = root.join("workspace");
+        fs::create_dir(&ws).unwrap();
+        fs::create_dir(ws.join("dir")).unwrap();
+        fs::write(ws.join("dir/file"), "keep").unwrap();
+
+        for absolute in [false, true] {
+            for (name, referent, directory) in
+                [("leaf", "dir/file", false), ("folder", "dir", true)]
+            {
+                let entry = ws.join(name);
+                symlink(referent, &entry).unwrap();
+                let path = if absolute {
+                    entry.to_str().unwrap()
+                } else {
+                    name
+                }
+                .to_string();
+                let info = file_info(FileInfoArgs { path: path.clone() }, &ws).unwrap();
+                assert!(info.is_symlink);
+                assert_eq!(info.is_dir, directory);
+                let mut request = DeleteFileArgs {
+                    path,
+                    recursive: None,
+                    expected_sha256: None,
+                };
+                if directory {
+                    assert!(delete_file(request, &ws).is_err());
+                    assert!(entry.is_symlink());
+                    request = DeleteFileArgs {
+                        path: info.path,
+                        recursive: Some(true),
+                        expected_sha256: None,
+                    };
+                }
+                delete_file(request, &ws).unwrap();
+                assert!(fs::symlink_metadata(entry).is_err());
+                assert_eq!(fs::read(ws.join("dir/file")).unwrap(), b"keep");
+            }
+        }
+        // A link outside the workspace must not become an allowed entry simply
+        // because its referent happens to be inside.
+        let outside = root.join("outside");
+        symlink(ws.join("dir/file"), &outside).unwrap();
+        assert!(
+            delete_file(
+                DeleteFileArgs {
+                    path: outside.to_str().unwrap().into(),
+                    recursive: None,
+                    expected_sha256: None
+                },
+                &ws
+            )
+            .is_err()
+        );
+        symlink(&root, ws.join("outer")).unwrap();
+        assert!(
+            delete_file(
+                DeleteFileArgs {
+                    path: "outer/outside".into(),
+                    recursive: None,
+                    expected_sha256: None,
+                },
+                &ws
+            )
+            .is_err()
+        );
+        symlink(&ws, ws.join("root-link")).unwrap();
+        for path in [ws.join("root-link"), std::path::PathBuf::from("root-link")] {
+            let info = file_info(
+                FileInfoArgs {
+                    path: path.to_str().unwrap().into(),
+                },
+                &ws,
+            )
+            .unwrap();
+            assert!(info.is_symlink);
+            assert!(
+                delete_file(
+                    DeleteFileArgs {
+                        path: info.path,
+                        recursive: Some(true),
+                        expected_sha256: None
+                    },
+                    &ws
+                )
+                .is_err()
+            );
+        }
+        assert!(outside.is_symlink());
+        assert_eq!(fs::read(ws.join("dir/file")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_names_never_select_their_neighbors() {
+        let ws = std::env::temp_dir().join(format!("entry-names-{}", std::process::id()));
+        fs::create_dir(&ws).unwrap();
+        fs::create_dir(ws.join("dir")).unwrap();
+        fs::write(ws.join("name"), "old neighbor").unwrap();
+        fs::write(ws.join("dir/name"), "old nested").unwrap();
+        for name in [
+            " name",
+            "name ",
+            "\u{feff}name",
+            "\u{2002}name",
+            #[cfg(unix)]
+            r"dir\name",
+        ] {
+            #[cfg(unix)]
+            fs::write(ws.join(name), "old selected").unwrap();
+            for path in [
+                name.to_string(),
+                ws.join(name).to_str().unwrap().to_string(),
+            ] {
+                assert!(
+                    read_file(
+                        ReadFileArgs {
+                            path: path.clone(),
+                            start_line: None,
+                            end_line: None,
+                            offset: None,
+                            length: None
+                        },
+                        &ws
+                    )
+                    .is_err()
+                );
+                assert!(
+                    write_file(
+                        WriteFileArgs {
+                            path: path.clone(),
+                            content: "new".into(),
+                            overwrite: true,
+                            expected_sha256: None,
+                            expected_absent: None
+                        },
+                        &ws
+                    )
+                    .is_err()
+                );
+                assert!(
+                    edit_file(
+                        EditFileArgs {
+                            path: path.clone(),
+                            old_content: "old".into(),
+                            new_content: "new".into(),
+                            replace_all: None,
+                            expected_sha256: None
+                        },
+                        &ws
+                    )
+                    .is_err()
+                );
+                assert!(
+                    delete_file(
+                        DeleteFileArgs {
+                            path,
+                            recursive: None,
+                            expected_sha256: None
+                        },
+                        &ws
+                    )
+                    .is_err()
+                );
+                assert_eq!(fs::read(ws.join("name")).unwrap(), b"old neighbor");
+                assert_eq!(fs::read(ws.join("dir/name")).unwrap(), b"old nested");
+                #[cfg(unix)]
+                assert_eq!(fs::read(ws.join(name)).unwrap(), b"old selected");
+            }
+        }
+        fs::write(ws.join("雪 day"), "read me").unwrap();
+        assert_eq!(
+            fs::read(resolve_safe_path(&ws, "雪 day").unwrap()).unwrap(),
+            b"read me"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            fs::read(resolve_safe_path(&ws, r"dir\name").unwrap()).unwrap(),
+            b"old nested"
+        );
+        fs::remove_dir_all(ws).unwrap();
     }
 
     #[test]
