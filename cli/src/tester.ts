@@ -67,18 +67,39 @@ function unittestLayout(root: string): DiscoveredVerifier | null {
   return null;
 }
 
-function selectPytestConfig(root: string): string | undefined {
-  const has = (p: string) => fs.existsSync(path.join(root, p));
-  return ["pytest.ini", ".pytest.ini", "pyproject.toml", "setup.py"].find((file) => has(file) && isSafeWorkspaceFile(root, file))
-    ?? ["tox.ini", "setup.cfg"].find((file) => {
-      if (!isSafeWorkspaceFile(root, file)) return false;
-      try {
-        const section = file === "tox.ini" ? "[pytest]" : "[tool:pytest]";
-        return fs.readFileSync(path.join(root, file), "utf8").split(/\r?\n/).some((line) => line.trim() === section);
-      } catch {
-        return false;
-      }
-    });
+function selectPytestConfig(root: string): string | null | undefined {
+  const present = (file: string): boolean => {
+    try {
+      fs.lstatSync(path.join(root, file));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const hasSection = (file: string, matcher: RegExp): boolean => {
+    try {
+      return fs.readFileSync(path.join(root, file), "utf8").split(/\r?\n/).some((line) => matcher.test(line.trim()));
+    } catch {
+      return false;
+    }
+  };
+  for (const [file, matcher] of [
+    ["pytest.ini", null],
+    [".pytest.ini", null],
+    ["pyproject.toml", /^\[tool\.pytest(?:\.ini_options)?\]$/],
+    ["tox.ini", /^\[pytest\]$/],
+    ["setup.cfg", /^\[tool:pytest\]$/],
+  ] as const) {
+    if (!present(file)) continue;
+    if (!isSafeWorkspaceFile(root, file)) return null;
+    if (matcher === null || hasSection(file, matcher)) return file;
+  }
+  for (const fallback of ["pyproject.toml", "setup.py"]) {
+    if (!present(fallback)) continue;
+    if (!isSafeWorkspaceFile(root, fallback)) return null;
+    return fallback;
+  }
+  return undefined;
 }
 
 export interface DiscoveredVerifier {
@@ -145,6 +166,7 @@ export function discoverVerifier(workspace: string, filterPattern?: string): Dis
   }
 
   const pytestConfig = selectPytestConfig(root);
+  if (pytestConfig === null) return null;
   if (pytestConfig) {
     return {
       command: filter ? 'python3 -m pytest -k "' + filter + '"' : "python3 -m pytest",
@@ -605,6 +627,7 @@ export function describeVerifier(workspace: string, commandOverride?: string): V
     } catch {}
   } else if (/^(?:pytest(?:\s|$)|python\d?(?:\.\d+)?\s+-m\s+pytest(?:\s|$))/.test(command)) {
     const p = selectPytestConfig(root);
+    if (p === null) return null;
     if (p) {
       try {
         script = fs.readFileSync(path.join(root, p), "utf-8");
@@ -934,12 +957,12 @@ function segmentGlobMatches(filename: string, pattern: string): boolean {
   return pi === pattern.length;
 }
 
-function pathGlobMatches(pattern: string, file: string): boolean {
+function pathGlobMatches(pattern: string, file: string, allowDirPrefix = false): boolean {
   const normalize = (value: string) => value.replace(/\\/g, "/").replace(/^\.\//, "");
   const left = normalize(pattern).replace(/\/+$/, "");
   const right = normalize(file);
   if (!left || !right || left.length > 256 || right.length > 512 || left.includes("..")) return false;
-  if (!/[?*]/.test(left) && right.startsWith(`${left}/`)) return true;
+  if (allowDirPrefix && !/[?*]/.test(left) && right.startsWith(`${left}/`)) return true;
   const pat = left.split("/");
   const parts = right.split("/");
   if (pat.length !== parts.length) return false;
@@ -979,7 +1002,7 @@ function selectedTests(command: string): TestSelection | undefined {
 function nodeFileWrappers(output: string): string[] {
   const wrappers: string[] = [];
   for (const line of output.split(/\r?\n/)) {
-    const match = /^(?:✔\s+|ok \d+ - )(\S+\.[cm]?[jt]s)(?: \([\d.]+ms\))?$/.exec(line);
+    const match = /^(?:✔\s+|ok \d+ - )(\S+\.[cm]?[jt]sx?)(?: \([\d.]+ms\))?$/.exec(line);
     if (match) wrappers.push(match[1]);
   }
   return wrappers;
@@ -2306,17 +2329,18 @@ export function isVerifierDeliverableBound(
     testFile.endsWith(".py") && /\bpytest_plugins\b/.test(stripPythonStringsAndComments(content)),
   );
 
+  const nodeAdmitsJsx = /(?:^|\s)--(?:import|require)(?:=|\s+)\S/.test(verifierCommand);
   const testFileExecuted = (testFileRel: string) => {
     if (wrappers.has(testFileRel)) return false;
     if (selection?.filtered) {
       // Neither output text nor a filter value can select an extra file.
-      if (!selection.files.some(file => pathGlobMatches(rel(file), testFileRel))) return false;
+      if (!selection.files.some(file => pathGlobMatches(rel(file), testFileRel, selection.runner === "pytest"))) return false;
       if (selection.runner === "pytest") {
         return isPythonTestExecutionCandidate(root, testFileRel, "pytest", baselineHasPytestPlugins);
       }
-      return /\.[cm]?[jt]sx?$/.test(testFileRel);
+      return nodeAdmitsJsx ? /\.[cm]?[jt]sx?$/.test(testFileRel) : /\.[cm]?[jt]s$/.test(testFileRel);
     }
-    if (selection?.runner === "node" && !/\.[cm]?[jt]sx?$/.test(testFileRel)) return false;
+    if (selection?.runner === "node" && !/\.[cm]?[jt]s$/.test(testFileRel)) return false;
     // An unfiltered verifier run that executed tests ran the repository test suite
     if (!isFiltered) {
       if (testFileRel.endsWith(".py")) {
