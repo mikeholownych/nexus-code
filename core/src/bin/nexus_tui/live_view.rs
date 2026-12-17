@@ -103,6 +103,11 @@ impl LivePresentation {
         {
             return (false, None);
         }
+        // Crash recovery keys belong to the crash screen, even if the
+        // inspector had focus when the sidecar stopped.
+        if matches!(state.link, Link::Crashed { .. }) {
+            return (false, None);
+        }
         let file_count = inspector_files(state).len();
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('b' | 'B'))
@@ -133,6 +138,10 @@ impl LivePresentation {
             } else {
                 let action = self.inspector.handle_key(key, width, file_count);
                 if let Some(InspectorAction::JumpToDiff(file_index)) = action {
+                    if let Some(snapshot) = &state.session_files {
+                        let path = snapshot.files[file_index].path.clone();
+                        return (true, state.open_inspector_review(path));
+                    }
                     if let Some(index) = inspector_transcript_index(state, file_index) {
                         state.focus = Focus::Transcript;
                         state.selected = Some(index);
@@ -171,6 +180,11 @@ impl LivePresentation {
             }
         }
         (false, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspector_position(&self) -> (bool, usize) {
+        (self.inspector_focus, self.inspector.selected_file())
     }
 
     pub fn inspector_visible(&self, width: u16) -> bool {
@@ -344,11 +358,14 @@ fn inspector_files(state: &LiveState) -> Vec<ModifiedFile<'_>> {
 }
 
 fn inspector_transcript_index(state: &LiveState, file_index: usize) -> Option<usize> {
+    // With no session ledger the panel explicitly shows one operation.
+    // Prefer the latest matching operation, even across intervening edits.
     let path = inspector_files(state).get(file_index)?.path;
     state
         .transcript
         .iter()
         .enumerate()
+        .rev()
         .find_map(|(index, entry)| entry.card().filter(|card| card.path == path).map(|_| index))
 }
 
@@ -2881,12 +2898,18 @@ fn format_composer_mode_profile(state: &LiveState) -> String {
     let posture = s.posture.as_ref();
     let mode = posture.map_or(s.mode.as_str(), |p| p.mode.as_str());
     let mode = if mode.is_empty() { "auto" } else { mode };
-    let profile = posture
+    let role = s
+        .model
+        .split('/')
+        .next()
+        .filter(|r| matches!(*r, "engineering" | "fast" | "deep" | "review"))
+        .unwrap_or("engineering");
+    let perm_profile = posture
         .and_then(|p| p.profile.as_deref())
         .map(|v| v.trim_start_matches(':'))
         .filter(|v| !v.is_empty())
-        .unwrap_or("engineering");
-    format!(" {profile}/{mode} • workspace/{mode} ")
+        .unwrap_or("workspace");
+    format!(" {role}/{mode} • {perm_profile}/{mode} ")
 }
 
 fn format_receipt_footer(state: &LiveState, presentation: &LivePresentation) -> Option<String> {
@@ -3163,7 +3186,10 @@ fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, _usage: O
             .filter(|a| a.segment > 1)
             .map(|a| format!(" • segment {}", a.segment))
             .unwrap_or_default();
-        crate::one_line(&format!("{elapsed}{seg}{tok} [Esc stop]"), room)
+        let stall = stall_secs(state)
+            .map(|secs| format!(" • no data {secs}s"))
+            .unwrap_or_default();
+        crate::one_line(&format!("{elapsed}{seg}{tok}{stall} [Esc stop]"), room)
     } else {
         return;
     };
@@ -3501,7 +3527,8 @@ fn render_transcript(
     let last_completed_assistant = if !state.session.busy {
         transcript
             .iter()
-            .rposition(|e| matches!(e, Entry::Assistant { .. }))
+            .rposition(|e| matches!(e, Entry::Assistant { .. } | Entry::User(_)))
+            .and_then(|idx| matches!(transcript[idx], Entry::Assistant { .. }).then_some(idx))
     } else {
         None
     };
@@ -3582,8 +3609,15 @@ fn render_transcript(
             if last_completed_assistant == Some(index)
                 && let Some(footer) = receipt_footer
             {
+                let receipt_tone = if footer.starts_with("Receipt: VERIFIED") {
+                    theme::PASS
+                } else if footer.contains("UNVERIFIED") || footer.contains("NOT_ESTABLISHED") {
+                    theme::CALLOUT_AMBER
+                } else {
+                    theme::SLATE_BULLET
+                };
                 lines.push(Line::from(vec![
-                    Span::styled("  • ", Style::default().fg(theme::PASS)),
+                    Span::styled("  • ", Style::default().fg(receipt_tone)),
                     Span::styled(footer.to_string(), Style::default().fg(theme::MUTED)),
                 ]));
             }
@@ -4111,7 +4145,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 let is_success_zero = *status == ToolStatus::Succeeded
                     && output
                         .as_ref()
-                        .is_none_or(|o| !o.timed_out && o.exit_code.unwrap_or(0) == 0);
+                        .is_none_or(|o| !o.timed_out && o.exit_code == Some(0));
                 let mut title = semantic_tool_summary(tool, subject, summary, ctx.repo_name);
                 if *repeat_count > 1 {
                     title.push_str(&format!(" ×{repeat_count}"));
@@ -4711,6 +4745,54 @@ mod tests {
     }
 
     #[test]
+    fn inspector_without_a_ledger_opens_the_latest_operation_for_the_row() {
+        let mut state = ready();
+        for (id, path) in [("e1", "a"), ("e2", "b"), ("e3", "a")] {
+            let line = serde_json::json!({"v":1,"type":"file.diff","turn_id":"t1","call_id":id,
+                "evidence":id,"path":path,"kind":"modified","added":1,"removed":1,
+                "preview":"-before\n+edit","truncated":true,"total_lines":100});
+            feed(&mut state, &[&line.to_string()]);
+        }
+        assert_eq!(inspector_transcript_index(&state, 0), Some(2));
+        assert_eq!(inspector_transcript_index(&state, 1), Some(1));
+        let mut ui = LivePresentation::default();
+        ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let (handled, action) = ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(handled);
+        assert!(matches!(
+            action,
+            Some(crate::live_state::Action::Send(crate::protocol::Command::ToolDetail { evidence, .. })) if evidence == "e3"
+        ));
+        let panel = draw_with_presentation(&state, &mut ui, 140, 35);
+        assert!(panel.contains("this operation only"), "{panel}");
+        state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let restored = IDLE.replace(
+            "\"busy\":false",
+            r#""busy":false,"session_files":{"total":0,"added":0,"removed":0,"files":[]}"#,
+        );
+        feed(&mut state, &[&restored]);
+        assert!(state.session_files.is_some());
+        let (_, action) = ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(action.is_none());
+        assert!(
+            inspector_files(&state).is_empty(),
+            "restored files are not session changes"
+        );
+    }
+
+    #[test]
     fn inspector_separates_session_totals_and_historical_waivers_from_proof() {
         let mut state = ready();
         state.depth = theme::Depth::TrueColor;
@@ -4801,6 +4883,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn focused_inspector_does_not_capture_crash_recovery() {
+        let mut state = ready();
+        let mut view = LivePresentation::default();
+        let focus = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(view.on_key(&mut state, 140, focus).0);
+        assert!(view.inspector_focus);
+        state.fail("stopped".into(), Some(4), Vec::new());
+        let restart = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(!view.on_key(&mut state, 140, restart).0);
+        assert_eq!(
+            state.on_key(restart),
+            Some(crate::live_state::Action::Restart)
+        );
     }
 
     #[test]
@@ -5418,14 +5516,22 @@ mod tests {
             let mut state = ready();
             state.focus = pane;
             let mut view = LivePresentation::default();
+            // Default WP-4 state is collapsed across all widths.
+            assert!(!draw_with_presentation(&state, &mut view, 140, 35).contains("Modified Files"));
+            // First Ctrl+B opens and focuses the inspector drawer.
             assert!(view.on_key(&mut state, 140, toggle).0);
             assert!(view.inspector_focus);
-            assert!(!draw_with_presentation(&state, &mut view, 85, 35).contains("Inspector"));
-            assert!(draw_with_presentation(&state, &mut view, 140, 35).contains("Inspector"));
+            assert!(draw_with_presentation(&state, &mut view, 140, 35).contains("Modified Files"));
+            // Second Ctrl+B collapses the drawer and restores the underlying pane across resizes.
+            assert!(view.on_key(&mut state, 85, toggle).0);
+            assert!(!view.inspector_focus);
+            assert!(!draw_with_presentation(&state, &mut view, 85, 35).contains("Modified Files"));
+            assert!(!draw_with_presentation(&state, &mut view, 140, 35).contains("Modified Files"));
             assert!(!view.on_key(&mut state, 140, x).0);
             assert_eq!(state.focus, pane);
 
-            // The first narrow key may precede the redraw.
+            // Re-open, then collapse before a narrow key arrives prior to redraw.
+            assert!(view.on_key(&mut state, 140, toggle).0);
             assert!(view.on_key(&mut state, 140, toggle).0);
             assert!(!view.on_key(&mut state, 85, x).0);
             assert_eq!(state.focus, pane);
@@ -5441,7 +5547,7 @@ mod tests {
             assert!(view.on_key(&mut state, 85, toggle).0);
             for width in [140, 85] {
                 let screen = draw_with_presentation(&state, &mut view, width, 35);
-                assert_eq!(screen.contains("Inspector"), visible);
+                assert_eq!(screen.contains("Modified Files"), visible);
                 assert_eq!(view.inspector_focus, visible);
             }
         }

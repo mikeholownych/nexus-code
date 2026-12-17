@@ -13,7 +13,7 @@ const RECORDER = path.resolve(here, "helpers/sidecar_recorder.mjs");
 
 // The objective as pasted, before the in-composer edits.
 const OBJECTIVE_LINES = [
-  "Fix the flaky retry logic in the payment webhook handler.",
+  "\u{F0001}Fix the flaky retry logic in the payment webhook handler.",
   "",
   "Context:",
   "The handler in src/webhooks/payment.ts retries failed deliveries, but",
@@ -37,7 +37,7 @@ const OBJECTIVE_LINES = [
   "Deadline: Friday?! Questions -> ask in #payments. Owner: TBD",
 ];
 
-const EXPECTED = `Fix the flaky retry logic in the payment webhook handler.
+const EXPECTED = `\u{F0001}Fix the flaky retry logic in the payment webhook handler.
 
 Context:
 The handler in src/webhooks/payment.ts retries failed deliveries, but

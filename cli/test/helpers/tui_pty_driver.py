@@ -243,11 +243,15 @@ def wait_events(path, kind, count, timeout, session):
 
 def wait_gate_settled(commands, events, session, timeout=20):
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         sent = count_events(commands, "gate.status")
         answered = count_events(events, "gate.status.result")
-        if sent and answered >= sent:
+        if sent == 0 or answered >= sent:
             break
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"timed out waiting for gate.status.result ({answered}/{sent}); tail: {session.screen_text()[-1500:]!r}"
+            )
         session.pump(0.1)
     session.pump(0.3)
 

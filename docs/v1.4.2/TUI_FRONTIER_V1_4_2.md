@@ -4,8 +4,8 @@
 Elevate `nexus-tui` from a multi-line, boxed dashboard layout (`v1.4.1`) to a borderless, ultra-quiet, single-line timeline aesthetic modeled on frontier terminal clients (Grok Build / Claude Code).
 
 ## Execution Rules & Guardrails
-- **Scope**: Modify only TUI rendering, state aggregation, theme tokens, and TUI tests/docs (`crates/nexus-tui/**`, `docs/TUI_FRONTIER_V1_4_2.md`, `PLAN.md`). Do **not** alter core runtime execution policies, loop-detection thresholds, or receipt signing logic.
-- **Verification**: All changes must pass `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test -p nexus-tui` before completion.
+- **Scope**: Modify only TUI rendering, state aggregation, theme tokens, and TUI tests/docs (`core/src/bin/nexus_tui.rs`, `core/src/bin/nexus_tui/**`, `docs/v1.4.2/TUI_FRONTIER_V1_4_2.md`, `docs/v1.4.2/PLAN.md`). Do **not** alter core runtime execution policies, loop-detection thresholds, or receipt signing logic.
+- **Verification**: All changes must pass `cargo fmt --manifest-path core/Cargo.toml --check`, `cargo clippy --manifest-path core/Cargo.toml --all-targets -- -D warnings`, and `cargo test --manifest-path core/Cargo.toml --bin nexus-tui` before completion.
 
 ---
 
@@ -33,7 +33,7 @@ Elevate `nexus-tui` from a multi-line, boxed dashboard layout (`v1.4.1`) to a bo
    - Map raw tool payloads to concise human verbs:
      - `read_file` -> `Read <relative_path> (<start>-<end> of <total>)`
      - `search` / `rg` -> `Searched "<pattern>" in <scope> (<N> matches)`
-     - `run_command` -> `Ran <human_summary> in <repo_name>` (e.g., `Ran python snippet in aihost`, `Ran cargo test in nexus-code`)
+     - `run_command` -> `Ran <human_summary> in <repo_name>` (e.g., `Ran python snippet in aihost`, `Ran cargo test in sample-project`)
      - `edit_file` / `write_file` -> `Edited <relative_path> (+<add> -<del>)`
 
 ### WP-3: Live Consecutive Tool Deduplication & Exploration Rollups (`live_view.rs`, `state.rs`)
@@ -69,7 +69,7 @@ Elevate `nexus-tui` from a multi-line, boxed dashboard layout (`v1.4.1`) to a bo
 1. **Zero Multi-Line Spam on Success**: Running 15+ consecutive successful shell or read commands produces either a single deduplicated row (`×15`) or clean 1-line rows with zero raw `EXIT=0` or `stdout` lines in the default view.
 2. **Full-Width Default Canvas**: Launching `nexus` opens with the right inspector collapsed and `[Inspector ^B]` visible in the top-right corner; pressing `Ctrl+B` toggles the inspector drawer smoothly without clipping text.
 3. **2-Line Chrome Budget**: Top chrome occupies at most **1 row**, and bottom chrome (outside the input box itself) occupies at most **1 keybind row** when idle.
-4. **Tests**: Add unit/snapshot tests in `crates/nexus-tui` covering:
+4. **Tests**: Add unit/snapshot tests in `core/src/bin/nexus_tui/` covering:
    - 1-line tool formatting (`exit == 0` vs `exit != 0` auto-expansion).
    - Consecutive identical tool call deduplication (`×N` counter).
    - Default collapsed inspector state and `Ctrl+B` toggle behavior.
