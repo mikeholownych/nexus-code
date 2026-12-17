@@ -10,7 +10,7 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { conventionalCommitMessage } from "../git.js";
 import { redactSecrets } from "../ui.js";
-import { clearStaleEntry, isTaskWorktree, removeOne, resolveBranchName, shownBranch, shownPath, statusOf, integratedReason, WorktreeError, type CommandResult, type WorktreeContext } from "./core.js";
+import { inProgress, clearStaleEntry, isTaskWorktree, removeOne, resolveBranchName, shownBranch, shownPath, statusOf, integratedReason, WorktreeError, type CommandResult, type WorktreeContext } from "./core.js";
 import { git, gitOut, parseSubmoduleStatus, printable } from "./git.js";
 import { currentEntry, defaultBranch, openRepo, resolveBranchCommit, type Repo, type WorktreeEntry } from "./repo.js";
 import { readRegistry, updateRegistry, MAX_RECORDS, MAX_BRANCH_LENGTH } from "./registry.js";
@@ -72,24 +72,6 @@ function changedFiles(dir: string): string[] {
     if (record[0] === "R" || record[0] === "C") i++; // the rename source follows as its own record
   }
   return files;
-}
-
-interface InProgressOp { op: string; cmd: string }
-
-function inProgress(gitDir: string): InProgressOp | undefined {
-  if (fs.existsSync(path.join(gitDir, "rebase-merge")) || fs.existsSync(path.join(gitDir, "rebase-apply"))) {
-    return { op: "rebase", cmd: "git rebase --continue / --abort" };
-  }
-  if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
-    return { op: "merge", cmd: "git merge --continue / --abort" };
-  }
-  if (fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"))) {
-    return { op: "cherry-pick", cmd: "git cherry-pick --continue / --abort" };
-  }
-  if (fs.existsSync(path.join(gitDir, "REVERT_HEAD")) || fs.existsSync(path.join(gitDir, "sequencer"))) {
-    return { op: "revert", cmd: "git revert --continue / --abort" };
-  }
-  return undefined;
 }
 
 /**
@@ -403,6 +385,7 @@ export function pruneWorktrees(ctx: WorktreeContext, options: PruneOptions = {})
   for (const entry of repo.entries) {
     if (entry.isMain || entry === here) continue;
     if (counts.removed >= limit) { limited = true; break; }
+    if (isSpeculativeEntry(repo, entry)) { keep(entry, "speculative task worktree"); continue; }
     if (entry.prunable && entry.locked) { keep(entry, "stale but locked"); continue; }
     if (entry.prunable) {
       // A hand-deleted worktree is judged like any other. A detached one may hold the only reference to commits in its
@@ -413,7 +396,7 @@ export function pruneWorktrees(ctx: WorktreeContext, options: PruneOptions = {})
         if (entry.detached && now - stamp < minAge) { counts.young++; continue; }
         const reason = entry.detached ? integratedReason(repo, entry.head, targetSha) : "branch kept";
         if (!reason) { keep(entry, `stale, but its detached HEAD is not merged into ${shownBranch(target!)}`); continue; }
-        if (!options.dryRun) clearStaleEntry(repo, entry);
+        if (!options.dryRun) clearStaleEntry(repo, entry, { target: target!, targetSha });
         counts.stale++;
         counts.removed++;
         lines.push(`${options.dryRun ? "would clear" : "cleared"} stale ${label(entry)} (${reason})`);
@@ -423,8 +406,9 @@ export function pruneWorktrees(ctx: WorktreeContext, options: PruneOptions = {})
       continue;
     }
     if (entry.locked) { keep(entry, "locked"); continue; }
-    if (isSpeculativeEntry(repo, entry)) { keep(entry, "speculative task worktree"); continue; }
     try {
+      const busy = inProgress(gitOut(entry.path, ["rev-parse", "--absolute-git-dir"]));
+      if (busy) { keep(entry, `${busy.op} in progress`); continue; }
       const touched = Math.max(fs.statSync(entry.path).mtimeMs, Number(gitOut(repo.cwd, ["log", "-1", "--format=%ct", "--end-of-options", entry.head], { timeoutMs: 5000 })) * 1000);
       if (now - touched < minAge) { counts.young++; continue; }
       const reason = integratedReason(repo, entry.head, targetSha);
@@ -439,9 +423,9 @@ export function pruneWorktrees(ctx: WorktreeContext, options: PruneOptions = {})
         lines.push(`would remove ${label(entry)} (integrated: ${reason})`);
         continue;
       }
-      removeOne(ctx, entry.path, { discardIgnored: dirty.ignored > 0 });
+      const removal = removeOne(ctx, entry.path, { discardIgnored: options.discardIgnored });
       counts.removed++;
-      lines.push(`removed ${label(entry)} (integrated: ${reason})`);
+      lines.push(`${removal} (integrated: ${reason})`);
     } catch (err) {
       keep(entry, redactSecrets((err as Error).message).slice(0, 160));
     }
