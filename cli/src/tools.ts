@@ -2320,7 +2320,7 @@ export class RustCoreBridge {
         const result = fileVersionReply(finalResult.output);
         const deleted = toolName === "delete_file" && result?.status === "deleted";
         this.concurrency.recordWorkerVersion(mutationTarget, "write",
-          result?.path?.trim() === mutationTarget ? (deleted ? null : workerDigest(result)) : undefined);
+          typeof result?.path === "string" && result.path.trim() === mutationTarget ? (deleted ? null : workerDigest(result)) : undefined);
         if (writePrecondition?.interveningExternalEdit || peerClaims.length > 0) {
           try {
             const parsed = JSON.parse(finalResult.output || "{}");
