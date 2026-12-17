@@ -677,11 +677,17 @@ function atomicSymlinkSwap(targetFile: string, linkPath: string): void {
     const current = fs.lstatSync(linkPath, { throwIfNoEntry:false });
     if (!current) {
       // A previous process stopped after moving the launcher aside. Restore it
-      // exclusively before retrying, including when the displaced entry is a
-      // raced regular file that the previous process had not yet inspected.
-      fs.linkSync(displacedLink, linkPath);
-      syncDirectory(binDir);
-      fs.unlinkSync(displacedLink);
+      // before retrying, including when the displaced entry is a raced regular
+      // file that the previous process had not yet inspected. On Linux link(2)
+      // creates the symlink exclusively without following it; on BSD/macOS
+      // link(2) follows symlinks, so rename the displaced symlink back.
+      if (process.platform === "linux") {
+        fs.linkSync(displacedLink, linkPath);
+        syncDirectory(binDir);
+        fs.unlinkSync(displacedLink);
+      } else {
+        fs.renameSync(displacedLink, linkPath);
+      }
       syncDirectory(binDir);
     } else if (current.dev === priorDisplacement.dev && current.ino === priorDisplacement.ino) {
       // A prior process restored the displaced entry by exclusive hard link
@@ -702,30 +708,63 @@ function atomicSymlinkSwap(targetFile: string, linkPath: string): void {
   try {
     fs.symlinkSync(targetFile, tmpLink);
     if (launcher) {
-      // Move the old entry aside, then install with link(2), which fails with
-      // EEXIST instead of replacing a regular file created in the check/swap
-      // window. Verify what was moved before treating it as our old symlink.
+      // Move the old entry aside, then install the temporary symlink. On Linux,
+      // link(2) creates a hard link to the symlink inode without following its
+      // target and fails with EEXIST if another entry raced into linkPath. On
+      // BSD/macOS, link(2) follows symlinks by default (creating a regular-file
+      // hard link or failing when targetFile is absent), so rename tmpLink into
+      // place after verifying linkPath is still vacant.
       fs.renameSync(linkPath, displacedLink);
       syncDirectory(binDir);
       const displaced = fs.lstatSync(displacedLink);
       if (!displaced.isSymbolicLink() || displaced.dev !== launcher.dev || displaced.ino !== launcher.ino) {
-        fs.linkSync(displacedLink, linkPath);
-        syncDirectory(binDir);
-        fs.unlinkSync(displacedLink);
+        if (process.platform === "linux") {
+          fs.linkSync(displacedLink, linkPath);
+          syncDirectory(binDir);
+          fs.unlinkSync(displacedLink);
+        } else if (!fs.lstatSync(linkPath, { throwIfNoEntry: false })) {
+          fs.renameSync(displacedLink, linkPath);
+        }
         syncDirectory(binDir);
         throw new Error("Upgrade launcher changed during recovery; refusing to replace it");
       }
+      if (process.platform === "linux") {
+        fs.linkSync(tmpLink, linkPath);
+        syncDirectory(binDir);
+        fs.unlinkSync(tmpLink);
+      } else {
+        if (fs.lstatSync(linkPath, { throwIfNoEntry: false })) {
+          throw new Error("An interrupted launcher recovery needs manual intervention; preserving both entries");
+        }
+        fs.renameSync(tmpLink, linkPath);
+        syncDirectory(binDir);
+      }
+      fs.unlinkSync(displacedLink);
+      syncDirectory(binDir);
+    } else if (process.platform === "linux") {
+      fs.linkSync(tmpLink, linkPath);
+      syncDirectory(binDir);
+      fs.unlinkSync(tmpLink);
+      syncDirectory(binDir);
+    } else {
+      if (fs.lstatSync(linkPath, { throwIfNoEntry: false })) {
+        throw new Error("Upgrade launcher appeared during recovery; refusing to replace it");
+      }
+      fs.renameSync(tmpLink, linkPath);
+      syncDirectory(binDir);
     }
-    // Hard-linking the temporary symlink creates the destination exclusively;
-    // unlike rename, it cannot clobber an entry raced into place.
-    fs.linkSync(tmpLink, linkPath);
-    syncDirectory(binDir);
-    fs.unlinkSync(tmpLink);
-    if (launcher) fs.unlinkSync(displacedLink);
-    syncDirectory(binDir);
   } catch (err: any) {
-    if (fs.existsSync(displacedLink) && !fs.existsSync(linkPath)) {
-      try { fs.linkSync(displacedLink, linkPath); syncDirectory(binDir); fs.unlinkSync(displacedLink); syncDirectory(binDir); } catch {}
+    if (fs.lstatSync(displacedLink, { throwIfNoEntry: false }) && !fs.lstatSync(linkPath, { throwIfNoEntry: false })) {
+      try {
+        if (process.platform === "linux") {
+          fs.linkSync(displacedLink, linkPath);
+          syncDirectory(binDir);
+          fs.unlinkSync(displacedLink);
+        } else {
+          fs.renameSync(displacedLink, linkPath);
+        }
+        syncDirectory(binDir);
+      } catch {}
     }
     try {
       fs.unlinkSync(tmpLink);
