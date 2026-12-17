@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -13,7 +14,7 @@ import { WORKTREE_BINDING_VERSION } from "./core/state_schema.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { ensureWorktree } from "./worktrunk/core.js";
 import { openRepo } from "./worktrunk/repo.js";
-import { git as pinnedGit, nestedRepositoryReason, printable } from "./worktrunk/git.js";
+import { git as pinnedGit, gitBytes, nestedRepositoryReason, printable } from "./worktrunk/git.js";
 import { validateBranchName } from "./worktrunk/paths.js";
 import { withGitMutationGuard } from "./core/git_coordination.js";
 export { ensureGitExclude };
@@ -204,20 +205,76 @@ export class WorktreeManager {
 
     // Capture the content before creating the sibling checkout. No stash, index update, or source-side write is used.
     const maxPatchBytes = MAX_FORK_SNAPSHOT_BYTES;
-    const staged = pinnedGit(source.worktreePath, ["diff", "--cached", "--binary", "HEAD"], { maxBuffer: maxPatchBytes }).stdout;
-    const unstaged = pinnedGit(source.worktreePath, ["diff", "--binary"], { maxBuffer: maxPatchBytes }).stdout;
-    const trackedBytes = Buffer.byteLength(staged) + Buffer.byteLength(unstaged);
+    // Git can emit arbitrary bytes even for a text hunk. Keep intent entries
+    // out of the staged patch and restore them separately after applying both patches.
+    const diff = [
+      "diff", "--binary", "--no-textconv", "--no-ext-diff", "--no-renames", "--ita-invisible-in-index",
+      "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+    ];
+    const staged = gitBytes(source.worktreePath, [...diff, "--cached", "HEAD"], { maxBuffer: maxPatchBytes }).stdout;
+    const unstaged = gitBytes(source.worktreePath, diff, { maxBuffer: maxPatchBytes }).stdout;
+    const trackedBytes = staged.length + unstaged.length;
     if (trackedBytes > MAX_FORK_SNAPSHOT_BYTES) {
       throw new Error(`Cannot fork worktree: tracked changes exceed the ${MAX_FORK_SNAPSHOT_BYTES} byte snapshot limit; commit or reduce them before forking.`);
     }
+    // With rename detection disabled, additions in the index-to-worktree
+    // diff are intent-to-add entries. Ordinary untracked files are absent.
+    // Latin-1 is a reversible byte mapping, including non-UTF-8 pathnames.
+    // Raw records contain one NUL-separated path each with --no-renames.
+    const intentModes = new Map<string, string>();
+    const readModes = (visible: boolean) => {
+      const args = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "-z",
+        ...(visible ? ["--ita-visible-in-index"] : ["--ita-invisible-in-index", "--diff-filter=A"])];
+      const records = gitBytes(source.worktreePath, args, { maxBuffer: maxPatchBytes }).stdout.toString("latin1").split("\0");
+      for (let i = 0; i < records.length - 1; i += 2) {
+        const header = records[i];
+        const name = records[i + 1];
+        if (!name || !/^:[0-7]{6} [0-7]{6} /.test(header)) throw new Error("Invalid raw fork diff");
+        // An unchanged empty intent file vanishes from the visible diff.
+        // Otherwise take its index mode, even if its on-disk type changed.
+        if (!visible) intentModes.set(name, header.slice(8, 14));
+        else if (intentModes.has(name)) intentModes.set(name, header.slice(1, 7));
+      }
+    };
+    readModes(false);
+    if (intentModes.size) readModes(true);
     const untracked = pinnedGit(source.worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"], { maxBuffer: maxPatchBytes }).stdout;
     const created = this.createWorktree(forkTaskId, actualBranch);
     try {
       // Applying only to the index leaves the checkout at HEAD. The unstaged diff is based on the staged tree,
       // so overlapping staged and unstaged edits would then fail to apply to the stale worktree. Keep index and
       // worktree aligned before applying the unstaged patch.
-      if (staged) pinnedGit(created.worktreePath, ["apply", "--index", "--binary", "-"], { input: staged, maxBuffer: maxPatchBytes });
-      if (unstaged) pinnedGit(created.worktreePath, ["apply", "--binary", "-"], { input: unstaged, maxBuffer: maxPatchBytes });
+      if (staged.length) gitBytes(created.worktreePath, ["apply", "--index", "--binary", "--whitespace=nowarn", "-"], { input: staged, maxBuffer: maxPatchBytes });
+      if (unstaged.length) gitBytes(created.worktreePath, ["apply", "--binary", "--whitespace=nowarn", "-"], { input: unstaged, maxBuffer: maxPatchBytes });
+      if (intentModes.size) {
+        // add -N takes the mode from disk. Supply a private worktree of
+        // placeholders so later chmod or type changes stay unstaged.
+        const modes = fs.mkdtempSync(path.join(tmpdir(), "nexus-intent-"));
+        try {
+          for (const [name, mode] of intentModes) {
+            if (path.isAbsolute(name) || name.split("/").some(p => !p || p === "." || p === "..") ||
+                (process.platform === "win32" && /[\\:]/.test(name))) throw new Error("Invalid intent path");
+            const raw = Buffer.from(name, "latin1");
+            const target = process.platform === "win32"
+              ? path.join(modes, new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw))
+              : Buffer.concat([Buffer.from(modes + "/"), raw]);
+            const parent = typeof target === "string" ? path.dirname(target) : target.subarray(0, target.lastIndexOf(47));
+            fs.mkdirSync(parent, { recursive: true });
+            if (mode === "120000") fs.symlinkSync("placeholder", target);
+            else if (mode === "100644" || mode === "100755") {
+              fs.writeFileSync(target, "", { flag: "wx" });
+              fs.chmodSync(target, mode === "100755" ? 0o755 : 0o644);
+            } else throw new Error("Unsupported intent entry mode");
+          }
+          const intent = Buffer.from([...intentModes.keys()].join("\0") + "\0", "latin1");
+          gitBytes(created.worktreePath, [
+            "--work-tree", modes, "-c", "core.fileMode=true", "--literal-pathspecs",
+            "add", "-N", "-f", "--pathspec-from-file=-", "--pathspec-file-nul",
+          ], { input: intent, maxBuffer: maxPatchBytes });
+        } finally {
+          fs.rmSync(modes, { recursive: true, force: true });
+        }
+      }
       copyForkUntrackedFiles(source.worktreePath, created.worktreePath, untracked, trackedBytes);
       return created;
     } catch (err) {
@@ -689,7 +746,8 @@ function copyForkUntrackedFiles(sourceRoot: string, targetRoot: string, nulList:
     if (!sourceStat.isFile() && !sourceStat.isSymbolicLink()) {
       throw new Error(`untracked path ${relative} is not a regular file or symlink`);
     }
-    bytes += sourceStat.isSymbolicLink() ? Buffer.byteLength(fs.readlinkSync(source)) : sourceStat.size;
+    const linkTarget = sourceStat.isSymbolicLink() ? fs.readlinkSync(source, { encoding: "buffer" }) : undefined;
+    bytes += linkTarget?.length ?? sourceStat.size;
     if (bytes > MAX_FORK_SNAPSHOT_BYTES) {
       throw new Error(`the tracked and untracked workspace snapshot exceeds the ${MAX_FORK_SNAPSHOT_BYTES} byte fork limit; commit, ignore, or reduce files before forking`);
     }
@@ -709,8 +767,8 @@ function copyForkUntrackedFiles(sourceRoot: string, targetRoot: string, nulList:
     if (fs.existsSync(target) || (() => { try { fs.lstatSync(target); return true; } catch { return false; } })()) {
       throw new Error(`untracked path ${relative} already exists in the fork checkout`);
     }
-    if (sourceStat.isSymbolicLink()) {
-      fs.symlinkSync(fs.readlinkSync(source), target);
+    if (linkTarget) {
+      fs.symlinkSync(linkTarget, target);
     } else {
       fs.copyFileSync(source, target, fs.constants.COPYFILE_EXCL);
       fs.chmodSync(target, sourceStat.mode & 0o777);

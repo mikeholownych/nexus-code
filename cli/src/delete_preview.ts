@@ -32,8 +32,8 @@ export function formatBytes(bytes: number): string {
   return `${value.toFixed(1)} ${units[unit]}`;
 }
 
-/** What Rust's `str::trim` strips (Unicode White_Space): the engine trims the path this way before it resolves it. */
-const RUST_TRIM = /^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+// Reject spellings that would change under the protection checks or the worker's whitespace rules.
+const ambiguous = (s: string) => /^[\p{White_Space}\uFEFF]|[\p{White_Space}\uFEFF]$/u.test(s);
 const plural = (count: number, one: string, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
 /** One row of text: tabs as spaces, every control, line break and bidirectional override replaced by a visible mark, so a name or a line of content can never start another row or hide what a row says. */
 const flat = (text: string) => text.replace(/\t/g, "    ").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "\u{fffd}");
@@ -141,14 +141,11 @@ function peek(file: string, size: number): string[] {
 }
 
 /**
- * Human text for the delete approval; never throws. It follows `delete_file` in core/src/file_ops.rs: the path is
- * trimmed and its backslashes are slashes; an absolute path is canonicalised (a link is followed to what it points to);
- * a relative path keeps its final link, which must resolve inside the workspace, outside `.git`, and not to the
- * workspace root; a directory (or a link to one) needs `recursive`; removing a link removes the link only.
+ * Mirror delete_file in core/src/file_ops.rs. Check the referent for confinement,
+ * then inspect the directory entry itself for both absolute and relative paths.
  */
 export function describeDeletion(workspace: string, args: Record<string, any>, limit = DELETE_VISIT_LIMIT): string {
   const given = typeof args.path === "string" ? args.path : "";
-  const clean = given.replace(RUST_TRIM, "").replace(/\\/g, "/");
   const shown = cut(given);
   const recursive = args.recursive === true;
   const header = [shown || "(no path given)"];
@@ -159,18 +156,28 @@ export function describeDeletion(workspace: string, args: Record<string, any>, l
     const outsideText = (rel: string) => rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
     const hasGit = (target: string) => path.relative(root, target).split(path.sep).includes(".git");
     let target: string;
-    if (!clean) return refused("no path given, or outside the workspace");
-    if (path.isAbsolute(clean)) {
-      // The engine canonicalises an absolute path: what it names is the real file or folder, never a link.
-      let real: string;
-      try { real = fs.realpathSync(clean); } catch { return refused("outside the workspace, or not there"); }
-      if (!inside(root, real)) return refused("outside the workspace");
-      target = real;
+    if (!given) return refused("no path given, or outside the workspace");
+    // Rust Path::file_name ignores a trailing current-directory component.
+    let entry = given;
+    while (path.basename(entry) === "." && entry !== ".") entry = path.dirname(entry);
+    if (ambiguous(given) || ambiguous(path.basename(entry)) || (process.platform !== "win32" && given.includes("\\"))) {
+      return refused("ambiguous path spelling");
+    }
+    if (path.isAbsolute(given)) {
+      let parent: string;
+      try {
+        const real = fs.realpathSync.native(given);
+        if (!inside(root, real)) return refused("outside the workspace");
+        if (real === root) return refused("the workspace itself");
+        parent = fs.realpathSync.native(path.dirname(entry));
+      } catch { return refused("outside the workspace, or not there"); }
+      if (!inside(root, parent)) return refused("outside the workspace");
+      target = path.join(parent, path.basename(entry));
     } else {
-      const lexical = path.resolve(root, clean);
+      const lexical = path.resolve(root, given);
       if (outsideText(path.relative(root, lexical))) return refused("outside the workspace");
       const shownRel = path.relative(root, lexical);
-      if (clean.replace(/^\.\//, "") !== shownRel) header.push(`resolves to ${cut(shownRel)}`);
+      if (given.replace(/^\.\//, "") !== shownRel) header.push(`resolves to ${cut(shownRel)}`);
       let parent: string;
       try { parent = fs.realpathSync(path.dirname(lexical)); } catch { return missing(); }
       if (!inside(root, parent)) return refused("outside the workspace (through a link)");
