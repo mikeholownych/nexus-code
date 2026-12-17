@@ -24,6 +24,8 @@ Start with [the release specification](SPEC.md). Ship one compatible Nexus relea
 
 ## Integrated delivery sequence
 
+**[IN_PROGRESS - codex] [owner: codex] DR73 · D143, D144** from `b8f23fc22`, track I intake. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_view.rs` (queued notice regression), `cli/test/tui_multiline_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR73 evidence. Preserve edited drafts, send unchanged confirmed input once and exit cleanly on queued quit.
+
 The stages describe when evidence becomes usable. Begin independent red fixtures and interface work early. Do not block a prototype on an unrelated issue. Keep integration prerequisites visible and never use a known unreliable path as its own oracle.
 
 | Stage | Desktop deliverable | Remediation in parallel | Exit decision |
@@ -36,6 +38,18 @@ The stages describe when evidence becomes usable. Begin independent red fixtures
 | 5 · Qualification | WP15, workflow artifacts, installed matrix and independent acceptance | Revalidate applicable defects against exact packages, record test-only dispositions and audit totals | Follow [release gates](ACCEPTANCE.md). Candidate acceptance, stable promotion, publication and post-publication verification are separate decisions. |
 
 ## Goal redesign
+
+**[IN_PROGRESS - codex] [owner: codex] GOAL1 / C1 native stream capture** on `110713629`. Scope `core/src/runner.rs`, `core/tests/runner_streams.rs`, `core/Cargo.toml`, `core/Cargo.lock`, `docs/v1.4.2/PLAN.md`. Use streaming SHA-256 to bound memory. For DR63 D119, keep complete UTF-8 scalars at both display cuts and count the full omitted byte range. Retain at most three extra bytes per side internally to distinguish a split scalar from malformed input. Preserve display text separately from optional foreground pipe metadata. The sidecar owns redaction, excerpt limits and verdicts. Target `release/v1.4.2` per owner direction over older branch guidance.
+
+**RPC integration decision.** Deterministic checks must pass `capture_streams: true` to `run_command` and reject missing metadata. The default is false. In CI run 49693025826 on `6ee5a1876`, Node 22 and 24 both failed the two counter-only cases in `cli/test/loop_patterns.test.ts`. Including a SHA-256 of volatile output in every command result defeated normalized stall detection. Opt-in capture keeps the ordinary tool envelope stable and avoids hashing and prompt cost outside verification. This adds no CLI flag or TOML key. For GOAL1 process evidence (docs/GOAL_REDESIGN_V1_4_2.md:76), the same opt-in adds a top-level integer `signal` only when the foreground pipe worker observed a Unix terminating signal. Keep it separate from the nullable exit code so an ordinary exit of 143 is never misclassified as SIGTERM. Absence does not establish success, especially on timeout, unsupported transports or older workers.
+
+**Review clarification for #1398.** Match the distinction in `cli/src/goal_check_evidence.ts:24-30` between missing input and a shorter excerpt. Only non-EOF endings lose capture completeness. A report parser receiving a shortened display must still reject it as incomplete. Each pipe supplies omitted_bytes (raw bytes skipped for display) and marker_offset (UTF-8 byte offset of the inserted marker in rendered text, null without a gap). These let the consumer distinguish tool markers from command output even after replacement decoding. Opt-in streams.clamp_notice holds any timeout notice outside stdout. Ordinary commands keep the original display. Incremental sha2 avoids buffering arbitrary output with the one-shot file helper and avoids implementing another hash primitive.
+
+Native producer on `codex/v1.4.2-streams`. Each optional `streams` pair contains `stdout` and `stderr`, each with `byte_count`, `sha256`, `end`, `capture_truncated`, `omitted_bytes`, `marker_offset` and `decode_error`. Reject missing streams and any end other than `eof`. On `read_error` or `drain_timeout` the digest covers only observed bytes. The deterministic executor must validate the raw RPC result before formatting, distinguish transport success from exit status, exclude clamp notices and truncation markers, redact and cap each excerpt at 8 KiB per end, and reject incomplete report evidence. No completion path enabled.
+
+Local evidence for `853b863bb` from `core/` with isolated HOME and target directory. The initial integration control failed on missing byte counts. An intermediate test compilation failed with E0425 and was corrected. `cargo clippy --workspace --all-targets -- -D warnings` exited 0. Three RPC controls passed (empty, invalid UTF-8, large separate streams with exit 7). `cargo test --workspace` exited 130 after the SUITE conflict was found. The library, runner binary and TUI reported 34, 41 and 457 passes respectively, zero failures. The original worktree lacked `cli/dist/sidecar.js`, so the TUI pass count includes the early return in `core/src/bin/nexus_tui/sidecar.rs:514–516`. Await SUITE handoff and rerun the entire workspace before closure.
+
+At `85f2cc9c6`, the Unix RPC tests in `core/tests/runner_streams.rs` cover binary output, clamp notices and concurrent oversized pipes with nonzero exit. Clippy with all targets, locked dependencies and warnings denied exited 0. On a fresh archive, `cargo test --workspace --locked --no-run` built all nine test binaries and `npm run build` in `cli/` produced the sidecar under Node 24.11.1, both exit 0. Execution of the new tests and the real sidecar check remains pending. Independent review and release CI remain open.
 
 **GOAL1–4 · Planned · No runtime changes in this specification.** Follow [the design and source audit](../GOAL_REDESIGN_V1_4_2.md) and [qualification matrix](ACCEPTANCE.md#goal-qualification). Use the existing operation scheduler and store. Coordinate the shared files below with the [remediation queue](QUEUE.md). A phase is a delivery milestone, not a single PR.
 
@@ -50,6 +64,8 @@ Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep 
 
 ## Markdown rules
 
+**[IN_PROGRESS - codex] [owner: codex] DR78 · D155** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live_view.rs` (inspector focus and approval timing), `cli/test/tui_surface_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR78 evidence. Integrate after DR74 (#1401). Route ordinary queued keys through the same presentation handler as single keys.
+
 **RULES1–4 · Planned · No runtime changes in this specification.** Follow the [rules design and audit](../RULES_SYSTEM_V1_4_2.md) and [qualification cases](ACCEPTANCE.md#rules-qualification). Coordinate prompt admission with GOAL2, check authority with GOAL1, and signing and inspector capacity with GOAL3. Keep new acceptance evidence separate from existing DR findings.
 
 | Phase and integration stage | Implementation tasks | Dependencies and exit |
@@ -62,6 +78,8 @@ Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep 
 Write failing controls with each phase. Record results under `docs/evidence/v1.4.2/RULES<n>/<attempt>/`. At intake review the proposed compatibility mode, config authority, budget ceilings and pre-receipt coverage. Serialize shared changes to Git helpers, config, agent, verification, sidecar and inspector modules.
 
 ## Operator priorities
+
+**[IN_PROGRESS - codex] [owner: codex] DR75 · D148–149** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/composer.rs`, `core/src/bin/nexus_tui/live_view.rs` as needed, `docs/v1.4.2/PLAN.md` and DR75 evidence. Restore grapheme boundaries and stable explicit newline layout.
 
 [Release audit, memory formats and recovery contracts](../DURABLE_MEMORY_V1_4_2.md) · [Qualification](ACCEPTANCE.md#continuity-and-quality-qualification). All work below is planned. The audit compared v1.4.1 with v1.4.0 and checked v1.4.2 through `5e91df7f7`. Reconcile the separate unbounded execution slice before changing state versions.
 
@@ -87,6 +105,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Completion
 
+**[IN_PROGRESS - codex] [owner: codex] DR15 · D23** from `b8f23fc22`. Scope `core/src/trigram.rs`, `docs/v1.4.2/PLAN.md` and DR15 evidence. Align candidate filtering with Unicode lowercase search while retaining all existing index limits.
+
 - **C1 · P0 · GOAL2, stages 1–2.** Extend `core/tool_output_mask.ts`, `core/findings.ts`, `core/compaction_record.ts`, `core/duplicate_reads.ts`, `agent.ts` and `core/run_turn.ts`. Consume the stream contract from `core/src/runner.rs`. Replay a large search and two different compiler failures through a shrinking window. Assert bounded latest diagnostics, intact call pairing, exact protected retrieval, safe rereads, no extra inference for summaries and unchanged stall decisions. Run past the historical default limits with simulated clocks and useful progress. Ctrl+C must still interrupt.
 - **C2 · P0 · GOAL3, WP03–05, stages 1–3.** Connect `core/process_identity.ts`, `core/harness/probe_process.ts`, `core/job_runner.ts`, `core/operation_runner_persistence.ts`, `worktrunk/verification.ts` and `core/src/runner.rs`. Inject cancellation, crash, PID reuse and host disconnect. Verify owned descendants exit, unrelated processes survive, dirty worktrees remain intact and changed candidates cannot reuse a pass. Exercise local and SSH recovery with native platform controls.
 
@@ -110,6 +130,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 #### Priority coverage
 
+**[IN_PROGRESS - codex] [owner: codex] DR16 · D24–28** from `b8f23fc22`. Scope `core/src/cst.rs`, `core/src/search.rs`, `docs/v1.4.2/PLAN.md` and DR16 evidence. Integrate after DR14 (#1406). Share declaration detection, retain bounded lookahead and preserve documentation and Python scope.
+
 - **M1 · P0 · GOAL2–3, stages 0–2.** Extend `core/state.ts`, `session.ts`, `core/durable_file.ts`, `core/operation_runner_persistence.ts`, `core/objective.ts` and `agent.ts`. Rebuild the same working set after two compactions, restart, `--resume` and `--continue`. Compare IDs, outstanding checks, edits, blockers and opt-in usage. Kill between archive, operation and session commits. Require a consistent revision or an explicit recovery stop, zero duplicate effects and no charge for downtime.
 - **M2 · P1 · RULES1–2, stages 1–2.** Extend `knowledge.ts`, `knowledge_suggestions.ts`, `knowledge_session_evidence.ts`, `core/persistence_protection.ts` and `core/context_inventory.ts`. Test private/global and project isolation, legacy shadowing, concurrent replacement, tombstones, stale sources, symlinks, secret removal and byte/token boundaries. Replaying an observation twice must yield one active entry and no automatic repository write.
 - **M3 · P1 · after M1 and Q1, stages 2–3.** Connect `core/spine_handlers.ts`, `core/operation_runner_execution.ts`, `core/findings.ts` and `knowledge_operation_evidence.ts`. Replay parallel research and review results in reversed order and after restart. Require identical bounded findings, no raw transcript, no duplicate suggestions, no lost dissent and zero knowledge promotion from a denied, malformed or stale child.
@@ -130,6 +152,8 @@ On both Node 22 and 24, DR28 passed 112/112 upgrade checks and DR29 passed 13/13
 
 ### DX
 
+**[IN_PROGRESS - codex] [owner: codex] DR84 · D165–167** from `b8f23fc22`. Scope `core/src/bin/nexus_tui.rs`, `docs/v1.4.2/PLAN.md` and DR84 evidence. Keep the active milestone visible and clamp viewport offsets to wrapped content. Use full-size row positions and a bounded viewport beyond 65,535 rows (D167).
+
 - **DX1 · P1 · M1–3 and RULES4, stages 3–4.** Extend `knowledge_command.ts`, `slash/catalog.ts`, `protocol.ts`, `sidecar.ts` and `TUI/protocol.rs`, `TUI/live_state.rs`, `TUI/live_view.rs`, `TUI/inspector.rs`. Verify `/memory` inclusion reasons and costs, persistent fact pins, dry-run pruning, confirmed pinned deletion, archive purge and legacy suppression across restart, confirmed promotion, concurrent target edits and cancellation. Test old peers and compact PTYs with goal, rule, receipt and waiver states visible or accessible.
 - **DX2 · P1 · fold into RULES4 and GOAL4, stages 3–4.** Extend the existing initializer in `slash/session_commands.ts`, `repl.ts` and `git.ts`. Use `slash/catalog.ts`, `goal_command.ts`, `sidecar.ts` and the DX1 Rust surfaces. Preview `/init` against Cargo, package and CI fixtures. Show proposed goal checks and their sources via `/rules`. Require no manifest execution, no automatic goal start, no overwrite, no changes on a second run and identical rule counts in CLI and inspector.
 
@@ -138,6 +162,8 @@ On both Node 22 and 24, DR28 passed 112/112 upgrade checks and DR29 passed 13/13
 
 ### Output Quality
 
+**[IN_PROGRESS - codex] [owner: codex] DR14 · D22** from `b8f23fc22`. Scope `core/src/search.rs`, `docs/v1.4.2/PLAN.md` and DR14 evidence. Keep basename globs recursive, single wildcards component-local and double-star components recursive.
+
 - **Q1 · P0 · RULES2–3, stages 1–3.** Extend `core/delegation_preflight.ts`, `core/specialist_inputs.ts`, `core/spine_handlers.ts`, `core/run_turn.ts`, `core/operation_runner_execution.ts` and `agent.ts`. Compare transient and durable children across matching and unrelated paths, test/release stages and frozen reviews. Reject a stale scope before batch launch. Assert no sibling data leakage or silent removal of obligations. Add optional M2 facts only after isolation passes.
 - **Q2 · P0 · GOAL1/3 and RULES3, stages 2–4.** Extend `core/operation_verification.ts`, `core/verify.ts`, `verify_contract.ts`, `index.ts`, `worktrunk/verification.ts` and `worktrunk/gate_probe.ts`. Coordinate `core/src/runner.rs` stream completeness with `TUI/protocol.rs` and `TUI/inspector.rs`. Compare interactive and proposed `nexus verify --ci` results on one candidate. Require one authenticated composite proof, no premature child receipt and no subjective call after deterministic failure. Change tree, ignored rule, reviewer binding, stream completeness and MAC separately. Each must prevent a current pass.
 
@@ -145,9 +171,13 @@ On both Node 22 and 24, DR28 passed 112/112 upgrade checks and DR29 passed 13/13
 
 ### Integration order
 
+**[IN_PROGRESS - codex] [owner: codex] DR63 · D120–121** from `b8f23fc22`. Integrate after #1398 which joins retained bytes for D119. Scope `core/src/runner.rs`, `core/tests/runner_pty.rs`, `docs/v1.4.2/PLAN.md` and DR63 evidence. Preserve PTY exit codes and report an explicit tool clamp once. Tool deadlines remain independent of unlimited agent time and turns. CI follow-up for #1405 includes `cli/test/doctor.test.ts` to isolate the CS-10 worker location assertion from host Docker availability.
+
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.
 
 ## Coordination and review
+
+**[IN_PROGRESS - codex] [owner: codex] DR74 · D145–147** from `b8f23fc22`. Integrate only after DR73 (#1400) passes. Scope `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_state.rs`, `cli/test/tui_startup_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR74 evidence. Preserve drafts and forwarded arguments. Require the new sidecar’s session state before submitting.
 
 1. Fetch `origin/release/v1.4.2` before each slice and record the exact base SHA. Verify the PR targets `release/v1.4.2` and that CI tested its current merge candidate. At the baseline above, [AGENTS.md](../../AGENTS.md#release-branches-from-v130) still names v1.4.1. Reconcile that repository-wide guidance before implementation. Earlier release scope and publication authority remain unchanged.
 2. Assign one accountable integrator to coordinate release, Desktop, runtime/security and remediation reviewers. Estimate after the first representative safety, UI, SSH and packaging slices using measured review and CI times. Report blocked dependencies and observed throughput by track, never a fictitious completion date.
@@ -156,6 +186,8 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
 
 ## Rollback and stop conditions
+
+**[IN_PROGRESS - codex] [owner: codex] DR60 · D112–114, D116** from `b8f23fc22`. Scope `core/src/git_ops.rs`, `docs/v1.4.2/PLAN.md` and DR60 evidence. Add `GitStatusResult.conflicted: Vec<String>` only on the wire when nonempty because neither staged nor modified identifies unresolved paths. Include these entries in total_changes. Use Git-style quoted octal bytes for non-UTF-8 paths and escape leading double quotes to keep string paths reversible without changing ordinary Unicode names.
 
 - Stop affected rollout on data loss, incorrect target, policy bypass, credential exposure, forged or mismatched evidence, unowned process survival or repeat execution. Preserve diagnostics safely, revoke affected grants and reproduce on a disposable copy.
 - For an integration regression, isolate the offending change and dependent slices, use a reviewed revert on the integration branch and re-run the shared checks. Never discard user edits or rewrite shared history.
