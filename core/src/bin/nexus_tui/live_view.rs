@@ -3153,7 +3153,7 @@ fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, _usage: O
             .filter(|a| a.segment > 1)
             .map(|a| format!(" • segment {}", a.segment))
             .unwrap_or_default();
-        crate::one_line(&format!("{elapsed}{tok}{seg} [Esc stop]"), room)
+        crate::one_line(&format!("{elapsed}{seg}{tok} [Esc stop]"), room)
     } else {
         return;
     };

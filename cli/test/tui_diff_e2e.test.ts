@@ -197,7 +197,7 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
     }
     // Two edits of src/app.ts are two cards; nothing else is repeated.
     assert.equal(seen.size, diffs.length, [...seen].join(" | "));
-    assert.ok(pages.flat().some((l) => l.includes("× Edit src/app.ts")), "the failed edit is marked failed");
+    assert.ok(pages.flat().some((l) => l.includes("× Edited src/app.ts")), "the failed edit is marked failed");
     const big = diffs.find((d) => d.path === "big.txt");
     assert.ok(pages.flat().some((l) => l.includes(`… ${big.diff_lines - 14} more lines`)), `exact omission count for ${big.diff_lines} lines`);
     // 4. Terminal escapes in file content are shown, never executed.

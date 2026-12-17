@@ -241,6 +241,17 @@ def wait_events(path, kind, count, timeout, session):
         session.pump(0.1)
 
 
+def wait_gate_settled(commands, events, session, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sent = count_events(commands, "gate.status")
+        answered = count_events(events, "gate.status.result")
+        if sent and answered >= sent:
+            break
+        session.pump(0.1)
+    session.pump(0.3)
+
+
 # Colour choices inherited from the caller's shell (agent and CI shells often export NO_COLOR) would override the depth a
 # scenario asks for; crossterm itself drops every colour when NO_COLOR is set.
 COLOUR_OVERRIDES = ("NO_COLOR", "FORCE_COLOR", "NEXUS_COLOR")
@@ -305,6 +316,7 @@ def main():
     # 4. Idle: no redraws and next to no CPU while nothing happens.
     s.wait_idle()
     s.wait_screen("[v to inspect]", 15)
+    wait_gate_settled(plan["env"]["NEXUS_RECORD_COMMANDS"], events, s)
     before = len(s.raw)
     cpu0, t0 = cpu_seconds(s.pid), time.monotonic()
     s.pump(3.0)
@@ -347,6 +359,7 @@ def main():
     wait_events(events, "turn.result", 3, 30, s)
     s.wait_idle()
     s.wait_screen("[v to inspect]", 15)
+    wait_gate_settled(plan["env"]["NEXUS_RECORD_COMMANDS"], events, s)
     before = len(s.raw)
     s.pump(1.5)
     result["cancel"] = {"bytes_after_settle": len(s.raw) - before, "idle_hint_back": any("Enter send" in line for line in s.screen.lines())}

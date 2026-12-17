@@ -18,7 +18,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tui_diff_driver import DiffSession, has  # noqa: E402
+from tui_diff_driver import DiffSession, has, wait_gate_replies  # noqa: E402
 from tui_pty_driver import T0, count_events, pty_env, wait_events  # noqa: E402
 
 
@@ -209,6 +209,7 @@ def main():
     s.wait_idle()
     # The idle prompt precedes the asynchronous WP7 reply for this main checkout.
     s.wait_screen(lambda lines: has(lines, "[v to inspect]"), 15, "settled worktree gate")
+    wait_gate_replies(plan["env"]["NEXUS_RECORD_COMMANDS"], events, s)
 
     # Idle: nothing redrawn.
     before = len(s.raw)

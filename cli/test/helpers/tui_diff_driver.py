@@ -148,7 +148,8 @@ class ColorScreen:
     def transcript(self, include_last=False):
         inspector_open = self.cols >= 110 and any("Inspector" in "".join(c[0] for c in r[86:]) for r in self.grid[1:4])
         limit = 86 if inspector_open else self.cols
-        return ["".join(cell[0] for cell in row[:limit]).rstrip() for row in self.grid[2:-5 if include_last else -6]]
+        rows = self.grid[1:-4] if include_last else self.grid[2:-6]
+        return ["".join(cell[0] for cell in row[:limit]).rstrip() for row in rows]
 
     def snapshot(self, name):
         return {"name": name, "cols": self.cols, "rows": self.rows, "at": round(time.monotonic() - T0, 4), "cells": [[list(c) for c in row] for row in self.grid]}
