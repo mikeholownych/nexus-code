@@ -1,6 +1,6 @@
 //! Multi-line prompt editor for the live composer: a text buffer with a grapheme-aware cursor, readline-style
 //! editing, and in-memory prompt history. Pure; the view asks it for a wrapped layout.
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 
 const HISTORY_LIMIT: usize = 200;
@@ -32,7 +32,11 @@ impl Paste {
             let unit = if lines == 1 { "line" } else { "lines" };
             format!("[Pasted text #{}: {lines} {unit}]", self.number)
         } else {
-            format!("[Pasted text #{}: {} chars]", self.number, self.content.chars().count())
+            format!(
+                "[Pasted text #{}: {} chars]",
+                self.number,
+                self.content.chars().count()
+            )
         }
     }
 
@@ -43,9 +47,17 @@ impl Paste {
         if !self.content.contains('\n') || self.content.lines().count() > PREVIEW_MAX_LINES {
             return label;
         }
-        match self.content.lines().map(str::trim).find(|line| !line.is_empty()) {
+        match self
+            .content
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+        {
             Some(first) => {
-                let first: String = first.chars().filter(|c| !c.is_control() || *c == '\t').collect();
+                let first: String = first
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\t')
+                    .collect();
                 format!("{label} {}…", first.replace('\t', " "))
             }
             None => label,
@@ -148,66 +160,75 @@ impl Composer {
         let token = char::from_u32(TOKEN_BASE + number).expect("private-use code point");
         self.edited();
         self.text.insert(self.cursor, token);
-        self.cursor += token.len_utf8();
+        self.place_after_edit(self.cursor + token.len_utf8());
+    }
+
+    // A combining mark can join the token. Search both adjacent graphemes,
+    // preferring the left one, but replace only the token itself.
+    fn adjacent_token(&self) -> Option<(usize, char, u32)> {
+        let start = self.previous_boundary().unwrap_or(self.cursor);
+        let end = self.next_boundary().unwrap_or(self.cursor);
+        self.text[start..end]
+            .char_indices()
+            .find_map(|(offset, ch)| token_number(ch).map(|number| (start + offset, ch, number)))
     }
 
     /// The paste whose placeholder is just before the cursor, else just after it.
     pub fn paste_at_cursor(&self) -> Option<&Paste> {
-        let before = self.text[..self.cursor].chars().next_back().and_then(token_number);
-        let after = self.text[self.cursor..].chars().next().and_then(token_number);
-        before
-            .or(after)
-            .and_then(|number| self.pastes.iter().find(|p| p.number == number))
+        let (_, _, number) = self.adjacent_token()?;
+        self.paste_buffer(number)
     }
 
     /// Replaces the placeholder at the cursor with its content as ordinary, editable draft text.
     pub fn expand_paste_at_cursor(&mut self) -> bool {
-        let before = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .filter(|(_, c)| token_number(*c).is_some());
-        let after = self.text[self.cursor..]
-            .char_indices()
-            .next()
-            .filter(|(_, c)| token_number(*c).is_some())
-            .map(|(i, c)| (self.cursor + i, c));
-        let Some((at, token)) = before.or(after) else {
+        let Some((at, token, number)) = self.adjacent_token() else {
             return false;
         };
-        let number = token_number(token).unwrap_or_default();
-        let Some(content) = self.pastes.iter().find(|p| p.number == number).map(|p| p.content.clone()) else {
+        let Some(content) = self
+            .pastes
+            .iter()
+            .find(|p| p.number == number)
+            .map(|p| p.content.clone())
+        else {
             return false;
         };
         self.edited();
         self.text.replace_range(at..at + token.len_utf8(), &content);
-        self.cursor = at + content.len();
+        self.place_after_edit(at + content.len());
         true
     }
 
     /// The draft with each placeholder replaced by its paste, exactly as it will be submitted.
     pub fn expand(&self, text: &str) -> String {
-        text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
-            match token_number(c).and_then(|n| self.pastes.iter().find(|p| p.number == n)) {
-                Some(paste) => out.push_str(&paste.content),
-                None => out.push(c),
-            }
-            out
-        })
+        text.chars()
+            .fold(String::with_capacity(text.len()), |mut out, c| {
+                match token_number(c).and_then(|n| self.pastes.iter().find(|p| p.number == n)) {
+                    Some(paste) => out.push_str(&paste.content),
+                    None => out.push(c),
+                }
+                out
+            })
     }
 
     /// The draft with each placeholder shown as its label, for the transcript.
     pub fn display(&self, text: &str) -> String {
-        text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
-            match token_number(c).and_then(|n| self.pastes.iter().find(|p| p.number == n)) {
-                Some(paste) => out.push_str(&paste.label()),
-                None => out.push(c),
-            }
-            out
-        })
+        text.chars()
+            .fold(String::with_capacity(text.len()), |mut out, c| {
+                match token_number(c).and_then(|n| self.pastes.iter().find(|p| p.number == n)) {
+                    Some(paste) => out.push_str(&paste.label()),
+                    None => out.push(c),
+                }
+                out
+            })
     }
 
     pub fn snapshot_draft(&self) -> Draft {
-        Draft { text: self.text.clone(), pastes: self.pastes.clone(), paste_seq: self.paste_seq, cursor: self.cursor }
+        Draft {
+            text: self.text.clone(),
+            pastes: self.pastes.clone(),
+            paste_seq: self.paste_seq,
+            cursor: self.cursor,
+        }
     }
 
     /// Puts a snapshot back; the recall history, kept for the whole session, is left as it is.
@@ -240,7 +261,7 @@ impl Composer {
         }
         self.edited();
         self.text.insert_str(self.cursor, &clean);
-        self.cursor += clean.len();
+        self.place_after_edit(self.cursor + clean.len());
     }
 
     pub fn backspace(&mut self) {
@@ -396,10 +417,14 @@ impl Composer {
             }
             if offset == self.cursor {
                 if used >= room {
-                    rows.push(String::new());
-                    used = 0;
+                    // A following newline already supplies the next row.
+                    cursor = (rows.len(), 0);
+                    if offset == self.text.len() {
+                        rows.push(String::new());
+                    }
+                } else {
+                    cursor = (rows.len() - 1, column(used));
                 }
-                cursor = (rows.len() - 1, column(used));
             }
         }
         ComposerLayout { rows, cursor }
@@ -420,8 +445,23 @@ impl Composer {
         if start < end {
             self.edited();
             self.text.replace_range(start..end, "");
-            self.cursor = start;
+            self.place_after_edit(start);
         }
+    }
+
+    /// An edit can join the text on either side into one grapheme. Keep the caret
+    /// after that grapheme so Backspace and Left operate on the full cluster.
+    fn place_after_edit(&mut self, at: usize) {
+        debug_assert!(self.text.is_char_boundary(at));
+        let mut cursor = GraphemeCursor::new(at, self.text.len(), true);
+        self.cursor = if cursor.is_boundary(&self.text, 0).expect("complete draft") {
+            at
+        } else {
+            cursor
+                .next_boundary(&self.text, 0)
+                .expect("complete draft")
+                .unwrap_or(self.text.len())
+        };
     }
 
     fn previous_boundary(&self) -> Option<usize> {
@@ -525,11 +565,18 @@ mod tests {
         composer.insert("typed while waiting");
         composer.take();
         composer.restore_draft(&draft);
-        assert_eq!(composer.display(composer.text()), "see [Pasted text #1: 2 lines]");
+        assert_eq!(
+            composer.display(composer.text()),
+            "see [Pasted text #1: 2 lines]"
+        );
         assert_eq!(composer.expand(composer.text()), "see line one\nline two");
         composer.clear();
         composer.up();
-        assert_eq!(composer.text(), "typed while waiting", "the entry made while the gate ran is still there");
+        assert_eq!(
+            composer.text(),
+            "typed while waiting",
+            "the entry made while the gate ran is still there"
+        );
     }
 
     #[test]
@@ -544,10 +591,20 @@ mod tests {
         assert_eq!(composer.pastes().len(), 2);
         assert_eq!(
             composer.display(composer.text()),
-            format!("fix [Pasted text #1: 5 lines] and [Pasted text #2: {} chars] done", PASTE_BUFFER_CHARS + 1)
+            format!(
+                "fix [Pasted text #1: 5 lines] and [Pasted text #2: {} chars] done",
+                PASTE_BUFFER_CHARS + 1
+            )
         );
-        let expected = format!("fix   é—中文 🦀\ttab\nline two  \n\n/exit\nlast and {} done", "y".repeat(PASTE_BUFFER_CHARS + 1));
-        assert_eq!(composer.take(), expected, "CRLF from the terminal becomes LF; everything else is exact");
+        let expected = format!(
+            "fix   é—中文 🦀\ttab\nline two  \n\n/exit\nlast and {} done",
+            "y".repeat(PASTE_BUFFER_CHARS + 1)
+        );
+        assert_eq!(
+            composer.take(),
+            expected,
+            "CRLF from the terminal becomes LF; everything else is exact"
+        );
         assert!(composer.pastes().is_empty());
     }
 
@@ -561,6 +618,17 @@ mod tests {
     }
 
     #[test]
+    fn paste_actions_preserve_an_attached_combining_mark() {
+        let mut c = Composer::from("\u{301}b");
+        c.line_start();
+        c.paste("x\ny");
+        assert_eq!(c.paste_at_cursor().unwrap().content, "x\ny");
+        assert!(c.expand_paste_at_cursor());
+        assert_eq!(c.text(), "x\ny\u{301}b");
+        assert_eq!(c.cursor(), "x\ny\u{301}".len());
+    }
+
+    #[test]
     fn a_paste_buffer_moves_deletes_and_expands_as_one_unit() {
         let mut composer = Composer::default();
         composer.insert("a");
@@ -569,13 +637,25 @@ mod tests {
         composer.left();
         assert_eq!(composer.paste_at_cursor().map(|p| p.number), Some(1));
         composer.left();
-        assert_eq!(composer.cursor(), 1, "one Left crosses the whole placeholder");
+        assert_eq!(
+            composer.cursor(),
+            1,
+            "one Left crosses the whole placeholder"
+        );
         composer.right();
         composer.backspace();
-        assert_eq!(composer.expand(composer.text()), "ab", "backspace removes the buffer");
+        assert_eq!(
+            composer.expand(composer.text()),
+            "ab",
+            "backspace removes the buffer"
+        );
         composer.paste("x\ny");
         assert!(composer.expand_paste_at_cursor());
-        assert_eq!(composer.text(), "ax\nyb", "ctrl+x leaves ordinary, editable text");
+        assert_eq!(
+            composer.text(),
+            "ax\nyb",
+            "ctrl+x leaves ordinary, editable text"
+        );
         assert!(composer.paste_at_cursor().is_none());
     }
 
@@ -584,10 +664,17 @@ mod tests {
         let mut composer = Composer::default();
         composer.paste("1\n2\n3");
         let layout = composer.layout(80);
-        assert_eq!(layout.rows, vec!["[Pasted text #1: 3 lines] 1…".to_string()]);
+        assert_eq!(
+            layout.rows,
+            vec!["[Pasted text #1: 3 lines] 1…".to_string()]
+        );
         assert_eq!(layout.cursor, (0, 28));
         let narrow = composer.layout(14);
-        assert!(narrow.rows.iter().all(|row| row.width() <= 12), "{:?}", narrow.rows);
+        assert!(
+            narrow.rows.iter().all(|row| row.width() <= 12),
+            "{:?}",
+            narrow.rows
+        );
     }
 
     #[test]
@@ -595,17 +682,35 @@ mod tests {
         // D-25: a short paste used to show only the label.
         let mut composer = Composer::default();
         composer.paste("\n  alpha one\nbeta\ngamma\ndelta");
-        assert_eq!(composer.layout(80).rows, vec!["[Pasted text #1: 5 lines] alpha one…".to_string()]);
-        assert_eq!(composer.display(composer.text()), "[Pasted text #1: 5 lines]", "the label alone is what is sent and shown in the transcript");
+        assert_eq!(
+            composer.layout(80).rows,
+            vec!["[Pasted text #1: 5 lines] alpha one…".to_string()]
+        );
+        assert_eq!(
+            composer.display(composer.text()),
+            "[Pasted text #1: 5 lines]",
+            "the label alone is what is sent and shown in the transcript"
+        );
         let mut long = Composer::default();
         long.paste(&"row\n".repeat(24));
-        assert_eq!(long.layout(80).rows, vec!["[Pasted text #1: 24 lines]".to_string()]);
+        assert_eq!(
+            long.layout(80).rows,
+            vec!["[Pasted text #1: 24 lines]".to_string()]
+        );
         let mut coloured = Composer::default();
         coloured.paste("\u{1b}[31merror\u{7}\nnext");
-        assert_eq!(coloured.layout(80).rows, vec!["[Pasted text #1: 2 lines] [31merror…".to_string()], "control characters never reach the row");
+        assert_eq!(
+            coloured.layout(80).rows,
+            vec!["[Pasted text #1: 2 lines] [31merror…".to_string()],
+            "control characters never reach the row"
+        );
         let mut narrow = Composer::default();
         narrow.paste("alpha one\nbeta");
-        assert_eq!(narrow.layout(20).rows, vec!["[Pasted text #1: …".to_string(), String::new()], "the row is cut to the room, label first");
+        assert_eq!(
+            narrow.layout(20).rows,
+            vec!["[Pasted text #1: …".to_string(), String::new()],
+            "the row is cut to the room, label first"
+        );
     }
 
     fn typed(text: &str) -> Composer {
@@ -704,6 +809,83 @@ mod tests {
             "second!",
             "editing a recalled prompt makes it the draft"
         );
+    }
+
+    fn assert_position(c: &Composer, byte: usize, row: usize, column: u16) {
+        assert_eq!(c.cursor(), byte);
+        assert_eq!(c.layout(20).cursor, (row, column));
+    }
+
+    #[test]
+    fn edits_joining_graphemes_keep_the_cursor_after_the_cluster() {
+        let mut c = typed("a👩💻");
+        c.left();
+        assert_position(&c, 5, 0, 3);
+        c.insert("\u{200d}");
+        assert_position(&c, 12, 0, 3);
+        c.left();
+        assert_position(&c, 1, 0, 1);
+        c.right();
+        assert_position(&c, 12, 0, 3);
+        c.backspace();
+        assert_eq!(c.text(), "a");
+        assert_position(&c, 1, 0, 1);
+
+        let mut c = typed("a👩\u{200d}\n💻");
+        c.left();
+        assert_position(&c, 9, 1, 0);
+        c.backspace();
+        assert_position(&c, 12, 0, 3);
+
+        let mut c = typed("a\n\u{301}b");
+        c.line_start();
+        assert_position(&c, 2, 1, 0);
+        c.left();
+        assert_position(&c, 1, 0, 1);
+        c.delete();
+        assert_position(&c, 3, 0, 1);
+        c.left();
+        assert_position(&c, 0, 0, 0);
+        c.right();
+        assert_position(&c, 3, 0, 1);
+    }
+
+    #[test]
+    fn expanding_a_paste_can_join_the_following_emoji() {
+        let mut c = typed("💻");
+        c.left();
+        assert_position(&c, 0, 0, 0);
+        c.paste("a\n👩\u{200d}");
+        assert_eq!(c.cursor(), 4);
+        assert_eq!(
+            c.layout(80).cursor,
+            (0, c.pastes()[0].row_label().width() as u16)
+        );
+        assert!(c.expand_paste_at_cursor());
+        assert_position(&c, 13, 1, 2);
+        c.left();
+        assert_position(&c, 2, 1, 0);
+        c.right();
+        assert_position(&c, 13, 1, 2);
+    }
+
+    #[test]
+    fn full_line_before_a_newline_does_not_gain_a_cursor_row() {
+        for first in ["abc", "a界"] {
+            let mut c = Composer::from(format!("{first}\nxyz").as_str());
+            assert_eq!(c.layout(5).rows, [first, "xyz", ""]);
+            assert_eq!(c.layout(5).cursor, (2, 0));
+            c.up();
+            c.line_end();
+            for byte in [first.len(), first.len() + 1] {
+                assert_eq!(c.cursor(), byte);
+                assert_eq!(c.layout(5).rows, [first, "xyz"]);
+                assert_eq!(c.layout(5).cursor, (1, 0));
+                c.right();
+            }
+            assert_eq!(c.cursor(), first.len() + 2);
+            assert_eq!(c.layout(5).cursor, (1, 1));
+        }
     }
 
     #[test]

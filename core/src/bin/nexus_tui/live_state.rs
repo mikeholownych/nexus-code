@@ -744,6 +744,7 @@ pub struct LiveState {
     gate_supported: bool,
     gate_request: Option<String>,
     pub link: Link,
+    session_received: bool,
     pub session: Session,
     pub transcript: Vec<Entry>,
     pub composer: Composer,
@@ -834,6 +835,7 @@ impl LiveState {
             gate_supported: false,
             gate_request: None,
             link: Link::Connecting,
+            session_received: false,
             session: Session::default(),
             transcript: Vec::new(),
             composer: Composer::default(),
@@ -1153,7 +1155,7 @@ impl LiveState {
     pub fn connecting(&self) -> bool {
         match self.link {
             Link::Connecting => true,
-            Link::Ready => self.session.workspace_name.is_empty(),
+            Link::Ready => !self.session_received,
             Link::Crashed { .. } => false,
         }
     }
@@ -1210,7 +1212,7 @@ impl LiveState {
                 | Event::SteerAck { .. }
                 | Event::History { .. }
         );
-        self.apply_event(event);
+        self.guard_queued_draft(|state| state.apply_event(event));
         self.promote_pending_approval();
         if self.submit_when_ready && self.link == Link::Ready && !self.connecting() {
             self.submit_when_ready = false;
@@ -1320,6 +1322,7 @@ impl LiveState {
                 context_limit,
                 endpoint_kind,
             } => {
+                self.session_received = true;
                 self.workspace = workspace;
                 self.plan = plan;
                 self.session_files = session_files.filter(|f| !busy && f.total >= f.files.len());
@@ -2056,7 +2059,15 @@ impl LiveState {
         self.session_saved = false;
         self.quit_asked = false;
         self.link = Link::Connecting;
-        self.session.busy = false;
+        self.session_received = false;
+        self.session = Session::default();
+        self.session_files = None;
+        self.commands.clear();
+        self.pending = None;
+        self.sent_prompt = None;
+        self.submit_when_ready = false;
+        self.outbox.clear();
+        self.stall = None;
         self.cancel_requested = false;
         self.cancel_started = None;
         self.transcript.push(Entry::Notice(
@@ -2068,7 +2079,28 @@ impl LiveState {
         self.on_paste_at(text, Instant::now());
     }
 
+    // An early Enter confirms only the draft as it stood then. Compare on every
+    // edit, so undoing a change cannot silently re-arm the original Enter.
+    // Cursor movement leaves the draft intact. No copy on the normal ready path.
+    fn guard_queued_draft<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        if !std::mem::take(&mut self.submit_when_ready) {
+            return change(self);
+        }
+        let before = self.composer.text().to_owned();
+        let result = change(self);
+        // An explicit submit during completion confirms the new draft itself.
+        // A protocol failure cancels the queue even when the text is unchanged.
+        if !matches!(self.link, Link::Crashed { .. }) {
+            self.submit_when_ready |= self.composer.text() == before;
+        }
+        result
+    }
+
     pub fn on_paste_at(&mut self, text: &str, now: Instant) {
+        self.guard_queued_draft(|state| state.handle_paste(text, now));
+    }
+
+    fn handle_paste(&mut self, text: &str, now: Instant) {
         // A paste is input just like typing: an approval panel that appears right after it starts with its guard on.
         self.last_key = Some(now);
         self.quit_asked = false;
@@ -2117,6 +2149,15 @@ impl LiveState {
         self.note_approval_shown(now);
         if let Some(Overlay::Approval(approval)) = &mut self.overlay {
             approval.read_all = true;
+        }
+    }
+
+    pub(super) fn note_typing_key(&mut self, key: KeyEvent, now: Instant) {
+        if matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete
+        ) {
+            self.last_key = Some(now);
         }
     }
 
@@ -2601,15 +2642,10 @@ impl LiveState {
 
     pub fn on_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let before = self.scroll_back;
-        let action = self.handle_key(key, now);
+        let action = self.guard_queued_draft(|state| state.handle_key(key, now));
         // Typing keys (characters, Enter, Tab, Backspace, Delete), including the Enter that sent a prompt and the key that
         // answered an approval: an approval panel that appears right after them starts with its guard on.
-        if matches!(
-            key.code,
-            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete
-        ) {
-            self.last_key = Some(now);
-        }
+        self.note_typing_key(key, now);
         self.promote_pending_approval();
         // The operator moved the window: the next frame keeps their position instead of the previous anchor.
         if self.scroll_back != before {
@@ -4902,6 +4938,84 @@ mod tests {
     }
 
     #[test]
+    fn clearing_or_editing_a_queued_draft_requires_another_enter() {
+        for edit in [
+            ctrl('c'),
+            ctrl('l'),
+            key(KeyCode::Backspace),
+            key(KeyCode::Char('y')),
+        ] {
+            let mut state = LiveState::new();
+            type_text(&mut state, "x");
+            assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+            assert!(state.submit_when_ready);
+            assert_eq!(state.on_key(edit), None);
+            assert!(!state.submit_when_ready);
+            type_text(&mut state, "unsent");
+            let draft = state.composer.text().to_owned();
+            state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
+            state.apply(ev(IDLE_STATE));
+            assert_eq!(state.composer.text(), draft);
+            assert!(state.take_outbox().is_empty());
+        }
+    }
+
+    #[test]
+    fn incompatible_hello_cancels_confirmation_across_restart() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "x");
+        state.on_key(key(KeyCode::Enter));
+        assert!(state.submit_when_ready);
+        state.apply(ev(r#"{"v":1,"type":"hello","protocol":2,"pid":1}"#));
+        assert!(matches!(state.link, Link::Crashed { .. }));
+        assert!(!state.submit_when_ready);
+        state.restarted();
+        state.apply(hello_with(&[]));
+        state.apply(ev(IDLE_STATE));
+        assert_eq!(state.composer, "x");
+        assert!(state.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn enter_reconfirms_completed_slash_command_before_session_state() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "/diff");
+        state.on_key(key(KeyCode::Enter));
+        state.apply(hello_with(&[("diff", "/diff")]));
+        assert!(state.submit_when_ready);
+        assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+        assert_eq!(state.composer, "/diff ");
+        assert!(state.submit_when_ready);
+        assert!(state.take_outbox().is_empty());
+        state.apply(ev(IDLE_STATE));
+        state.apply(ev(IDLE_STATE));
+        assert!(matches!(
+            state.take_outbox().as_slice(),
+            [Action::Send(Command::Slash { command, args, .. })]
+                if command == "diff" && args.is_empty()
+        ));
+    }
+
+    #[test]
+    fn paste_disarms_startup_enter_and_reconfirmation_sends_once() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "x");
+        state.on_key(key(KeyCode::Enter));
+        state.on_paste("yz");
+        assert!(!state.submit_when_ready);
+        state.on_key(key(KeyCode::Enter));
+        state.on_key(key(KeyCode::Left));
+        assert!(state.submit_when_ready);
+        state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
+        state.apply(ev(IDLE_STATE));
+        state.apply(ev(IDLE_STATE));
+        let actions = state.take_outbox();
+        assert!(
+            matches!(actions.as_slice(), [Action::Send(Command::PromptSubmit { text, .. })] if text == "xyz")
+        );
+    }
+
+    #[test]
     fn enter_does_nothing_while_connecting_or_empty_and_steers_while_busy() {
         let mut connecting = LiveState::new();
         type_text(&mut connecting, "x");
@@ -6367,6 +6481,56 @@ mod tests {
         assert!(matches!(state.overlay, Some(Overlay::Receipt(_))) && state.approval_waiting());
         assert_eq!(state.on_key(key(KeyCode::Esc)), None);
         assert!(matches!(state.overlay, Some(Overlay::Approval(_))) && !state.approval_waiting());
+    }
+
+    #[test]
+    fn readiness_depends_on_session_state_even_at_filesystem_root() {
+        for json in [
+            IDLE_STATE.to_owned(),
+            IDLE_STATE.replace("/w/app", "/").replace("app", ""),
+        ] {
+            let mut state = LiveState::new();
+            state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
+            assert!(state.connecting());
+            type_text(&mut state, "draft");
+            assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+            assert!(state.take_outbox().is_empty());
+            state.apply(ev(&json));
+            assert!(!state.connecting());
+            assert!(matches!(state.take_outbox().as_slice(),
+                [Action::Send(Command::PromptSubmit {text, ..})] if text == "draft"));
+            state.apply(ev(&json));
+            assert!(state.take_outbox().is_empty());
+        }
+    }
+
+    #[test]
+    fn restart_waits_for_the_new_session_before_routing_the_draft() {
+        for busy in [false, true] {
+            let mut state = ready();
+            type_text(&mut state, "old");
+            assert!(state.on_key(key(KeyCode::Enter)).is_some());
+            assert!(state.pending.is_some());
+            type_text(&mut state, "new");
+            state.fail("exit".into(), Some(4), vec![]);
+            state.restarted();
+            assert!(state.pending.is_none() && state.sent_prompt.is_none());
+            assert_eq!(state.composer.text(), "new");
+            assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+            state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":2}"#));
+            assert!(state.connecting());
+            assert!(state.take_outbox().is_empty());
+            state.apply(ev(&IDLE_STATE.replace("false", &busy.to_string())));
+            let actions = state.take_outbox();
+            match actions.as_slice() {
+                [Action::Send(Command::Steer { text, .. })] if busy => assert_eq!(text, "new"),
+                [Action::Send(Command::PromptSubmit { text, id })] if !busy => {
+                    assert_eq!(text, "new");
+                    assert_ne!(id, "t1");
+                }
+                _ => panic!("unexpected actions {actions:?}"),
+            }
+        }
     }
 
     #[test]
