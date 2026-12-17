@@ -933,3 +933,122 @@ test("a worktree reached through a symbolic link is recognised as removed after 
     assert.equal(relocationAfter(afterMerge as any, f.repo), undefined);
   } finally { f.cleanup(); }
 });
+
+test("DR92: removal pins the integration target through branch deletion", () => {
+  for (const command of [["remove", "topic"], ["prune", "--min-age", "0s"]]) {
+    for (const when of ["beforeLock", "beforeGitRemove", "beforeBranchDeletion", "advance", "stable"] as const) {
+      const f = fixture();
+      try {
+        const dir = feature(f, "topic");
+        commitFile(dir, "topic.txt", "value", "topic");
+        git(f.repo, "merge", "--ff-only", "topic");
+        const tip = git(dir, "rev-parse", "HEAD");
+        const seam = when === "advance" ? "beforeLock" : when;
+        let moved = false;
+        if (seam !== "stable") removeSeams[seam] = () => {
+          if (when === "advance") git(f.repo, "commit", "--allow-empty", "-m", "advance");
+          else git(f.repo, "reset", "--hard", "HEAD~1");
+          moved = true;
+        };
+        const result = wt(f, f.repo, command);
+        assert.equal(moved, when !== "stable");
+        assert.equal(fs.existsSync(dir), when !== "stable" && when !== "beforeBranchDeletion", result.output);
+        if (when === "stable") assert.equal(git(f.repo, "branch", "--list", "topic"), "");
+        else assert.equal(git(f.repo, "rev-parse", "topic"), tip);
+        if (when === "beforeBranchDeletion") assert.match(result.output, /kept/);
+      } finally {
+        delete removeSeams.beforeLock;
+        delete removeSeams.beforeGitRemove;
+        delete removeSeams.beforeBranchDeletion;
+        f.cleanup();
+      }
+    }
+  }
+});
+
+test("DR93: prune honors explicit discard of late ignored output only", () => {
+  for (const allow of [false, true]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "late");
+      const cache = path.join(dir, "target", "cache");
+      removeSeams.beforeGitRemove = () => {
+        fs.mkdirSync(path.dirname(cache), { recursive: true });
+        fs.writeFileSync(cache, "local");
+      };
+      wt(f, f.repo, ["prune", "--min-age", "0s", ...(allow ? ["--discard-ignored"] : [])]);
+      assert.equal(fs.existsSync(dir), !allow);
+      if (!allow) assert.equal(fs.readFileSync(cache, "utf8"), "local");
+    } finally { delete removeSeams.beforeGitRemove; f.cleanup(); }
+  }
+});
+
+test("DR93: prune preserves an offline speculative checkout and its index", () => {
+  const f = fixture();
+  try {
+    const dir = dirOf(f, "task");
+    git(f.repo, "worktree", "add", "-b", "nexus/task", dir);
+    fs.writeFileSync(path.join(dir, "a.txt"), "staged");
+    git(dir, "add", "a.txt");
+    fs.renameSync(dir, dir + "-away");
+    for (const flags of [["--dry-run"], []]) {
+      const res = wt(f, f.repo, ["prune", "--min-age", "0s", ...flags]);
+      assert.match(res.output, /speculative task/);
+      assert.ok(git(f.repo, "worktree", "list").includes(dir));
+    }
+    fs.renameSync(dir + "-away", dir);
+    assert.equal(git(dir, "show", ":a.txt"), "staged");
+    assert.equal(git(dir, "branch", "--show-current"), "nexus/task");
+  } finally { f.cleanup(); }
+});
+
+test("DR93: remove, preview and prune keep clean checkouts with unfinished operations", () => {
+  for (const operation of ["merge", "rebase"]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "pending");
+      if (operation === "merge") {
+        const side = git(f.repo, "commit-tree", "-p", "main", "-m", "empty", "main^{tree}");
+        git(dir, "merge", "--no-ff", "--no-commit", side);
+      } else {
+        git(dir, "commit", "--allow-empty", "-m", "integrated");
+        git(f.repo, "merge", "--ff-only", "pending");
+        assert.throws(() => git(dir, "rebase", "--exec", "false", "HEAD~1"));
+      }
+      assert.equal(git(dir, "status", "--porcelain"), "");
+      for (const args of [["prune", "--min-age", "0s", "--dry-run"], ["remove", dir], ["prune", "--min-age", "0s"]]) {
+        const res = wt(f, f.repo, args);
+        assert.match(res.output, new RegExp(operation + ".*in progress"));
+        const marker = operation === "merge" ? "MERGE_HEAD" : "rebase-merge";
+        assert.ok(fs.existsSync(path.join(git(dir, "rev-parse", "--absolute-git-dir"), marker)));
+      }
+    } finally { f.cleanup(); }
+  }
+});
+
+test("DR94: rebase replays indentation-distinct patches with a receipt or waiver", async () => {
+  const { recordVerification } = await import("../src/worktrunk/verification.js");
+  for (const proof of ["receipt", "waiver"]) {
+    for (const options of [[], ["--no-squash"]]) {
+      const f = fixture();
+      try {
+        const dir = feature(f, "indent");
+        const source = "if enabled:\n    print(1)\n    print(2)";
+        const target = source.replace("    print(2)", "print(2)");
+        commitFile(dir, "program.py", source, "source");
+        commitFile(f.repo, "program.py", target, "target");
+        const before = git(f.repo, "rev-parse", "HEAD");
+        assert.match(git(f.repo, "cherry", "main", "indent"), /^-/);
+        if (proof === "receipt") assert.ok(recordVerification(dir, "fixture", undefined, f.home));
+        const result = wt(f, dir, ["merge", ...options, ...(proof === "receipt" ? [] : W)]);
+        assert.equal(result.success, false, result.output);
+        assert.match(result.output, /conflict/);
+        assert.equal(git(f.repo, "rev-parse", "HEAD"), before);
+        assert.equal(git(f.repo, "show", "HEAD:program.py"), target);
+        assert.equal(git(f.repo, "show", backupRef("indent") + ":program.py"), source);
+        git(dir, "rebase", "--abort");
+        assert.equal(fs.readFileSync(path.join(dir, "program.py"), "utf8"), source);
+      } finally { f.cleanup(); }
+    }
+  }
+});

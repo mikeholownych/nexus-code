@@ -36,6 +36,7 @@ export const UNIT_FILES = [
   "test/goal_options.test.ts",
   "test/goal_command_wiring.test.ts",
   "test/goal_check_evidence.test.ts",
+  "test/memory_schema.test.ts",
   "test/upgrade_safety.test.ts",
 ];
 

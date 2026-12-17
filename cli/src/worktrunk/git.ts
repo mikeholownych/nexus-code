@@ -172,12 +172,21 @@ function baseEnv(): NodeJS.ProcessEnv {
 }
 
 export function git(cwd: string, args: readonly string[], options: GitOptions = {}): GitResult {
+  const result = gitBytes(cwd, args, options);
+  return { ...result, stdout: result.stdout.toString("utf8") };
+}
+
+/** Use the same checkout verification, configuration and byte bounds for patches as for text commands. */
+export function gitBytes(
+  cwd: string,
+  args: readonly string[],
+  options: Omit<GitOptions, "input"> & { input?: string | Buffer } = {},
+): Omit<GitResult, "stdout"> & { stdout: Buffer } {
   const checkout = verifyCheckout(cwd);
   if (checkout.reason) throw new UntrustedCheckoutError(cwd, checkout.reason, args);
   const pin = checkout.gitDir ? ["--git-dir", checkout.gitDir, "--work-tree", checkout.workTree!] : [];
   const result = spawnSync("git", [...PINNED_GIT_FLAGS, ...pin, ...args], {
     cwd,
-    encoding: "utf8",
     stdio: ["pipe", "pipe", "pipe"],
     input: options.input ?? "",
     env: { ...baseEnv(), ...(options.env ?? {}) },
@@ -185,7 +194,7 @@ export function git(cwd: string, args: readonly string[], options: GitOptions = 
     maxBuffer: options.maxBuffer ?? 32 * 1024 * 1024,
   });
   const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
-  const out: GitResult = { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", timedOut };
+  const out = { status: result.status, stdout: result.stdout ?? Buffer.alloc(0), stderr: result.stderr?.toString("utf8") ?? "", timedOut };
   if (result.error && !timedOut) throw new GitError(`git could not run: ${(result.error as Error).message}`, null, args);
   if (!options.allowFailure && (timedOut || result.status !== 0)) {
     const detail = timedOut ? "timed out" : printable(redactSecrets(out.stderr.trim().split("\n")[0] ?? "").slice(0, 300));

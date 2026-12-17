@@ -186,6 +186,65 @@ describe("WP-10: Application Core & CLI/TUI Projection Convergence (INC-11, UI-0
     assert.equal(plainSnapshot.includes(syntheticSecret), false, "TUI projection must redact sensitive values from view data");
   });
 
+  test("DR82 snapshots show visible prose before tools and only completed changes", () => {
+    const app = createApp();
+    const calls = ["read_file", "write_file"].map((name, i) => ({
+      id: "call-" + i, type: "function" as const, function: { name, arguments: "{}" },
+    }));
+    const failures = [
+      "[Nexus refused: not executed] the turn stopped before this call. No action was taken.",
+      "[Nexus refused: not executed] recovery refusal",
+      "Not executed: batch interrupted",
+      "No result was recorded for this call: missing",
+      "Cancelled by operator before execution.",
+    ];
+    app.getAgent().setMessages([
+      { role: "assistant", content: "<thought>hidden</thought>Visible prose", tool_calls: calls },
+      ...failures.map(content => ({ role: "tool" as const, name: "write_file", content })),
+      { role: "tool", name: "write_file", content: "saved" },
+      { role: "assistant", content: "<think>hidden</think>" },
+      { role: "assistant", content: "<thought>hidden" },
+      { role: "assistant", content: [{ type: "reasoning", text: "hidden" }, { type: "text", text: "Finished" }] },
+    ]);
+    const dashboard = new TerminalDashboard(app);
+    const plain = dashboard.renderSnapshot(110, 40);
+    const state = dashboard["projectState"]();
+    assert.doesNotMatch(plain + JSON.stringify(state), /hidden/);
+    assert.deepEqual(state.activity.map(item => item.kind), [
+      "finding", "tool", "tool", ...failures.map(() => "failure"), "change", "finding",
+    ]);
+    assert.equal(state.activity.at(-1)?.summary, "Finished");
+    assert.equal(plain.split("Visible prose").length, 2);
+    assert.ok(plain.indexOf("Visible prose") < plain.indexOf("Reading file"));
+    assert.ok(plain.indexOf("Reading file") < plain.indexOf("Writing file"));
+    assert.equal(plain.split("Writing file complete").length, 2);
+    assert.equal(plain.split("write_file needs attention").length, failures.length + 1);
+    app.getAgent().setMessages(Array.from({ length: 25 }, (_, i) => ({
+      role: "assistant" as const, content: "entry-" + i,
+    })));
+    const recent = dashboard["projectState"]().activity;
+    assert.equal(recent.length, 24);
+    assert.equal(recent[0].summary, "entry-1");
+    assert.doesNotMatch(dashboard.renderSnapshot(100, 40), /entry-0/);
+  });
+
+  test("DR82 objective clipping counts cells without splitting graphemes", () => {
+    const app = createApp();
+    const dashboard = new TerminalDashboard(app);
+    for (const [input, expected] of [
+      ["a".repeat(25) + "🙂more", "a".repeat(25) + "…"],
+      ["a".repeat(25) + "e\u0301more", "a".repeat(25) + "e\u0301…"],
+      ["a".repeat(24) + "雪more", "a".repeat(24) + "雪…"],
+      ["a".repeat(24) + "👩‍💻more", "a".repeat(24) + "👩‍💻…"],
+      ["a".repeat(27), "a".repeat(27)],
+    ]) {
+      app.getAgent().setMessages([{ role: "user", content: input }]);
+      const plain = dashboard.renderSnapshot(41, 28).replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
+      assert.equal(plain.split("\n")[1], "OBJECTIVE  " + expected);
+      assert.equal(Buffer.from(plain).toString(), plain);
+    }
+  });
+
   test("UI-006: Unified slash commands via ApplicationCore", async () => {
     const app = createApp();
 
