@@ -725,6 +725,48 @@ fn burst_text(keys: &[KeyEvent]) -> Option<String> {
     )
 }
 
+/// Classify once, before Tab can transfer focus. Inspector navigation stays
+/// local, but a paste's remaining Enter must never become a submit key.
+fn route_burst(
+    presentation: &mut LivePresentation,
+    state: &mut LiveState,
+    width: u16,
+    keys: &[KeyEvent],
+) -> Option<Action> {
+    let paste = burst_text(keys);
+    for (index, &key) in keys.iter().enumerate() {
+        if !presentation.inspector_owns_input(state) {
+            if let Some(text) = &paste {
+                // burst_text emits one scalar per key, including Tab and Enter.
+                let start = text.char_indices().nth(index)?.0;
+                state.on_paste(&text[start..]);
+                return None;
+            }
+        }
+        if let Some(action) = route_key(presentation, state, width, key) {
+            return Some(action);
+        }
+    }
+    None
+}
+
+/// Ordinary key presses have the same focus owner whether or not the
+/// terminal delivered more than one in this poll.
+fn route_key(
+    presentation: &mut LivePresentation,
+    state: &mut LiveState,
+    width: u16,
+    key: KeyEvent,
+) -> Option<Action> {
+    let (handled, action) = presentation.on_key(state, width, key);
+    if handled {
+        state.note_typing_key(key, Instant::now());
+        action
+    } else {
+        state.on_key(key)
+    }
+}
+
 fn is_wheel(mouse: &MouseEvent) -> bool {
     matches!(
         mouse.kind,
@@ -857,32 +899,19 @@ fn event_loop(
                         }
                     }
                 }
-                match burst_text(&keys) {
-                    Some(text) => {
-                        app.state.on_paste(&text);
-                        None
-                    }
-                    None => {
-                        let mut last = None;
-                        for key in keys {
-                            if let Some(action) = app.state.on_key(key) {
-                                last = Some(action);
-                                break;
-                            }
-                        }
-                        last
-                    }
-                }
+                route_burst(
+                    &mut app.presentation,
+                    &mut app.state,
+                    terminal.size()?.width,
+                    &keys,
+                )
             }
-            TermEvent::Key(key) if key.kind == KeyEventKind::Press => {
-                let width = terminal.size()?.width;
-                let (handled, action) = app.presentation.on_key(&mut app.state, width, key);
-                if handled {
-                    action
-                } else {
-                    app.state.on_key(key)
-                }
-            }
+            TermEvent::Key(key) if key.kind == KeyEventKind::Press => route_key(
+                &mut app.presentation,
+                &mut app.state,
+                terminal.size()?.width,
+                key,
+            ),
             TermEvent::Paste(text) => {
                 app.state.on_paste(&text);
                 None
@@ -1553,6 +1582,84 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
             |s| matches!(&s.link, Link::Crashed { reason, .. } if reason.contains("not part of the protocol")),
         );
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn queued_keys_follow_focus_changes_without_editing_the_draft() {
+        let mut presentation = LivePresentation::default();
+        let mut state = LiveState::new();
+        state.apply(crate::protocol::parse_event(r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"auto","git":null,"busy":false}"#).unwrap());
+        state.composer.insert("draft");
+        let focus = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        route_key(&mut presentation, &mut state, 110, focus);
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Char('x'),
+        ] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert_eq!(route_key(&mut presentation, &mut state, 110, key), None);
+        }
+        assert_eq!(state.composer.text(), "draftx");
+    }
+
+    #[test]
+    fn inspector_tab_does_not_turn_the_tail_of_a_multiline_paste_into_submit() {
+        let mut presentation = LivePresentation::default();
+        let mut state = LiveState::new();
+        state.apply(crate::protocol::parse_event(r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"auto","git":null,"busy":false}"#).unwrap());
+        route_key(
+            &mut presentation,
+            &mut state,
+            110,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let keys = [
+            KeyCode::Char('j'),
+            KeyCode::Enter,
+            KeyCode::Tab,
+            KeyCode::Char('g'),
+            KeyCode::Char('o'),
+            KeyCode::Enter,
+        ]
+        .map(|code| KeyEvent::new(code, KeyModifiers::NONE));
+        assert_eq!(route_burst(&mut presentation, &mut state, 110, &keys), None);
+        assert_eq!(state.composer.take(), "go\n");
+    }
+
+    #[test]
+    fn inspector_typing_leaves_the_draft_alone_and_guards_a_new_approval() {
+        let mut presentation = LivePresentation::default();
+        let mut state = LiveState::new();
+        state.composer.insert("draft");
+        route_key(
+            &mut presentation,
+            &mut state,
+            110,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let now = Instant::now();
+        for code in [KeyCode::Char('j'), KeyCode::Enter, KeyCode::Char('k')] {
+            assert!(presentation.inspector_owns_input(&state));
+            route_key(
+                &mut presentation,
+                &mut state,
+                110,
+                KeyEvent::new(code, KeyModifiers::NONE),
+            );
+        }
+        assert_eq!(state.composer.text(), "draft");
+        state.overlay = Some(crate::live_state::Overlay::Help { scroll: 0 });
+        assert!(!presentation.inspector_owns_input(&state));
+        state.overlay = None;
+        state.apply(crate::protocol::parse_event(r#"{"v":1,"type":"approval.request","id":"approval-1","turn_id":"t1","tool":"write_file","subject":"x.txt","preview":"{}","review":{"kind":"change","path":"x.txt","before":null,"after":"hi","created":true,"truncated":false}}"#).unwrap());
+        state.note_approval_shown(now);
+        assert!(matches!(
+            &state.overlay,
+            Some(crate::live_state::Overlay::Approval(approval))
+                if approval.guard_until.is_some_and(|until| until > now)
+        ));
     }
 
     #[test]
