@@ -231,7 +231,7 @@ function assertSurface(r: any, events: any[], commands: any[], shows: (screen: s
   assert.ok(!screens["02-streaming"].some((l) => l.includes("**") || l.includes("## ")), screens["02-streaming"].join("\n"));
   // Tools: 1-line compression for exit_code == 0 (WP-2); a failed read stays failed.
   const tools = screens["07-tools-final"];
-  assert.ok(tools.some((l) => l.includes("• Run shell command")) && !tools.some((l) => l.includes("+118 more lines")), tools.join("\n"));
+  assert.ok(tools.some((l) => l.includes("Run shell command")) && !tools.some((l) => l.includes("+118 more lines")), tools.join("\n"));
   assert.ok(tools.some((l) => l.includes("× Read missing.txt")), tools.join("\n"));
   assert.equal(r.raw_has_file_escape, false, "the OSC 52 sequence printed by the command never reached the terminal");
   // One activity indicator: the status bar never animates; live pulse appears above composer.

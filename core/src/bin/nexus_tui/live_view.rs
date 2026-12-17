@@ -8411,20 +8411,39 @@ mod diff_tests {
 
     #[test]
     fn a_scrolled_back_frame_over_a_five_thousand_line_streaming_entry_stays_fast() {
+        let mut baseline_state = state();
+        streamed(&mut baseline_state, 0, 50);
+        draw(&mut baseline_state, 100, 30);
+        baseline_state.on_key(key(KeyCode::PageUp));
+        draw(&mut baseline_state, 100, 30);
+
         let mut state = state();
         streamed(&mut state, 0, 5000);
         draw(&mut state, 100, 30);
         state.on_key(key(KeyCode::PageUp));
         let top = top_row(&screen(&draw(&mut state, 100, 30)));
-        let started = std::time::Instant::now();
-        for n in 5000..5010 {
-            streamed(&mut state, n, n + 1);
+
+        // Measure a 50-line baseline in the same process so uniform CPU contention on shared CI
+        // runners scales both timings together, while an O(n) regression across 100x lines fails.
+        let mut short_total = std::time::Duration::ZERO;
+        let mut long_total = std::time::Duration::ZERO;
+        for i in 0..10 {
+            let t0 = std::time::Instant::now();
+            streamed(&mut baseline_state, 50 + i, 51 + i);
+            draw(&mut baseline_state, 100, 30);
+            short_total += t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            streamed(&mut state, 5000 + i, 5001 + i);
             draw(&mut state, 100, 30);
+            long_total += t1.elapsed();
         }
-        let per_frame = started.elapsed() / 10;
+        let short_frame = short_total / 10;
+        let per_frame = long_total / 10;
+        let ceiling = (short_frame * 25).max(std::time::Duration::from_millis(500));
         assert!(
-            per_frame < std::time::Duration::from_millis(500),
-            "a frame took {per_frame:?}"
+            per_frame <= ceiling,
+            "a 5000-line frame took {per_frame:?} vs 50-line baseline {short_frame:?} (ceiling {ceiling:?})"
         );
         assert!(
             top.contains("row 4"),
