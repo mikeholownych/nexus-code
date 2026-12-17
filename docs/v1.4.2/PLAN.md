@@ -6,6 +6,8 @@
 
 Start with [the release specification](SPEC.md). Ship one compatible Nexus release with an optional Desktop installation, a bundled multi-platform runtime, Linux SSH support and the complete December 15 remediation scope. The implementation backlog is [16 Desktop packages](DESKTOP_IMPLEMENTATION.md), [four goal phases](#goal-redesign), [four rules phases](#markdown-rules), [13 priority enhancements](#operator-priorities), [five Frontier TUI polish packages](#frontier-tui-polish) and [259 remediation slices](QUEUE.md). The slice count does not predict calendar duration or establish 259 confirmed fixes.
 
+**[IN_PROGRESS - codex] [owner: codex] DR79 · D156–157** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_surface_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR79 evidence. Integrate after #1402 and #1409. Restore pane focus when the inspector collapses and preserve global interrupts.
+
 ### Execution defaults across all workstreams
 
 - Default to unlimited agent time and turns across CLI, TUI, autonomous loops, goals, workers and resumed sessions. Retain checkpointing and explicit operator limits from CLI or `[execution]` in `~/.config/nexus/nexus.toml`.
@@ -37,6 +39,10 @@ The stages describe when evidence becomes usable. Begin independent red fixtures
 | 3 · Agent and evidence | WP11–13, attach context, stream, decide, apply, verify, inspect and reconnect | Finish G/H, command evidence, E2 completion and steering, D2 candidate fidelity, I input and A2 receipts. | Demonstrate denial, approved success, interrupted, failed, unverified and stale evidence states with matching identity. |
 | 4 · Integration | WP14, accessibility, upgrades, failure recovery, operations and docs | Complete all 131 batch exits, including automation, benchmarks, installers and release tooling. Reconcile delayed findings individually. | Source and merge CI green on the combined head, open risks explicitly listed. Freeze only after readiness review. |
 | 5 · Qualification | WP15, workflow artifacts, installed matrix and independent acceptance | Revalidate applicable defects against exact packages, record test-only dispositions and audit totals | Follow [release gates](ACCEPTANCE.md). Candidate acceptance, stable promotion, publication and post-publication verification are separate decisions. |
+
+**[IN_PROGRESS - codex] [owner: codex] DR56 · D104 and D105** on `da4ac8588`. DR04 landed first in #1419. Recheck its confinement and patch behavior while preserving the exact entry named by the caller. Scope `core/src/file_ops.rs` including tests, `docs/evidence/v1.4.2/defects/DR56/` and this plan. Compare directory entries, link targets and file bytes in disposable workspaces for relative and absolute metadata, reads and mutations. Hold DR57 and DR58 until this boundary is verified.
+
+DR56 approval parity extends the native write boundary only to `cli/src/delete_preview.ts` and `cli/test/delete_preview.test.ts`. Lines 143–150 of the base test explicitly expect an absolute link to delete the referent and trimmed or separator-converted paths to select neighboring files. Shipping that preview alongside the corrected worker would present the wrong entry for approval. Keep the change atomic. Refuse ambiguous edge whitespace and non-native separators because the protection walk in `cli/src/tools.ts:102` trims input. Never redirect a mutation to a different spelling. No RPC, flag or configuration changes.
 
 ## Goal redesign
 
@@ -117,6 +123,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
 
+**[IN_PROGRESS - codex] [owner: codex] DM1 cross-codec parity** from `415c39d72` after #1399. Scope `core/tests/memory_parity.rs`, `core/tests/fixtures/memory_v1.json`, `cli/src/core/memory_schema.ts`, `cli/test/memory_schema.test.ts`, `docs/evidence/v1.4.2/DM1/parity/` and `docs/v1.4.2/PLAN.md`. Validate the four Rust formats against the strict sidecar mirror using shared bytes. No store, trust, admission, prompt or session changes.
+
 Implement [bounded storage and schemas](../DURABLE_MEMORY_V1_4_2.md#bounded-storage-and-recovery), [retention](../DURABLE_MEMORY_V1_4_2.md#deterministic-writes-and-retention) and [admission and isolation](../DURABLE_MEMORY_V1_4_2.md#prompt-admission-and-operator-control) in the phases below. DM1–5 deliver M1–3, C3, Q1 and DX1 within the existing 13 priorities. Keep execution unlimited by default. Every phase starts with failing controls and ends with independent evidence in `docs/evidence/v1.4.2/DM<n>/<attempt>/`.
 
 | Phase | Targets and dependencies | Required unit and integration exit |
@@ -184,6 +192,11 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 - [ ] **Loop Deduplication & Exploration Rollups (`WP-3`)**: Verify consecutive identical tool calls update in place (`×N` + avg duration) with a quiet inline callout on loop guard, and 3+ consecutive `Read`/`Search` calls group under `• Explored <N> files, <M> searches`.
 - [ ] **Live Telemetry & Receipt Footer (`WP-4`, `WP-5`)**: Verify active turn pulse (`<elapsed> • ↓<tokens> [Esc stop]`) appears right-aligned above the composer only while running, and completed turns render the 1-line `• Receipt: <verdict> • <worktree_status> [v to inspect]` footer with `v` inspection working.
 
+**[DONE - codex] [owner: codex] DR90 raw names** #1434 comments 4951682302 and 4951682309. Scope `cli/src/worktree.ts`, `cli/test/session_fork.test.ts`, `docs/v1.4.2/PLAN.md`. Recover intent modes using changed paths only and preserve POSIX filename bytes. Implementation f5709299b. Two new regressions failed on the parent. All 49 fork and worktree tests passed on each Node 22.24.0 and 24.11.1. CLI build, combined tree d147af445 workspace tests (691 including 491 TUI) and strict Clippy passed, exit 0. Hosted CI and review pending.
+
+**[DONE - codex] [owner: codex] DR90 review follow-up** #1434 comment 4951273456. Scope `cli/src/worktree.ts`, `cli/test/session_fork.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve the original intent entry mode separately from the final worktree type and permissions. Implementation e818713e8. The #1434 regression reproduced a changed index mode. Three fork and worktree suites passed 47/47 per Node 22.24.0 and 24.11.1. Rebuilt CLI end-to-end fork rerun 1/1 on each. CLI build and combined Rust tree bbcb686fd passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. Hosted recheck and second review pending.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR90 · D179–181** from `da4ac8588`. Scope `cli/src/worktree.ts`, `cli/src/worktrunk/git.ts`, `cli/test/session_fork.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve staged and unstaged patch bytes, raw symlink targets and intent-to-add in bounded session forks. In `af7e85406`, `gitBytes` shares the pinned Git path and accepts raw input so patch bytes never pass through UTF-8. Direct Node 22 and 24 probes each improved from 5/14 to 14/14, with 9/9 additional edge cases. Full execution pending.
 ## Coordination and review
 
 **[IN_PROGRESS - codex] [owner: codex] DR74 · D145–147** from `b8f23fc22`. Integrate only after DR73 (#1400) passes. Scope `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_state.rs`, `cli/test/tui_startup_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR74 evidence. Preserve drafts and forwarded arguments. Require the new sidecar’s session state before submitting.
@@ -202,3 +215,5 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 - For an integration regression, isolate the offending change and dependent slices, use a reviewed revert on the integration branch and re-run the shared checks. Never discard user edits or rewrite shared history.
 - For a broken installation retain the last verified version and disable the failed runtime. Close sessions safely, validate state-format compatibility and explicitly select the last compatible pair. A remote repair must not remove concurrent users' active runtimes. Preserve drafts and immutable evidence.
 - After publication, suspend affected distribution with owner authority, document impact and recovery, then use a new immutable version for corrections. Never retag.
+
+**[IN_PROGRESS - codex] [owner: codex] DR64 · D122–123** from `b8f23fc22`. Scope `core/src/runner.rs`, `cli/test/process_bounds_and_services.test.ts`, `docs/v1.4.2/PLAN.md` and DR64 evidence. Integrate after #1398 and #1405. Reap background children while the worker lives and distinguish cancellation and abnormal startup exits.
