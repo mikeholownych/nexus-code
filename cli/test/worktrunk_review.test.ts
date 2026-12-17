@@ -130,6 +130,25 @@ test("a branch that moved after its worktree was removed is kept, not force-dele
   } finally { f.cleanup(); }
 });
 
+test("DR93: ordinary removal preserves ignored files that appear after the initial inspection", async () => {
+  const { removeSeams } = await import("../src/worktrunk/core.js");
+  for (const seam of ["beforeRemove", "beforeGitRemove"] as const) {
+    const f = fixture();
+    try {
+      const dir = path.join(f.root, "late");
+      commitFile(f.repo, ".gitignore", "cache\n", "ignore cache");
+      git(f.repo, "worktree", "add", "-b", "late", dir);
+      const local = path.join(dir, "cache");
+      removeSeams[seam] = () => fs.writeFileSync(local, "keep");
+      const removed = wt(f, f.repo, ["remove", "late"]);
+      assert.equal(removed.success, false, removed.output);
+      assert.match(removed.output, /ignored/);
+      assert.equal(fs.readFileSync(local, "utf8"), "keep");
+      assert.equal(git(dir, "branch", "--show-current"), "late");
+    } finally { delete removeSeams[seam]; f.cleanup(); }
+  }
+});
+
 test("DR92: patch-id ignores significant whitespace, so require exact integration evidence", () => {
   const source = 'if enabled:\n    print("ab")\n    print(2)\n';
   for (const target of [source.replace("    print(2)", "print(2)"), source.replace("ab", "a b"), source, "unrelated\n"]) {

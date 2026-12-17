@@ -2,11 +2,19 @@
 
 **Planning only · 15 December 2026 · 0 of 513 defect contracts qualified here · Desktop unimplemented**
 
+**[DONE - codex] [owner: codex] DR158 D320, D321** Follow DR157 and DR32. Scope `scripts/sync-version.mjs`, `cli/test/version_only_diff.test.ts`, `docs/v1.4.2/PLAN.md`. Component versions support build metadata. Release tags continue to exclude it per the upgrade tag contract. Implementation 87b0d1746, 9eb79afaf.
+
+Two new regressions failed before implementation. The existing invalid version fixture was changed to construct malformed commits directly. Promotion and compatibility tests passed 19/19 per Node 22 and 24. CLI build exit 0. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR157 D318–319** from `da4ac8588`. Scope `scripts/sync-version.mjs`, `scripts/check-version-only-diff.mjs`, `cli/test/version_only_diff.test.ts` and `docs/v1.4.2/PLAN.md`. Require explicit version fields across CLI and Cargo files. Validate the RC and generated candidate before comparing the stable tree. Implementation e9ea17ff6.
 
 DR157 passed 2/2 promotion and tagged version checks on each Node 22 and 24, plus the CLI build, exit 0. The four original false passes now return 1. Combined Rust tree d8fa7afba passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
+
+**[DONE - codex] [owner: codex] DR166 D332–334** Follow DR165. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts`, `docs/v1.4.2/PLAN.md`. Verify production dependency edges and derive deterministic identity from the retained inventory and release. Implementation a48cee704.
+
+Node 22 and 24 passed 12/12 security gates each. Build and two real merged CycloneDX validations exited 0 with 140 components and identical SHA-256 58793f4ba5d3fbf3d3698bac896a100ee8c9727147488a8fc5a6bd9c9ed0fce8 at epoch 1700000000. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[DONE - codex] [owner: codex] DR165 D331** from `da4ac8588`. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts` and `docs/v1.4.2/PLAN.md`. Generate the Cargo inventory in private per-run storage and preserve existing checkout files through failure, interruption and concurrent generation. Implementation 9564312f7, dc5e0e184.
 
@@ -24,7 +32,11 @@ Start with [the release specification](SPEC.md). Ship one compatible Nexus relea
 - Require progress past prior defaults, interrupt propagation, normalized failure and unchanged candidate stops, active-only resume accounting and no invented ceiling in status or receipts. Qualify upgraded and legacy records separately. Tool deadlines and rule text budgets remain independent.
 - Verify operator opt-in boundaries at N−1, N and N+1 and check generated JSON schemas before release.
 
-**[IN_PROGRESS - codex] [owner: codex] DR23 D39** from `da4ac8588`. Scope `cli/scripts/run_tests_driver.mjs`, `scripts/flake_report.mjs`, `cli/test/flake_report.test.ts` and `docs/v1.4.2/PLAN.md`. Attribute failures at each worker before the human-readable summaries interleave. Keep the legacy parser for archived logs.
+**[DONE - codex] [owner: codex] DR23 D39** from `da4ac8588`. Scope `cli/scripts/run_tests_driver.mjs`, `scripts/flake_report.mjs`, `cli/test/flake_report.test.ts` and `docs/v1.4.2/PLAN.md`. Attribute failures at each worker before the human-readable summaries interleave. Keep the legacy parser for archived logs. Implementation 5328f566c, 046b9c0c2.
+
+**[DONE - codex] [owner: codex] DR24 D40** after DR23 at `046b9c0c2`. Scope `cli/scripts/test_shards.mjs`, `cli/test/test_shards.test.ts` and `docs/v1.4.2/PLAN.md`. Include evaluator suites exactly once across four shards and their maintained wrapper. Implementation 822e1b049.
+
+DR23–24 at 822e1b049 passed 36/36 runner and evaluator tests on each of Node 22 and 24 and the CLI build, exit 0. Combined Rust tree d8fa7afba passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 | If you are working on… | Read first | Record results in |
 |---|---|---|
@@ -134,6 +146,8 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR144 D289–290** after #1445 at `c3347b802` (identical tree at `dad8eafe7`). Scope `cli/src/tools.ts`, `cli/test/engine_handshake.test.ts`, `cli/test/rpc_worker_timeout.test.ts` and `docs/v1.4.2/PLAN.md`. Drain worker stderr without retention and require an unambiguous RPC result or error.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR145 D291–294** after #1446 at `362b0fa55`. Integrate with #1424 before acceptance. Scope `core/src/file_ops.rs`, `cli/src/tools.ts`, `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Extend read results and successful batch entries with optional `content_sha256` of the whole descriptor contents. Use the existing string error channel with an exact `FILE_NOT_FOUND` tag for verified absence. Older replies and byte slices without a digest cannot refresh a content baseline. If no prior version is known, require a full read before overwrite or delete. Worker observations use zero for unavailable size and mtime. A metadata read can prove absence only. The extra evidence closes a post-response race that could otherwise authorize overwriting peer data. No new operator configuration.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 **[IN_PROGRESS - codex] [owner: codex] DR80 · D158–159** from `b8f23fc22`. Integrate after #1410 and #1413. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_diff_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR80 evidence. Resolve the selected session row by path.
@@ -152,6 +166,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 **[IN_PROGRESS - codex] [owner: codex] C2 · Unix PTY deadline and foreground cancellation** from `415c39d72`. Scope `core/src/runner.rs`, `core/tests/pty_deadline.rs`, `docs/evidence/v1.4.2/C2/pty-drain/` and `docs/v1.4.2/PLAN.md`. Keep the existing tool deadline active while a descendant holds the terminal after leader exit. Preserve observed output and reap the owned leader after escalation. At `823188fae`, cancellation that wins before the deadline owns escalation through the final signal. Continue reading cleanup output during grace. A later cancel cannot claim a timed-out command. Apply the same guard to foreground pipes within this registry change. The combined worker acknowledged a late cancel and ran the same cleanup handler twice. Background services remain with DR64. Integrate after #1405 and #1416. No agent deadline or new setting. Also cover RPC disconnect during cancellation and deadline escalation, preserving one signal owner and waiting for in-flight cleanup before worker exit. Integrate after #1416 for the pipe timeout grace and leader reservation. Keep that change on its dedicated branch. Close Unix command admission at terminal shutdown, waiting for tracked launches to register before the sweep. Ordinary cancellation must still allow later launches. Reserve each live RPC command ID before spawn. A duplicate must fail before launching because replacing a live mapping loses shutdown ownership. Permit sequential reuse. Register missing or null IDs inside the tracked runner using private non-JSON keys. Direct calls that share this entry point get the same lifetime bookkeeping without changing their output or adding a shutdown sweep to one-shot execution. Preserve group ownership on disconnect while the completed pipe leader still has output draining. Keep its real exit status, the existing drain bound and late cancellation refusal. CI follow-up on #1423, #1431 and #1432 includes `cli/test/turn_deadline_abort.test.ts`. Measure command termination separately from the two-second group cleanup grace at `core/src/main.rs:66`. Allow two seconds for startup and execution. Retain the three-second signal bound and the late-write check.
 
 ### Effective Durable Memory
+
+**[IN_PROGRESS - codex] [owner: codex] DM1 · Preserve newer worktree bindings** from `da4ac8588`. Scope `cli/src/core/state.ts`, `cli/test/task_state_v2.test.ts`, `docs/v1.4.2/PLAN.md`. Refuse incompatible binding versions before migration, journal changes, quarantine or replacement. Keep schema definitions unchanged. Direct probes at `0a1446a26` passed 36/36 version checks and 15/15 compatibility controls on both Node 22 and 24. Workspace execution pending.
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
 
@@ -206,7 +222,11 @@ Combined 2262fd435 passed app and doctor 75/75 on Node 22 and 24 with a fresh lo
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR92 · D184–185** from `da4ac8588`. Scope `cli/src/worktrunk/core.ts`, `cli/src/worktrunk/merge.ts`, `cli/test/worktrunk_review.test.ts`, `cli/test/worktrunk_merge.test.ts`, `docs/WORKTREES.md`, `docs/v1.4.2/PLAN.md`. Require exact integration evidence against a stable target for automatic deletion.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR93 · D186–188** after #1440 at `1bfe7027c`. Scope `cli/src/worktrunk/core.ts`, `cli/src/worktrunk/merge.ts`, `cli/test/worktrunk_merge.test.ts`, `cli/test/worktrunk_review.test.ts` and `docs/v1.4.2/PLAN.md`. Preserve offline task registrations, late ignored output and unfinished operations.
+
 - **Q3 · P2 · stages 3–4, after Q2 candidate binding.** Connect `TUI/diff_view.rs`, `TUI/live.rs`, `TUI/live_state.rs` and `TUI/protocol.rs` to `sidecar.ts`, `core/session_diff.ts`, `checkpoint.ts` and `worktrunk/verification.ts`. Review, comment on and reject individual hunks before signing. Demonstrate precise reversal, conflict refusal, safe undo and fresh verification after edits.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR87 · D173** after #1434 at `42db7a301`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Reject destination drift before preparing a commit. Preserve task staging through failed preparation. At `2e9867a76`, direct probes passed 10/10 per Node version (base 5/10). Use a private index and an unattached commit to preserve source HEAD through conflicts. Pass -S when commit.gpgSign is enabled because commit-tree alone ignores that setting. Automated execution pending.
 
 ### Integration order
 

@@ -34,8 +34,8 @@ cargo tree \
   --manifest-path "${ROOT_DIR}/core/Cargo.toml" \
   --target "$RUST_TARGET" \
   --edges normal,build \
-  --prefix none \
-  --format '{p}' > "$WORK/cargo-production-tree.txt"
+  --prefix depth \
+  --format '|{p}' > "$WORK/cargo-production-tree.txt"
 CARGO_SBOM="$WORK/cargo.cdx.json" \
 CARGO_TREE="$WORK/cargo-production-tree.txt" \
 python3 - <<'PY'
@@ -54,12 +54,21 @@ def identity(name, version):
     return (name.replace("-", "_").lower(), version)
 
 expected = set()
+expected_edges = set()
+parents = []
 with open(tree_path, encoding="utf-8") as f:
     for line in f:
-        match = re.match(r"^(.+?) v([^ ]+)(?: |$)", line.strip())
+        match = re.match(r"^(\d+)\|(.+?) v([^ ]+)(?: |$)", line.strip())
         if not match:
             raise SystemExit(f"Cannot parse Cargo production dependency identity: {line.rstrip()!r}")
-        expected.add(identity(match.group(1), match.group(2)))
+        depth = int(match.group(1))
+        key = identity(match.group(2), match.group(3))
+        if depth > len(parents) or (depth == 0 and parents):
+            raise SystemExit("Invalid Cargo dependency tree depth")
+        if depth:
+            expected_edges.add((parents[depth - 1], key))
+        parents[depth:] = [key]
+        expected.add(key)
 
 root = bom.get("metadata", {}).get("component", {})
 root_purl = root.get("purl", "")
@@ -93,7 +102,7 @@ if missing:
     raise SystemExit(f"Cargo SBOM omits production dependencies: {missing}")
 
 kept_cargo = [components_by_identity[key][0] for key in sorted(expected)]
-kept_refs = {component["bom-ref"] for component in kept_cargo}
+kept_refs = {component["bom-ref"] for component in kept_cargo + non_cargo_components}
 root_ref = root.get("bom-ref")
 if not root_ref:
     raise SystemExit("Cargo SBOM root has no bom-ref")
@@ -122,6 +131,7 @@ for component in bom.get("components", []):
             raise SystemExit(f"Cargo SBOM has duplicate bom-ref: {ref}")
         all_refs.add(ref)
 all_refs.update(metadata_refs)
+edges = set()
 for dependency in bom.get("dependencies", []):
     ref = dependency.get("ref")
     if ref not in all_refs:
@@ -129,6 +139,15 @@ for dependency in bom.get("dependencies", []):
     for target_ref in dependency.get("dependsOn", []):
         if target_ref not in all_refs:
             raise SystemExit(f"Cargo SBOM dependency edge refers to unknown bom-ref: {target_ref}")
+
+        edges.add((ref, target_ref))
+
+# Every direct production edge must be present. Leaves need no outgoing record.
+refs = {key: components_by_identity[key][0]["bom-ref"] for key in expected}
+refs[root_identity] = root_ref
+for parent, child in sorted(expected_edges):
+    if (refs[parent], refs[child]) not in edges:
+        raise SystemExit(f"Cargo SBOM omits production dependency edge: {parent} -> {child}")
 
 removed = actual - expected
 removed_edges = 0
@@ -212,13 +231,17 @@ with open(out_path, "r+", encoding="utf-8") as f:
         data["metadata"] = {}
     data["metadata"]["timestamp"] = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     namespace = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")
-    data["serialNumber"] = f"urn:uuid:{uuid.uuid5(namespace, str(epoch))}"
+    data.pop("serialNumber", None)
     if "component" not in data["metadata"]:
         data["metadata"]["component"] = {"type": "application", "name": "nexus-code"}
     else:
         data["metadata"]["component"]["name"] = "nexus-code"
+    # Include release timestamp, package versions, components and dependency
+    # relationships. Exclude the merge tool's generated serial number.
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    data["serialNumber"] = f"urn:uuid:{uuid.uuid5(namespace, canonical)}"
     f.seek(0)
-    json.dump(data, f, indent=2)
+    json.dump(data, f, indent=2, sort_keys=True)
     f.truncate()
 EOF
 
