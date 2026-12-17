@@ -36,6 +36,8 @@ Start with [the release specification](SPEC.md). Ship one compatible Nexus relea
 | A December 15 finding | [Remediation procedure](REMEDIATION.md), [queue](QUEUE.md), [frozen contracts](DEFECT_REMEDIATION_PLAN.md) | [Per-ID ledger](DEFECTS.csv) |
 | Release integration | [Acceptance](ACCEPTANCE.md), [initial readiness register](READINESS.csv) | Exact-candidate evidence and owner disposition |
 
+**[IN_PROGRESS - codex] [owner: codex] DR59 · D110–111** from `da4ac8588` including DR04. Integrate after #1424, #1425 and #1426. Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR59/` and this plan. Replace the DR04 residual normalization expectation with byte preservation. Round-trip native and Git single-file diffs, refusing unsupported metadata before mutation.
+
 ## Integrated delivery sequence
 
 **[IN_PROGRESS - codex] [owner: codex] DR73 · D143, D144** from `b8f23fc22`, track I intake. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_view.rs` (queued notice regression), `cli/test/tui_multiline_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR73 evidence. Preserve edited drafts, send unchanged confirmed input once and exit cleanly on queued quit.

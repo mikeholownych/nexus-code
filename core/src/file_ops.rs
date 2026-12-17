@@ -2143,13 +2143,20 @@ struct PatchHeader {
     new_count: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PatchEnding {
+    Original(usize),
+    Git { crlf: bool },
+}
+
 /// One parsed unified-diff hunk. A bare `@@` or a headerless body has no `header` and is
 /// located by its context instead.
 #[derive(Debug, Default)]
 struct PatchHunk {
     header: Option<PatchHeader>,
     old_lines: Vec<String>,
-    new_lines: Vec<String>,
+    new_lines: Vec<(String, PatchEnding)>,
+    ends_in_deletion: bool,
     old_no_eol: bool,
     new_no_eol: bool,
     /// The last body line was an empty context line (often stray trailing whitespace).
@@ -2198,9 +2205,53 @@ fn parse_hunk_header(line: &str) -> Result<Option<PatchHeader>, String> {
     }))
 }
 
+// A Git preamble must describe a single ordinary text file. Its paths
+// corroborate the RPC target and never select a file to write.
+fn git_patch_body<'a>(patch: &'a str, path: &Path) -> Result<&'a str, String> {
+    if !patch.starts_with("diff --git ") {
+        return Ok(patch);
+    }
+    let invalid = || "Unsupported Git patch metadata or mismatched file path".to_owned();
+    let (header, mut rest) = patch.split_once('\n').ok_or_else(invalid)?;
+    if let Some(index) = rest.strip_prefix("index ") {
+        let (index, tail) = index.split_once('\n').ok_or_else(invalid)?;
+        let mut fields = index.split_whitespace();
+        let (a, b) = fields
+            .next()
+            .and_then(|ids| ids.split_once(".."))
+            .ok_or_else(invalid)?;
+        if ![a, b]
+            .iter()
+            .all(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+            || !matches!(fields.next(), None | Some("100644" | "100755"))
+            || fields.next().is_some()
+        {
+            return Err(invalid());
+        }
+        rest = tail;
+    }
+    if rest.starts_with("Binary files ") || rest.starts_with("GIT binary patch") {
+        return Err("Unsupported binary patch".into());
+    }
+    let (old, rest) = rest.split_once('\n').ok_or_else(invalid)?;
+    let (new, body) = rest.split_once('\n').ok_or_else(invalid)?;
+    let name = old
+        .trim_end_matches(['\r', '\t'])
+        .strip_prefix("--- a/")
+        .ok_or_else(invalid)?;
+    if Path::new(name) != path
+        || header.trim_end_matches('\r') != format!("diff --git a/{name} b/{name}")
+        || new.trim_end_matches(['\r', '\t']) != format!("+++ b/{name}")
+        || !body.starts_with("@@ -")
+    {
+        return Err(invalid());
+    }
+    Ok(body)
+}
+
 /// Parses a patch into hunks, validating header counts and `\ No newline at end of file`
 /// markers. Nothing here touches the file.
-fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
+fn parse_unified_patch(patch: &str, path: &Path) -> Result<Vec<PatchHunk>, String> {
     if patch.len() > MAX_PATCH_BYTES {
         return Err(format!(
             "Patch is too large: {} bytes exceeds the 8 MiB limit ({MAX_PATCH_BYTES} bytes).",
@@ -2248,7 +2299,30 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
     // Kind of the previous body line; a marker applies to it and only to it.
     let mut last: Option<PatchLineKind> = None;
 
-    for line in patch.lines() {
+    let mut replacement = None;
+    let git = patch.starts_with("diff --git ");
+    let mut lines = git_patch_body(patch, path)?
+        .split_terminator('\n')
+        .peekable();
+    while let Some(raw) = lines.next() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("diff --git ") {
+            return Err("Unsupported multi-file patch".into());
+        }
+        if line == "GIT binary patch" || line.starts_with("Binary files ") {
+            return Err("Unsupported binary patch".into());
+        }
+        if line.starts_with("--- ") && lines.peek().is_some_and(|s| s.starts_with("+++ ")) {
+            if let Some(hunk) = &current {
+                // Within a counted body, these can also be real deleted and added text.
+                if hunk.header.is_none_or(|header| {
+                    hunk.old_lines.len() >= header.old_count
+                        || hunk.new_lines.len() >= header.new_count
+                }) {
+                    return Err("Unsupported multi-file patch".into());
+                }
+            }
+        }
         if line.starts_with("@@") {
             if let Some(done) = current.take() {
                 finish(&mut hunks, done)?;
@@ -2258,6 +2332,7 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
                 ..Default::default()
             });
             last = None;
+            replacement = None;
             continue;
         }
 
@@ -2309,12 +2384,37 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
                 hunks.len() + 1
             ));
         }
+        let row = hunk.old_lines.len();
+        match kind {
+            PatchLineKind::Old => {
+                if !matches!(last, Some(PatchLineKind::Old)) {
+                    replacement = Some(row);
+                }
+            }
+            PatchLineKind::New => {
+                let source = replacement.unwrap_or(row);
+                // Git emits the actual bytes of added lines. Handwritten
+                // hunks use the destination file's local line endings.
+                let ending = if git {
+                    PatchEnding::Git {
+                        crlf: raw.len() != line.len(),
+                    }
+                } else {
+                    PatchEnding::Original(source)
+                };
+                hunk.new_lines.push((text.to_owned(), ending));
+                replacement = (source + 1 < row).then_some(source + 1);
+            }
+            PatchLineKind::Context => {
+                hunk.new_lines
+                    .push((text.to_owned(), PatchEnding::Original(row)));
+                replacement = None;
+            }
+        }
         if on_old {
             hunk.old_lines.push(text.to_string());
         }
-        if on_new {
-            hunk.new_lines.push(text.to_string());
-        }
+        hunk.ends_in_deletion = matches!(kind, PatchLineKind::Old);
         hunk.ends_with_blank_context = matches!(kind, PatchLineKind::Context) && text.is_empty();
         last = Some(kind);
     }
@@ -2461,26 +2561,51 @@ fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Resul
     if let Some(tail) = placed.last().filter(|p| p.end == n) {
         if tail.hunk.new_no_eol {
             terminated = false;
-        } else if tail.hunk.old_no_eol {
+        } else if tail.hunk.old_no_eol || tail.hunk.ends_in_deletion {
             terminated = true;
         }
     }
 
-    let mut out: Vec<&str> = Vec::with_capacity(n);
+    // Context rows keep their original endings even when earlier
+    // insertions shift them. Replacements inherit deleted rows in order.
+    let mut crlf: Vec<bool> = original
+        .split_inclusive('\n')
+        .map(|line| line.ends_with("\r\n"))
+        .collect();
+    if original_unterminated && n > 1 {
+        crlf[n - 1] = crlf[n - 2];
+    }
+    let mut content = String::with_capacity(original.len());
     let mut cursor = 0;
+    let mut last_ending = 0;
+    let mut emit = |text: &str, use_crlf: bool| {
+        content.push_str(text);
+        let ending = if use_crlf { "\r\n" } else { "\n" };
+        content.push_str(ending);
+        last_ending = ending.len();
+    };
     for p in &placed {
-        out.extend_from_slice(&lines[cursor..p.start]);
-        out.extend(p.hunk.new_lines.iter().map(String::as_str));
+        for (i, line) in lines.iter().enumerate().take(p.start).skip(cursor) {
+            emit(line, crlf[i]);
+        }
+        for (text, ending) in &p.hunk.new_lines {
+            let use_crlf = match *ending {
+                PatchEnding::Git { crlf } => crlf,
+                PatchEnding::Original(row) => crlf
+                    .get(p.start + row)
+                    .or_else(|| crlf.last())
+                    .copied()
+                    .unwrap_or(false),
+            };
+            emit(text, use_crlf);
+        }
         cursor = p.end;
     }
-    out.extend_from_slice(&lines[cursor..]);
-
-    let mut content = out.join("\n");
-    if terminated && !out.is_empty() {
-        content.push('\n');
+    for (i, line) in lines.iter().enumerate().skip(cursor) {
+        emit(line, crlf[i]);
     }
-    if original.contains("\r\n") {
-        content = content.replace("\r\n", "\n").replace('\n', "\r\n");
+    if !terminated {
+        content.truncate(content.len() - last_ending);
     }
     Ok(content)
 }
@@ -2532,7 +2657,20 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
     }
 
-    let hunks = parse_unified_patch(&args.patch)?;
+    // `target` keeps the caller's spelling. On macOS that is `/var/...` while
+    // `base_canon` is `/private/var/...`, so stripping the canonical base fails
+    // and a Git preamble for the right relative path is rejected. Compare the
+    // canonical workspace-relative name instead.
+    let target_canon = target
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve file: {e}"))?;
+    let relative = target_canon.strip_prefix(&base_canon).map_err(|_| {
+        format!(
+            "Security Violation: Path escapes workspace jail: {}",
+            args.path
+        )
+    })?;
+    let hunks = parse_unified_patch(&args.patch, relative)?;
     let total_hunks = hunks.len();
     let new_content = apply_unified_hunks(&original_content, &hunks, &args.path)?;
     let applied_hunks = total_hunks;
@@ -4859,11 +4997,66 @@ mod tests {
     }
 
     #[test]
-    fn dr04_residual_mixed_endings_are_normalised_to_crlf() {
-        // KNOWN RESIDUAL RISK (pre-existing, outside the DR04 contract): when a file holds
-        // any CRLF, every line ending is rewritten as CRLF, including untouched LF lines.
-        // This test documents the current behaviour; fixing it needs its own defect row.
-        assert_patch(b"a\nb\r\nc\n", "@@ -1 +1 @@\n-a\n+A\n", b"A\r\nb\r\nc\r\n");
+    fn dr59_preserves_mixed_endings_and_unterminated_tail() {
+        assert_patch(b"a\nb\r\nc\n", "@@ -1 +1 @@\n-a\n+A\n", b"A\nb\r\nc\n");
+        let patch = "@@ -2 +2 @@\n-b\n+B\n@@ -4 +4 @@\n-d\n+D\n";
+        assert_patch(b"a\r\nb\nc\r\nd", patch, b"a\r\nB\nc\r\nD");
+        assert_patch(b"a\nb\r\nc\nd\r\n", patch, b"a\nB\r\nc\nD\r\n");
+        assert_patch(
+            b"a\nb\r\nc\n",
+            "@@ -1,3 +1,4 @@\n+x\n a\n-b\n+B\n c\n",
+            b"x\na\nB\r\nc\n",
+        );
+        assert_patch(b"a\r\nb", "@@ -2 +1,0 @@\n-b\n", b"a\r\n");
+    }
+
+    #[test]
+    fn dr59_accepts_single_text_diff_and_refuses_unsupported_metadata() {
+        let headers =
+            "diff --git a/f.txt b/f.txt\nindex 1234567..abcdef0 100644\n--- a/f.txt\n+++ b/f.txt\n";
+        let patch = format!("{headers}@@ -1 +1 @@\n-a\n+A\n");
+        assert_patch(b"a\n", &patch, b"A\n");
+        assert_patch_rejected(b"a\n", &patch.replace("f.txt", "g.txt"));
+        assert_patch_rejected(b"a\n", &patch.replace("1234567", "bad-hash"));
+        assert_patch_rejected(b"a\n", &format!("{patch}{patch}"));
+        assert_patch_error_contains(b"a\n", "GIT binary patch\nliteral 1\n", &["binary"]);
+        assert_patch_error_contains(
+            b"a\n",
+            "Binary files a/f.txt and b/f.txt differ\n",
+            &["binary"],
+        );
+        assert_patch(
+            b"-- a/foo\n",
+            "@@ -1 +1 @@\n--- a/foo\n+++ b/bar\n",
+            b"++ b/bar\n",
+        );
+    }
+
+    #[test]
+    fn dr59_git_preamble_matches_through_a_non_canonical_workspace() {
+        // macOS canonicalizes /var to /private/var. A workspace reached through a
+        // symlink must still match `a/f.txt` to the relative name, not the absolute path.
+        let real = std::env::temp_dir().join(format!("test_dr59_real_{}", std::process::id()));
+        let link = std::env::temp_dir().join(format!("test_dr59_link_{}", std::process::id()));
+        fs::create_dir_all(&real).unwrap();
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::write(link.join("f.txt"), b"a\n").unwrap();
+        let patch = "diff --git a/f.txt b/f.txt\nindex 1234567..abcdef0 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+A\n";
+        let result = patch_file(
+            PatchFileArgs {
+                path: "f.txt".into(),
+                patch: patch.into(),
+                ..Default::default()
+            },
+            &link,
+        );
+        let after = fs::read(real.join("f.txt")).unwrap_or_default();
+        let _ = fs::remove_dir_all(&real);
+        let _ = fs::remove_file(&link);
+        let result = result.unwrap_or_else(|e| panic!("patch should apply, got error: {e}"));
+        assert_eq!(after, b"A\n");
+        assert_eq!(result.applied_hunks, 1);
     }
 
     #[test]
