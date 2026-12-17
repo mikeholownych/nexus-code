@@ -600,7 +600,7 @@ export function describeVerifier(workspace: string, commandOverride?: string): V
       }
     } catch {}
   } else if (/^(?:pytest(?:\s|$)|python\d?(?:\.\d+)?\s+-m\s+pytest(?:\s|$))/.test(command)) {
-    for (const p of ["pytest.ini", "pyproject.toml", "setup.cfg"]) {
+    for (const p of ["pytest.ini", ".pytest.ini", "tox.ini", "pyproject.toml", "setup.cfg"]) {
       if (has(p)) {
         try {
           script = fs.readFileSync(path.join(root, p), "utf-8");

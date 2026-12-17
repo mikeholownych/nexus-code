@@ -42,14 +42,30 @@ test("configured pytest takes precedence over a bare unittest layout", () => {
   }
 });
 
-test("pytest discovers top-level functions and preserves failures", { skip: spawnSync("python3", ["-m", "pytest", "--version"]).status !== 0 }, () => {
+const pytestProbe = (() => {
+  const probeHome = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-pytest-probe-home-"));
+  try {
+    return spawnSync("python3", ["-m", "pytest", "--version"], {
+      env: { ...process.env, HOME: probeHome, PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1" },
+      encoding: "utf8",
+      timeout: 10000,
+    });
+  } finally {
+    fs.rmSync(probeHome, { recursive: true, force: true });
+  }
+})();
+const skipPytest = pytestProbe.error || /No module named pytest/i.test(pytestProbe.stderr ?? "") || pytestProbe.status !== 0;
+
+test("pytest discovers top-level functions and preserves failures", { skip: skipPytest }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-pytest-functions-"));
+  const home = path.join(root, ".home");
+  fs.mkdirSync(home, { recursive: true });
   try {
     fs.writeFileSync(path.join(root, "pytest.ini"), "[pytest]\n");
     fs.writeFileSync(path.join(root, "test_example.py"), "def test_good(): pass\ndef test_bad(): assert False\n");
     for (const name of ["good", "bad"]) {
       const run = spawnSync(discoverVerifier(root, name)!.command, {
-        cwd: root, env: { ...process.env, PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1" }, shell: true, encoding: "utf8", timeout: 15000,
+        cwd: root, env: { ...process.env, HOME: home, PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1" }, shell: true, encoding: "utf8", timeout: 15000,
       });
       assert.equal(run.status, name === "good" ? 0 : 1, run.stdout + run.stderr);
       assert.match(run.stdout, name === "good" ? /1 passed/ : /1 failed/);
@@ -62,12 +78,14 @@ test("pytest discovers top-level functions and preserves failures", { skip: spaw
 test("npm passes name filters to the selected runner in root and nested packages", () => {
   for (const dir of ["", "cli"]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-node-discovery-"));
+    const home = path.join(root, ".home");
     const pkg = path.join(root, dir);
     const manifest = path.join(pkg, "package.json");
     const marker = path.join(pkg, "ran");
     const command = dir ? "npm --prefix cli test" : "npm test";
     const script = (test: string) => fs.writeFileSync(manifest, JSON.stringify({ scripts: { test } }));
     try {
+      fs.mkdirSync(home, { recursive: true });
       fs.mkdirSync(pkg, { recursive: true });
       script("node --test");
       assert.equal(discoverVerifier(root)?.command, command);
@@ -75,7 +93,7 @@ test("npm passes name filters to the selected runner in root and nested packages
 const { test } = require("node:test");
 for (const name of ["other", "selected"]) test(name, () => require("node:fs").appendFileSync("ran", name));`);
       for (const name of ["selected", "absent"]) {
-        const env: NodeJS.ProcessEnv = { ...process.env, npm_config_offline: "true" };
+        const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, npm_config_offline: "true" };
         delete env.NODE_TEST_CONTEXT;
         const run = spawnSync(discoverVerifier(root, name)!.command, { cwd: root, shell: true, env, encoding: "utf8", timeout: 15000 });
         assert.equal(run.status, 0, run.stderr);
