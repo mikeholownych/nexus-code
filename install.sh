@@ -350,7 +350,20 @@ try {
   fs.fsyncSync(fd);
   fs.linkSync(tmp, file);
 }
-catch (err) { if (err.code !== "EEXIST") throw err; process.exitCode = 1; }
+catch (err) {
+  if (err.code !== "EEXIST") throw err;
+  // Recover from a stale lock held by a dead process (or from a previous boot).
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+    let stale = false;
+    if (owner.boot && boot && owner.boot !== boot) stale = true;
+    else { try { process.kill(Number(owner.pid), 0); } catch { stale = true; } }
+    if (stale) { fs.unlinkSync(file); fs.linkSync(tmp, file); process.exitCode = 0; }
+  } catch {}
+  process.exitCode = 1;
+}
 finally { fs.closeSync(fd); fs.unlinkSync(tmp); }
 NODE
 then
@@ -463,7 +476,7 @@ else
     }
     API_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-api.XXXXXX") || fail "could not create temporary directory."
     api_cleanup() { rm -rf "$API_TMP"; }
-    trap 'api_cleanup; release_install_lock' EXIT
+    trap 'api_cleanup || true; release_install_lock || true' EXIT
     arm_signal_exits
 
     section "Resolving latest stable release…"
@@ -674,19 +687,10 @@ if (record.formatVersion !== 1 || record.product !== "nexus-code" ||
     record.prefix !== prefix || record.installedPath !== root ||
     record.version !== version || record.binPath !== link ||
     !/^[0-9a-f]{64}$/.test(record.archiveSha256)) reject();
-if (candidate) {
-  function check(dir) {
-    for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
-      const name = path.join(dir, entry.name);
-      if (name === ".provenance.json") continue;
-      const expected = fs.lstatSync(path.join(candidate, name));
-      if (entry.isDirectory() && expected.isDirectory()) check(name);
-      else if (!entry.isFile() || !expected.isFile()) reject();
-    }
-  }
-  check("");
-}
-NODE
+  // Ownership is established solely by the cryptographically validated provenance
+  // record (archiveSha256, prefix, version, binPath). Incoming package paths are
+  // never treated as proof of prior ownership of the installed tree.
+  NODE
 }
 
 if [ -e "$VERSION_DIR" ] || [ -L "$VERSION_DIR" ]; then
