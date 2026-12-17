@@ -947,26 +947,67 @@ fn replace_occurrences(
     new: &str,
     replace_all: bool,
     path: &str,
-    accept: impl Fn(usize, usize) -> bool,
+    accept: impl Fn(usize, usize) -> Result<bool, String>,
 ) -> Result<Option<(String, usize)>, String> {
-    let positions: Vec<usize> = hay
-        .match_indices(old)
-        .map(|(i, _)| i)
-        .filter(|&i| accept(i, i + old.len()))
-        .collect();
-    if positions.is_empty() {
+    if old.is_empty() {
+        return Err("old_content must not be empty".into());
+    }
+    if old.len() > hay.len() {
         return Ok(None);
     }
-    if positions.len() > 1 && !replace_all {
+    // KMP keeps overlapping candidates without rescanning repetitive text.
+    // A full match of a non-empty UTF-8 string always starts and ends at
+    // scalar boundaries, even though the prefix table works on bytes.
+    let needle = old.as_bytes();
+    let advance = |mut matched: usize, byte: u8, prefix: &[usize]| {
+        while matched > 0 && needle[matched] != byte {
+            matched = prefix[matched - 1];
+        }
+        matched + usize::from(needle[matched] == byte)
+    };
+    let mut prefix = vec![0; needle.len()];
+    for i in 1..needle.len() {
+        prefix[i] = advance(prefix[i - 1], needle[i], &prefix);
+    }
+    let mut matched = 0;
+    let mut count = 0;
+    let mut positions = Vec::new();
+    let mut out = String::new();
+    let mut last = 0;
+    for (at, byte) in hay.bytes().enumerate() {
+        matched = advance(matched, byte, &prefix);
+        if matched != needle.len() {
+            continue;
+        }
+        let end = at + 1;
+        let start = end - matched;
+        matched = prefix[matched - 1];
+        if !accept(start, end)? {
+            continue;
+        }
+        count += 1;
+        if replace_all {
+            // Consume accepted matches left to right without reusing bytes.
+            out.push_str(&hay[last..start]);
+            out.push_str(new);
+            last = end;
+            matched = 0;
+        } else if positions.len() < 5 {
+            positions.push(start);
+        }
+    }
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > 1 && !replace_all {
         let mut msg = format!(
             "Ambiguous edit in {path}: found {} occurrences of target text. Provide more context to make the edit unique, or set replace_all: true.",
-            positions.len()
+            count
         );
         if !secret_like_path(path) {
             // The first line of each of the first few occurrences, so the model can pick distinguishing context.
             let lines: Vec<String> = positions
                 .iter()
-                .take(5)
                 .map(|&i| {
                     format!(
                         "line {}: {}",
@@ -985,18 +1026,14 @@ fn replace_occurrences(
         }
         return Err(msg);
     }
-    let mut out = String::with_capacity(hay.len());
-    let mut last = 0;
-    for &i in positions
-        .iter()
-        .take(if replace_all { usize::MAX } else { 1 })
-    {
-        out.push_str(&hay[last..i]);
+    if !replace_all {
+        let first = positions[0];
+        out.push_str(&hay[..first]);
         out.push_str(new);
-        last = i + old.len();
+        last = first + old.len();
     }
     out.push_str(&hay[last..]);
-    Ok(Some((out, positions.len())))
+    Ok(Some((out, count)))
 }
 
 /// Pre-flight syntax delimiter validation for source files.
@@ -1258,31 +1295,31 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
             text.to_string()
         }
     };
-    let anywhere = |_: usize, _: usize| true;
-
+    // Convert the needle before matching. An LF at the start of a
+    // snippet must consume the entire CRLF, never just its second byte.
+    let old = to_file_eol(&args.old_content);
+    let bytes = raw_original.as_bytes();
+    let splits_crlf = |i: usize| i > 0 && bytes[i - 1] == b'\r' && bytes.get(i) == Some(&b'\n');
     let exact = replace_occurrences(
         &raw_original,
-        &args.old_content,
+        &old,
         &to_file_eol(&args.new_content),
         replace_all,
         &args.path,
-        anywhere,
+        |i, j| {
+            // A partial terminator must not hide a second literal match or
+            // fall through to relaxed whole-line matching.
+            if splits_crlf(i) || splits_crlf(j) {
+                return Err(
+                    "Edit would split a CRLF line ending. Include the complete terminator.".into(),
+                );
+            }
+            Ok(true)
+        },
     )?;
-    let eol = if exact.is_none() && crlf_file {
-        replace_occurrences(
-            &raw_original,
-            &to_file_eol(&args.old_content),
-            &to_file_eol(&args.new_content),
-            replace_all,
-            &args.path,
-            anywhere,
-        )?
-    } else {
-        None
-    };
     // Leading and trailing blank lines around the snippet (a common local-model artifact) are ignored, but what
     // remains must match whole lines: it starts at a line start and ends at a line end.
-    let whole_lines = if exact.is_none() && eol.is_none() {
+    let whole_lines = if exact.is_none() {
         let hay = if crlf_file {
             normalize_newlines(&raw_original)
         } else {
@@ -1313,7 +1350,7 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
                     .all(|c| c == ' ' || c == '\t' || c == '\r')
             };
             replace_occurrences(&hay, &old, &new, replace_all, &args.path, |i, j| {
-                at_line_start(i) && at_line_end(j)
+                Ok(at_line_start(i) && at_line_end(j))
             })?
             .map(|(text, n)| {
                 (
@@ -1329,7 +1366,7 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
     } else {
         None
     };
-    let (new_file_content, count) = match exact.or(eol).or(whole_lines) {
+    let (new_file_content, count) = match exact.or(whole_lines) {
         Some(found) => found,
         None => {
             return Err(
@@ -3389,6 +3426,87 @@ mod tests {
         let after = fs::read_to_string(dir.join(file)).unwrap();
         let _ = fs::remove_dir_all(&dir);
         (res, after)
+    }
+
+    #[test]
+    fn unique_edit_counts_overlaps_and_never_splits_crlf() {
+        for (i, (original, old)) in [
+            ("a\r\nb\nq\nb", "\nb"),
+            ("a\nb\nq\r\nb", "\nb"),
+            ("a\rb\na\r\nb", "a\r"),
+            ("ababa", "aba"),
+            ("雪雪雪", "雪雪"),
+            ("abc", ""),
+            ("", ""),
+            ("a\r\nb", "\r"),
+            ("a\r\nb\nc", "\nb"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (result, after) = edit_in(&format!("unique_{i}"), "text", original, old, "x");
+            assert!(result.is_err(), "{original:?} {old:?}");
+            assert_eq!(after, original);
+        }
+        for (i, (old, new)) in [
+            ("\nb", "\nc"),
+            ("\r\nb", "\r\nc"),
+            ("b\n", "c\n"),
+            ("\nb\n", "\nc\n"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (result, after) = edit_in(&format!("crlf_{i}"), "text", "a\r\nb\r\n", old, new);
+            let result = result.unwrap();
+            assert_eq!(after, "a\r\nc\r\n");
+            assert_eq!(result.replacements, 1);
+            assert_eq!(result.content_sha256.unwrap(), sha256_hex(after.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn explicit_replace_all_uses_disjoint_matches_and_refuses_empty_targets() {
+        let dir = std::env::temp_dir().join(format!("edit-all-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("data");
+        for (before, old, new, expected, count) in [
+            ("a\r\nb\nq\nb", "\nb", "X", "a\r\nb\nq\nb", 0),
+            ("a\nb\nq\r\nb", "\nb", "X", "a\nb\nq\r\nb", 0),
+            ("a\rb\na\r\nb", "a\r", "X", "a\rb\na\r\nb", 0),
+            ("ababa", "aba", "z", "zba", 1),
+            ("aaaa", "aa", "x", "xx", 2),
+            ("雪雪雪", "雪雪", "z", "z雪", 1),
+            ("a\r\nb\r\nb\r\n", "\nb", "\nc", "a\r\nc\r\nc\r\n", 2),
+            ("aba", "b", "", "aa", 1),
+            ("abc", "", "x", "abc", 0),
+            ("雪", "", "x", "雪", 0),
+            ("", "", "x", "", 0),
+        ] {
+            fs::write(&path, before).unwrap();
+            let result = edit_file(
+                EditFileArgs {
+                    path: "data".into(),
+                    old_content: old.into(),
+                    new_content: new.into(),
+                    replace_all: Some(true),
+                    ..Default::default()
+                },
+                &dir,
+            );
+            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+            if count == 0 {
+                assert!(result.is_err());
+            } else {
+                let edit = result.unwrap();
+                assert_eq!(edit.replacements, count);
+                assert_eq!(
+                    edit.content_sha256.unwrap(),
+                    sha256_hex(expected.as_bytes())
+                );
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

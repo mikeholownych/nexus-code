@@ -68,6 +68,8 @@ At `85f2cc9c6`, the Unix RPC tests in `core/tests/runner_streams.rs` cover binar
 
 Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep each original D ID and its regression in the existing ledger. Track redesign coverage separately. Before integration confirm the policy for machine-only goals, legacy migration, proposed cap defaults and handling of main or detached checkouts. If rollout is stopped, preserve newer goal state and reject incompatible writers. Never downgrade an in-progress goal to a weaker finish line.
 
+**[IN_PROGRESS - codex] [owner: codex] DR57 · D106–108** from `da4ac8588`. Integrate after DR56 (#1424). The same RPC cases run against the selected release head and the DR56 worker. Scope `core/src/file_ops.rs` and inline tests, `docs/evidence/v1.4.2/defects/DR57/` and this plan. Refuse an empty target and ambiguous single edits including overlaps. Explicit replace_all proceeds left to right without reusing bytes. Preserve complete CRLF pairs and verify the returned count and digest against disk.
+
 ## Markdown rules
 
 **[IN_PROGRESS - codex] [owner: codex] DR78 · D155** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live_view.rs` (inspector focus and approval timing), `cli/test/tui_surface_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR78 evidence. Integrate after DR74 (#1401). Route ordinary queued keys through the same presentation handler as single keys.
