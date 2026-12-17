@@ -237,28 +237,50 @@ pub struct FindFilesResult {
     pub files: Vec<String>,
 }
 
-pub fn find_files(args: FindFilesArgs, base_dir: &Path) -> Result<FindFilesResult, String> {
-    let raw_pattern = args.pattern.trim();
-    // Support simple glob or regex
-    let regex_pattern = if raw_pattern.contains('*') || raw_pattern.contains('?') {
-        let mut regex_str = String::from("^");
-        for ch in raw_pattern.chars() {
-            match ch {
-                '*' => regex_str.push_str(".*"),
-                '?' => regex_str.push('.'),
-                '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' => {
-                    regex_str.push('\\');
-                    regex_str.push(ch);
-                }
-                _ => regex_str.push(ch),
-            }
+/// Match bare globs at any depth. Only a complete ** component may span
+/// directories, and **/ also matches a path with no directory prefix.
+fn file_pattern(pattern: &str) -> Result<Regex, String> {
+    if !pattern.contains(['*', '?']) {
+        return Regex::new(&format!("(?i){}", regex::escape(pattern)))
+            .map_err(|e| format!("Invalid pattern: {e}"));
+    }
+
+    let mut expression = String::from(r"(?is)\A");
+    if !pattern.contains('/') {
+        expression.push_str("(?:[^/]+/)*");
+    }
+    // A leading slash anchors at the workspace root. Trailing slashes
+    // denote directories, which the file-only walk never emits.
+    let mut components = pattern
+        .strip_prefix('/')
+        .unwrap_or(pattern)
+        .split('/')
+        .peekable();
+    while let Some(part) = components.next() {
+        if part == "**" {
+            expression.push_str(if components.peek().is_some() {
+                "(?:[^/]+/)*"
+            } else {
+                ".*"
+            });
+            continue;
         }
-        regex_str.push('$');
-        Regex::new(&format!("(?i){regex_str}")).map_err(|e| format!("Invalid glob pattern: {e}"))?
-    } else {
-        Regex::new(&format!("(?i){}", regex::escape(raw_pattern)))
-            .map_err(|e| format!("Invalid pattern: {e}"))?
-    };
+        expression.push_str(
+            &regex::escape(part)
+                .replace(r"\*", "[^/]*")
+                .replace(r"\?", "[^/]"),
+        );
+        if components.peek().is_some() {
+            expression.push('/');
+        }
+    }
+    expression.push_str(r"\z");
+    Regex::new(&expression).map_err(|e| format!("Invalid glob pattern: {e}"))
+}
+
+pub fn find_files(args: FindFilesArgs, base_dir: &Path) -> Result<FindFilesResult, String> {
+    let pattern = args.pattern.trim();
+    let regex_pattern = file_pattern(pattern)?;
 
     let walker = WalkBuilder::new(base_dir)
         .hidden(true)
@@ -285,7 +307,10 @@ pub fn find_files(args: FindFilesArgs, base_dir: &Path) -> Result<FindFilesResul
                 .to_string_lossy()
                 .to_string();
 
-            if regex_pattern.is_match(&rel_path) {
+            // Use slash-separated patterns on all platforms. Keep the native
+            // path for the result and leave backslashes in user input intact.
+            let candidate = rel_path.replace(std::path::MAIN_SEPARATOR, "/");
+            if regex_pattern.is_match(&candidate) {
                 matches.push(rel_path);
             }
         }
@@ -598,6 +623,101 @@ mod tests {
         assert!(found.files[0].ends_with("main.rs"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wildcard_components_agree_with_ignore_file_matches() {
+        use ignore::overrides::OverrideBuilder;
+
+        for pattern in [
+            "**/*.ts",
+            "*.ts",
+            "src/*.ts",
+            "src/**/*.ts",
+            "src/**",
+            "src*",
+            "/src/*.ts",
+            "/*.ts",
+            "src/*/",
+            "**/",
+            "a**b",
+            "src/s?b.ts",
+        ] {
+            let mut builder = OverrideBuilder::new(".");
+            builder
+                .case_insensitive(true)
+                .unwrap()
+                .add(pattern)
+                .unwrap();
+            let oracle = builder.build().unwrap();
+            let actual = file_pattern(pattern).unwrap();
+            for path in [
+                "root.ts",
+                "src/sub.ts",
+                "src/deep/sub.ts",
+                "src/main.rs",
+                "src1",
+                "ab",
+                "a12b",
+                "a/b",
+                "nested/abb",
+                "nested/src/sub.ts",
+            ] {
+                assert_eq!(
+                    actual.is_match(path),
+                    oracle.matched(path, false).is_whitelist(),
+                    "{pattern} against {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn find_files_globs_respect_components_ignores_and_caps() {
+        let dir = std::env::temp_dir().join(format!("find-globs-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        drop(git2::Repository::init(&dir).unwrap());
+        fs::create_dir_all(dir.join("src/deep")).unwrap();
+        fs::create_dir_all(dir.join(".hidden")).unwrap();
+        fs::write(dir.join(".private.ts"), "").unwrap();
+        fs::write(dir.join(".hidden/example.ts"), "").unwrap();
+        for name in [
+            "root.ts",
+            "src/sub.ts",
+            "src/deep/sub.ts",
+            "src/main.rs",
+            "ignored.ts",
+        ] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        fs::write(dir.join(".gitignore"), "ignored.ts\n").unwrap();
+        let find = |pattern: &str, max_results| {
+            let result = find_files(
+                FindFilesArgs {
+                    pattern: pattern.into(),
+                    max_results,
+                },
+                &dir,
+            )
+            .unwrap();
+            assert_eq!(result.total_matches, result.files.len());
+            let mut names: Vec<_> = result.files.iter().map(|p| p.replace('\\', "/")).collect();
+            names.sort();
+            names
+        };
+        let all = ["root.ts", "src/deep/sub.ts", "src/sub.ts"];
+        assert_eq!(find("**/*.ts", 10), all);
+        assert_eq!(find("*.TS", 10), all);
+        assert_eq!(find("src/*.ts", 10), ["src/sub.ts"]);
+        assert_eq!(find("src/**/*.ts", 10), &all[1..]);
+        assert_eq!(find("src/s?b.ts", 10), ["src/sub.ts"]);
+        assert!(find("src?sub.ts", 10).is_empty());
+        assert_eq!(find("src/deep", 10), ["src/deep/sub.ts"]);
+        assert_eq!(find("*.rs", 10), ["src/main.rs"]);
+        assert_eq!(find("src/**", 10).len(), 3);
+        assert_eq!(find("**/*.ts", 1).len(), 1);
+        assert!(find("**/*.ts", 0).is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

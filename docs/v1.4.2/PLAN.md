@@ -142,6 +142,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 ### Output Quality
 
+**[IN_PROGRESS - codex] [owner: codex] DR14 · D22** from `b8f23fc22`. Scope `core/src/search.rs`, `docs/v1.4.2/PLAN.md` and DR14 evidence. Keep basename globs recursive, single wildcards component-local and double-star components recursive.
+
 - **Q1 · P0 · RULES2–3, stages 1–3.** Extend `core/delegation_preflight.ts`, `core/specialist_inputs.ts`, `core/spine_handlers.ts`, `core/run_turn.ts`, `core/operation_runner_execution.ts` and `agent.ts`. Compare transient and durable children across matching and unrelated paths, test/release stages and frozen reviews. Reject a stale scope before batch launch. Assert no sibling data leakage or silent removal of obligations. Add optional M2 facts only after isolation passes.
 - **Q2 · P0 · GOAL1/3 and RULES3, stages 2–4.** Extend `core/operation_verification.ts`, `core/verify.ts`, `verify_contract.ts`, `index.ts`, `worktrunk/verification.ts` and `worktrunk/gate_probe.ts`. Coordinate `core/src/runner.rs` stream completeness with `TUI/protocol.rs` and `TUI/inspector.rs`. Compare interactive and proposed `nexus verify --ci` results on one candidate. Require one authenticated composite proof, no premature child receipt and no subjective call after deterministic failure. Change tree, ignored rule, reviewer binding, stream completeness and MAC separately. Each must prevent a current pass.
 
