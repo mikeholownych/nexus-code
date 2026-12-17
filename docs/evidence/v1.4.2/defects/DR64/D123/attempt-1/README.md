@@ -1,0 +1,5 @@
+# Persistent worker startup and lifecycle
+
+Linux, disposable workspace and home. Base `b8f23fc226b88daa809210d5b376d30233a3cacb`, source `ee71525ad25b9fbada5e879d2eb5a90d214f6adb`. Built with `cargo build --locked --manifest-path core/Cargo.toml --bin harness-core` (exit 0). Direct RPC driver SHA-256 `1a7b40bc73f8e6407fe1ccdb10f86df250e4da4b1edf37db7330894357a90854`, Node control `00034c2e7fc2f3212183f9fad7ace3b8f94474ec05d910451deb678885de6509`. Workers exited 0. CI, installed acceptance and independent review pending.
+
+Compare early exits 0 and 37, self-termination by TERM and a late cancel after startup. Then cancel on readiness during startup, once normally and once with TERM ignored. Compare both request IDs. Base reported zero on signal and both acknowledged cancellations returned zero with cancelled false. Patch retained 0 and 37, returned null on signal, declined the late cancel and returned cancelled true and null status for both acknowledged cancellations. Node 22.22.2 and 24.21.0 each confirmed three further acknowledged cancellations with matching results.
