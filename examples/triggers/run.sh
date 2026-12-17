@@ -77,12 +77,25 @@ read_firing() {
 }
 
 # Capture the armed baseline immediately before delivery.
+# A webhook trigger is recorded as armed before its listener is written,
+# so wait for that listener and take the firing baseline from the same snapshot.
+ready=0
 for _ in {1..300}; do
   status="$("$nexus_bin" triggers status "$id")" || uncertain "status unavailable"
-  if grep -q "^  armed: yes" <<<"$status"; then break; fi
+  if grep -q "^  armed: yes" <<<"$status"; then
+    if [[ "$mode" != webhook ]] || grep -Eq '^[[:space:]]*webhook: POST /hook/[^ ]+ on ' <<<"$status"; then
+      ready=1
+      break
+    fi
+  fi
   sleep 0.2
 done
-grep -q "^  armed: yes" <<<"$status" || uncertain "runner did not arm the trigger"
+if [[ "$ready" != 1 ]]; then
+  if [[ "$mode" == webhook ]] && grep -q "^  armed: yes" <<<"$status"; then
+    uncertain "runner did not open the webhook listener"
+  fi
+  uncertain "runner did not arm the trigger"
+fi
 read_firing
 prior_count=$fired prior_job=$job prior_event=$event prior_refused=$refused
 

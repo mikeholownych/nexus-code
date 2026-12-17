@@ -80,7 +80,9 @@ test("examples/triggers: the file-change example through the source entry, in a 
 test("examples/triggers: the webhook example through the source entry, in a fixture repository with spaces in its path", { timeout: 240_000 }, () => runExample("webhook", source(), true));
 
 for (const mode of ["file", "webhook"]) {
-  for (const scenario of ["fresh", "unchanged", "reset", "malformed", "refused", "concurrent", "same event", "same job"]) {
+  const scenarios = ["fresh", "unchanged", "reset", "malformed", "refused", "concurrent", "same event", "same job"];
+  if (mode === "webhook") scenarios.push("late listener");
+  for (const scenario of scenarios) {
     test("DR08 " + mode + " " + scenario, t => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "trigger-status-"));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -98,6 +100,7 @@ for (const mode of ["file", "webhook"]) {
         malformed: "  fired: 5; last unknown job " + newJob + " event invalid",
         refused: initial, concurrent: fired(6, newJob, event),
         "same event": fired(5, newJob, prior), "same job": fired(5, oldJob, event),
+        "late listener": fired(5, newJob, event),
       }[scenario];
       const script = path.join(root, "example.sh");
       fs.writeFileSync(script, fs.readFileSync(path.join(EXAMPLE, "run.sh"), "utf8")
@@ -110,7 +113,13 @@ case "$1 $2" in
   "triggers status")
     echo "  may run: yes"
     echo "  armed: yes"
-    echo "  webhook: POST /hook/example on 127.0.0.1:1"
+    n=$(wc -l < calls 2>/dev/null || echo 0)
+    echo x >> calls
+    if [[ '${scenario}' == "late listener" && "$n" -lt 2 ]]; then
+      echo "  webhook: POST /hook/example (the runner has no listener open)"
+    else
+      echo "  webhook: POST /hook/example on 127.0.0.1:1"
+    fi
     if [[ ! -f README.md && ! -f delivered ]]; then
       echo '${initial}'
     elif [[ ! -f observed ]]; then
@@ -129,7 +138,7 @@ esac
         env: { ...process.env, NEXUS_BIN: shim, NEXUS_TRIGGER_EXAMPLE_HOOK: "0123456789abcdef" } });
       assert.ifError(result.error);
       const jobs = path.join(root, "jobs");
-      if (scenario === "fresh") {
+      if (scenario === "fresh" || scenario === "late listener") {
         assert.equal(result.status, 0, result.stderr);
         assert.match(result.stdout, /^started job-bbbbbbbbbbbb$/m);
         assert.equal(fs.readFileSync(jobs, "utf8"), "job logs --follow " + newJob + "\njob status " + newJob + "\n");
