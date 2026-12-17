@@ -74,7 +74,7 @@ export function readJournal(prefix: string): UpgradeJournalEntry | null {
   const journalPath = getJournalPath(prefix);
   if (!fs.existsSync(journalPath)) return null;
   try {
-    if (!fs.lstatSync(journalPath).isFile() || fs.realpathSync(journalPath) !== path.resolve(journalPath)) return null;
+    if (!fs.lstatSync(journalPath).isFile() || !isSameRealPath(journalPath, prefix)) return null;
     const raw = fs.readFileSync(journalPath, "utf8");
     const data = JSON.parse(raw);
     if (isValidJournal(data, prefix)) {
@@ -186,14 +186,14 @@ export function createPreMigrationBackup(
   // 1. Config backup
   const configEnv = path.join(homeDir, ".config", "nexus", "config.env");
   if (fs.existsSync(configEnv)) {
-    if (!fs.lstatSync(configEnv).isFile() || fs.realpathSync(configEnv) !== path.resolve(configEnv)) throw new Error("Configuration backup source is redirected");
+    if (!fs.lstatSync(configEnv).isFile() || !isSameRealPath(configEnv, homeDir)) throw new Error("Configuration backup source is redirected");
     const backupDir = path.join(homeDir, ".config", "nexus", "backups");
     const backupDirExisted = fs.existsSync(backupDir);
     fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-    if (fs.realpathSync(backupDir) !== path.resolve(backupDir)) throw new Error("Configuration backup directory is redirected");
+    if (!isSameRealPath(backupDir, homeDir)) throw new Error("Configuration backup directory is redirected");
     if (!backupDirExisted) syncDirectory(path.dirname(backupDir));
     const backupFile = path.join(backupDir, `config.env.bak.${timestamp}`);
-    const bytes = copyPrivateFileDurably(configEnv, backupFile, true, observer.bytesCopied);
+    const bytes = copyPrivateFileDurably(configEnv, backupFile, true, observer.bytesCopied, homeDir);
     manifestEntries.push({ store: "config", path: "config.env", bytes });
     observer.fileCopied();
     result.configBackupPath = backupFile;
@@ -202,10 +202,12 @@ export function createPreMigrationBackup(
   // 2. State backup
   const stateDir = path.join(stateRoot(homeDir),);
   if (fs.existsSync(stateDir)) {
+    const stateAnchor = anchorFor(stateDir, homeDir);
+    if (fs.lstatSync(stateDir).isSymbolicLink() || !isSameRealPath(stateDir, stateAnchor)) throw new Error("State root is redirected");
     const stateBackupsDir = path.join(stateDir, "backups");
     const stateBackupsDirExisted = fs.existsSync(stateBackupsDir);
     fs.mkdirSync(stateBackupsDir, { recursive: true, mode: 0o700 });
-    if (fs.realpathSync(stateBackupsDir) !== path.resolve(stateBackupsDir)) throw new Error("State backup directory is redirected");
+    if (!isSameRealPath(stateBackupsDir, stateAnchor)) throw new Error("State backup directory is redirected");
     if (!stateBackupsDirExisted) syncDirectory(stateDir);
     const backupDest = path.join(stateBackupsDir, `state-backup-${timestamp}`);
     // Each timestamped backup is a single immutable attempt. Never merge into
@@ -216,10 +218,10 @@ export function createPreMigrationBackup(
     // Snapshot all durable state, not just its index. Backup directories are
     // excluded to avoid recursion; symbolic links are refused rather than read.
     const stateExcludes = new Set(["backups", "restore-control", STATE_RESTORE_PENDING_FILE]);
-    withDurableStoreGuards(homeDir, () => copyPrivateTree(stateDir, path.join(backupDest, "state"), stateExcludes, observer, manifestEntries, "state"));
+    withDurableStoreGuards(homeDir, () => copyPrivateTree(stateDir, path.join(backupDest, "state"), stateExcludes, observer, manifestEntries, "state", "", stateAnchor, stateAnchor));
     const configDir = path.join(homeDir, ".config", "nexus");
     if (fs.existsSync(configDir)) {
-      copyPrivateTree(configDir, path.join(backupDest, "config"), new Set(["backups", STATE_RESTORE_PENDING_FILE]), observer, manifestEntries, "config");
+      copyPrivateTree(configDir, path.join(backupDest, "config"), new Set(["backups", STATE_RESTORE_PENDING_FILE]), observer, manifestEntries, "config", "", homeDir, stateAnchor);
     }
     const metadataPath = path.join(backupDest, "backup.json");
     const metadataFd = fs.openSync(metadataPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
@@ -253,14 +255,17 @@ export function createPreMigrationBackup(
 export function restoreConfigBackup(backupPath: string, homeDir: string = process.env.HOME || "", onError?: (error: unknown) => void): boolean {
   try {
     const resolved = path.resolve(backupPath);
-    if (fs.realpathSync(resolved) !== resolved) return false;
+    const stateDir = stateRoot(homeDir);
+    const stateAnchor = anchorFor(stateDir, homeDir);
+    const backupAnchor = !path.relative(path.resolve(homeDir), resolved).startsWith("..") ? homeDir : stateAnchor;
+    if (fs.lstatSync(resolved).isSymbolicLink() || !isSameRealPath(resolved, backupAnchor)) return false;
     const configRoot = path.join(homeDir, ".config", "nexus");
     if (fs.lstatSync(resolved).isDirectory()) {
-      if (path.dirname(resolved) !== path.join(stateRoot(homeDir), "backups") || !/^state-backup-[A-Za-z0-9T_.-]+$/.test(path.basename(resolved))) return false;
+      if (path.dirname(resolved) !== path.join(stateDir, "backups") || !/^state-backup-[A-Za-z0-9T_.-]+$/.test(path.basename(resolved))) return false;
       const metadata = JSON.parse(fs.readFileSync(path.join(resolved, "backup.json"), "utf8"));
       if (metadata.formatVersion !== 1 || metadata.kind !== "nexus-state-config") return false;
       // Validate the entire source tree before touching live configuration/state.
-      validatePrivateTree(resolved);
+      validatePrivateTree(resolved, backupAnchor);
       const state = path.join(resolved, "state");
       const config = path.join(resolved, "config");
       const sources = [];
@@ -280,20 +285,22 @@ export function restoreConfigBackup(backupPath: string, homeDir: string = proces
 /** Keep permanent guard inodes even when rolling back to a backup without that store. */
 /** New clients serialize task/session multi-file snapshots in a fixed lock order. */
 function withDurableStoreGuards<T>(homeDir: string, callback: () => T): T {
-  const tasks = path.join(stateRoot(homeDir), "tasks");
-  const sessions = path.join(stateRoot(homeDir), "sessions");
+  const stateDir = stateRoot(homeDir);
+  const stateAnchor = anchorFor(stateDir, homeDir);
+  const tasks = path.join(stateDir, "tasks");
+  const sessions = path.join(stateDir, "sessions");
   for (const directory of [tasks, sessions]) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    if (fs.realpathSync(directory) !== path.resolve(directory)) throw new Error("State store is redirected");
+    if (!isSameRealPath(directory, stateAnchor)) throw new Error("State store is redirected");
   }
   return withStateStoreGuard(tasks, () => withStateStoreGuard(sessions, callback));
 }
 
-function validatePrivateTree(source: string): void {
-  if (fs.realpathSync(source) !== path.resolve(source)) throw new Error("Backup path is redirected");
+function validatePrivateTree(source: string, anchor = source): void {
+  if (!isSameRealPath(source, anchor)) throw new Error("Backup path is redirected");
   const stat = fs.lstatSync(source);
   if (stat.isSymbolicLink() || (!stat.isDirectory() && !stat.isFile())) throw new Error("Backup contains unsupported files");
-  if (stat.isDirectory()) for (const name of fs.readdirSync(source)) validatePrivateTree(path.join(source, name));
+  if (stat.isDirectory()) for (const name of fs.readdirSync(source)) validatePrivateTree(path.join(source, name), anchor);
 }
 function copyPrivateTree(
   source: string,
@@ -303,11 +310,13 @@ function copyPrivateTree(
   entries?: BackupManifestEntry[],
   store: BackupManifestEntry["store"] = "state",
   relative = "",
+  sourceAnchor = source,
+  destAnchor = destination,
 ): void {
-  validatePrivateTreeExcept(source, excluded);
+  validatePrivateTreeExcept(source, excluded, sourceAnchor);
   const existed = fs.existsSync(destination);
   fs.mkdirSync(destination, { recursive:true, mode:0o700 });
-  if (fs.realpathSync(destination) !== path.resolve(destination)) throw new Error("Backup destination is redirected");
+  if (!isSameRealPath(destination, destAnchor)) throw new Error("Backup destination is redirected");
   if (!existed) syncDirectory(path.dirname(destination));
   fs.chmodSync(destination, 0o700);
   for (const entry of fs.readdirSync(source, { withFileTypes:true })) {
@@ -316,9 +325,9 @@ function copyPrivateTree(
     const itemPath = relative ? `${relative}/${entry.name}` : entry.name;
     // Carry the exclusions down: a nested backups/ directory must never be
     // snapshotted into the rollback payload and copied on every upgrade.
-    if (entry.isDirectory()) copyPrivateTree(from, to, excluded, observer, entries, store, itemPath);
+    if (entry.isDirectory()) copyPrivateTree(from, to, excluded, observer, entries, store, itemPath, sourceAnchor, destAnchor);
     else {
-      const bytes = copyPrivateFileDurably(from, to, false, observer?.bytesCopied);
+      const bytes = copyPrivateFileDurably(from, to, false, observer?.bytesCopied, sourceAnchor);
       observer?.fileCopied();
       entries?.push({ store, path: itemPath, bytes });
     }
@@ -334,9 +343,10 @@ function copyPrivateFileDurably(
   destination: string,
   syncParentOnSuccess = true,
   onBytesCopied?: (bytes: number) => void,
+  sourceAnchor?: string,
 ): number {
   const sourcePath = path.resolve(source);
-  if (fs.realpathSync(sourcePath) !== sourcePath) throw new Error("Backup source is redirected");
+  if (fs.lstatSync(sourcePath).isSymbolicLink() || (sourceAnchor ? !isSameRealPath(sourcePath, sourceAnchor) : fs.realpathSync(sourcePath) !== path.join(fs.realpathSync(path.dirname(sourcePath)), path.basename(sourcePath)))) throw new Error("Backup source is redirected");
   const sourceFd = fs.openSync(sourcePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
   let destinationFd: number | undefined;
   let destinationCreated = false;
@@ -419,9 +429,9 @@ function copyPrivateFileDurably(
     throw error;
   } finally { fs.closeSync(sourceFd); }
 }
-function validatePrivateTreeExcept(source: string, excluded: Set<string>): void {
-  if (fs.realpathSync(source) !== path.resolve(source) || !fs.lstatSync(source).isDirectory()) throw new Error("State root is redirected");
-  for (const entry of fs.readdirSync(source)) if (!excluded.has(entry)) validatePrivateTree(path.join(source, entry));
+function validatePrivateTreeExcept(source: string, excluded: Set<string>, anchor = source): void {
+  if (!isSameRealPath(source, anchor) || !fs.lstatSync(source).isDirectory()) throw new Error("State root is redirected");
+  for (const entry of fs.readdirSync(source)) if (!excluded.has(entry)) validatePrivateTree(path.join(source, entry), anchor);
 }
 
 export interface RecoveryOutcome {
@@ -516,7 +526,7 @@ export function withUpgradeLock<T>(
   };
   try {
     if (fs.existsSync(lock)) {
-      if (!isRealFile(lock)) throw new Error("Upgrade lock is redirected");
+      if (!isRealFile(lock, prefix)) throw new Error("Upgrade lock is redirected");
       const staleStat = fs.lstatSync(lock), staleIno = staleStat.ino;
       const holder = JSON.parse(fs.readFileSync(lock, "utf8"));
       if (!Number.isSafeInteger(holder.pid) || holder.pid < 1) throw new Error("Upgrade lock is invalid");
@@ -566,9 +576,9 @@ function recoverUpgradeLocked(prefix: string, options: { forceRollback?: boolean
   if (!journal && fs.existsSync(journalPath)) return failed("Upgrade journal failed schema or path validation; no recovery action was taken.");
   if (!journal || (["idle", "complete", "rolled_back"].includes(journal.state) && !options.forceRollback)) return { recovered:false, action:"none", details:"No interrupted upgrade found in journal." };
   const libRoot = path.join(path.resolve(prefix), "lib", "nexus");
-  if (!isRealDirectory(libRoot) || !isRealDirectory(path.dirname(journal.binPath))) return failed("Upgrade recovery roots are not real contained directories; no recovery action was taken.");
+  if (!isRealDirectory(libRoot, prefix) || !isRealDirectory(path.dirname(journal.binPath), prefix)) return failed("Upgrade recovery roots are not real contained directories; no recovery action was taken.");
   for (const directory of [journal.sourceInstallDir, journal.targetInstallDir, journal.replacementBackupDir, journal.displacedTargetDir, journal.stagingDir]) {
-    if (directory && fs.existsSync(directory) && !isRealDirectory(directory)) return failed("A recovery path is not a contained real directory; no recovery action was taken.");
+    if (directory && fs.existsSync(directory) && !isRealDirectory(directory, prefix)) return failed("A recovery path is not a contained real directory; no recovery action was taken.");
     // lstat also detects dangling symlinks, which existsSync deliberately ignores.
     if (directory) { try { if (fs.lstatSync(directory).isSymbolicLink()) return failed("A recovery path is a symlink; no recovery action was taken."); } catch (error: any) { if (error.code !== "ENOENT") return failed(error.message); } }
   }
@@ -621,21 +631,35 @@ export function syncDirectory(directory: string): void {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
-function isRealDirectory(directory: string): boolean {
+function anchorFor(target: string, root: string): string {
+  const rel = path.relative(path.resolve(root), path.resolve(target));
+  return rel.startsWith("..") || path.isAbsolute(rel) ? target : root;
+}
+
+function isSameRealPath(target: string, anchor: string): boolean {
+  const resolvedAnchor = path.resolve(anchor);
+  const resolvedTarget = path.resolve(target);
+  const rel = path.relative(resolvedAnchor, resolvedTarget);
+  if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
+  const realAnchor = fs.realpathSync(resolvedAnchor);
+  return fs.realpathSync(resolvedTarget) === (rel ? path.join(realAnchor, rel) : realAnchor);
+}
+
+function isRealDirectory(directory: string, anchor?: string): boolean {
   try {
     const absolute = path.resolve(directory);
     const stat = fs.lstatSync(absolute);
-    return stat.isDirectory() && !stat.isSymbolicLink() && fs.realpathSync(absolute) === absolute;
+    return stat.isDirectory() && !stat.isSymbolicLink() && (anchor ? isSameRealPath(absolute, anchor) : fs.realpathSync(absolute) === absolute);
   } catch {
     return false;
   }
 }
 
-function isRealFile(filePath: string): boolean {
+function isRealFile(filePath: string, anchor?: string): boolean {
   try {
     const absolute = path.resolve(filePath);
     const stat = fs.lstatSync(absolute);
-    return stat.isFile() && !stat.isSymbolicLink() && fs.realpathSync(absolute) === absolute;
+    return stat.isFile() && !stat.isSymbolicLink() && (anchor ? isSameRealPath(absolute, anchor) : fs.realpathSync(absolute) === absolute);
   } catch {
     return false;
   }
