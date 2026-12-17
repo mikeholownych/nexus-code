@@ -103,6 +103,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Completion
 
+**[IN_PROGRESS - codex] [owner: codex] DR15 · D23** from `b8f23fc22`. Scope `core/src/trigram.rs`, `docs/v1.4.2/PLAN.md` and DR15 evidence. Align candidate filtering with Unicode lowercase search while retaining all existing index limits.
+
 - **C1 · P0 · GOAL2, stages 1–2.** Extend `core/tool_output_mask.ts`, `core/findings.ts`, `core/compaction_record.ts`, `core/duplicate_reads.ts`, `agent.ts` and `core/run_turn.ts`. Consume the stream contract from `core/src/runner.rs`. Replay a large search and two different compiler failures through a shrinking window. Assert bounded latest diagnostics, intact call pairing, exact protected retrieval, safe rereads, no extra inference for summaries and unchanged stall decisions. Run past the historical default limits with simulated clocks and useful progress. Ctrl+C must still interrupt.
 - **C2 · P0 · GOAL3, WP03–05, stages 1–3.** Connect `core/process_identity.ts`, `core/harness/probe_process.ts`, `core/job_runner.ts`, `core/operation_runner_persistence.ts`, `worktrunk/verification.ts` and `core/src/runner.rs`. Inject cancellation, crash, PID reuse and host disconnect. Verify owned descendants exit, unrelated processes survive, dirty worktrees remain intact and changed candidates cannot reuse a pass. Exercise local and SSH recovery with native platform controls.
 
