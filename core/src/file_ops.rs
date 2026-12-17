@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 #[cfg(unix)]
@@ -27,6 +27,9 @@ pub struct ReadFileResult {
     pub start_line: usize,
     pub end_line: usize,
     pub content: String,
+    /// Digest of the complete source bytes, before numbering or lossy conversion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -549,8 +552,16 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         .canonicalize()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
-    if !target.exists() {
-        return Err(format!("File does not exist: {}", args.path));
+    // Only ENOENT is evidence of absence. Permission and traversal failures
+    // must never grant an absent-file precondition.
+    if !target
+        .try_exists()
+        .map_err(|error| format!("Failed to inspect file: {error}"))?
+    {
+        return Err(format!(
+            "FILE_NOT_FOUND: File does not exist: {}",
+            args.path
+        ));
     }
     if target.is_dir() {
         return Err(format!("Target is a directory, not a file: {}", args.path));
@@ -606,11 +617,12 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
             start_line: if total > 0 { 1 } else { 0 },
             end_line: total,
             content: numbered_content,
+            content_sha256: None,
         });
     }
 
-    let (total, start, end, numbered_content) = if file_size > 0 {
-        let bytes = read_bounded(&file, MAX_READ_BYTES)?;
+    let bytes = read_bounded(&file, MAX_READ_BYTES)?;
+    let (total, start, end, numbered_content) = if !bytes.is_empty() {
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
@@ -641,6 +653,7 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         start_line: start,
         end_line: end,
         content: numbered_content,
+        content_sha256: Some(sha256_hex(&bytes)),
     })
 }
 
@@ -1798,7 +1811,10 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
         .canonicalize()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
-    if !target.exists() {
+    if !target
+        .try_exists()
+        .map_err(|error| format!("Failed to inspect file: {error}"))?
+    {
         return Ok(FileInfoResult {
             path: args.path,
             exists: false,
@@ -1891,6 +1907,9 @@ pub struct BatchReadFileEntry {
     pub total_lines: usize,
     pub content: String,
     pub error: Option<String>,
+    /// Digest of the complete source bytes, before numbering or lossy conversion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1899,22 +1918,19 @@ pub struct BatchReadResult {
     pub files: Vec<BatchReadFileEntry>,
 }
 
-fn read_all_lines<R: BufRead>(mut reader: R) -> io::Result<Vec<String>> {
-    let mut lines = Vec::new();
-    loop {
-        let mut bytes = Vec::new();
-        if reader.read_until(b'\n', &mut bytes)? == 0 {
-            break;
-        }
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
-            }
-        }
-        lines.push(String::from_utf8_lossy(&bytes).into_owned());
+fn read_all_lines<R: Read>(reader: R) -> io::Result<(Vec<String>, String)> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_READ_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_READ_BYTES {
+        return Err(io::Error::other("File grew beyond the read limit"));
     }
-    Ok(lines)
+    let lines = String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    Ok((lines, sha256_hex(&bytes)))
 }
 
 pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResult, String> {
@@ -1929,6 +1945,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
             Ok(target) => {
                 if !target.exists() {
                     results.push(BatchReadFileEntry {
+                        content_sha256: None,
                         path: path_str.clone(),
                         success: false,
                         total_lines: 0,
@@ -1939,6 +1956,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                 }
                 if target.is_dir() {
                     results.push(BatchReadFileEntry {
+                        content_sha256: None,
                         path: path_str.clone(),
                         success: false,
                         total_lines: 0,
@@ -1952,6 +1970,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                     Ok(mut file) => {
                         if let Err(e) = verify_descriptor_confinement(&file, &base_canon) {
                             results.push(BatchReadFileEntry {
+                                content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
                                 total_lines: 0,
@@ -1964,6 +1983,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             Ok(m) => m.len() as usize,
                             Err(e) => {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -1979,6 +1999,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             && args.length.is_none()
                         {
                             results.push(BatchReadFileEntry {
+                                content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
                                 total_lines: 0,
@@ -1993,6 +2014,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
 
                         if is_binary_file_descriptor(&file).unwrap_or(false) {
                             results.push(BatchReadFileEntry {
+                                content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
                                 total_lines: 0,
@@ -2006,6 +2028,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             let offset = args.offset.unwrap_or(0);
                             if offset > file_size {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -2021,6 +2044,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             let actual_len = requested_len.min(file_size.saturating_sub(offset));
                             if let Err(e) = file.seek(SeekFrom::Start(offset as u64)) {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -2032,6 +2056,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             let mut buf = vec![0u8; actual_len];
                             if let Err(e) = file.read_exact(&mut buf) {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -2049,6 +2074,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                                 numbered.push_str(&format!("{:>5} | {}\n", idx + 1, line));
                             }
                             results.push(BatchReadFileEntry {
+                                content_sha256: None,
                                 path: path_str.clone(),
                                 success: true,
                                 total_lines: total,
@@ -2059,10 +2085,11 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                         }
 
                         let reader = BufReader::new(file);
-                        let all_lines = match read_all_lines(reader) {
+                        let (all_lines, digest) = match read_all_lines(reader) {
                             Ok(lines) => lines,
                             Err(e) => {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -2079,6 +2106,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             numbered.push_str(&format!("{:>5} | {}\n", idx + 1, line));
                         }
                         results.push(BatchReadFileEntry {
+                            content_sha256: Some(digest),
                             path: path_str.clone(),
                             success: true,
                             total_lines: total,
@@ -2088,6 +2116,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                     }
                     Err(e) => {
                         results.push(BatchReadFileEntry {
+                            content_sha256: None,
                             path: path_str.clone(),
                             success: false,
                             total_lines: 0,
@@ -2099,6 +2128,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
             }
             Err(e) => {
                 results.push(BatchReadFileEntry {
+                    content_sha256: None,
                     path: path_str.clone(),
                     success: false,
                     total_lines: 0,
@@ -2803,6 +2833,61 @@ mod tests {
     }
 
     #[test]
+    fn read_versions_cover_original_bytes_and_exclude_failed_entries_and_slices() {
+        let root = std::env::temp_dir().join(format!("nexus-version-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let bytes = b"one\r\ntwo\n";
+        fs::write(root.join("data"), bytes).unwrap();
+        fs::write(root.join("binary"), b"\0").unwrap();
+        let read = |name: &str, length| {
+            read_file(
+                ReadFileArgs {
+                    path: name.into(),
+                    start_line: None,
+                    end_line: Some(1),
+                    offset: None,
+                    length,
+                },
+                &root,
+            )
+        };
+        let result = read("data", None).unwrap();
+        assert_eq!(result.content_sha256, Some(sha256_hex(bytes)));
+        assert!(!result.content.contains("two"));
+        assert_eq!(read("data", Some(3)).unwrap().content_sha256, None);
+        assert_eq!(
+            read("missing", None).unwrap_err(),
+            "FILE_NOT_FOUND: File does not exist: missing"
+        );
+        assert!(
+            !read("binary", None)
+                .unwrap_err()
+                .starts_with("FILE_NOT_FOUND:")
+        );
+        let batch = batch_read(
+            BatchReadArgs {
+                paths: vec!["data".into(), "binary".into(), "missing".into()],
+                max_lines_per_file: Some(1),
+                offset: None,
+                length: None,
+            },
+            &root,
+        )
+        .unwrap();
+        assert_eq!(batch.files[0].content_sha256, Some(sha256_hex(bytes)));
+        for failed in &batch.files[1..] {
+            assert!(!failed.success);
+            assert_eq!(failed.content_sha256, None);
+        }
+        fs::write(root.join("data"), b"").unwrap();
+        assert_eq!(
+            read("data", None).unwrap().content_sha256,
+            Some(sha256_hex(b""))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn test_batch_read_line_collection_fails_on_mid_stream_error() {
         let reader = BufReader::new(FailsAfterFirstRead(false));
         let err = read_all_lines(reader).unwrap_err();
@@ -2814,7 +2899,8 @@ mod tests {
     fn test_batch_read_line_collection_preserves_lossy_utf8() {
         let bytes = b"valid prefix\ninvalid: \xff\nlast line";
         let reader = BufReader::new(std::io::Cursor::new(bytes));
-        let lines = read_all_lines(reader).unwrap();
+        let (lines, digest) = read_all_lines(reader).unwrap();
+        assert_eq!(digest, sha256_hex(bytes));
         assert_eq!(lines, ["valid prefix", "invalid: \u{fffd}", "last line"]);
     }
 
