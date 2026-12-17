@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { acquireReclaimGuard, readJournal, releaseReclaimGuard } from "./upgrade_journal.js";
+import { acquireReclaimGuard, isSameRealPath, readJournal, releaseReclaimGuard } from "./upgrade_journal.js";
 
 type ManifestFile = { relativePath: string; sha256: string };
 type UninstallLock = { path: string; fd: number; ino: number; token: string };
@@ -105,6 +105,7 @@ function verifyInstall(root: string, prefix: string): string {
     const parts = file.split("/");
     for (let i = 1; i < parts.length; i++) expectedDirectories.add(parts.slice(0, i).join("/"));
   }
+  const realRoot = fs.realpathSync(root);
   for (const relativePath of actual.symlinks) {
     if (expected.has(relativePath)) {
       throw new Error(`Install contains a symbolic link (${relativePath}); nothing was removed.`);
@@ -113,10 +114,10 @@ function verifyInstall(root: string, prefix: string): string {
     let resolved: string;
     try { resolved = fs.realpathSync(full); }
     catch { throw new Error(`Install contains an unresolved symbolic link (${relativePath}); nothing was removed.`); }
-    if (!resolved.startsWith(`${root}${path.sep}`)) {
+    if (!resolved.startsWith(`${realRoot}${path.sep}`)) {
       throw new Error(`Install contains a symbolic link outside the package (${relativePath}); nothing was removed.`);
     }
-    const targetPath = path.relative(root, resolved).split(path.sep).join("/");
+    const targetPath = path.relative(realRoot, resolved).split(path.sep).join("/");
     if (!expected.has(targetPath) && !expectedDirectories.has(targetPath)) {
       throw new Error(`Install contains a symbolic link to an unlisted package path (${relativePath}); nothing was removed.`);
     }
@@ -183,7 +184,7 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
   const prefix = path.dirname(path.dirname(path.dirname(installRoot)));
   const libNexus = path.join(prefix, "lib", "nexus");
   const libNexusStat = fs.lstatSync(libNexus);
-  if (!libNexusStat.isDirectory() || libNexusStat.isSymbolicLink() || fs.realpathSync(libNexus) !== libNexus) {
+  if (!libNexusStat.isDirectory() || libNexusStat.isSymbolicLink() || !isSameRealPath(libNexus, prefix)) {
     throw new Error("Install directory is redirected or not a real directory; nothing was removed.");
   }
   const lock = acquireUninstallLock(libNexus);
@@ -247,7 +248,7 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
     const launcher = path.join(prefix, "bin", "nexus");
     const binDir = path.dirname(launcher);
     const binStat = fs.lstatSync(binDir);
-    if (!binStat.isDirectory() || binStat.isSymbolicLink() || fs.realpathSync(binDir) !== binDir) {
+    if (!binStat.isDirectory() || binStat.isSymbolicLink() || !isSameRealPath(binDir, prefix)) {
       throw new Error("Launcher directory is redirected or not a real directory; nothing was removed.");
     }
     let removeLauncher = false;
@@ -267,12 +268,12 @@ export function uninstallManagedInstall(options: { installRoot: string; home?: s
 
     // Validate every potentially destructive target before the first mutation.
     const purgeTargets = options.purge ? [path.join(home, ".nexus"), path.join(home, ".config", "nexus")] : [];
-    if (options.purge && fs.realpathSync(home) !== home) throw new Error("Operator home is redirected; state purge was refused.");
+    if (options.purge && (fs.lstatSync(home).isSymbolicLink() || !isSameRealPath(home, path.dirname(home)))) throw new Error("Operator home is redirected; state purge was refused.");
     if (options.purge) {
       const configParent = path.join(home, ".config");
       try {
         const configStat = fs.lstatSync(configParent);
-        if (!configStat.isDirectory() || configStat.isSymbolicLink() || fs.realpathSync(configParent) !== configParent) {
+        if (!configStat.isDirectory() || configStat.isSymbolicLink() || !isSameRealPath(configParent, home)) {
           throw new Error("Operator config directory is redirected; state purge was refused.");
         }
       } catch (error) {

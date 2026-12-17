@@ -25,6 +25,7 @@ import { CURRENT_STATE_SCHEMA_VERSION } from "./core/state.js";
 import { formatDiagnosticForOutput } from "./ui.js";
 import {
   UpgradeJournalEntry,
+  isSameRealPath,
   readJournal,
   writeJournal,
   clearJournal,
@@ -1047,7 +1048,7 @@ export async function performUpgrade(
 
   fs.mkdirSync(libNexus, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
-  if (fs.realpathSync(libNexus) !== path.resolve(libNexus) || fs.realpathSync(binDir) !== path.resolve(binDir)) throw new Error("Managed installation roots must not be redirected by symlinks.");
+  if (!isSameRealPath(libNexus, prefix) || !isSameRealPath(binDir, prefix)) throw new Error("Managed installation roots must not be redirected by symlinks.");
 
   // 1. Concurrency lock
   const lockFile = path.join(libNexus, ".upgrade.lock");
@@ -1065,7 +1066,7 @@ export async function performUpgrade(
   } catch (err: any) {
     if (err.code === "EEXIST") {
       try {
-        if (!fs.lstatSync(lockFile).isFile() || fs.realpathSync(lockFile) !== path.resolve(lockFile)) throw new Error("Upgrade lock path is redirected");
+        if (!fs.lstatSync(lockFile).isFile() || !isSameRealPath(lockFile, prefix)) throw new Error("Upgrade lock path is redirected");
         const existing = JSON.parse(fs.readFileSync(lockFile, "utf8"));
         if (!Number.isSafeInteger(existing.pid) || existing.pid < 1) throw new Error("Upgrade lock owner is invalid");
         const staleStat = fs.lstatSync(lockFile), staleIno = staleStat.ino;

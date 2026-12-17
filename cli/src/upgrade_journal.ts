@@ -259,6 +259,7 @@ export function restoreConfigBackup(backupPath: string, homeDir: string = proces
     const stateAnchor = anchorFor(stateDir, homeDir);
     const backupAnchor = !path.relative(path.resolve(homeDir), resolved).startsWith("..") ? homeDir : stateAnchor;
     if (fs.lstatSync(resolved).isSymbolicLink() || !isSameRealPath(resolved, backupAnchor)) return false;
+    const canonicalBackup = fs.realpathSync(resolved);
     const configRoot = path.join(homeDir, ".config", "nexus");
     if (fs.lstatSync(resolved).isDirectory()) {
       if (path.dirname(resolved) !== path.join(stateDir, "backups") || !/^state-backup-[A-Za-z0-9T_.-]+$/.test(path.basename(resolved))) return false;
@@ -266,8 +267,8 @@ export function restoreConfigBackup(backupPath: string, homeDir: string = proces
       if (metadata.formatVersion !== 1 || metadata.kind !== "nexus-state-config") return false;
       // Validate the entire source tree before touching live configuration/state.
       validatePrivateTree(resolved, backupAnchor);
-      const state = path.join(resolved, "state");
-      const config = path.join(resolved, "config");
+      const state = path.join(canonicalBackup, "state");
+      const config = path.join(canonicalBackup, "config");
       const sources = [];
       if (fs.existsSync(state)) sources.push({ store: "state" as const, source: state, mode: "tree" as const });
       if (fs.existsSync(config)) sources.push({ store: "config" as const, source: config, mode: "tree" as const });
@@ -276,7 +277,7 @@ export function restoreConfigBackup(backupPath: string, homeDir: string = proces
     // Legacy plain config backups are recognized by their canonical location
     // and name. Archives and arbitrary files must never become config.env.
     if (path.dirname(resolved) !== path.join(configRoot, "backups") || !/^config\.env\.bak\.[A-Za-z0-9T_.-]+$/.test(path.basename(resolved)) || !fs.lstatSync(resolved).isFile()) return false;
-    return restoreFromSources(homeDir, [{ store:"config", source:resolved, mode:"file" }], onError);
+    return restoreFromSources(homeDir, [{ store:"config", source:canonicalBackup, mode:"file" }], onError);
   } catch (error) {
     try { onError?.(error); } catch {}
     return false;
@@ -636,7 +637,7 @@ function anchorFor(target: string, root: string): string {
   return rel.startsWith("..") || path.isAbsolute(rel) ? target : root;
 }
 
-function isSameRealPath(target: string, anchor: string): boolean {
+export function isSameRealPath(target: string, anchor: string): boolean {
   const resolvedAnchor = path.resolve(anchor);
   const resolvedTarget = path.resolve(target);
   const rel = path.relative(resolvedAnchor, resolvedTarget);
