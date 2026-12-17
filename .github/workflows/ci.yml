@@ -81,6 +81,9 @@ jobs:
           case "$npm_root" in */lib/node_modules/npm) ;; *) echo "Unexpected setup-node npm package path" >&2; exit 1 ;; esac
           test -f "$npm_root/package.json"
           sudo install -o root -g root -m 0755 "$node_runtime" /usr/bin/node
+          # Start from an empty directory: a persistent runner keeps the previous job's npm, and copying over it
+          # overlays two npm versions (a stale nested minipass shadows the new one and npm exits 1 silently).
+          sudo rm -rf /usr/lib/nexus-ci/npm
           sudo install -d -o root -g root -m 0755 /usr/lib/nexus-ci/npm
           sudo cp -a "$npm_root/." /usr/lib/nexus-ci/npm/
           sudo chown -hR root:root /usr/lib/nexus-ci/npm
@@ -181,6 +184,9 @@ jobs:
           case "$npm_root" in */lib/node_modules/npm) ;; *) echo "Unexpected setup-node npm package path" >&2; exit 1 ;; esac
           test -f "$npm_root/package.json"
           sudo install -o root -g root -m 0755 "$node_runtime" /usr/bin/node
+          # Start from an empty directory: a persistent runner keeps the previous job's npm, and copying over it
+          # overlays two npm versions (a stale nested minipass shadows the new one and npm exits 1 silently).
+          sudo rm -rf /usr/lib/nexus-ci/npm
           sudo install -d -o root -g root -m 0755 /usr/lib/nexus-ci/npm
           sudo cp -a "$npm_root/." /usr/lib/nexus-ci/npm/
           sudo chown -hR root:root /usr/lib/nexus-ci/npm
@@ -356,6 +362,9 @@ jobs:
           case "$npm_root" in */lib/node_modules/npm) ;; *) echo "Unexpected setup-node npm package path" >&2; exit 1 ;; esac
           test -f "$npm_root/package.json"
           sudo install -o root -g root -m 0755 "$node_runtime" /usr/bin/node
+          # Start from an empty directory: a persistent runner keeps the previous job's npm, and copying over it
+          # overlays two npm versions (a stale nested minipass shadows the new one and npm exits 1 silently).
+          sudo rm -rf /usr/lib/nexus-ci/npm
           sudo install -d -o root -g root -m 0755 /usr/lib/nexus-ci/npm
           sudo cp -a "$npm_root/." /usr/lib/nexus-ci/npm/
           sudo chown -hR root:root /usr/lib/nexus-ci/npm
