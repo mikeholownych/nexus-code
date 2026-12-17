@@ -24,7 +24,11 @@ Start with [the release specification](SPEC.md). Ship one compatible Nexus relea
 - Require progress past prior defaults, interrupt propagation, normalized failure and unchanged candidate stops, active-only resume accounting and no invented ceiling in status or receipts. Qualify upgraded and legacy records separately. Tool deadlines and rule text budgets remain independent.
 - Verify operator opt-in boundaries at N−1, N and N+1 and check generated JSON schemas before release.
 
-**[IN_PROGRESS - codex] [owner: codex] DR23 D39** from `da4ac8588`. Scope `cli/scripts/run_tests_driver.mjs`, `scripts/flake_report.mjs`, `cli/test/flake_report.test.ts` and `docs/v1.4.2/PLAN.md`. Attribute failures at each worker before the human-readable summaries interleave. Keep the legacy parser for archived logs.
+**[DONE - codex] [owner: codex] DR23 D39** from `da4ac8588`. Scope `cli/scripts/run_tests_driver.mjs`, `scripts/flake_report.mjs`, `cli/test/flake_report.test.ts` and `docs/v1.4.2/PLAN.md`. Attribute failures at each worker before the human-readable summaries interleave. Keep the legacy parser for archived logs. Implementation 5328f566c, 046b9c0c2.
+
+**[DONE - codex] [owner: codex] DR24 D40** after DR23 at `046b9c0c2`. Scope `cli/scripts/test_shards.mjs`, `cli/test/test_shards.test.ts` and `docs/v1.4.2/PLAN.md`. Include evaluator suites exactly once across four shards and their maintained wrapper. Implementation 822e1b049.
+
+DR23–24 at 822e1b049 passed 36/36 runner and evaluator tests on each of Node 22 and 24 and the CLI build, exit 0. Combined Rust tree d8fa7afba passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 | If you are working on… | Read first | Record results in |
 |---|---|---|
