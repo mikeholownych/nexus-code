@@ -13,13 +13,17 @@ WORK=$(mktemp -d)
 RUST_TARGET="x86_64-unknown-linux-gnu"
 cleanup() {
   rm -rf "$WORK"
-  rm -f "${ROOT_DIR}/core/harness-core.cdx.json"
 }
 trap cleanup EXIT
 
 # 1. Generate Rust SBOM for the exact platform shipped by package-linux.sh.
-(cd "${ROOT_DIR}/core" && cargo cyclonedx --format json --spec-version 1.5 --target "$RUST_TARGET")
-mv "${ROOT_DIR}/core/harness-core.cdx.json" "$WORK/cargo.cdx.json"
+# cargo-cyclonedx writes beside the manifest. Stage the standalone crate
+# inputs so even interrupted or overlapping runs own only private files.
+mkdir "$WORK/core"
+cp "${ROOT_DIR}/core/Cargo.toml" "${ROOT_DIR}/core/Cargo.lock" "$WORK/core/"
+cp -R "${ROOT_DIR}/core/src" "$WORK/core/"
+(cd "$WORK/core" && cargo cyclonedx --format json --spec-version 1.5 --target "$RUST_TARGET")
+mv "$WORK/core/harness-core.cdx.json" "$WORK/cargo.cdx.json"
 
 # cargo-cyclonedx can include compile-only dependencies in its package graph.
 # ACC-SUP-02 is defined over the lockfile production closure for the shipped
@@ -137,6 +141,24 @@ for dependency in bom.get("dependencies", []):
     dependency["dependsOn"] = [ref for ref in dependency.get("dependsOn", []) if ref in kept_refs]
     filtered_dependencies.append(dependency)
 bom["dependencies"] = filtered_dependencies
+
+# Cargo embeds its private staging path in root and binary references.
+# Map the whole family together so the merged graph remains connected.
+if root_ref.startswith("path+file:"):
+    aliases = {ref: root_purl + ref[len(root_ref):] for ref in metadata_refs
+               if ref == root_ref or ref.startswith(root_ref + " ")}
+    if set(aliases.values()) & all_refs:
+        raise SystemExit("Cargo SBOM stable root references collide with existing components")
+    def stabilize(component):
+        ref = component.get("bom-ref")
+        if ref in aliases:
+            component["bom-ref"] = aliases[ref]
+        for child in component.get("components", []):
+            stabilize(child)
+    stabilize(root)
+    for dependency in filtered_dependencies:
+        dependency["ref"] = aliases.get(dependency["ref"], dependency["ref"])
+        dependency["dependsOn"] = [aliases.get(ref, ref) for ref in dependency["dependsOn"]]
 
 with open(sbom_path, "w", encoding="utf-8") as f:
     json.dump(bom, f, indent=2)
