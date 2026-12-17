@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { hasMemoryIgnore } from "./memory_ignore.js";
 import { mkdirVerified, writeExclusiveVerified } from "../safe_fs.js";
 
 function openSelfIgnore(workspace: string, file: string, flags: number): number {
@@ -126,11 +127,17 @@ function hasGitMarkerInAncestors(workspace: string): boolean {
 }
 
 /**
- * Creates `.nexus/` with a self-contained `.gitignore` whose last rule ignores everything in it, so Nexus state never
+ * Creates `.nexus/` with a self-contained `.gitignore` that protects private state, so Nexus runtime data never
  * shows in the user's `git status`. Touches no Git metadata (safe in read-only Git directories). Throws on an unsafe
  * path (a link or a redirected parent) or a failed write.
  */
 export function ensureSelfIgnore(workspace: string): void {
+  ensureStatePolicy(workspace);
+}
+
+// A canonical DM1 policy keeps the two reviewable files visible. Never append a blanket
+// ignore after its exceptions or re-exclude the ancestor through Git metadata.
+function ensureStatePolicy(workspace: string): boolean {
   const nexusDir = path.join(workspace, ".nexus");
   mkdirVerified(workspace, nexusDir);
   const nexusGitIgnore = path.join(nexusDir, ".gitignore");
@@ -154,6 +161,7 @@ export function ensureSelfIgnore(workspace: string): void {
     }
   }
   const ignoreContent = readSelfIgnore(workspace, nexusGitIgnore);
+  if (hasMemoryIgnore(ignoreContent)) return true;
   const lastRule = ignoreContent
     .split(/\r?\n/)
     .map((line) => line.trimEnd())
@@ -163,6 +171,7 @@ export function ensureSelfIgnore(workspace: string): void {
     const prefix = ignoreContent.length === 0 || ignoreContent.endsWith("\n") ? "" : "\n";
     appendSelfIgnore(workspace, nexusGitIgnore, `${prefix}*\n`);
   }
+  return false;
 }
 
 /**
@@ -211,7 +220,7 @@ export function ensureGitExclude(workspace: string): void {
     // Updating the convenience file is optional; self-ignore verification below is authoritative.
   }
 
-  ensureSelfIgnore(workspace);
+  const memoryPolicy = ensureStatePolicy(workspace);
 
   const isIgnored = (relativePath: string): boolean => {
     try {
@@ -230,7 +239,8 @@ export function ensureGitExclude(workspace: string): void {
 
   const protectedProbes = [
     ".nexus/__nexus_ignore_probe__",
-    ".nexus/.gitignore",
+    ...(memoryPolicy ? [".nexus/memory/working_state.json", ".nexus/memory/sessions/probe.json",
+      ".nexus/memory/archive/evicted.jsonl"] : [".nexus/.gitignore"]),
     ".nexus/flights/__nexus_ignore_probe__.flightlog",
     ".nexus/worktrees/__nexus_ignore_probe__/state.json",
     ".nexus/tasks/__nexus_ignore_probe__.json",
@@ -239,6 +249,8 @@ export function ensureGitExclude(workspace: string): void {
   if (!allProbesIgnored()) {
     throw new Error("Git still does not ignore all Nexus state paths after updating .nexus/.gitignore");
   }
+
+  if (memoryPolicy) return;
 
   // This file is not required for safety: .nexus/.gitignore provides the
   // effective rule without mutating Git metadata. Keep the legacy rules when

@@ -45,6 +45,77 @@ describe("RustCoreBridge hello handshake (REQ-REL-103)", () => {
     assert.deepEqual(info2, info);
   });
 
+  function startupFixture(disconnectFirst: boolean) {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-startup-"));
+    cleanupDirs.push(ws);
+    const script = makeMockEngine(`
+const fs = require("node:fs");
+const root = ${JSON.stringify(ws)};
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  const reply = result => console.log(JSON.stringify({ id, result }));
+  const log = root + "/requests";
+  const first = !fs.existsSync(log);
+  fs.appendFileSync(log, (params.path || method) + "\\n");
+  if (method === "hello") {
+    if (${disconnectFirst} && first) process.exit(1);
+    const timer = setInterval(() => {
+      if (!fs.existsSync(root + "/release")) return;
+      clearInterval(timer);
+      reply({ version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION} });
+    }, 10);
+  } else {
+    fs.writeFileSync(root + "/" + params.path, params.content);
+    reply("written");
+  }
+});
+`);
+    cleanupDirs.push(path.dirname(script));
+    const bridge = new RustCoreBridge(ws, "bash", script);
+    activeBridges.push(bridge);
+    const log = path.join(ws, "requests");
+    return {
+      bridge, ws, log,
+      release: () => fs.writeFileSync(path.join(ws, "release"), ""),
+      write: (name: string) => bridge.executeTool("write_file", { path: name, content: "ok" }),
+    };
+  }
+
+  test("aborting one caller during shared hello dispatches only its live sibling", async () => {
+    const { bridge, ws, log, release, write } = startupFixture(false);
+    const turn = new AbortController();
+    bridge.setTurnSignal(turn.signal);
+    const cancelled = write("cancelled.txt");
+    const until = Date.now() + 5000;
+    while (Date.now() < until && (!fs.existsSync(log) || !fs.readFileSync(log, "utf8").endsWith("\n"))) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(fs.readFileSync(log, "utf8"), "hello\n");
+    bridge.setTurnSignal(undefined);
+    const live = write("live.txt");
+    turn.abort();
+    release();
+    const [first, second] = await Promise.all([cancelled, live]);
+    assert.equal(first.cancelled, true);
+    assert.equal(first.success, false);
+    assert.ok(!first.outcomeUnknown);
+    assert.equal(second.success, true);
+    assert.equal(fs.existsSync(path.join(ws, "cancelled.txt")), false);
+    assert.equal(fs.readFileSync(path.join(ws, "live.txt"), "utf8"), "ok");
+    assert.equal(fs.readFileSync(log, "utf8"), "hello\nlive.txt\n");
+  });
+
+  test("a disconnected hello fails once and the next call starts a fresh worker without replay", async () => {
+    const { release, write, log } = startupFixture(true);
+    release();
+    const failed = await write("first.txt");
+    assert.equal(failed.success, false);
+    assert.match(failed.error ?? "", /disconnected/);
+    assert.equal(fs.readFileSync(log, "utf8"), "hello\n");
+    assert.equal((await write("second.txt")).success, true);
+    assert.equal((await write("third.txt")).success, true);
+    assert.equal(fs.readFileSync(log, "utf8"), "hello\nhello\nsecond.txt\nthird.txt\n");
+  });
+
   test("a mutating RPC disconnect has an explicit unknown outcome", async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-handshake-outcome-unknown-"));
     cleanupDirs.push(ws);
