@@ -152,6 +152,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[IN_PROGRESS - codex] [owner: codex] DM1 · Preserve newer worktree bindings** from `da4ac8588`. Scope `cli/src/core/state.ts`, `cli/test/task_state_v2.test.ts`, `docs/v1.4.2/PLAN.md`. Refuse incompatible binding versions before migration, journal changes, quarantine or replacement. Keep schema definitions unchanged. Direct probes at `0a1446a26` passed 36/36 version checks and 15/15 compatibility controls on both Node 22 and 24. Workspace execution pending.
+
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 cross-codec parity** from `415c39d72` after #1399. Scope `core/tests/memory_parity.rs`, `core/tests/fixtures/memory_v1.json`, `cli/src/core/memory_schema.ts`, `cli/test/memory_schema.test.ts`, `docs/evidence/v1.4.2/DM1/parity/` and `docs/v1.4.2/PLAN.md`. Validate the four Rust formats against the strict sidecar mirror using shared bytes. No store, trust, admission, prompt or session changes.
