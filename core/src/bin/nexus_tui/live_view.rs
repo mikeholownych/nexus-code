@@ -54,6 +54,10 @@ pub struct LivePresentation {
 }
 
 impl LivePresentation {
+    pub(super) fn inspector_owns_input(&self, state: &LiveState) -> bool {
+        self.inspector_focus && state.overlay.is_none()
+    }
+
     pub fn record_turn(
         &mut self,
         receipt_id: Option<&str>,
@@ -9219,6 +9223,25 @@ mod surface_tests {
                 .iter()
                 .any(|e| matches!(e, Entry::Decision { .. }))
         );
+    }
+
+    #[test]
+    fn editing_a_queued_draft_removes_the_send_notice_before_readiness() {
+        let mut state = LiveState::new();
+        state.composer = "x".into();
+        state.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let notice = "your message is sent when it is ready";
+        assert!(
+            screen(&mut state, 100, 12)
+                .0
+                .iter()
+                .any(|row| row.contains(notice))
+        );
+        state.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let (rows, _) = screen(&mut state, 100, 12);
+        assert!(rows.iter().any(|row| row.contains("starting the agent")));
+        assert!(!rows.iter().any(|row| row.contains(notice)));
+        assert_eq!(state.composer, "xy");
     }
 
     #[test]
