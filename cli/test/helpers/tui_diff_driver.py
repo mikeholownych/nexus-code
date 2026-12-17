@@ -210,7 +210,7 @@ def main():
     argv = [plan["tui"], "--live", "--sidecar", plan["recorder"], "--node", plan["node"], "--"] + plan["sidecar_args"]
 
     s = DiffSession(argv, env, 120, 40, cast)
-    s.wait_text("enter send", 30)
+    s.wait_text("Enter send", 30)
     s.pump(0.3)
     s.send("Apply the review fixes across the repository.\r", settle=0.1)
 
@@ -323,7 +323,7 @@ def main():
         if "COLORTERM" not in extra:
             session_env.pop("COLORTERM", None)
         d = DiffSession(argv, session_env, 100, 24, cast)
-        d.wait_text("enter send", 30)
+        d.wait_text("Enter send", 30)
         d.pump(0.3)
         done = count_events(events, "turn.result")
         d.send("make the small edit\r", settle=0.2)

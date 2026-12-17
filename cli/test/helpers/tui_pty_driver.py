@@ -195,7 +195,7 @@ class Session:
     def wait_idle(self, timeout=20):
         """Until the idle hint is on screen: the sidecar reported the turn over (typing earlier would steer)."""
         deadline = time.monotonic() + timeout
-        while not any("enter send" in line for line in self.screen.lines()):
+        while not any("Enter send" in line for line in self.screen.lines()):
             if time.monotonic() > deadline:
                 raise TimeoutError(f"never idle; screen: {self.screen.text()!r}")
             self.pump(0.05)
@@ -261,14 +261,14 @@ def main():
     argv = [plan["tui"], "--live", "--sidecar", plan["recorder"], "--node", plan["node"], "--"] + plan["sidecar_args"]
 
     s = Session(argv, env, 120, 40, cast)
-    s.wait_text("enter send", 30)
+    s.wait_text("Enter send", 30)
     s.pump(0.3)
 
     # 1. A slow inference step: the indicator animates with no model output arriving.
     s.send("Edit notes.txt, then write the batch files f4 to f34.\r", settle=0.1)
     mark = len(s.out)
     cpu0, t0 = cpu_seconds(s.pid), time.monotonic()
-    s.wait_screen("thinking · 0:0", 5)
+    s.wait_screen("[Esc stop]", 5)
     # 2. Steering while the agent works (Enter while busy sends steering, not a second prompt).
     snapshot_a = s.screen.text()
     s.send("keep line 1 unchanged\r", settle=0.1)
@@ -281,8 +281,8 @@ def main():
     frames = sorted({c for c in window if c in SPINNER})
     result["slow_inference"] = {
         "spinner_frames_seen": frames,
-        "thinking_shown": "thinking · 0:0" in snapshot_a,
-        "elapsed_shown": bool(re.search(r"thinking · 0:0[1-9]", snapshot_b)),
+        "thinking_shown": "[Esc stop]" in snapshot_a or "thinking" in snapshot_a,
+        "elapsed_shown": bool(re.search(r"0:0[1-9].*\[Esc stop\]", snapshot_b)),
         "busy_line": next((l for l in snapshot_b.split("\n") if "thinking" in l), ""),
         "status_line": snapshot_b.split("\n")[0],
         "busy_cpu_fraction": round(busy_cpu, 4),
@@ -321,7 +321,7 @@ def main():
         s.set_size(cols, rows)
         s.pump(0.6)
         redraws.append(len(s.raw) - before)
-        composer_rows.append(any("enter send" in line for line in s.screen.lines()))
+        composer_rows.append(any("Enter send" in line for line in s.screen.lines()))
     result["resize"] = {"redraw_bytes": redraws, "alive": s.alive(), "hint_visible_after_each": composer_rows, "last_frame_rows": len(s.screen.lines())}
 
     s.wait_idle()
@@ -336,10 +336,10 @@ def main():
 
     # 7. Cancellation during a slow step: Esc cancels; the indicator stops.
     s.send("take your time\r", settle=0.1)
-    s.wait_screen("thinking · ", 15)
+    s.wait_screen("[Esc stop]", 15)
     # Resize while busy: the animated frame keeps going at the new size.
     s.set_size(90, 30)
-    s.wait_screen("thinking · ", 5)
+    s.wait_screen("[Esc stop]", 5)
     result["resize_busy"] = any("thinking" in line for line in s.screen.lines())
     s.set_size(120, 40)
     s.pump(0.3)
@@ -349,7 +349,7 @@ def main():
     s.wait_screen("N/A · no worktree", 15)
     before = len(s.raw)
     s.pump(1.5)
-    result["cancel"] = {"bytes_after_settle": len(s.raw) - before, "idle_hint_back": any("enter send" in line for line in s.screen.lines())}
+    result["cancel"] = {"bytes_after_settle": len(s.raw) - before, "idle_hint_back": any("Enter send" in line for line in s.screen.lines())}
 
     # 8. Quit cleanly (ctrl-c on an idle, empty composer), then resume the saved session in a new TUI.
     s.send("\x03", settle=0.1)

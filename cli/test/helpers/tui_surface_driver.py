@@ -59,7 +59,7 @@ def main():
         result.setdefault("screens", {})[name] = session.color.lines()
 
     s = DiffSession(argv, env, 120, 36, cast)
-    s.wait_text("enter send", 30)
+    s.wait_text("Enter send", 30)
     s.pump(0.4)
     shot(s, "01-startup")
 
@@ -225,7 +225,7 @@ def main():
     # The draft is not empty, so `r` would be text (D-19); ctrl+r is the restart the crash screen names for that case.
     s.send("\x12", settle=0.3)
     # Wait on the current screen, not the output history (which still holds the hint from before the crash).
-    s.wait_screen(lambda lines: has(lines, "enter send"), 30, "the restarted agent's idle hint")
+    s.wait_screen(lambda lines: has(lines, "Enter send"), 30, "the restarted agent's idle hint")
     s.pump(0.5)
     shot(s, "23-restarted")
     # The recovery the crash screen names: /resume reloads the saved conversation in the new agent.
