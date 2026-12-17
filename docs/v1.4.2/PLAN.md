@@ -209,6 +209,8 @@ Combined 2262fd435 passed app and doctor 75/75 on Node 22 and 24 with a fresh lo
 
 - **Q3 · P2 · stages 3–4, after Q2 candidate binding.** Connect `TUI/diff_view.rs`, `TUI/live.rs`, `TUI/live_state.rs` and `TUI/protocol.rs` to `sidecar.ts`, `core/session_diff.ts`, `checkpoint.ts` and `worktrunk/verification.ts`. Review, comment on and reject individual hunks before signing. Demonstrate precise reversal, conflict refusal, safe undo and fresh verification after edits.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR87 · D173** after #1434 at `42db7a301`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Reject destination drift before preparing a commit. Preserve task staging through failed preparation. At `2e9867a76`, direct probes passed 10/10 per Node version (base 5/10). Use a private index and an unattached commit to preserve source HEAD through conflicts. Pass -S when commit.gpgSign is enabled because commit-tree alone ignores that setting. Automated execution pending.
+
 ### Integration order
 
 **[IN_PROGRESS - codex] [owner: codex] DR63 · D120–121** from `b8f23fc22`. Integrate after #1398 which joins retained bytes for D119. Scope `core/src/runner.rs`, `core/tests/runner_pty.rs`, `docs/v1.4.2/PLAN.md` and DR63 evidence. Preserve PTY exit codes and report an explicit tool clamp once. Tool deadlines remain independent of unlimited agent time and turns. CI follow-up for #1405 includes `cli/test/doctor.test.ts` to isolate the CS-10 worker location assertion from host Docker availability.
