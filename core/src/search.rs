@@ -349,13 +349,6 @@ pub fn search_symbols(
     args: SearchSymbolsArgs,
     base_dir: &Path,
 ) -> Result<SearchSymbolsResult, String> {
-    // Regex matching function, struct, class, interface, enum, def across major languages
-    let symbol_regex = Regex::new(
-        r"(?m)^\s*(?:pub\s+)?(?:async\s+)?(?:export\s+)?(?:default\s+)?(fn|function|def|class|struct|interface|trait|type|enum|func)\s+([A-Za-z0-9_]+)"
-    ).map_err(|e| format!("Symbol regex error: {e}"))?;
-
-    let filter_pattern = args.query.as_ref().map(|q| q.to_lowercase());
-
     let walker = WalkBuilder::new(base_dir)
         .hidden(true)
         .git_ignore(true)
@@ -389,33 +382,19 @@ pub fn search_symbols(
                 .to_string_lossy()
                 .to_string();
 
-            if let Ok(file) = File::open(path) {
-                let reader = BufReader::new(file);
-                for (idx, line_res) in reader.lines().enumerate() {
-                    if matches.len() >= args.max_results {
-                        break;
-                    }
-                    if let Ok(line) = line_res {
-                        if let Some(caps) = symbol_regex.captures(&line) {
-                            let kind = caps.get(1).map_or("", |m| m.as_str()).to_string();
-                            let name = caps.get(2).map_or("", |m| m.as_str()).to_string();
-
-                            if let Some(ref filter) = filter_pattern {
-                                if !name.to_lowercase().contains(filter) {
-                                    continue;
-                                }
-                            }
-
-                            matches.push(SymbolEntry {
-                                file: rel_path.clone(),
-                                line_number: idx + 1,
-                                kind,
-                                symbol: name,
-                                signature: line.trim().to_string(),
-                            });
-                        }
-                    }
-                }
+            if let Ok(symbols) = crate::cst::search_declarations(
+                path,
+                &rel_path,
+                args.query.as_deref(),
+                args.max_results - matches.len(),
+            ) {
+                matches.extend(symbols.into_iter().map(|s| SymbolEntry {
+                    file: s.file,
+                    line_number: s.start_line,
+                    kind: s.kind,
+                    symbol: s.name,
+                    signature: s.signature,
+                }));
             }
         }
     }
