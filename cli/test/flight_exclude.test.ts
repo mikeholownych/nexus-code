@@ -1,4 +1,4 @@
-import { test, describe, beforeEach, afterEach } from "node:test";
+import { after, before, test, describe, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -6,7 +6,18 @@ import * as os from "node:os";
 import { execFileSync } from "node:child_process";
 import { FlightRecorder } from "../src/flight.js";
 import { WorktreeManager } from "../src/worktree.js";
-import { ensureGitExclude } from "../src/core/git_exclude.js";
+import { previewMemoryIgnore, verifyMemoryIgnore } from "../src/core/memory_ignore.js";
+import { ensureGitExclude, ensureSelfIgnore } from "../src/core/git_exclude.js";
+
+// Worktree helpers also spawn Git. Isolate the whole fixture process so
+// neither setup nor the code under test can update a caller-owned index.
+const overrides = Object.entries(process.env).filter(([key]) => /^GIT_/i.test(key));
+before(() => {
+  for (const [key] of overrides) delete process.env[key];
+});
+after(() => {
+  for (const [key, value] of overrides) process.env[key] = value;
+});
 
 describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => {
   let tmpDir: string;
@@ -182,6 +193,28 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
 
     assert.throws(() => new FlightRecorder(gitRepoDir));
     assert.equal(fs.existsSync(path.join(nexusDir, "flights")), false, "flight state must not be written when ignore verification fails");
+  });
+
+  test("flight and usage initialization preserve the two reviewable memory files", () => {
+    const nexus = path.join(gitRepoDir, ".nexus");
+    fs.mkdirSync(path.join(nexus, "memory"), { recursive: true });
+    const policy = previewMemoryIgnore("# keep\r\n*\r\n");
+    const ignore = path.join(nexus, ".gitignore");
+    fs.writeFileSync(ignore, policy, { mode: 0o640 });
+    const before = fs.statSync(ignore);
+    for (const name of ["facts.jsonl", "working_state.json", "other"]) {
+      fs.writeFileSync(path.join(nexus, "memory", name), "");
+    }
+    for (let i = 0; i < 2; i++) {
+      ensureSelfIgnore(gitRepoDir);
+      new FlightRecorder(gitRepoDir);
+      verifyMemoryIgnore(fs.realpathSync(gitRepoDir));
+    }
+    assert.equal(fs.readFileSync(ignore, "utf8"), policy);
+    assert.equal(fs.statSync(ignore).ino, before.ino);
+    assert.equal(fs.statSync(ignore).mode, before.mode);
+    assert.equal(execFileSync("git", ["ls-files", "--others", "--exclude-standard", "--", ".nexus"],
+      { cwd: gitRepoDir, encoding: "utf8" }), ".nexus/.gitignore\n.nexus/memory/facts.jsonl\n");
   });
 
   test("ensureGitExclude is idempotent and does not duplicate entries", () => {
