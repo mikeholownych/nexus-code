@@ -559,3 +559,50 @@ test("a copied symbolic link whose target runs through a destination link that l
     assert.equal(Number(/Dry run: (\d+) file/.exec(dry.output)?.[1]), Number(/Copied (\d+) file/.exec(r.output)?.[1]), "preview and run agree");
   } finally { f.cleanup(); }
 });
+
+test("copy-ignored keeps literal replacement characters distinct from undecodable names", { skip: process.platform !== "linux" }, () => {
+  const f = customFixture("*.cache\nsub/\n", "*.cache\nsub/\n");
+  try {
+    const created = wt(f, f.repo, ["switch", "-c", "sibling", "--no-copy"]);
+    assert.ok(created.success, created.output);
+    const dest = dirOf(f, "sibling");
+    const before = fs.readdirSync(dest);
+    const names = ["base.cache", "\uFFFD.cache", "π.cache", "\uFEFFfirst.cache"];
+    for (const name of names) fs.writeFileSync(path.join(f.repo, name), name);
+    fs.mkdirSync(path.join(f.repo, "sub"));
+
+    const refuse = () => {
+      for (const mode of [[], ["--all-ignored"]]) {
+        for (const extra of [["--dry-run"], []]) {
+          const result = wt(f, dest, ["copy-ignored", ...mode, ...extra]);
+          assert.equal(result.success, false, result.output);
+          assert.match(result.output, /UTF-8/);
+          assert.deepEqual(fs.readdirSync(dest), before);
+        }
+      }
+    };
+    const bad = Buffer.concat([Buffer.from([0xff]), Buffer.from(".cache")]);
+    for (const parent of [f.repo, path.join(f.repo, "sub")]) {
+      const raw = Buffer.concat([Buffer.from(parent + "/"), bad]);
+      fs.writeFileSync(raw, "different bytes");
+      refuse();
+      fs.unlinkSync(raw);
+    }
+    const link = path.join(f.repo, "link.cache");
+    fs.symlinkSync(bad, link);
+    refuse();
+    fs.unlinkSync(link);
+
+    for (const mode of [[], ["--all-ignored"]]) {
+      const preview = wt(f, dest, ["copy-ignored", ...mode, "--dry-run"]);
+      assert.ok(preview.success, preview.output);
+      assert.match(preview.output, /4 file/);
+      const copy = wt(f, dest, ["copy-ignored", ...mode]);
+      assert.ok(copy.success, copy.output);
+      for (const name of names) {
+        assert.equal(fs.readFileSync(path.join(dest, name), "utf8"), name);
+        fs.unlinkSync(path.join(dest, name));
+      }
+    }
+  } finally { f.cleanup(); }
+});
