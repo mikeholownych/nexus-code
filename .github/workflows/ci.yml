@@ -30,6 +30,8 @@ concurrency:
 # jobs install packages with sudo, replace /usr/bin/node and mount a tmpfs, so they need a dedicated runner host that
 # tolerates that, and one runner at a time: two runners on one host would overwrite each other's Node version and mount.
 # macos-arm64 needs rustup on the runner. The release workflow stays on GitHub-hosted runners.
+# test-shard stays on a GitHub-hosted ubuntu-22.04 runner for now: the CLI suite is not clean on Ubuntu 24.04, which the
+# self-hosted runners run (https://github.com/mikeholownych/nexus-code/issues/1502). Move it back when that issue is closed.
 # The cargo-tools caches include runner.environment in their key: actions/cache stores a path outside the workspace relative
 # to it, so a cache saved on a hosted runner restores into the wrong directory on a self-hosted one, whose workspace is deeper.
 jobs:
@@ -133,7 +135,7 @@ jobs:
         run: npm --prefix cli run test:scope
 
   test-shard:
-    runs-on: ${{ fromJSON(github.event.pull_request.head.repo.fork && '["ubuntu-22.04"]' || '["self-hosted","Linux","X64"]') }}
+    runs-on: ubuntu-22.04
     timeout-minutes: 50
     strategy:
       fail-fast: false # a failing leg must not hide the failures of the others
