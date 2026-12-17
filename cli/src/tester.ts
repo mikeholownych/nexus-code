@@ -2278,7 +2278,7 @@ export function isVerifierDeliverableBound(
     if (wrappers.has(testFileRel)) return false;
     if (selection?.filtered) {
       // Neither output text nor a filter value can select an extra file.
-      if (!selection.files.some(file => pathGlobMatches(rel(file), testFileRel, selection.runner === "pytest"))) return false;
+      if (!selection.files.some(file => pathGlobMatches(rel(file), testFileRel, true))) return false;
       if (selection.runner === "pytest") {
         return isPythonTestExecutionCandidate(root, testFileRel, "pytest", baselineHasPytestPlugins);
       }
