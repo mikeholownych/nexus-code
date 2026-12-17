@@ -91,8 +91,7 @@ pub fn main(args: Vec<String>, stderr: &mut dyn Write) -> i32 {
 }
 
 fn launch(args: Vec<String>) -> Result<(), Box<dyn Error>> {
-    let check = args.iter().any(|a| a == "--check");
-    let spec = resolve_spec(
+    let (spec, check) = resolve_spec(
         args,
         env::var("NEXUS_SIDECAR").ok(),
         env::var("NEXUS_NODE").ok(),
@@ -109,19 +108,20 @@ fn launch(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 
 /// Resolves the sidecar command line. Precedence: flags, then `NEXUS_SIDECAR` / `NEXUS_NODE`, then
 /// `$NEXUS_HOME/lib/cli/dist/sidecar.js`, then the `cli/dist/sidecar.js` of the checkout layout.
-pub fn resolve_spec(
+fn resolve_spec(
     args: Vec<String>,
     env_sidecar: Option<String>,
     env_node: Option<String>,
     exe: Option<PathBuf>,
-) -> Result<SidecarSpec, String> {
+) -> Result<(SidecarSpec, bool), String> {
+    let mut check = false;
     let mut sidecar = env_sidecar.map(PathBuf::from);
     let mut node = env_node.unwrap_or_else(|| "node".to_string());
     let mut passthrough = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--check" => {}
+            "--check" => check = true,
             "--sidecar" => sidecar = Some(PathBuf::from(args.next().ok_or(LIVE_USAGE)?)),
             "--node" => node = args.next().ok_or(LIVE_USAGE)?,
             "--" => {
@@ -189,10 +189,13 @@ pub fn resolve_spec(
     };
     let mut spec_args = vec![sidecar.display().to_string()];
     spec_args.extend(passthrough);
-    Ok(SidecarSpec {
-        program: node,
-        args: spec_args,
-    })
+    Ok((
+        SidecarSpec {
+            program: node,
+            args: spec_args,
+        },
+        check,
+    ))
 }
 
 /// The live session without the terminal: sidecar lifecycle plus state. The event loop feeds it keys.
@@ -264,7 +267,10 @@ impl LiveApp {
                         sidecar.forget_stderr();
                     }
                     for action in self.state.take_outbox() {
-                        self.handle(action);
+                        if !self.handle(action) {
+                            self.state.closing = true;
+                            return true;
+                        }
                     }
                     if matches!(self.state.link, Link::Crashed { .. })
                         && let Some(mut sidecar) = self.sidecar.take()
@@ -766,6 +772,10 @@ fn event_loop(
             return Ok(());
         }
         let (changed, _) = pump_guarding_approvals(app, &mut pending);
+        if app.state.closing {
+            draw(terminal, app)?;
+            return Ok(());
+        }
         redraw |= changed;
         // Between frames, on this thread, through the writer the frames use: never inside a draw.
         write_clipboard(terminal.backend_mut(), &mut app.state)?;
@@ -798,6 +808,10 @@ fn event_loop(
                 // Sidecar messages that arrived while waiting are applied before this input: if they opened an
                 // approval, the input was typed before the panel existed and is discarded with the rest.
                 let (changed, opened) = pump_guarding_approvals(app, &mut pending);
+                if app.state.closing {
+                    draw(terminal, app)?;
+                    return Ok(());
+                }
                 redraw |= changed;
                 if opened && !matches!(event, TermEvent::Resize(..)) {
                     if is_typing(&event) {
@@ -1456,6 +1470,53 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
     }
 
     #[test]
+    fn check_is_only_a_launcher_flag_in_option_position() {
+        let file = std::env::current_exe().unwrap().display().to_string();
+        let (spec, check) = resolve_spec(
+            vec!["--".into(), "--check".into(), "value".into()],
+            Some(file.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!check);
+        assert_eq!(spec.args, [file.clone(), "--check".into(), "value".into()]);
+        let (spec, check) = resolve_spec(
+            vec!["--node".into(), "--check".into()],
+            Some(file.clone()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!check);
+        assert_eq!(spec.program, "--check");
+        assert!(
+            resolve_spec(
+                vec!["--check".into(), "--bad".into()],
+                Some(file),
+                None,
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn failed_spawn_can_restart_and_receive_a_session() {
+        let mut app = LiveApp::start(SidecarSpec {
+            program: String::new(),
+            args: vec![],
+        });
+        assert!(matches!(app.state.link, Link::Crashed { .. }));
+        app.spec = fake_sidecar(&format!("{HELLO}; read shutdown"));
+        assert!(app.handle(Action::Restart));
+        assert!(app.state.connecting());
+        pump_until(&mut app, |s| s.link == Link::Ready && !s.connecting());
+        assert_eq!(app.state.session.model, "m");
+        app.handle(Action::Quit);
+    }
+
+    #[test]
     fn an_exiting_sidecar_becomes_a_crash_screen_and_restart_starts_a_new_one() {
         let script = format!("{HELLO}; echo 'fatal: gateway exploded' >&2; exit 4");
         let mut app = LiveApp::start(fake_sidecar(&script));
@@ -1618,13 +1679,14 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
         std::fs::write(&custom, "").unwrap();
         let exe = root.join("core/target/release/nexus-tui");
 
-        let from_layout = resolve_spec(
+        let (from_layout, check) = resolve_spec(
             vec!["--".into(), "-m".into(), "deep".into()],
             None,
             None,
             Some(exe.clone()),
         )
         .unwrap();
+        assert!(!check);
         assert_eq!(
             from_layout,
             SidecarSpec {
@@ -1632,13 +1694,14 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
                 args: vec![bundled.display().to_string(), "-m".into(), "deep".into()]
             }
         );
-        let from_env = resolve_spec(
+        let (from_env, check) = resolve_spec(
             vec![],
             Some(custom.display().to_string()),
             Some("/opt/node".into()),
             Some(exe.clone()),
         )
         .unwrap();
+        assert!(!check);
         assert_eq!(
             from_env,
             SidecarSpec {
@@ -1646,7 +1709,7 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
                 args: vec![custom.display().to_string()]
             }
         );
-        let from_flags = resolve_spec(
+        let (from_flags, check) = resolve_spec(
             vec![
                 "--sidecar".into(),
                 bundled.display().to_string(),
@@ -1658,6 +1721,7 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
             None,
         )
         .unwrap();
+        assert!(!check);
         assert_eq!(
             from_flags,
             SidecarSpec {
@@ -1692,7 +1756,8 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
         std::fs::create_dir_all(pkg_sidecar.parent().unwrap()).unwrap();
         std::fs::write(&pkg_sidecar, "").unwrap();
         unsafe { std::env::set_var("NEXUS_HOME", &pkg_root) };
-        let from_pkg = resolve_spec(vec![], None, None, None).unwrap();
+        let (from_pkg, check) = resolve_spec(vec![], None, None, None).unwrap();
+        assert!(!check);
         assert_eq!(
             from_pkg,
             SidecarSpec {
@@ -1701,7 +1766,8 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
             }
         );
         // --check option
-        let check_spec = resolve_spec(vec!["--check".into()], None, None, None).unwrap();
+        let (check_spec, check) = resolve_spec(vec!["--check".into()], None, None, None).unwrap();
+        assert!(check);
         assert_eq!(check_spec.args, vec![pkg_sidecar.display().to_string()]);
         // Missing sidecar with NEXUS_HOME set and invalid exe lists tried paths
         let bogus_home = root.join("bogus_pkg");
