@@ -9222,6 +9222,25 @@ mod surface_tests {
     }
 
     #[test]
+    fn editing_a_queued_draft_removes_the_send_notice_before_readiness() {
+        let mut state = LiveState::new();
+        state.composer = "x".into();
+        state.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let notice = "your message is sent when it is ready";
+        assert!(
+            screen(&mut state, 100, 12)
+                .0
+                .iter()
+                .any(|row| row.contains(notice))
+        );
+        state.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let (rows, _) = screen(&mut state, 100, 12);
+        assert!(rows.iter().any(|row| row.contains("starting the agent")));
+        assert!(!rows.iter().any(|row| row.contains(notice)));
+        assert_eq!(state.composer, "xy");
+    }
+
+    #[test]
     fn enter_while_the_agent_starts_sends_the_draft_once_it_is_ready() {
         let mut state = LiveState::new();
         state.composer = "/resume".into();
