@@ -282,8 +282,8 @@ def main():
     result["slow_inference"] = {
         "spinner_frames_seen": frames,
         "thinking_shown": "[Esc stop]" in snapshot_a or "thinking" in snapshot_a,
-        "elapsed_shown": bool(re.search(r"0:0[1-9].*\[Esc stop\]", snapshot_b)),
-        "busy_line": next((l for l in snapshot_b.split("\n") if "thinking" in l), ""),
+        "elapsed_shown": bool(re.search(r"(?:0:0[1-9]|[1-9]\d*s).*\[Esc stop\]", snapshot_b)),
+        "busy_line": next((l for l in snapshot_b.split("\n") if "[Esc stop]" in l or "thinking" in l), ""),
         "status_line": snapshot_b.split("\n")[0],
         "busy_cpu_fraction": round(busy_cpu, 4),
         "steering_echoed": "↳keepline1unchanged" in window,
@@ -304,7 +304,7 @@ def main():
 
     # 4. Idle: no redraws and next to no CPU while nothing happens.
     s.wait_idle()
-    s.wait_screen("N/A · no worktree", 15)
+    s.wait_screen("[v to inspect]", 15)
     before = len(s.raw)
     cpu0, t0 = cpu_seconds(s.pid), time.monotonic()
     s.pump(3.0)
@@ -340,13 +340,13 @@ def main():
     # Resize while busy: the animated frame keeps going at the new size.
     s.set_size(90, 30)
     s.wait_screen("[Esc stop]", 5)
-    result["resize_busy"] = any("thinking" in line for line in s.screen.lines())
+    result["resize_busy"] = any("[Esc stop]" in line for line in s.screen.lines())
     s.set_size(120, 40)
     s.pump(0.3)
     s.send("\x1b", settle=0.1)
     wait_events(events, "turn.result", 3, 30, s)
     s.wait_idle()
-    s.wait_screen("N/A · no worktree", 15)
+    s.wait_screen("[v to inspect]", 15)
     before = len(s.raw)
     s.pump(1.5)
     result["cancel"] = {"bytes_after_settle": len(s.raw) - before, "idle_hint_back": any("Enter send" in line for line in s.screen.lines())}

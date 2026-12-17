@@ -146,8 +146,9 @@ class ColorScreen:
         return ["".join(cell[0] for cell in row).rstrip() for row in self.grid]
 
     def transcript(self, include_last=False):
-        # At 120 columns the independently updating inspector occupies the last 34 cells.
-        return ["".join(cell[0] for cell in row[:86]).rstrip() for row in self.grid[2:-5 if include_last else -6]]
+        inspector_open = self.cols >= 110 and any("Inspector" in "".join(c[0] for c in r[86:]) for r in self.grid[1:4])
+        limit = 86 if inspector_open else self.cols
+        return ["".join(cell[0] for cell in row[:limit]).rstrip() for row in self.grid[2:-5 if include_last else -6]]
 
     def snapshot(self, name):
         return {"name": name, "cols": self.cols, "rows": self.rows, "at": round(time.monotonic() - T0, 4), "cells": [[list(c) for c in row] for row in self.grid]}
@@ -227,7 +228,7 @@ def main():
     wait_events(events, "file.diff", 5, 40, s)
     s.set_size(120, 40)
     s.pump(0.6)
-    result["busy_after_resize"] = has(s.color.lines(), "esc cancel")
+    result["busy_after_resize"] = has(s.color.lines(), "[Esc stop]")
     wait_events(events, "turn.result", 1, 90, s)
     s.wait_idle()
     wait_gate_replies(plan["env"]["NEXUS_RECORD_COMMANDS"], events, s)

@@ -80,7 +80,7 @@ def main():
 
     # Slow inference, then tools: read, failed read, large command output, an edit; steering while busy.
     s.send("Inspect the repository and add the cache module.\r", settle=0.1)
-    s.wait_screen(lambda lines: "thinking" in lines[-5], 15, "the inference strip")
+    s.wait_screen(lambda lines: any("[Esc stop]" in row for row in lines[-6:]), 15, "the inference strip")
     shot(s, "04-slow-inference")
     s.send("prefer an LRU policy\r", settle=0.2)
     s.pump(0.3)
@@ -208,7 +208,7 @@ def main():
     wait_events(events, "turn.result", 8, 30, s)
     s.wait_idle()
     # The idle prompt precedes the asynchronous WP7 reply for this main checkout.
-    s.wait_screen(lambda lines: has(lines, "N/A · no worktree"), 15, "settled worktree gate")
+    s.wait_screen(lambda lines: has(lines, "[v to inspect]"), 15, "settled worktree gate")
 
     # Idle: nothing redrawn.
     before = len(s.raw)

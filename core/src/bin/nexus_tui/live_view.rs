@@ -3147,7 +3147,13 @@ fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, _usage: O
             .context_tokens
             .map(|n| format!(" • ↓{}", compact_tokens(n)))
             .unwrap_or_default();
-        crate::one_line(&format!("{elapsed}{tok} [Esc stop]"), room)
+        let seg = state
+            .activity
+            .as_ref()
+            .filter(|a| a.segment > 1)
+            .map(|a| format!(" • segment {}", a.segment))
+            .unwrap_or_default();
+        crate::one_line(&format!("{elapsed}{tok}{seg} [Esc stop]"), room)
     } else {
         return;
     };
