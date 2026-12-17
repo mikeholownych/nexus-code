@@ -262,7 +262,9 @@ for (const scenario of ["non-Git", "blocked", "foreign", "missing", "invalid con
 for (const scenario of ["no verifier", "no changes", "empty", "skipped", "timeout", "failed", "missing identity",
   "malformed patch", "stale patch", "wrong test", "valid patch", "real sandbox"]) {
   // The unit tier has no bubblewrap. The shard suite still runs this case on Linux.
-  test("DR19 benchmark evidence: " + scenario, { skip: scenario === "real sandbox" && (process.platform !== "linux" || process.env.NEXUS_TEST_TIER === "unit") }, async t => {
+  // Modified-workspace candidate identity requires Linux /proc/self/fd descriptor traversal.
+  const requiresLinux = scenario === "valid patch" || scenario === "real sandbox";
+  test("DR19 benchmark evidence: " + scenario, { skip: (requiresLinux && process.platform !== "linux") || (scenario === "real sandbox" && process.env.NEXUS_TEST_TIER === "unit") }, async t => {
     const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "benchmark-")));
     t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
     const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
