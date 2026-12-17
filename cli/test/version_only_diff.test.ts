@@ -14,7 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 
 test("stable promotion accepts only RC + synchronized version change", () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "version-only-"));
-  const env = { ...process.env, HOME: base, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))), HOME: base, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   const repo = path.join(base, "repo");
   const git = (...argv: string[]) => {
     const r = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...argv], { cwd: repo, env, encoding: "utf8" });
@@ -32,6 +32,7 @@ test("stable promotion accepts only RC + synchronized version change", () => {
     assert.equal(spawnSync("git", ["clone", "-q", "--no-local", ROOT, repo], { env }).status, 0);
     // The checkout under test may carry uncommitted changes to the script itself: test that version.
     fs.copyFileSync(path.join(ROOT, "scripts/check-version-only-diff.mjs"), path.join(repo, "scripts/check-version-only-diff.mjs"));
+    fs.copyFileSync(path.join(ROOT, "scripts/sync-version.mjs"), path.join(repo, "scripts/sync-version.mjs"));
     setVersion("9.9.9-rc.1");
     git("add", "-A");
     git("commit", "-qm", "rc", "--allow-empty");
@@ -115,9 +116,85 @@ test("stable promotion accepts only RC + synchronized version change", () => {
     const copied = spawnSync(process.execPath, [outside, rc, "HEAD"], { cwd: repo, env, encoding: "utf8" });
     assert.equal(copied.status, 0, copied.stderr);
 
+    // An RC with a stale field must fail even if rewriting it yields the expected stable tree.
+    git("reset", "-q", "--hard", rc);
+    const manifest = path.join(repo, "core/Cargo.toml");
+    fs.writeFileSync(manifest, fs.readFileSync(manifest, "utf8").replace('version = "9.9.9-rc.1"', 'version  = "0.0.0" # stale'));
+    git("commit", "-qam", "inconsistent RC");
+    const stale = git("rev-parse", "HEAD");
+    setVersion("9.9.9");
+    git("commit", "-qam", "promote stale RC");
+    assert.equal(check(stale, "HEAD").status, 1);
+
     assert.match(check(rc, rc).stderr, /not a single commit directly on RC/);
     assert.equal(git("worktree", "list").split("\n").length, 1, "the checker removes its temporary worktree");
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("DR157: every required version is present and tagged checks detect Cargo drift", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "version-fields-"));
+  const env = { ...process.env, HOME: repo };
+  const run = (...args: string[]) => spawnSync(process.execPath, ["scripts/sync-version.mjs", ...args], {
+    cwd: repo, env, encoding: "utf8",
+  });
+  const files = ["package.json", "cli/package.json", "cli/package-lock.json", "core/Cargo.toml", "core/Cargo.lock"];
+  const read = (file: string) => fs.readFileSync(path.join(repo, file), "utf8");
+  const write = (file: string, value: string) => fs.writeFileSync(path.join(repo, file), value);
+  try {
+    for (const dir of ["scripts", "cli", "core"]) fs.mkdirSync(path.join(repo, dir));
+    for (const file of [...files, "scripts/sync-version.mjs"]) {
+      fs.copyFileSync(path.join(ROOT, file), path.join(repo, file));
+    }
+    const version = JSON.parse(read("package.json")).version;
+    const check = () => run("--check", "--tag", "v" + version);
+    const originals = files.map(read);
+    assert.equal(check().status, 0);
+    assert.deepEqual(files.map(read), originals);
+    for (const [file, keys] of [
+      ["package.json", ["version"]],
+      ["cli/package.json", ["version"]],
+      ["cli/package-lock.json", ["version"]],
+      ["cli/package-lock.json", ["packages"]],
+      ["cli/package-lock.json", ["packages", ""]],
+      ["cli/package-lock.json", ["packages", "", "version"]],
+    ] as const) {
+      const before = read(file);
+      for (const invalid of [undefined, 1, ["1.2.3"]]) {
+        const data = JSON.parse(before);
+        let parent = data;
+        for (const key of keys.slice(0, -1)) parent = parent[key];
+        parent[keys[keys.length - 1]] = invalid;
+        write(file, JSON.stringify(data, null, 2) + "\n");
+        assert.equal(check().status, 1, file + JSON.stringify(keys));
+        assert.equal(run().status, 1);
+      }
+      write(file, before);
+    }
+    for (const file of ["core/Cargo.toml", "core/Cargo.lock"]) {
+      const before = read(file);
+      const original = 'name = "harness-core"\nversion = "' + version + '"';
+      const annotated = 'name = "harness-core"\n# version = "decoy"\nversion  =  "' + version + '" # keep';
+      assert.ok(before.includes(original));
+      write(file, before.replace(original, annotated.replace(version, "0.0.0")));
+      assert.equal(check().status, 1);
+      assert.equal(run().status, 0);
+      assert.equal(read(file), before.replace(original, annotated));
+      assert.equal(check().status, 0);
+      for (const invalid of ["", 'name = "harness-core"', original + '\nversion = "0.0.0"']) {
+        write(file, before.replace(original, invalid));
+        assert.equal(check().status, 1);
+        assert.equal(run().status, 1);
+      }
+      write(file, before);
+    }
+    const cli = "cli/package.json";
+    write(cli, read(cli).replace('"version": "' + version + '"', '"version": "0.0.0"'));
+    assert.equal(check().status, 1);
+    assert.equal(run().status, 0);
+    assert.deepEqual(files.map(read), originals);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
   }
 });
