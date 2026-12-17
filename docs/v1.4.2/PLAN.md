@@ -77,6 +77,8 @@ Write failing controls with each phase. Record results under `docs/evidence/v1.4
 
 ## Operator priorities
 
+**[IN_PROGRESS - codex] [owner: codex] DR75 · D148–149** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/composer.rs`, `core/src/bin/nexus_tui/live_view.rs` as needed, `docs/v1.4.2/PLAN.md` and DR75 evidence. Restore grapheme boundaries and stable explicit newline layout.
+
 [Release audit, memory formats and recovery contracts](../DURABLE_MEMORY_V1_4_2.md) · [Qualification](ACCEPTANCE.md#continuity-and-quality-qualification). All work below is planned. The audit compared v1.4.1 with v1.4.0 and checked v1.4.2 through `5e91df7f7`. Reconcile the separate unbounded execution slice before changing state versions.
 
 Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (material) and 3 (directly resolves a priority gap). The four columns carry equal weight. All 13 items are required for v1.4.2. P0 protects recovery, enforcement and correctness. P1 builds on those foundations. P2 identifies work sequenced after its prerequisites, with the same release evidence requirements. Scores express engineering judgment, not measured performance.
