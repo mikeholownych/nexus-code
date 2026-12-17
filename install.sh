@@ -690,7 +690,7 @@ if (record.formatVersion !== 1 || record.product !== "nexus-code" ||
   // Ownership is established solely by the cryptographically validated provenance
   // record (archiveSha256, prefix, version, binPath). Incoming package paths are
   // never treated as proof of prior ownership of the installed tree.
-  NODE
+NODE
 }
 
 if [ -e "$VERSION_DIR" ] || [ -L "$VERSION_DIR" ]; then
