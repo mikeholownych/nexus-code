@@ -227,6 +227,8 @@ Combined 2262fd435 passed app and doctor 75/75 on Node 22 and 24 with a fresh lo
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR87 · D173** after #1434 at `42db7a301`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Reject destination drift before preparing a commit. Preserve task staging through failed preparation. At `2e9867a76`, direct probes passed 10/10 per Node version (base 5/10). Use a private index and an unattached commit to preserve source HEAD through conflicts. Pass -S when commit.gpgSign is enabled because commit-tree alone ignores that setting. Automated execution pending.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR88 · D174–175** after #1437 at `fa76e604a`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve Git refusals and unrelated registrations. Add optional `checkoutRemoved?: true` on discard failure after checkout removal so the agent can distinguish a retained branch from a live checkout without parsing Git errors. **Integration gate for Claude** in `cli/src/agent.ts:1409–1415` return on success or checkoutRemoved before restoring a binding. D176 merge recovery and durable restart tests remain open.
+
 ### Integration order
 
 **[IN_PROGRESS - codex] [owner: codex] DR63 · D120–121** from `b8f23fc22`. Integrate after #1398 which joins retained bytes for D119. Scope `core/src/runner.rs`, `core/tests/runner_pty.rs`, `docs/v1.4.2/PLAN.md` and DR63 evidence. Preserve PTY exit codes and report an explicit tool clamp once. Tool deadlines remain independent of unlimited agent time and turns. CI follow-up for #1405 includes `cli/test/doctor.test.ts` to isolate the CS-10 worker location assertion from host Docker availability.
