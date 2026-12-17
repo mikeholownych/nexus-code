@@ -721,12 +721,23 @@ export function runVerifierShell(command: string, cwd: string, timeoutMs: number
       const { spawn } = require("node:child_process");
       const command = process.argv[1];
       const stdio = process.argv[2] === "1" ? ["inherit", "inherit", "inherit", 3] : "inherit";
+      let interrupted = false;
+      // The verifier's parent is this leader, not nexus. An interrupt of the
+      // parent has to reach the supervisor, which forwards it to nexus.
+      process.once("SIGINT", () => {
+        interrupted = true;
+        try { process.kill(process.ppid, "SIGINT"); } catch {}
+        try { process.send(130); } catch {}
+      });
       process.on("disconnect", () => {
         try { process.kill(-process.pid, "SIGKILL"); } catch { process.exit(1); }
       });
       const shell = spawn("bash", ["-c", command], { stdio });
-      shell.once("error", () => process.send(127));
-      shell.once("exit", (code, signal) => process.send(code ?? (signal ? 128 : 1)));
+      shell.once("error", () => { if (!interrupted) process.send(127); });
+      shell.once("exit", (code, signal) => {
+        if (interrupted) return;
+        process.send(code ?? (signal ? 128 : 1));
+      });
     `;
     const supervisor = `
       const { spawn } = require("node:child_process");
