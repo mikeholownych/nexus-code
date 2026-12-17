@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { discoverVerifier } from "../src/tester.js";
+import { describeVerifier, discoverVerifier } from "../src/tester.js";
 
 test("pytest projects use the Python module entry point", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-pytest-discovery-"));
@@ -19,6 +19,13 @@ test("pytest projects use the Python module entry point", () => {
       command: "python3 -m pytest -k \"test_add\"",
       evidence: "pyproject.toml",
     });
+    fs.writeFileSync(path.join(root, "tox.ini"), "[tox]\nenvlist = py312\n");
+    const before = describeVerifier(root);
+    assert.equal(before?.evidence, "pyproject.toml");
+    assert.match(before?.script ?? "", /testpaths = \["tests"\]/);
+    fs.writeFileSync(path.join(root, "pyproject.toml"), "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\naddopts = \"-q\"\n");
+    const after = describeVerifier(root);
+    assert.notEqual(after?.digest, before?.digest);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

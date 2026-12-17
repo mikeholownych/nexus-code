@@ -67,6 +67,20 @@ function unittestLayout(root: string): DiscoveredVerifier | null {
   return null;
 }
 
+function selectPytestConfig(root: string): string | undefined {
+  const has = (p: string) => fs.existsSync(path.join(root, p));
+  return ["pytest.ini", ".pytest.ini", "pyproject.toml", "setup.py"].find((file) => has(file) && isSafeWorkspaceFile(root, file))
+    ?? ["tox.ini", "setup.cfg"].find((file) => {
+      if (!isSafeWorkspaceFile(root, file)) return false;
+      try {
+        const section = file === "tox.ini" ? "[pytest]" : "[tool:pytest]";
+        return fs.readFileSync(path.join(root, file), "utf8").split(/\r?\n/).some((line) => line.trim() === section);
+      } catch {
+        return false;
+      }
+    });
+}
+
 export interface DiscoveredVerifier {
   command: string;
   /** Repository file that justifies selecting this verifier. */
@@ -130,16 +144,7 @@ export function discoverVerifier(workspace: string, filterPattern?: string): Dis
     throw new Error("Test filtering is unavailable for " + evidence + ". Run the full suite without a filter.");
   }
 
-  const pytestConfig = ["pytest.ini", ".pytest.ini", "pyproject.toml", "setup.py"].find(has)
-    ?? ["tox.ini", "setup.cfg"].find(file => {
-      if (!isSafeWorkspaceFile(root, file)) return false;
-      try {
-        const section = file === "tox.ini" ? "[pytest]" : "[tool:pytest]";
-        return fs.readFileSync(path.join(root, file), "utf8").split(/\r?\n/).some(line => line.trim() === section);
-      } catch {
-        return false;
-      }
-    });
+  const pytestConfig = selectPytestConfig(root);
   if (pytestConfig) {
     return {
       command: filter ? 'python3 -m pytest -k "' + filter + '"' : "python3 -m pytest",
@@ -599,14 +604,12 @@ export function describeVerifier(workspace: string, commandOverride?: string): V
       }
     } catch {}
   } else if (/^(?:pytest(?:\s|$)|python\d?(?:\.\d+)?\s+-m\s+pytest(?:\s|$))/.test(command)) {
-    for (const p of ["pytest.ini", ".pytest.ini", "tox.ini", "pyproject.toml", "setup.cfg"]) {
-      if (has(p)) {
-        try {
-          script = fs.readFileSync(path.join(root, p), "utf-8");
-          if (evidence === "configured") evidence = p;
-          break;
-        } catch {}
-      }
+    const p = selectPytestConfig(root);
+    if (p) {
+      try {
+        script = fs.readFileSync(path.join(root, p), "utf-8");
+        if (evidence === "configured") evidence = p;
+      } catch {}
     }
   }
 
