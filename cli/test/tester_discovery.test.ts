@@ -26,6 +26,23 @@ test("pytest projects use the Python module entry point", () => {
     fs.writeFileSync(path.join(root, "pyproject.toml"), "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\naddopts = \"-q\"\n");
     const after = describeVerifier(root);
     assert.notEqual(after?.digest, before?.digest);
+
+    // A configured setup.cfg or tox.ini wins over an unconfigured setup.py/pyproject.toml marker.
+    fs.unlinkSync(path.join(root, "pyproject.toml"));
+    fs.unlinkSync(path.join(root, "tox.ini"));
+    fs.writeFileSync(path.join(root, "setup.py"), "from setuptools import setup\nsetup(name='pkg')\n");
+    fs.writeFileSync(path.join(root, "setup.cfg"), "[tool:pytest]\naddopts = -q\n");
+    assert.equal(discoverVerifier(root)?.evidence, "setup.cfg");
+    assert.equal(describeVerifier(root)?.evidence, "setup.cfg");
+
+    // An unsafe symlinked pytest.ini must fail closed rather than falling through to tox.ini.
+    fs.unlinkSync(path.join(root, "setup.py"));
+    fs.unlinkSync(path.join(root, "setup.cfg"));
+    fs.writeFileSync(path.join(root, "options.ini"), "[pytest]\naddopts = -q\n");
+    fs.symlinkSync("options.ini", path.join(root, "pytest.ini"));
+    fs.writeFileSync(path.join(root, "tox.ini"), "[pytest]\naddopts = -v\n");
+    assert.equal(discoverVerifier(root), null);
+    assert.equal(describeVerifier(root, "python3 -m pytest"), null);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
