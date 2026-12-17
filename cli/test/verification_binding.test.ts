@@ -42,6 +42,8 @@ test("a node test glob binds the baseline files it names and not the rest of the
     assert.equal(bound("node --test test/other*.test.js"), false);
     assert.equal(bound("node --test test/*.test.js", onlyNested), false);
     assert.equal(bound("node --test test/nested/*.test.js", onlyNested), true);
+    assert.equal(bound("node --test test/nested/", onlyNested), true);
+    assert.equal(bound("node --test --test-name-pattern=slug test/*.test.js"), false);
     assert.equal(isFilteredVerifierCommand("node --test test/*.test.js"), true);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -54,7 +56,11 @@ test("explicit runner targets and unknown selection syntax never qualify as a fu
     "cargo test --test integration", "cargo test --test=other", "cargo test --lib",
     "pytest tests/test_other.py", "python -m pytest -q tests/unit",
   ]) assert.equal(isFilteredVerifierCommand(command), true, command);
-  for (const command of ["node --test", "node --test --test-reporter=tap", "cargo test --workspace", "pytest"]) {
+  for (const command of [
+    "node --test", "node --test --test-reporter=tap",
+    "cargo test --workspace", "cargo test --manifest-path core/Cargo.toml", "cargo test --manifest-path=core/Cargo.toml",
+    "pytest",
+  ]) {
     assert.equal(isFilteredVerifierCommand(command), false, command);
   }
 });

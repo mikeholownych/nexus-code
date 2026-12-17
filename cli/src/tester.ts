@@ -899,9 +899,10 @@ function segmentGlobMatches(filename: string, pattern: string): boolean {
 
 function pathGlobMatches(pattern: string, file: string): boolean {
   const normalize = (value: string) => value.replace(/\\/g, "/").replace(/^\.\//, "");
-  const left = normalize(pattern);
+  const left = normalize(pattern).replace(/\/+$/, "");
   const right = normalize(file);
   if (!left || !right || left.length > 256 || right.length > 512 || left.includes("..")) return false;
+  if (!/[?*]/.test(left) && right.startsWith(`${left}/`)) return true;
   const pat = left.split("/");
   const parts = right.split("/");
   if (pat.length !== parts.length) return false;
@@ -933,7 +934,7 @@ function selectedTests(command: string): TestSelection | undefined {
     files.push(token);
   }
   // A name-only reporter does not identify which of several files supplied a match.
-  if (filtered && files.length !== 1) return unknown;
+  if (filtered && (files.length !== 1 || /[?*]/.test(files[0]))) return unknown;
   return { runner, files, filtered: files.length > 0 };
 }
 
@@ -963,9 +964,9 @@ export function isFilteredVerifierCommand(command: string): boolean {
   if (/(?:^|\s)--(?:$|\s+[^-]\S*)/.test(command)) return true;
   const cargo = command.match(/\bcargo\s+test\b(.*)$/);
   if (cargo) {
-    if (/(?:^|\s)(?:--(?:tests?|bins?|examples?|bench(?:es)?|lib|doc|exclude|package|manifest-path|ignored|skip|exact)(?:=|\s|$)|-p)/.test(cargo[1])) return true;
+    if (/(?:^|\s)(?:--(?:tests?|bins?|examples?|bench(?:es)?|lib|doc|exclude|package|ignored|skip|exact)(?:=|\s|$)|-p)/.test(cargo[1])) return true;
     const tokens = cargo[1].trim().split(/\s+/).filter(Boolean);
-    const takesValue = new Set(["--features", "-F", "--target", "--profile", "-j", "--jobs", "--target-dir", "--color", "--message-format"]);
+    const takesValue = new Set(["--manifest-path", "--features", "-F", "--target", "--profile", "-j", "--jobs", "--target-dir", "--color", "--message-format"]);
     for (let i = 0; i < tokens.length; i++) {
       const token = tokens[i];
       if (token === "--") return tokens.slice(i + 1).some((t) => !t.startsWith("-"));
@@ -2280,9 +2281,9 @@ export function isVerifierDeliverableBound(
       if (selection.runner === "pytest") {
         return isPythonTestExecutionCandidate(root, testFileRel, "pytest", baselineHasPytestPlugins);
       }
-      return /\.[cm]?[jt]s$/.test(testFileRel);
+      return /\.[cm]?[jt]sx?$/.test(testFileRel);
     }
-    if (selection?.runner === "node" && !/\.[cm]?[jt]s$/.test(testFileRel)) return false;
+    if (selection?.runner === "node" && !/\.[cm]?[jt]sx?$/.test(testFileRel)) return false;
     // An unfiltered verifier run that executed tests ran the repository test suite
     if (!isFiltered) {
       if (testFileRel.endsWith(".py")) {
