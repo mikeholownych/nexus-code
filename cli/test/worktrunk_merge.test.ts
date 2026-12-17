@@ -1025,3 +1025,30 @@ test("DR93: remove, preview and prune keep clean checkouts with unfinished opera
     } finally { f.cleanup(); }
   }
 });
+
+test("DR94: rebase replays indentation-distinct patches with a receipt or waiver", async () => {
+  const { recordVerification } = await import("../src/worktrunk/verification.js");
+  for (const proof of ["receipt", "waiver"]) {
+    for (const options of [[], ["--no-squash"]]) {
+      const f = fixture();
+      try {
+        const dir = feature(f, "indent");
+        const source = "if enabled:\n    print(1)\n    print(2)";
+        const target = source.replace("    print(2)", "print(2)");
+        commitFile(dir, "program.py", source, "source");
+        commitFile(f.repo, "program.py", target, "target");
+        const before = git(f.repo, "rev-parse", "HEAD");
+        assert.match(git(f.repo, "cherry", "main", "indent"), /^-/);
+        if (proof === "receipt") assert.ok(recordVerification(dir, "fixture", undefined, f.home));
+        const result = wt(f, dir, ["merge", ...options, ...(proof === "receipt" ? [] : W)]);
+        assert.equal(result.success, false, result.output);
+        assert.match(result.output, /conflict/);
+        assert.equal(git(f.repo, "rev-parse", "HEAD"), before);
+        assert.equal(git(f.repo, "show", "HEAD:program.py"), target);
+        assert.equal(git(f.repo, "show", backupRef("indent") + ":program.py"), source);
+        git(dir, "rebase", "--abort");
+        assert.equal(fs.readFileSync(path.join(dir, "program.py"), "utf8"), source);
+      } finally { f.cleanup(); }
+    }
+  }
+});
