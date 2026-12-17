@@ -109,6 +109,8 @@ Write failing controls with each phase. Record results under `docs/evidence/v1.4
 
 Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (material) and 3 (directly resolves a priority gap). The four columns carry equal weight. All 13 items are required for v1.4.2. P0 protects recovery, enforcement and correctness. P1 builds on those foundations. P2 identifies work sequenced after its prerequisites, with the same release evidence requirements. Scores express engineering judgment, not measured performance.
 
+**[IN_PROGRESS - codex] [owner: codex] DR81 · D160** from `b8f23fc22`. Integrate after #1414. Scope `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_view.rs`, `docs/v1.4.2/PLAN.md` and DR81 evidence. Reset presentation before attempting to reconnect while retaining transcript history.
+
 | ID and candidate | Completion | Durable memory | DX | Output quality | Total | Tier |
 |---|---:|---:|---:|---:|---:|---|
 | C1 · Proactive tool compaction | 3 | 2 | 2 | 2 | 9 | P0 |
