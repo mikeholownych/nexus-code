@@ -111,6 +111,8 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 | Q2 · Composite receipt and CI parity | 3 | 2 | 2 | 3 | 10 | P0 |
 | Q3 · Hunk feedback and rejection | 1 | 0 | 3 | 2 | 6 | P2 |
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR143 D287–288** from `da4ac8588`. Scope `cli/src/tools.ts`, `cli/test/engine_handshake.test.ts` and `docs/v1.4.2/PLAN.md`. Recheck each caller after shared hello and allow a fresh worker after a transient startup failure. Preserve protocol, role and version checks without replay.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 ### Completion
