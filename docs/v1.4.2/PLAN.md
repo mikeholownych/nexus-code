@@ -6,6 +6,8 @@
 
 Start with [the release specification](SPEC.md). Ship one compatible Nexus release with an optional Desktop installation, a bundled multi-platform runtime, Linux SSH support and the complete December 15 remediation scope. The implementation backlog is [16 Desktop packages](DESKTOP_IMPLEMENTATION.md), [four goal phases](#goal-redesign), [four rules phases](#markdown-rules), [13 priority enhancements](#operator-priorities) and [259 remediation slices](QUEUE.md). The slice count does not predict calendar duration or establish 259 confirmed fixes.
 
+**[IN_PROGRESS - codex] [owner: codex] DR79 · D156–157** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_surface_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR79 evidence. Integrate after #1402 and #1409. Restore pane focus when the inspector collapses and preserve global interrupts.
+
 ### Execution defaults across all workstreams
 
 - Default to unlimited agent time and turns across CLI, TUI, autonomous loops, goals, workers and resumed sessions. Retain checkpointing and explicit operator limits from CLI or `[execution]` in `~/.config/nexus/nexus.toml`.
