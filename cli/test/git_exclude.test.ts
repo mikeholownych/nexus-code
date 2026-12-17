@@ -10,6 +10,9 @@ import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
+import { initializeMemoryIgnore } from "../src/core/memory_initialize.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
+import { flockSync } from "fs-ext-extra-prebuilt";
 import { previewMemoryIgnore, previewMemoryRoot, verifyMemoryIgnore } from "../src/core/memory_ignore.js";
 import { ensureGitExclude } from "../src/core/git_exclude.js";
 
@@ -394,5 +397,106 @@ test("DM1 rejects redirected runtime paths, deeper exceptions and a non-worktree
     assert.throws(() => verifyMemoryIgnore(memory), /MEMORY_IGNORE_UNSAFE/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("DM1 initialization refuses unsafe inputs and contention before writing", {
+  skip: process.platform !== "linux",
+}, t => {
+  const { root } = makeRepo("");
+  const previous = process.env.HOME;
+  const privateHome = fs.mkdtempSync(path.join(os.tmpdir(), "dm1-home-"));
+  t.after(() => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(privateHome, { recursive: true, force: true });
+  });
+  process.env.HOME = privateHome;
+  setWorkspaceTrusted(root, true);
+  const run = () => initializeMemoryIgnore(root, "writable").status;
+  const dir = path.join(root, ".nexus");
+  const file = path.join(dir, ".gitignore");
+  const fd = fs.openSync(root, "r");
+  try {
+    flockSync(fd, "exnb");
+    assert.equal(run(), "MEMORY_IGNORE_UNSAFE");
+    assert.equal(fs.existsSync(dir), false);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.symlinkSync(privateHome, dir);
+  assert.equal(run(), "MEMORY_IGNORE_UNSAFE");
+  assert.equal(fs.existsSync(path.join(privateHome, ".gitignore")), false);
+  fs.unlinkSync(dir);
+  assert.equal(run(), "ready");
+  assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  for (const bytes of [Buffer.from([255]), Buffer.from("# BEGIN Nexus memory v1\n"), Buffer.alloc(65537, 65)]) {
+    fs.writeFileSync(file, bytes);
+    assert.equal(run(), "MEMORY_IGNORE_UNSAFE");
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  }
+  fs.writeFileSync(file, "*\n");
+  const alias = path.join(root, "alias");
+  fs.linkSync(file, alias);
+  assert.equal(run(), "MEMORY_IGNORE_UNSAFE");
+  assert.equal(fs.readFileSync(alias, "utf8"), "*\n");
+  fs.unlinkSync(alias);
+  fs.mkdirSync(path.join(dir, "memory"));
+  const runtime = ".nexus/memory/working_state.json";
+  fs.writeFileSync(path.join(root, runtime), "");
+  execFileSync("git", ["add", "-f", runtime], { cwd: root });
+  fs.unlinkSync(path.join(root, runtime));
+  assert.equal(run(), "MEMORY_IGNORE_UNSAFE");
+  assert.equal(fs.readFileSync(file, "utf8"), "*\n");
+});
+
+test("DM1 publication preserves concurrent edits and retries failed directory durability", {
+  skip: process.platform !== "linux",
+}, t => {
+  const { root } = makeRepo("");
+  const previous = process.env.HOME;
+  const privateHome = fs.mkdtempSync(path.join(os.tmpdir(), "dm1-home-"));
+  t.after(() => {
+    if (previous === undefined) delete process.env.HOME;
+    else process.env.HOME = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(privateHome, { recursive: true, force: true });
+  });
+  process.env.HOME = privateHome;
+  setWorkspaceTrusted(root, true);
+  const dir = path.join(root, ".nexus");
+  const file = path.join(dir, ".gitignore");
+  fs.mkdirSync(dir);
+  const original = fs.fsyncSync;
+  const run = () => initializeMemoryIgnore(root, "writable").status;
+  for (const failure of ["stale", "file", "directory"]) {
+    fs.writeFileSync(file, "*\n");
+    let injected = false;
+    fs.fsyncSync = fd => {
+      if (fs.fstatSync(fd).isFile() && failure !== "directory") {
+        injected = true;
+        if (failure === "file") throw new Error("file sync");
+        fs.writeFileSync(file, "# concurrent\n");
+      } else if (failure === "directory" && fs.readlinkSync("/proc/self/fd/" + fd) === dir) {
+        injected = true;
+        throw new Error("directory sync");
+      }
+      original(fd);
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.equal(run(), "MEMORY_IGNORE_UNSAFE");
+      assert.equal(injected, true);
+    } finally {
+      fs.fsyncSync = original;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(fs.readdirSync(dir), [".gitignore"]);
+    const expected = failure === "stale" ? "# concurrent\n" : failure === "file" ? "*\n" : previewMemoryIgnore("*\n");
+    assert.equal(fs.readFileSync(file, "utf8"), expected);
+    assert.equal(run(), "ready");
+    assert.equal(fs.readFileSync(file, "utf8"), previewMemoryIgnore(expected));
   }
 });
