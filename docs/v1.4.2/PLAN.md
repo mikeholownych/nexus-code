@@ -172,6 +172,8 @@ Implement [bounded storage and schemas](../DURABLE_MEMORY_V1_4_2.md#bounded-stor
 
 Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification) with Node 22/24, Rust codec and inspector tests, disposable linked worktrees and isolated operator homes. Cover local and SSH separation. Require a current receipt after changing a project fact or promoting a rule. Preserve protected records on rollback and refuse incompatible active-state writes.
 
+**[IN_PROGRESS - codex] [owner: codex] DM1 conversation journal** from `da4ac8588`. Scope `cli/src/core/task_message_log.ts`, `cli/test/task_message_log.test.ts`, `cli/test/task_state_v2.test.ts`, `docs/evidence/v1.4.2/DM1/journal/README.md` and `docs/v1.4.2/PLAN.md`. The sidecar owns persistence per DURABLE_MEMORY_V1_4_2.md lines 31 and 85–91. Require a durable journal before publishing its cursor, including a retry after incomplete creation. At `d6ea85995` parent authentication and append share the store guard. Require directory sync for each new delta and recheck journal identity. Keep the schema 2 envelope and cursor unchanged. Archive and envelope durability remain separate.
+
 #### Priority coverage
 
 **[IN_PROGRESS - codex] [owner: codex] DR16 · D24–28** from `b8f23fc22`. Scope `core/src/cst.rs`, `core/src/search.rs`, `docs/v1.4.2/PLAN.md` and DR16 evidence. Integrate after DR14 (#1406). Share declaration detection, retain bounded lookahead and preserve documentation and Python scope.
