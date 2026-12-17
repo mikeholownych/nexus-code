@@ -1084,18 +1084,18 @@ export class CheckpointManager {
     }
 
     try {
-      if (untrackedPaths.length > 0 || !gitRef) {
+      if (!gitRef) {
+        untrackedPaths = this.workspaceSnapshotPaths(this.workspace);
+        this.assertUntrackedEntriesSafe(untrackedPaths, this.workspace, allowSensitive);
+        untrackedFileModes = this.captureUntrackedFileModes(untrackedPaths, this.workspace);
+      }
+      if (untrackedPaths.length > 0) {
         const parent = path.join(this.checkpointDir, "snapshots");
         ensurePrivateDir(parent);
         const snapTarget = path.join(parent, id);
         // Own the directory before populating it or considering it for rollback.
         createNewPrivateDir(snapTarget);
         snapshotDir = snapTarget;
-        if (!gitRef) {
-          untrackedPaths = this.workspaceSnapshotPaths(this.workspace);
-          this.assertUntrackedEntriesSafe(untrackedPaths, this.workspace, allowSensitive);
-          untrackedFileModes = this.captureUntrackedFileModes(untrackedPaths, this.workspace);
-        }
         this.copyUntrackedEntries(untrackedPaths, this.workspace, snapTarget, allowSensitive);
         snapshotManifest.entries = this.snapshotEntries(untrackedPaths, snapTarget);
       }
