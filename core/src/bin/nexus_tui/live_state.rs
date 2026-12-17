@@ -433,6 +433,8 @@ pub enum ReviewMutation {
 /// Multi-file session diff review state (file tree, ownership, validation linkage, safe revert).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionReviewData {
+    /// An inspector selection must still exist in the returned ledger.
+    requested_path: Option<String>,
     pub snapshot: diff_view::SessionDiffSnapshot,
     pub selected_file: usize,
     pub file_scroll: usize,
@@ -3297,6 +3299,16 @@ impl LiveState {
         self.open_session_review_with_banner(scope, refresh, None)
     }
 
+    pub(super) fn open_inspector_review(&mut self, path: String) -> Option<Action> {
+        let action = self.open_session_review(SessionScope::Session, false);
+        if let Some(Overlay::Review(review)) = &mut self.overlay
+            && let Some(session) = &mut review.session
+        {
+            session.requested_path = Some(path);
+        }
+        action
+    }
+
     fn open_session_review_with_banner(
         &mut self,
         scope: SessionScope,
@@ -3312,6 +3324,19 @@ impl LiveState {
             ),
             _ => (false, DiffViewMode::Unified, false, true),
         };
+        // Refresh replaces the request ID, but an unresolved inspector selection
+        // still belongs to the session that supplied it, even after reconnect.
+        let mut session_id = self.session.session_id.clone().unwrap_or_default();
+        let mut requested_path = None;
+        if refresh
+            && scope == SessionScope::Session
+            && let Some(Overlay::Review(review)) = &self.overlay
+            && let Some(session) = &review.session
+            && let Some(path) = &session.requested_path
+        {
+            requested_path = Some(path.clone());
+            session_id.clone_from(&session.snapshot.session_id);
+        }
         self.panel_seq += 1;
         let request = format!("d{}", self.panel_seq);
         let unavailable = self.link != Link::Ready;
@@ -3331,10 +3356,11 @@ impl LiveState {
             view_mode,
             compact_context,
             session: Some(Box::new(SessionReviewData {
+                requested_path,
                 snapshot: diff_view::SessionDiffSnapshot {
                     version: 1,
                     scope: scope.as_arg().into(),
-                    session_id: self.session.session_id.clone().unwrap_or_default(),
+                    session_id,
                     turn_id: None,
                     workspace: self.session.workspace_name.clone(),
                     freshness: if self.session.busy {
@@ -3405,10 +3431,64 @@ impl LiveState {
             }
             match diff_view::parse_session_diff_snapshot(output) {
                 Ok(snapshot) => {
-                    let selected_file = prev_path
-                        .as_deref()
-                        .and_then(|p| snapshot.files.iter().position(|f| f.path == p))
-                        .unwrap_or(0);
+                    let requested = review.session.as_ref().and_then(|s| {
+                        s.requested_path
+                            .as_ref()
+                            .map(|path| (path, &s.snapshot.session_id))
+                    });
+                    let selected_file = if let Some((path, original)) = requested {
+                        if snapshot.scope != "session"
+                            || (!original.is_empty() && *original != snapshot.session_id)
+                            || self
+                                .session
+                                .session_id
+                                .as_ref()
+                                .is_some_and(|id| *id != snapshot.session_id)
+                        {
+                            review.content = Loaded::Failed("Session changed. Reopen the inspector to review the current changes.".into());
+                            return true;
+                        }
+                        // The sidecar projects session paths through capText at 512
+                        // UTF-16 units. A prefix and length cannot identify a file.
+                        if path
+                            .rsplit_once("…[truncated ")
+                            .is_some_and(|(prefix, suffix)| {
+                                prefix.encode_utf16().count() == 512
+                                    && suffix
+                                        .strip_suffix(" chars]")
+                                        .is_some_and(|n| n.parse::<usize>().is_ok())
+                            })
+                        {
+                            review.content = Loaded::Failed(
+                                "Inspector path was truncated. Open /diff to select the full path."
+                                    .into(),
+                            );
+                            return true;
+                        }
+                        let mut matches = snapshot
+                            .files
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| f.path == *path);
+                        let Some((index, _)) = matches.next() else {
+                            review.content = Loaded::Failed(format!(
+                                "File no longer listed in the session diff: {path}"
+                            ));
+                            return true;
+                        };
+                        if matches.next().is_some() {
+                            review.content = Loaded::Failed(format!(
+                                "More than one session change matches {path}. Open /diff to select one."
+                            ));
+                            return true;
+                        }
+                        index
+                    } else {
+                        prev_path
+                            .as_deref()
+                            .and_then(|p| snapshot.files.iter().position(|f| f.path == p))
+                            .unwrap_or(0)
+                    };
                     let content = if let Some(entry) = snapshot.files.get(selected_file) {
                         Loaded::Ready(ReviewContent::for_session_file(
                             entry,
@@ -3426,6 +3506,7 @@ impl LiveState {
                     review.top = 0;
                     review.left = 0;
                     review.session = Some(Box::new(SessionReviewData {
+                        requested_path: None,
                         snapshot,
                         selected_file,
                         file_scroll: 0,
@@ -8243,6 +8324,90 @@ mod tests {
             r#"{"v":1,"type":"error","id":"t2","code":"INTERNAL","message":"boom"}"#,
         ));
         assert!(state.sent_prompt.is_none());
+    }
+
+    #[test]
+    fn refreshing_an_unanswered_inspector_request_preserves_its_original_session() {
+        let mut state = ready();
+        state.session.session_id = Some("s1".into());
+        let Some(Action::Send(Command::Slash { id: first, .. })) =
+            state.open_inspector_review("wanted.ts".into())
+        else {
+            panic!("missing inspector request");
+        };
+        state.session.session_id = Some("s2".into());
+        let Some(Action::Send(Command::Slash { id, args, .. })) =
+            state.on_key(key(KeyCode::Char('r')))
+        else {
+            panic!("missing refresh");
+        };
+        assert_ne!(first, id);
+        assert_eq!(args, "--review-json session --refresh");
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("review closed");
+        };
+        let session = review.session.as_ref().unwrap();
+        assert_eq!(session.requested_path.as_deref(), Some("wanted.ts"));
+        assert_eq!(session.snapshot.session_id, "s1");
+        state.open_session_review(SessionScope::Working, false);
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("review closed");
+        };
+        assert!(review.session.as_ref().unwrap().requested_path.is_none());
+    }
+
+    #[test]
+    fn inspector_review_never_substitutes_another_file() {
+        let long_path = format!("{}a", "x".repeat(512));
+        for (paths, scope, session, reason) in [
+            (
+                vec![long_path.as_str()],
+                "session",
+                "s1",
+                "path was truncated",
+            ),
+            (vec!["other"], "session", "s1", "no longer listed"),
+            (vec!["a", "a"], "session", "s1", "More than one"),
+            (vec!["a"], "working", "s1", "Session changed"),
+            (vec!["a"], "session", "s2", "Session changed"),
+        ] {
+            let mut state = ready();
+            state.session.session_id = Some("s1".into());
+            let Some(Action::Send(Command::Slash { id, .. })) =
+                state.open_inspector_review(if reason == "path was truncated" {
+                    format!("{}…[truncated 1 chars]", "x".repeat(512))
+                } else {
+                    "a".into()
+                })
+            else {
+                panic!("missing session request");
+            };
+            let files: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    serde_json::json!({
+                        "path":path,"status":"modified","ownership":"session","added":1,"removed":1,
+                        "hunks":1,"reviewed":false,"revertible":true,"diff":""
+                    })
+                })
+                .collect();
+            let output = serde_json::json!({
+                "version":1,"scope":scope,"sessionId":session,"workspace":"/w","freshness":"final",
+                "summary":{"fileCount":files.len(),"sessionOwnedCount":files.len(),"externalCount":0,
+                    "reviewedCount":0,"conflictCount":0,"added":files.len(),"removed":files.len()},
+                "files":files,"validation":{"verdict":"UNVERIFIED","staleAfterEdit":false}
+            }).to_string();
+            assert!(state.handle_review_slash_result(&id, true, &output));
+            let Some(Overlay::Review(review)) = &state.overlay else {
+                panic!("review closed")
+            };
+            assert!(
+                matches!(&review.content, Loaded::Failed(message) if message.contains(reason)),
+                "{:?}",
+                review.content
+            );
+            assert!(review.session.as_ref().unwrap().snapshot.files.is_empty());
+        }
     }
 
     fn open_single_file_session_review(state: &mut LiveState, path: &str, diff: &str) {

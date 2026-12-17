@@ -133,6 +133,10 @@ impl LivePresentation {
             } else {
                 let action = self.inspector.handle_key(key, width, file_count);
                 if let Some(InspectorAction::JumpToDiff(file_index)) = action {
+                    if let Some(snapshot) = &state.session_files {
+                        let path = snapshot.files[file_index].path.clone();
+                        return (true, state.open_inspector_review(path));
+                    }
                     if let Some(index) = inspector_transcript_index(state, file_index) {
                         state.focus = Focus::Transcript;
                         state.selected = Some(index);
@@ -257,11 +261,14 @@ fn inspector_files(state: &LiveState) -> Vec<ModifiedFile<'_>> {
 }
 
 fn inspector_transcript_index(state: &LiveState, file_index: usize) -> Option<usize> {
+    // With no session ledger the panel explicitly shows one operation.
+    // Prefer the latest matching operation, even across intervening edits.
     let path = inspector_files(state).get(file_index)?.path;
     state
         .transcript
         .iter()
         .enumerate()
+        .rev()
         .find_map(|(index, entry)| entry.card().filter(|card| card.path == path).map(|_| index))
 }
 
@@ -4328,6 +4335,54 @@ mod tests {
         state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(state.selected, Some(0));
         assert!(!draw_with_presentation(&state, &mut ui, 100, 30).contains("nohup"));
+    }
+
+    #[test]
+    fn inspector_without_a_ledger_opens_the_latest_operation_for_the_row() {
+        let mut state = ready();
+        for (id, path) in [("e1", "a"), ("e2", "b"), ("e3", "a")] {
+            let line = serde_json::json!({"v":1,"type":"file.diff","turn_id":"t1","call_id":id,
+                "evidence":id,"path":path,"kind":"modified","added":1,"removed":1,
+                "preview":"-before\n+edit","truncated":true,"total_lines":100});
+            feed(&mut state, &[&line.to_string()]);
+        }
+        assert_eq!(inspector_transcript_index(&state, 0), Some(2));
+        assert_eq!(inspector_transcript_index(&state, 1), Some(1));
+        let mut ui = LivePresentation::default();
+        ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let (handled, action) = ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(handled);
+        assert!(matches!(
+            action,
+            Some(crate::live_state::Action::Send(crate::protocol::Command::ToolDetail { evidence, .. })) if evidence == "e3"
+        ));
+        let panel = draw_with_presentation(&state, &mut ui, 140, 35);
+        assert!(panel.contains("this operation only"), "{panel}");
+        state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let restored = IDLE.replace(
+            "\"busy\":false",
+            r#""busy":false,"session_files":{"total":0,"added":0,"removed":0,"files":[]}"#,
+        );
+        feed(&mut state, &[&restored]);
+        assert!(state.session_files.is_some());
+        let (_, action) = ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(action.is_none());
+        assert!(
+            inspector_files(&state).is_empty(),
+            "restored files are not session changes"
+        );
     }
 
     #[test]

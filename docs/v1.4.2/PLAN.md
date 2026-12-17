@@ -131,6 +131,8 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
+**[IN_PROGRESS - codex] [owner: codex] DR80 · D158–159** from `b8f23fc22`. Integrate after #1410 and #1413. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_diff_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR80 evidence. Resolve the selected session row by path.
+
 ### Completion
 
 **[IN_PROGRESS - codex] [owner: codex] DR15 · D23** from `b8f23fc22`. Scope `core/src/trigram.rs`, `docs/v1.4.2/PLAN.md` and DR15 evidence. Align candidate filtering with Unicode lowercase search while retaining all existing index limits.
