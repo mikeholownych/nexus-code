@@ -201,6 +201,8 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
 
+**[IN_PROGRESS - codex] [owner: codex] DR58 · D109** from `da4ac8588`. Integrate after DR56 (#1424) and DR57 (#1425). Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR58/` and this plan. Recognize JS and TS regular expression delimiters without hiding unmatched syntax in division or JSX. Check refusal before writes.
+
 ## Rollback and stop conditions
 
 **[IN_PROGRESS - codex] [owner: codex] DR60 · D112–114, D116** from `b8f23fc22`. Scope `core/src/git_ops.rs`, `docs/v1.4.2/PLAN.md` and DR60 evidence. Add `GitStatusResult.conflicted: Vec<String>` only on the wire when nonempty because neither staged nor modified identifies unresolved paths. Include these entries in total_changes. Use Git-style quoted octal bytes for non-UTF-8 paths and escape leading double quotes to keep string paths reversible without changing ordinary Unicode names.
