@@ -819,11 +819,12 @@ export class CheckpointManager {
     );
     // Checkout can change which files clean -fd may remove even without
     // a directory obstruction. Check the current rules before any mutation.
-    const changedPaths = gitNulEntries(execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-renames", "--name-only", "-z", gitRef, "--", "."], {
+    const hookGuardEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
+    const changedPaths = gitNulEntries(execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-renames", "--name-only", "-z", gitRef, "--", "."], {
       cwd: this.workspace,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
-      env: this.hookSuppression,
+      env: hookGuardEnv,
     })).map((entry) => entry.toString("utf8"));
     if (changedPaths.some((relativePath) => path.basename(relativePath) === ".gitignore")) {
       throw new Error("Checkpoint Git ignore rules differ from the current worktree");
@@ -833,14 +834,15 @@ export class CheckpointManager {
     // Ask Git for ignored *untracked* entries so ordinary tracked edits remain
     // restorable even when an exclude pattern now matches their names.
     const ignored = new Set(gitNulEntries(execFileSync("git", [
-      "-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored",
+      "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored",
       "--exclude-standard", "--directory", "-z", "--", ".",
-    ], { cwd: this.workspace, encoding: "buffer", maxBuffer: 64 * 1024 * 1024, env: this.hookSuppression }))
+    ], { cwd: this.workspace, encoding: "buffer", maxBuffer: 64 * 1024 * 1024, env: envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]) }))
       .map(entry => entry.toString("utf8").replace(/\/$/, "")));
     for (const target of relativePaths) {
       for (let part = target; part && part !== "."; part = path.posix.dirname(part)) {
         if (ignored.has(part)) throw new Error("Checkpoint restore refuses an ignored untracked collision at the destination; workspace was not changed");
       }
+      if (ignored.has(".")) throw new Error("Checkpoint restore refuses an ignored workspace root as a collision ancestor; workspace was not changed");
     }
 
     for (const relativePath of directoryTargets) {
@@ -1205,18 +1207,22 @@ export class CheckpointManager {
           if (!cpBase || !cpBase.gitRef) {
             return { success: false, diff: "", error: `Base checkpoint '${baseCheckpointId}' not found.` };
           }
-          const out = execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpBase.gitRef, cpTarget.gitRef], {
+          const diffEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
+          const out = execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpBase.gitRef, cpTarget.gitRef], {
             cwd: this.workspace,
             encoding: "utf-8",
             maxBuffer: 10 * 1024 * 1024,
+            env: diffEnv,
           });
           return { success: true, diff: out };
         } else {
+          const diffEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
           // Diff checkpoint ref against current working tree
-          const out = execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpTarget.gitRef], {
+          const out = execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpTarget.gitRef], {
             cwd: this.workspace,
             encoding: "utf-8",
             maxBuffer: 10 * 1024 * 1024,
+            env: diffEnv,
           });
           return { success: true, diff: out };
         }
