@@ -132,6 +132,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 
 ### DX
 
+**[IN_PROGRESS - codex] [owner: codex] DR84 · D165–167** from `b8f23fc22`. Scope `core/src/bin/nexus_tui.rs`, `docs/v1.4.2/PLAN.md` and DR84 evidence. Keep the active milestone visible and clamp viewport offsets to wrapped content. Use full-size row positions and a bounded viewport beyond 65,535 rows (D167).
+
 - **DX1 · P1 · M1–3 and RULES4, stages 3–4.** Extend `knowledge_command.ts`, `slash/catalog.ts`, `protocol.ts`, `sidecar.ts` and `TUI/protocol.rs`, `TUI/live_state.rs`, `TUI/live_view.rs`, `TUI/inspector.rs`. Verify `/memory` inclusion reasons and costs, persistent fact pins, dry-run pruning, confirmed pinned deletion, archive purge and legacy suppression across restart, confirmed promotion, concurrent target edits and cancellation. Test old peers and compact PTYs with goal, rule, receipt and waiver states visible or accessible.
 - **DX2 · P1 · fold into RULES4 and GOAL4, stages 3–4.** Extend the existing initializer in `slash/session_commands.ts`, `repl.ts` and `git.ts`. Use `slash/catalog.ts`, `goal_command.ts`, `sidecar.ts` and the DX1 Rust surfaces. Preview `/init` against Cargo, package and CI fixtures. Show proposed goal checks and their sources via `/rules`. Require no manifest execution, no automatic goal start, no overwrite, no changes on a second run and identical rule counts in CLI and inspector.
 
