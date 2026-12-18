@@ -350,8 +350,22 @@ try {
   fs.fsyncSync(fd);
   fs.linkSync(tmp, file);
 }
-catch (err) { if (err.code !== "EEXIST") throw err; process.exitCode = 1; }
-finally { fs.closeSync(fd); fs.unlinkSync(tmp); }
+catch (err) {
+  if (err.code !== "EEXIST") throw err;
+  // Recover from a stale lock held by a dead process (or from a previous boot).
+  let replaced = false;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+    let stale = false;
+    if (owner.boot && boot && owner.boot !== boot) stale = true;
+    else { try { process.kill(Number(owner.pid), 0); } catch { stale = true; } }
+    if (stale) { fs.unlinkSync(file); fs.linkSync(tmp, file); replaced = true; }
+  } catch {}
+  if (!replaced) process.exitCode = 1;
+}
+finally { fs.closeSync(fd); try { fs.unlinkSync(tmp); } catch {} }
 NODE
 then
   trap - EXIT
