@@ -168,6 +168,10 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR148 D300** after DR147 at `ead71b918`. Scope `cli/src/tools.ts`, `cli/test/engine_handshake.test.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Carry the prepared mutation evidence through typed disconnects and explicitly reconcile before replay.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR149 D301–304** after DR145, stacked on DR148 at `a492c1e50`. Scope `core/src/file_ops.rs`, `cli/src/core/capability_definitions/fs.ts`, `cli/test/observation_identity.test.ts` and `docs/v1.4.2/PLAN.md`. Define page-relative lines, UTF-8 boundaries, byte continuation and range validation.
+
+DR149 compatibility rationale — A partial page cannot prove the file line count without an unbounded prefix and suffix scan. Both result structs therefore use `total_lines: Option<usize>` (unchanged numbers for line reads, JSON null for byte pages) and optional `byte_page: Option<BytePage>` with zero-based `offset`, `end_exclusive`, `next_offset` (null at EOF) and `page_lines`. Existing numbered content remains page-relative. Invalid or mixed ranges now return errors to prevent widening. Splitting a valid scalar or CRLF reports safe boundaries. Positive byte lengths ensure progress. No flag or configuration changes.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 **[IN_PROGRESS - codex] [owner: codex] DR80 · D158–159** from `b8f23fc22`. Integrate after #1410 and #1413. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_diff_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR80 evidence. Resolve the selected session row by path.
