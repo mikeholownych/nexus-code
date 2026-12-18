@@ -13,7 +13,7 @@ const RECORDER = path.resolve(here, "helpers/sidecar_recorder.mjs");
 
 // The objective as pasted, before the in-composer edits.
 const OBJECTIVE_LINES = [
-  "Fix the flaky retry logic in the payment webhook handler.",
+  "\u{F0001}Fix the flaky retry logic in the payment webhook handler.",
   "",
   "Context:",
   "The handler in src/webhooks/payment.ts retries failed deliveries, but",
@@ -37,7 +37,7 @@ const OBJECTIVE_LINES = [
   "Deadline: Friday?! Questions -> ask in #payments. Owner: TBD",
 ];
 
-const EXPECTED = `Fix the flaky retry logic in the payment webhook handler.
+const EXPECTED = `\u{F0001}Fix the flaky retry logic in the payment webhook handler.
 
 Context:
 The handler in src/webhooks/payment.ts retries failed deliveries, but
@@ -221,5 +221,87 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     }
     await gw.close();
     for (const dir of [repo, home, logs]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// Hold session.state until the terminal has rendered the queued action. The
+// fixture advertises no gate capability, so every protocol write is observable.
+ptyTest("startup sends only a confirmed draft and exits on queued or ready quit", { timeout: 90_000 }, async () => {
+  for (const scenario of ["replace", "unchanged", "queued quit", "ready quit"] as const) {
+    const home = makeHome();
+    const fixture = path.join(home, "startup.mjs");
+    const ready = path.join(home, "ready");
+    const log = path.join(home, "writes");
+    fs.writeFileSync(fixture, `import fs from "node:fs";
+import readline from "node:readline";
+const dir = process.env.HOME;
+readline.createInterface({input:process.stdin}).on("line", line => {
+  fs.appendFileSync(dir + "/writes", line + "\\n");
+  if (JSON.parse(line).type === "shutdown") process.exit(0);
+});
+console.log(JSON.stringify({v:1,type:"hello",protocol:1,pid:process.pid}));
+fs.writeFileSync(dir + "/hello", "");
+const timer = setInterval(() => {
+  if (!fs.existsSync(dir + "/ready")) return;
+  clearInterval(timer);
+  console.log(JSON.stringify({v:1,type:"session.state",workspace:"/w",workspace_name:"w",model:"m",mode:"auto",busy:false,git:null}));
+},10);`);
+    const cmd = `stty rows 35 cols 115; saved=$(stty -g); ${quote(TUI)} --live --sidecar ${quote(fixture)} --node ${quote(process.execPath)} -- -w ${quote(home)}; rc=$?; test "$saved" = "$(stty -g)" || exit 91; exit "$rc"`;
+    const proc = spawn("script", ["-qfec", cmd, "/dev/null"], {
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NEXUS_DEBUG: "0" },
+    });
+    let screen = "";
+    let answered = 0;
+    proc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      screen += chunk;
+      const queries = screen.split("\x1b[c").length - 1;
+      for (; answered < queries; answered++) proc.stdin.write("\x1b[?62c");
+    });
+    proc.stderr.resume();
+    const closed = new Promise<number | null>((resolve) => proc.once("close", resolve));
+    const shown = (text: string) => stripCsi(screen).replace(/\s/g, "").includes(text);
+    try {
+      await waitUntil(() => fs.existsSync(path.join(home, "hello")) && shown("startingtheagent"));
+      if (scenario !== "ready quit") {
+        proc.stdin.write(scenario === "queued quit" ? "/quit\r" : "x\r");
+        await waitUntil(() => shown("yourmessageissentwhenitisready"));
+        if (scenario === "replace") {
+          // A PTY reports incremental draws. Hello may not paint the placeholder
+          // before the queued Enter, and clearing need not get its own frame.
+          proc.stdin.write("\x0cunsent");
+          await waitUntil(() => shown("unsent"));
+        }
+      }
+      assert.equal(read(log), "", scenario);
+      fs.writeFileSync(ready, "");
+      if (scenario === "ready quit" || scenario === "replace") {
+        await waitUntil(() => shown("newline"));
+        if (scenario === "replace") {
+          assert.equal(read(log), "", "replacement must remain an unsent draft");
+        }
+        proc.stdin.write(scenario === "replace" ? "\x0c/quit\r" : "/quit\r");
+      } else if (scenario === "unchanged") {
+        await waitUntil(() => read(log).includes("prompt.submit"));
+        proc.stdin.write("\x03");
+        await waitUntil(() => read(log).includes('"cancel"'));
+        proc.stdin.write("\x03");
+      }
+      await waitUntil(() => read(log).includes('"shutdown"'));
+      await waitUntil(() => proc.exitCode !== null, 3000);
+      assert.equal(await closed, 0, scenario);
+      const writes = read(log).trimEnd().split("\n").map(line => JSON.parse(line));
+      const expected = scenario === "unchanged" ? [
+        { v: 1, type: "prompt.submit", id: "t1", text: "x" },
+        { v: 1, type: "cancel" },
+      ] : [];
+      assert.deepEqual(writes, [...expected, { v: 1, type: "shutdown" }], scenario);
+    } finally {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        proc.stdin.write("\x03\x03\x03");
+        await Promise.race([closed, sleep(3000)]);
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+      }
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   }
 });
