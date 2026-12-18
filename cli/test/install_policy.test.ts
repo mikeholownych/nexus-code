@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { uninstallManagedInstall } from "../src/uninstall.js";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
@@ -121,3 +123,83 @@ for (const [shell, mode] of [["bash", "default"], ["bash", "env"], ["zsh", "spli
     }
   });
 }
+
+function archiveFixture(t: import("node:test").TestContext) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-managed-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const prefix = path.join(home, "prefix");
+  const installRoot = path.join(prefix, "lib/nexus/v1.2.3");
+  const archive = path.join(home, "nexus-linux-x86_64-v1.2.3.tar.gz");
+  const pkg = path.join(home, "nexus");
+  const digest = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  const rows = ["VERSION", "bin/nexus", "lib/core/harness-core", "lib/core/nexus-tui"].map(rel => {
+    const file = path.join(pkg, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, rel === "VERSION" ? "v1.2.3\n" : "#!/bin/sh\necho 1.2.3 fixture\n", { mode: 0o755 });
+    return digest(file) + "  ./" + rel;
+  });
+  function pack(entries: string[] | null, checksum = true) {
+    const manifest = path.join(pkg, "MANIFEST.sha256");
+    if (entries) fs.writeFileSync(manifest, entries.join("\n") + "\n");
+    else fs.rmSync(manifest, { force: true });
+    const tar = spawnSync("tar", ["-czf", archive, "nexus"], { cwd: home });
+    assert.equal(tar.status, 0, String(tar.stderr));
+    if (checksum) fs.writeFileSync(archive + ".sha256", digest(archive) + "\n");
+  }
+  function run(success: boolean) {
+    const result = spawnSync("sh", [path.join(root, "install.sh"), "--binary", archive, "--prefix", prefix], {
+      cwd: home, env: { PATH: process.env.PATH, HOME: home, SHELL: "/bin/bash" }, encoding: "utf8",
+    });
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, success ? 0 : 1, output);
+    return output;
+  }
+  return { home, installRoot, archive, rows, pack, run, digest, link: path.join(prefix, "bin/nexus") };
+}
+
+test("DR31 reports checksum comparison separately from digest and attestation", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows, false);
+  const absent = f.run(true);
+  assert.match(absent, /skipping checksum verification/);
+  assert.match(absent, /attestation skipped/);
+  assert.doesNotMatch(absent, /verified/i);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.installRoot, ".provenance.json"), "utf8")).archiveSha256, f.digest(f.archive));
+  fs.writeFileSync(f.archive + ".sha256", f.digest(f.archive));
+  const match = f.run(true);
+  assert.match(match, /Verified SHA-256 checksum/);
+  assert.match(match, /attestation skipped/);
+  assert.doesNotMatch(match, /skipping checksum/);
+  fs.writeFileSync(f.archive + ".sha256", "0".repeat(64));
+  const mismatch = f.run(false);
+  assert.match(mismatch, /SHA-256 verification failed/);
+  assert.doesNotMatch(mismatch, /verified|attestation skipped|Installed Nexus/i);
+});
+
+test("DR31 rejects invalid inventories before replacing a managed package", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  f.run(true);
+  const launcher = fs.lstatSync(f.link).ino;
+  const manifest = path.join(f.installRoot, "MANIFEST.sha256");
+  const original = fs.readFileSync(manifest, "utf8");
+  for (const variant of [null, [], f.rows.slice(1), [...f.rows, f.rows[0]], [...f.rows, "invalid"],
+    [...f.rows, f.rows[0].replace("VERSION", "../VERSION")], [...f.rows, f.rows[0].replace("VERSION", ".provenance.json")]]) {
+    f.pack(variant);
+    assert.match(f.run(false), /manifest/i);
+    assert.equal(fs.lstatSync(f.link).ino, launcher);
+    assert.equal(fs.readFileSync(manifest, "utf8"), original);
+  }
+});
+
+test("DR31 repairs incomplete same-version inventory and supports uninstall", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  f.run(true);
+  const manifest = path.join(f.installRoot, "MANIFEST.sha256");
+  fs.writeFileSync(manifest, f.rows.slice(1).join("\n") + "\n");
+  f.run(true);
+  assert.equal(fs.readFileSync(manifest, "utf8"), f.rows.join("\n") + "\n");
+  assert.equal(uninstallManagedInstall({ installRoot: f.installRoot, home: f.home }).removedLauncher, true);
+  assert.equal(fs.existsSync(f.installRoot), false);
+});
