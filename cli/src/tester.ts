@@ -86,9 +86,9 @@ function selectPytestConfig(root: string): string | null | undefined {
   for (const [file, matcher] of [
     ["pytest.ini", null],
     [".pytest.ini", null],
-    ["pyproject.toml", /^\[tool\.pytest(?:\.ini_options)?\]$/],
-    ["tox.ini", /^\[pytest\]$/],
-    ["setup.cfg", /^\[tool:pytest\]$/],
+    ["pyproject.toml", /^\[tool\.pytest(?:\.ini_options)?\](?:\s*#.*)?$/],
+    ["tox.ini", /^\[pytest\](?:\s*#.*)?$/],
+    ["setup.cfg", /^\[tool:pytest\](?:\s*#.*)?$/],
   ] as const) {
     if (!present(file)) continue;
     if (!isSafeWorkspaceFile(root, file)) return null;
