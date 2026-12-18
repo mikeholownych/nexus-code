@@ -6,6 +6,7 @@ import "./helpers/leak_guard.js";
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -228,4 +229,57 @@ test("NEXUS_TRUST_WORKSPACE=1 does not make a workspace trusted for triggers; th
   } finally {
     if (previous === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = previous;
   }
+});
+
+test("DR213 read failures block both updates and retry preserves the prior approval", () => {
+  const options = { workspaceTrusted: true, storePath };
+  const lint = entry("lint"), other = entry("other");
+  approveTrigger(lint, options);
+  const previous = fs.readFileSync(storePath);
+  const open = fs.openSync;
+  for (const update of [() => approveTrigger(other, options), () => revokeTrigger(lint, storePath)]) {
+    let injected = false;
+    try {
+      fs.openSync = (file, flags, mode) => {
+        if (file === storePath && !injected) {
+          injected = true;
+          throw Object.assign(new Error("read failed"), { code: "EIO" });
+        }
+        return open(file, flags, mode);
+      };
+      syncBuiltinESMExports();
+      assert.throws(update, /EIO/);
+      assert.equal(injected, true);
+    } finally {
+      fs.openSync = open;
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(fs.readFileSync(storePath), previous);
+  }
+  approveTrigger(other, options);
+  assert.deepEqual(readTriggerTrustStore(storePath), { entries: [lint, other] });
+  assert.equal(revokeTrigger(other, storePath), true);
+  assert.deepEqual(fs.readFileSync(storePath), previous);
+});
+
+test("DR213 counts formatted UTF-8 bytes including the newline before replacing approvals", () => {
+  const options = { workspaceTrusted: true, storePath };
+  const limit = 256 * 1024;
+  const other = { ...entry("other"), summary: "é" };
+  const lint = entry("lint");
+  const encode = () => JSON.stringify({ version: 1, entries: [lint, other] }, null, 2) + "\n";
+  lint.scope += "a".repeat(limit - Buffer.byteLength(encode()));
+  approveTrigger(lint, options);
+  approveTrigger(other, options);
+  const full = fs.readFileSync(storePath);
+  assert.equal(full.length, limit);
+  assert.equal(full.toString(), encode());
+  assert.deepEqual(readTriggerTrustStore(storePath), { entries: [lint, other] });
+  assert.throws(() => approveTrigger({ ...other, summary: "界" }, options), /256 KiB/);
+  assert.throws(() => approveTrigger(entry("third"), options), /256 KiB/);
+  assert.deepEqual(fs.readFileSync(storePath), full);
+  const smaller = { ...other, summary: "a" };
+  approveTrigger(smaller, options);
+  assert.equal(fs.statSync(storePath).size, limit - 1);
+  assert.deepEqual(readTriggerTrustStore(storePath), { entries: [lint, smaller] });
 });
