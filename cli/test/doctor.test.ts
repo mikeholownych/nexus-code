@@ -192,7 +192,7 @@ describe("doctor findings name the actual failure", () => {
   });
 
   test("sandbox.confinement says where the worker runs under Docker and names the files-only worker (CS-10)", async () => {
-    const evidence = find(await doctor({ config: cfg({ sandbox: "docker" }) }), "sandbox.confinement")!.evidence.join("\n");
+    const evidence = find(await doctor({ config: cfg({ sandbox: "docker" }), sandboxAvailability: () => true }), "sandbox.confinement")!.evidence.join("\n");
     if (process.platform === "linux") {
       assert.match(evidence, /native worker \(harness-core\): runs inside this sandbox/);
       assert.match(evidence, /files-only worker: it refuses to run commands and has no network even with --sandbox-network/);
