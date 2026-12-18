@@ -28,10 +28,20 @@ export function verifyInstalledRuntime(root: string, expectedVersion: string, ti
   const absolute = path.resolve(root);
   const required = ["VERSION", "bin/nexus", "lib/core/harness-core", "lib/core/nexus-tui", "lib/cli/dist/index.js"];
   try {
-    if (fs.realpathSync(absolute) !== absolute || !fs.lstatSync(absolute).isDirectory()) throw new Error("installation root is not a real directory");
+    const rootStat = fs.lstatSync(absolute);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) throw new Error("installation root is not a real directory");
+    const parent = path.dirname(absolute);
+    const grandParent = path.dirname(parent);
+    const anchor = path.basename(parent) === "nexus" && path.basename(grandParent) === "lib" ? path.dirname(grandParent) : absolute;
+    const realAnchor = fs.realpathSync(anchor);
+    const matchesAnchor = (target: string) => {
+      const rel = path.relative(anchor, target);
+      return !rel.startsWith("..") && !path.isAbsolute(rel) && fs.realpathSync(target) === (rel ? path.join(realAnchor, rel) : realAnchor);
+    };
+    if (!matchesAnchor(absolute)) throw new Error("installation root is not a real directory");
     for (const relative of required) {
       const file = path.join(absolute, relative);
-      if (!fs.lstatSync(file).isFile() || fs.realpathSync(file) !== file) throw new Error(`missing or redirected runtime ${relative}`);
+      if (!fs.lstatSync(file).isFile() || !matchesAnchor(file)) throw new Error(`missing or redirected runtime ${relative}`);
       if (relative === "bin/nexus" || relative.startsWith("lib/core/")) fs.accessSync(file, fs.constants.X_OK);
     }
     const normalized = expectedVersion.replace(/^[vV]/, "");
