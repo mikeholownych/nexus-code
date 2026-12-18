@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
-import { DurableStateManager, CorruptStateError, UnsupportedSchemaVersionError, TaskStateReadError, TaskStateWriteError, type DurableTaskState } from "../src/core/state.js";
+import { WORKTREE_BINDING_VERSION, DurableStateManager, CorruptStateError, UnsupportedSchemaVersionError, TaskStateReadError, TaskStateWriteError, type DurableTaskState } from "../src/core/state.js";
 import { MAX_TASK_MESSAGE_LOG_BYTES } from "../src/core/task_message_log.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
@@ -226,6 +226,39 @@ test("saving cannot replace a future primary schema or write a sidecar beside it
   assert.throws(() => manager.saveTaskState(state), UnsupportedSchemaVersionError);
   assert.equal(fs.readFileSync(primary, "utf8"), future);
   assert.equal(fs.existsSync(manager.getMessageLogFilePath(state.taskId)), false);
+}));
+
+test("a newer worktree binding keeps the envelope and journal intact on load, recovery and stale save", () => fixture((manager, state) => {
+  manager.saveTaskState(state);
+  const primary = manager.getStateFilePath(state.taskId);
+  const current = JSON.parse(fs.readFileSync(primary, "utf8"));
+  const snapshot = () => fs.readdirSync(manager.getBaseDir()).sort().map(name => {
+    const file = path.join(manager.getBaseDir(), name);
+    return [name, fs.statSync(file).mtimeMs, fs.readFileSync(file)];
+  });
+  const future = WORKTREE_BINDING_VERSION + 1;
+  for (const schemaVersion of [0, 1, 2]) {
+    for (const kind of ["task", "named", "future-kind", undefined]) {
+      const record = schemaVersion === 2 ? current : state;
+      fs.writeFileSync(primary, JSON.stringify({
+        ...record, schemaVersion, worktreeBinding: { kind, bindingVersion: future, branch: "future" },
+      }));
+      const before = snapshot();
+      for (const action of [
+        () => manager.loadTaskState(state.taskId),
+        () => manager.recoverTaskState(state.taskId),
+        () => manager.saveTaskState({ ...state, messages: [{ role: "user", content: "stale save" }] }),
+      ]) {
+        assert.throws(action, error => error instanceof UnsupportedSchemaVersionError &&
+          error.version === future && error.maxSupported === WORKTREE_BINDING_VERSION && /binding version/.test(error.message));
+        assert.deepEqual(snapshot(), before);
+      }
+    }
+  }
+  // Returning the compatible record makes normal saves and recovery possible again.
+  fs.writeFileSync(primary, JSON.stringify(current));
+  manager.saveTaskState({ ...state, title: "compatible" });
+  assert.equal(manager.loadTaskState(state.taskId).title, "compatible");
 }));
 
 test("deleting an explicit task removes its conversation sidecar", () => fixture((manager, state) => {
@@ -497,5 +530,47 @@ for (const operation of ["recordMilestone", "recordCandidateAndReceipt", "recove
     if (operation === "recordMilestone") assert.equal(recovered.milestones.at(-1)?.name, "race milestone");
     else if (operation === "recordCandidateAndReceipt") assert.equal(recovered.validationReceipts.at(-1)?.receiptId, "race-receipt");
     else assert.equal(recovered.status, "interrupted");
+  }));
+}
+
+for (const code of ["EINVAL", "ENOTSUP", "EIO"]) {
+  test(`journal directory ${code} blocks first publication, retry and subsequent updates`, () => fixture((manager, state) => {
+    const primary = manager.getStateFilePath(state.taskId);
+    const log = manager.getMessageLogFilePath(state.taskId);
+    const sync = fs.fsyncSync;
+    let failures = 0;
+    const failDirectory = (fd: number) => {
+      if (fs.fstatSync(fd).isDirectory()) {
+        failures++;
+        throw Object.assign(new Error("injected journal directory sync failure"), { code });
+      }
+      sync(fd);
+    };
+    const attempt = (next: DurableTaskState) => {
+      fs.fsyncSync = failDirectory;
+      syncBuiltinESMExports();
+      try {
+        assert.throws(() => manager.saveTaskState(next), TaskStateWriteError);
+      } finally {
+        fs.fsyncSync = sync;
+        syncBuiltinESMExports();
+      }
+    };
+    // File existence after an interrupted creation cannot prove that its directory entry was synced.
+    for (let i = 1; i <= 2; i++) {
+      attempt({ ...state });
+      assert.equal(failures, i);
+      assert.ok(fs.existsSync(log));
+      assert.equal(fs.existsSync(primary), false);
+    }
+    manager.saveTaskState(state);
+    const before = fs.readFileSync(primary);
+    attempt({ ...state, messages: [...state.messages, { role: "assistant", content: "unpublished" }] });
+    assert.equal(failures, 3);
+    assert.deepEqual(fs.readFileSync(primary), before);
+    assert.deepEqual(manager.loadTaskState(state.taskId).messages, state.messages);
+    const retry: DurableTaskState = { ...state, messages: [...state.messages, { role: "assistant", content: "retry" }] };
+    manager.saveTaskState(retry);
+    assert.deepEqual(manager.loadTaskState(state.taskId).messages, retry.messages);
   }));
 }
