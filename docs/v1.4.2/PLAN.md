@@ -1,5 +1,9 @@
 # Nexus Code v1.4.2 — implementation plan
 
+**[DONE - codex] [owner: codex] DR12 D18, D19** Scope `action/action.yml`, `action/verify/action.yml`, `cli/test/examples.test.ts`, `cli/test/verify_action.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve CLI status under runner errexit, isolate each default artifact, and advertise only a newly created or changed receipt. Implementation 490435380.
+
+Both Action fixtures initially failed on the parent. Examples and verify_action passed 16/19 per Node before installing the matching worker at the default path. Reruns passed 19/19 on each Node 22.24.0 and 24.11.1 with sandbox unchanged. CLI build exit 0. Combined Rust tree 41c73c6e6 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **Planning only · 15 December 2026 · 0 of 513 defect contracts qualified here · Desktop unimplemented**
 
 **[DONE - codex] [owner: codex] DR158 D320, D321** Follow DR157 and DR32. Scope `scripts/sync-version.mjs`, `cli/test/version_only_diff.test.ts`, `docs/v1.4.2/PLAN.md`. Component versions support build metadata. Release tags continue to exclude it per the upgrade tag contract. Implementation 87b0d1746, 9eb79afaf.
