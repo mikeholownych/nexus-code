@@ -40,6 +40,29 @@ process.on("SIGTERM", () => setTimeout(() => process.exit(0), 1000));
 
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
+test("repeated stderr bursts cannot stall worker replies", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
+  const noisy = path.join(root, "noisy-worker");
+  fs.writeFileSync(noisy, `#!/usr/bin/env node
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line);
+  const result = method === "hello"
+    ? { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION} }
+    : "ok";
+  process.stderr.write("x".repeat(1024 * 1024), () => console.log(JSON.stringify({ id, result })));
+});
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", noisy);
+  try {
+    for (let i = 0; i < 3; i++) {
+      const reply = await bridge.executeTool("read_file", { path: "file.txt", timeout_secs: 1 });
+      assert.equal(reply.success, true, reply.error);
+      assert.equal(reply.output, "ok");
+    }
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
 test("an unanswered RPC retires its worker and does not leave pending calls behind", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
   const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
   try {
