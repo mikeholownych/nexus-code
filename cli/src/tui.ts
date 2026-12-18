@@ -10,6 +10,17 @@ import { HarnessConfig, ChatMessage } from "./types.js";
 import { ThemeManager } from "./theme.js";
 import { redactSecrets } from "./ui.js";
 import { isHarnessNote } from "./harness_notes.js";
+import { RECOVERY_REFUSAL_PREFIX } from "./core/agent_support.js";
+
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+// Terminal wide ranges follow startup_trust.ts. VS16 selects emoji presentation.
+const wideCell = /[\p{Emoji_Presentation}\uFE0F\u1100-\u115f\u2329\u232a\u2e80-\u303e\u3040-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe10-\ufe19\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}]/u;
+
+function visibleReply(message: ChatMessage): string {
+  const body = typeof message.content === "string" ? message.content :
+    Array.isArray(message.content) ? message.content.filter(part => part?.type === "text" && typeof part.text === "string").map(part => part.text).join("") : "";
+  return redactSecrets(body.replace(/<(thought|think|reasoning)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, "").trim());
+}
 
 interface ActivityProjection {
   kind: string;
@@ -131,20 +142,21 @@ export class TerminalDashboard {
   private projectActivity(messages: ChatMessage[]): ActivityProjection[] {
     const activity: ActivityProjection[] = [];
     for (const message of messages) {
-      if (message.role === "assistant" && message.tool_calls?.length) {
-        for (const call of message.tool_calls) {
+      if (message.role === "assistant") {
+        const detail = visibleReply(message);
+        if (detail) activity.push({ kind: "finding", title: "Model response", summary: this.firstLine(detail), detail: `Model-reported response · not independently verified\n\n${detail}` });
+        for (const call of message.tool_calls ?? []) {
           const args = this.parseArgs(call.function.arguments);
           const subject = args.path ?? args.file_path ?? args.command ?? args.url ?? args.query ?? "";
           activity.push({ kind: "tool", title: this.titleForTool(call.function.name), summary: redactSecrets(String(subject)), detail: redactSecrets(`${call.function.name}\n${JSON.stringify(args, null, 2)}`) });
         }
       } else if (message.role === "tool") {
         const detail = redactSecrets(this.messageText(message));
-        const failed = /^(Error executing|error:|failed|cancelled)/i.test(detail.trim());
+        const body = detail.trimStart();
+        const failed = body.startsWith(RECOVERY_REFUSAL_PREFIX) ||
+          /^(Error executing|error:|failed|cancelled|Not executed:|No result was recorded for this call:)/i.test(body);
         const tool = message.name || "Tool result";
         activity.push({ kind: failed ? "failure" : this.isMutationTool(tool) ? "change" : "tool", title: failed ? `${tool} needs attention` : `${this.titleForTool(tool)} complete`, summary: this.firstLine(detail), detail });
-      } else if (message.role === "assistant" && this.messageText(message).trim()) {
-        const detail = redactSecrets(this.messageText(message).replace(/<thought>[\s\S]*?<\/thought>/g, "").trim());
-        if (detail) activity.push({ kind: "finding", title: "Model response", summary: this.firstLine(detail), detail: `Model-reported response · not independently verified\n\n${detail}` });
       }
     }
     return activity;
@@ -160,7 +172,20 @@ export class TerminalDashboard {
   }
 
   private firstLine(text: string): string { return text.split(/\r?\n/, 1)[0]?.trim() ?? ""; }
-  private clip(text: string, width: number): string { return text.length <= width ? text : `${text.slice(0, Math.max(0, width - 1))}…`; }
+  private clip(text: string, width: number): string {
+    if (width <= 0) return "";
+    let used = 0;
+    let cut = 0;
+    for (const { segment, index } of graphemes.segment(text)) {
+      // Count a composed sequence once, including joined emoji and flags.
+      if (!/^[\p{Mark}\p{Format}]+$/u.test(segment)) {
+        used += wideCell.test(segment) ? 2 : 1;
+      }
+      if (used > width) return text.slice(0, cut) + "…";
+      if (used < width) cut = index + segment.length;
+    }
+    return text;
+  }
   private isMutationTool(name: string): boolean { return /write|edit|patch|delete|move|commit|stage/i.test(name); }
   private titleForTool(name: string): string {
     const labels: Record<string, string> = { read_file: "Reading file", batch_read: "Reading files", list_dir: "Exploring workspace", run_command: "Running command", run_tests: "Validating", write_file: "Writing file", edit_file: "Updating file", patch_file: "Applying change", search_files: "Searching workspace", git_diff: "Reviewing diff" };
