@@ -468,6 +468,13 @@ export class DurableStateManager {
       throw new CorruptStateError(taskId, "Invalid state schema version", this.quarantineFile(filePath));
     }
     if (version > CURRENT_STATE_SCHEMA_VERSION) throw new UnsupportedSchemaVersionError(version);
+    // A newer binding can change or omit the current kind discriminator.
+    // Check its version before interpreting the shape, including when a stale
+    // writer supplies a replacement without the original binding.
+    const bindingVersion = parsed.worktreeBinding?.bindingVersion;
+    if (Number.isSafeInteger(bindingVersion) && bindingVersion > WORKTREE_BINDING_VERSION) {
+      throw new UnsupportedSchemaVersionError(bindingVersion, WORKTREE_BINDING_VERSION, "binding");
+    }
     if (version < 2 && parsed.messages !== undefined && parsed.messages !== null && !Array.isArray(parsed.messages)) {
       throw new CorruptStateError(taskId, "Legacy conversation is not an array", this.quarantineFile(filePath));
     }
