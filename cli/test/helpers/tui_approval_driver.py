@@ -40,7 +40,7 @@ def main():
     argv = [plan["tui"], "--live", "--sidecar", plan["recorder"], "--node", plan["node"], "--"] + plan["sidecar_args"]
     result = {}
     s = DiffSession(argv, env, 100, 30, None)
-    s.wait_text("enter send", 30)
+    s.wait_text("Enter send", 30)
     s.pump(0.3)
 
     # 1. Freeze the TUI, let the approval arrive and type into the frozen terminal, resume after the grace period.
