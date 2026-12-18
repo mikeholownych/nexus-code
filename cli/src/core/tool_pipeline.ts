@@ -963,19 +963,33 @@ function persistOperationStart(
       throw new Error("durable task state is still unavailable after checkpoint");
     }
     const prior = agent.stateManager.loadTaskState(durableTaskId).currentOperation;
-    if (prior && ["in_flight", "outcome_unknown", "interrupted"].includes(prior.status) && !reissuesInterrupted) {
+    const unresolvedPrior = Boolean(prior && (
+      prior.status === "in_flight"
+      || prior.status === "outcome_unknown"
+      || prior.status === "interrupted"
+      || prior.outcomeUnknown === true
+    ));
+    const currentArgsHash = argsFingerprint(toolName, args);
+    const exactAuthorizedRetry = Boolean(
+      unresolvedPrior
+      && reissuesInterrupted
+      && prior!.status !== "in_flight"
+      && prior!.toolName === toolName
+      && typeof prior!.argsHash === "string"
+      && prior!.argsHash === currentArgsHash,
+    );
+    if (unresolvedPrior) {
       const capability = agent.capabilityRegistry?.getByToolName?.(toolName);
       // Non-mutating orchestration tools (such as task_completed) do not perform workspace side effects
       // and must neither overwrite the unresolved operation slot nor poison persistenceFailure.
       if (capability?.mutating !== true) {
         return { persisted: false };
       }
-      // Block unrelated mutating side effects while an active or outcome-unknown operation awaits reconciliation.
-      // Distinct calls after a process-crash interruption (I-EFFECT-3) remain allowed while identical/legacy retries
-      // are guarded by `reissuesInterrupted`.
-      if (prior.status === "in_flight" || prior.status === "outcome_unknown" || prior.outcomeUnknown === true) {
+      // Block every mutating side effect while any unresolved operation exists, unless the operator explicitly
+      // authorized retrying that exact operation (same tool name and argument fingerprint).
+      if (!exactAuthorizedRetry) {
         throw new Error(
-          `a prior ${prior.status.replaceAll("_", " ")} operation (${prior.toolName}) may already have taken effect; inspect and reconcile it before starting another side effect`,
+          `a prior ${prior!.status.replaceAll("_", " ")} operation (${prior!.toolName}) may already have taken effect; inspect and reconcile it before starting another side effect`,
         );
       }
     }
@@ -991,7 +1005,10 @@ function persistOperationStart(
       toolName,
       targetResources,
       argsSummary: JSON.stringify(args).slice(0, 200),
-      argsHash: argsFingerprint(toolName, args),
+      argsHash: currentArgsHash,
+      ...(exactAuthorizedRetry
+        ? { retryAuthorization: { actor: "operator", reason: "Operator explicitly authorized retrying the exact unresolved operation." } }
+        : {}),
     });
     agent.unresolvedOperation = saved.currentOperation ?? null;
     if (reissuesInterrupted) agent.interruptedCall = undefined;
