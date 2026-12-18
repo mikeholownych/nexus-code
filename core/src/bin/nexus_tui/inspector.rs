@@ -11,7 +11,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 pub const DRAWER_WIDTH: u16 = 34;
-pub const AUTO_SHOW_WIDTH: u16 = 120;
 
 #[derive(Clone, Copy, Debug)]
 pub struct PlanItem<'a> {
@@ -37,6 +36,7 @@ pub struct InspectorData<'a> {
     pub busy: bool,
     pub verdict: &'a str,
     pub receipt_id: Option<&'a str>,
+    pub posture_summary: Option<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,9 +51,8 @@ pub struct InspectorState {
 }
 
 impl InspectorState {
-    pub fn is_visible(&self, terminal_width: u16) -> bool {
-        self.visibility_override
-            .unwrap_or(terminal_width >= AUTO_SHOW_WIDTH)
+    pub fn is_visible(&self, _terminal_width: u16) -> bool {
+        self.visibility_override.unwrap_or(false)
     }
 
     pub fn drawer_width(&self, terminal_width: u16) -> u16 {
@@ -102,11 +101,15 @@ impl InspectorState {
 }
 
 pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state: &InspectorState) {
+    let header_title = match data.posture_summary.filter(|s| !s.is_empty()) {
+        Some(posture) => format!(" Inspector · {posture} "),
+        None => " Inspector ".to_string(),
+    };
     let panel = Block::default()
-        .title(" Inspector ")
-        .borders(Borders::ALL)
-        .style(Style::default().bg(theme::INSPECTOR))
-        .border_style(Style::default().fg(theme::HAIRLINE));
+        .title(header_title)
+        .borders(Borders::NONE)
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .style(Style::default().bg(theme::INSPECTOR));
     let inner = panel.inner(area);
     frame.render_widget(panel, area);
     if inner.width == 0 || inner.height == 0 {
@@ -361,6 +364,7 @@ mod tests {
             busy: false,
             verdict: "VERIFIED",
             receipt_id: Some("receipt-42"),
+            posture_summary: Some("local · trusted · bwrap · workspace"),
         }
     }
 
@@ -389,11 +393,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_visibility_and_right_drawer_width_cover_requested_sizes() {
-        let state = InspectorState::default();
+    fn default_collapsed_and_right_drawer_width_cover_requested_sizes() {
+        let mut state = InspectorState::default();
         assert!(!state.is_visible(80));
+        assert!(!state.is_visible(120));
+        assert!(!state.is_visible(160));
+        assert_eq!(state.drawer_width(120), 0);
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            120,
+            2,
+        );
         assert!(state.is_visible(120));
-        assert!(state.is_visible(160));
         assert_eq!(state.drawer_width(120), 34);
         assert_eq!(state.drawer_width(160), 34);
     }
@@ -626,6 +637,7 @@ mod tests {
             busy: false,
             verdict: "非常に長いVERDICT値",
             receipt_id: Some("🧾/receipt/with/a/very/long/identifier"),
+            posture_summary: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(34, 8)).unwrap();
         terminal

@@ -69,7 +69,7 @@ try:
     screen("restart the agent")
     os.symlink(node, runner)
     s.send("r")
-    screen("enter send")
+    screen("Enter send")
     s.send("x")
     s.send("\r")
     screen("restart the agent")
