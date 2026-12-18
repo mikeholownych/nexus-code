@@ -319,7 +319,8 @@ function checkpoint(ctx: SlashContext): SlashOutcome {
   if (sub?.toLowerCase() === "prune") {
     const parsed = parsePruneKeepArgs(rest);
     if (!parsed.ok) return reply("checkpoint", parsed.error, false);
-    return reply("checkpoint", manager.pruneCheckpoints(parsed.keep).message);
+    const result = manager.pruneCheckpoints(parsed.keep);
+    return reply("checkpoint", result.message, result.failedIds.length === 0);
   }
   const created = manager.createCheckpoint(ctx.args.trim() || undefined);
   return reply("checkpoint", `Checkpoint saved: ${created.name} (${created.id})`);

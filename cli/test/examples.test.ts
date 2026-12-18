@@ -81,7 +81,7 @@ async function runScript(script: string, env: Record<string, string>, gatewayRep
   delete clean.NODE_TEST_CONTEXT;
   try {
     const result = await new Promise<Run>((resolve) => {
-      const child = spawn("bash", [script], {
+      const child = spawn("bash", endpointFromEnv ? ["--noprofile", "--norc", "-eo", "pipefail", script] : [script], {
         cwd,
         env: {
           ...clean,
@@ -259,5 +259,31 @@ test("examples/attach: a second client attaches to a running session, a wrong to
     await gateway.close();
     fs.rmSync(home, { recursive: true, force: true });
     fs.rmSync(runtime, { recursive: true, force: true });
+  }
+});
+
+test("DR12 runner Bash retains every run result, summary and original exit code", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "action results "));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const shim = path.join(dir, "nexus");
+  fs.writeFileSync(shim, '#!/bin/sh\nprintf "%s" "$DOC"\nexit "$CODE"\n', { mode: 0o700 });
+  const artifacts = new Map<string, string>();
+  for (const [i, code] of [0, 0, 2, 1, 3].entries()) {
+    const doc = code === 2 ? "usage" : JSON.stringify({ taskId: "task-" + i, status: code ? "FAILED" : "DONE", success: code === 0 });
+    const outputs = path.join(dir, "outputs-" + i);
+    const summary = path.join(dir, "summary-" + i);
+    const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail"], {
+      input: runBlocks(read("action", "action.yml"))[1], encoding: "utf8", cwd: dir,
+      env: { PATH: process.env.PATH, HOME: dir, NEXUS: shim, DOC: doc, CODE: String(code),
+        NEXUS_ACTION_TEMP: dir, NEXUS_ACTION_PROMPT: "fixture", GITHUB_OUTPUT: outputs, GITHUB_STEP_SUMMARY: summary },
+    });
+    assert.equal(result.status, code, result.stderr);
+    const fields = Object.fromEntries(fs.readFileSync(outputs, "utf8").trimEnd().split("\n").map(line => line.split("=")));
+    assert.equal(fields["exit-code"], String(code));
+    assert.equal(fields["task-id"], code === 2 ? "" : "task-" + i);
+    assert.ok(fs.readFileSync(summary, "utf8").includes("(exit " + code + ")"));
+    assert.equal(artifacts.has(fields["result-file"]), false);
+    artifacts.set(fields["result-file"], doc);
+    for (const [name, contents] of artifacts) assert.equal(fs.readFileSync(name, "utf8"), contents);
   }
 });
