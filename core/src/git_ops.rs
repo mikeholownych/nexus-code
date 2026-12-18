@@ -13,6 +13,9 @@ pub struct GitStatusResult {
     pub staged: Vec<String>,
     pub modified: Vec<String>,
     pub untracked: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicted: Vec<String>,
+    /// Category entries, so a path changed in both index and worktree counts twice.
     pub total_changes: usize,
 }
 
@@ -119,18 +122,59 @@ fn open_workspace_repo(base_dir: &Path) -> Result<Repository, String> {
     Ok(repo)
 }
 
+/// Preserve ordinary UTF-8 names. Reserve a leading quote for Git-style
+/// quoted byte strings so that a literal spelling cannot impersonate one.
+fn status_path(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    if let Ok(name) = std::str::from_utf8(bytes)
+        && !name.starts_with('"')
+    {
+        return name.to_owned();
+    }
+    let mut quoted = String::from("\"");
+    for &byte in bytes {
+        match byte {
+            b'"' | b'\\' => {
+                quoted.push('\\');
+                quoted.push(byte as char);
+            }
+            b' '..=b'~' => quoted.push(byte as char),
+            _ => write!(quoted, "\\{byte:03o}").expect("writing a string"),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 /**
  * Query repository status natively via git2 (Candidate #06)
  */
 pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
     let repo = open_workspace_repo(base_dir)?;
 
-    let head_branch = repo
-        .head()
-        .ok()
-        .and_then(|h| h.shorthand().ok().map(|s| s.to_string()))
-        .unwrap_or_else(|| "HEAD (detached)".to_string());
+    // Follow symbolic links individually. An unborn branch has no final
+    // reference to resolve, but the last symbolic target still names it.
+    let mut head = repo
+        .find_reference("HEAD")
+        .map_err(|e| format!("Cannot read HEAD: {e}"))?;
+    let mut head_branch = "HEAD (detached)".to_owned();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(target) = head.symbolic_target_bytes() {
+        head_branch = status_path(target.strip_prefix(b"refs/heads/").unwrap_or(target));
+        let Ok(name) = std::str::from_utf8(target) else {
+            break;
+        };
+        if !visited.insert(name.to_owned()) {
+            return Err("Cyclic symbolic HEAD".to_owned());
+        }
+        match repo.find_reference(name) {
+            Ok(next) => head = next,
+            Err(e) if e.code() == git2::ErrorCode::NotFound => break,
+            Err(e) => return Err(format!("Cannot read symbolic HEAD target: {e}")),
+        }
+    }
 
+    // Rename detection stays off. A staged move is a deletion plus an addition.
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(true);
 
@@ -141,15 +185,25 @@ pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
     let mut staged = Vec::new();
     let mut modified = Vec::new();
     let mut untracked = Vec::new();
+    let mut conflicted = Vec::new();
 
     for entry in statuses.iter() {
         let status = entry.status();
-        let path = entry.path().unwrap_or("").to_string();
+        let path = status_path(entry.path_bytes());
 
-        if status.is_index_new() || status.is_index_modified() || status.is_index_deleted() {
+        if status.is_conflicted() {
+            conflicted.push(path);
+            continue;
+        }
+
+        if status.is_index_new()
+            || status.is_index_modified()
+            || status.is_index_deleted()
+            || status.is_index_typechange()
+        {
             staged.push(path.clone());
         }
-        if status.is_wt_modified() || status.is_wt_deleted() {
+        if status.is_wt_modified() || status.is_wt_deleted() || status.is_wt_typechange() {
             modified.push(path.clone());
         }
         if status.is_wt_new() {
@@ -157,13 +211,14 @@ pub fn git_status(base_dir: &Path) -> Result<GitStatusResult, String> {
         }
     }
 
-    let total = staged.len() + modified.len() + untracked.len();
+    let total = staged.len() + modified.len() + untracked.len() + conflicted.len();
     Ok(GitStatusResult {
         branch: head_branch,
         is_clean: total == 0,
         staged,
         modified,
         untracked,
+        conflicted,
         total_changes: total,
     })
 }
@@ -268,6 +323,256 @@ pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String
 mod tests {
     use super::*;
     use std::fs;
+
+    struct Fixture(std::path::PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "native-status-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            let fixture = Self(path);
+            fixture.git(&["init", "-q", "-b", "newbranch"]);
+            fixture
+        }
+
+        fn run(&self, args: &[&str]) -> std::process::Output {
+            std::process::Command::new("git")
+                .current_dir(&self.0)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", self.0.join(".git/unused-config"))
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_INDEX_FILE")
+                .env_remove("GIT_WORK_TREE")
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap()
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = self.run(args);
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        }
+
+        fn commit(&self) {
+            self.git(&["add", "-A"]);
+            self.git(&["commit", "--allow-empty", "-qm", "fixture"]);
+        }
+
+        fn status(&self, porcelain: &str) -> GitStatusResult {
+            assert_eq!(self.git(&["status", "--porcelain=v1"]), porcelain);
+            let status = git_status(&self.0).unwrap();
+            assert_eq!(status.is_clean, porcelain.is_empty());
+            assert_eq!(status.total_changes, porcelain.lines().count());
+            status
+        }
+    }
+
+    #[test]
+    fn symbolic_head_survives_the_first_commit_and_detach_is_explicit() {
+        let f = Fixture::new();
+        for committed in [false, true] {
+            if committed {
+                f.commit();
+            }
+            let branch = f.git(&["symbolic-ref", "--short", "HEAD"]);
+            assert_eq!(f.status("").branch, branch.trim_end());
+        }
+        f.git(&["checkout", "--detach", "-q"]);
+        assert!(!f.run(&["symbolic-ref", "-q", "HEAD"]).status.success());
+        let status = f.status("");
+        assert_eq!(status.branch, "HEAD (detached)");
+        let legacy = serde_json::to_value(status).unwrap();
+        assert!(legacy.get("conflicted").is_none());
+        assert!(
+            serde_json::from_value::<GitStatusResult>(legacy)
+                .unwrap()
+                .conflicted
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn chained_head_uses_the_last_target_before_and_after_commit() {
+        let f = Fixture::new();
+        f.git(&["symbolic-ref", "refs/heads/newbranch", "refs/heads/actual"]);
+        assert_eq!(f.status("").branch, "actual");
+        f.commit();
+        assert_eq!(f.status("").branch, "actual");
+        f.git(&["symbolic-ref", "refs/heads/actual", "refs/heads/newbranch"]);
+        assert!(git_status(&f.0).is_err());
+    }
+
+    #[test]
+    fn category_counts_include_both_sides_of_moves_and_mixed_changes() {
+        let f = Fixture::new();
+        fs::write(f.0.join("a"), "original\n").unwrap();
+        f.commit();
+        f.git(&["mv", "a", "b"]);
+        let moved = git_status(&f.0).unwrap();
+        assert_eq!(moved.staged, ["a", "b"]);
+        assert_eq!(moved.total_changes, 2);
+        f.commit();
+        fs::write(f.0.join("b"), "index\n").unwrap();
+        f.git(&["add", "b"]);
+        fs::write(f.0.join("b"), "working tree\n").unwrap();
+        assert_eq!(f.git(&["status", "--porcelain=v1"]), "MM b\n");
+        let mixed = git_status(&f.0).unwrap();
+        assert_eq!(mixed.staged, ["b"]);
+        assert_eq!(mixed.modified, ["b"]);
+        assert_eq!(mixed.total_changes, 2);
+    }
+
+    #[test]
+    fn remaining_conflict_stages_match_porcelain() {
+        for (code, stages) in [("DD", 1), ("AU", 2), ("UA", 4), ("DU", 5)] {
+            let f = Fixture::new();
+            fs::write(f.0.join("a"), "base\n").unwrap();
+            f.commit();
+            let repo = open_workspace_repo(&f.0).unwrap();
+            let mut index = repo.index().unwrap();
+            let path = Path::new("a");
+            let mut entry = index.get_path(path, 0).unwrap();
+            index.remove_path(path).unwrap();
+            for stage in 1..=3 {
+                if stages & (1 << (stage - 1)) != 0 {
+                    entry.flags = (entry.flags & !0x3000) | (stage << 12);
+                    index.add(&entry).unwrap();
+                }
+            }
+            index.write().unwrap();
+            let status = f.status(&format!("{code} a\n"));
+            assert_eq!(status.conflicted, ["a"]);
+            assert!(status.modified.is_empty() && status.staged.is_empty());
+        }
+    }
+
+    #[test]
+    fn conflicts_remain_dirty_until_resolved_or_aborted() {
+        for code in ["UU", "AA", "UD"] {
+            let f = Fixture::new();
+            let file = f.0.join("a");
+            if code != "AA" {
+                fs::write(&file, "base\n").unwrap();
+            }
+            f.commit();
+            f.git(&["checkout", "-qb", "other"]);
+            if code == "UD" {
+                fs::remove_file(&file).unwrap();
+            } else {
+                fs::write(&file, "other\n").unwrap();
+            }
+            f.commit();
+            f.git(&["checkout", "-q", "newbranch"]);
+            fs::write(&file, "local\n").unwrap();
+            f.commit();
+            for abort in [true, false] {
+                assert_eq!(f.run(&["merge", "other"]).status.code(), Some(1));
+                let status = f.status(&format!("{code} a\n"));
+                assert_eq!(status.conflicted, ["a"]);
+                assert!(status.modified.is_empty() && status.staged.is_empty());
+                if abort {
+                    f.git(&["merge", "--abort"]);
+                } else {
+                    fs::write(&file, "resolved\n").unwrap();
+                    f.git(&["add", "a"]);
+                    let resolved = f.status("M  a\n");
+                    assert!(resolved.conflicted.is_empty());
+                    assert_eq!(resolved.staged, ["a"]);
+                    f.commit();
+                }
+                assert!(f.status("").conflicted.is_empty());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_and_link_changes_preserve_index_and_worktree_dimensions() {
+        let f = Fixture::new();
+        let file = f.0.join("a");
+        fs::write(&file, "base").unwrap();
+        f.commit();
+        for link in [true, false] {
+            fs::remove_file(&file).unwrap();
+            if link {
+                std::os::unix::fs::symlink("target", &file).unwrap();
+            } else {
+                fs::write(&file, "base").unwrap();
+            }
+            assert_eq!(f.status(" T a\n").modified, ["a"]);
+            f.git(&["add", "a"]);
+            assert_eq!(f.status("T  a\n").staged, ["a"]);
+            f.commit();
+            f.status("");
+        }
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink("target", &file).unwrap();
+        f.git(&["add", "a"]);
+        f.git(&["restore", "--staged", "a"]);
+        assert_eq!(f.status(" T a\n").modified, ["a"]);
+        f.git(&["restore", "a"]);
+        f.status("");
+    }
+
+    #[test]
+    fn raw_bytes_and_literal_git_quotes_stay_distinct() {
+        assert_eq!(status_path(b"bad\xfe"), r#""bad\376""#);
+        assert_eq!(status_path(b"bad\xff"), r#""bad\377""#);
+        assert_eq!(status_path(br#""bad\376""#), r#""\"bad\\376\"""#);
+        assert_eq!(status_path("café".as_bytes()), "café");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_names_survive_each_status_dimension() {
+        use std::os::unix::ffi::OsStrExt;
+        let f = Fixture::new();
+        // macOS rejects invalid UTF-8 at file creation. Exercise names that
+        // could impersonate the quoted byte strings on that filesystem.
+        #[cfg(target_os = "macos")]
+        let (files, names) = (
+            [br#""bad\376""#, br#""bad\377""#],
+            [r#""\"bad\\376\"""#, r#""\"bad\\377\"""#],
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (files, names) = ([b"bad\xfe", b"bad\xff"], [r#""bad\376""#, r#""bad\377""#]);
+        let write = |content: &str| {
+            for bytes in files {
+                fs::write(f.0.join(std::ffi::OsStr::from_bytes(bytes)), content).unwrap();
+            }
+        };
+        let expected = |code: &str| format!("{code} {}\n{code} {}\n", names[0], names[1]);
+        write("initial");
+        assert_eq!(f.status(&expected("??")).untracked, names);
+        f.git(&["add", "-A"]);
+        assert_eq!(f.status(&expected("A ")).staged, names);
+        f.commit();
+        write("changed");
+        assert_eq!(f.status(&expected(" M")).modified, names);
+    }
 
     #[test]
     fn test_git_status_and_log() {

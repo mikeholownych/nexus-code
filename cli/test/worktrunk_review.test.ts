@@ -130,6 +130,54 @@ test("a branch that moved after its worktree was removed is kept, not force-dele
   } finally { f.cleanup(); }
 });
 
+test("DR93: ordinary removal preserves ignored files that appear after the initial inspection", async () => {
+  const { removeSeams } = await import("../src/worktrunk/core.js");
+  for (const seam of ["beforeRemove", "beforeGitRemove"] as const) {
+    const f = fixture();
+    try {
+      const dir = path.join(f.root, "late");
+      commitFile(f.repo, ".gitignore", "cache\n", "ignore cache");
+      git(f.repo, "worktree", "add", "-b", "late", dir);
+      const local = path.join(dir, "cache");
+      removeSeams[seam] = () => fs.writeFileSync(local, "keep");
+      const removed = wt(f, f.repo, ["remove", "late"]);
+      assert.equal(removed.success, false, removed.output);
+      assert.match(removed.output, /ignored/);
+      assert.equal(fs.readFileSync(local, "utf8"), "keep");
+      assert.equal(git(dir, "branch", "--show-current"), "late");
+    } finally { delete removeSeams[seam]; f.cleanup(); }
+  }
+});
+
+test("DR92: patch-id ignores significant whitespace, so require exact integration evidence", () => {
+  const source = 'if enabled:\n    print("ab")\n    print(2)\n';
+  for (const target of [source.replace("    print(2)", "print(2)"), source.replace("ab", "a b"), source, "unrelated\n"]) {
+    const f = fixture();
+    try {
+      const dir = path.join(f.root, "topic");
+      git(f.repo, "worktree", "add", "-b", "topic", dir);
+      const tip = commitFile(dir, "code.py", source, "original");
+      const main = commitFile(f.repo, "code.py", target, "distinct metadata");
+      if (target.startsWith("if")) assert.match(git(f.repo, "cherry", "main", "topic"), /^-/);
+      const list = JSON.parse(wt(f, f.repo, ["list", "--json"]).output);
+      const item = list.items.find((row: { branch: string }) => row.branch === "topic");
+      assert.equal(item.integrated, target === source ? "same-tree" : null);
+      const preview = wt(f, f.repo, ["prune", "--min-age", "0s", "--dry-run"]);
+      assert.equal(preview.output.includes("would remove topic"), target === source);
+      assert.equal(git(dir, "rev-parse", "HEAD"), tip);
+      const removal = wt(f, f.repo, ["remove", "topic"]);
+      assert.equal(removal.success, target === source, removal.output);
+      if (target !== source) {
+        wt(f, f.repo, ["prune", "--min-age", "0s"]);
+        assert.equal(git(dir, "rev-parse", "HEAD"), tip);
+        assert.equal(git(f.repo, "rev-parse", "topic"), tip);
+        assert.equal(fs.readFileSync(path.join(dir, "code.py"), "utf8"), source);
+      }
+      assert.equal(git(f.repo, "rev-parse", "main"), main);
+    } finally { f.cleanup(); }
+  }
+});
+
 test("patch-id integration is rejected while unmatched merge commits remain", () => {
   const f = fixture();
   try {
