@@ -622,7 +622,10 @@ describe("V132-12: Collaborative Work and Concurrent Change Safety", () => {
       const first = coordinator.prepareWrite("edit_file", file, args);
       fs.writeFileSync(file, "new");
       coordinator.recordUncertainOutcome(file);
-      assert.equal(coordinator.prepareWrite("edit_file", file, args).outcome, "UNKNOWN");
+      const unresolved = await bridge.executeTool("edit_file", args);
+      assert.equal(unresolved.success, false);
+      assert.equal(unresolved.outcomeUnknown, true);
+      assert.match(unresolved.error ?? "", /UNKNOWN/);
       assert.equal(fs.readFileSync(file, "utf8"), "new");
       coordinator.recordUncertainOutcome(file, first);
       const next = await bridge.executeTool("edit_file", { ...args, old_content: "new", new_content: "next" });
