@@ -203,6 +203,10 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[DONE - codex] [owner: codex] DR120 D244–D247** Follow DR119 at `eba5e7154`. Scope `cli/src/checkpoint.ts`, `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/test/checkpoint_git_hook.test.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `cli/test/checkpoint_prune.test.ts`, `docs/v1.4.2/PLAN.md`. Keep metadata through cleanup. Compare and conditionally remove refs, retain failed records, and surface failed IDs, actual retained counts and unsuccessful status. Implementation 4d887251e.
+
+Five new cases reproduced before the fix. Six checkpoint suites and slash router passed 188/188 on each Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree d214c558d passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR119 D243** Follow DR118 at `ee334bf3d`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `docs/v1.4.2/PLAN.md`. Reconcile the snapshot and ref only when the record did not publish. Preserve published resources and surface uncertain durability. Implementation eba5e7154.
 
 Six injected failure cases reproduced. After correction all checkpoint tests passed 141/141 on both Node 22.24.0 and 24.11.1, CLI build exit 0. Combined Rust tree e90d31bfc passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.

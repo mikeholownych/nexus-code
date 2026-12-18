@@ -229,3 +229,56 @@ for (const git of [false, true]) {
     });
   }
 }
+
+test("DR120 a failed snapshot removal leaves a record for exactly one successful retry", () => {
+  withSetup(true, ({ ws, cm, cpDir }) => {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: ws, encoding: "utf8" }).trim();
+    git("commit", "--allow-empty", "-qm", "base");
+    fs.writeFileSync(path.join(ws, "draft"), "draft");
+    const cp = cm.createCheckpoint("retry");
+    const rm = mutableFs.rmSync;
+    try {
+      mutableFs.rmSync = (file, options) => {
+        if (String(file) === cp.snapshotDir) throw new Error("injected snapshot removal failure");
+        rm(file, options);
+      };
+      syncBuiltinESMExports();
+      const result = cm.pruneCheckpoints(0);
+      assert.equal(result.prunedCount, 0);
+      assert.ok(fs.existsSync(path.join(cpDir, cp.id + ".json")));
+      assert.deepEqual(result.failedIds, [cp.id]);
+    } finally {
+      mutableFs.rmSync = rm;
+      syncBuiltinESMExports();
+    }
+    assert.equal(git("rev-parse", "refs/nexus/checkpoints/" + cp.id), cp.gitRef);
+    assert.equal(fs.readFileSync(path.join(cp.snapshotDir!, "draft"), "utf8"), "draft");
+    const retry = new CheckpointManager(ws).pruneCheckpoints(0);
+    assert.equal(retry.prunedCount, 1, retry.message);
+    assert.equal(retry.retainedCount, 0);
+    assert.equal(git("for-each-ref", "refs/nexus/checkpoints"), "");
+    assert.equal(fs.existsSync(cp.snapshotDir!), false);
+    assert.equal(new CheckpointManager(ws).pruneCheckpoints(0).prunedCount, 0);
+  });
+});
+
+test("DR120 unavailable Git retains its record while independent plain snapshots prune", () => {
+  withSetup(true, ({ root, ws, cm }) => {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: ws, encoding: "utf8" }).trim();
+    git("commit", "--allow-empty", "-qm", "base");
+    const cp = cm.createCheckpoint("git");
+    fs.renameSync(path.join(ws, ".git"), path.join(root, "hidden"));
+    const plain = new CheckpointManager(ws);
+    const other = plain.createCheckpoint("plain");
+    const result = plain.pruneCheckpoints(0);
+    assert.equal(result.prunedCount, 1);
+    assert.deepEqual(result.failedIds, [cp.id]);
+    assert.equal(fs.existsSync(other.snapshotDir!), false);
+    assert.deepEqual(plain.listCheckpoints().map(item => item.id), [cp.id]);
+    fs.renameSync(path.join(root, "hidden"), path.join(ws, ".git"));
+    assert.equal(git("rev-parse", "refs/nexus/checkpoints/" + cp.id), cp.gitRef);
+    assert.equal(plain.pruneCheckpoints(0).prunedCount, 1);
+    assert.equal(git("for-each-ref", "refs/nexus/checkpoints"), "");
+    assert.equal(plain.pruneCheckpoints(0).prunedCount, 0);
+  });
+});
