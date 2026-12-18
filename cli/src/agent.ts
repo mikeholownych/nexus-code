@@ -1117,6 +1117,16 @@ export class AutonomousAgent {
         if (state.changeBaseline === undefined && existing.changeBaseline !== undefined) {
           state.changeBaseline = existing.changeBaseline;
         }
+        // Operator reconciliations and operation/decision history survive every checkpoint, compaction and restart.
+        if (existing.lastNoEffectReconciliation !== undefined) {
+          state.lastNoEffectReconciliation = existing.lastNoEffectReconciliation;
+        }
+        if (existing.operationHistory !== undefined) {
+          state.operationHistory = [...existing.operationHistory];
+        }
+        if (existing.decisionHistory !== undefined) {
+          state.decisionHistory = [...existing.decisionHistory];
+        }
       } catch {}
     }
 

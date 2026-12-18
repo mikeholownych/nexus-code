@@ -3,13 +3,14 @@ import { MAX_SPECIALIST_INPUT_CHARS } from "./specialist_profiles.js";
 /** Agent-backed execution of one scheduled work unit. */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AutonomousAgent } from "../agent.js";
 import { LocalLlmClient, mayBindCredential } from "../client.js";
 import { providerDefinition } from "../providers.js";
 import { providerApiKey } from "../credentials.js";
 import type { ChatMessage, HarnessConfig } from "../types.js";
-import type { TaskRecoveryResult } from "./state.js";
+import { WorkspacePath } from "./workspace_path.js";
+import { DurableStateManager, isUnresolvedOperation, type DurableTaskState, type InFlightOperationRecord, type TaskRecoveryResult } from "./state.js";
 import { unitBaseTask, type OperationMessage, type QualityChangeBinding, type QualityReviewerRole, type UnitRunResult, type UnitVerificationReceipt, type WorkUnit } from "./operation.js";
 import { messagesBlock } from "./operation_messages.js";
 import { boundedRedactedInput, debuggerInputs, candidateDiff, plainCandidateDiff } from "./specialist_inputs.js";
@@ -35,6 +36,28 @@ import {
 /** Roles whose result is an independent review verdict rather than an artifact. */
 export function isReviewRole(role: AgentRole | undefined): boolean {
   return role === "reviewer" || role === "acceptance_reviewer";
+}
+
+function operatorDecisionCoversUnresolved(
+  unit: WorkUnit,
+  ctx: UnitRunContext,
+  state: DurableTaskState | undefined,
+  op: InFlightOperationRecord,
+): boolean {
+  const decision = ctx.operatorDecision;
+  if (decision?.restart) return true;
+  if (decision && (/continue after inspection/i.test(decision.label) || /^continue\b/i.test(decision.label))) return true;
+  if (state?.decisionHistory?.some((entry) =>
+    entry.invocationId === op.invocationId
+    && (op.seq === undefined || entry.seq === op.seq)
+    && (entry.type === "continue" || entry.type === "retry_authorized"))) return true;
+  const startedAt = Date.parse(op.startedAt);
+  return Boolean(unit.decisions?.some((entry) => {
+    if (entry.action.kind !== "retry") return false;
+    const at = Date.parse(entry.at);
+    if (Number.isFinite(at) && Number.isFinite(startedAt) && at < startedAt) return false;
+    return Boolean(entry.action.restart) || /continue after inspection/i.test(entry.label);
+  }));
 }
 
 /**
@@ -265,6 +288,20 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       ...(verificationCommands ? { verificationCommands } : {}),
       sandbox: this.opts.baseConfig.sandbox,
     };
+  }
+
+  /** Whether the persisted durable task still holds an unresolved side-effect operation. */
+  taskHasUnresolvedOperation(taskId: string): boolean {
+    try {
+      const workspace = this.opts.baseConfig.workspace ?? process.cwd();
+      const identity = WorkspacePath.fromSelectedWorkspace(path.resolve(workspace));
+      const manager = new DurableStateManager({ workspacePaths: [identity] });
+      if (!manager.hasTaskState(taskId)) return false;
+      const state = manager.loadTaskState(taskId);
+      return isUnresolvedOperation(state.currentOperation);
+    } catch {
+      return false;
+    }
   }
 
   configFor(resource: ResourceDescriptor, unit?: WorkUnit, workspace?: string): HarnessConfig {
@@ -596,18 +633,39 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         } catch (err: any) {
           unusable = `its durable state could not be loaded (${String(err?.message ?? err).slice(0, 160)})`;
         }
-        // A general retry (for example, after the step limit) does not acknowledge a side effect whose result is
-        // unknown. Only the interruption-specific choice or an authorized restart may move past this decision.
-        if (recovered?.interrupted && ctx.operatorDecision?.label !== "continue after inspection" && !ctx.operatorDecision?.restart) {
-          const op = recovered.interruptedOperation;
-          const what = op?.completedAt ? "finished, but its result was not saved before the process stopped" : "was in flight when the process stopped";
+        // A persisted unresolved operation gates every resume, including one after recovery already wrote
+        // status "interrupted" in an earlier crashed process. Only a matching operator decision may move past it.
+        const stateManager = agent.getStateManager?.();
+        const persistedOp = recovered?.state?.currentOperation ?? (stateManager?.hasTaskState?.(unit.agentTaskId)
+          ? stateManager.loadTaskState(unit.agentTaskId).currentOperation
+          : null);
+        const unresolvedOp = isUnresolvedOperation(persistedOp) ? persistedOp : undefined;
+        if (unresolvedOp && !operatorDecisionCoversUnresolved(unit, ctx, recovered?.state, unresolvedOp)) {
+          const what = unresolvedOp.completedAt
+            ? "finished, but its result was not saved before the process stopped"
+            : "was in flight when the process stopped";
           return {
             kind: "failed",
             cause: "INTERRUPTED",
-            reason: `tool ${op?.toolName ?? "?"} ${what}`,
-            question: `${unit.title}: tool '${op?.toolName ?? "?"}' may have partially run before Nexus stopped. Inspect and continue, or stop?`,
+            reason: `tool ${unresolvedOp.toolName || "?"} ${what}`,
+            question: `${unit.title}: tool '${unresolvedOp.toolName || "?"}' may have partially run before Nexus stopped. Inspect and continue, or stop?`,
             options: [{ label: "continue after inspection", action: { kind: "retry" } }],
           };
+        }
+        if (unresolvedOp && ctx.operatorDecision && recovered?.state && stateManager?.recordOperationDecision && !recovered.state.decisionHistory?.some((entry) =>
+          entry.invocationId === unresolvedOp.invocationId && (entry.type === "continue" || entry.type === "retry_authorized"))) {
+          try {
+            stateManager.recordOperationDecision(unit.agentTaskId, {
+              decisionId: `decision-${randomUUID()}`,
+              type: "continue",
+              actor: "operator",
+              reason: ctx.operatorDecision.note || `Operator chose ${ctx.operatorDecision.label}.`,
+              invocationId: unresolvedOp.invocationId,
+              seq: unresolvedOp.seq ?? 0,
+              toolName: unresolvedOp.toolName,
+              ...(unresolvedOp.argsHash ? { argsHash: unresolvedOp.argsHash } : {}),
+            });
+          } catch {}
         }
         // Only a record that tracks obligations can show that nothing happened; without one, earlier work is unknown.
         const notStarted =

@@ -729,7 +729,7 @@ export class ConvergenceScheduler {
   }
 
   /** The process ended while these units were RUNNING: their in-flight outcome is unknown. */
-  reconcileInterruptedRuns(): void {
+  reconcileInterruptedRuns(taskHasUnresolved?: (unit: WorkUnit) => boolean): void {
     for (const u of this.state.units.filter((x) => x.status === "RUNNING")) {
       u.unknownResumes++;
       if (u.unknownResumes > this.state.policy.unknownResumeBudget) {
@@ -738,6 +738,17 @@ export class ConvergenceScheduler {
           reason: `interrupted ${u.unknownResumes} times with an unknown outcome`,
           question: `${u.title} was interrupted mid-run ${u.unknownResumes} times. Resume it again, or stop?`,
           options: [{ label: "resume again", action: { kind: "retry" } }],
+        });
+      } else if (taskHasUnresolved?.(u)) {
+        // Never schedule a unit whose persisted task still holds an unresolved operation ahead of operator authorization.
+        this.block(u, {
+          cause: "INTERRUPTED",
+          reason: "interrupted run has an unresolved operation in its durable task state",
+          question: `${u.title}: its task has an unresolved operation that may have taken effect. Inspect the effects and continue, or stop?`,
+          options: [
+            { label: "continue after inspection", action: { kind: "retry" } },
+            { label: "stop the operation", action: { kind: "cancel_operation" } },
+          ],
         });
       } else {
         u.status = "RUNNABLE";
