@@ -1345,10 +1345,11 @@ export class CheckpointManager {
       const baseIndex = base?.snapshotManifest?.git?.index;
       if (index && (!base || baseIndex)) {
         const refs = baseIndex ? [baseIndex, index] : ["--cached", index];
+        const stagedEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
         const staged = execFileSync("git", [
-          "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv",
+          "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv",
           "--no-renames", "--name-status", ...refs, "--", ".",
-        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env: stagedEnv });
         if (staged) tracked += "Staging changes:\n" + redactDiagnosticForOutput(staged);
       }
       const snapshot = base ? this.compareSnapshotFiles(base, target) : this.compareSnapshotFiles(target);
