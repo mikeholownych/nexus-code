@@ -5,8 +5,6 @@ REPO=mikeholownych/nexus-code
 BASE=${NEXUS_RELEASE_BASE_URL:-"https://github.com/$REPO/releases"}
 VERSION=${NEXUS_VERSION:-latest}
 PREFIX=${NEXUS_PREFIX:-"$HOME/.local"}
-BIN_DIR="$PREFIX/bin"
-LINK="$BIN_DIR/nexus"
 
 # Network timeouts (seconds). Override with NEXUS_CONNECT_TIMEOUT / NEXUS_MAX_TIME.
 CONNECT_TIMEOUT=${NEXUS_CONNECT_TIMEOUT:-15}
@@ -67,8 +65,8 @@ EOF
 install_single_binary() {
   src=$1
   [ -f "$src" ] || fail "binary not found at $src"
-  sbin="$PREFIX/bin"
-  slink="$sbin/nexus"
+  sbin=$BIN_DIR
+  slink=$LINK
   mkdir -p "$sbin"
   if [ -e "$slink" ] && [ ! -L "$slink" ]; then
     fail "$slink exists and is not a symlink; left it unchanged."
@@ -87,17 +85,25 @@ install_single_binary() {
 }
 
 modify_path() {
+  shell_name=$(basename "${SHELL:-/bin/sh}")
+  # Quote literal paths for both Bourne shells and fish. Fish also interprets
+  # paired backslashes inside single quotes.
+  quoted=$(node - "$BIN_DIR" "$shell_name" <<'NODE'
+let [, , dir, shell] = process.argv;
+if (shell === "fish") dir = dir.replaceAll("\\", "\\\\");
+process.stdout.write("'" + dir.replaceAll("'", "'\\''") + "'");
+NODE
+)
+  cmd="case \":\$PATH:\" in *:$quoted:*) ;; *) export PATH=$quoted:\"\$PATH\" ;; esac"
+  if [ "$shell_name" = fish ]; then cmd="fish_add_path --path $quoted"; fi
   if [ "$MODIFY_PATH" != "1" ]; then
-    note "Add this to your shell profile if needed: export PATH=\"$BIN_DIR:\$PATH\""
+    note "Add this to your shell profile if needed: $cmd"
     return 0
   fi
-  shell_name=$(basename "${SHELL:-/bin/sh}")
-  cmd="export PATH=$BIN_DIR:\$PATH"
   config=
   case "$shell_name" in
     fish)
       config=${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish
-      cmd="fish_add_path $BIN_DIR"
       ;;
     zsh)
       for f in "${ZDOTDIR:-$HOME}/.zshrc" "${ZDOTDIR:-$HOME}/.zshenv" "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.zshrc" "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.zshenv"; do
@@ -266,6 +272,17 @@ else
   fail "sha256sum or shasum is required."
 fi
 
+# Resolve flags and environment once, before consulting any installation state.
+PREFIX=$(node - "$PREFIX" <<'NODE'
+const selected = process.argv[2];
+const absolute = require("node:path").resolve(selected);
+if (!selected || /[:\r\n]/.test(absolute)) process.exit(1);
+process.stdout.write(absolute);
+NODE
+) || fail "prefix must be a nonempty path without colons or line breaks."
+BIN_DIR="$PREFIX/bin"
+LINK="$BIN_DIR/nexus"
+
 # INS-6: detect an existing package-manager install or a source checkout before
 # writing anything. Read-only; --force overrides with a loud warning.
 detect_install_conflicts() {
@@ -333,11 +350,67 @@ try {
   fs.fsyncSync(fd);
   fs.linkSync(tmp, file);
 }
-catch (err) { if (err.code !== "EEXIST") throw err; process.exitCode = 1; }
-finally { fs.closeSync(fd); fs.unlinkSync(tmp); }
+catch (err) {
+  if (err.code !== "EEXIST") throw err;
+  // Recover from a stale lock held by a dead process (or from a previous boot),
+  // serialized through the shared kernel-owned .upgrade.lock.guard file.
+  let replaced = false;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!Number.isSafeInteger(owner.pid) || owner.pid < 1) throw new Error("invalid lock pid");
+    let stale = false;
+    if (typeof owner.boot === "string" && boot && owner.boot !== boot) stale = true;
+    else {
+      try { process.kill(owner.pid, 0); }
+      catch (killErr) { if (killErr && killErr.code === "ESRCH") stale = true; else throw killErr; }
+    }
+    if (stale) {
+      const cp = require("node:child_process");
+      const guardPath = file + ".guard";
+      const nofollow = fs.constants.O_NOFOLLOW ?? 0;
+      const nonblock = fs.constants.O_NONBLOCK ?? 0;
+      let gfd, created = false;
+      try {
+        gfd = fs.openSync(guardPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | nonblock, 0o600);
+        created = true;
+      } catch (openErr) {
+        if (openErr.code !== "EEXIST") throw openErr;
+        gfd = fs.openSync(guardPath, fs.constants.O_RDWR | nonblock | nofollow);
+      }
+      try {
+        if (created) fs.fchmodSync(gfd, 0o600);
+        const checkGuard = () => {
+          const self = fs.fstatSync(gfd);
+          const cur = fs.lstatSync(guardPath);
+          if (!self.isFile() || !cur.isFile() || (typeof process.getuid === "function" && self.uid !== process.getuid()) ||
+              (self.mode & 0o077) !== 0 || self.nlink !== 1 || cur.ino !== self.ino || cur.dev !== self.dev) {
+            throw new Error("invalid reclaim guard");
+          }
+        };
+        checkGuard();
+        let locked = cp.spawnSync("python3", ["-c", "import fcntl; fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)"], { stdio: ["ignore", "ignore", "ignore", gfd] });
+        if (locked.error) locked = cp.spawnSync("flock", ["-n", "3"], { stdio: ["ignore", "ignore", "ignore", gfd] });
+        if (locked.status === 0) {
+          checkGuard();
+          const curLock = fs.lstatSync(file);
+          if (curLock.isFile() && curLock.ino === stat.ino && JSON.parse(fs.readFileSync(file, "utf8")).pid === owner.pid) {
+            fs.unlinkSync(file);
+            fs.linkSync(tmp, file);
+            replaced = true;
+          }
+        }
+      } finally {
+        try { fs.closeSync(gfd); } catch {}
+      }
+    }
+  } catch {}
+  if (!replaced) process.exitCode = 1;
+}
+finally { fs.closeSync(fd); try { fs.unlinkSync(tmp); } catch {} }
 NODE
 then
-  trap - EXIT
   fail "cannot acquire upgrade lock at $UPGRADE_LOCK; another launcher update may be in progress."
 fi
 detect_install_conflicts
@@ -446,7 +519,7 @@ else
     }
     API_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-api.XXXXXX") || fail "could not create temporary directory."
     api_cleanup() { rm -rf "$API_TMP"; }
-    trap 'api_cleanup; release_install_lock' EXIT
+    trap 'api_cleanup || true; release_install_lock || true' EXIT
     arm_signal_exits
 
     section "Resolving latest stable release…"
@@ -489,7 +562,49 @@ fi
 
 URL="$BASE/download/$VERSION"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-install.XXXXXX") || fail "could not create temporary directory."
-cleanup() { rm -rf "$TMP"; }
+STAGE=
+NEXT=
+OLD=
+ACTIVATING=0
+restore_install() {
+  node - "$STAGE" "$VERSION_DIR" "$LINK" "$OLD" "$NEXT" <<'NODE'
+const fs = require("node:fs");
+const [stage, root, link, old, next] = process.argv.slice(2);
+// Use the actual rename results. A signal can arrive before the shell
+// records success. Never discard the prior tree if recovery itself fails.
+if (stage) {
+  if (!fs.existsSync(stage + "/unpack/nexus") && fs.existsSync(root)) {
+    fs.renameSync(root, stage + "/rejected");
+  }
+  if (fs.existsSync(stage + "/previous")) fs.renameSync(stage + "/previous", root);
+}
+if (next && !fs.existsSync(next)) {
+  let current;
+  try { current = fs.readlinkSync(link); }
+  catch (err) { if (err.code !== "ENOENT") throw err; }
+  if (current === root + "/bin/nexus" && current !== old) {
+    if (old) {
+      fs.symlinkSync(old, next);
+      fs.renameSync(next, link);
+    } else fs.unlinkSync(link);
+  }
+}
+NODE
+}
+cleanup() {
+  trap '' HUP INT TERM
+  if [ "$ACTIVATING" = 1 ]; then
+    if restore_install; then
+      sync
+    else
+      warn "could not restore the previous installation; retained recovery files in $STAGE"
+      STAGE=
+    fi
+  fi
+  if [ -n "$NEXT" ]; then rm -f "$NEXT"; fi
+  if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi
+  rm -rf "$TMP"
+}
 trap 'cleanup; release_install_lock' EXIT
 arm_signal_exits
 
@@ -536,7 +651,7 @@ else
 fi
 
 if [ "$BINARY_MODE" = "1" ]; then
-  note "build provenance attestation skipped in --binary mode; the SHA-256 checksum was verified."
+  note "build provenance attestation skipped in --binary mode."
 elif [ "$VERIFY_ATTESTATION" != "0" ] && [ -n "$TRUSTED_GH" ]; then
   if "$TRUSTED_GH" attestation verify "$LOCAL_ARCHIVE" -R "$REPO" >/dev/null 2>&1 && \
      "$TRUSTED_GH" attestation verify "$SHA_PATH" -R "$REPO" >/dev/null 2>&1; then
@@ -551,8 +666,6 @@ elif [ "$VERIFY_ATTESTATION" = "auto" ]; then
 fi
 
 VERSION_DIR="$PREFIX/lib/nexus/$VERSION"
-BIN_DIR="$PREFIX/bin"
-LINK="$BIN_DIR/nexus"
 mkdir -p "$PREFIX/lib/nexus" "$BIN_DIR"
 if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
   fail "$LINK exists and is not a symlink; left it unchanged."
@@ -562,13 +675,105 @@ if [ -L "$LINK" ]; then
   case "$OLD" in "$PREFIX/lib/nexus/"*) ;; *) fail "$LINK points outside the Nexus installation; left it unchanged." ;; esac
 fi
 
+# A checksum tool checks listed rows only. Match the managed uninstaller's
+# complete file inventory before trusting either the candidate or a cached copy.
+check_inventory() {
+  node - "$1" "$2" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [root, mode] = process.argv.slice(2);
+const manifest = "MANIFEST.sha256";
+const provenance = ".provenance.json";
+const reject = () => process.exit(1);
+if (!fs.lstatSync(root).isDirectory()) reject();
+const files = new Set();
+function visit(dir) {
+  for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+    const name = path.join(dir, entry.name);
+    if (entry.isDirectory()) visit(name);
+    else if (entry.isFile()) files.add(name);
+    else reject(); // Release packages contain regular files and directories only.
+  }
+}
+visit("");
+if (!files.delete(manifest)) reject();
+if (mode === "reuse") {
+  if (!files.delete(provenance)) reject();
+} else if (fs.existsSync(path.join(root, provenance))) reject();
+const rows = fs.readFileSync(path.join(root, manifest), "utf8").split(/\r?\n/);
+for (const row of rows) {
+  if (!row) continue;
+  const match = row.match(/^[0-9a-f]{64} [ *](.+)$/i);
+  if (!match) reject();
+  const name = match[1].replace(/^\.\//, "");
+  // Exact membership rejects escapes, aliases, duplicate and reserved rows.
+  if (name.includes("\\") || !files.delete(name)) reject();
+}
+if (files.size) reject();
+NODE
+}
+
+# Only an installer-owned tree may be reused or repaired. A damaged tree
+# can be a subset of the incoming package, never a container for other data.
+owned_install() {
+  node - "$VERSION_DIR" "$PREFIX" "$LINK" "$VERSION" "$1" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [root, prefix, link, version, candidate] = process.argv.slice(2);
+const reject = () => process.exit(1);
+if (!fs.lstatSync(root).isDirectory()) reject();
+const provenance = path.join(root, ".provenance.json");
+if (!fs.lstatSync(provenance).isFile() || fs.lstatSync(provenance).nlink !== 1) reject();
+const record = JSON.parse(fs.readFileSync(provenance, "utf8"));
+if (record.formatVersion !== 1 || record.product !== "nexus-code" ||
+    !["installer", "upgrade"].includes(record.method) || record.managed !== true ||
+    record.prefix !== prefix || record.installedPath !== root ||
+    record.version !== version || record.binPath !== link ||
+    !/^[0-9a-f]{64}$/.test(record.archiveSha256)) reject();
+  // These are metadata checks on the provenance record (fields, file type and
+  // link count); they do not cryptographically authenticate the record.
+  // When repairing an existing tree, require prior ownership evidence for any
+  // installed file whose path is also present in the incoming archive: a row
+  // in the installed manifest or byte-identical content. An incoming path by
+  // itself never proves the installed file is installer-owned.
+  if (candidate) {
+    const owned = new Set();
+    try {
+      for (const row of fs.readFileSync(path.join(root, "MANIFEST.sha256"), "utf8").split(/\r?\n/)) {
+        const match = row.match(/^[0-9a-f]{64} [ *](.+)$/i);
+        if (match) owned.add(match[1].replace(/^\.\//, ""));
+      }
+    } catch {}
+    const sameContent = (a, b) => {
+      try { return fs.readFileSync(a).equals(fs.readFileSync(b)); } catch { return false; }
+    };
+    function check(dir) {
+      for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+        const name = path.join(dir, entry.name);
+        if (name === ".provenance.json") continue;
+        const expected = fs.lstatSync(path.join(candidate, name));
+        if (entry.isDirectory() && expected.isDirectory()) { check(name); continue; }
+        if (!entry.isFile() || !expected.isFile()) reject();
+        if (name === "MANIFEST.sha256") continue;
+        if (!owned.has(name) && !sameContent(path.join(root, name), path.join(candidate, name))) reject();
+      }
+    }
+    check("");
+  }
+NODE
+}
+
+if [ -e "$VERSION_DIR" ] || [ -L "$VERSION_DIR" ]; then
+  owned_install "" 2>/dev/null || fail "cannot establish ownership of $VERSION_DIR; left it unchanged."
+fi
+
 NEEDS_EXTRACT=1
 if [ -d "$VERSION_DIR" ] && [ "$FORCE" != "1" ]; then
   if [ -x "$VERSION_DIR/bin/nexus" ] && \
      [ -x "$VERSION_DIR/lib/core/harness-core" ] && \
      [ -x "$VERSION_DIR/lib/core/nexus-tui" ] && \
      [ "$(cat "$VERSION_DIR/VERSION" 2>/dev/null || true)" = "$VERSION" ]; then
-    if [ -f "$VERSION_DIR/MANIFEST.sha256" ]; then
+    if check_inventory "$VERSION_DIR" reuse; then
       if [ "$SHA256_TOOL" = "sha256sum" ]; then
         if (cd "$VERSION_DIR" && sha256sum --check --status MANIFEST.sha256 2>/dev/null); then
           NEEDS_EXTRACT=0
@@ -596,16 +801,16 @@ NODE
 fi
 
 if [ "$NEEDS_EXTRACT" = "1" ]; then
-  mkdir -p "$TMP/unpack"
-  tar -xzf "$LOCAL_ARCHIVE" -C "$TMP/unpack" || fail "archive extraction failed."
-  PACKAGE="$TMP/unpack/nexus"
+  STAGE=$(mktemp -d "$PREFIX/lib/nexus/.install.XXXXXX") || fail "cannot stage the package beside its destination."
+  mkdir "$STAGE/unpack"
+  tar -xzf "$LOCAL_ARCHIVE" -C "$STAGE/unpack" || fail "archive extraction failed."
+  PACKAGE="$STAGE/unpack/nexus"
   [ -x "$PACKAGE/bin/nexus" ] && [ -x "$PACKAGE/lib/core/harness-core" ] && [ -x "$PACKAGE/lib/core/nexus-tui" ] && [ "$(cat "$PACKAGE/VERSION" 2>/dev/null || true)" = "$VERSION" ] || fail "release archive is incomplete or has a mismatched version."
-  if [ -f "$PACKAGE/MANIFEST.sha256" ]; then
-    if [ "$SHA256_TOOL" = "sha256sum" ]; then
-      (cd "$PACKAGE" && sha256sum --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
-    else
-      (cd "$PACKAGE" && shasum -a 256 --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
-    fi
+  check_inventory "$PACKAGE" candidate || fail "release archive is missing a complete, valid manifest."
+  if [ "$SHA256_TOOL" = "sha256sum" ]; then
+    (cd "$PACKAGE" && sha256sum --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
+  else
+    (cd "$PACKAGE" && shasum -a 256 --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
   fi
   PACKAGE_VERSION_OUTPUT=$("$PACKAGE/bin/nexus" --version 2>&1) || fail "release binary failed its pre-install self-test."
   PACKAGE_VERSION_REPORTED=$(printf '%s\n' "$PACKAGE_VERSION_OUTPUT" | sed -n '1s/[[:space:]].*$//p')
@@ -630,13 +835,10 @@ const compatible = data.schemaVersion === 1 && data.product === "nexus-code" &&
 if (!compatible) process.exit(1);
 NODE
   fi
-  # A rename persists the directory entry, not file data: flush the extracted
-  # package before it replaces anything, or a power loss can leave 0-byte files.
-  sync
-  rm -rf "$VERSION_DIR"
-  mv "$PACKAGE" "$VERSION_DIR"
-fi
-node - "$VERSION_DIR/compatibility.json" "$VERSION" "$PREFIX" "$VERSION_DIR" "$LINK" "$ARCHIVE" "$ARCHIVE_SHA256" "$VERSION_DIR/.provenance.json" <<'NODE'
+  if [ -e "$VERSION_DIR" ] || [ -L "$VERSION_DIR" ]; then
+    owned_install "$PACKAGE" 2>/dev/null || fail "cannot establish ownership of all contents of $VERSION_DIR; left it unchanged."
+  fi
+  node - "$PACKAGE/compatibility.json" "$VERSION" "$PREFIX" "$VERSION_DIR" "$LINK" "$ARCHIVE" "$ARCHIVE_SHA256" "$PACKAGE/.provenance.json" <<'NODE'
 const fs = require("node:fs");
 const [metadataPath, version, prefix, installedPath, binPath, archive, archiveSha256, output] = process.argv.slice(2);
 let metadata = null;
@@ -658,13 +860,25 @@ const record = {
 fs.writeFileSync(output, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o644 });
 fs.chmodSync(output, 0o644);
 NODE
-# Make the package move and provenance durable before the launcher points at
-# them, then make the launcher switch itself durable.
-sync
-NEXT="$BIN_DIR/.nexus-link.$$"
+  # Flush package data and provenance before activation. Keep the old
+  # tree under the private staging directory until the real launcher works.
+  sync
+  ACTIVATING=1
+  if [ -d "$VERSION_DIR" ]; then
+    mv "$VERSION_DIR" "$STAGE/previous"
+    sync
+  fi
+  mv "$PACKAGE" "$VERSION_DIR"
+  sync
+fi
+ACTIVATING=1
+NEXT="$BIN_DIR/.nexus-link.$LOCK_TOKEN"
 ln -s "$VERSION_DIR/bin/nexus" "$NEXT"
 mv -f "$NEXT" "$LINK"
 sync
+VERSION_OUTPUT=$("$LINK" --version) || fail "installed launcher failed its version check."
+[ "$(printf '%s\n' "$VERSION_OUTPUT" | sed -n '1s/[[:space:]].*$//p')" = "$NORMALIZED_VERSION" ] || fail "installed launcher reported a different version."
+ACTIVATING=0
 good "Installed Nexus Code $VERSION in $VERSION_DIR"
 
 # INS-1: PATH setup is opt-in. Default prints a hint and writes nothing.
@@ -673,4 +887,4 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
   printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
 fi
 note "Run 'nexus --help' to get started."
-"$LINK" --version
+printf '%s\n' "$VERSION_OUTPUT"
