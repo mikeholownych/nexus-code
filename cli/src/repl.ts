@@ -1,4 +1,5 @@
 import { parsePruneKeepArgs } from "./checkpoint.js";
+import { forkCutNote } from "./core/fork_start.js";
 import { isLegacyWorktreeArgs, isReadOnlyWorktreeArgs, relocationAfter, runWorktreeCommandAsync, tokenizeWorktreeArgs } from "./worktrunk/command.js";
 import { providerCompleter } from "./worktrunk/provider.js";
 import * as readline from "node:readline/promises";
@@ -1394,7 +1395,7 @@ export class InteractiveRepl {
                 this.currentSessionId = sess.id;
                 const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
                 if (archiveNotice) console.log(pc.yellow(archiveNotice));
-                console.log(pc.green(`✔ Forked ${source} at message ${forked.atMessage} into ${pc.bold(forked.id)}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.\n`));
+                console.log(pc.green(`✔ Forked ${source} at message ${forked.atMessage} into ${pc.bold(forked.id)}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.${forkCutNote(forked)}\n`));
               }
             } catch (err: any) {
               console.log(pc.red(`Failed to fork session: ${formatDiagnosticForOutput(err)}\n`));

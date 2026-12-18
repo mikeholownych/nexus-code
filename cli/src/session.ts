@@ -17,7 +17,7 @@ import {
 import { withStateStoreGuard } from "./core/state_store_guard.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { isManagedWorktreePath, isNamedWorktreePath, protectArchivedMessages } from "./core/persistence_protection.js";
-import { insertedBlockPresent, isCompactionRecord } from "./core/compaction_record.js";
+import { auditCompaction, insertedBlockPresent, isCompactionRecord } from "./core/compaction_record.js";
 import { appendLinesDurably, readArchiveLines, type ArchiveRead, ensurePrivateDir, writePrivateFile } from "./core/durable_file.js";
 import { DEFAULT_RETENTION_MAX_SIZE_BYTES } from "./core/retention.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
@@ -88,20 +88,87 @@ function randomBase36Suffix(length: number): string {
   return suffix;
 }
 
-/** The longest prefix of `messages` no longer than `n` that does not end inside a tool exchange (a call without all its results). */
+/**
+ * The longest prefix of the first `n` messages that is a run of complete tool exchanges, checked from the first
+ * message: the prefix stops before the first call left without all its results and before a result that answers
+ * no call. A partial fork cuts here, because it cannot tell which later messages build on the broken exchange.
+ */
 function completeExchangePrefix(messages: ChatMessage[], n: number): number {
-  let end = n;
-  while (end > 1) {
+  const pending = new Set<string>();
+  let end = 0;
+  for (let i = 0; i < n; i++) {
+    const message = messages[i];
+    if (message.role === "tool") {
+      if (!message.tool_call_id || !pending.delete(message.tool_call_id)) break;
+    } else {
+      if (pending.size) break;
+      if (message.role === "assistant" && message.tool_calls) {
+        for (const call of message.tool_calls) {
+          if (typeof call?.id !== "string" || !call.id || pending.has(call.id)) return end;
+          pending.add(call.id);
+        }
+      }
+    }
+    if (!pending.size) end = i + 1;
+  }
+  return end;
+}
+
+/**
+ * A whole fork keeps the source as it is, as before: it drops only an unanswered exchange at the very end, which a
+ * provider would reject. A call cancelled earlier and followed by later turns stays, as it does in the source.
+ */
+function trimUnansweredTail(messages: ChatMessage[]): number {
+  let end = messages.length;
+  while (end > 0) {
     let owner = end - 1;
     while (owner > 0 && messages[owner].role === "tool") owner--;
     const head = messages[owner];
     const calls = head.role === "assistant" ? head.tool_calls ?? [] : [];
-    if (!calls.length) return end;
     const answered = new Set(messages.slice(owner + 1, end).filter((x) => x.role === "tool").map((x) => x.tool_call_id));
     if (calls.every((c) => answered.has(c.id))) return end;
     end = owner;
   }
   return end;
+}
+
+function forkCompactionIds(history?: SessionData["history"] & { committedCompactions?: unknown }): string[] {
+  for (const count of [history?.compactions, history?.archivedMessages]) {
+    if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) {
+      throw new Error("Cannot fork with invalid compaction history counts.");
+    }
+  }
+  const ids = history?.committedCompactions;
+  if (ids === undefined) return [];
+  if (!Array.isArray(ids) || !ids.every(id => typeof id === "string" && id.length) || new Set(ids).size !== ids.length) {
+    throw new Error("Cannot fork with invalid committed compaction IDs.");
+  }
+  return ids;
+}
+
+function retainedCompactions(committed: string[], read: ArchiveRead<ChatMessage>, messages: ChatMessage[], whole: boolean): string[] {
+  if (read.missingCompactions.length || read.unreadableLines) {
+    throw new Error("Cannot fork with missing or unreadable compaction archive data.");
+  }
+  return committed.filter((c) => {
+    const group = read.byCompaction?.get(c);
+    if (!group) throw new Error("Cannot fork without the committed compaction archive.");
+    const { record } = group;
+    // Older archives lack a summary witness. They can be copied intact,
+    // but a partial fork cannot prove which originals precede the cut.
+    if (whole && record === undefined) return true;
+    if (!isCompactionRecord(record) || auditCompaction(c, record, group.messages).status !== "ok") {
+      throw new Error("Cannot verify the compaction archive for this fork.");
+    }
+    const block = record.inserted;
+    if (whole && block === null) return true;
+    if (!block || !Number.isSafeInteger(block.at) || block.at < 0 ||
+        !Number.isSafeInteger(block.count) || block.count < 1 ||
+        typeof block.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(block.sha256)) {
+      throw new Error("Cannot determine the compaction summary boundary for this fork.");
+    }
+    return insertedBlockPresent(record, messages);
+  });
 }
 
 export class SessionManager {
@@ -376,7 +443,9 @@ export class SessionManager {
 
   /**
    * RD-6: forks a saved session into a new id holding its conversation up to `atMessage` (default: all of it). The
-   * source is only read. The cut backs up to the last complete tool exchange. Compactions whose summary is still in the
+   * source is only read. A fork of the whole conversation keeps all of it except an unanswered tool exchange at the
+   * end; a partial cut backs up to the last complete tool exchange before the first broken one. `requested` is the
+   * point asked for, so a caller can tell the operator when `atMessage` is earlier. Compactions whose summary is still in the
    * kept conversation keep their record and archive lines (copied verbatim, so resume's audit still verifies them);
    * a compaction whose summary the cut removed is left out, rather than letting resume "undo" it into history the
    * operator did not choose. A bound source gets a new isolated worktree at the same branch and workspace snapshot.
@@ -384,7 +453,7 @@ export class SessionManager {
    * which a truncated fork never reached.
    */
   public forkSession(sourceId: string, options: { atMessage?: number; newId?: string } = {}): {
-    id: string; sourceId: string; atMessage: number; compactions: number; worktreePath?: string; branch?: string;
+    id: string; sourceId: string; atMessage: number; requested: number; compactions: number; worktreePath?: string; branch?: string;
   } {
     return withStateStoreGuard(this.sessionsDir, () => {
       const source = this.loadSession(sourceId);
@@ -392,7 +461,8 @@ export class SessionManager {
       const total = source.messages.length;
       const asked = options.atMessage ?? total;
       if (!Number.isInteger(asked) || asked < 1 || asked > total) throw new Error(`The fork point must be a whole number between 1 and ${total}.`);
-      const atMessage = completeExchangePrefix(source.messages, asked);
+      const atMessage = asked === total ? trimUnansweredTail(source.messages) : completeExchangePrefix(source.messages, asked);
+      if (!atMessage) throw new Error("Cannot fork before the first complete tool exchange.");
       const whole = atMessage === total;
       const messages = source.messages.slice(0, atMessage);
       const id = options.newId ?? this.generateSessionId();
@@ -400,26 +470,30 @@ export class SessionManager {
       if (this.stateManager.hasTaskState(id) || fs.existsSync(this.archivedHistoryPath(id))) throw new Error(`Session ${id} already exists.`);
 
       let forkWorktree: { manager: WorktreeManager; taskId: string; worktreePath: string; branch: string; createdAt: string } | undefined;
-      const committed: string[] = Array.isArray((source.history as any)?.committedCompactions) ? (source.history as any).committedCompactions.filter((c: unknown): c is string => typeof c === "string") : [];
+      const committed = forkCompactionIds(source.history);
       const read = this.readArchivedHistory(source.id, new Set(committed));
-      const kept = committed.filter((c) => {
-        const record = read.byCompaction?.get(c)?.record;
-        return !isCompactionRecord(record) || insertedBlockPresent(record, messages);
-      });
+      const kept = retainedCompactions(committed, read, messages, whole);
+      const legacyCount = Math.max(0, (source.history?.compactions ?? 0) - committed.length);
+      if ((!whole && legacyCount > 0) || ((legacyCount || source.history?.archivedMessages) && !read.messages.length)) {
+        throw new Error("Cannot establish the legacy compaction archive boundary.");
+      }
+      const compactions = kept.length + legacyCount;
       // The archive goes first: a record never names a compaction whose originals are not already on disk.
       const keep = new Set(kept);
       const lines: string[] = [];
       let archivedMessages = 0;
-      let raw = "";
-      try { raw = fs.readFileSync(this.archivedHistoryPath(source.id), "utf8"); } catch {}
+      const raw = read.messages.length ? fs.readFileSync(this.archivedHistoryPath(source.id), "utf8") : "";
       for (const line of raw.split("\n")) {
         if (!line.trim()) continue;
-        let parsed: { compactionId?: string };
-        try { parsed = JSON.parse(line); } catch { continue; }
+        const parsed: { compactionId?: string } = JSON.parse(line);
+        if (!whole && parsed.compactionId === undefined) {
+          throw new Error("Cannot determine a partial fork boundary for an untagged archive.");
+        }
         if (parsed.compactionId !== undefined && !keep.has(parsed.compactionId)) continue;
         lines.push(line);
         archivedMessages++;
       }
+      const history = { complete: compactions === 0 && !archivedMessages, compactions, archivedMessages, committedCompactions: kept };
       const at = new Date().toISOString();
       const archivePath = this.archivedHistoryPath(id);
       if (lines.length) this.assertSessionArchiveCapacity(lines);
@@ -445,7 +519,7 @@ export class SessionManager {
             kind: "task" as const,
             bindingVersion: WORKTREE_BINDING_VERSION,
           } } : {}),
-          history: { complete: kept.length === 0, compactions: kept.length, archivedMessages, committedCompactions: kept } as any,
+          history,
           ...(source.findings !== undefined ? { findings: source.findings } : {}),
           ...(source.durableNotes !== undefined ? { durableNotes: source.durableNotes } : {}),
           ...(source.activePlan ? { activePlan: source.activePlan } : {}),
@@ -464,7 +538,7 @@ export class SessionManager {
         throw err;
       }
       return {
-        id, sourceId: source.id, atMessage, compactions: kept.length,
+        id, sourceId: source.id, atMessage, requested: asked, compactions,
         ...(forkWorktree ? { worktreePath: forkWorktree.worktreePath, branch: forkWorktree.branch } : {}),
       };
     });
