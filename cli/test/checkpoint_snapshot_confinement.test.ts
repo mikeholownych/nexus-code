@@ -6,6 +6,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import mutableFs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as crypto from "node:crypto";
@@ -174,3 +176,56 @@ test("a legitimate snapshot is still pruned", () => {
     assert.equal(fs.existsSync(path.join(cpDir, "cp_1_abcd.json")), false);
   });
 });
+
+for (const git of [false, true]) {
+  for (const phase of ["before rename", "after rename", "directory sync"] as const) {
+    test(`DR119 ${git ? "Git" : "plain"} publication failure ${phase} preserves exactly the published resources`, () => {
+      withSetup(git, ({ ws, cm, cpDir }) => {
+        const run = (...args: string[]) => execFileSync("git", args, { cwd: ws, encoding: "utf8" }).trim();
+        if (git) run("commit", "--allow-empty", "-qm", "base");
+        const file = path.join(ws, "draft");
+        fs.writeFileSync(file, "first");
+        const first = cm.createCheckpoint("first");
+        const original = fs.readFileSync(path.join(cpDir, first.id + ".json"));
+        fs.writeFileSync(file, "second");
+        const rename = mutableFs.renameSync;
+        const sync = mutableFs.fsyncSync;
+        let published = false;
+        const fail = () => { throw Object.assign(new Error("injected publication failure"), { code: "EIO" }); };
+        try {
+          mutableFs.renameSync = (from, to) => {
+            if (path.dirname(String(to)) !== cpDir || !String(to).endsWith(".json")) return rename(from, to);
+            if (phase === "before rename") fail();
+            rename(from, to);
+            published = true;
+            if (phase === "after rename") fail();
+          };
+          mutableFs.fsyncSync = fd => {
+            if (published && phase === "directory sync" && fs.fstatSync(fd).isDirectory()) fail();
+            sync(fd);
+          };
+          syncBuiltinESMExports();
+          assert.throws(() => cm.createCheckpoint("second"),
+            phase === "before rename" ? /injected publication failure/ : /published.*durability/i);
+        } finally {
+          mutableFs.renameSync = rename;
+          mutableFs.fsyncSync = sync;
+          syncBuiltinESMExports();
+        }
+        const reopened = new CheckpointManager(ws);
+        const records = reopened.listCheckpoints();
+        const ids = records.map(record => record.id).sort();
+        assert.equal(ids.length, phase === "before rename" ? 1 : 2);
+        assert.deepEqual(fs.readdirSync(path.join(cpDir, "snapshots")).sort(), ids);
+        if (git) assert.deepEqual(run("for-each-ref", "--format=%(refname:strip=3)", "refs/nexus/checkpoints/").split("\n").sort(), ids);
+        assert.deepEqual(fs.readFileSync(path.join(cpDir, first.id + ".json")), original);
+        for (const record of records) {
+          const result = reopened.restore(record.id);
+          assert.ok(result.success, result.message);
+          assert.equal(fs.readFileSync(file, "utf8"), record.name);
+        }
+        assert.ok(reopened.createCheckpoint("retry").id);
+      });
+    });
+  }
+}

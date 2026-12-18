@@ -12,7 +12,7 @@ import {
   redactForPersistence,
   SensitivePersistenceError,
 } from "./core/persistence_protection.js";
-import { ensurePrivateDir, writePrivateFile } from "./core/durable_file.js";
+import { createNewPrivateDir, ensurePrivateDir, fsyncDirectoryDurably, writePrivateFile } from "./core/durable_file.js";
 
 interface SnapshotEntry {
   kind: "file" | "symlink";
@@ -1047,6 +1047,8 @@ export class CheckpointManager {
     const allowSensitive = options.allowSensitive === true;
     const rand = Math.random().toString(36).slice(2, 6);
     const id = `cp_${Date.now()}_${rand}`;
+    const targetFile = path.join(this.checkpointDir, `${id}.json`);
+    if (lstatOrAbsent(targetFile)) throw new Error("Checkpoint ID already exists; retry with a fresh ID");
     const desc = redactForPersistence(name || `Checkpoint at ${new Date().toLocaleTimeString()}`);
     const timestamp = new Date().toISOString();
 
@@ -1078,7 +1080,7 @@ export class CheckpointManager {
         // This is a point-in-time guard; Git exposes no atomic lock spanning
         // stash creation and publication of this separate checkpoint ref.
         this.assertGitIndexUnlocked();
-        execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", `refs/nexus/checkpoints/${id}`, captured], {
+        execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", `refs/nexus/checkpoints/${id}`, captured, ""], {
           cwd: this.workspace,
           stdio: "ignore",
           env: hookGuardEnv,
@@ -1096,44 +1098,67 @@ export class CheckpointManager {
       }
     }
 
-    if (untrackedPaths.length > 0 || !gitRef) {
-      const snapTarget = path.join(this.checkpointDir, "snapshots", id);
-      try {
-        if (gitRef) {
-          this.copyUntrackedEntries(untrackedPaths, this.workspace, snapTarget, allowSensitive);
-        } else {
-          untrackedPaths = this.workspaceSnapshotPaths(this.workspace);
-          this.assertUntrackedEntriesSafe(untrackedPaths, this.workspace, allowSensitive);
-          untrackedFileModes = this.captureUntrackedFileModes(untrackedPaths, this.workspace);
-          this.copyUntrackedEntries(untrackedPaths, this.workspace, snapTarget, allowSensitive);
-        }
-        snapshotManifest.entries = this.snapshotEntries(untrackedPaths, snapTarget);
-        snapshotDir = snapTarget;
-      } catch (error) {
-        try {
-          fs.rmSync(snapTarget, { recursive: true, force: true });
-          if (gitRef) execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "-d", `refs/nexus/checkpoints/${id}`], { cwd: this.workspace, stdio: "ignore", env: envWithoutConfiguredHooks(this.workspace, ["reference-transaction"]) });
-        } catch {}
-        throw error;
-      }
+    if (!this.isGit) {
+      // Refuse a sensitive tree before creating a snapshot directory. A later
+      // rollback would remove the snapshot id and still leave `snapshots/`.
+      untrackedPaths = this.workspaceSnapshotPaths(this.workspace);
+      this.assertUntrackedEntriesSafe(untrackedPaths, this.workspace, allowSensitive);
+      untrackedFileModes = this.captureUntrackedFileModes(untrackedPaths, this.workspace);
     }
 
-    const checkpoint: CheckpointInfo = {
-      schemaVersion: 1,
-      snapshotManifest,
-      id,
-      name: desc,
-      timestamp,
-      workspace: this.workspace,
-      gitRef,
-      snapshotDir,
-      ...(allowSensitive ? { allowSensitive: true } : {}),
-      ...(this.isGit || snapshotDir ? { untrackedFiles: untrackedPaths, untrackedFileModes } : {}),
-    };
+    try {
+      if (untrackedPaths.length > 0 || !gitRef) {
+        const parent = path.join(this.checkpointDir, "snapshots");
+        ensurePrivateDir(parent);
+        const snapTarget = path.join(parent, id);
+        // Own the directory before populating it or considering it for rollback.
+        createNewPrivateDir(snapTarget);
+        snapshotDir = snapTarget;
+        this.copyUntrackedEntries(untrackedPaths, this.workspace, snapTarget, allowSensitive);
+        snapshotManifest.entries = this.snapshotEntries(untrackedPaths, snapTarget);
+      }
 
-    const targetFile = path.join(this.checkpointDir, `${id}.json`);
-    writePrivateFile(targetFile, JSON.stringify(checkpoint, null, 2), { durable: true });
-    return checkpoint;
+      const checkpoint: CheckpointInfo = {
+        schemaVersion: 1,
+        snapshotManifest,
+        id,
+        name: desc,
+        timestamp,
+        workspace: this.workspace,
+        gitRef,
+        snapshotDir,
+        ...(allowSensitive ? { allowSensitive: true } : {}),
+        untrackedFiles: untrackedPaths,
+        untrackedFileModes,
+      };
+      writePrivateFile(targetFile, JSON.stringify(checkpoint, null, 2), { durable: true });
+      // The private writer's directory sync is best effort. Confirm the rename
+      // before reporting durable publication to the caller.
+      fsyncDirectoryDurably(this.checkpointDir);
+      return checkpoint;
+    } catch (error) {
+      // A writer may fail after the atomic rename. Never tear down resources
+      // behind a visible record or one whose publication cannot be determined.
+      if (lstatOrAbsent(targetFile))
+        throw new Error(`Checkpoint ${id} was published but durability is uncertain. Inspect it before retrying.`, { cause: error });
+      const failures: string[] = [];
+      if (snapshotDir) {
+        try { fs.rmSync(snapshotDir, { recursive: true, force: true }); }
+        catch { failures.push("snapshot"); }
+      }
+      if (gitRef) {
+        try {
+          execFileSync("git", ["-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "-d", `refs/nexus/checkpoints/${id}`, gitRef], {
+            cwd: this.workspace,
+            stdio: "ignore",
+            env: envWithoutConfiguredHooks(this.workspace, ["reference-transaction"]),
+          });
+        } catch { failures.push("Git ref"); }
+      }
+      if (failures.length)
+        throw new Error(`Checkpoint ${id} failed before publication. Inspect the remaining ${failures.join(" and ")}.`, { cause: error });
+      throw error;
+    }
   }
 
   public getCheckpointDir(): string {
@@ -1312,7 +1337,9 @@ export class CheckpointManager {
       if (target.gitRef) {
         const refs = base?.gitRef ? [base.gitRef, target.gitRef] : [target.gitRef];
         const diffEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
-        tracked = execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", ...refs, "--", ".", ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env: diffEnv });
+        tracked = execFileSync("git", [
+          "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", ...refs, "--", ".",
+        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env: diffEnv });
       }
       const index = target.snapshotManifest?.git?.index;
       const baseIndex = base?.snapshotManifest?.git?.index;
