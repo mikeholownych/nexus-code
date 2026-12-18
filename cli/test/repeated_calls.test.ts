@@ -409,6 +409,32 @@ describe("duplicate read guard: a read of something that changed is a new read",
     }
   });
 
+  test("DR152 follows literal shell operands and the command working directory", () => {
+    const guard = new DuplicateReads();
+    fs.mkdirSync(path.join(dir, "sub"));
+    for (const file of ["root", "sub/root", "x", "x y", " x", "x "]) {
+      fs.writeFileSync(path.join(dir, file), file);
+    }
+    let seq = 0;
+    for (const [command, cwd, file] of [
+      ["cat root", "sub", "sub/root"],
+      ["cat 'x y'", ".", "x y"],
+      ['head -n 2 " x"', ".", " x"],
+      ["tail -n 2 'x '", ".", "x "],
+    ]) {
+      const query = () => asked(guard, call(String(++seq), "run_command", { command, cwd }));
+      assert.equal(query(), undefined);
+      assert.match(query()!, /^Duplicate/);
+      fs.appendFileSync(path.join(dir, file), "changed");
+      assert.equal(query(), undefined);
+    }
+    for (const command of ["cat x root", "cat x*", "cat $FILE"]) {
+      const query = () => asked(guard, call(String(++seq), "run_command", { command }));
+      assert.equal(query(), undefined);
+      assert.equal(query(), undefined);
+    }
+  });
+
   test("a log that grows between two identical tails is read again", () => {
     const log = path.join(dir, "build.log");
     fs.writeFileSync(log, "line 1\n");
