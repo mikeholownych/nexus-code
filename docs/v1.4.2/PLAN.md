@@ -197,6 +197,10 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[DONE - codex] [owner: codex] DR118 D241, D242** Follow DR117 at `97af404ed`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `cli/test/slash_router.test.ts`, `docs/v1.4.2/PLAN.md`. Compare saved and current entry types, content hashes and modes without printing untracked bytes. Restrict tracked comparisons to the literal workspace and disclose incomplete coverage. The slash handler already relays nonempty comparisons, so verify it through the router without changing its interface. Implementation ee334bf3d.
+
+Five cases failed before the fix. Each Node 22.24.0 and 24.11.1 run passed 135/135 checkpoint tests and 41/42 router tests without the worker. With the matching native build selected, router passed 42/42 per version. CLI build exit 0. Combined Rust tree e90d31bfc passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR117 D239, D240** Follow DR116 at `07837d9b8`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/STATE_COMPATIBILITY.md`, `docs/v1.4.2/PLAN.md`. Version the snapshot manifest to detect file or link substitution and bind the separate Git index and working trees. Preserve unversioned recovery with an explicit warning. Implementation 97af404ed.
 
 Nine regressions reproduced and the clean merge control passed before the fix. All six checkpoint files passed 131/131 per Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree e90d31bfc passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
