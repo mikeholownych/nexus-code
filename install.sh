@@ -5,8 +5,6 @@ REPO=mikeholownych/nexus-code
 BASE=${NEXUS_RELEASE_BASE_URL:-"https://github.com/$REPO/releases"}
 VERSION=${NEXUS_VERSION:-latest}
 PREFIX=${NEXUS_PREFIX:-"$HOME/.local"}
-BIN_DIR="$PREFIX/bin"
-LINK="$BIN_DIR/nexus"
 
 # Network timeouts (seconds). Override with NEXUS_CONNECT_TIMEOUT / NEXUS_MAX_TIME.
 CONNECT_TIMEOUT=${NEXUS_CONNECT_TIMEOUT:-15}
@@ -67,8 +65,8 @@ EOF
 install_single_binary() {
   src=$1
   [ -f "$src" ] || fail "binary not found at $src"
-  sbin="$PREFIX/bin"
-  slink="$sbin/nexus"
+  sbin=$BIN_DIR
+  slink=$LINK
   mkdir -p "$sbin"
   if [ -e "$slink" ] && [ ! -L "$slink" ]; then
     fail "$slink exists and is not a symlink; left it unchanged."
@@ -87,17 +85,25 @@ install_single_binary() {
 }
 
 modify_path() {
+  shell_name=$(basename "${SHELL:-/bin/sh}")
+  # Quote literal paths for both Bourne shells and fish. Fish also interprets
+  # paired backslashes inside single quotes.
+  quoted=$(node - "$BIN_DIR" "$shell_name" <<'NODE'
+let [, , dir, shell] = process.argv;
+if (shell === "fish") dir = dir.replaceAll("\\", "\\\\");
+process.stdout.write("'" + dir.replaceAll("'", "'\\''") + "'");
+NODE
+)
+  cmd="case \":\$PATH:\" in *:$quoted:*) ;; *) export PATH=$quoted:\"\$PATH\" ;; esac"
+  if [ "$shell_name" = fish ]; then cmd="fish_add_path --path $quoted"; fi
   if [ "$MODIFY_PATH" != "1" ]; then
-    note "Add this to your shell profile if needed: export PATH=\"$BIN_DIR:\$PATH\""
+    note "Add this to your shell profile if needed: $cmd"
     return 0
   fi
-  shell_name=$(basename "${SHELL:-/bin/sh}")
-  cmd="export PATH=$BIN_DIR:\$PATH"
   config=
   case "$shell_name" in
     fish)
       config=${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish
-      cmd="fish_add_path $BIN_DIR"
       ;;
     zsh)
       for f in "${ZDOTDIR:-$HOME}/.zshrc" "${ZDOTDIR:-$HOME}/.zshenv" "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.zshrc" "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.zshenv"; do
@@ -265,6 +271,17 @@ elif command -v shasum >/dev/null 2>&1; then
 else
   fail "sha256sum or shasum is required."
 fi
+
+# Resolve flags and environment once, before consulting any installation state.
+PREFIX=$(node - "$PREFIX" <<'NODE'
+const selected = process.argv[2];
+const absolute = require("node:path").resolve(selected);
+if (!selected || /[:\r\n]/.test(absolute)) process.exit(1);
+process.stdout.write(absolute);
+NODE
+) || fail "prefix must be a nonempty path without colons or line breaks."
+BIN_DIR="$PREFIX/bin"
+LINK="$BIN_DIR/nexus"
 
 # INS-6: detect an existing package-manager install or a source checkout before
 # writing anything. Read-only; --force overrides with a loud warning.
@@ -592,7 +609,7 @@ else
 fi
 
 if [ "$BINARY_MODE" = "1" ]; then
-  note "build provenance attestation skipped in --binary mode; the SHA-256 checksum was verified."
+  note "build provenance attestation skipped in --binary mode."
 elif [ "$VERIFY_ATTESTATION" != "0" ] && [ -n "$TRUSTED_GH" ]; then
   if "$TRUSTED_GH" attestation verify "$LOCAL_ARCHIVE" -R "$REPO" >/dev/null 2>&1 && \
      "$TRUSTED_GH" attestation verify "$SHA_PATH" -R "$REPO" >/dev/null 2>&1; then
@@ -607,8 +624,6 @@ elif [ "$VERIFY_ATTESTATION" = "auto" ]; then
 fi
 
 VERSION_DIR="$PREFIX/lib/nexus/$VERSION"
-BIN_DIR="$PREFIX/bin"
-LINK="$BIN_DIR/nexus"
 mkdir -p "$PREFIX/lib/nexus" "$BIN_DIR"
 if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
   fail "$LINK exists and is not a symlink; left it unchanged."
@@ -618,13 +633,51 @@ if [ -L "$LINK" ]; then
   case "$OLD" in "$PREFIX/lib/nexus/"*) ;; *) fail "$LINK points outside the Nexus installation; left it unchanged." ;; esac
 fi
 
+# A checksum tool checks listed rows only. Match the managed uninstaller's
+# complete file inventory before trusting either the candidate or a cached copy.
+check_inventory() {
+  node - "$1" "$2" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [root, mode] = process.argv.slice(2);
+const manifest = "MANIFEST.sha256";
+const provenance = ".provenance.json";
+const reject = () => process.exit(1);
+if (!fs.lstatSync(root).isDirectory()) reject();
+const files = new Set();
+function visit(dir) {
+  for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+    const name = path.join(dir, entry.name);
+    if (entry.isDirectory()) visit(name);
+    else if (entry.isFile()) files.add(name);
+    else reject(); // Release packages contain regular files and directories only.
+  }
+}
+visit("");
+if (!files.delete(manifest)) reject();
+if (mode === "reuse") {
+  if (!files.delete(provenance)) reject();
+} else if (fs.existsSync(path.join(root, provenance))) reject();
+const rows = fs.readFileSync(path.join(root, manifest), "utf8").split(/\r?\n/);
+for (const row of rows) {
+  if (!row) continue;
+  const match = row.match(/^[0-9a-f]{64} [ *](.+)$/i);
+  if (!match) reject();
+  const name = match[1].replace(/^\.\//, "");
+  // Exact membership rejects escapes, aliases, duplicate and reserved rows.
+  if (name.includes("\\") || !files.delete(name)) reject();
+}
+if (files.size) reject();
+NODE
+}
+
 NEEDS_EXTRACT=1
 if [ -d "$VERSION_DIR" ] && [ "$FORCE" != "1" ]; then
   if [ -x "$VERSION_DIR/bin/nexus" ] && \
      [ -x "$VERSION_DIR/lib/core/harness-core" ] && \
      [ -x "$VERSION_DIR/lib/core/nexus-tui" ] && \
      [ "$(cat "$VERSION_DIR/VERSION" 2>/dev/null || true)" = "$VERSION" ]; then
-    if [ -f "$VERSION_DIR/MANIFEST.sha256" ]; then
+    if check_inventory "$VERSION_DIR" reuse; then
       if [ "$SHA256_TOOL" = "sha256sum" ]; then
         if (cd "$VERSION_DIR" && sha256sum --check --status MANIFEST.sha256 2>/dev/null); then
           NEEDS_EXTRACT=0
@@ -656,12 +709,11 @@ if [ "$NEEDS_EXTRACT" = "1" ]; then
   tar -xzf "$LOCAL_ARCHIVE" -C "$TMP/unpack" || fail "archive extraction failed."
   PACKAGE="$TMP/unpack/nexus"
   [ -x "$PACKAGE/bin/nexus" ] && [ -x "$PACKAGE/lib/core/harness-core" ] && [ -x "$PACKAGE/lib/core/nexus-tui" ] && [ "$(cat "$PACKAGE/VERSION" 2>/dev/null || true)" = "$VERSION" ] || fail "release archive is incomplete or has a mismatched version."
-  if [ -f "$PACKAGE/MANIFEST.sha256" ]; then
-    if [ "$SHA256_TOOL" = "sha256sum" ]; then
-      (cd "$PACKAGE" && sha256sum --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
-    else
-      (cd "$PACKAGE" && shasum -a 256 --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
-    fi
+  check_inventory "$PACKAGE" candidate || fail "release archive is missing a complete, valid manifest."
+  if [ "$SHA256_TOOL" = "sha256sum" ]; then
+    (cd "$PACKAGE" && sha256sum --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
+  else
+    (cd "$PACKAGE" && shasum -a 256 --check --status MANIFEST.sha256) || fail "release archive failed manifest checksum verification."
   fi
   PACKAGE_VERSION_OUTPUT=$("$PACKAGE/bin/nexus" --version 2>&1) || fail "release binary failed its pre-install self-test."
   PACKAGE_VERSION_REPORTED=$(printf '%s\n' "$PACKAGE_VERSION_OUTPUT" | sed -n '1s/[[:space:]].*$//p')
@@ -721,6 +773,8 @@ NEXT="$BIN_DIR/.nexus-link.$$"
 ln -s "$VERSION_DIR/bin/nexus" "$NEXT"
 mv -f "$NEXT" "$LINK"
 sync
+VERSION_OUTPUT=$("$LINK" --version) || fail "installed launcher failed its version check."
+[ "$(printf '%s\n' "$VERSION_OUTPUT" | sed -n '1s/[[:space:]].*$//p')" = "$NORMALIZED_VERSION" ] || fail "installed launcher reported a different version."
 good "Installed Nexus Code $VERSION in $VERSION_DIR"
 
 # INS-1: PATH setup is opt-in. Default prints a hint and writes nothing.
@@ -729,4 +783,4 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
   printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
 fi
 note "Run 'nexus --help' to get started."
-"$LINK" --version
+printf '%s\n' "$VERSION_OUTPUT"
