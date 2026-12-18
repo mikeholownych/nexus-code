@@ -295,6 +295,51 @@ NODE
     dir=$(dirname "$dir")
   done
 }
+# Match upgrade, rollback and uninstall. Publish a complete owner record
+# without replacing another process's lock, even in --force mode.
+UPGRADE_LOCK="$PREFIX/lib/nexus/.upgrade.lock"
+LOCK_TOKEN=$(node -p 'require("node:crypto").randomUUID()')
+release_install_lock() {
+  node - "$UPGRADE_LOCK" "$LOCK_TOKEN" "$$" <<'NODE' || warn "could not release the installer lock"
+const fs = require("node:fs");
+const [, , file, token, pid] = process.argv;
+try {
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile()) process.exit(0);
+  const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (owner.pid === Number(pid) && owner.token === token && fs.lstatSync(file).ino === stat.ino) fs.unlinkSync(file);
+} catch (err) { if (err.code !== "ENOENT") throw err; }
+NODE
+}
+trap release_install_lock EXIT
+trap 'exit 129' HUP
+if ! node - "$UPGRADE_LOCK" "$LOCK_TOKEN" "$$" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const [, , file, token, pid] = process.argv;
+const dir = path.dirname(file);
+const prefix = path.dirname(path.dirname(dir));
+fs.mkdirSync(prefix, { recursive: true });
+for (const parent of [path.dirname(dir), dir]) {
+  try { fs.mkdirSync(parent); } catch (err) { if (err.code !== "EEXIST") throw err; }
+  if (!fs.lstatSync(parent).isDirectory()) throw new Error("redirected install directory");
+}
+const tmp = file + "." + token;
+let boot;
+try { boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch {}
+const fd = fs.openSync(tmp, "wx", 0o600);
+try {
+  fs.writeFileSync(fd, JSON.stringify({ pid: Number(pid), token, boot }));
+  fs.fsyncSync(fd);
+  fs.linkSync(tmp, file);
+}
+catch (err) { if (err.code !== "EEXIST") throw err; process.exitCode = 1; }
+finally { fs.closeSync(fd); fs.unlinkSync(tmp); }
+NODE
+then
+  trap - EXIT
+  fail "cannot acquire upgrade lock at $UPGRADE_LOCK; another launcher update may be in progress."
+fi
 detect_install_conflicts
 
 # An in-flight `nexus upgrade` owns this journal and the launcher symlink. A
@@ -401,7 +446,7 @@ else
     }
     API_TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-api.XXXXXX") || fail "could not create temporary directory."
     api_cleanup() { rm -rf "$API_TMP"; }
-    trap api_cleanup EXIT HUP
+    trap 'api_cleanup; release_install_lock' EXIT
     arm_signal_exits
 
     section "Resolving latest stable release…"
@@ -429,7 +474,7 @@ else
       fail "could not query GitHub releases API (HTTP $LATEST_CODE); network failure or host unreachable."
     fi
     rm -rf "$API_TMP"
-    trap - EXIT HUP INT TERM
+    trap release_install_lock EXIT
     arm_signal_exits
   fi
   if [ "$PLATFORM_KEY" = "linux-x86_64" ]; then
@@ -445,7 +490,7 @@ fi
 URL="$BASE/download/$VERSION"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/nexus-install.XXXXXX") || fail "could not create temporary directory."
 cleanup() { rm -rf "$TMP"; }
-trap cleanup EXIT HUP
+trap 'cleanup; release_install_lock' EXIT
 arm_signal_exits
 
 if [ "$BINARY_MODE" = "1" ]; then
