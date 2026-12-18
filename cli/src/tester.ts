@@ -68,6 +68,41 @@ function unittestLayout(root: string): DiscoveredVerifier | null {
   return null;
 }
 
+function selectPytestConfig(root: string): string | null | undefined {
+  const present = (file: string): boolean => {
+    try {
+      fs.lstatSync(path.join(root, file));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const hasSection = (file: string, matcher: RegExp): boolean => {
+    try {
+      return fs.readFileSync(path.join(root, file), "utf8").split(/\r?\n/).some((line) => matcher.test(line.trim()));
+    } catch {
+      return false;
+    }
+  };
+  for (const [file, matcher] of [
+    ["pytest.ini", null],
+    [".pytest.ini", null],
+    ["pyproject.toml", /^\[tool\.pytest(?:\.ini_options)?\]$/],
+    ["tox.ini", /^\[pytest\]$/],
+    ["setup.cfg", /^\[tool:pytest\]$/],
+  ] as const) {
+    if (!present(file)) continue;
+    if (!isSafeWorkspaceFile(root, file)) return null;
+    if (matcher === null || hasSection(file, matcher)) return file;
+  }
+  for (const fallback of ["pyproject.toml", "setup.py"]) {
+    if (!present(fallback)) continue;
+    if (!isSafeWorkspaceFile(root, fallback)) return null;
+    return fallback;
+  }
+  return undefined;
+}
+
 export interface DiscoveredVerifier {
   command: string;
   /** Repository file that justifies selecting this verifier. */
@@ -108,32 +143,35 @@ export function discoverVerifier(workspace: string, filterPattern?: string): Dis
     };
   }
 
-  const npmTest = (pkgRel: string): boolean => {
+  for (const pkgRel of ["package.json", "cli/package.json"]) {
+    if (!has(pkgRel)) continue;
+    let script: unknown;
     try {
-      const pkg = JSON.parse(fs.readFileSync(path.join(root, pkgRel), "utf-8"));
-      const script = pkg?.scripts?.test;
-      return typeof script === "string" && script.trim().length > 0 && !/no test specified/i.test(script);
+      script = JSON.parse(fs.readFileSync(path.join(root, pkgRel), "utf-8"))?.scripts?.test;
     } catch {
-      return false;
+      continue;
     }
-  };
-  if (has("package.json") && npmTest("package.json")) {
-    return {
-      command: filter ? `npm test -- -t "${filter}"` : "npm test",
-      evidence: "package.json:scripts.test",
-    };
-  }
-  if (has("cli/package.json") && npmTest("cli/package.json")) {
-    return {
-      command: filter ? `npm --prefix cli test -- -t "${filter}"` : "npm --prefix cli test",
-      evidence: "cli/package.json:scripts.test",
-    };
+    if (typeof script !== "string" || !script.trim() || /no test specified/i.test(script)) continue;
+    const command = pkgRel === "package.json" ? "npm test" : "npm --prefix cli test";
+    const evidence = pkgRel + ":scripts.test";
+    if (!filter) return { command, evidence };
+    // npm appends arguments. A Node flag after a positional path would be
+    // interpreted as another file, and a compound script may target a different runner.
+    if (/^node\s+--test(?:\s+--(?:test-reporter|test-concurrency|import|require)(?:=|\s+)[\w./-]+)*$/.test(script.trim())) {
+      return { command: command + ' -- --test-name-pattern="' + filter + '"', evidence };
+    }
+    if (/^(?:jest|vitest)(?:\s+[\w./=-]+)*$/.test(script.trim())) {
+      return { command: command + ' -- -t "' + filter + '"', evidence };
+    }
+    throw new Error("Test filtering is unavailable for " + evidence + ". Run the full suite without a filter.");
   }
 
-  if (has("pyproject.toml") || has("setup.py")) {
+  const pytestConfig = selectPytestConfig(root);
+  if (pytestConfig === null) return null;
+  if (pytestConfig) {
     return {
-      command: filter ? `python3 -m pytest -k "${filter}"` : "python3 -m pytest",
-      evidence: has("pyproject.toml") ? "pyproject.toml" : "setup.py",
+      command: filter ? 'python3 -m pytest -k "' + filter + '"' : "python3 -m pytest",
+      evidence: pytestConfig,
     };
   }
   if (has("go.mod")) {
@@ -589,14 +627,13 @@ export function describeVerifier(workspace: string, commandOverride?: string): V
       }
     } catch {}
   } else if (/^(?:pytest(?:\s|$)|python\d?(?:\.\d+)?\s+-m\s+pytest(?:\s|$))/.test(command)) {
-    for (const p of ["pytest.ini", "pyproject.toml", "setup.cfg"]) {
-      if (has(p)) {
-        try {
-          script = fs.readFileSync(path.join(root, p), "utf-8");
-          if (evidence === "configured") evidence = p;
-          break;
-        } catch {}
-      }
+    const p = selectPytestConfig(root);
+    if (p === null) return null;
+    if (p) {
+      try {
+        script = fs.readFileSync(path.join(root, p), "utf-8");
+        if (evidence === "configured") evidence = p;
+      } catch {}
     }
   }
 

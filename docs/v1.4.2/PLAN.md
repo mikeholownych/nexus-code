@@ -117,6 +117,8 @@ DR66 scope update — Also cover `cli/test/convergence_invariants.test.ts` after
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR67 D129–131** after #1447 at `d8fc55508`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Count each unittest and TAP report independently and recognize quiet pytest summaries.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR68 D132–133** after DR67 at `2850aff38`. Scope `cli/src/tester.ts`, `cli/test/tester_discovery.test.ts` and `docs/v1.4.2/PLAN.md`. Honor pytest configuration and pass only supported npm test filters.
+
 ## Operator priorities
 
 **[IN_PROGRESS - codex] [owner: codex] DR75 · D148–149** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/composer.rs`, `core/src/bin/nexus_tui/live_view.rs` as needed, `docs/v1.4.2/PLAN.md` and DR75 evidence. Restore grapheme boundaries and stable explicit newline layout.
