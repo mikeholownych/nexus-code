@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { ApplicationCore } from "../src/core/app.js";
-import { SidecarServer } from "../src/sidecar.js";
+import { SidecarServer, formatSafeSidecarEvent } from "../src/sidecar.js";
 import { EvidenceLedger } from "../src/evidence.js";
 import { countDiffLines, unifiedDiff, visibleControls } from "../src/file_diff.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
@@ -453,4 +453,15 @@ describe("activity, read-only doctor while busy, and saved state", () => {
       execSync("true");
     });
   });
+});
+
+test("a cancelled steering echo stays bounded even when the client retains more text", () => {
+  for (const length of [63_999, 64_000, 64_001, 65_003]) {
+    const text = "x".repeat(length - 3) + "END";
+    const event = formatSafeSidecarEvent({ type: "steer.ack", id: "g1", status: "cancelled", message: "Not applied", text });
+    assert.ok(event);
+    const wire = JSON.parse(JSON.stringify(event));
+    assert.equal(wire.id, "g1");
+    assert.equal(wire.text, length <= 64_000 ? text : text.slice(0, 64_000) + `…[truncated ${length - 64_000} chars]`);
+  }
 });
