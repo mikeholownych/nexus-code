@@ -202,7 +202,7 @@ async function runAction(env: Record<string, string>): Promise<ActionRun> {
   const summary = path.join(dir, "summary");
   try {
     const result = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
-      const child = spawn("bash", [script], {
+      const child = spawn("bash", ["--noprofile", "--norc", "-eo", "pipefail", script], {
         cwd: dir,
         env: {
           ...clean, HOME: home, TMPDIR: dir, XDG_CONFIG_HOME: path.join(home, ".config"), XDG_DATA_HOME: path.join(home, ".local", "share"), XDG_STATE_HOME: path.join(home, ".local", "state"), XDG_CACHE_HOME: path.join(home, ".cache"),
@@ -348,4 +348,54 @@ test("verify action: with sandbox: bwrap a real fix is VERIFIED and the receipt 
     assert.deepEqual(confined.receipt.sandbox, { requested: true, engine: "bwrap", network: false, profile: "default" });
     assert.deepEqual(confined.receipt.runs.map((ran: any) => ran.sandboxed), [true, true]);
   });
+});
+
+test("DR12 runner Bash preserves verify evidence and only tolerates confirmed BLOCKED", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "verify results "));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const shim = path.join(dir, "nexus");
+  fs.writeFileSync(shim, `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in --receipt=*) if [ "$WRITE" = yes ]; then printf '%s' "$DOC" > "\${arg#--receipt=}"; fi;; esac
+done
+printf '%s' "$DOC"
+exit "$CODE"
+`, { mode: 0o700 });
+  let count = 0;
+  const run = (code: number, verdict: string, fail = "false", receipt = "") => {
+    const outputs = path.join(dir, "outputs-" + ++count);
+    const summary = path.join(dir, "summary-" + count);
+    const doc = verdict ? JSON.stringify({ verdict, count }) : "invalid";
+    const result = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail"], {
+      input: runBlocks(ACTION)[1], encoding: "utf8", cwd: dir,
+      env: { PATH: process.env.PATH, HOME: dir, NEXUS: shim, DOC: doc, CODE: String(code), WRITE: verdict ? "yes" : "no",
+        NEXUS_VERIFY_BASE: "HEAD", NEXUS_VERIFY_TEMP: dir, NEXUS_VERIFY_RECEIPT: receipt,
+        NEXUS_VERIFY_FAIL_ON_BLOCKED: fail, GITHUB_OUTPUT: outputs, GITHUB_STEP_SUMMARY: summary },
+    });
+    const exempt = code === 3 && verdict === "BLOCKED" && fail === "false";
+    assert.equal(result.status, exempt ? 0 : code, result.stderr);
+    const fields = Object.fromEntries(fs.readFileSync(outputs, "utf8").trimEnd().split("\n").map(line => line.split("=")));
+    assert.equal(fields["exit-code"], String(code));
+    assert.equal(fields.verdict, verdict);
+    assert.equal(fields.blocked, String(verdict === "BLOCKED"));
+    assert.ok(fs.readFileSync(summary, "utf8").includes("(exit " + code + ")"));
+    if (verdict) assert.equal(fs.readFileSync(fields["receipt-path"], "utf8"), doc);
+    else assert.equal(fields["receipt-path"], "");
+    return fields["receipt-path"];
+  };
+  const first = run(0, "VERIFIED");
+  const original = fs.readFileSync(first, "utf8");
+  assert.notEqual(run(0, "VERIFIED"), first);
+  run(2, "");
+  assert.equal(fs.readFileSync(first, "utf8"), original);
+  const explicit = path.join(dir, "saved receipt.json");
+  assert.equal(run(1, "FAILED", "false", explicit), explicit);
+  const prior = fs.readFileSync(explicit, "utf8");
+  run(2, "", "false", explicit);
+  assert.equal(fs.readFileSync(explicit, "utf8"), prior);
+  run(3, "BLOCKED", "true");
+  run(3, "BLOCKED", "false");
+  run(3, "");
+  run(3, "FAILED");
+  run(1, "BLOCKED");
 });

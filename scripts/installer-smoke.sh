@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 INSTALLER=${1:?usage: installer-smoke.sh INSTALLER ARCHIVE}
+INSTALLER=$(cd "$(dirname "$INSTALLER")" && pwd)/$(basename "$INSTALLER")
 ARCHIVE=${2:?usage: installer-smoke.sh INSTALLER ARCHIVE}
 TMP=$(mktemp -d)
 SERVER_PID=
@@ -15,6 +16,19 @@ export NEXUS_VERIFY_ATTESTATION=0
 mkdir -p "$TMP/release/download/$VERSION" "$TMP/prefix/bin"
 cp "$ARCHIVE" "$TMP/release/download/$VERSION/$NAME"
 (cd "$TMP/release/download/$VERSION" && sha256sum "$NAME" > SHA256SUMS)
+# A live upgrade can own the prefix before publishing its journal.
+mkdir -p "$TMP/prefix/lib/nexus"
+lock="$TMP/prefix/lib/nexus/.upgrade.lock"
+printf '{"pid":%s,"token":"fixture"}' "$$" > "$lock"
+cp "$lock" "$TMP/expected-lock"
+if NEXUS_PREFIX="$TMP/prefix" sh "$INSTALLER" --force --binary "$ARCHIVE" > "$TMP/locked.out" 2>&1; then
+  echo "installer ignored a live upgrade lock" >&2
+  exit 1
+fi
+grep -q 'upgrade lock' "$TMP/locked.out"
+cmp "$TMP/expected-lock" "$lock"
+[ ! -e "$TMP/prefix/lib/nexus/$VERSION" ] && [ ! -L "$TMP/prefix/bin/nexus" ] || exit 1
+rm "$lock"
 # Create the log before starting the server: the backgrounded redirect may not have created it by the
 # first poll, and under `set -e` a failed sed on a missing file aborts the script (exit 2).
 : > "$TMP/http.log"
@@ -127,6 +141,13 @@ assert.equal(record.archive, archive);
 assert.match(record.archiveSha256, /^[a-f0-9]{64}$/);
 assert.equal(record.archiveSha256, crypto.createHash("sha256").update(fs.readFileSync(archivePath)).digest("hex"));
 NODE
+# A subset of valid checksums must not authorize reuse of a managed install.
+manifest="$TMP/prefix/lib/nexus/$VERSION/MANIFEST.sha256"
+cp "$manifest" "$TMP/full-manifest"
+sed '1d' "$TMP/full-manifest" > "$manifest"
+run_installer
+cmp "$TMP/full-manifest" "$manifest" || { echo "incomplete manifest was reused" >&2; exit 1; }
+
 # A same-version install is reused only when its recorded package digest matches the downloaded archive.
 node - "$TMP/prefix/lib/nexus/$VERSION/.provenance.json" <<'NODE'
 const fs = require("node:fs");
@@ -135,12 +156,12 @@ const record = JSON.parse(fs.readFileSync(file, "utf8"));
 record.archiveSha256 = "0".repeat(64);
 fs.writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
 NODE
-printf 'stale-package-content\n' > "$TMP/prefix/lib/nexus/$VERSION/stale.txt"
 run_installer
-if [ -e "$TMP/prefix/lib/nexus/$VERSION/stale.txt" ]; then
-  echo "installer reused a version directory with a different archive digest" >&2
-  exit 1
-fi
+cmp "$TMP/full-manifest" "$manifest"
+node - "$TMP/prefix/lib/nexus/$VERSION/.provenance.json" <<'NODE'
+const record = JSON.parse(require("node:fs").readFileSync(process.argv[2], "utf8"));
+if (record.archiveSha256 === "0".repeat(64)) throw new Error("stale package was reused");
+NODE
 
 # ACC-PKG-05: bad tag v1.2.3/../x is rejected before network
 if NEXUS_VERSION="v1.2.3/../x" sh "$INSTALLER" > "$TMP/bad-tag.out" 2>&1; then
@@ -191,9 +212,18 @@ if [ -f "$DELETED" ]; then
 fi
 
 # ACC-PKG-05: NEXUS_FORCE=1 forces re-extraction even when intact
-printf 'extraneous-file\n' > "$TMP/prefix/lib/nexus/$VERSION/extra.txt"
+cp "$TMP/prefix/lib/nexus/$VERSION/.provenance.json" "$TMP/before-force"
 NEXUS_FORCE=1 run_installer
-[ ! -f "$TMP/prefix/lib/nexus/$VERSION/extra.txt" ] || { echo "NEXUS_FORCE=1 failed to clean reinstall" >&2; exit 1; }
+cmp "$TMP/before-force" "$TMP/prefix/lib/nexus/$VERSION/.provenance.json"
+extra="$TMP/prefix/lib/nexus/$VERSION/extra.txt"
+printf 'operator data\n' > "$extra"
+if NEXUS_FORCE=1 run_installer > "$TMP/mixed.out" 2>&1; then
+  echo "forced install replaced a mixed directory" >&2
+  exit 1
+fi
+grep -q 'ownership' "$TMP/mixed.out"
+grep -qx 'operator data' "$extra"
+rm "$extra"
 
 # ACC-PKG-05: no-version with only prereleases prints the latest-prerelease hint
 mkdir -p "$TMP/release/api"
@@ -425,6 +455,28 @@ if ! HOME="$BINHOME" NEXUS_PREFIX="$TMP/bin-prefix" \
   echo "--binary archive install failed" >&2; cat "$TMP/bin1.out" >&2; exit 1
 fi
 "$TMP/bin-prefix/bin/nexus" --version | grep -F "${VERSION#v}" >/dev/null || { echo "--binary version mismatch" >&2; exit 1; }
+# Resolve a relative flag against the installer cwd exactly once. Reinstall,
+# then use a different cwd for launch and compare persisted absolute paths.
+(
+  cd "$TMP"
+  for attempt in 1 2; do
+    HOME="$BINHOME" NEXUS_PREFIX="$TMP/wrong" sh "$INSTALLER" --prefix "relative prefix" \
+      --binary "$TMP/release/download/$VERSION/$NAME" > "$TMP/relative-$attempt.out" 2>&1
+  done
+  cd "$BINHOME"
+  "$TMP/relative prefix/bin/nexus" --version | grep -F "${VERSION#v}" >/dev/null
+  node - "$TMP/relative prefix" "$VERSION" <<'NODE'
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const [, , prefix, version] = process.argv;
+const root = prefix + "/lib/nexus/" + version;
+const record = JSON.parse(fs.readFileSync(root + "/.provenance.json", "utf8"));
+assert.equal(record.prefix, prefix);
+assert.equal(record.installedPath, root);
+assert.equal(record.binPath, prefix + "/bin/nexus");
+assert.equal(fs.readlinkSync(record.binPath), root + "/bin/nexus");
+NODE
+)
 mkdir -p "$TMP/badbin"
 cp "$TMP/release/download/$VERSION/$NAME" "$TMP/badbin/$NAME"
 printf 'bad  %s\n' "$NAME" > "$TMP/badbin/SHA256SUMS"
