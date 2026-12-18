@@ -276,6 +276,8 @@ Combined 2262fd435 passed app and doctor 75/75 on Node 22 and 24 with a fresh lo
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR92 · D184–185** from `da4ac8588`. Scope `cli/src/worktrunk/core.ts`, `cli/src/worktrunk/merge.ts`, `cli/test/worktrunk_review.test.ts`, `cli/test/worktrunk_merge.test.ts`, `docs/WORKTREES.md`, `docs/v1.4.2/PLAN.md`. Require exact integration evidence against a stable target for automatic deletion.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR96 · D193–194** after #1441 at `6c07aaa8e`. Scope `cli/src/worktrunk/core.ts`, `cli/test/worktrunk_core.test.ts`, `cli/test/worktrunk_review.test.ts`, `docs/v1.4.2/PLAN.md`. Retire deleted branch settings and verify existing worktrees before reuse.
+
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR93 · D186–188** after #1440 at `1bfe7027c`. Scope `cli/src/worktrunk/core.ts`, `cli/src/worktrunk/merge.ts`, `cli/test/worktrunk_merge.test.ts`, `cli/test/worktrunk_review.test.ts` and `docs/v1.4.2/PLAN.md`. Preserve offline task registrations, late ignored output and unfinished operations.
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR94 · D189–190** after #1441 at `6c07aaa8e`. Scope `cli/src/worktrunk/merge.ts`, `cli/src/worktrunk/verification.ts`, `cli/test/worktrunk_merge.test.ts`, `cli/test/worktrunk_receipt.test.ts`, `docs/WORKTREES.md`, `docs/v1.4.2/PLAN.md`. Preserve staged content and replay commits without patch-ID skipping.
