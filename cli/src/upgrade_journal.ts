@@ -639,7 +639,7 @@ function anchorFor(target: string, root: string): string {
 
 /** External state roots must be canonical because restore rejects a redirected configured root. */
 function stateAnchorFor(stateDir: string, homeDir: string): string {
-  const anchor = stateAnchorFor(stateDir, homeDir);
+  const anchor = anchorFor(stateDir, homeDir);
   if (anchor === stateDir) {
     try {
       if (fs.realpathSync(stateDir) !== path.resolve(stateDir)) throw new Error("State root is redirected");
