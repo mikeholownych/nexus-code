@@ -259,7 +259,7 @@ test("DR155 recovers a stale installer lock held by a dead process and the next 
   const f = archiveFixture(t);
   f.pack(f.rows);
   const lock = path.join(path.dirname(f.installRoot), ".upgrade.lock");
-  const deadPid = Number(spawnSync("sh", ["-c", "echo $$"], { encoding: "utf8" }).stdout.trim());
+  const deadPid = Number(spawnSync("sh", ["-c", "echo $$"], { encoding: "utf8", env: { ...process.env, HOME: f.home } }).stdout.trim());
   fs.mkdirSync(path.dirname(lock), { recursive: true });
   fs.writeFileSync(lock, JSON.stringify({ pid: deadPid, token: "stale-token", boot: "stale-boot" }));
   f.run(true);
