@@ -834,7 +834,6 @@ interface WorkerChannel {
   pending: Map<number, { resolve: (res: ExecutionResult) => void; timeoutTimer: NodeJS.Timeout; toolName: string }>;
   buffer: string;
   handshakePromise: Promise<{ version: string; protocol: number }> | null;
-  handshakeError: Error | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
   cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
@@ -845,7 +844,20 @@ interface FallbackWorker {
   stopped: Promise<void>;
 }
 
-const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, handshakeError: null, cleanupByProcess: new Map() });
+function fileVersionReply(output: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(output);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Legacy workers may return plain text. Never substitute the current disk version.
+  }
+}
+
+function workerDigest(value: Record<string, unknown>): string | undefined {
+  return typeof value.content_sha256 === "string" ? value.content_sha256 : undefined;
+}
+
+const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, cleanupByProcess: new Map() });
 
 function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform !== "win32" && worker.pid !== undefined) {
@@ -1126,6 +1138,9 @@ export class RustCoreBridge {
         this.workerBoxCache = { key, engine: launch.engine };
       }
 
+      // The RPC protocol uses stdout only. Drain diagnostics without retaining
+      // potentially sensitive bytes or blocking a worker on a full stderr pipe.
+      child.stderr?.resume();
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
         this.handleRpcStdout(channel, chunk);
@@ -1221,7 +1236,6 @@ export class RustCoreBridge {
     }
     channel.pending.clear();
     channel.handshakePromise = null;
-    channel.handshakeError = null;
 
     try {
       worker.stdin?.end();
@@ -1254,11 +1268,22 @@ export class RustCoreBridge {
           clearTimeout(timeoutTimer);
           channel.pending.delete(reqId);
 
-          if (msg.error) {
+          // RpcResponse (core/src/main.rs) omits the unused field. A null
+          // result and an empty string are both valid payloads.
+          const hasResult = Object.hasOwn(msg, "result");
+          const hasError = Object.hasOwn(msg, "error");
+          if (hasResult === hasError || (hasError && typeof msg.error !== "string")) {
             resolve({
               success: false,
               output: "",
-              error: typeof msg.error === "string" ? msg.error : JSON.stringify(msg.error),
+              outcomeUnknown: true,
+              error: `Invalid RPC reply for '${toolName}': expected exactly one result or string error (result unknown)`,
+            });
+          } else if (hasError) {
+            resolve({
+              success: false,
+              output: "",
+              error: msg.error,
             });
           } else {
             const outStr = typeof msg.result === "string"
@@ -1326,7 +1351,6 @@ export class RustCoreBridge {
   public resetHandshake(): void {
     for (const channel of [this.channels.primary, this.channels.files]) {
       channel.handshakePromise = null;
-      channel.handshakeError = null;
     }
   }
 
@@ -1335,55 +1359,51 @@ export class RustCoreBridge {
    * version and release version via the `hello` JSON-RPC method.
    */
   public async ensureHandshake(channel: WorkerChannel = this.channelFor("read_file")): Promise<{ version: string; protocol: number }> {
-    if (channel.handshakeError) {
-      throw channel.handshakeError;
-    }
     if (channel.handshakePromise) {
       return channel.handshakePromise;
     }
 
-    channel.handshakePromise = (async () => {
-      try {
-        const result = await this.executeViaRpc("hello", {}, { ignoreTurnSignal: true, channel });
-        if (!result) {
-          throw new Error("Failed to communicate with core engine during startup handshake.");
-        }
-        if (!result.success) {
-          throw new Error(`Core engine handshake failed: ${result.error || "Unknown error"}`);
-        }
-        let data: any;
-        try {
-          data = JSON.parse(result.output);
-        } catch {
-          throw new Error(`Invalid JSON in core engine hello handshake response: ${result.output}`);
-        }
-        const coreProtocol = data.protocol;
-        const coreVersion = data.version;
-        const expectedVersion = getBuildIdentity().version;
-
-        if (coreProtocol !== CORE_PROTOCOL_VERSION) {
-          throw new Error(
-            `Engine protocol mismatch: core engine reports protocol ${coreProtocol}, but CLI expects ${CORE_PROTOCOL_VERSION}. Run 'make build' to update.`
-          );
-        }
-        if (expectedVersion !== "unknown" && coreVersion !== expectedVersion) {
-          throw new Error(
-            `Engine version mismatch: core engine reports version ${coreVersion}, but CLI is ${expectedVersion}. Run 'make build' to update.`
-          );
-        }
-        // CS-10 phase 2: a worker launched as the files worker must say it refuses commands. A core that ignores
-        // `--files-only` would otherwise be trusted with the role.
-        if (this.roleOf(channel) === "files" && data.files_only !== true) {
-          throw new Error("Engine role mismatch: the files worker did not report files-only mode. Run 'make build' to update the core.");
-        }
-        return { version: coreVersion, protocol: coreProtocol };
-      } catch (err: any) {
-        channel.handshakeError = err;
-        this.cleanupChannel(channel);
-        throw err;
+    const handshake = (async () => {
+      const result = await this.executeViaRpc("hello", {}, { ignoreTurnSignal: true, channel });
+      if (!result) {
+        throw new Error("Failed to communicate with core engine during startup handshake.");
       }
-    })();
+      if (!result.success) {
+        throw new Error(`Core engine handshake failed: ${result.error || "Unknown error"}`);
+      }
+      let data: { protocol: number; version: string; files_only?: boolean };
+      try {
+        data = JSON.parse(result.output);
+      } catch {
+        throw new Error(`Invalid JSON in core engine hello handshake response: ${result.output}`);
+      }
+      const coreProtocol = data.protocol;
+      const coreVersion = data.version;
+      const expectedVersion = getBuildIdentity().version;
 
+      if (coreProtocol !== CORE_PROTOCOL_VERSION) {
+        throw new Error(
+          `Engine protocol mismatch: core engine reports protocol ${coreProtocol}, but CLI expects ${CORE_PROTOCOL_VERSION}. Run 'make build' to update.`
+        );
+      }
+      if (expectedVersion !== "unknown" && coreVersion !== expectedVersion) {
+        throw new Error(
+          `Engine version mismatch: core engine reports version ${coreVersion}, but CLI is ${expectedVersion}. Run 'make build' to update.`
+        );
+      }
+      // CS-10 phase 2: a worker launched as the files worker must say it refuses commands. A core that ignores
+      // `--files-only` would otherwise be trusted with the role.
+      if (this.roleOf(channel) === "files" && data.files_only !== true) {
+        throw new Error("Engine role mismatch: the files worker did not report files-only mode. Run 'make build' to update the core.");
+      }
+      return { version: coreVersion, protocol: coreProtocol };
+    })().catch((error: unknown) => {
+      // Disconnect may already have cleared this generation and started another.
+      if (channel.handshakePromise === handshake) this.cleanupChannel(channel);
+      throw error;
+    });
+
+    channel.handshakePromise = handshake;
     return channel.handshakePromise;
   }
 
@@ -1448,6 +1468,10 @@ export class RustCoreBridge {
         await this.ensureHandshake(channel);
       } catch (err: any) {
         return { success: false, output: "", error: err.message };
+      }
+      // Hello is shared, but this caller may have been cancelled while it waited.
+      if (signal?.aborted) {
+        return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
       }
     }
 
@@ -2279,17 +2303,21 @@ export class RustCoreBridge {
 
     const finalResult = applyNotice(rawResult);
 
-    // Update read/write optimistic baselines and classify concurrent failures
+    const requestedPath = typeof args.path === "string" ? args.path : "";
+    if (toolName === "read_file" && !finalResult.success && requestedPath) {
+      const missing = `FILE_NOT_FOUND: File does not exist: ${requestedPath}`;
+      if (finalResult.error === missing || finalResult.error === `Error executing read_file: ${missing}\n`) {
+        this.concurrency.recordWorkerVersion(requestedPath, "read", null);
+      }
+    }
     if (finalResult.success) {
-      if (toolName === "read_file" || toolName === "file_info") {
-        const p = String(args.path || "").trim();
-        if (p) this.concurrency.recordRead(p);
-      } else if (toolName === "batch_read" && Array.isArray(args.paths)) {
-        for (const p of args.paths) {
-          if (typeof p === "string" && p.trim()) this.concurrency.recordRead(p.trim());
-        }
+      if (toolName === "read_file" || toolName === "file_info" || toolName === "batch_read") {
+        this.recordReadVersions(toolName, args, finalResult.output);
       } else if (isFileMutation && mutationTarget) {
-        this.concurrency.recordWriteSuccess(mutationTarget);
+        const result = fileVersionReply(finalResult.output);
+        const deleted = toolName === "delete_file" && result?.status === "deleted";
+        this.concurrency.recordWorkerVersion(mutationTarget, "write",
+          result?.path === mutationTarget ? (deleted ? null : workerDigest(result)) : undefined);
         if (writePrecondition?.interveningExternalEdit || peerClaims.length > 0) {
           try {
             const parsed = JSON.parse(finalResult.output || "{}");
@@ -2321,6 +2349,22 @@ export class RustCoreBridge {
     }
 
     return finalResult;
+  }
+
+  private recordReadVersions(tool: string, args: Record<string, unknown>, output: string): void {
+    const result = fileVersionReply(output);
+    if (tool === "batch_read") {
+      if (!Array.isArray(result?.files) || !Array.isArray(args.paths)) return;
+      const requested = new Set(args.paths);
+      for (const entry of result.files) {
+        if (entry?.success === true && typeof entry.path === "string" && requested.has(entry.path)) {
+          this.concurrency.recordWorkerVersion(entry.path, "read", workerDigest(entry));
+        }
+      }
+    } else if (typeof args.path === "string" && result?.path === args.path) {
+      if (tool === "read_file") this.concurrency.recordWorkerVersion(args.path, "read", workerDigest(result));
+      else if (result.exists === false) this.concurrency.recordWorkerVersion(args.path, "read", null);
+    }
   }
 
   public async listServices(): Promise<Array<{ name: string; pgid: number; command: string }>> {
