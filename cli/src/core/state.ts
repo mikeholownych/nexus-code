@@ -1182,7 +1182,6 @@ export class DurableStateManager {
           ? "Operation outcome was unknown and its result was not recorded before the process stopped."
           : `Operation ${priorStatus === "failed" ? "failed" : "finished"}, but its result was not recorded before the process stopped.`;
       op.status = "interrupted";
-      op.outcomeUnknown = true;
       appendOperationRecord(state, op);
       state.unresolvedOperations = [{ ...op }];
       interruptedOp = { ...op };

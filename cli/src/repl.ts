@@ -321,18 +321,18 @@ export class InteractiveRepl {
     // The recovery fields live in the agent's durable checkpoint; the session record replaces the whole task record.
     const durableState = this.app.getTaskState();
     const decisionMap = new Map<string, NonNullable<typeof durableState.decisionHistory>[number]>();
-    for (const entry of [...(durableState.decisionHistory ?? []), ...this.agent.getDecisionHistory()]) {
+    for (const entry of [...(durableState.decisionHistory ?? []), ...(this.agent.getDecisionHistory?.() ?? [])]) {
       if (entry?.decisionId) decisionMap.set(entry.decisionId, entry);
     }
     const decisionHistory = [...decisionMap.values()];
-    const rawCurrent = this.agent.getCurrentOperation() ?? durableState.currentOperation ?? null;
+    const rawCurrent = this.agent.getCurrentOperation?.() ?? durableState.currentOperation ?? null;
     const resolvedByHistory = rawCurrent ? decisionHistory.some((entry) =>
       entry && (entry.invocationId === rawCurrent.invocationId || entry.retryOfInvocationId === rawCurrent.invocationId)
       && (entry.type === "no_effect" || entry.type === "retry_authorized" || entry.type === "abandon")) : false;
     const currentOperation = resolvedByHistory ? (durableState.currentOperation ?? null) : rawCurrent;
     const agentUnresolved = resolvedByHistory
       ? (durableState.unresolvedOperations ?? []).filter((entry) => entry.invocationId !== rawCurrent?.invocationId)
-      : this.agent.getUnresolvedOperations();
+      : this.agent.getUnresolvedOperations?.() ?? [];
     this.sessionManager.saveSession({
       id: this.currentSessionId,
       title: titlePrompt ? titlePrompt.slice(0, 60).replace(/\n/g, " ") : "Active Session",
