@@ -2065,3 +2065,94 @@ test("Git manifest restore refuses changed checkpoint ignore rules before Git mu
     cleanupGitRepo(repo);
   }
 });
+
+function checkpointInventory(repo: string) {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  const files = fs.readdirSync(repo, { recursive: true, encoding: "utf8" })
+    .filter(name => name.split(path.sep)[0] !== ".git").sort().map(name => {
+      const file = path.join(repo, name);
+      const stat = fs.lstatSync(file);
+      return [name, stat.mode, stat.isFile() ? fs.readFileSync(file) : undefined];
+    });
+  return { files, index: git("ls-files", "-s", "-z"), untracked: git("ls-files", "--others", "-z") };
+}
+
+for (const prefix of ["", "sub/"]) {
+  const label = prefix || "root";
+  test(`DR116 exact IDs precede names and ambiguous or blank queries refuse at ${label}`, t => {
+    const { repo, git } = gitRepo();
+    t.after(() => cleanupGitRepo(repo));
+    const workspace = path.join(repo, prefix);
+    fs.mkdirSync(workspace, { recursive: true });
+    const file = path.join(workspace, "version");
+    fs.writeFileSync(file, "first\n");
+    git("add", ".");
+    git("commit", "-qm", "version");
+    const manager = new CheckpointManager(workspace);
+    const first = manager.createCheckpoint("shared first");
+    fs.writeFileSync(file, "second\n");
+    const second = manager.createCheckpoint("shared follow " + first.id);
+    fs.writeFileSync(file, "third\n");
+    const before = checkpointInventory(repo);
+    for (const query of ["shared", " ", ""]) {
+      assert.equal(manager.getDiff(query).success, false);
+      assert.equal(manager.getDiff(first.id, query).success, false);
+      assert.equal(manager.restore(query).success, false);
+      assert.deepEqual(checkpointInventory(repo), before);
+    }
+    assert.match(manager.getDiff(first.id).diff, /-first/);
+    const abbreviation = second.id.slice(1);
+    assert.match(manager.getDiff(abbreviation).diff, /-second/);
+    // Tracked edits remain restorable when an exclude pattern matches the name.
+    fs.appendFileSync(path.join(repo, ".git/info/exclude"), "version\n");
+    fs.writeFileSync(path.join(workspace, "ordinary"), "after capture\n");
+    if (prefix) fs.writeFileSync(path.join(repo, ".gitignore"), "sibling-only/\n");
+    assert.ok(manager.restore(abbreviation).success);
+    assert.equal(fs.existsSync(path.join(workspace, "ordinary")), false);
+    assert.equal(fs.readFileSync(file, "utf8"), "second\n");
+    assert.ok(manager.restore(first.id).success);
+    assert.equal(fs.readFileSync(file, "utf8"), "first\n");
+  });
+
+  for (const scenario of ["ignore edit", "nested ignore edit", "ignored replacement", "plain to Git"]) {
+    test(`DR116 refuses ${scenario} before mutation at ${label}`, t => {
+      const { repo, git } = gitRepo();
+      t.after(() => cleanupGitRepo(repo));
+      const workspace = path.join(repo, prefix);
+      const base = scenario === "nested ignore edit" ? path.join(workspace, "nested") : workspace;
+      fs.mkdirSync(base, { recursive: true });
+      const target = path.join(base, "saved");
+      fs.writeFileSync(target, "saved\n");
+      const rules = path.join(base, ".gitignore");
+      fs.writeFileSync(rules, "# initial\n");
+      git("add", ".");
+      git("commit", "-qm", "capture");
+      if (scenario === "plain to Git") fs.rmSync(path.join(repo, ".git"), { recursive: true });
+      const manager = new CheckpointManager(workspace);
+      const cp = manager.createCheckpoint("before");
+      if (scenario === "plain to Git") {
+        git("init", "-q");
+        fs.writeFileSync(path.join(workspace, "added"), "staged\n");
+        git("add", ".");
+      }
+      if (scenario === "ignored replacement") {
+        git("rm", "--cached", "--", prefix + "saved");
+        fs.appendFileSync(path.join(repo, ".git/info/exclude"), "saved\n");
+      } else {
+        fs.appendFileSync(rules, "local/\n");
+        fs.mkdirSync(path.join(base, "local"));
+        fs.writeFileSync(path.join(base, "local/data"), "local\n");
+      }
+      fs.writeFileSync(target, "changed\n");
+      fs.chmodSync(target, 0o755);
+      fs.writeFileSync(path.join(workspace, "later"), "untracked\n");
+      const before = checkpointInventory(repo);
+      for (const current of [manager, new CheckpointManager(workspace)]) {
+        const result = current.restore(cp.id);
+        assert.equal(result.success, false, result.message);
+        assert.match(result.message, /ignor|repository|Git workspace/i);
+        assert.deepEqual(checkpointInventory(repo), before);
+      }
+    });
+  }
+}

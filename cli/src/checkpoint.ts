@@ -43,12 +43,13 @@ function gitNulEntries(output: Buffer): Buffer[] {
   return entries;
 }
 
-function isGitPathIgnored(workspace: string, relativePath: string): boolean {
+function isGitPathIgnored(workspace: string, relativePath: string, env?: NodeJS.ProcessEnv): boolean {
   const escapedPathspec = `./${relativePath.replace(/[\\*?\[\]]/g, (character) => `\\${character}`)}`;
   try {
     execFileSync("git", ["-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-q", "--", escapedPathspec], {
       cwd: workspace,
       stdio: "ignore",
+      env,
     });
     return true;
   } catch (error) {
@@ -124,6 +125,8 @@ export class CheckpointManager {
   private isGit: boolean = false;
   private repositoryRootCache: string | undefined;
   private workspacePrefixCache: string | undefined;
+  /** Set only while restore runs Git, so inspection commands use the same hook suppression as the mutation. */
+  private hookSuppression?: NodeJS.ProcessEnv;
 
   constructor(workspace: string) {
     this.workspace = path.resolve(workspace);
@@ -184,6 +187,7 @@ export class CheckpointManager {
       const gitPath = stripGitLineEnding(execFileSync("git", ["rev-parse", "--git-path", marker], {
         cwd: this.workspace,
         encoding: "utf8",
+        env: this.hookSuppression,
       }));
       const absolutePath = path.isAbsolute(gitPath) ? gitPath : path.resolve(this.workspace, gitPath);
       if (lstatOrAbsent(absolutePath)) {
@@ -215,7 +219,7 @@ export class CheckpointManager {
       if (blocked) continue;
       let ignored: boolean;
       try {
-        ignored = isGitPathIgnored(this.workspace, relativePath);
+        ignored = isGitPathIgnored(this.workspace, relativePath, this.hookSuppression);
       } catch {
         throw new Error("Checkpoint could not verify whether a staged addition is ignored; workspace was not changed");
       }
@@ -419,6 +423,7 @@ export class CheckpointManager {
       cwd: this.workspace,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: this.hookSuppression,
     })).map((entry) => entry.toString("utf8"));
     return paths.flatMap((gitPath) => {
       const relativePath = this.workspaceRelativeGitPath(gitPath);
@@ -665,6 +670,7 @@ export class CheckpointManager {
       cwd: this.workspace,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: this.hookSuppression,
     })).map((entry) => entry.toString("utf8")).flatMap((gitPath) => {
       const relativePath = this.workspaceRelativeGitPath(gitPath);
       return relativePath ? [relativePath] : [];
@@ -673,6 +679,7 @@ export class CheckpointManager {
       cwd: this.workspace,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: this.hookSuppression,
     })).map((entry) => entry.toString("utf8")).flatMap((gitPath) => {
       const relativePath = this.workspaceRelativeGitPath(gitPath);
       return relativePath ? [relativePath] : [];
@@ -721,6 +728,7 @@ export class CheckpointManager {
       cwd: this.gitRoot(),
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: this.hookSuppression,
     }));
     const decodedPaths = paths.map((entry) => entry.toString("utf8"));
     return decodedPaths.flatMap((gitPath) => {
@@ -735,6 +743,7 @@ export class CheckpointManager {
       cwd: root,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: this.hookSuppression,
     })).map((entry) => entry.toString("utf8")).flatMap((gitPath) => {
       const relativePath = this.workspaceRelativeGitPath(gitPath);
       return relativePath ? [relativePath] : [];
@@ -743,6 +752,7 @@ export class CheckpointManager {
       cwd: root,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: this.hookSuppression,
     })).map((entry) => entry.toString("utf8")).flatMap((gitPath) => {
       const relativePath = this.workspaceRelativeGitPath(gitPath);
       return relativePath ? [relativePath] : [];
@@ -807,15 +817,32 @@ export class CheckpointManager {
     const directoryTargets = relativePaths.filter((relativePath) =>
       lstatOrAbsent(path.join(this.workspace, relativePath))?.isDirectory(),
     );
-    if (directoryTargets.length === 0) return;
-
-    const changedPaths = gitNulEntries(execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-renames", "--name-only", "-z", gitRef, "--"], {
+    // Checkout can change which files clean -fd may remove even without
+    // a directory obstruction. Check the current rules before any mutation.
+    const hookGuardEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
+    const changedPaths = gitNulEntries(execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-renames", "--name-only", "-z", gitRef, "--", "."], {
       cwd: this.workspace,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: hookGuardEnv,
     })).map((entry) => entry.toString("utf8"));
     if (changedPaths.some((relativePath) => path.basename(relativePath) === ".gitignore")) {
       throw new Error("Checkpoint Git ignore rules differ from the current worktree");
+    }
+
+    // An ignored file can occupy a path removed from the index after capture.
+    // Ask Git for ignored *untracked* entries so ordinary tracked edits remain
+    // restorable even when an exclude pattern now matches their names.
+    const ignored = new Set(gitNulEntries(execFileSync("git", [
+      "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored",
+      "--exclude-standard", "--directory", "-z", "--", ".",
+    ], { cwd: this.workspace, encoding: "buffer", maxBuffer: 64 * 1024 * 1024, env: envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]) }))
+      .map(entry => entry.toString("utf8").replace(/\/$/, "")));
+    for (const target of relativePaths) {
+      for (let part = target; part && part !== "."; part = path.posix.dirname(part)) {
+        if (ignored.has(part)) throw new Error("Checkpoint restore refuses an ignored untracked collision at the destination; workspace was not changed");
+      }
+      if (ignored.has(".")) throw new Error("Checkpoint restore refuses an ignored workspace root as a collision ancestor; workspace was not changed");
     }
 
     for (const relativePath of directoryTargets) {
@@ -837,6 +864,7 @@ export class CheckpointManager {
       cwd: this.workspace,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: this.hookSuppression,
     }));
 
     const paths: string[] = [];
@@ -862,14 +890,14 @@ export class CheckpointManager {
         const fullPath = path.join(directory, entry.name);
         if (entry.isDirectory()) {
           try {
-            if (isGitPathIgnored(this.workspace, `${relativePath}/${child}`)) return false;
+            if (isGitPathIgnored(this.workspace, `${relativePath}/${child}`, this.hookSuppression)) return false;
           } catch {
             return false;
           }
           if (!visit(fullPath, child)) return false;
         } else if (entry.isFile() || entry.isSymbolicLink()) {
           try {
-            if (isGitPathIgnored(this.workspace, `${relativePath}/${child}`)) return false;
+            if (isGitPathIgnored(this.workspace, `${relativePath}/${child}`, this.hookSuppression)) return false;
           } catch {
             return false;
           }
@@ -888,6 +916,7 @@ export class CheckpointManager {
       cwd: this.gitRoot(),
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
+      env: this.hookSuppression,
     })).map((entry) => entry.toString("utf8")).flatMap((gitPath) => {
       const workspacePath = this.workspaceRelativeGitPath(gitPath);
       return workspacePath?.startsWith(`${relativePath}/`) ? [workspacePath] : [];
@@ -904,7 +933,7 @@ export class CheckpointManager {
         if (entry.name === ".git") return false;
         if (entry.isDirectory()) {
       try {
-        if (isGitPathIgnored(this.workspace, `${relativePath}/${child}`)) return false;
+        if (isGitPathIgnored(this.workspace, `${relativePath}/${child}`, this.hookSuppression)) return false;
       } catch {
         return false;
       }
@@ -926,7 +955,7 @@ export class CheckpointManager {
 
     for (const entry of diskEntries) {
       try {
-        if (isGitPathIgnored(this.workspace, entry)) return false;
+        if (isGitPathIgnored(this.workspace, entry, this.hookSuppression)) return false;
       } catch {
         return false;
       }
@@ -1154,10 +1183,13 @@ export class CheckpointManager {
     const list = this.listCheckpoints();
     if (list.length === 0) return null;
     const cleanId = id.trim().toLowerCase();
-    const found = list.find(
-      (cp) => cp.id.toLowerCase() === cleanId || cp.id.toLowerCase().includes(cleanId) || cp.name.toLowerCase().includes(cleanId)
+    if (!cleanId) return null;
+    const exact = list.find(cp => cp.id.toLowerCase() === cleanId);
+    if (exact) return exact;
+    const matches = list.filter(cp =>
+      cp.id.toLowerCase().includes(cleanId) || cp.name.toLowerCase().includes(cleanId)
     );
-    return found || null;
+    return matches.length === 1 ? matches[0] : null;
   }
 
   public getDiff(checkpointId: string, baseCheckpointId?: string): { success: boolean; diff: string; error?: string } {
@@ -1170,23 +1202,27 @@ export class CheckpointManager {
 
     if (this.isGit && cpTarget.gitRef) {
       try {
-        if (baseCheckpointId) {
+        if (baseCheckpointId !== undefined) {
           const cpBase = this.getCheckpoint(baseCheckpointId);
           if (!cpBase || !cpBase.gitRef) {
             return { success: false, diff: "", error: `Base checkpoint '${baseCheckpointId}' not found.` };
           }
-          const out = execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpBase.gitRef, cpTarget.gitRef], {
+          const diffEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
+          const out = execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpBase.gitRef, cpTarget.gitRef], {
             cwd: this.workspace,
             encoding: "utf-8",
             maxBuffer: 10 * 1024 * 1024,
+            env: diffEnv,
           });
           return { success: true, diff: out };
         } else {
+          const diffEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
           // Diff checkpoint ref against current working tree
-          const out = execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpTarget.gitRef], {
+          const out = execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", cpTarget.gitRef], {
             cwd: this.workspace,
             encoding: "utf-8",
             maxBuffer: 10 * 1024 * 1024,
+            env: diffEnv,
           });
           return { success: true, diff: out };
         }
@@ -1285,11 +1321,18 @@ export class CheckpointManager {
   }
 
   public restore(id: string): { success: boolean; message: string } {
+    // The manager can outlive a git init or the removal of repository metadata.
+    this.checkGit();
+    this.repositoryRootCache = undefined;
+    this.workspacePrefixCache = undefined;
     const untrusted = this.untrustedReason();
     if (untrusted) return { success: false, message: `Rollback refused: ${this.workspace} is not a trusted worktree (${untrusted}); the workspace was not changed` };
     const cp = this.getCheckpoint(id);
     if (!cp) {
       return { success: false, message: `Checkpoint '${id}' not found.` };
+    }
+    if (!cp.gitRef && this.isGit) {
+      return { success: false, message: "Rollback refused: a plain directory checkpoint cannot replace a Git workspace; workspace was not changed" };
     }
     if (cp.gitRef && !this.isGit) {
       return { success: false, message: `Rollback failed: checkpoint '${cp.id}' requires its Git repository metadata; workspace was not changed` };
@@ -1298,6 +1341,8 @@ export class CheckpointManager {
     try {
       if (this.isGit && cp.gitRef) {
         const hookGuardEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
+        this.hookSuppression = hookGuardEnv;
+        try {
         const postCheckpointAdditions = this.trackedPathsAddedSince(cp.gitRef);
         const deletedPaths = this.gitRefDeletedPaths(cp.gitRef);
         const checkoutPaths = this.gitRefBlobPaths(cp.gitRef);
@@ -1358,6 +1403,9 @@ export class CheckpointManager {
           return { success: true, message: `Restored workspace to checkpoint '${cp.name}' (${cp.id})` };
         }
         return { success: true, message: `Restored tracked workspace to checkpoint '${cp.name}' (${cp.id}); legacy untracked files were not captured and were left unchanged` };
+        } finally {
+          this.hookSuppression = undefined;
+        }
       }
 
       if (cp.snapshotDir && cp.untrackedFiles !== undefined) {
