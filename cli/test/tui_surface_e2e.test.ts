@@ -302,20 +302,23 @@ from tui_pty_driver import pty_env
 tui, fixture, node = sys.argv[1:]
 s = DiffSession([tui, "--live", "--sidecar", fixture, "--node", node, "--", "-w", os.environ["HOME"]],
                 pty_env({"TERM": "xterm-256color"}), 140, 35, [])
-s.wait_screen(lambda rows: has(rows, "Inspector"), 5, "wide")
+s.wait_screen(lambda rows: has(rows, "[Inspector ^B]") and not has(rows, "Modified Files"), 5, "wide default collapsed")
 if os.environ["FIXTURE_BUSY"] == "no":
     s.send("draft")
     s.send("\x02")
+    s.wait_screen(lambda rows: has(rows, "Modified Files"), 5, "opened")
+    s.send("\x02")
     s.set_size(85, 35)
-    s.wait_screen(lambda rows: not has(rows, "Inspector"), 5, "collapsed")
+    s.wait_screen(lambda rows: not has(rows, "Modified Files"), 5, "collapsed")
     s.send("x")
     s.set_size(140, 35)
-    s.wait_screen(lambda rows: has(rows, "Inspector"), 5, "wide again")
+    s.wait_screen(lambda rows: not has(rows, "Modified Files"), 5, "wide still collapsed")
     s.send("y")
     s.wait_screen(lambda rows: has(rows, "draftxy"), 5, "restored composer")
 else:
     s.wait_screen(lambda rows: has(rows, "to steer"), 10, "busy session")
 s.send("\x02")
+s.wait_screen(lambda rows: has(rows, "Modified Files"), 5, "focused inspector")
 s.send("\x03")
 if os.environ["FIXTURE_BUSY"] == "no":
     s.wait_screen(lambda rows: not has(rows, "draftxy"), 5, "cleared draft")

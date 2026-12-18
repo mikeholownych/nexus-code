@@ -347,6 +347,7 @@ def main():
     result["paste"] = {"label_shown": "[Pastedtext#1:3lines]" in s.squeezed(mark)}
     s.send("\r", settle=0.2)
     wait_events(events, "turn.result", 2, 30, s)
+    s.wait_screen("[v to inspect]", 15)
     result["paste"]["alive_after"] = s.alive()
     s.wait_idle()
 
@@ -362,7 +363,7 @@ def main():
     s.send("\x1b", settle=0.1)
     wait_events(events, "turn.result", 3, 30, s)
     s.wait_idle()
-    s.wait_screen("[v to inspect]", 15)
+    s.wait_screen("Cancelled", 15)
     wait_gate_settled(plan["env"]["NEXUS_RECORD_COMMANDS"], events, s)
     before = len(s.raw)
     s.pump(1.5)
