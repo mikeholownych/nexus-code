@@ -1,3 +1,4 @@
+import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
@@ -807,7 +808,7 @@ export class SidecarServer {
         this.evidence.end(evidence, success, output, error, declined);
         if (declined && evidence) {
           this.deniedCallIds.set(evidence, callId);
-          const deniedRecord = this.app.getSessionManager().readDeniedApprovals(this.sessionId).find((entry) => entry.callId === callId);
+          const deniedRecord = this.readDeniedApprovalsFor(this.sessionId).find((entry) => entry.callId === callId);
           if (deniedRecord?.proposedDiffPreview) {
             this.evidence.attachDiff(evidence, deniedRecord.proposedDiffPreview);
           }
@@ -1361,7 +1362,7 @@ export class SidecarServer {
     }
     if (!record) {
       const mappedCallId = this.deniedCallIds.get(evidence);
-      const denied = this.app.getSessionManager().readDeniedApprovals(this.sessionId).find(
+      const denied = this.readDeniedApprovalsFor(this.sessionId).find(
         (entry) => entry.approvalId === evidence || entry.callId === evidence || (mappedCallId !== undefined && entry.callId === mappedCallId),
       );
       if (denied) {
@@ -1471,6 +1472,11 @@ export class SidecarServer {
     return true;
   }
 
+  private readDeniedApprovalsFor(sessionId: string): DeniedApprovalRecord[] {
+    const manager = this.app.getSessionManager() as { readDeniedApprovals?: (id: string) => DeniedApprovalRecord[] };
+    return typeof manager.readDeniedApprovals === "function" ? manager.readDeniedApprovals(sessionId) : [];
+  }
+
   private resumeSession(id?: string, protocolRequestId?: string, preloadedSession?: SessionData): { ok: boolean; message: string } {
     const manager = this.app.getSessionManager();
     let session: SessionData | null;
@@ -1576,7 +1582,7 @@ export class SidecarServer {
     const replayableContent = (content: ChatMessage["content"]) => content == null || typeof content === "string" ||
       (Array.isArray(content) && content.every((part: any) => part && part.type === "text" && typeof part.text === "string"));
     const deniedByCallId = new Map(
-      this.app.getSessionManager().readDeniedApprovals(sessionId).map((record) => [record.callId, record]),
+      this.readDeniedApprovalsFor(sessionId).map((record) => [record.callId, record]),
     );
     const toolResultBodies = new Map<string, string>();
     for (const m of messages) {

@@ -17,6 +17,7 @@ import { runDoctor, renderDoctorText } from "../src/doctor.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer } from "../src/sidecar.js";
 import { SessionManager } from "../src/session.js";
+import { WorkspacePath } from "../src/core/workspace_path.js";
 import { buildSessionExport } from "../src/session_export.js";
 import { scanSessions } from "../src/core/retention.js";
 import {
@@ -432,7 +433,7 @@ describe("denied approval companion persistence and export unit invariants", () 
       assert.equal(loaded.length, 1);
       assert.equal(loaded[0].approvalId, "approval-1");
 
-      const sm = new SessionManager(sessionsDir);
+      const sm = new SessionManager(sessionsDir, () => WorkspacePath.fromSelectedWorkspace(ws));
       sm.saveSession({
         id: sid,
         title: "Unit export check",

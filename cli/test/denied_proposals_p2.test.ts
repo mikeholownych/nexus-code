@@ -1,3 +1,4 @@
+import "./helpers/leak_guard.js";
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -9,6 +10,7 @@ import { ApplicationCore } from "../src/core/app.js";
 import { buildConfig } from "../src/config.js";
 import { runRetentionGc } from "../src/core/retention.js";
 import { SessionManager } from "../src/session.js";
+import { WorkspacePath } from "../src/core/workspace_path.js";
 import { SidecarServer } from "../src/sidecar.js";
 import { startGateway, makeRepo, makeHome, waitForEvent, Reply } from "./helpers/fixtures.js";
 
@@ -368,7 +370,7 @@ describe("P2: denied approval proposals persistence, resume badges, export/audit
     process.env.HOME = home;
     try {
       const sessionsDir = path.join(home, ".nexus", "sessions");
-      const sm = new SessionManager(sessionsDir);
+      const sm = new SessionManager(sessionsDir, () => WorkspacePath.fromSelectedWorkspace(repo));
 
       const populateSession = (sid: string, ageDays: number) => {
         sm.saveSession({
