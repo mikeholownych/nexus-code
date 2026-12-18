@@ -34,16 +34,19 @@ fn forbidden(c: char) -> bool {
 /// One of every kind of character `forbidden` lists.
 fn bad() -> String {
     let mut out = String::new();
-    for code in [0x1b, 0x0d, 0x7f, 0x85, 0x9f, 0xa0, 0xad, 0x34f, 0x61c, 0x115f, 0x1160, 0x1680, 0x17b4, 0x180b, 0x180e, 0x2800, 0x3000, 0x3164, 0xfeff, 0xffa0, 0xe0001]
-        .into_iter()
-        .chain(0x2000..=0x200f)
-        .chain(0x2028..=0x202f)
-        .chain(0x205f..=0x206f)
-        .chain(0xfe00..=0xfe0f)
-        .chain(0xfff9..=0xfffb)
-        .chain(0x1d173..=0x1d17a)
-        .chain(0xe0020..=0xe007f)
-        .chain(0xe0100..=0xe0102)
+    for code in [
+        0x1b, 0x0d, 0x7f, 0x85, 0x9f, 0xa0, 0xad, 0x34f, 0x61c, 0x115f, 0x1160, 0x1680, 0x17b4,
+        0x180b, 0x180e, 0x2800, 0x3000, 0x3164, 0xfeff, 0xffa0, 0xe0001,
+    ]
+    .into_iter()
+    .chain(0x2000..=0x200f)
+    .chain(0x2028..=0x202f)
+    .chain(0x205f..=0x206f)
+    .chain(0xfe00..=0xfe0f)
+    .chain(0xfff9..=0xfffb)
+    .chain(0x1d173..=0x1d17a)
+    .chain(0xe0020..=0xe007f)
+    .chain(0xe0100..=0xe0102)
     {
         out.push(char::from_u32(code).unwrap());
     }
@@ -68,27 +71,143 @@ fn kinds(bad: &str) -> Vec<Kind> {
         review,
         tokens: tokens.iter().map(|token| token.to_string()).collect(),
     };
-    let numbered = |prefix: &str, count: usize| (0..count).map(|n| format!("{prefix}{n:02}\n")).collect::<String>();
-    let long_command = format!("echo {}ZZTAIL{bad}", (0..30).map(|n| format!("word{n} ")).collect::<String>());
+    let numbered = |prefix: &str, count: usize| {
+        (0..count)
+            .map(|n| format!("{prefix}{n:02}\n"))
+            .collect::<String>()
+    };
+    let long_command = format!(
+        "echo {}ZZTAIL{bad}",
+        (0..30).map(|n| format!("word{n} ")).collect::<String>()
+    );
     vec![
-        kind("command", "run_command", "echo ok", serde_json::json!({"kind": "command", "command": format!("echo ok{bad}")}), &["echook"]),
-        kind("command multi", "run_command", "deploy", serde_json::json!({"kind": "command", "command": format!("{}echo end{bad}", numbered("echo qa", 8))}), &["echoqa00", "echoqa07", "echoend"]),
-        kind("command long", "run_command", "x", serde_json::json!({"kind": "command", "command": long_command}), &["ZZTAIL"]),
-        kind("verifier", "run_tests", "npm test", serde_json::json!({"kind": "verifier", "command": format!("npm test{bad}"), "script": format!("echo qv1\nqv2{bad}"), "detail": format!("qv3{bad}")}), &["npmtest", "qv1", "qv2", "qv3"]),
-        kind("args", "fetch_web", "x", serde_json::json!({"kind": "args", "text": format!("qw1\nqw2{bad}\nqw3"), "truncated": true}), &["qw1", "qw2", "qw3", "previewtruncated"]),
-        kind("create", "write_file", "a.txt", serde_json::json!({"kind": "change", "path": format!("a{bad}.txt"), "before": null, "after": format!("{}z{bad}", numbered("qc", 12)), "created": true, "truncated": false}), &["qc00", "qc05", "qc11"]),
-        kind("create empty", "write_file", "a.txt", serde_json::json!({"kind": "change", "path": format!("a{bad}.txt"), "before": null, "after": "", "created": true, "truncated": false}), &["nochanges"]),
-        kind("identical", "write_file", "a.txt", serde_json::json!({"kind": "change", "path": format!("a{bad}.txt"), "before": "same\n", "after": "same\n", "created": false, "truncated": false}), &["nochanges"]),
-        kind("edit", "write_file", "a.txt", serde_json::json!({"kind": "change", "path": "a.txt", "before": format!("a\nb{bad}\nc\n"), "after": format!("a\nqe1{bad}\nc\n"), "created": false, "truncated": false}), &["qe1"]),
-        kind("patch", "patch_file", "x", serde_json::json!({"kind": "patch", "path": "x", "patch": format!("--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@ sec{bad}\n-qp1{bad}\n+qp2{bad}\n qp3"), "truncated": false}), &["qp1", "qp2", "qp3"]),
-        kind("patch miscounted", "patch_file", "x", serde_json::json!({"kind": "patch", "path": "x", "patch": format!("--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n-qm1{bad}\n+qm2\n-qm3\n+qm4"), "truncated": false}), &["qm1", "qm2", "qm3", "qm4"]),
-        kind("patch two files", "patch_file", "x", serde_json::json!({"kind": "patch", "path": "x", "patch": format!("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-qn1\n+qn2\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-qn3{bad}\n+qn4"), "truncated": false}), &["qn1", "qn2", "qn3", "qn4"]),
-        kind("patch no hunks", "patch_file", "x", serde_json::json!({"kind": "patch", "path": "x", "patch": format!("--- a/x\n+++ b/x\nBinary files differ{bad}"), "truncated": false}), &["Binaryfiles"]),
-        kind("unknown tool", "zap_things", "x", serde_json::json!({"kind": "args", "text": format!("qz1{bad}"), "truncated": false}), &["qz1"]),
+        kind(
+            "command",
+            "run_command",
+            "echo ok",
+            serde_json::json!({"kind": "command", "command": format!("echo ok{bad}")}),
+            &["echook"],
+        ),
+        kind(
+            "command multi",
+            "run_command",
+            "deploy",
+            serde_json::json!({"kind": "command", "command": format!("{}echo end{bad}", numbered("echo qa", 8))}),
+            &["echoqa00", "echoqa07", "echoend"],
+        ),
+        kind(
+            "command long",
+            "run_command",
+            "x",
+            serde_json::json!({"kind": "command", "command": long_command}),
+            &["ZZTAIL"],
+        ),
+        kind(
+            "verifier",
+            "run_tests",
+            "npm test",
+            serde_json::json!({"kind": "verifier", "command": format!("npm test{bad}"), "script": format!("echo qv1\nqv2{bad}"), "detail": format!("qv3{bad}")}),
+            &["npmtest", "qv1", "qv2", "qv3"],
+        ),
+        kind(
+            "args",
+            "fetch_web",
+            "x",
+            serde_json::json!({"kind": "args", "text": format!("qw1\nqw2{bad}\nqw3"), "truncated": true}),
+            &["qw1", "qw2", "qw3", "previewtruncated"],
+        ),
+        kind(
+            "create",
+            "write_file",
+            "a.txt",
+            serde_json::json!({"kind": "change", "path": format!("a{bad}.txt"), "before": null, "after": format!("{}z{bad}", numbered("qc", 12)), "created": true, "truncated": false}),
+            &["qc00", "qc05", "qc11"],
+        ),
+        kind(
+            "create empty",
+            "write_file",
+            "a.txt",
+            serde_json::json!({"kind": "change", "path": format!("a{bad}.txt"), "before": null, "after": "", "created": true, "truncated": false}),
+            &["nochanges"],
+        ),
+        kind(
+            "identical",
+            "write_file",
+            "a.txt",
+            serde_json::json!({"kind": "change", "path": format!("a{bad}.txt"), "before": "same\n", "after": "same\n", "created": false, "truncated": false}),
+            &["nochanges"],
+        ),
+        kind(
+            "edit",
+            "write_file",
+            "a.txt",
+            serde_json::json!({"kind": "change", "path": "a.txt", "before": format!("a\nb{bad}\nc\n"), "after": format!("a\nqe1{bad}\nc\n"), "created": false, "truncated": false}),
+            &["qe1"],
+        ),
+        kind(
+            "patch",
+            "patch_file",
+            "x",
+            serde_json::json!({"kind": "patch", "path": "x", "patch": format!("--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@ sec{bad}\n-qp1{bad}\n+qp2{bad}\n qp3"), "truncated": false}),
+            &["qp1", "qp2", "qp3"],
+        ),
+        kind(
+            "patch miscounted",
+            "patch_file",
+            "x",
+            serde_json::json!({"kind": "patch", "path": "x", "patch": format!("--- a/x\n+++ b/x\n@@ -1,1 +1,1 @@\n-qm1{bad}\n+qm2\n-qm3\n+qm4"), "truncated": false}),
+            &["qm1", "qm2", "qm3", "qm4"],
+        ),
+        kind(
+            "patch two files",
+            "patch_file",
+            "x",
+            serde_json::json!({"kind": "patch", "path": "x", "patch": format!("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-qn1\n+qn2\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-qn3{bad}\n+qn4"), "truncated": false}),
+            &["qn1", "qn2", "qn3", "qn4"],
+        ),
+        kind(
+            "patch no hunks",
+            "patch_file",
+            "x",
+            serde_json::json!({"kind": "patch", "path": "x", "patch": format!("--- a/x\n+++ b/x\nBinary files differ{bad}"), "truncated": false}),
+            &["Binaryfiles"],
+        ),
+        kind(
+            "unknown tool",
+            "zap_things",
+            "x",
+            serde_json::json!({"kind": "args", "text": format!("qz1{bad}"), "truncated": false}),
+            &["qz1"],
+        ),
         // D-13: what a delete says is shown, sanitised like any approval row, and read in full before Approve.
-        kind("delete directory", "delete_file", "build", serde_json::json!({"kind": "args", "text": format!("build{bad}\ndirectory \u{b7} 3 entries (2 files, 1 folder) \u{b7} 6 B\nEverything inside it is removed. Links inside are removed, not followed.\ncontents:\n\u{258e} qd1{bad}\n\u{258e} qd2/\n\u{258e} qd3/qd4\n\u{2026} 5 more entries not listed"), "truncated": false}), &["qd1", "qd2", "qd3", "qd4", "Everythinginsideitisremoved", "5moreentriesnotlisted"]),
-        kind("delete file", "delete_file", "n.txt", serde_json::json!({"kind": "args", "text": format!("n.txt{bad}\nfile \u{b7} 19 B\nOnly this file is removed.\nstart of the file:\n\u{258e} qf1{bad}\n\u{258e} qf2"), "truncated": false}), &["qf1", "qf2", "Onlythisfileisremoved"]),
-        kind("future kind", "zap_things", "x", serde_json::json!({"kind": "future-kind"}), &["Thisrequesthasnopreview"]),
+        kind(
+            "delete directory",
+            "delete_file",
+            "build",
+            serde_json::json!({"kind": "args", "text": format!("build{bad}\ndirectory \u{b7} 3 entries (2 files, 1 folder) \u{b7} 6 B\nEverything inside it is removed. Links inside are removed, not followed.\ncontents:\n\u{258e} qd1{bad}\n\u{258e} qd2/\n\u{258e} qd3/qd4\n\u{2026} 5 more entries not listed"), "truncated": false}),
+            &[
+                "qd1",
+                "qd2",
+                "qd3",
+                "qd4",
+                "Everythinginsideitisremoved",
+                "5moreentriesnotlisted",
+            ],
+        ),
+        kind(
+            "delete file",
+            "delete_file",
+            "n.txt",
+            serde_json::json!({"kind": "args", "text": format!("n.txt{bad}\nfile \u{b7} 19 B\nOnly this file is removed.\nstart of the file:\n\u{258e} qf1{bad}\n\u{258e} qf2"), "truncated": false}),
+            &["qf1", "qf2", "Onlythisfileisremoved"],
+        ),
+        kind(
+            "future kind",
+            "zap_things",
+            "x",
+            serde_json::json!({"kind": "future-kind"}),
+            &["Thisrequesthasnopreview"],
+        ),
     ]
 }
 
@@ -134,19 +253,40 @@ fn draw(state: &mut LiveState, width: u16, height: u16, mode: Mode) -> Frame {
     };
     terminal
         .draw(|frame| match (mode, &state.overlay) {
-            (Mode::Panel, Some(Overlay::Approval(approval))) => render_approval(frame, frame.area(), approval, state.depth, state.approvals_waiting(), &mut layout),
+            (Mode::Panel, Some(Overlay::Approval(approval))) => render_approval(
+                frame,
+                frame.area(),
+                approval,
+                state.depth,
+                state.approvals_waiting(),
+                &mut layout,
+            ),
             _ => layout = render_live(frame, state),
         })
         .unwrap();
     state.note_layout(layout.clone());
     let buffer = terminal.backend().buffer();
-    let rows = (0..height).map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect();
-    Frame { notice, confirming, rows, layout, terminal }
+    let rows = (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    Frame {
+        notice,
+        confirming,
+        rows,
+        layout,
+        terminal,
+    }
 }
 
 /// A row's text without spaces and panel borders, so wrapped text compares by its characters.
 fn flat(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace() && *c != '│').collect()
+    text.chars()
+        .filter(|c| !c.is_whitespace() && *c != '│')
+        .collect()
 }
 
 fn answerable(state: &LiveState) -> bool {
@@ -173,14 +313,19 @@ fn check_answerable_frame(frame: &Frame, tag: &str, out: &mut Vec<String>) {
         }
     }
     if !all.contains("Alllater") && !all.contains("Approvealllateractions") {
-        out.push(format!("{tag}: answerable without the approve-all button drawn"));
+        out.push(format!(
+            "{tag}: answerable without the approve-all button drawn"
+        ));
     }
     if frame.confirming {
         if !all.contains("confirms") || !all.contains("all") {
             out.push(format!("{tag}: confirming without the question drawn"));
         }
     } else if let Some(notice) = frame.notice {
-        let head: String = flat(notice.split(" — ").next().unwrap_or(notice)).chars().take(10).collect();
+        let head: String = flat(notice.split(" — ").next().unwrap_or(notice))
+            .chars()
+            .take(10)
+            .collect();
         if !all.contains(&head) {
             out.push(format!("{tag}: the notice {notice:?} was not drawn"));
         }
@@ -196,7 +341,9 @@ fn record(doc: &mut BTreeMap<usize, String>, frame: &Frame) {
     let buffer = frame.terminal.backend().buffer();
     for row in 0..layout.overlay_rows {
         let y = layout.approval_body.y + u16::try_from(row).unwrap();
-        let text: String = (layout.approval_body.x..layout.approval_body.right()).map(|x| buffer[(x, y)].symbol()).collect();
+        let text: String = (layout.approval_body.x..layout.approval_body.right())
+            .map(|x| buffer[(x, y)].symbol())
+            .collect();
         doc.insert(layout.approval_top + row, text);
     }
 }
@@ -209,7 +356,15 @@ enum Finish {
 
 /// Reads the change a page at a time, pressing the decision key between pages, until it answers. Returns the
 /// violations found.
-fn read_through(kind: &Kind, draft: &str, queued: bool, (width, height): (u16, u16), mode: Mode, finish: Finish, tag: &str) -> Vec<String> {
+fn read_through(
+    kind: &Kind,
+    draft: &str,
+    queued: bool,
+    (width, height): (u16, u16),
+    mode: Mode,
+    finish: Finish,
+    tag: &str,
+) -> Vec<String> {
     let mut out = Vec::new();
     let t0 = Instant::now();
     let mut state = build(kind, draft, queued);
@@ -228,10 +383,13 @@ fn read_through(kind: &Kind, draft: &str, queued: bool, (width, height): (u16, u
             let all: String = doc.values().map(|row| flat(row)).collect();
             kind.tokens.iter().all(|token| all.contains(token.as_str()))
         };
-        let complete = matches!(&state.overlay, Some(Overlay::Approval(approval)) if approval.read_all);
+        let complete =
+            matches!(&state.overlay, Some(Overlay::Approval(approval)) if approval.read_all);
         if complete {
             if !read {
-                out.push(format!("{tag}: counted as read before every row was drawn: {doc:?}"));
+                out.push(format!(
+                    "{tag}: counted as read before every row was drawn: {doc:?}"
+                ));
             }
             if finish == Finish::ApproveAll {
                 clock += 3000;
@@ -248,7 +406,9 @@ fn read_through(kind: &Kind, draft: &str, queued: bool, (width, height): (u16, u
                 clock += 100;
                 let action = state.on_key_at(key(KeyCode::Char('a')), at(clock));
                 if action.is_some() {
-                    out.push(format!("{tag}: a second `a` inside the wait answered ({action:?})"));
+                    out.push(format!(
+                        "{tag}: a second `a` inside the wait answered ({action:?})"
+                    ));
                     return out;
                 }
                 frame = draw(&mut state, width, height, mode);
@@ -256,11 +416,18 @@ fn read_through(kind: &Kind, draft: &str, queued: bool, (width, height): (u16, u
                 clock += 3000;
                 let action = state.on_key_at(key(KeyCode::Enter), at(clock));
                 if !is_approve(&action, true) {
-                    out.push(format!("{tag}: Enter after the drawn question did not confirm ({action:?})"));
+                    out.push(format!(
+                        "{tag}: Enter after the drawn question did not confirm ({action:?})"
+                    ));
                 }
                 return out;
             }
-            for burst in [vec!['x', 'y'], vec!['y', 'x'], vec!['a', 'a'], vec!['n', 'n']] {
+            for burst in [
+                vec!['x', 'y'],
+                vec!['y', 'x'],
+                vec!['a', 'a'],
+                vec!['n', 'n'],
+            ] {
                 clock += 3000;
                 let keys = burst.into_iter().map(|c| key(KeyCode::Char(c))).collect();
                 let action = state.on_key_burst_at(keys, at(clock));
@@ -270,15 +437,20 @@ fn read_through(kind: &Kind, draft: &str, queued: bool, (width, height): (u16, u
                 }
             }
             clock += 3000;
-            let action = state.on_key_burst_at(vec![key(KeyCode::Enter), key(KeyCode::Enter)], at(clock));
+            let action =
+                state.on_key_burst_at(vec![key(KeyCode::Enter), key(KeyCode::Enter)], at(clock));
             if action.is_some() {
-                out.push(format!("{tag}: Enter, Enter in one burst answered ({action:?})"));
+                out.push(format!(
+                    "{tag}: Enter, Enter in one burst answered ({action:?})"
+                ));
                 return out;
             }
             clock += 3000;
             let action = state.on_key_at(key(KeyCode::Char('y')), at(clock));
             if !is_approve(&action, false) {
-                out.push(format!("{tag}: y after reading everything did not approve ({action:?})"));
+                out.push(format!(
+                    "{tag}: y after reading everything did not approve ({action:?})"
+                ));
             }
             return out;
         }
@@ -286,7 +458,9 @@ fn read_through(kind: &Kind, draft: &str, queued: bool, (width, height): (u16, u
         clock += 3000;
         let action = state.on_key_at(key(KeyCode::Char('y')), at(clock));
         if action.is_some() {
-            out.push(format!("{tag}: y answered before the change was drawn ({action:?})"));
+            out.push(format!(
+                "{tag}: y answered before the change was drawn ({action:?})"
+            ));
             return out;
         }
         clock += 3000;
@@ -307,14 +481,20 @@ fn scan_every_page(kind: &Kind, width: u16, height: u16, mode: Mode) -> Vec<Stri
     let mut out = Vec::new();
     // The heading wraps the subject over many rows (and is drawn at the top whatever the page): a short one leaves room
     // for the pages.
-    let kind = &Kind { subject: "x".to_string(), ..kind.clone() };
+    let kind = &Kind {
+        subject: "x".to_string(),
+        ..kind.clone()
+    };
     let mut state = build(kind, "", false);
     let mut frame = draw(&mut state, width, height, mode);
     let tag = format!("{} / {width}x{height}", kind.name);
     for page in 0..120 {
         for row in &frame.rows {
             if let Some(c) = row.chars().find(|c| forbidden(*c)) {
-                out.push(format!("{tag} page {page}: U+{:04X} is on screen", c as u32));
+                out.push(format!(
+                    "{tag} page {page}: U+{:04X} is on screen",
+                    c as u32
+                ));
             }
         }
         let layout = frame.layout;
@@ -339,8 +519,15 @@ fn sweep_kind(kind: &Kind, with_bad: bool, mode: Mode) -> Vec<String> {
         (Mode::Panel, true, _) | (Mode::Screen, true, _) => &[("empty", "", false)],
         (Mode::Panel, false, true) => &[("empty", "", false), ("queued", "", true)],
         (Mode::Panel, false, false) => &[("empty", "", false)],
-        (Mode::Screen, false, true) => &[("empty", "", false), ("multiline", "one\ntwo\nthree", false), ("queued", "", true)],
-        (Mode::Screen, false, false) => &[("empty", "", false), ("multiline", "one\ntwo\nthree", false)],
+        (Mode::Screen, false, true) => &[
+            ("empty", "", false),
+            ("multiline", "one\ntwo\nthree", false),
+            ("queued", "", true),
+        ],
+        (Mode::Screen, false, false) => &[
+            ("empty", "", false),
+            ("multiline", "one\ntwo\nthree", false),
+        ],
     };
     // Text with unsafe characters is drawn at a few sizes only: how a character is shown does not depend on the size.
     let (widths, max_height): (&[u16], u16) = match (mode, with_bad) {
@@ -352,7 +539,15 @@ fn sweep_kind(kind: &Kind, with_bad: bool, mode: Mode) -> Vec<String> {
         for &width in widths {
             let mut was_answerable = false;
             for height in 1..=max_height {
-                let tag = format!("{} / {mode_name} / {label} / {width}x{height}", kind.name, mode_name = if mode == Mode::Panel { "panel" } else { "screen" });
+                let tag = format!(
+                    "{} / {mode_name} / {label} / {width}x{height}",
+                    kind.name,
+                    mode_name = if mode == Mode::Panel {
+                        "panel"
+                    } else {
+                        "screen"
+                    }
+                );
                 let mut state = build(kind, draft, queued);
                 let frame = draw(&mut state, width, height, mode);
                 // (a) and (d): what is on the screen.
@@ -367,9 +562,15 @@ fn sweep_kind(kind: &Kind, with_bad: bool, mode: Mode) -> Vec<String> {
                 // Ratatui leaves zero-width characters out of its cells, so a cell check alone cannot see them: the text the
                 // panel draws from must be free of them as well.
                 if let Some(Overlay::Approval(approval)) = &state.overlay
-                    && let Some(row) = approval.lines.iter().find(|row| row.text.chars().any(forbidden))
+                    && let Some(row) = approval
+                        .lines
+                        .iter()
+                        .find(|row| row.text.chars().any(forbidden))
                 {
-                    out.push(format!("{tag}: a row of the panel's text still holds an unsafe character: {:?}", row.text));
+                    out.push(format!(
+                        "{tag}: a row of the panel's text still holds an unsafe character: {:?}",
+                        row.text
+                    ));
                 }
                 let body = frame.layout.approval_body;
                 if body.right() > width || body.bottom() > height {
@@ -378,14 +579,24 @@ fn sweep_kind(kind: &Kind, with_bad: bool, mode: Mode) -> Vec<String> {
                 let shown = answerable(&state);
                 // (c): monotonic in height, and a one-line command fits where it plainly can.
                 if was_answerable && !shown {
-                    out.push(format!("{tag}: answerable at a smaller height, refused here"));
+                    out.push(format!(
+                        "{tag}: answerable at a smaller height, refused here"
+                    ));
                 }
                 was_answerable |= shown;
                 // Panel: border, heading and its subtitle, buttons, hint, one row. Screen: the same above a one-row
                 // status line and the three-row composer.
                 let room = if mode == Mode::Panel { 7 } else { 11 };
-                if !with_bad && kind.name == "command" && label == "empty" && width >= 60 && height >= room && !shown {
-                    out.push(format!("{tag}: a one-line command is refused on a terminal with room for it"));
+                if !with_bad
+                    && kind.name == "command"
+                    && label == "empty"
+                    && width >= 60
+                    && height >= room
+                    && !shown
+                {
+                    out.push(format!(
+                        "{tag}: a one-line command is refused on a terminal with room for it"
+                    ));
                 }
                 if shown {
                     check_answerable_frame(&frame, &tag, &mut out);
@@ -397,33 +608,68 @@ fn sweep_kind(kind: &Kind, with_bad: bool, mode: Mode) -> Vec<String> {
                         && bottom >= top + 2
                         && !all.contains("enlarge")
                     {
-                        out.push(format!("{tag}: refused without saying to enlarge the terminal:\n{}", frame.rows.join("\n")));
+                        out.push(format!(
+                            "{tag}: refused without saying to enlarge the terminal:\n{}",
+                            frame.rows.join("\n")
+                        ));
                     }
                     for code in ['y', 'a'] {
-                        if let Some(action) = state.on_key_at(key(KeyCode::Char(code)), Instant::now() + Duration::from_secs(60)) {
-                            out.push(format!("{tag}: {code} answered a panel that was not drawn ({action:?})"));
+                        if let Some(action) = state.on_key_at(
+                            key(KeyCode::Char(code)),
+                            Instant::now() + Duration::from_secs(60),
+                        ) {
+                            out.push(format!(
+                                "{tag}: {code} answered a panel that was not drawn ({action:?})"
+                            ));
                         }
                     }
-                    let action = state.on_key_at(key(KeyCode::Enter), Instant::now() + Duration::from_secs(120));
+                    let action = state.on_key_at(
+                        key(KeyCode::Enter),
+                        Instant::now() + Duration::from_secs(120),
+                    );
                     if action.is_some() {
-                        out.push(format!("{tag}: Enter answered a panel that was not drawn ({action:?})"));
+                        out.push(format!(
+                            "{tag}: Enter answered a panel that was not drawn ({action:?})"
+                        ));
                     }
                 }
                 // Esc denies wherever the panel stands.
                 let mut fresh = build(kind, draft, queued);
-                if !matches!(fresh.on_key_at(key(KeyCode::Esc), Instant::now()), Some(Action::Send(Command::Deny { .. }))) {
+                if !matches!(
+                    fresh.on_key_at(key(KeyCode::Esc), Instant::now()),
+                    Some(Action::Send(Command::Deny { .. }))
+                ) {
                     out.push(format!("{tag}: Esc did not deny"));
                 }
                 // (b), (e): reading through to an answer. The panel alone: every kind at the widths that wrap differently; the
                 // whole screen: the commands, with and without a draft.
                 let reads = match mode {
                     Mode::Panel => label == "empty",
-                    Mode::Screen => matches!(kind.name, "command" | "command multi") && matches!(label, "empty" | "multiline"),
+                    Mode::Screen => {
+                        matches!(kind.name, "command" | "command multi")
+                            && matches!(label, "empty" | "multiline")
+                    }
                 };
                 if !with_bad && reads && height <= 18 && READ_WIDTHS.contains(&width) {
-                    out.extend(read_through(kind, draft, queued, (width, height), mode, Finish::Approve, &tag));
+                    out.extend(read_through(
+                        kind,
+                        draft,
+                        queued,
+                        (width, height),
+                        mode,
+                        Finish::Approve,
+                        &tag,
+                    ));
                     if matches!(kind.name, "command multi" | "patch") && label == "empty" {
-                        out.extend(read_through(kind, draft, queued, (width, height), mode, Finish::ApproveAll, &format!("{tag} (all later)")));
+                        out.extend(read_through(
+                            kind,
+                            draft,
+                            queued,
+                            (width, height),
+                            mode,
+                            Finish::ApproveAll,
+                            &format!("{tag} (all later)"),
+                        ));
                     }
                 }
             }
@@ -438,12 +684,17 @@ fn the_approval_panel_holds_its_invariants_across_its_whole_state_space() {
     let clean = kinds("");
     let dirty = kinds(&bad());
     // The number the status table in docs/v1.1.4/TUI-AUDIT-STATUS.md (D-01) quotes.
-    assert_eq!(clean.len(), 17, "update the number of review kinds in docs/v1.1.4/TUI-AUDIT-STATUS.md");
+    assert_eq!(
+        clean.len(),
+        17,
+        "update the number of review kinds in docs/v1.1.4/TUI-AUDIT-STATUS.md"
+    );
     let violations: Vec<String> = std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for kind in &dirty {
             for (width, height) in [(100u16, 30u16), (60, 45)] {
-                handles.push(scope.spawn(move || scan_every_page(kind, width, height, Mode::Panel)));
+                handles
+                    .push(scope.spawn(move || scan_every_page(kind, width, height, Mode::Panel)));
             }
         }
         for (kinds, with_bad) in [(&clean, false), (&dirty, true)] {
@@ -453,14 +704,31 @@ fn the_approval_panel_holds_its_invariants_across_its_whole_state_space() {
                 }
             }
         }
-        handles.into_iter().flat_map(|handle| handle.join().expect("the sweep must not panic")).collect()
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("the sweep must not panic"))
+            .collect()
     });
     // Grouped by what went wrong, with the first example of each.
     let mut groups: BTreeMap<String, (usize, &String)> = BTreeMap::new();
     for violation in &violations {
-        let class = violation.split_once(": ").map_or(violation.as_str(), |(_, what)| what).chars().take(60).collect::<String>();
+        let class = violation
+            .split_once(": ")
+            .map_or(violation.as_str(), |(_, what)| what)
+            .chars()
+            .take(60)
+            .collect::<String>();
         groups.entry(class).or_insert((0, violation)).0 += 1;
     }
-    let report: Vec<String> = groups.iter().map(|(class, (count, first))| format!("{count} x {class}\n    e.g. {first}")).collect();
-    assert!(violations.is_empty(), "{} violations in {:?}:\n{}", violations.len(), started.elapsed(), report.join("\n"));
+    let report: Vec<String> = groups
+        .iter()
+        .map(|(class, (count, first))| format!("{count} x {class}\n    e.g. {first}"))
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "{} violations in {:?}:\n{}",
+        violations.len(),
+        started.elapsed(),
+        report.join("\n")
+    );
 }
