@@ -54,6 +54,10 @@ pub struct LivePresentation {
 }
 
 impl LivePresentation {
+    pub(super) fn inspector_owns_input(&self, state: &LiveState) -> bool {
+        self.inspector_focus && state.overlay.is_none()
+    }
+
     pub fn record_turn(
         &mut self,
         receipt_id: Option<&str>,
@@ -79,6 +83,11 @@ impl LivePresentation {
         self.verdict = None;
     }
 
+    // LiveState retains the underlying pane. Widening the terminal must not steal it back.
+    fn reconcile_inspector_focus(&mut self, width: u16) {
+        self.inspector_focus &= self.inspector.is_visible(width);
+    }
+
     /// Applies live-screen keys before they reach the composer or transcript state machine.
     pub fn on_key(
         &mut self,
@@ -87,7 +96,16 @@ impl LivePresentation {
         key: crossterm::event::KeyEvent,
     ) -> (bool, Option<crate::live_state::Action>) {
         use crossterm::event::{KeyCode, KeyModifiers};
-        if state.overlay.is_some() {
+        // Input may arrive after a resize but before the next draw.
+        self.reconcile_inspector_focus(width);
+        if state.overlay.is_some()
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return (false, None);
+        }
+        // Crash recovery keys belong to the crash screen, even if the
+        // inspector had focus when the sidecar stopped.
+        if matches!(state.link, Link::Crashed { .. }) {
             return (false, None);
         }
         let file_count = inspector_files(state).len();
@@ -120,6 +138,10 @@ impl LivePresentation {
             } else {
                 let action = self.inspector.handle_key(key, width, file_count);
                 if let Some(InspectorAction::JumpToDiff(file_index)) = action {
+                    if let Some(snapshot) = &state.session_files {
+                        let path = snapshot.files[file_index].path.clone();
+                        return (true, state.open_inspector_review(path));
+                    }
                     if let Some(index) = inspector_transcript_index(state, file_index) {
                         state.focus = Focus::Transcript;
                         state.selected = Some(index);
@@ -158,6 +180,11 @@ impl LivePresentation {
             }
         }
         (false, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspector_position(&self) -> (bool, usize) {
+        (self.inspector_focus, self.inspector.selected_file())
     }
 
     pub fn inspector_visible(&self, width: u16) -> bool {
@@ -244,11 +271,14 @@ fn inspector_files(state: &LiveState) -> Vec<ModifiedFile<'_>> {
 }
 
 fn inspector_transcript_index(state: &LiveState, file_index: usize) -> Option<usize> {
+    // With no session ledger the panel explicitly shows one operation.
+    // Prefer the latest matching operation, even across intervening edits.
     let path = inspector_files(state).get(file_index)?.path;
     state
         .transcript
         .iter()
         .enumerate()
+        .rev()
         .find_map(|(index, entry)| entry.card().filter(|card| card.path == path).map(|_| index))
 }
 
@@ -425,6 +455,7 @@ pub fn render_live_with_presentation(
     state: &LiveState,
     presentation: &mut LivePresentation,
 ) -> LiveLayout {
+    presentation.reconcile_inspector_focus(frame.area().width);
     render_live_inner(frame, state, Some(presentation))
 }
 
@@ -4317,6 +4348,54 @@ mod tests {
     }
 
     #[test]
+    fn inspector_without_a_ledger_opens_the_latest_operation_for_the_row() {
+        let mut state = ready();
+        for (id, path) in [("e1", "a"), ("e2", "b"), ("e3", "a")] {
+            let line = serde_json::json!({"v":1,"type":"file.diff","turn_id":"t1","call_id":id,
+                "evidence":id,"path":path,"kind":"modified","added":1,"removed":1,
+                "preview":"-before\n+edit","truncated":true,"total_lines":100});
+            feed(&mut state, &[&line.to_string()]);
+        }
+        assert_eq!(inspector_transcript_index(&state, 0), Some(2));
+        assert_eq!(inspector_transcript_index(&state, 1), Some(1));
+        let mut ui = LivePresentation::default();
+        ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let (handled, action) = ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(handled);
+        assert!(matches!(
+            action,
+            Some(crate::live_state::Action::Send(crate::protocol::Command::ToolDetail { evidence, .. })) if evidence == "e3"
+        ));
+        let panel = draw_with_presentation(&state, &mut ui, 140, 35);
+        assert!(panel.contains("this operation only"), "{panel}");
+        state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let restored = IDLE.replace(
+            "\"busy\":false",
+            r#""busy":false,"session_files":{"total":0,"added":0,"removed":0,"files":[]}"#,
+        );
+        feed(&mut state, &[&restored]);
+        assert!(state.session_files.is_some());
+        let (_, action) = ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(action.is_none());
+        assert!(
+            inspector_files(&state).is_empty(),
+            "restored files are not session changes"
+        );
+    }
+
+    #[test]
     fn inspector_separates_session_totals_and_historical_waivers_from_proof() {
         let mut state = ready();
         state.depth = theme::Depth::TrueColor;
@@ -4402,6 +4481,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn focused_inspector_does_not_capture_crash_recovery() {
+        let mut state = ready();
+        let mut view = LivePresentation::default();
+        let focus = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        assert!(view.on_key(&mut state, 140, focus).0);
+        assert!(view.inspector_focus);
+        state.fail("stopped".into(), Some(4), Vec::new());
+        let restart = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(!view.on_key(&mut state, 140, restart).0);
+        assert_eq!(
+            state.on_key(restart),
+            Some(crate::live_state::Action::Restart)
+        );
     }
 
     #[test]
@@ -5033,6 +5128,67 @@ mod tests {
             draw_with_presentation(&small_state, &mut small_presentation, 80, 24)
                 .contains("Inspector")
         );
+    }
+
+    #[test]
+    fn collapsed_inspector_restores_the_underlying_pane_even_after_widening() {
+        let toggle = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        for pane in [Focus::Composer, Focus::Transcript] {
+            let mut state = ready();
+            state.focus = pane;
+            let mut view = LivePresentation::default();
+            assert!(view.on_key(&mut state, 140, toggle).0);
+            assert!(view.inspector_focus);
+            assert!(!draw_with_presentation(&state, &mut view, 85, 35).contains("Inspector"));
+            assert!(draw_with_presentation(&state, &mut view, 140, 35).contains("Inspector"));
+            assert!(!view.on_key(&mut state, 140, x).0);
+            assert_eq!(state.focus, pane);
+
+            // The first narrow key may precede the redraw.
+            assert!(view.on_key(&mut state, 140, toggle).0);
+            assert!(!view.on_key(&mut state, 85, x).0);
+            assert_eq!(state.focus, pane);
+        }
+    }
+
+    #[test]
+    fn explicit_drawer_visibility_survives_both_resize_directions() {
+        let mut state = ready();
+        let mut view = LivePresentation::default();
+        let toggle = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL);
+        for visible in [true, false] {
+            assert!(view.on_key(&mut state, 85, toggle).0);
+            for width in [140, 85] {
+                let screen = draw_with_presentation(&state, &mut view, width, 35);
+                assert_eq!(screen.contains("Inspector"), visible);
+                assert_eq!(view.inspector_focus, visible);
+            }
+        }
+    }
+
+    #[test]
+    fn focused_inspector_defers_interrupts_to_live_state() {
+        use crate::{live_state::Action, protocol::Command};
+        let mut state = ready();
+        let mut view = LivePresentation::default();
+        state.on_paste("draft");
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        assert!(view.on_key(&mut state, 140, ctrl('b')).0);
+        let mut interrupt = |state: &mut LiveState| {
+            let (handled, action) = view.on_key(state, 140, ctrl('c'));
+            assert!(!handled && action.is_none());
+            state.on_key(ctrl('c'))
+        };
+        assert!(interrupt(&mut state).is_none());
+        assert!(state.composer.is_empty());
+        assert!(matches!(interrupt(&mut state), Some(Action::Quit)));
+        feed(&mut state, &[BUSY]);
+        assert!(matches!(
+            interrupt(&mut state),
+            Some(Action::Send(Command::Cancel))
+        ));
+        assert!(matches!(interrupt(&mut state), Some(Action::Quit)));
     }
 
     #[test]
@@ -9219,6 +9375,25 @@ mod surface_tests {
                 .iter()
                 .any(|e| matches!(e, Entry::Decision { .. }))
         );
+    }
+
+    #[test]
+    fn editing_a_queued_draft_removes_the_send_notice_before_readiness() {
+        let mut state = LiveState::new();
+        state.composer = "x".into();
+        state.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let notice = "your message is sent when it is ready";
+        assert!(
+            screen(&mut state, 100, 12)
+                .0
+                .iter()
+                .any(|row| row.contains(notice))
+        );
+        state.on_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let (rows, _) = screen(&mut state, 100, 12);
+        assert!(rows.iter().any(|row| row.contains("starting the agent")));
+        assert!(!rows.iter().any(|row| row.contains(notice)));
+        assert_eq!(state.composer, "xy");
     }
 
     #[test]

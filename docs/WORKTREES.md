@@ -78,6 +78,8 @@ Use lowercase CLI subcommands and aliases, including `merge` and `rm`. The inter
 
 When verification is missing, the CLI requires both stdin and stderr to be terminals for a waiver. Check the displayed branch, commit and target, then type exactly `waive`. Redirected input, EOF or any other answer stops the merge. A matching receipt takes precedence and skips the prompt. For unattended merges, record a passing verification through a Nexus session in the worktree. Plain Git outside Nexus records no Nexus waiver.
 
+A merge stops before backup when a staged path differs from both HEAD and the proposed working tree. Commit that staged version separately or reconcile the two versions first. A verification waiver does not override this check. Rebase replays apparent cherry-picks so that whitespace differences can produce a conflict. If the target already contains the exact change, Git can drop the empty commit.
+
 A terminal check cannot establish who typed the answer. A harness with a pseudo-terminal can supply input, and a process with the operator's rights can create a terminal.
 
 `merge [target]` (default: the default branch) commits uncommitted changes with a deterministic message (or `-m`), squashes

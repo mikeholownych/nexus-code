@@ -575,6 +575,110 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
     }
   });
 
+  test("DR87: a refused task merge preserves the exact task index, working bytes and source HEAD", () => {
+    for (const scenario of ["moved", "only-index", "signing", "conflict", "success"]) {
+      const repo = path.join(tmpRoot, "staging-" + scenario);
+      initGitRepo(repo);
+      const manager = new WorktreeManager(repo);
+      const task = manager.createWorktree("staging");
+      const src = task.worktreePath;
+      const git = (cwd: string, ...args: string[]) => execFileSync("git", ["--no-optional-locks", ...args], { cwd });
+      const file = path.join(src, "README.md");
+      const original = fs.readFileSync(file, "utf8");
+      fs.writeFileSync(file, "staged\n");
+      git(src, "add", "README.md");
+      fs.writeFileSync(file, scenario === "only-index" ? original : "worktree\n");
+      if (scenario === "moved" || scenario === "success") fs.writeFileSync(path.join(src, "added.txt"), "new\n");
+      if (scenario === "moved" || scenario === "conflict") {
+        fs.writeFileSync(path.join(repo, scenario === "moved" ? "other.txt" : "README.md"), "destination\n");
+        git(repo, "add", "-A");
+        git(repo, "commit", "-qm", "advance");
+      }
+      if (scenario === "signing") {
+        git(repo, "config", "commit.gpgsign", "true");
+        git(repo, "config", "gpg.program", path.join(tmpRoot, "missing-signing-program"));
+      }
+      const index = git(src, "rev-parse", "--path-format=absolute", "--git-path", "index").toString().trim();
+      const capture = () => [
+        git(src, "rev-parse", "HEAD"), fs.readFileSync(index), git(src, "ls-files", "--stage", "-z"),
+        fs.readFileSync(file), git(repo, "rev-parse", "HEAD"), fs.readFileSync(path.join(repo, "README.md")),
+      ];
+      const before = capture();
+      const result = manager.mergeWorktree(task.taskId, "prepare", undefined, undefined, {
+        expectedDestinationHead: task.baseHead, allowDestinationAdvance: scenario === "conflict",
+        locksDir: path.join(tmpRoot, "staging-locks"),
+      });
+      if (scenario === "success") {
+        assert.ok(result.success, result.error);
+        assert.equal(fs.readFileSync(path.join(repo, "README.md"), "utf8"), "worktree\n");
+        assert.equal(fs.readFileSync(path.join(repo, "added.txt"), "utf8"), "new\n");
+        assert.equal(fs.existsSync(src), false);
+      } else {
+        assert.equal(result.success, false, scenario);
+        assert.deepStrictEqual(capture(), before, scenario);
+        if (scenario === "moved") {
+          assert.equal(result.code, "DESTINATION_MOVED");
+          assert.match(result.patchSummary ?? "", /added\.txt/);
+        }
+        if (scenario === "conflict") assert.equal(result.code, "MERGE_CONFLICT");
+      }
+    }
+  });
+
+  test("DR88: discard respects locked tasks and leaves offline siblings registered", () => {
+    const repo = path.join(tmpRoot, "targeted-discard");
+    initGitRepo(repo);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+    const manager = new WorktreeManager(repo);
+    const task = manager.createWorktree("locked-task");
+    const file = path.join(task.worktreePath, "unsaved");
+    fs.writeFileSync(file, "local");
+    git("worktree", "lock", task.worktreePath);
+    const sibling = manager.createWorktree("offline");
+    const edit = path.join(sibling.worktreePath, "edit");
+    fs.writeFileSync(edit, "staged");
+    git("-C", sibling.worktreePath, "add", "edit");
+    fs.appendFileSync(edit, " local");
+    const away = sibling.worktreePath + "-away";
+    fs.renameSync(sibling.worktreePath, away);
+
+    const refused = manager.discardWorktree(task.taskId);
+    assert.equal(refused.success, false);
+    assert.ok(refused.error);
+    assert.equal(refused.checkoutRemoved, undefined);
+    assert.equal(fs.readFileSync(file, "utf8"), "local");
+    assert.equal(git("-C", task.worktreePath, "branch", "--show-current"), task.branch);
+    git("worktree", "unlock", task.worktreePath);
+    assert.deepEqual(manager.discardWorktree(task.taskId), { success: true });
+    assert.ok(!fs.existsSync(task.worktreePath));
+    assert.ok(!git("worktree", "list", "--porcelain").includes(task.worktreePath));
+    assert.equal(git("branch", "--list", task.branch), "");
+
+    fs.renameSync(away, sibling.worktreePath);
+    assert.equal(git("-C", sibling.worktreePath, "branch", "--show-current"), sibling.branch);
+    assert.equal(git("-C", sibling.worktreePath, "show", ":edit"), "staged");
+    assert.equal(fs.readFileSync(edit, "utf8"), "staged local");
+  });
+
+  test("DR88: report failed branch deletion separately from successful checkout removal", () => {
+    const repo = path.join(tmpRoot, "branch-refusal");
+    initGitRepo(repo);
+    const manager = new WorktreeManager(repo);
+    const task = manager.createWorktree("retained");
+    const lock = path.join(repo, ".git", "refs", "heads", task.branch + ".lock");
+    fs.writeFileSync(lock, "", { flag: "wx" });
+    try {
+      const result = manager.discardWorktree(task.taskId);
+      assert.equal(result.success, false);
+      assert.equal(result.checkoutRemoved, true);
+      assert.match(result.error ?? "", /checkout removed.*nexus\/retained/);
+      assert.ok(!fs.existsSync(task.worktreePath));
+      assert.ok(execFileSync("git", ["branch", "--list", task.branch], { cwd: repo }).length);
+    } finally {
+      fs.unlinkSync(lock);
+    }
+  });
+
   test("CAND-004: Merge is refused if root repository is dirty or has uncommitted changes", () => {
     const worktreeManager = new WorktreeManager(rootGit);
     const wt = worktreeManager.createWorktree("task-dirty-root");

@@ -241,3 +241,77 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+ptyTest("inspector Enter follows the selected session path across reordered and missing rows", { timeout: 90_000 }, async () => {
+  const home = makeHome();
+  const fixture = path.join(home, "inspector.mjs");
+  const writes = path.join(home, "writes");
+  try {
+    fs.writeFileSync(fixture, String.raw`import fs from "node:fs";
+import readline from "node:readline";
+const emit = event => console.log(JSON.stringify({v:1, ...event}));
+const mode = process.env.FIX_MODE;
+const row = path => ({path,added:1,removed:1});
+const file = path => ({
+  ...row(path), status:"modified", ownership:"session", hunks:1, reviewed:false, revertible:true,
+  diff:"--- a/"+path+"\n+++ b/"+path+"\n@@ -1 +1 @@\n-before\n+net-"+path+"\n",
+});
+readline.createInterface({input:process.stdin}).on("line", line => {
+  const msg = JSON.parse(line);
+  fs.appendFileSync(process.env.HOME+"/writes", line+"\n");
+  if (msg.type === "shutdown") process.exit(0);
+  if (msg.type !== "slash") return;
+  const files = mode === "gone" ? [file("other.ts")] : [file("other.ts"),file("wanted.ts")];
+  emit({type:"slash.result", id:msg.id, command:"diff",success:true,output:JSON.stringify({
+    version:1, scope:"session", sessionId:"s1", workspace:"/w", freshness:"final",
+    summary:{fileCount:files.length,sessionOwnedCount:files.length,externalCount:0,reviewedCount:0,
+      conflictCount:0,added:files.length,removed:files.length},
+    files,requirements:[],validation:{verdict:"UNVERIFIED",staleAfterEdit:false},errors:[],
+  })});
+});
+emit({type:"hello",protocol:1,pid:process.pid});
+if (mode !== "restore") {
+  for (const [evidence,path] of [["e1","wanted.ts"],["e2","other.ts"],["e3","wanted.ts"]]) {
+    emit({type:"file.diff",turn_id:"t1",call_id:evidence,evidence,path,kind:"modified",added:1,removed:1,
+      preview:"-before\n+edit",truncated:true,total_lines:100});
+  }
+}
+emit({type:"session.state",workspace:"/w",workspace_name:"w",session:"s1",model:"m",mode:"auto",busy:false,git:null,
+  session_files:{total:2,added:2,removed:2,files:[row("wanted.ts"),row("other.ts")]}});
+`);
+    const drive = String.raw`
+import os, sys
+from tui_diff_driver import DiffSession, has
+from tui_pty_driver import pty_env
+tui, fixture, node, mode = sys.argv[1:]
+s = DiffSession([tui, "--live", "--sidecar", fixture, "--node", node, "--", "-w", os.environ["HOME"]],
+                pty_env({"TERM": "xterm-256color", "FIX_MODE": mode}), 140, 35, [])
+try:
+    s.wait_screen(lambda rows: has(rows, "wanted.ts") and has(rows, "enter send"), 8, "files")
+    s.send("\x02")
+    s.send("\r")
+    expected = "no longer listed" if mode == "gone" else "net-wanted.ts"
+    s.wait_screen(lambda rows: has(rows, expected), 5, expected)
+finally:
+    s.send("\x1b")
+    s.send("\x1b")
+    s.send("\x03\x03")
+    if s.wait_exit(5) != 0:
+        raise RuntimeError("review did not exit cleanly")
+`;
+    for (const mode of ["restore", "edits", "gone"]) {
+      fs.rmSync(writes, { force: true });
+      execFileSync("python3", ["-B", "-c", drive, TUI, fixture, process.execPath, mode], {
+        cwd: path.dirname(DRIVER),
+        env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") },
+        timeout: 25_000,
+      });
+      const commands = fs.readFileSync(writes, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(commands.map(command => command.type), ["slash", "shutdown"]);
+      assert.equal(commands[0].command, "diff");
+      assert.equal(commands[0].args, "--review-json session");
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

@@ -14,7 +14,7 @@ import { inProgress, clearStaleEntry, isTaskWorktree, removeOne, resolveBranchNa
 import { git, gitOut, parseSubmoduleStatus, printable } from "./git.js";
 import { currentEntry, defaultBranch, openRepo, resolveBranchCommit, type Repo, type WorktreeEntry } from "./repo.js";
 import { readRegistry, updateRegistry, MAX_RECORDS, MAX_BRANCH_LENGTH } from "./registry.js";
-import { hasVerification, hiddenModificationReason, NEXUS_STATE_PATH, workingState } from "./verification.js";
+import { hasIndexOnlyChanges, hasVerification, hiddenModificationReason, NEXUS_STATE_PATH, workingState } from "./verification.js";
 
 export interface MergeOptions {
   target?: string;
@@ -89,6 +89,9 @@ function backup(dir: string, branch: string, dirty: boolean): string {
   let sha = gitOut(dir, ["rev-parse", "--verify", "HEAD"]);
   if (dirty) {
     const tree = workingState(dir, dirty).tree;
+    if (hasIndexOnlyChanges(dir, tree)) {
+      throw new WorktreeError("the index contains staged changes that the backup would overwrite. Commit or reconcile the staged and working versions before merging");
+    }
     sha = gitOut(dir, ["commit-tree", tree, "-p", sha, "-m", `nexus backup of ${branch} before merge`]);
   }
   git(dir, ["update-ref", "-m", "nexus: backup before merge", backupRef(branch), sha]);
@@ -268,7 +271,9 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
     if (Number(gitOut(source.path, ["rev-list", "--merges", "--count", `${mergeBase}..HEAD`])) > 0) {
       throw new WorktreeError(`${shownBranch(branch)} contains merge commits and the target has moved, so rebasing without squashing would drop edits that only the merge commits carry; merge without --no-squash, or rebase ${shownBranch(branch)} onto ${shownBranch(targetName)} yourself first. Nothing was merged`);
     }
-    const rebase = git(source.path, ["rebase", "--autostash", targetSha], { allowFailure: true, env: NON_INTERACTIVE });
+    // Patch IDs ignore significant whitespace. Replay even an apparent cherry-pick
+    // so Git can stop for conflicting edits or drop a genuinely empty change.
+    const rebase = git(source.path, ["rebase", "--merge", "--reapply-cherry-picks", "--autostash", targetSha], { allowFailure: true, env: NON_INTERACTIVE });
     if (rebase.status !== 0) {
       const open = inProgress(gitOut(source.path, ["rev-parse", "--path-format=absolute", "--git-dir"]));
       if (!open) throw new WorktreeError(`rebase onto ${shownBranch(targetName)} failed: ${printable(redactSecrets(rebase.stderr.trim().split("\n")[0] ?? ""))}`);
