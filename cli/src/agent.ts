@@ -55,7 +55,7 @@ import { comparableEndpoint, persistableEndpoint } from "./core/endpoint_identit
 import { SynthesizerEngine } from "./synthesizer.js";
 import { BrowserDriver } from "./browser.js";
 import { KnowledgeGraph } from "./knowledge.js";
-import { DurableStateManager, DurableTaskState, TaskRecoveryOptions, TaskRecoveryResult } from "./core/state.js";
+import { DurableStateManager, DurableTaskState, TaskRecoveryOptions, TaskRecoveryResult, isUnresolvedOperationRecord, type InFlightOperationRecord, type OperationDecisionHistoryRecord } from "./core/state.js";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { withDurableSync, writePrivateFile, type ArchiveRead } from "./core/durable_file.js";
@@ -177,6 +177,12 @@ export class AutonomousAgent {
   private recoveredOperation?: DurableTaskState["operation"];
   /** Last durable tool operation whose result has not been durably recorded yet. */
   private unresolvedOperation: NonNullable<DurableTaskState["currentOperation"]> | null = null;
+  /** Persisted unresolved operations, including the last-known record for interactive resume gating. */
+  private unresolvedOperations: InFlightOperationRecord[] = [];
+  /** Operator decisions that resolved or authorized an unresolved operation. */
+  private decisionHistory: OperationDecisionHistoryRecord[] = [];
+  /** Synthetic unresolved calls reconstructed from an unresulted assistant tool call while restoring. */
+  private lastUnsettledOperations: InFlightOperationRecord[] = [];
   /** A tool call interrupted before its result was durable; an identical replay needs an operator decision. */
   private interruptedCall?: { toolName: string; argsHash?: string };
   private extensionPosture?: { workspace: string; readOnly: boolean };
@@ -893,6 +899,67 @@ export class AutonomousAgent {
     return this.currentTaskId;
   }
 
+  /** The active or restored operation whose durable result is unknown/missing, if any. */
+  public getCurrentOperation(): InFlightOperationRecord | null {
+    return this.unresolvedOperation ?? null;
+  }
+
+  public getUnresolvedOperation(): InFlightOperationRecord | null {
+    return this.unresolvedOperation ?? null;
+  }
+
+  public getUnresolvedOperations(): InFlightOperationRecord[] {
+    return this.unresolvedOperations.map((operation) => ({ ...operation }));
+  }
+
+  public getDecisionHistory(): OperationDecisionHistoryRecord[] {
+    return this.decisionHistory.map((entry) => ({ ...entry }));
+  }
+
+  public setUnresolvedOperation(operation: InFlightOperationRecord | null): void {
+    if (!operation || !isUnresolvedOperationRecord(operation)) {
+      this.unresolvedOperation = null;
+      this.unresolvedOperations = [];
+      this.interruptedCall = undefined;
+      return;
+    }
+    this.unresolvedOperation = { ...operation };
+    this.unresolvedOperations = [{ ...operation }];
+    this.interruptedCall = {
+      toolName: typeof operation.toolName === "string" && operation.toolName ? operation.toolName : "*",
+      ...(typeof operation.argsHash === "string" && /^[0-9a-f]{64}$/i.test(operation.argsHash) ? { argsHash: operation.argsHash } : {}),
+    };
+  }
+
+  public syncDecisionHistory(decisionHistory: readonly OperationDecisionHistoryRecord[] | undefined): void {
+    if (!Array.isArray(decisionHistory)) return;
+    const merged = new Map<string, OperationDecisionHistoryRecord>();
+    for (const entry of [...this.decisionHistory, ...decisionHistory]) {
+      if (entry && typeof entry.decisionId === "string" && entry.decisionId) merged.set(entry.decisionId, { ...entry });
+    }
+    this.decisionHistory = [...merged.values()];
+  }
+
+  private restoreUnresolvedOperation(
+    current: InFlightOperationRecord | null | undefined,
+    operations: readonly InFlightOperationRecord[] | undefined,
+    decisionHistory: readonly OperationDecisionHistoryRecord[] | undefined,
+  ): void {
+    this.syncDecisionHistory(decisionHistory);
+    const listed = (operations ?? []).filter(isUnresolvedOperationRecord).map((operation) => ({ ...operation }));
+    const primary = isUnresolvedOperationRecord(current)
+      ? { ...current }
+      : listed.at(-1);
+    this.unresolvedOperation = primary ?? null;
+    this.unresolvedOperations = listed.length ? listed : primary ? [{ ...primary }] : [];
+    this.interruptedCall = primary
+      ? {
+          toolName: typeof primary.toolName === "string" && primary.toolName ? primary.toolName : "*",
+          ...(typeof primary.argsHash === "string" && /^[0-9a-f]{64}$/i.test(primary.argsHash) ? { argsHash: primary.argsHash } : {}),
+        }
+      : undefined;
+  }
+
   public setApprovalPolicy(policy: ApprovalPolicy): void {
     this.approvalPolicy = policy;
   }
@@ -1067,6 +1134,8 @@ export class AutonomousAgent {
       validationReceipts: this.activeValidationReceipt ? [this.activeValidationReceipt] : [],
       messages: this.messages,
       currentOperation: this.unresolvedOperation,
+      unresolvedOperations: this.unresolvedOperations.length ? this.unresolvedOperations : undefined,
+      decisionHistory: this.decisionHistory.length ? this.decisionHistory : undefined,
       inferenceContextManifests: this.inferenceContextManifests,
       unverifiedChangesPending: this.hasPendingModifications,
       verificationConfigAttempts: this.bridge.getSecurityManager().getVerificationAttempts(),
@@ -1117,6 +1186,14 @@ export class AutonomousAgent {
         if (state.changeBaseline === undefined && existing.changeBaseline !== undefined) {
           state.changeBaseline = existing.changeBaseline;
         }
+        if (existing.decisionHistory?.length) {
+          const merged = new Map<string, OperationDecisionHistoryRecord>();
+          for (const entry of [...(existing.decisionHistory ?? []), ...(state.decisionHistory ?? [])]) merged.set(entry.decisionId, { ...entry });
+          state.decisionHistory = [...merged.values()];
+          this.syncDecisionHistory(state.decisionHistory);
+        }
+        if (existing.operationHistory?.length) state.operationHistory = [...existing.operationHistory];
+        if (existing.lastNoEffectReconciliation !== undefined) state.lastNoEffectReconciliation = existing.lastNoEffectReconciliation;
       } catch {}
     }
 
@@ -1170,15 +1247,11 @@ export class AutonomousAgent {
     this.recoveredOperation = state.operation;
     const interruptedOp = recoveryResult.interruptedOperation
       ?? (state.currentOperation?.status === "interrupted" ? state.currentOperation : undefined);
-    this.unresolvedOperation = state.currentOperation ?? null;
-    this.interruptedCall = interruptedOp
-      ? {
-          toolName: typeof interruptedOp.toolName === "string" && interruptedOp.toolName ? interruptedOp.toolName : "*",
-          ...(typeof interruptedOp.argsHash === "string" && /^[0-9a-f]{64}$/i.test(interruptedOp.argsHash)
-            ? { argsHash: interruptedOp.argsHash }
-            : {}),
-        }
-      : undefined;
+    this.restoreUnresolvedOperation(
+      state.currentOperation ?? interruptedOp,
+      state.unresolvedOperations ?? (interruptedOp ? [interruptedOp] : []),
+      state.decisionHistory,
+    );
     this.rememberResumedProviderWait(state.lastTurn);
     this.adoptRecordedModel(state.model, state.endpoint);
     // Durable task state is writable by the same local user who can run candidate
@@ -1198,6 +1271,9 @@ export class AutonomousAgent {
     this.restoreArchive(archived.messages);
     this.recoveryArchiveNotice = describeArchiveRead(archived);
     this.settleUnrecordedToolCalls();
+    if (!this.unresolvedOperation && this.lastUnsettledOperations.length) {
+      this.restoreUnresolvedOperation(this.lastUnsettledOperations.at(-1), this.lastUnsettledOperations, state.decisionHistory);
+    }
     // Resumed work is the same unit: what compaction removed before the restart is still not in context.
     this.carriedRemovedObservations = unreacquiredRemovals(this.messages);
     // Durable task fields and the ordinary candidate hash are writable by the same local identity as candidate
@@ -1703,7 +1779,7 @@ export class AutonomousAgent {
     unverifiedChangesPending?: boolean,
     objective?: ObjectiveLedger | null,
     findings?: readonly string[] | null,
-    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests">,
+    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests" | "currentOperation" | "unresolvedOperations" | "decisionHistory">,
   ): void {
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
@@ -1721,6 +1797,13 @@ export class AutonomousAgent {
       this.objective.continuation = { ...this.objective.continuation, segments: 1, lastProgressStep: 0 };
     }
     this.settleUnrecordedToolCalls();
+    const recoveredCurrent = isUnresolvedOperationRecord(recovery?.currentOperation) ? recovery?.currentOperation : undefined;
+    const recoveredList = (recovery?.unresolvedOperations ?? []).filter(isUnresolvedOperationRecord);
+    this.restoreUnresolvedOperation(
+      recoveredCurrent ?? recoveredList.at(-1) ?? this.lastUnsettledOperations.at(-1),
+      recoveredList.length ? recoveredList : this.lastUnsettledOperations,
+      recovery?.decisionHistory,
+    );
     this.activeProviderRecovery = recovery?.providerRecovery ?? null;
     this.inferenceContextManifests = markInterruptedInferenceManifestsUnknown((recovery?.inferenceContextManifests ?? []).filter(isInferenceContextManifest).slice(-24));
     this.inferenceContextSequence = this.inferenceContextManifests.reduce((max, manifest) => Math.max(max, manifest.sequence), 0);
@@ -1990,6 +2073,7 @@ export class AutonomousAgent {
    * that its outcome is unknown. Returns the tools of those calls.
    */
   private settleUnrecordedToolCalls(): string[] {
+    this.lastUnsettledOperations = [];
     let last = -1;
     for (let i = this.messages.length - 1; i >= 0; i--) {
       if (this.messages[i].role === "assistant" && this.messages[i].tool_calls?.length) {
@@ -2008,6 +2092,22 @@ export class AutonomousAgent {
         name: call.function.name,
         content: "No result was recorded for this call: Nexus stopped before it finished or before its result was saved. Its effects, if any, are unknown; check them before relying on them.",
       });
+      if (this.mayWrite(call.function.name)) {
+        let parsedArgs: unknown = call.function.arguments;
+        if (typeof call.function.arguments === "string") {
+          try { parsedArgs = JSON.parse(call.function.arguments); }
+          catch { parsedArgs = { raw: call.function.arguments }; }
+        }
+        this.lastUnsettledOperations.push({
+          invocationId: call.id,
+          toolName: call.function.name,
+          argsSummary: String(call.function.arguments ?? "").slice(0, 200),
+          ...(argsFingerprint(call.function.name, parsedArgs) ? { argsHash: argsFingerprint(call.function.name, parsedArgs) } : {}),
+          startedAt: new Date().toISOString(),
+          status: "interrupted",
+          outcomeUnknown: true,
+        });
+      }
     }
     return unsettled.map((call) => call.function.name);
   }
@@ -2811,6 +2911,9 @@ export class AutonomousAgent {
       providerRecovery?: DurableTaskState["providerRecovery"];
       operation?: DurableTaskState["operation"];
       changeBaseline?: DurableTaskState["changeBaseline"];
+      currentOperation?: DurableTaskState["currentOperation"];
+      unresolvedOperations?: DurableTaskState["unresolvedOperations"];
+      decisionHistory?: DurableTaskState["decisionHistory"];
       lastTurn?: TurnResult | null;
       verificationConfigAttempts?: DurableTaskState["verificationConfigAttempts"];
       commandRuleDecisions?: DurableTaskState["commandRuleDecisions"];

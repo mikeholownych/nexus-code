@@ -880,8 +880,17 @@ function persistOperationStart(
     if (!agent.stateManager.hasTaskState(durableTaskId)) {
       throw new Error("durable task state is still unavailable after checkpoint");
     }
-    const prior = agent.stateManager.loadTaskState(durableTaskId).currentOperation;
-    if (prior && ["in_flight", "outcome_unknown", "interrupted"].includes(prior.status) && !reissuesInterrupted) {
+    const prior = agent.stateManager.loadTaskState(durableTaskId).currentOperation
+      ?? agent.getCurrentOperation?.()
+      ?? agent.unresolvedOperation
+      ?? null;
+    const priorUnresolved = Boolean(prior && (
+      prior.status === "in_flight"
+      || prior.status === "outcome_unknown"
+      || prior.status === "interrupted"
+      || prior.outcomeUnknown === true
+    ));
+    if (prior && priorUnresolved && !reissuesInterrupted) {
       const capability = agent.capabilityRegistry?.getByToolName?.(toolName);
       // Non-mutating orchestration tools (such as task_completed) do not perform workspace side effects
       // and must neither overwrite the unresolved operation slot nor poison persistenceFailure.
@@ -897,6 +906,12 @@ function persistOperationStart(
         );
       }
     }
+    const currentArgsHash = argsFingerprint(toolName, args);
+    const authorizedRetry = Boolean(
+      prior && priorUnresolved && reissuesInterrupted && prior.status !== "in_flight"
+      && (prior.toolName === toolName || prior.toolName === "*")
+      && (prior.argsHash === undefined || prior.argsHash === currentArgsHash),
+    );
     const targetResources = toolName === "browser_screenshot"
       ? [path.resolve(
         agent.config.workspace,
@@ -909,10 +924,16 @@ function persistOperationStart(
       toolName,
       targetResources,
       argsSummary: JSON.stringify(args).slice(0, 200),
-      argsHash: argsFingerprint(toolName, args),
+      argsHash: currentArgsHash,
+      ...(authorizedRetry
+        ? {
+            retryAuthorization: { actor: "operator", reason: "Operator explicitly approved retrying the unresolved operation." },
+            ...(prior ? { retryOfOperation: prior } : {}),
+          }
+        : {}),
     });
-    agent.unresolvedOperation = saved.currentOperation ?? null;
-    if (reissuesInterrupted) agent.interruptedCall = undefined;
+    agent.setUnresolvedOperation(saved.currentOperation ?? null);
+    agent.syncDecisionHistory(saved.decisionHistory);
     return { persisted: true };
   } catch (err: any) {
     agent.reportPersistenceFailure("operation_start", err);
@@ -997,14 +1018,11 @@ function recordOperationEndIfStarted(
       throw new Error("durable operation-end write did not settle the matching operation");
     }
     if (saved.currentOperation.status === "outcome_unknown" || saved.currentOperation.status === "interrupted") {
-      agent.unresolvedOperation = saved.currentOperation;
-      agent.interruptedCall = {
-        toolName: saved.currentOperation.toolName || "*",
-        ...(saved.currentOperation.argsHash ? { argsHash: saved.currentOperation.argsHash } : {}),
-      };
+      agent.setUnresolvedOperation(saved.currentOperation);
     } else {
-      agent.unresolvedOperation = null;
+      agent.setUnresolvedOperation(null);
     }
+    agent.syncDecisionHistory(saved.decisionHistory);
     return undefined;
   } catch (err: any) {
     agent.reportPersistenceFailure("operation_end", err);
@@ -1013,12 +1031,12 @@ function recordOperationEndIfStarted(
     const failure = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 200) || "unknown persistence error";
     const unresolved = agent.unresolvedOperation;
     if (unresolved && unresolved.seq === operationSeq) {
-      agent.unresolvedOperation = {
+      agent.setUnresolvedOperation({
         ...unresolved,
         status: "outcome_unknown",
         outcomeUnknown: true,
         error: `The tool may have completed, but its outcome could not be durably recorded (${failure}).`,
-      };
+      });
     }
     return failure;
   }

@@ -109,6 +109,41 @@ export interface NoEffectReconciliationRecord {
   reconciledAt: string;
 }
 
+export type OperationDecisionType = "no_effect" | "retry_authorized" | "continue" | "abandon";
+
+export interface OperationDecisionHistoryRecord {
+  decisionId: string;
+  type: OperationDecisionType;
+  actor: string;
+  reason: string;
+  invocationId: string;
+  seq: number;
+  toolName: string;
+  argsHash?: string;
+  retryOfInvocationId?: string;
+  decidedAt: string;
+}
+
+export function isUnresolvedOperationRecord(operation: InFlightOperationRecord | null | undefined): operation is InFlightOperationRecord {
+  return Boolean(operation && (
+    operation.status === "in_flight"
+    || operation.status === "outcome_unknown"
+    || operation.status === "interrupted"
+    || operation.outcomeUnknown === true
+  ));
+}
+
+function appendDecisionRecord(state: DurableTaskState, decision: OperationDecisionHistoryRecord): void {
+  state.decisionHistory = [...(state.decisionHistory ?? []), decision];
+}
+
+function appendOperationRecord(state: DurableTaskState, operation: InFlightOperationRecord): void {
+  const key = `${operation.invocationId}:${operation.seq ?? ""}`;
+  const existing = state.operationHistory ?? [];
+  if (existing.some((entry) => `${entry.invocationId}:${entry.seq ?? ""}` === key)) return;
+  state.operationHistory = [...existing, { ...operation }];
+}
+
 function recordNoEffectToolResult(messages: ChatMessage[], operation: InFlightOperationRecord, reason: string): boolean {
   if (!operation.argsHash) return false;
   let matchedCall: { id: string; name: string } | undefined;
@@ -205,6 +240,12 @@ export interface DurableTaskState {
 
   /** Most recent operator-confirmed no-effect reconciliation for an unresolved tool operation. */
   lastNoEffectReconciliation?: NoEffectReconciliationRecord | null;
+  /** Persisted unresolved operations for interactive resume and replay gating. */
+  unresolvedOperations?: InFlightOperationRecord[];
+  /** Append-only history of reconciliation and retry decisions for unresolved operations. */
+  decisionHistory?: OperationDecisionHistoryRecord[];
+  /** Prior operation records preserved across authorized retries and reconciliation. */
+  operationHistory?: InFlightOperationRecord[];
 
   // Workspace changes this task made that no verifier has established yet. Recorded when the change happens and
   // restored on every resume, so a later attempt that changes nothing cannot finish as NOT_REQUIRED.
@@ -846,10 +887,30 @@ export class DurableStateManager {
       targetResources?: string[];
       argsSummary?: string;
       argsHash?: string;
+      retryAuthorization?: { actor?: string; reason?: string; decisionId?: string };
+      retryOfOperation?: InFlightOperationRecord;
     }
   ): DurableTaskState {
     return withStateStoreGuard(this.baseDir, () => {
       const state = this.loadTaskStateLocked(taskId, undefined, this.workspacePaths, false);
+      const prior = state.currentOperation ?? operation.retryOfOperation;
+      if (prior && isUnresolvedOperationRecord(prior)) {
+        appendOperationRecord(state, prior);
+        if (operation.retryAuthorization) {
+          appendDecisionRecord(state, {
+            decisionId: operation.retryAuthorization.decisionId ?? `decision-${randomUUID()}`,
+            type: "retry_authorized",
+            actor: operation.retryAuthorization.actor ?? "operator",
+            reason: operation.retryAuthorization.reason ?? "Operator explicitly approved retrying the unresolved operation.",
+            invocationId: prior.invocationId,
+            seq: prior.seq ?? operation.seq ?? 0,
+            toolName: prior.toolName,
+            ...(prior.argsHash ? { argsHash: prior.argsHash } : {}),
+            retryOfInvocationId: prior.invocationId,
+            decidedAt: new Date().toISOString(),
+          });
+        }
+      }
       state.currentOperation = {
         invocationId: operation.invocationId,
         ...(operation.seq !== undefined ? { seq: operation.seq } : {}),
@@ -860,7 +921,21 @@ export class DurableStateManager {
         startedAt: new Date().toISOString(),
         status: "in_flight",
       };
+      state.unresolvedOperations = [{ ...state.currentOperation }];
       state.status = "in_progress";
+      return this.saveTaskStateLocked(state, this.workspacePaths);
+    });
+  }
+
+  /** Records an explicit operator decision for an unresolved operation without erasing its record. */
+  public recordOperationDecision(
+    taskId: string,
+    decision: Omit<OperationDecisionHistoryRecord, "decidedAt"> & { decidedAt?: string },
+  ): DurableTaskState {
+    return withStateStoreGuard(this.baseDir, () => {
+      const state = this.loadTaskStateLocked(taskId, undefined, this.workspacePaths, false);
+      if (state.currentOperation && isUnresolvedOperationRecord(state.currentOperation)) appendOperationRecord(state, state.currentOperation);
+      appendDecisionRecord(state, { ...decision, reason: decision.reason.slice(0, 500), decidedAt: decision.decidedAt ?? new Date().toISOString() });
       return this.saveTaskStateLocked(state, this.workspacePaths);
     });
   }
@@ -882,6 +957,7 @@ export class DurableStateManager {
         op.completedAt = new Date().toISOString();
         if (result.outcomeUnknown) op.outcomeUnknown = true;
         op.error = result.error;
+        state.unresolvedOperations = isUnresolvedOperationRecord(op) ? [{ ...op }] : [];
       }
       return this.saveTaskStateLocked(state, this.workspacePaths);
     });
@@ -905,15 +981,29 @@ export class DurableStateManager {
       if (!op.argsHash || !recordNoEffectToolResult(state.messages, op, note)) {
         throw new Error("cannot safely bind reconciliation to the unresolved tool call; its saved call or argument fingerprint is unavailable");
       }
+      appendOperationRecord(state, op);
+      const decidedAt = new Date().toISOString();
       state.lastNoEffectReconciliation = {
         invocationId: op.invocationId,
         seq: op.seq,
         toolName: op.toolName,
         ...(op.argsHash ? { argsHash: op.argsHash } : {}),
         reason: note,
-        reconciledAt: new Date().toISOString(),
+        reconciledAt: decidedAt,
       };
+      appendDecisionRecord(state, {
+        decisionId: `decision-${randomUUID()}`,
+        type: "no_effect",
+        actor: "operator",
+        reason: note,
+        invocationId: op.invocationId,
+        seq: op.seq,
+        toolName: op.toolName,
+        ...(op.argsHash ? { argsHash: op.argsHash } : {}),
+        decidedAt,
+      });
       state.currentOperation = null;
+      state.unresolvedOperations = [];
       if (state.status === "interrupted") state.status = "in_progress";
       return this.saveTaskStateLocked(state, this.workspacePaths);
     });
@@ -1092,6 +1182,9 @@ export class DurableStateManager {
           ? "Operation outcome was unknown and its result was not recorded before the process stopped."
           : `Operation ${priorStatus === "failed" ? "failed" : "finished"}, but its result was not recorded before the process stopped.`;
       op.status = "interrupted";
+      op.outcomeUnknown = true;
+      appendOperationRecord(state, op);
+      state.unresolvedOperations = [{ ...op }];
       interruptedOp = { ...op };
       state.status = "interrupted";
       diagnostics.push(
