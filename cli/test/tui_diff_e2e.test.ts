@@ -197,7 +197,7 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
     }
     // Two edits of src/app.ts are two cards; nothing else is repeated.
     assert.equal(seen.size, diffs.length, [...seen].join(" | "));
-    assert.ok(pages.flat().some((l) => l.includes("× Edit src/app.ts")), "the failed edit is marked failed");
+    assert.ok(pages.flat().some((l) => l.includes("× Edited src/app.ts")), "the failed edit is marked failed");
     const big = diffs.find((d) => d.path === "big.txt");
     assert.ok(pages.flat().some((l) => l.includes(`… ${big.diff_lines - 14} more lines`)), `exact omission count for ${big.diff_lines} lines`);
     // 4. Terminal escapes in file content are shown, never executed.
@@ -287,8 +287,9 @@ tui, fixture, node, mode = sys.argv[1:]
 s = DiffSession([tui, "--live", "--sidecar", fixture, "--node", node, "--", "-w", os.environ["HOME"]],
                 pty_env({"TERM": "xterm-256color", "FIX_MODE": mode}), 140, 35, [])
 try:
-    s.wait_screen(lambda rows: has(rows, "wanted.ts") and has(rows, "enter send"), 8, "files")
+    s.wait_screen(lambda rows: has(rows, "[Inspector ^B]") and has(rows, "Enter send"), 8, "ready")
     s.send("\x02")
+    s.wait_screen(lambda rows: has(rows, "wanted.ts"), 5, "files")
     s.send("\r")
     expected = "no longer listed" if mode == "gone" else "net-wanted.ts"
     s.wait_screen(lambda rows: has(rows, expected), 5, expected)

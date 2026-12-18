@@ -37,7 +37,12 @@ export const UNIT_FILES = [
   "test/goal_command_wiring.test.ts",
   "test/goal_check_evidence.test.ts",
   "test/audit_publication_durability.test.ts",
+  "test/checkpoint_identity.test.ts",
   "test/memory_schema.test.ts",
+  "test/upgrade_semver.test.ts",
+  "test/engine_handshake.test.ts",
+  "test/upgrade_safety.test.ts",
+  "test/uninstall.test.ts",
 ];
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

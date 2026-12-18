@@ -150,6 +150,14 @@ pub struct ToolRun {
     pub started: Option<Instant>,
     pub duration_ms: Option<u64>,
     pub output: Option<ToolOutput>,
+    /// Number of consecutive identical tool calls collapsed into this row (`0` or `1` = single call).
+    pub repeat_count: u32,
+    /// Cumulative duration across repeated calls for computing average duration.
+    pub total_duration_ms: u64,
+    /// Canonical `(tool_name, normalized_args_summary)` signature for consecutive deduplication.
+    pub canonical_sig: Option<(String, String)>,
+    /// Line count from the latest `tool.end`, used to distinguish `read_file` slices.
+    pub last_lines: Option<u64>,
 }
 
 impl PartialEq for ToolRun {
@@ -645,6 +653,23 @@ const WHEEL_ROWS: usize = 3;
 /// Tool calls whose result the turn banner already reports.
 const HIDDEN_TOOLS: &[&str] = &["task_completed"];
 
+fn tool_signature(tool: &str, subject: &str) -> (String, String) {
+    let normalized = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    (tool.trim().to_owned(), normalized)
+}
+
+fn read_subject_has_range(subject: &str) -> bool {
+    if subject.contains('(') && subject.contains(')') {
+        return true;
+    }
+    subject.rsplit_once(':').is_some_and(|(_, tail)| {
+        !tail.is_empty()
+            && tail
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '–'))
+    })
+}
+
 /// The prompt just sent, kept until the turn is accepted: the id, the draft, and the transcript entries pushed for it
 /// (the prompt line, then the paste block when it held paste buffers).
 struct SentPrompt {
@@ -824,6 +849,8 @@ pub struct LiveState {
     pub quit_asked: bool,
     /// Text the live loop is to put on the terminal clipboard before the next frame (written once, then cleared).
     clipboard: Option<String>,
+    /// Verbose tool trace mode (`Ctrl+O` / `Ctrl+T`): expands stdout/stderr on successful tool calls.
+    pub verbose_tools: bool,
 }
 
 impl LiveState {
@@ -880,6 +907,7 @@ impl LiveState {
             pending_approvals: std::collections::VecDeque::new(),
             submit_when_ready: false,
             session_saved: false,
+            verbose_tools: false,
         }
     }
 
@@ -1499,6 +1527,7 @@ impl LiveState {
                 evidence,
             } => {
                 if !HIDDEN_TOOLS.contains(&tool.as_str()) {
+                    let sig = tool_signature(&tool, &subject);
                     let subject = if tool == "spawn_subagent" {
                         profile.unwrap_or(subject)
                     } else if tool == "run_command" {
@@ -1506,19 +1535,54 @@ impl LiveState {
                     } else {
                         subject
                     };
-                    self.transcript.push(Entry::Tool {
-                        call_id,
-                        tool,
-                        subject,
-                        status: ToolStatus::Running,
-                        summary: String::new(),
-                        evidence,
-                        diff: None,
-                        run: Box::new(ToolRun {
-                            started: Some(self.now.max(Instant::now())),
-                            ..ToolRun::default()
-                        }),
-                    });
+                    let collapsed = if tool != "spawn_subagent"
+                        && (tool != "read_file" || read_subject_has_range(&subject))
+                        && let Some(Entry::Tool {
+                            call_id: prev_id,
+                            tool: prev_tool,
+                            subject: prev_subject,
+                            status: prev_status,
+                            evidence: prev_evidence,
+                            diff: None,
+                            run,
+                            ..
+                        }) = self.transcript.last_mut()
+                        && *prev_status == ToolStatus::Succeeded
+                        && (run.canonical_sig.as_ref().is_some_and(|prev| prev == &sig)
+                            || (run.canonical_sig.is_none()
+                                && tool_signature(prev_tool, prev_subject) == sig))
+                    {
+                        *prev_id = call_id.clone();
+                        *prev_evidence = evidence.clone();
+                        *prev_status = ToolStatus::Running;
+                        if run.repeat_count <= 1 {
+                            run.total_duration_ms = run.duration_ms.unwrap_or(0);
+                        }
+                        run.repeat_count = run.repeat_count.max(1).saturating_add(1);
+                        run.output = None;
+                        run.last_lines = None;
+                        run.started = Some(self.now.max(Instant::now()));
+                        true
+                    } else {
+                        false
+                    };
+                    if !collapsed {
+                        self.transcript.push(Entry::Tool {
+                            call_id,
+                            tool,
+                            subject,
+                            status: ToolStatus::Running,
+                            summary: String::new(),
+                            evidence,
+                            diff: None,
+                            run: Box::new(ToolRun {
+                                started: Some(self.now.max(Instant::now())),
+                                repeat_count: 1,
+                                canonical_sig: Some(sig),
+                                ..ToolRun::default()
+                            }),
+                        });
+                    }
                 }
             }
             Event::ToolEnd {
@@ -1589,8 +1653,19 @@ impl LiveState {
                         run.duration_ms = None;
                     } else {
                         *slot = summary;
-                        run.duration_ms = duration_ms;
+                        if run.repeat_count > 1 {
+                            if let Some(ms) = duration_ms {
+                                run.total_duration_ms = run.total_duration_ms.saturating_add(ms);
+                                run.duration_ms = Some(
+                                    run.total_duration_ms / u64::from(run.repeat_count.max(1)),
+                                );
+                            }
+                        } else {
+                            run.duration_ms = duration_ms;
+                            run.total_duration_ms = duration_ms.unwrap_or(0);
+                        }
                     }
+                    run.last_lines = Some(lines);
                     if let Some(preview) = preview {
                         run.output = Some(ToolOutput {
                             detail_capped,
@@ -1599,10 +1674,80 @@ impl LiveState {
                             exit_code,
                             timed_out,
                         });
+                    } else {
+                        run.output = None;
                     }
                     // A failed call never shows a change as if it had succeeded.
                     if !success {
                         *diff = None;
+                    }
+                }
+                if tool == "read_file" && success && !denied && self.transcript.len() >= 2 {
+                    let last_idx = self.transcript.len() - 1;
+                    let should_merge =
+                        match (&self.transcript[last_idx - 1], &self.transcript[last_idx]) {
+                            (
+                                Entry::Tool {
+                                    tool: prev_tool,
+                                    subject: prev_subject,
+                                    status: ToolStatus::Succeeded,
+                                    summary: prev_summary,
+                                    diff: None,
+                                    run: prev_run,
+                                    ..
+                                },
+                                Entry::Tool {
+                                    call_id: cur_id,
+                                    tool: cur_tool,
+                                    subject: cur_subject,
+                                    status: ToolStatus::Succeeded,
+                                    summary: cur_summary,
+                                    diff: None,
+                                    run: cur_run,
+                                    ..
+                                },
+                            ) => {
+                                cur_id == &call_id
+                                    && prev_tool == "read_file"
+                                    && cur_tool == "read_file"
+                                    && cur_run.repeat_count <= 1
+                                    && tool_signature(prev_tool, prev_subject)
+                                        == tool_signature(cur_tool, cur_subject)
+                                    && prev_summary == cur_summary
+                                    && prev_run.last_lines == cur_run.last_lines
+                            }
+                            _ => false,
+                        };
+                    if should_merge
+                        && let Some(Entry::Tool {
+                            call_id: cur_id,
+                            evidence: cur_evidence,
+                            run: cur_run,
+                            ..
+                        }) = self.transcript.pop()
+                        && let Some(Entry::Tool {
+                            call_id: prev_id,
+                            evidence: prev_evidence,
+                            run: prev_run,
+                            ..
+                        }) = self.transcript.last_mut()
+                    {
+                        *prev_id = cur_id;
+                        *prev_evidence = cur_evidence;
+                        if prev_run.repeat_count <= 1 {
+                            prev_run.total_duration_ms = prev_run.duration_ms.unwrap_or(0);
+                        }
+                        prev_run.repeat_count = prev_run.repeat_count.max(1).saturating_add(1);
+                        if let Some(ms) = cur_run.duration_ms {
+                            prev_run.total_duration_ms =
+                                prev_run.total_duration_ms.saturating_add(ms);
+                            prev_run.duration_ms = Some(
+                                prev_run.total_duration_ms
+                                    / u64::from(prev_run.repeat_count.max(1)),
+                            );
+                        }
+                        prev_run.output = cur_run.output;
+                        prev_run.last_lines = cur_run.last_lines;
                     }
                 }
             }
@@ -2773,6 +2918,14 @@ impl LiveState {
                 }
             }
             KeyCode::Esc => None,
+            KeyCode::Char('t') if ctrl => {
+                self.verbose_tools = !self.verbose_tools;
+                None
+            }
+            KeyCode::Char('o') if ctrl && self.composer.paste_at_cursor().is_none() => {
+                self.verbose_tools = !self.verbose_tools;
+                None
+            }
             _ if self.focus == Focus::Transcript => self.on_transcript_key(key),
             KeyCode::Char('?') if !ctrl && self.composer.is_empty() => {
                 self.overlay = Some(Overlay::Help { scroll: 0 });
@@ -8738,6 +8891,73 @@ mod tests {
                     && outcome.cause.as_deref() == Some("No files changed: you denied 1 action.")
             )),
             "turn.result must preserve the shared fixture denial outcome"
+        );
+    }
+
+    #[test]
+    fn read_file_distinct_ranges_stay_separate_while_identical_repeats_collapse_and_clear_stale_output()
+     {
+        let mut state = ready();
+        for ev_str in [
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r1","tool":"read_file","subject":"src/main.rs","evidence":"e1"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r1","tool":"read_file","success":true,"summary":"1: fn main() {","lines":40,"evidence":"e1","duration_ms":10}"#,
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r2","tool":"read_file","subject":"src/main.rs","evidence":"e2"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r2","tool":"read_file","success":true,"summary":"41: fn helper() {","lines":40,"evidence":"e2","duration_ms":20}"#,
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r3","tool":"read_file","subject":"src/main.rs","evidence":"e3"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r3","tool":"read_file","success":true,"summary":"41: fn helper() {","lines":40,"evidence":"e3","duration_ms":40}"#,
+        ] {
+            state.apply(crate::protocol::parse_event(ev_str).unwrap());
+        }
+        let tools: Vec<_> = state
+            .transcript
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Tool {
+                    call_id,
+                    summary,
+                    run,
+                    ..
+                } => Some((
+                    call_id.as_str(),
+                    summary.as_str(),
+                    run.repeat_count,
+                    run.duration_ms,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            vec![
+                ("r1", "1: fn main() {", 1, Some(10)),
+                ("r3", "41: fn helper() {", 2, Some(30)),
+            ],
+            "different read_file ranges must stay distinct while identical consecutive slices collapse"
+        );
+
+        // Verify a repeated command that fails without preview clears the previous call's output.
+        for ev_str in [
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c1","tool":"run_command","subject":"cargo test","display_title":"Tests","evidence":"e4"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"c1","tool":"run_command","success":true,"summary":"exit 0 · 2 lines","lines":2,"preview":"ok 1\nok 2","exit_code":0,"evidence":"e4","duration_ms":50}"#,
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c2","tool":"run_command","subject":"cargo test","display_title":"Tests","evidence":"e5"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"c2","tool":"run_command","success":false,"summary":"worker disconnected","lines":1,"evidence":"e5","duration_ms":10}"#,
+        ] {
+            state.apply(crate::protocol::parse_event(ev_str).unwrap());
+        }
+        let Some(Entry::Tool {
+            call_id,
+            status,
+            run,
+            ..
+        }) = state.transcript.last()
+        else {
+            panic!("expected collapsed command row");
+        };
+        assert_eq!(call_id, "c2");
+        assert_eq!(*status, ToolStatus::Failed);
+        assert!(
+            run.output.is_none(),
+            "failed repeat without preview must not retain stale output"
         );
     }
 }

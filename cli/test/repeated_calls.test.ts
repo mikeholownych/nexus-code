@@ -336,6 +336,105 @@ describe("duplicate read guard: a read of something that changed is a new read",
   const call = (id: string, name: string, args: object) => ({ id, type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
   const asked = (guard: DuplicateReads, c: ReturnType<typeof call>, state = "state") => guard.before(c, () => readFingerprint(c, dir, () => state));
 
+  test("DR151 detects same-size rewrites and replacements with restored timestamps", () => {
+    const guard = new DuplicateReads();
+    const file = path.join(dir, "identity.txt");
+    const read = (id: string) => asked(guard, call(id, "read_file", { path: "identity.txt" }));
+    fs.writeFileSync(file, "a");
+    fs.utimesSync(file, 1000, 1000);
+    assert.equal(read("1"), undefined);
+    assert.match(read("2")!, /^Duplicate/);
+    fs.writeFileSync(file, "b");
+    fs.utimesSync(file, 1000, 1000);
+    assert.equal(read("3"), undefined);
+    fs.writeFileSync(file + ".tmp", "c");
+    fs.utimesSync(file + ".tmp", 1000, 1000);
+    fs.renameSync(file + ".tmp", file);
+    assert.equal(read("4"), undefined);
+    fs.appendFileSync(file, "d");
+    assert.equal(read("5"), undefined);
+    assert.match(read("6")!, /^Duplicate/);
+  });
+
+  test("DR151 declines partial evidence when the combined byte limit is exceeded", () => {
+    const guard = new DuplicateReads();
+    const paths = ["first.bin", "second.bin"];
+    for (const file of paths) fs.writeFileSync(path.join(dir, file), Buffer.alloc(512 * 1024));
+    const read = (id: string) => asked(guard, call(id, "batch_read", { paths }));
+    assert.equal(read("1"), undefined);
+    assert.match(read("2")!, /^Duplicate/);
+    fs.appendFileSync(path.join(dir, paths[1]), "x");
+    assert.equal(read("3"), undefined);
+    assert.equal(read("4"), undefined);
+  });
+
+  test("DR151 checks every batch operand or declines reuse", () => {
+    const guard = new DuplicateReads();
+    const paths = Array.from({ length: 17 }, (_, i) => "entry-" + i);
+    for (const name of paths) fs.writeFileSync(path.join(dir, name), "x");
+    let sequence = 0;
+    const batch = (files: string[]) => asked(guard, call(String(++sequence), "batch_read", { paths: files }));
+    const small = paths.slice(0, 16);
+    assert.equal(batch(small), undefined);
+    assert.match(batch(small)!, /^Duplicate/);
+    assert.equal(batch([...small].reverse()), undefined);
+    assert.equal(batch(paths), undefined);
+    assert.equal(batch(paths), undefined);
+    for (const i of [0, 15, 16]) {
+      fs.appendFileSync(path.join(dir, paths[i]), "y");
+      assert.equal(batch(paths), undefined);
+      if (i < 16) assert.equal(batch(small), undefined);
+    }
+    fs.unlinkSync(path.join(dir, paths[15]));
+    assert.equal(batch(small), undefined);
+    assert.equal(batch(small), undefined);
+  });
+
+  test("DR151 directory metadata cannot prove child or descendant identity", () => {
+    const guard = new DuplicateReads();
+    const root = path.join(dir, "tree");
+    fs.mkdirSync(path.join(root, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".gitignore"), "ignored\n");
+    fs.writeFileSync(path.join(root, "child"), "a");
+    for (const name of ["list_dir", "file_tree"]) {
+      const query = (id: string) => asked(guard, call(id, name, { path: "tree" }));
+      assert.equal(query("a"), undefined);
+      assert.equal(query("b"), undefined);
+      fs.appendFileSync(path.join(root, "child"), "b");
+      assert.equal(query("c"), undefined);
+      fs.writeFileSync(path.join(root, "nested", name), "new");
+      assert.equal(query("d"), undefined);
+      fs.appendFileSync(path.join(root, "ignored"), "x");
+      assert.equal(query("e"), undefined);
+    }
+  });
+
+  test("DR152 follows literal shell operands and the command working directory", () => {
+    const guard = new DuplicateReads();
+    fs.mkdirSync(path.join(dir, "sub"));
+    for (const file of ["root", "sub/root", "x", "x y", " x", "x "]) {
+      fs.writeFileSync(path.join(dir, file), file);
+    }
+    let seq = 0;
+    for (const [command, cwd, file] of [
+      ["cat root", "sub", "sub/root"],
+      ["cat 'x y'", ".", "x y"],
+      ['head -n 2 " x"', ".", " x"],
+      ["tail -n 2 'x '", ".", "x "],
+    ]) {
+      const query = () => asked(guard, call(String(++seq), "run_command", { command, cwd }));
+      assert.equal(query(), undefined);
+      assert.match(query()!, /^Duplicate/);
+      fs.appendFileSync(path.join(dir, file), "changed");
+      assert.equal(query(), undefined);
+    }
+    for (const command of ["cat x root", "cat x*", "cat $FILE"]) {
+      const query = () => asked(guard, call(String(++seq), "run_command", { command }));
+      assert.equal(query(), undefined);
+      assert.equal(query(), undefined);
+    }
+  });
+
   test("a log that grows between two identical tails is read again", () => {
     const log = path.join(dir, "build.log");
     fs.writeFileSync(log, "line 1\n");
