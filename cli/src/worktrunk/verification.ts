@@ -212,6 +212,20 @@ function carryIndexIntentions(dir: string, config: string[], env: Record<string,
   }
 }
 
+/**
+ * A staged path whose index entry differs from both HEAD and the proposed backup
+ * would lose its staged version during add -A. Compare tree entries, including
+ * modes and deletions, without refreshing the operator's index. Disable rename
+ * detection so both sides of a rename are checked independently.
+ */
+export function hasIndexOnlyChanges(dir: string, tree: string): boolean {
+  const changed = (base: string) => git(dir, [
+    "diff-index", "--cached", "--no-renames", "--ignore-submodules=none", "--name-only", "-z", base, "--",
+  ]).stdout.split("\0").filter(Boolean);
+  const staged = new Set(changed("HEAD"));
+  return staged.size > 0 && changed(tree).some(file => staged.has(file));
+}
+
 /** HEAD, and the tree of the working state: HEAD^{tree} when clean, else a snapshot via a temporary index. */
 export function workingState(dir: string, dirty: boolean, isolatedObjects = false): WorkingState {
   const head = gitOut(dir, ["rev-parse", "--verify", "HEAD"]);

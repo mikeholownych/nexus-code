@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { ChatMessage } from "../types.js";
-import { ensurePrivateDir } from "./durable_file.js";
+import { ensurePrivateDir, fsyncDirectoryDurably } from "./durable_file.js";
 import { withStateStoreGuard } from "./state_store_guard.js";
 
 /** Hard per-task ceiling for the append-only durable conversation journal. */
@@ -68,14 +68,19 @@ function checkCursor(cursor: TaskMessageCursor): void {
   }
 }
 
+function isCurrentJournal(file: string, fd: number): boolean {
+  const opened = fs.fstatSync(fd);
+  const named = fs.lstatSync(file, { throwIfNoEntry: false });
+  return opened.isFile() && opened.nlink === 1 && !!named?.isFile() &&
+    named.dev === opened.dev && named.ino === opened.ino;
+}
+
 function openRegular(file: string, flags: number): number {
   const before = fs.lstatSync(file, { throwIfNoEntry: false });
   if (before && (!before.isFile() || before.nlink !== 1)) corrupt("Message log path is redirected or linked");
   const fd = fs.openSync(file, flags | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0), 0o600);
   try {
-    const opened = fs.fstatSync(fd);
-    const named = fs.lstatSync(file);
-    if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino || opened.nlink !== 1) {
+    if (!isCurrentJournal(file, fd)) {
       corrupt("Message log is not a single, unredirected regular file");
     }
     return fd;
@@ -232,33 +237,37 @@ export function appendTaskMessages(
 ): TaskMessageCursor | null {
   if (parent !== null) checkCursor(parent);
   if ((parent?.count ?? 0) !== previous.length) corrupt("Previous message cursor does not match its conversation");
-  if (parent !== null && JSON.stringify(readTaskMessages(file, taskId, parent)) !== JSON.stringify(previous)) {
-    corrupt("Previous messages do not match the committed conversation");
-  }
-  return appendValidatedMessages(file, taskId, parent, previous, messages);
+  return appendWithGuard(file, taskId, parent, messages, previous);
 }
 
 /** Load and authenticate the parent once when the caller has no prior history. */
 export function updateTaskMessages(
   file: string, taskId: string, parent: TaskMessageCursor | null, messages: readonly ChatMessage[],
 ): TaskMessageCursor | null {
-  const previous = readTaskMessages(file, taskId, parent);
-  return appendValidatedMessages(file, taskId, parent, previous, messages);
+  return appendWithGuard(file, taskId, parent, messages);
 }
 
-function appendValidatedMessages(
-  file: string, taskId: string, parent: TaskMessageCursor | null,
-  previous: readonly ChatMessage[], messages: readonly ChatMessage[],
+function appendWithGuard(
+  file: string, taskId: string, parent: TaskMessageCursor | null, messages: readonly ChatMessage[],
+  expected?: readonly ChatMessage[],
 ): TaskMessageCursor | null {
-  ensurePrivateDir(path.dirname(file));
-  // The capacity check and append are one transaction across processes. State-manager callers already hold this guard;
-  // its reentrant behavior keeps the same invariant for direct appenders as well.
-  return withStateStoreGuard(path.dirname(file), () => appendValidatedMessagesLocked(file, taskId, parent, previous, messages));
+  const directory = path.dirname(file);
+  ensurePrivateDir(directory);
+  // Include parent authentication in the transaction so a cooperating deletion
+  // cannot separate the new delta from the history it references.
+  return withStateStoreGuard(directory, () => {
+    const source = parent ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
+    const previous = readTaskMessages(file, taskId, parent);
+    if (expected && parent && JSON.stringify(previous) !== JSON.stringify(expected)) {
+      corrupt("Previous messages do not match the committed conversation");
+    }
+    return appendValidatedMessagesLocked(file, taskId, parent, previous, messages, source);
+  });
 }
 
 function appendValidatedMessagesLocked(
   file: string, taskId: string, parent: TaskMessageCursor | null,
-  previous: readonly ChatMessage[], messages: readonly ChatMessage[],
+  previous: readonly ChatMessage[], messages: readonly ChatMessage[], source: fs.Stats | undefined,
 ): TaskMessageCursor | null {
   let keep = 0;
   while (keep < previous.length && keep < messages.length && JSON.stringify(previous[keep]) === JSON.stringify(messages[keep])) keep++;
@@ -269,23 +278,28 @@ function appendValidatedMessagesLocked(
   // A leading newline separates this record from any torn, unpublished tail.
   const append = Buffer.concat([Buffer.from("\n"), bytes, Buffer.from("\n")]);
   if (append.length > MAX_TASK_MESSAGE_LOG_BYTES) throw new TaskMessageLogLimitError();
-  ensurePrivateDir(path.dirname(file));
-  const existed = fs.existsSync(file);
-  const fd = openRegular(file, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_APPEND);
+  // A child must be appended to the journal whose parent was authenticated.
+  // Never recreate a displaced journal or append into its replacement.
+  const fd = openRegular(file, fs.constants.O_RDWR | fs.constants.O_APPEND | (parent ? 0 : fs.constants.O_CREAT));
   try {
-    const currentBytes = fs.fstatSync(fd).size;
+    const current = fs.fstatSync(fd);
+    if (parent && (!source || source.dev !== current.dev || source.ino !== current.ino ||
+        source.size !== current.size || source.ctimeMs !== current.ctimeMs)) {
+      throw new Error("Message journal changed during publication");
+    }
+    const currentBytes = current.size;
     if (currentBytes > MAX_TASK_MESSAGE_LOG_BYTES - append.length) throw new TaskMessageLogLimitError();
     const offset = currentBytes + 1;
     if (fs.writeSync(fd, append, 0, append.length) !== append.length) throw new Error("Incomplete message-log append");
     fs.fsyncSync(fd);
-    if (!existed) {
-      const directory = fs.openSync(path.dirname(file), fs.constants.O_RDONLY);
-      try { fs.fsyncSync(directory); }
-      catch (error: any) { if (!['EINVAL', 'ENOTSUP'].includes(error.code)) throw error; }
-      finally { fs.closeSync(directory); }
-    }
+    // A prior failed creation can leave a visible file with an unsynced directory
+    // entry. Require the barrier on retry too, before publishing any new cursor.
+    fsyncDirectoryDurably(path.dirname(file));
     const cursor: TaskMessageCursor = { schemaVersion: 2, sha256: digest(bytes), offset, bytes: bytes.length, count: messages.length };
     cursor.offset = locate(fd, cursor).offset;
+    // A displaced file is a publication failure, not evidence that the previous
+    // progress envelope is corrupt. Leave it available for reconciliation.
+    if (!isCurrentJournal(file, fd)) throw new Error("Message journal changed during publication");
     return cursor;
   } finally { fs.closeSync(fd); }
 }
