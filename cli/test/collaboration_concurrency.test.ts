@@ -29,6 +29,100 @@ function commitAll(dir: string, message: string): string {
 }
 
 describe("V132-12: Collaborative Work and Concurrent Change Safety", () => {
+  test("DR146 guards dot-prefixed components without accepting parent traversal", async () => {
+    const repo = makeTempDir("nexus-dot-");
+    const bridge = new RustCoreBridge(repo);
+    try {
+      fs.mkdirSync(path.join(repo, "..dir"));
+      for (const name of ["..notes", "..dir/..notes", "ordinary"]) {
+        const file = path.join(repo, name);
+        fs.writeFileSync(file, "ours");
+        assert.ok((await bridge.executeTool("read_file", { path: name })).success);
+        fs.writeFileSync(file, "peer");
+        const result = await bridge.executeTool("write_file", { path: name, content: "edit", overwrite: true });
+        assert.equal(result.denialReason, "CONFLICT_STALE_READ");
+        assert.equal(fs.readFileSync(file, "utf8"), "peer");
+      }
+      assert.equal(bridge.getConcurrencyCoordinator().recordRead("../outside"), null);
+      const outside = repo + "-outside";
+      fs.writeFileSync(outside, "outside", { flag: "wx" });
+      try {
+        const result = await bridge.executeTool("read_file", { path: "../" + path.basename(outside) });
+        assert.equal(result.success, false);
+        assert.equal(fs.readFileSync(outside, "utf8"), "outside");
+      } finally {
+        fs.unlinkSync(outside);
+      }
+    } finally {
+      await bridge.shutdown();
+      fs.rmSync(repo, { force: true, recursive: true });
+    }
+  });
+
+  test("DR146 verifies whole-file changes at the hash limit and preserves oversized files", async () => {
+    const repo = makeTempDir("nexus-size-");
+    const bridge = new RustCoreBridge(repo);
+    try {
+      const coordinator = bridge.getConcurrencyCoordinator();
+      const limit = 8 * 1024 * 1024;
+      for (const tool of ["write_file", "delete_file"]) {
+        for (const size of [limit - 1, limit, limit + 1, limit + 2]) {
+          const name = tool + size;
+          const file = path.join(repo, name);
+          const bytes = Buffer.alloc(size, 65);
+          const replaced = size === limit + 2;
+          fs.writeFileSync(file, replaced ? "small" : bytes);
+          coordinator.recordRead(name);
+          if (replaced) fs.writeFileSync(file, bytes);
+          const result = await bridge.executeTool(tool, { path: name, content: "edit", overwrite: true });
+          if (size > limit) {
+            assert.equal(result.denialReason, "CONFLICT_STALE_READ");
+            assert.ok(fs.readFileSync(file).equals(bytes));
+          } else {
+            assert.ok(result.success, result.error);
+            if (tool === "delete_file") assert.equal(fs.existsSync(file), false);
+            else assert.equal(fs.readFileSync(file, "utf8"), "edit");
+          }
+        }
+      }
+    } finally {
+      await bridge.shutdown();
+      fs.rmSync(repo, { force: true, recursive: true });
+    }
+  });
+
+  test("DR146 protects a peer creation after deletion or a missing file_info", async () => {
+    const repo = makeTempDir("nexus-recreate-");
+    const bridge = new RustCoreBridge(repo);
+    try {
+      for (const name of ["deleted", "missing"]) {
+        const file = path.join(repo, name);
+        if (name === "deleted") {
+          fs.writeFileSync(file, "original");
+          assert.ok((await bridge.executeTool("delete_file", { path: name })).success);
+        } else {
+          await bridge.executeTool("file_info", { path: name });
+        }
+        assert.equal(bridge.getConcurrencyCoordinator().getBaseline(name)?.exists, false);
+        const absent = await bridge.executeTool("delete_file", { path: name });
+        assert.equal(absent.denialReason, "CONFLICT_CONCURRENT_DELETE");
+        assert.equal(fs.existsSync(file), false);
+        fs.writeFileSync(file, "peer");
+        const refused = await bridge.executeTool("delete_file", { path: name });
+        assert.equal(refused.denialReason, "CONFLICT_STALE_DELETE");
+        assert.equal(fs.readFileSync(file, "utf8"), "peer");
+        assert.ok((await bridge.executeTool("read_file", { path: name })).success);
+        assert.ok((await bridge.executeTool("delete_file", { path: name })).success);
+        const retry = await bridge.executeTool("delete_file", { path: name, __retry: true });
+        assert.equal(JSON.parse(retry.output).outcome, "ALREADY_APPLIED");
+        assert.equal(fs.existsSync(file), false);
+      }
+    } finally {
+      await bridge.shutdown();
+      fs.rmSync(repo, { force: true, recursive: true });
+    }
+  });
+
   for (const operation of ["read_file", "write_file"] as const) {
     test(`a peer edit between ${operation} and bookkeeping is never adopted`, async () => {
       const repo = makeTempDir("nexus-reply-version-");
