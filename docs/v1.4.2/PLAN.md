@@ -266,6 +266,8 @@ Combined 2262fd435 passed app and doctor 75/75 on Node 22 and 24 with a fresh lo
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR88 · D174–175** after #1437 at `fa76e604a`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve Git refusals and unrelated registrations. Add optional `checkoutRemoved?: true` on discard failure after checkout removal so the agent can distinguish a retained branch from a live checkout without parsing Git errors. **Integration gate for Claude** in `cli/src/agent.ts:1409–1415` return on success or checkoutRemoved before restoring a binding. D176 merge recovery and durable restart tests remain open.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR89 · D177–178** after #1438 at `9bc6a63fb`. Scope `cli/src/worktree.ts`, `cli/test/worktrunk_review.test.ts`, `docs/v1.4.2/PLAN.md`. Require positive checkout identity before reporting a clean task and show direct task registrations with actual branch and lock state. Add optional WorktreeInfo.isDetached to distinguish a detached display label from a branch with that literal name. Manual checks rose from 6/12 to 12/12 per Node version.
+
 ### Integration order
 
 **[IN_PROGRESS - codex] [owner: codex] DR63 · D120–121** from `b8f23fc22`. Integrate after #1398 which joins retained bytes for D119. Scope `core/src/runner.rs`, `core/tests/runner_pty.rs`, `docs/v1.4.2/PLAN.md` and DR63 evidence. Preserve PTY exit codes and report an explicit tool clamp once. Tool deadlines remain independent of unlimited agent time and turns. CI follow-up for #1405 includes `cli/test/doctor.test.ts` to isolate the CS-10 worker location assertion from host Docker availability.
