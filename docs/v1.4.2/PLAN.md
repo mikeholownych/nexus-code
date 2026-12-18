@@ -1,5 +1,9 @@
 # Nexus Code v1.4.2 — implementation plan
 
+**[DONE - codex] [owner: codex] DR12 D18, D19** Scope `action/action.yml`, `action/verify/action.yml`, `cli/test/examples.test.ts`, `cli/test/verify_action.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve CLI status under runner errexit, isolate each default artifact, and advertise only a newly created or changed receipt. Implementation 490435380.
+
+Both Action fixtures initially failed on the parent. Examples and verify_action passed 16/19 per Node before installing the matching worker at the default path. Reruns passed 19/19 on each Node 22.24.0 and 24.11.1 with sandbox unchanged. CLI build exit 0. Combined Rust tree 41c73c6e6 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **Planning only · 15 December 2026 · 0 of 513 defect contracts qualified here · Desktop unimplemented**
 
 **[DONE - codex] [owner: codex] DR158 D320, D321** Follow DR157 and DR32. Scope `scripts/sync-version.mjs`, `cli/test/version_only_diff.test.ts`, `docs/v1.4.2/PLAN.md`. Component versions support build metadata. Release tags continue to exclude it per the upgrade tag contract. Implementation 87b0d1746, 9eb79afaf.
@@ -111,6 +115,16 @@ Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep 
 
 Write failing controls with each phase. Record results under `docs/evidence/v1.4.2/RULES<n>/<attempt>/`. At intake review the proposed compatibility mode, config authority, budget ceilings and pre-receipt coverage. Serialize shared changes to Git helpers, config, agent, verification, sidecar and inspector modules.
 
+DR66 scope update — Also cover `cli/test/convergence_invariants.test.ts` after #1448 exposed an appended synthetic count that made the verifier a compound shell expression.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR66 D127–128** from `da4ac8588`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Require test selection and case execution evidence before crediting a declared product.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR67 D129–131** after #1447 at `d8fc55508`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Count each unittest and TAP report independently and recognize quiet pytest summaries.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR68 D132–133** after DR67 at `2850aff38`. Scope `cli/src/tester.ts`, `cli/test/tester_discovery.test.ts` and `docs/v1.4.2/PLAN.md`. Honor pytest configuration and pass only supported npm test filters.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR69 D134–136** after DR68 at `79645e3e6`. Scope `cli/src/tester.ts`, `cli/test/cs4_shell_audit.test.ts`, `cli/test/verifier_timeout.test.ts` and `docs/v1.4.2/PLAN.md`. Keep verifier group ownership through cleanup and report the supervisor timeout decision separately. Preserve the per-operation default under `docs/EXECUTION_LIMITS_V1_4_2.md:28`.
+
 ## Operator priorities
 
 **[IN_PROGRESS - codex] [owner: codex] DR75 · D148–149** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/composer.rs`, `core/src/bin/nexus_tui/live_view.rs` as needed, `docs/v1.4.2/PLAN.md` and DR75 evidence. Restore grapheme boundaries and stable explicit newline layout.
@@ -146,6 +160,10 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR144 D289–290** after #1445 at `c3347b802` (identical tree at `dad8eafe7`). Scope `cli/src/tools.ts`, `cli/test/engine_handshake.test.ts`, `cli/test/rpc_worker_timeout.test.ts` and `docs/v1.4.2/PLAN.md`. Drain worker stderr without retention and require an unambiguous RPC result or error.
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR145 D291–294** after #1446 at `362b0fa55`. Integrate with #1424 before acceptance. Scope `core/src/file_ops.rs`, `cli/src/tools.ts`, `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Extend read results and successful batch entries with optional `content_sha256` of the whole descriptor contents. Use the existing string error channel with an exact `FILE_NOT_FOUND` tag for verified absence. Older replies and byte slices without a digest cannot refresh a content baseline. If no prior version is known, require a full read before overwrite or delete. Worker observations use zero for unavailable size and mtime. A metadata read can prove absence only. The extra evidence closes a post-response race that could otherwise authorize overwriting peer data. No new operator configuration.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR146 D295–297** after #1451 at `2abcab788`. Scope `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Reject destructive writes and deletes without a verified live digest or absence. Treat parent components and ordinary dot-prefixed filenames separately.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR147 D298–299** after DR146 at `e284795fb`. Scope `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Bind uncertain edit retries to the operation and exact pre- and post-edit digests.
 
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
