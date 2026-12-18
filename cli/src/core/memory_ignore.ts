@@ -1,5 +1,5 @@
 /** DM1 policy only. The authorized writer owns locking, approval and publication. */
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ancestryProblem, openVerified } from "../safe_fs.js";
@@ -90,22 +90,50 @@ export function previewMemoryRoot(source: string, reopenAncestor: boolean): stri
   return next;
 }
 
+/** Run the same worktree, index and filesystem checks before and after publication. */
+function checkedWorktree(workspace: string) {
+  const root = fs.realpathSync(workspace);
+  requireSafe(root === path.resolve(workspace) && typeof process.getuid === "function");
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  const git = (args: string[], input?: string) => {
+    const result = spawnSync("git", ["-c", "core.fsmonitor=false", "--no-optional-locks", ...args],
+      { cwd: root, env, input, stdio: ["pipe", "pipe", "ignore"], maxBuffer: 65536 });
+    // check-ignore returns 1 when no path matched, even with --non-matching records.
+    requireSafe(!result.error && (result.status === 0 || (args[0] === "check-ignore" && result.status === 1)));
+    return result.stdout.toString("utf8");
+  };
+  requireSafe(git(["rev-parse", "--show-toplevel"]) === root + "\n");
+  for (const name of [".gitignore", ...shareable, ...privatePaths]) {
+    const file = path.join(root, name);
+    requireSafe(!ancestryProblem(root, file));
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    requireSafe(!stat || (stat.isFile() && stat.nlink === 1));
+  }
+  // A deeper rule can override the reviewed parent for individual runtime filenames.
+  requireSafe(!fs.lstatSync(path.join(root, ".nexus/memory/.gitignore"), { throwIfNoEntry: false }));
+  const tracked = git(["ls-files", "-z", "--", ":(icase).nexus/memory"]).split("\0");
+  requireSafe(tracked.every(name => !name || name === shareable[1]));
+  return { root, git };
+}
+
+/** A matching nested wildcard can hide both files without excluding the directory itself. */
+export function memoryAncestorExcluded(workspace: string): boolean {
+  const { root, git } = checkedWorktree(workspace);
+  // Without a trailing slash, Git cannot identify an absent path as a directory.
+  // With one, a child-only wildcard can match the empty suffix. Check both
+  // the ancestor and the shareable file so such a wildcard cannot mask an exception.
+  const dir = fs.existsSync(path.join(root, ".nexus")) ? ".nexus" : ".nexus/";
+  const fields = git(["check-ignore", "--no-index", "-z", "-v", "--stdin", "--non-matching"],
+    dir + "\0" + shareable[0] + "\0").split("\0");
+  requireSafe(fields.length === 9 && fields[3] === dir && fields[7] === shareable[0]);
+  return fields[2] !== "" && !fields[2].startsWith("!") &&
+    fields[0] === fields[4] && fields[1] === fields[5];
+}
+
 /** Check the selected worktree, including tracked-but-deleted entries. Never change Git metadata. */
 export function verifyMemoryIgnore(workspace: string): void {
   try {
-    const root = fs.realpathSync(workspace);
-    requireSafe(root === path.resolve(workspace) && typeof process.getuid === "function");
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
-    const git = (args: string[], input?: string) => execFileSync("git", [
-      "-c", "core.fsmonitor=false", "--no-optional-locks", ...args,
-    ], { cwd: root, env, input, stdio: ["pipe", "pipe", "ignore"], maxBuffer: 65536 }).toString("utf8");
-    requireSafe(git(["rev-parse", "--show-toplevel"]) === root + "\n");
-    for (const name of [".gitignore", ...shareable, ...privatePaths]) {
-      const file = path.join(root, name);
-      requireSafe(!ancestryProblem(root, file));
-      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-      requireSafe(!stat || (stat.isFile() && stat.nlink === 1));
-    }
+    const { root, git } = checkedWorktree(workspace);
     const fd = openVerified(root, path.join(root, shareable[0]), "file", undefined, { nonBlocking: true });
     try {
       const buf = Buffer.alloc(65537);
@@ -118,10 +146,6 @@ export function verifyMemoryIgnore(workspace: string): void {
     } finally {
       fs.closeSync(fd);
     }
-    // A deeper rule can override the reviewed parent for individual runtime filenames.
-    requireSafe(!fs.lstatSync(path.join(root, ".nexus/memory/.gitignore"), { throwIfNoEntry: false }));
-    const tracked = git(["ls-files", "-z", "--", ":(icase).nexus/memory"]).split("\0");
-    requireSafe(tracked.every(name => !name || name === shareable[1]));
     const probes = [...shareable, ...privatePaths];
     const fields = git(["check-ignore", "--no-index", "-v", "-z", "--stdin", "--non-matching"],
       probes.join("\0") + "\0").split("\0");
