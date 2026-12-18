@@ -4685,7 +4685,11 @@ export class AutonomousAgent {
     const compacted = this.compactedMessages(original, 1, 6000);
     const retainedMessages = new Set(compacted);
     const discarded = original.filter((message, index) => index > 0 && !retainedMessages.has(message));
-    if (!discarded.length) return { ok: true, durable: true, message: "Conversation is already compact: nothing earlier can be condensed." };
+    if (!discarded.length) {
+      const lost = this.ledgerMissingFrom(original);
+      if (lost.length) return { ok: false, durable: false, message: `Not compacted: the request would no longer carry gating requirement(s) ${lost.join(", ")}; the conversation is unchanged.` };
+      return { ok: true, durable: true, message: "Conversation is already compact: nothing earlier can be condensed." };
+    }
     let summaryText = String(compacted.find((message) => message.role === "system" && message !== original[0])?.content || "");
     let llmNote = "";
 
