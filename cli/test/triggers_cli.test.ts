@@ -330,3 +330,17 @@ test("the docs' example file parses and every key in it is accepted", async () =
   assert.ok(listed.triggers.length >= 1);
   assert.equal(listed.triggers[0].problem, undefined, JSON.stringify(listed));
 });
+
+test("DR213 approve and revoke report an oversized store and preserve its bytes", async () => {
+  writeTriggerFile({ version: 1, triggers: [validSpec] });
+  const file = path.join(home, ".config/nexus/trigger_trust.json");
+  const bytes = Buffer.alloc(256 * 1024 + 1, 32);
+  fs.writeFileSync(file, bytes, { mode: 0o600 });
+  for (const args of [["approve"], ["revoke", "lint-on-save"]]) {
+    const result = await nexusTriggers([...args, "-w", workspace], true);
+    assert.notEqual(result.exitCode, 0);
+    assert.match(result.out, /256 KiB/);
+    assert.doesNotMatch(result.out, /There was no approval|Approved 1 trigger/);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+  }
+});
