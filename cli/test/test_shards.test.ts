@@ -68,6 +68,28 @@ test("the real suite file list is covered exactly once by 4 and by 8 shards", ()
   }
 });
 
+test("DR24 every evaluator suite runs once across four shards, directly or through a wrapper", () => {
+  const files = listCliTestFiles();
+  const cli = path.resolve(import.meta.dirname, "..");
+  const evaluator = path.resolve(cli, "../eval");
+  const expected = fs.readdirSync(evaluator).filter(file => file.endsWith(".test.mjs")).sort();
+  const selected = Array.from({ length: 4 }, (_, i) => selectShardFiles(files, { index: i + 1, total: 4 })).flat();
+  const actual: string[] = [];
+  for (const file of selected) {
+    const absolute = path.resolve(cli, file);
+    if (path.dirname(absolute) === evaluator) {
+      actual.push(path.basename(file));
+      continue;
+    }
+    // A side-effect import executes the same tests as naming the file directly.
+    const source = fs.readFileSync(absolute, "utf8");
+    for (const match of source.matchAll(/^\s*import\s+["']\.\.\/\.\.\/eval\/([^"']+\.test\.mjs)["']/gm)) {
+      actual.push(match[1]);
+    }
+  }
+  assert.deepEqual(actual.sort(), expected);
+});
+
 test("a shard spec is K/N with 1 <= K <= N <= 16 and anything else is an error", () => {
   assert.deepEqual(parseShardSpec("3/4"), { index: 3, total: 4 });
   assert.deepEqual(parseShardSpec("8/8"), { index: 8, total: 8 });
