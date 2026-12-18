@@ -19,7 +19,10 @@ function jobSection(name: string): string {
 
 test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required gate", () => {
   const macos = jobSection("macos-arm64");
-  assert.match(macos, /^ {4}runs-on: macos-15$/m);
+  assert.match(
+    macos,
+    /^ {4}runs-on: \$\{\{ fromJSON\(github\.event\.pull_request\.head\.repo\.fork && '\["macos-15"\]' \|\| '\["self-hosted","macOS","ARM64"\]'\) \}\}$/m,
+  );
   assert.match(macos, /^ {4}timeout-minutes: \d+$/m);
   assert.match(macos, /CARGO_TARGET_DIR=\$RUNNER_TEMP\/nexus-cargo-target/);
   assert.match(macos, /rustup toolchain install 1\.95\.0/);

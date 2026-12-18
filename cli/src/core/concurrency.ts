@@ -259,6 +259,23 @@ export class WorkspaceConcurrencyCoordinator {
     return rel ? this.baselines.get(rel) : undefined;
   }
 
+  /** Null proves absence. A legacy reply or a byte slice has no whole-file digest. */
+  public recordWorkerVersion(filePath: string, source: "read" | "write", digest: string | null | undefined): void {
+    const relPath = normalizeRelPath(this.workspace, filePath);
+    if (!relPath) return;
+    const verified = digest === null || (typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest));
+    if (!verified && this.baselines.has(relPath)) return;
+    // Do not sample disk here. A peer may already have replaced this version.
+    // Size and mtime are unavailable for worker observations.
+    this.baselines.set(relPath, {
+      relPath, source, exists: digest !== null, sha256: verified ? digest ?? undefined : undefined,
+      size: 0, mtimeMs: 0, capturedAt: new Date().toISOString(),
+    });
+    if (!verified) return;
+    this.conflictStreak.delete(relPath);
+    if (source === "write") this.uncertainPaths.delete(relPath);
+  }
+
   /** Record a fresh read baseline (resets any conflict retry streak for that file). */
   public recordRead(filePath: string): FileBaseline | null {
     const snap = captureFileBaseline(this.workspace, filePath, "read");
@@ -358,6 +375,13 @@ export class WorkspaceConcurrencyCoordinator {
       baseline &&
       ((baseline.exists !== live.exists) || (baseline.exists && live.exists && baseline.sha256 && live.sha256 && baseline.sha256 !== live.sha256)),
     );
+
+    if (baseline?.exists && !baseline.sha256 && (toolName === "write_file" || toolName === "delete_file")) {
+      return {
+        allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_READ", relPath: rel, peerClaims,
+        message: `CONFLICT_STALE_READ: No whole-file version was established for '${rel}'. Read the full file before modifying it.`,
+      };
+    }
 
     // 4. Whole-file overwrite & create protection (`write_file`)
     if (toolName === "write_file") {
