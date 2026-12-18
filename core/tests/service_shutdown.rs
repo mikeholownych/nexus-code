@@ -35,8 +35,14 @@ impl Drop for Cleanup {
 }
 
 fn cancel_starting_service(disconnect: bool) {
-    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("startup-{}-{unique}-{disconnect}", std::process::id()));
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "startup-{}-{unique}-{disconnect}",
+        std::process::id()
+    ));
     fs::create_dir(&dir).unwrap();
     let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
         .current_dir(&dir)
@@ -47,7 +53,10 @@ fn cancel_starting_service(disconnect: bool) {
         .unwrap();
     let mut input = worker.stdin.take().unwrap();
     let output = BufReader::new(worker.stdout.take().unwrap());
-    let mut cleanup = Cleanup { worker, dir: dir.clone() };
+    let mut cleanup = Cleanup {
+        worker,
+        dir: dir.clone(),
+    };
     let script = r#"
 import os, signal, time
 fd = os.open("terms", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -63,7 +72,9 @@ time.sleep(12)
     wait_for("the service to start", || dir.join("ready").exists());
     let cancel = |id| json!({"id":id,"method":"cancel","params":{"request_id":1}});
     writeln!(input, "{}", cancel(2)).unwrap();
-    wait_for("the first TERM", || fs::metadata(dir.join("terms")).is_ok_and(|m| m.len() > 0));
+    wait_for("the first TERM", || {
+        fs::metadata(dir.join("terms")).is_ok_and(|m| m.len() > 0)
+    });
     if !disconnect {
         writeln!(input, "{}", cancel(3)).unwrap();
         let mut replies = Vec::new();
@@ -80,7 +91,9 @@ time.sleep(12)
         assert_eq!(replies, [1, 2, 3]);
     }
     drop(input);
-    wait_for("the worker to exit", || cleanup.worker.try_wait().unwrap().is_some());
+    wait_for("the worker to exit", || {
+        cleanup.worker.try_wait().unwrap().is_some()
+    });
     assert!(cleanup.worker.wait().unwrap().success());
     assert_eq!(fs::read(dir.join("terms")).unwrap(), b"T");
 }
