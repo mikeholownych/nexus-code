@@ -229,6 +229,8 @@ test("legacy Git restore removes a path renamed after the checkpoint", () => {
     const checkpoint = manager.createCheckpoint("before committed rename");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -319,6 +321,8 @@ test("legacy Git restore does not delete uncaptured untracked files or move HEAD
     const checkpoint = manager.createCheckpoint("legacy shape");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -423,6 +427,8 @@ test("legacy restore removes tracked files deleted at the checkpoint", () => {
     const checkpoint = manager.createCheckpoint("legacy tracked deletion");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -626,6 +632,8 @@ test("legacy Git restore removes staged and committed tracked additions made aft
       const checkpoint = manager.createCheckpoint(`legacy post-checkpoint addition ${committed ? "committed" : "staged"}`);
       const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
       const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+      delete record.schemaVersion;
+      delete record.snapshotManifest;
       delete record.untrackedFiles;
       delete record.untrackedFileModes;
       fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -738,6 +746,8 @@ test("legacy non-Git restore never deletes entries absent from old metadata", ()
     const checkpoint = manager.createCheckpoint("legacy non-Git snapshot");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -813,6 +823,8 @@ test("legacy non-Git restore refuses a destination parent symlink before copying
     const checkpoint = manager.createCheckpoint("legacy non-Git destination");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -1075,6 +1087,8 @@ test("legacy Git restore refuses an untracked checkout collision before overwrit
     const checkpoint = manager.createCheckpoint("legacy checkout collision");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -1104,6 +1118,8 @@ test("legacy Git restore refuses an untracked tracked-deletion collision before 
     const checkpoint = manager.createCheckpoint("legacy deletion collision");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -1180,6 +1196,8 @@ test("legacy Git restore rejects an uncaptured directory replacing a checkpoint-
     const checkpoint = manager.createCheckpoint("legacy directory deletion collision");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -1207,6 +1225,8 @@ test("legacy non-Git restore refuses an empty-directory destination parent symli
     const checkpoint = manager.createCheckpoint("legacy empty directory destination");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -1236,6 +1256,8 @@ test("legacy Git restore refuses an ignored untracked checkout collision", () =>
     const checkpoint = manager.createCheckpoint("legacy ignored checkout collision");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -1267,6 +1289,8 @@ test("legacy Git restore refuses an ignored untracked tracked-deletion collision
     const checkpoint = manager.createCheckpoint("legacy ignored deletion collision");
     const recordPath = path.join(manager.getCheckpointDir(), `${checkpoint.id}.json`);
     const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    delete record.schemaVersion;
+    delete record.snapshotManifest;
     delete record.untrackedFiles;
     delete record.untrackedFileModes;
     fs.writeFileSync(recordPath, JSON.stringify(record));
@@ -2064,4 +2088,241 @@ test("Git manifest restore refuses changed checkpoint ignore rules before Git mu
   } finally {
     cleanupGitRepo(repo);
   }
+});
+
+function checkpointInventory(repo: string) {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  const files = fs.readdirSync(repo, { recursive: true, encoding: "utf8" })
+    .filter(name => name.split(path.sep)[0] !== ".git").sort().map(name => {
+      const file = path.join(repo, name);
+      const stat = fs.lstatSync(file);
+      return [name, stat.mode, stat.isFile() ? fs.readFileSync(file) : undefined];
+    });
+  return { files, index: git("ls-files", "-s", "-z"), untracked: git("ls-files", "--others", "-z") };
+}
+
+for (const prefix of ["", "sub/"]) {
+  const label = prefix || "root";
+  test(`DR116 exact IDs precede names and ambiguous or blank queries refuse at ${label}`, t => {
+    const { repo, git } = gitRepo();
+    t.after(() => cleanupGitRepo(repo));
+    const workspace = path.join(repo, prefix);
+    fs.mkdirSync(workspace, { recursive: true });
+    const file = path.join(workspace, "version");
+    fs.writeFileSync(file, "first\n");
+    git("add", ".");
+    git("commit", "-qm", "version");
+    const manager = new CheckpointManager(workspace);
+    const first = manager.createCheckpoint("shared first");
+    fs.writeFileSync(file, "second\n");
+    const second = manager.createCheckpoint("shared follow " + first.id);
+    fs.writeFileSync(file, "third\n");
+    const before = checkpointInventory(repo);
+    for (const query of ["shared", " ", ""]) {
+      assert.equal(manager.getDiff(query).success, false);
+      assert.equal(manager.getDiff(first.id, query).success, false);
+      assert.equal(manager.restore(query).success, false);
+      assert.deepEqual(checkpointInventory(repo), before);
+    }
+    assert.match(manager.getDiff(first.id).diff, /-first/);
+    const abbreviation = second.id.slice(1);
+    assert.match(manager.getDiff(abbreviation).diff, /-second/);
+    // Tracked edits remain restorable when an exclude pattern matches the name.
+    fs.appendFileSync(path.join(repo, ".git/info/exclude"), "version\n");
+    fs.writeFileSync(path.join(workspace, "ordinary"), "after capture\n");
+    if (prefix) fs.writeFileSync(path.join(repo, ".gitignore"), "sibling-only/\n");
+    assert.ok(manager.restore(abbreviation).success);
+    assert.equal(fs.existsSync(path.join(workspace, "ordinary")), false);
+    assert.equal(fs.readFileSync(file, "utf8"), "second\n");
+    assert.ok(manager.restore(first.id).success);
+    assert.equal(fs.readFileSync(file, "utf8"), "first\n");
+  });
+
+  for (const scenario of ["ignore edit", "nested ignore edit", "ignored replacement", "plain to Git"]) {
+    test(`DR116 refuses ${scenario} before mutation at ${label}`, t => {
+      const { repo, git } = gitRepo();
+      t.after(() => cleanupGitRepo(repo));
+      const workspace = path.join(repo, prefix);
+      const base = scenario === "nested ignore edit" ? path.join(workspace, "nested") : workspace;
+      fs.mkdirSync(base, { recursive: true });
+      const target = path.join(base, "saved");
+      fs.writeFileSync(target, "saved\n");
+      const rules = path.join(base, ".gitignore");
+      fs.writeFileSync(rules, "# initial\n");
+      git("add", ".");
+      git("commit", "-qm", "capture");
+      if (scenario === "plain to Git") fs.rmSync(path.join(repo, ".git"), { recursive: true });
+      const manager = new CheckpointManager(workspace);
+      const cp = manager.createCheckpoint("before");
+      if (scenario === "plain to Git") {
+        git("init", "-q");
+        fs.writeFileSync(path.join(workspace, "added"), "staged\n");
+        git("add", ".");
+      }
+      if (scenario === "ignored replacement") {
+        git("rm", "--cached", "--", prefix + "saved");
+        fs.appendFileSync(path.join(repo, ".git/info/exclude"), "saved\n");
+      } else {
+        fs.appendFileSync(rules, "local/\n");
+        fs.mkdirSync(path.join(base, "local"));
+        fs.writeFileSync(path.join(base, "local/data"), "local\n");
+      }
+      fs.writeFileSync(target, "changed\n");
+      fs.chmodSync(target, 0o755);
+      fs.writeFileSync(path.join(workspace, "later"), "untracked\n");
+      const before = checkpointInventory(repo);
+      for (const current of [manager, new CheckpointManager(workspace)]) {
+        const result = current.restore(cp.id);
+        assert.equal(result.success, false, result.message);
+        assert.match(result.message, /ignor|repository|Git workspace/i);
+        assert.deepEqual(checkpointInventory(repo), before);
+      }
+    });
+  }
+}
+
+for (const prefix of ["", "sub/"]) {
+  test(`DR117 restore preserves staged and unstaged content, modes and deletions in ${prefix || "root"}`, t => {
+    const { repo, git } = gitRepo();
+    t.after(() => cleanupGitRepo(repo));
+    const workspace = path.join(repo, prefix);
+    fs.mkdirSync(workspace, { recursive: true });
+    const file = path.join(workspace, "both");
+    const removed = path.join(workspace, "removed");
+    for (const name of [file, removed]) fs.writeFileSync(name, "base\n");
+    git("add", ".");
+    git("commit", "-qm", "baseline");
+    fs.writeFileSync(file, "stage\n");
+    fs.chmodSync(file, 0o755);
+    git("add", prefix + "both");
+    git("rm", "-q", prefix + "removed");
+    fs.chmodSync(file, 0o644);
+    fs.writeFileSync(file, "work\n");
+    const manager = new CheckpointManager(workspace);
+    const state = () => [
+      git("ls-files", "--stage", "--", prefix || "."),
+      git("diff", "--cached", "--", prefix || "."),
+      git("diff", "--", prefix || "."),
+    ];
+    const expected = state();
+    const cp = manager.createCheckpoint("separate trees");
+    git("reset", "--hard", "-q", "HEAD");
+    if (prefix) {
+      fs.writeFileSync(path.join(repo, "tracked.txt"), "sibling staged\n");
+      git("add", "tracked.txt");
+    }
+    const sibling = git("ls-files", "--stage", "tracked.txt");
+    const result = manager.restore(cp.id);
+    assert.ok(result.success, result.message);
+    assert.deepEqual(state(), expected);
+    assert.equal(git("ls-files", "--stage", "tracked.txt"), sibling);
+    assert.equal(fs.readFileSync(file, "utf8"), "work\n");
+    assert.equal(fs.existsSync(removed), false);
+  });
+}
+
+test("DR117 a clean merge commit uses its own tree for staging", t => {
+  const { repo, git } = gitRepo();
+  t.after(() => cleanupGitRepo(repo));
+  const branch = git("branch", "--show-current");
+  git("checkout", "-qb", "other");
+  fs.writeFileSync(path.join(repo, "other"), "other");
+  git("add", ".");
+  git("commit", "-qm", "other");
+  git("checkout", "-q", branch);
+  fs.writeFileSync(path.join(repo, "main-file"), "main");
+  git("add", ".");
+  git("commit", "-qm", "main");
+  git("merge", "--no-ff", "-qm", "merge", "other");
+  const manager = new CheckpointManager(repo);
+  const cp = manager.createCheckpoint("merge");
+  git("rm", "-q", "main-file");
+  const result = manager.restore(cp.id);
+  assert.ok(result.success, result.message);
+  assert.equal(git("write-tree"), git("rev-parse", "HEAD^{tree}"));
+  assert.equal(git("status", "--porcelain"), "");
+});
+
+for (const damage of ["truncate", "same length", "type", "link target"]) {
+  test(`DR117 refuses snapshot damage before changing index or workspace: ${damage}`, t => {
+    const { repo, git } = gitRepo();
+    t.after(() => cleanupGitRepo(repo));
+    fs.writeFileSync(path.join(repo, "saved"), "original");
+    fs.symlinkSync("saved", path.join(repo, "link"));
+    const manager = new CheckpointManager(repo);
+    const cp = manager.createCheckpoint("integrity");
+    const saved = path.join(cp.snapshotDir!, "saved");
+    const link = path.join(cp.snapshotDir!, "link");
+    if (damage === "truncate") fs.truncateSync(saved);
+    if (damage === "same length") fs.writeFileSync(saved, "modified");
+    if (damage === "type") { fs.unlinkSync(link); fs.writeFileSync(link, "saved"); }
+    if (damage === "link target") { fs.unlinkSync(link); fs.symlinkSync("other", link); }
+    fs.writeFileSync(path.join(repo, "tracked.txt"), "stage\n");
+    git("add", "tracked.txt");
+    fs.writeFileSync(path.join(repo, "saved"), "later");
+    const before = checkpointInventory(repo);
+    const result = manager.restore(cp.id);
+    assert.equal(result.success, false, result.message);
+    assert.match(result.message, /integrity|digest|manifest/i);
+    assert.deepEqual(checkpointInventory(repo), before);
+  });
+}
+
+test("DR117 empty files verify and a legacy record offers explicitly unverified recovery", t => {
+  const { repo } = gitRepo();
+  t.after(() => cleanupGitRepo(repo));
+  const manager = new CheckpointManager(repo);
+  const file = path.join(repo, "empty");
+  fs.writeFileSync(file, "");
+  const cp = manager.createCheckpoint("empty");
+  const json = path.join(manager.getCheckpointDir(), cp.id + ".json");
+  const record = JSON.parse(fs.readFileSync(json, "utf8"));
+  assert.equal(record.schemaVersion, 1);
+  fs.writeFileSync(file, "later");
+  assert.ok(manager.restore(cp.id).success);
+  assert.equal(fs.statSync(file).size, 0);
+  delete record.schemaVersion;
+  delete record.snapshotManifest;
+  fs.writeFileSync(json, JSON.stringify(record));
+  fs.writeFileSync(file, "later");
+  const result = manager.restore(cp.id);
+  assert.ok(result.success, result.message);
+  assert.match(result.message, /unverified/i);
+  assert.equal(fs.statSync(file).size, 0);
+});
+
+test("DR117 binds both tree IDs and refuses incomplete or future manifests without mutation", t => {
+  const { repo } = gitRepo();
+  t.after(() => cleanupGitRepo(repo));
+  const manager = new CheckpointManager(repo);
+  fs.writeFileSync(path.join(repo, "tracked.txt"), "work\n");
+  fs.writeFileSync(path.join(repo, "draft"), "saved");
+  const cp = manager.createCheckpoint("bound");
+  const json = path.join(manager.getCheckpointDir(), cp.id + ".json");
+  const original = fs.readFileSync(json, "utf8");
+  fs.writeFileSync(path.join(repo, "draft"), "later");
+  const before = checkpointInventory(repo);
+  for (const field of ["worktree", "index", "entries", "manifest", "version"]) {
+    const record = JSON.parse(original);
+    if (field === "version") record.schemaVersion = 99;
+    else if (field === "manifest") delete record.snapshotManifest;
+    else if (field === "entries") delete record.snapshotManifest.entries.draft;
+    else record.snapshotManifest.git[field] = "0".repeat(40);
+    fs.writeFileSync(json, JSON.stringify(record));
+    assert.equal(manager.restore(cp.id).success, false);
+    assert.deepEqual(checkpointInventory(repo), before);
+  }
+});
+
+test("DR117 plain snapshots reject corruption before cleanup", t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "plain-digest-"));
+  t.after(() => cleanupGitRepo(repo));
+  const manager = new CheckpointManager(repo);
+  fs.writeFileSync(path.join(repo, "draft"), "saved");
+  const cp = manager.createCheckpoint("plain");
+  fs.writeFileSync(path.join(cp.snapshotDir!, "draft"), "other");
+  fs.writeFileSync(path.join(repo, "later"), "keep");
+  assert.equal(manager.restore(cp.id).success, false);
+  assert.equal(fs.readFileSync(path.join(repo, "draft"), "utf8"), "saved");
+  assert.equal(fs.readFileSync(path.join(repo, "later"), "utf8"), "keep");
 });
