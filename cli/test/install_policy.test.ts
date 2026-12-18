@@ -255,6 +255,19 @@ test("DR155 repairs only managed paths and refuses mixed contents or redirected 
   assert.equal(fs.readlinkSync(f.link), oldTarget);
 });
 
+test("DR155 recovers a stale installer lock held by a dead process and the next install succeeds", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  const lock = path.join(path.dirname(f.installRoot), ".upgrade.lock");
+  const deadPid = Number(spawnSync("sh", ["-c", "echo $$"], { encoding: "utf8" }).stdout.trim());
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, JSON.stringify({ pid: deadPid, token: "stale-token", boot: "stale-boot" }));
+  f.run(true);
+  assert.equal(fs.existsSync(lock), false, "the successful installer releases its recovery lock");
+  f.run(true);
+  assert.equal(fs.existsSync(lock), false, "a subsequent install also succeeds");
+});
+
 for (const fault of ["move", "interrupt", "provenance", "launcher"] as const) {
   test("DR156 restores the working install after " + fault + " failure and supports retry", t => {
     const f = archiveFixture(t);

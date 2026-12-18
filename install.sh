@@ -353,6 +353,7 @@ try {
 catch (err) {
   if (err.code !== "EEXIST") throw err;
   // Recover from a stale lock held by a dead process (or from a previous boot).
+  let replaced = false;
   try {
     const stat = fs.lstatSync(file);
     if (!stat.isFile()) throw new Error("not a regular file");
@@ -360,11 +361,11 @@ catch (err) {
     let stale = false;
     if (owner.boot && boot && owner.boot !== boot) stale = true;
     else { try { process.kill(Number(owner.pid), 0); } catch { stale = true; } }
-    if (stale) { fs.unlinkSync(file); fs.linkSync(tmp, file); process.exitCode = 0; }
+    if (stale) { fs.unlinkSync(file); fs.linkSync(tmp, file); replaced = true; }
   } catch {}
-  process.exitCode = 1;
+  if (!replaced) process.exitCode = 1;
 }
-finally { fs.closeSync(fd); fs.unlinkSync(tmp); }
+finally { fs.closeSync(fd); try { fs.unlinkSync(tmp); } catch {} }
 NODE
 then
   trap - EXIT
@@ -687,9 +688,36 @@ if (record.formatVersion !== 1 || record.product !== "nexus-code" ||
     record.prefix !== prefix || record.installedPath !== root ||
     record.version !== version || record.binPath !== link ||
     !/^[0-9a-f]{64}$/.test(record.archiveSha256)) reject();
-  // Ownership is established solely by the cryptographically validated provenance
-  // record (archiveSha256, prefix, version, binPath). Incoming package paths are
-  // never treated as proof of prior ownership of the installed tree.
+  // These are metadata checks on the provenance record (fields, file type and
+  // link count); they do not cryptographically authenticate the record.
+  // When repairing an existing tree, require prior ownership evidence for any
+  // installed file whose path is also present in the incoming archive: a row
+  // in the installed manifest or byte-identical content. An incoming path by
+  // itself never proves the installed file is installer-owned.
+  if (candidate) {
+    const owned = new Set();
+    try {
+      for (const row of fs.readFileSync(path.join(root, "MANIFEST.sha256"), "utf8").split(/\r?\n/)) {
+        const match = row.match(/^[0-9a-f]{64} [ *](.+)$/i);
+        if (match) owned.add(match[1].replace(/^\.\//, ""));
+      }
+    } catch {}
+    const sameContent = (a, b) => {
+      try { return fs.readFileSync(a).equals(fs.readFileSync(b)); } catch { return false; }
+    };
+    function check(dir) {
+      for (const entry of fs.readdirSync(path.join(root, dir), { withFileTypes: true })) {
+        const name = path.join(dir, entry.name);
+        if (name === ".provenance.json") continue;
+        const expected = fs.lstatSync(path.join(candidate, name));
+        if (entry.isDirectory() && expected.isDirectory()) { check(name); continue; }
+        if (!entry.isFile() || !expected.isFile()) reject();
+        if (name === "MANIFEST.sha256") continue;
+        if (!owned.has(name) && !sameContent(path.join(root, name), path.join(candidate, name))) reject();
+      }
+    }
+    check("");
+  }
 NODE
 }
 
