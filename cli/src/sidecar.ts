@@ -1387,6 +1387,7 @@ export class SidecarServer {
         providerRecovery: durableState.providerRecovery,
         operation: durableState.operation,
         changeBaseline: durableState.changeBaseline,
+        compactionProvenance: durableState.compactionProvenance,
         ...(turn ? { status: lifecycleStatusForTurn(turn) } : {}),
         ...(lastTurn ? { lastTurn } : {}),
       },
