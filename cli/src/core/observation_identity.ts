@@ -64,9 +64,13 @@ function parseArgs(args: unknown): Record<string, unknown> | undefined {
 
 /** Workspace-relative POSIX path, or undefined when it leaves the workspace or is empty. */
 export function normalizeWorkspacePath(workspace: string, p: string, cwd = workspace): string | undefined {
-  if (typeof p !== "string" || !p.trim()) return undefined;
+  return typeof p === "string" ? relativeOperand(workspace, p.trim(), cwd) : undefined;
+}
+
+function relativeOperand(workspace: string, p: string, cwd: string): string | undefined {
+  if (!p) return undefined;
   const root = path.resolve(workspace);
-  const abs = path.resolve(cwd, p.trim());
+  const abs = path.resolve(cwd, p);
   // Strictly below workspace; `..hid` is inside (#800).
   if (!isPathStrictlyWithin(abs, root)) return undefined;
   return path.relative(root, abs).split(path.sep).join("/");
@@ -80,7 +84,22 @@ const unquote = (w: string) => (/^(['"]).*\1$/.test(w) ? w.slice(1, -1) : w);
 const CD_PREFIX = new RegExp(String.raw`^cd\s+(${WORD})\s*&&\s*`);
 const CAT = new RegExp(String.raw`^cat\s+(${WORD})$`);
 const HEAD = new RegExp(String.raw`^head(?:\s+(?:-n\s*(\d+)|-(\d+)))?\s+(${WORD})$`);
+const TAIL = new RegExp(String.raw`^tail(?:\s+(?:-n\s*\d+|-\d+))?\s+(${WORD})$`);
 const SED = new RegExp(String.raw`^sed\s+-n\s+(['"]?)(\d+)(?:,(\d+))?p\1\s+(${WORD})$`);
+
+function shellOperand(workspace: string, word: string, dir: string): string | undefined {
+  const value = unquote(word);
+  if (value.startsWith("-") || /[\r\n]/.test(value)) return undefined;
+  return relativeOperand(workspace, value, dir);
+}
+
+/** Tail has a file dependency but no known line interval before dispatch. */
+export function shellReadDependency(command: string, workspace: string, cwd: string): string | undefined {
+  const dir = path.resolve(workspace, cwd);
+  if (pathEscapesRoot(dir, path.resolve(workspace))) return undefined;
+  const tail = TAIL.exec(command.trim());
+  return tail ? shellOperand(workspace, tail[1], dir) : shellReadRequest(command, workspace, dir)?.path;
+}
 
 /** The read a simple shell command performs, or undefined when it is anything else. */
 export function shellReadRequest(command: string, workspace: string, cwd = workspace): (ReadRequest & { form: "cat" | "head" | "sed" }) | undefined {
@@ -96,20 +115,20 @@ export function shellReadRequest(command: string, workspace: string, cwd = works
   }
   let m = CAT.exec(rest);
   if (m) {
-    const p = normalizeWorkspacePath(workspace, unquote(m[1]), dir);
+    const p = shellOperand(workspace, m[1], dir);
     return p ? { path: p, start: 1, form: "cat" } : undefined;
   }
   m = HEAD.exec(rest);
   if (m) {
     const n = Number(m[1] ?? m[2] ?? 10);
-    const p = normalizeWorkspacePath(workspace, unquote(m[3]), dir);
+    const p = shellOperand(workspace, m[3], dir);
     return p && n >= 1 ? { path: p, start: 1, end: n, form: "head" } : undefined;
   }
   m = SED.exec(rest);
   if (m) {
     const a = Number(m[2]);
     const b = m[3] === undefined ? a : Number(m[3]);
-    const p = normalizeWorkspacePath(workspace, unquote(m[4]), dir);
+    const p = shellOperand(workspace, m[4], dir);
     return p && a >= 1 && b >= a ? { path: p, start: a, end: b, form: "sed" } : undefined;
   }
   return undefined;
