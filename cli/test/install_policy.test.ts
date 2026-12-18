@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { uninstallManagedInstall } from "../src/uninstall.js";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -76,4 +80,126 @@ test("existing package verification and unmanaged-path refusals remain in place"
   assert.ok(has('(cd "$VERSION_DIR" && sha256sum --check --status MANIFEST.sha256'));
   assert.ok(has("points outside the Nexus installation"));
   assert.ok(has("exists and is not a symlink"));
+});
+
+// Run each profile twice from outside the install directory. Keep the payload
+// deliberately small so these controls are offline even without a release build.
+for (const [shell, mode] of [["bash", "default"], ["bash", "env"], ["zsh", "split"], ["fish", "equals"]] as const) {
+  test(`DR30 resolves ${mode} prefix for ${shell} and GitHub PATH`, (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "prefix-"));
+    try {
+      const home = path.join(base, "home");
+      fs.mkdirSync(home);
+      const profile = path.join(home, shell === "fish" ? ".config/fish/config.fish" : shell === "bash" ? ".bashrc" : ".zshrc");
+      fs.mkdirSync(path.dirname(profile), { recursive: true });
+      fs.writeFileSync(profile, "# fixture\n");
+      const relative = "local one's $cash [literal] \\bin";
+      const prefix = mode === "default" ? path.join(home, ".local") : path.join(base, relative);
+      const binary = path.join(base, "payload");
+      fs.writeFileSync(binary, "#!/bin/sh\necho selected\n");
+      const githubPath = path.join(base, "github-path");
+      const env = { ...process.env, HOME: home, SHELL: shell, ZDOTDIR: home, XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_PREFIX: mode === "default" ? "" : mode === "env" ? relative : path.join(base, "wrong"),
+        GITHUB_ACTIONS: "true", GITHUB_PATH: githubPath };
+      const args = mode === "split" ? ["--prefix", relative] : mode === "equals" ? ["--prefix=" + relative] : [];
+      const installed = spawnSync("sh", [path.join(root, "install.sh"), "--modify-path", "--binary", binary, ...args],
+        { cwd: base, env, encoding: "utf8" });
+      assert.equal(installed.status, 0, installed.stderr);
+      assert.equal(fs.readFileSync(githubPath, "utf8"), path.join(prefix, "bin") + "\n");
+      const command = shell === "fish"
+        ? 'source "$PROFILE"; source "$PROFILE"; string join : $PATH; nexus --version'
+        : '. "$PROFILE"; . "$PROFILE"; printf "%s\\n" "$PATH"; nexus --version';
+      const flags = shell === "fish" ? ["--no-config"] : shell === "zsh" ? ["-f"] : ["--noprofile", "--norc"];
+      const result = spawnSync(shell, [...flags, "-c", command],
+        { cwd: home, env: { ...env, PROFILE: profile }, encoding: "utf8" });
+      if (result.error && (result.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(shell + " is unavailable for profile execution");
+        return;
+      }
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, path.join(prefix, "bin") + ":" + process.env.PATH + "\nselected\n");
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
+
+function archiveFixture(t: import("node:test").TestContext) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-managed-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const prefix = path.join(home, "prefix");
+  const installRoot = path.join(prefix, "lib/nexus/v1.2.3");
+  const archive = path.join(home, "nexus-linux-x86_64-v1.2.3.tar.gz");
+  const pkg = path.join(home, "nexus");
+  const digest = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  const rows = ["VERSION", "bin/nexus", "lib/core/harness-core", "lib/core/nexus-tui"].map(rel => {
+    const file = path.join(pkg, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, rel === "VERSION" ? "v1.2.3\n" : "#!/bin/sh\necho 1.2.3 fixture\n", { mode: 0o755 });
+    return digest(file) + "  ./" + rel;
+  });
+  function pack(entries: string[] | null, checksum = true) {
+    const manifest = path.join(pkg, "MANIFEST.sha256");
+    if (entries) fs.writeFileSync(manifest, entries.join("\n") + "\n");
+    else fs.rmSync(manifest, { force: true });
+    const tar = spawnSync("tar", ["-czf", archive, "nexus"], { cwd: home });
+    assert.equal(tar.status, 0, String(tar.stderr));
+    if (checksum) fs.writeFileSync(archive + ".sha256", digest(archive) + "\n");
+  }
+  function run(success: boolean) {
+    const result = spawnSync("sh", [path.join(root, "install.sh"), "--binary", archive, "--prefix", prefix], {
+      cwd: home, env: { PATH: process.env.PATH, HOME: home, SHELL: "/bin/bash" }, encoding: "utf8",
+    });
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, success ? 0 : 1, output);
+    return output;
+  }
+  return { home, installRoot, archive, rows, pack, run, digest, link: path.join(prefix, "bin/nexus") };
+}
+
+test("DR31 reports checksum comparison separately from digest and attestation", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows, false);
+  const absent = f.run(true);
+  assert.match(absent, /skipping checksum verification/);
+  assert.match(absent, /attestation skipped/);
+  assert.doesNotMatch(absent, /verified/i);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.installRoot, ".provenance.json"), "utf8")).archiveSha256, f.digest(f.archive));
+  fs.writeFileSync(f.archive + ".sha256", f.digest(f.archive));
+  const match = f.run(true);
+  assert.match(match, /Verified SHA-256 checksum/);
+  assert.match(match, /attestation skipped/);
+  assert.doesNotMatch(match, /skipping checksum/);
+  fs.writeFileSync(f.archive + ".sha256", "0".repeat(64));
+  const mismatch = f.run(false);
+  assert.match(mismatch, /SHA-256 verification failed/);
+  assert.doesNotMatch(mismatch, /verified|attestation skipped|Installed Nexus/i);
+});
+
+test("DR31 rejects invalid inventories before replacing a managed package", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  f.run(true);
+  const launcher = fs.lstatSync(f.link).ino;
+  const manifest = path.join(f.installRoot, "MANIFEST.sha256");
+  const original = fs.readFileSync(manifest, "utf8");
+  for (const variant of [null, [], f.rows.slice(1), [...f.rows, f.rows[0]], [...f.rows, "invalid"],
+    [...f.rows, f.rows[0].replace("VERSION", "../VERSION")], [...f.rows, f.rows[0].replace("VERSION", ".provenance.json")]]) {
+    f.pack(variant);
+    assert.match(f.run(false), /manifest/i);
+    assert.equal(fs.lstatSync(f.link).ino, launcher);
+    assert.equal(fs.readFileSync(manifest, "utf8"), original);
+  }
+});
+
+test("DR31 repairs incomplete same-version inventory and supports uninstall", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  f.run(true);
+  const manifest = path.join(f.installRoot, "MANIFEST.sha256");
+  fs.writeFileSync(manifest, f.rows.slice(1).join("\n") + "\n");
+  f.run(true);
+  assert.equal(fs.readFileSync(manifest, "utf8"), f.rows.join("\n") + "\n");
+  assert.equal(uninstallManagedInstall({ installRoot: f.installRoot, home: f.home }).removedLauncher, true);
+  assert.equal(fs.existsSync(f.installRoot), false);
 });

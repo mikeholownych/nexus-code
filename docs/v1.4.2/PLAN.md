@@ -166,6 +166,12 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR147 D298–299** after DR146 at `e284795fb`. Scope `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Bind uncertain edit retries to the operation and exact pre- and post-edit digests.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR148 D300** after DR147 at `ead71b918`. Scope `cli/src/tools.ts`, `cli/test/engine_handshake.test.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Carry the prepared mutation evidence through typed disconnects and explicitly reconcile before replay.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR149 D301–304** after DR145, stacked on DR148 at `a492c1e50`. Scope `core/src/file_ops.rs`, `cli/src/core/capability_definitions/fs.ts`, `cli/test/observation_identity.test.ts` and `docs/v1.4.2/PLAN.md`. Define page-relative lines, UTF-8 boundaries, byte continuation and range validation.
+
+DR149 compatibility rationale — A partial page cannot prove the file line count without an unbounded prefix and suffix scan. Both result structs therefore use `total_lines: Option<usize>` (unchanged numbers for line reads, JSON null for byte pages) and optional `byte_page: Option<BytePage>` with zero-based `offset`, `end_exclusive`, `next_offset` (null at EOF) and `page_lines`. Existing numbered content remains page-relative. Invalid or mixed ranges now return errors to prevent widening. Splitting a valid scalar or CRLF reports safe boundaries. Positive byte lengths ensure progress. No flag or configuration changes.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 **[IN_PROGRESS - codex] [owner: codex] DR80 · D158–159** from `b8f23fc22`. Integrate after #1410 and #1413. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_diff_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR80 evidence. Resolve the selected session row by path.
@@ -186,6 +192,10 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 **[IN_PROGRESS - codex] [owner: codex] C2 · Lingering command shutdown** after #1423 at `33f69ee77`. Scope `core/src/runner.rs`, `core/tests/lingering_shutdown.rs`, `docs/evidence/v1.4.2/C2/lingering/README.md` and `docs/v1.4.2/PLAN.md`. Keep a running end_background sweep alive across EOF and termination signals, without a second TERM or delaying the initial cancellation of unrelated active commands. At `a40171391` active sweeps hold a shared lock through escalation. Shutdown waits outside the registry after signalling the other groups. No service registration, deadline or interface changes.
 
 ### Effective Durable Memory
+
+**[DONE - codex] [owner: codex] DR117 D239, D240** Follow DR116 at `07837d9b8`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/STATE_COMPATIBILITY.md`, `docs/v1.4.2/PLAN.md`. Version the snapshot manifest to detect file or link substitution and bind the separate Git index and working trees. Preserve unversioned recovery with an explicit warning. Implementation 97af404ed.
+
+Nine regressions reproduced and the clean merge control passed before the fix. All six checkpoint files passed 131/131 per Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree e90d31bfc passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[DONE - codex] [owner: codex] DR116 D235–D238** Follow DR01 (#1397). Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/v1.4.2/PLAN.md`. Resolve exact checkpoint IDs first. Refuse ambiguous requests, protected Git collisions and incompatible restore modes before changing files or index. Implementation 093e4ee8f and 07837d9b8.
 
@@ -222,6 +232,14 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 - **M1 · P0 · GOAL2–3, stages 0–2.** Extend `core/state.ts`, `session.ts`, `core/durable_file.ts`, `core/operation_runner_persistence.ts`, `core/objective.ts` and `agent.ts`. Rebuild the same working set after two compactions, restart, `--resume` and `--continue`. Compare IDs, outstanding checks, edits, blockers and opt-in usage. Kill between archive, operation and session commits. Require a consistent revision or an explicit recovery stop, zero duplicate effects and no charge for downtime.
 - **M2 · P1 · RULES1–2, stages 1–2.** Extend `knowledge.ts`, `knowledge_suggestions.ts`, `knowledge_session_evidence.ts`, `core/persistence_protection.ts` and `core/context_inventory.ts`. Test private/global and project isolation, legacy shadowing, concurrent replacement, tombstones, stale sources, symlinks, secret removal and byte/token boundaries. Replaying an observation twice must yield one active entry and no automatic repository write.
 - **M3 · P1 · after M1 and Q1, stages 2–3.** Connect `core/spine_handlers.ts`, `core/operation_runner_execution.ts`, `core/findings.ts` and `knowledge_operation_evidence.ts`. Replay parallel research and review results in reversed order and after restart. Require identical bounded findings, no raw transcript, no duplicate suggestions, no lost dissent and zero knowledge promotion from a denied, malformed or stale child.
+
+**[DONE - codex] [owner: codex] DR31 D47, D52** Managed archive manifest and verification reporting. Scope `install.sh`, `scripts/installer-smoke.sh`, `cli/test/install_policy.test.ts`, `docs/v1.4.2/PLAN.md`. Implementation 61482ca0d.
+
+Both Node versions passed 25/25 installer and uninstall tests, build and v1.4.0 Linux compatibility smoke exit 0. Combined Rust tree f3b34d34e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[DONE - codex] [owner: codex] DR30 D46, D48, D49** after DR28, stacked on DR29 at `49ba970a0`. Scope `install.sh`, `scripts/installer-smoke.sh`, `cli/test/install_policy.test.ts` and `docs/v1.4.2/PLAN.md`. Resolve the selected prefix once before using it. Quote profile paths per shell and verify archive launch before announcing success. Implementation 44a22350f.
+
+Node 22 and 24 each passed 9/9 install policy tests including Bash, Zsh and fish. CLI build and v1.4.0 installer compatibility smoke exited 0. Combined Rust tree f3b34d34e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[DONE - codex] [owner: codex] DR29 D51, D53** after DR28 at `d4ec4fd05`. Scope `cli/src/uninstall.ts`, `cli/test/uninstall.test.ts` and `docs/v1.4.2/PLAN.md`. Inspect operator configuration only on purge. Retain the validated permanent reclaim guard and its parent. Refuse contention before removing a package. Implementation ae6b25d22.
 
@@ -265,6 +283,8 @@ Combined 2262fd435 passed app and doctor 75/75 on Node 22 and 24 with a fresh lo
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR87 · D173** after #1434 at `42db7a301`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Reject destination drift before preparing a commit. Preserve task staging through failed preparation. At `2e9867a76`, direct probes passed 10/10 per Node version (base 5/10). Use a private index and an unattached commit to preserve source HEAD through conflicts. Pass -S when commit.gpgSign is enabled because commit-tree alone ignores that setting. Automated execution pending.
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR88 · D174–175** after #1437 at `fa76e604a`. Scope `cli/src/worktree.ts`, `cli/test/candidate.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve Git refusals and unrelated registrations. Add optional `checkoutRemoved?: true` on discard failure after checkout removal so the agent can distinguish a retained branch from a live checkout without parsing Git errors. **Integration gate for Claude** in `cli/src/agent.ts:1409–1415` return on success or checkoutRemoved before restoring a binding. D176 merge recovery and durable restart tests remain open.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR89 · D177–178** after #1438 at `9bc6a63fb`. Scope `cli/src/worktree.ts`, `cli/test/worktrunk_review.test.ts`, `docs/v1.4.2/PLAN.md`. Require positive checkout identity before reporting a clean task and show direct task registrations with actual branch and lock state. Add optional WorktreeInfo.isDetached to distinguish a detached display label from a branch with that literal name. Manual checks rose from 6/12 to 12/12 per Node version.
 
 ### Integration order
 
