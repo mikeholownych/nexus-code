@@ -333,6 +333,10 @@ impl LiveApp {
                 if let Some(mut sidecar) = self.sidecar.take() {
                     sidecar.reap(Duration::ZERO);
                 }
+                // Even a failed spawn must not present the previous process's
+                // evidence, usage or inspector selection as current.
+                self.presentation = LivePresentation::default();
+                self.state.session_files = None;
                 self.state.restarted();
                 self.spawn();
                 true
@@ -1570,6 +1574,107 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
                 .iter()
                 .any(|e| matches!(e, Entry::Notice(text) if text.contains("does not remember")))
         );
+    }
+
+    #[test]
+    fn restart_retires_evidence_before_spawn_and_keeps_the_transcript() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = LiveApp::start(fake_sidecar(&format!("{HELLO}; exit 4")));
+        pump_until(&mut app, |s| matches!(s.link, Link::Crashed { .. }));
+        app.state
+            .transcript
+            .push(Entry::Notice("previous conversation".into()));
+        let screen = |app: &mut LiveApp| {
+            let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            term.draw(|frame| {
+                render_live_with_presentation(frame, &app.state, &mut app.presentation);
+            })
+            .unwrap();
+            term.backend().to_string()
+        };
+        let seed = |app: &mut LiveApp| {
+            app.state.session_files = Some(crate::protocol::SessionFiles {
+                total: 2,
+                added: Some(8),
+                removed: Some(2),
+                files: ["one.rs", "two.rs"]
+                    .into_iter()
+                    .map(|path| crate::protocol::SessionFile {
+                        path: path.into(),
+                        added: Some(4),
+                        removed: Some(1),
+                    })
+                    .collect(),
+            });
+            // Focus and select while connected. The crash screen owns these keys.
+            let crashed = std::mem::replace(&mut app.state.link, Link::Ready);
+            for key in [
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            ] {
+                assert!(app.presentation.on_key(&mut app.state, 160, key).0);
+            }
+            app.state.link = crashed;
+            assert_eq!(app.presentation.inspector_position(), (true, 1));
+            app.presentation.record_turn(
+                Some("prior-id"),
+                Some(&serde_json::json!({"inputTokens":1234,"outputTokens":567})),
+                &serde_json::json!({"outcome":"VERIFIED"}),
+            );
+            let old = screen(app);
+            assert!(old.contains("prior-id") && old.contains("1234 in / 567 out"));
+        };
+        let clean = |app: &mut LiveApp| {
+            assert!(app.state.session_files.is_none());
+            assert_eq!(app.presentation.inspector_position(), (false, 0));
+            let text = screen(app);
+            for stale in ["prior-id", "1234 in / 567 out", "VERIFIED"] {
+                assert!(!text.contains(stale), "{text}");
+            }
+            assert!(app.state.transcript.iter().any(
+                |entry| matches!(entry, Entry::Notice(line) if line == "previous conversation")
+            ));
+        };
+        seed(&mut app);
+        app.spec.program = String::new();
+        assert!(app.handle(Action::Restart));
+        assert!(matches!(app.state.link, Link::Crashed { .. }));
+        clean(&mut app);
+
+        seed(&mut app);
+        app.spec = fake_sidecar(&format!(
+            r#"{HELLO}
+read prompt
+echo '{{"v":1,"type":"turn.result","turn_id":"t1","heading":"Done","line":"fresh","turn":{{"execution":"COMPLETED","outcome":"NOT_REQUIRED"}},"receipt_id":"fresh-id","usage":{{"inputTokens":88,"outputTokens":22}}}}'
+echo '{{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"auto","git":null,"busy":false}}'
+read shutdown"#
+        ));
+        assert!(app.handle(Action::Restart));
+        pump_until(&mut app, |s| {
+            s.link == Link::Ready && s.session.model == "m"
+        });
+        clean(&mut app);
+        app.state.composer.insert("new");
+        let submit = app
+            .state
+            .on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(app.handle(submit));
+        // The result supplies evidence. A separate session state releases the composer.
+        pump_until(&mut app, |s| {
+            !s.session.busy
+                && s.transcript
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Banner { line, .. } if line == "fresh"))
+        });
+        let fresh = screen(&mut app);
+        assert!(
+            fresh.contains("fresh-id") && fresh.contains("88 in / 22 out"),
+            "{fresh}"
+        );
+        clean(&mut app);
+        assert!(!app.handle(Action::Quit));
     }
 
     #[test]

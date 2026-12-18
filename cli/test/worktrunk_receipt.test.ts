@@ -579,3 +579,37 @@ test("the strict snapshot keeps what the merge keeps: an ignored file staged wit
     assert.ok(captureVerificationState(f.dir), "an ordinary edit in the cone is certifiable");
   } finally { f.cleanup(); }
 });
+
+test("DR94: both merge admission paths protect staged content that the backup would omit", () => {
+  for (const proof of ["receipt", "waiver"]) {
+    for (const scenario of ["restored", "partial", "removed-addition", "identical"]) {
+      const f = fixture();
+      try {
+        const name = scenario === "removed-addition" ? "new.txt" : "a.txt";
+        const file = path.join(f.dir, name);
+        fs.writeFileSync(file, "staged");
+        git(f.dir, "add", name);
+        if (scenario === "removed-addition") fs.unlinkSync(file);
+        if (scenario === "restored") fs.writeFileSync(file, "one\n");
+        if (scenario === "partial") fs.writeFileSync(file, "working");
+        const original = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined;
+        const target = git(f.repo, "rev-parse", "HEAD");
+        const source = git(f.dir, "rev-parse", "HEAD");
+        if (proof === "receipt") assert.ok(recordVerification(f.dir, "fixture", undefined, f.home));
+        const result = f.wt(f.dir, ["merge", ...(proof === "receipt" ? [] : ["--no-verify-receipt", "--reason", "fixture"])]);
+        if (scenario === "identical") {
+          assert.equal(result.success, true, result.output);
+          assert.equal(git(f.repo, "show", "HEAD:a.txt"), "staged");
+        } else {
+          assert.equal(result.success, false, result.output);
+          assert.match(result.output, /staged changes/);
+          assert.equal(git(f.repo, "rev-parse", "HEAD"), target);
+          assert.equal(git(f.dir, "rev-parse", "HEAD"), source);
+          assert.equal(git(f.dir, "show", ":" + name), "staged");
+          assert.equal(fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined, original);
+          assert.equal(git(f.repo, "for-each-ref", "refs/nexus-backup"), "");
+        }
+      } finally { f.cleanup(); }
+    }
+  }
+});
