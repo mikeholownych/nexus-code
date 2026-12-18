@@ -5,8 +5,6 @@ REPO=mikeholownych/nexus-code
 BASE=${NEXUS_RELEASE_BASE_URL:-"https://github.com/$REPO/releases"}
 VERSION=${NEXUS_VERSION:-latest}
 PREFIX=${NEXUS_PREFIX:-"$HOME/.local"}
-BIN_DIR="$PREFIX/bin"
-LINK="$BIN_DIR/nexus"
 
 # Network timeouts (seconds). Override with NEXUS_CONNECT_TIMEOUT / NEXUS_MAX_TIME.
 CONNECT_TIMEOUT=${NEXUS_CONNECT_TIMEOUT:-15}
@@ -67,8 +65,8 @@ EOF
 install_single_binary() {
   src=$1
   [ -f "$src" ] || fail "binary not found at $src"
-  sbin="$PREFIX/bin"
-  slink="$sbin/nexus"
+  sbin=$BIN_DIR
+  slink=$LINK
   mkdir -p "$sbin"
   if [ -e "$slink" ] && [ ! -L "$slink" ]; then
     fail "$slink exists and is not a symlink; left it unchanged."
@@ -87,17 +85,25 @@ install_single_binary() {
 }
 
 modify_path() {
+  shell_name=$(basename "${SHELL:-/bin/sh}")
+  # Quote literal paths for both Bourne shells and fish. Fish also interprets
+  # paired backslashes inside single quotes.
+  quoted=$(node - "$BIN_DIR" "$shell_name" <<'NODE'
+let [, , dir, shell] = process.argv;
+if (shell === "fish") dir = dir.replaceAll("\\", "\\\\");
+process.stdout.write("'" + dir.replaceAll("'", "'\\''") + "'");
+NODE
+)
+  cmd="case \":\$PATH:\" in *:$quoted:*) ;; *) export PATH=$quoted:\"\$PATH\" ;; esac"
+  if [ "$shell_name" = fish ]; then cmd="fish_add_path --path $quoted"; fi
   if [ "$MODIFY_PATH" != "1" ]; then
-    note "Add this to your shell profile if needed: export PATH=\"$BIN_DIR:\$PATH\""
+    note "Add this to your shell profile if needed: $cmd"
     return 0
   fi
-  shell_name=$(basename "${SHELL:-/bin/sh}")
-  cmd="export PATH=$BIN_DIR:\$PATH"
   config=
   case "$shell_name" in
     fish)
       config=${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish
-      cmd="fish_add_path $BIN_DIR"
       ;;
     zsh)
       for f in "${ZDOTDIR:-$HOME}/.zshrc" "${ZDOTDIR:-$HOME}/.zshenv" "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.zshrc" "${XDG_CONFIG_HOME:-$HOME/.config}/zsh/.zshenv"; do
@@ -265,6 +271,17 @@ elif command -v shasum >/dev/null 2>&1; then
 else
   fail "sha256sum or shasum is required."
 fi
+
+# Resolve flags and environment once, before consulting any installation state.
+PREFIX=$(node - "$PREFIX" <<'NODE'
+const selected = process.argv[2];
+const absolute = require("node:path").resolve(selected);
+if (!selected || /[:\r\n]/.test(absolute)) process.exit(1);
+process.stdout.write(absolute);
+NODE
+) || fail "prefix must be a nonempty path without colons or line breaks."
+BIN_DIR="$PREFIX/bin"
+LINK="$BIN_DIR/nexus"
 
 # INS-6: detect an existing package-manager install or a source checkout before
 # writing anything. Read-only; --force overrides with a loud warning.
@@ -607,8 +624,6 @@ elif [ "$VERIFY_ATTESTATION" = "auto" ]; then
 fi
 
 VERSION_DIR="$PREFIX/lib/nexus/$VERSION"
-BIN_DIR="$PREFIX/bin"
-LINK="$BIN_DIR/nexus"
 mkdir -p "$PREFIX/lib/nexus" "$BIN_DIR"
 if [ -e "$LINK" ] && [ ! -L "$LINK" ]; then
   fail "$LINK exists and is not a symlink; left it unchanged."
@@ -721,6 +736,8 @@ NEXT="$BIN_DIR/.nexus-link.$$"
 ln -s "$VERSION_DIR/bin/nexus" "$NEXT"
 mv -f "$NEXT" "$LINK"
 sync
+VERSION_OUTPUT=$("$LINK" --version) || fail "installed launcher failed its version check."
+[ "$(printf '%s\n' "$VERSION_OUTPUT" | sed -n '1s/[[:space:]].*$//p')" = "$NORMALIZED_VERSION" ] || fail "installed launcher reported a different version."
 good "Installed Nexus Code $VERSION in $VERSION_DIR"
 
 # INS-1: PATH setup is opt-in. Default prints a hint and writes nothing.
@@ -729,4 +746,4 @@ if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
   printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
 fi
 note "Run 'nexus --help' to get started."
-"$LINK" --version
+printf '%s\n' "$VERSION_OUTPUT"
