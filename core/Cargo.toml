@@ -30,6 +30,7 @@ crossterm = "0.29.0"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 shell-words = "1.1"
+sha2 = "0.10.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.189"
