@@ -376,9 +376,6 @@ Library and CLI publication tests reproduced the misleading failure. Both affect
 
 Both Node 22 and 24 passed 17/17 upgrade tests. CLI build exit 0. Reject unsafe core numbers and keep oversized numeric prerelease identifiers in the existing string union for lossless comparison. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
-**[IN_PROGRESS - codex] [owner: codex] DR58 · D109** from `da4ac8588`. Integrate after DR56 (#1424) and DR57 (#1425). Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR58/` and this plan. Recognize JS and TS regular expression delimiters without hiding unmatched syntax in division or JSX. Check refusal before writes.
-## Rollback and stop conditions
-
 **[IN_PROGRESS - codex] [owner: codex] DR60 · D112–114, D116** from `b8f23fc22`. Scope `core/src/git_ops.rs`, `docs/v1.4.2/PLAN.md` and DR60 evidence. Add `GitStatusResult.conflicted: Vec<String>` only on the wire when nonempty because neither staged nor modified identifies unresolved paths. Include these entries in total_changes. Use Git-style quoted octal bytes for non-UTF-8 paths and escape leading double quotes to keep string paths reversible without changing ordinary Unicode names.
 
 - Stop affected rollout on data loss, incorrect target, policy bypass, credential exposure, forged or mismatched evidence, unowned process survival or repeat execution. Preserve diagnostics safely, revoke affected grants and reproduce on a disposable copy.
