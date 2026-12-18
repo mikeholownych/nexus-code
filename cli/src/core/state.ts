@@ -583,10 +583,19 @@ export class DurableStateManager {
     const backupPrefix = `${primaryName}.pre-migration-v`;
     const companionNames = fs.readdirSync(this.baseDir).filter(name =>
       name === `${identity}.messages.jsonl` || name === `${identity}.history.jsonl` ||
+      name === `${identity}.approvals.jsonl` || name === `${identity}.diff-ledger.json` ||
+      name === `${identity}.review-snapshot.json` || name === `${identity}.review-ledger.json` ||
       (name.startsWith(backupPrefix) && /^(0|[1-9]\d*)$/.test(name.slice(backupPrefix.length)))
     );
+    // The per-operation diff directory is a companion too: removed with the record, never followed through a link.
+    const diffsDirName = `${identity}.diffs`;
+    const diffsDirPath = path.join(this.baseDir, diffsDirName);
+    let hasDiffsDir = false;
+    try {
+      hasDiffsDir = fs.lstatSync(diffsDirPath).isDirectory();
+    } catch {}
     const hasPrimary = fs.existsSync(filePath);
-    if (!hasPrimary && companionNames.length === 0) return false;
+    if (!hasPrimary && companionNames.length === 0 && !hasDiffsDir) return false;
 
     // Verify directory syncing is available before changing the record. If the
     // primary is already absent, make that state durable before removing logs.
@@ -607,7 +616,11 @@ export class DurableStateManager {
         if (error.code !== "ENOENT") throw error;
       }
     }
-    if (companionNames.length > 0 && deleted) fsyncDirectoryDurably(this.baseDir);
+    if (hasDiffsDir) {
+      fs.rmSync(diffsDirPath, { recursive: true, force: true });
+      deleted = true;
+    }
+    if ((companionNames.length > 0 || hasDiffsDir) && deleted) fsyncDirectoryDurably(this.baseDir);
     return deleted;
   }
 

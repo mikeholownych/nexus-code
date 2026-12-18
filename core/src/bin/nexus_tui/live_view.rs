@@ -2510,6 +2510,7 @@ fn render_detail(
                 match record.status.as_str() {
                     "succeeded" => ("succeeded", theme::PASS),
                     "failed" => ("failed", theme::FAILED),
+                    "denied" => ("denied", theme::FAILED),
                     _ => ("running", ACCENT),
                 }
             };
@@ -4070,12 +4071,22 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 ));
             }
         }
-        Entry::EarlierTool { tool, subject } => {
-            let spans = vec![Span::styled(call_title(tool, subject), muted)];
+        Entry::EarlierTool {
+            tool,
+            subject,
+            denied,
+        } => {
+            let mut spans = vec![Span::styled(call_title(tool, subject), muted)];
+            if *denied {
+                spans.push(Span::styled(
+                    " — Denied by you",
+                    Style::default().fg(theme::FAILED),
+                ));
+            }
             lines.extend(markdown::wrap(
                 spans,
                 width,
-                vec![Span::styled("  · ", muted)],
+                vec![Span::styled(if *denied { "  × " } else { "  · " }, muted)],
                 vec![Span::raw("    ")],
             ));
         }
@@ -9189,6 +9200,23 @@ mod surface_tests {
             rows.join("\n").contains("\"path\": \"base.txt\""),
             "{rows:#?}"
         );
+    }
+
+    /// A resumed conversation marks a call the operator declined, and leaves an approved one unmarked.
+    #[test]
+    fn a_resumed_history_marks_the_denied_call_and_only_that_one() {
+        let mut state = state(true);
+        feed(
+            &mut state,
+            &[
+                r#"{"v":1,"type":"history","session":"s1","total":0,"messages":[{"role":"tool","tool":"edit_file","text":"src/ledger_calc.ts","status":"denied","approvalId":"approval-1"},{"role":"tool","tool":"read_file","text":"src/other.ts"}]}"#,
+            ],
+        );
+        let (rows, _) = screen(&mut state, 100, 30);
+        let all = rows.join("\n");
+        let flat: String = all.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("Denied by you"), "{all}");
+        assert_eq!(flat.matches("Denied by you").count(), 1, "{all}");
     }
 
     /// D-12: a denied call reads as the operator's own decision, in a sentence, with no run time: the call never ran, and

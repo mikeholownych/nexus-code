@@ -1,3 +1,4 @@
+import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
@@ -13,7 +14,7 @@ import type { AgentObserver } from "./agent.js";
 import type { StartupEndpointProblem } from "./core/provider_recovery.js";
 import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError } from "./config.js";
 import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
-import { auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX } from "./core/agent_support.js";
+import { auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, type ApprovalDecisionContext } from "./core/agent_support.js";
 import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/compaction_record.js";
 import { isNexusDirPermissive } from "./doctor.js";
 import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
@@ -172,7 +173,14 @@ export class SidecarServer {
   private activeTurn?: Promise<void>;
   private turnAbort?: AbortController;
   private sideQuestionAbort?: AbortController;
-  private pendingApproval?: { requireOperatorDecision: boolean; id: string; tool: string; settle: (approved: boolean) => void; event: SidecarEvent };
+  private pendingApproval?: {
+    requireOperatorDecision: boolean;
+    id: string;
+    tool: string;
+    markOperatorDeclined: () => void;
+    settle: (approved: boolean) => void;
+    event: SidecarEvent;
+  };
   /** Approvals are asked one at a time: a second request waits for the open one instead of replacing it. */
   private approvalTail: Promise<unknown> = Promise.resolve();
   /** The last approval was settled by the operator's Deny, not by a cancel or a shutdown. */
@@ -189,6 +197,8 @@ export class SidecarServer {
   private readonly evidence = new EvidenceLedger();
   /** Evidence id → the complete diff written for that call (outlives the in-memory record). */
   private readonly diffFiles = new Map<string, string>();
+  /** Evidence id → callId for operator-denied calls (outlives in-memory EvidenceLedger eviction). */
+  private readonly deniedCallIds = new Map<string, string>();
   private lastTurn: LastTurn | null = null;
   /** Steering ids already received: a resend is acknowledged, never applied twice. */
   private readonly steerSeen = new Set<string>();
@@ -796,6 +806,13 @@ export class SidecarServer {
         const declined = denied === true && this.operatorDeclined;
         if (denied === true) this.operatorDeclined = false;
         this.evidence.end(evidence, success, output, error, declined);
+        if (declined && evidence) {
+          this.deniedCallIds.set(evidence, callId);
+          const deniedRecord = this.readDeniedApprovalsFor(this.sessionId).find((entry) => entry.callId === callId);
+          if (deniedRecord?.proposedDiffPreview) {
+            this.evidence.attachDiff(evidence, deniedRecord.proposedDiffPreview);
+          }
+        }
         const record = this.evidence.get(evidence);
         if (record && tool === "spawn_subagent") {
           record.delegate = delegate ?? {profile: record.subject, outcome: declined ? "denied" : success ? "completed" : "failed"};
@@ -883,10 +900,22 @@ export class SidecarServer {
   }
 
   private confirmFor(turnId: string, signal: AbortSignal) {
-    return (tool: string, args: Record<string, unknown>, question?: AbortSignal, options?: { requireOperatorDecision?: boolean }) => {
+    return (
+      tool: string,
+      args: Record<string, unknown>,
+      question?: AbortSignal,
+      options?: { requireOperatorDecision?: boolean; onApprovalContext?: (ctx: ApprovalDecisionContext) => void },
+    ) => {
       const requireOperatorDecision = options?.requireOperatorDecision === true;
       if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
-      return this.requestApproval(turnId, question ? AbortSignal.any([signal, question]) : signal, tool, args, requireOperatorDecision);
+      return this.requestApproval(
+        turnId,
+        question ? AbortSignal.any([signal, question]) : signal,
+        tool,
+        args,
+        requireOperatorDecision,
+        options?.onApprovalContext,
+      );
     };
   }
 
@@ -1018,18 +1047,38 @@ export class SidecarServer {
     });
   }
 
-  private requestApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
+  private requestApproval(
+    turnId: string,
+    signal: AbortSignal,
+    tool: string,
+    args: Record<string, unknown>,
+    requireOperatorDecision = false,
+    onApprovalContext?: (ctx: ApprovalDecisionContext) => void,
+  ): Promise<boolean> {
     if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
-    const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision));
+    const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision, onApprovalContext));
     this.approvalTail = queued.catch(() => {});
     return queued;
   }
 
-  private openApproval(turnId: string, signal: AbortSignal, tool: string, args: Record<string, unknown>, requireOperatorDecision = false): Promise<boolean> {
+  private openApproval(
+    turnId: string,
+    signal: AbortSignal,
+    tool: string,
+    args: Record<string, unknown>,
+    requireOperatorDecision = false,
+    onApprovalContext?: (ctx: ApprovalDecisionContext) => void,
+  ): Promise<boolean> {
     if (tool !== DELIBERATE_APPROVAL) this.operatorDeclined = false;
     if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
     if (signal.aborted) return Promise.resolve(false);
     const id = `approval-${++this.approvalSeq}`;
+    let declinedByOperator = false;
+    onApprovalContext?.({
+      approvalId: id,
+      turnId,
+      isOperatorDenial: () => declinedByOperator,
+    });
     return new Promise<boolean>((resolve) => {
       const onAbort = () => settle(false);
       const settle = (approved: boolean) => {
@@ -1047,7 +1096,14 @@ export class SidecarServer {
         preview: redactedJson(args),
         review: approvalReview(tool, args, this.app.getConfig().workspace),
       };
-      this.pendingApproval = { requireOperatorDecision, id, tool, settle, event: request };
+      this.pendingApproval = {
+        requireOperatorDecision,
+        id,
+        tool,
+        markOperatorDeclined: () => { declinedByOperator = true; },
+        settle,
+        event: request,
+      };
       this.emit(request);
     });
   }
@@ -1067,7 +1123,10 @@ export class SidecarServer {
       this.emitSessionState();
     }
     // Only the operator's own Deny says "denied by you"; a cancelled turn or a shutdown settles the approval as false too.
-    if (pending.tool !== DELIBERATE_APPROVAL) this.operatorDeclined = !approved;
+    if (pending.tool !== DELIBERATE_APPROVAL) {
+      this.operatorDeclined = !approved;
+      if (!approved) pending.markOperatorDeclined();
+    }
     pending.settle(approved);
   }
 
@@ -1302,6 +1361,37 @@ export class SidecarServer {
       }
     }
     if (!record) {
+      const mappedCallId = this.deniedCallIds.get(evidence);
+      const denied = this.readDeniedApprovalsFor(this.sessionId).find(
+        (entry) => entry.approvalId === evidence || entry.callId === evidence || (mappedCallId !== undefined && entry.callId === mappedCallId),
+      );
+      if (denied) {
+        const argsSummary = JSON.stringify({
+          targetPath: denied.targetPath,
+          decision: denied.decision,
+          approvalId: denied.approvalId,
+          actor: denied.actor,
+          ...(denied.subagentProfile ? { subagentProfile: denied.subagentProfile } : {}),
+          ...(denied.beforeSha256 ? { beforeSha256: denied.beforeSha256 } : {}),
+        }, null, 2);
+        this.observeDetail(evidence, denied.tool, "denied", argsSummary, DENIED_BY_OPERATOR);
+        this.emit({
+          type: "tool.detail",
+          id,
+          evidence,
+          ...(denied.subagentProfile ? { profile: denied.subagentProfile } : {}),
+          tool: denied.tool,
+          subject: denied.targetPath,
+          status: "denied",
+          args: argsSummary,
+          output: DENIED_BY_OPERATOR,
+          duration_ms: null,
+          ...(denied.proposedDiffPreview !== undefined
+            ? { diff: denied.proposedDiffPreview, diff_chars: denied.proposedDiffPreview.length }
+            : {}),
+        });
+        return;
+      }
       const message = `No record of tool call ${evidence}; only the latest ${MAX_EVIDENCE} are kept.`;
       this.emit({ type: "error", id, code: "NOT_FOUND", message });
       return;
@@ -1380,6 +1470,11 @@ export class SidecarServer {
       agent.getWorkspacePathIdentity(),
     );
     return true;
+  }
+
+  private readDeniedApprovalsFor(sessionId: string): DeniedApprovalRecord[] {
+    const manager = this.app.getSessionManager() as { readDeniedApprovals?: (id: string) => DeniedApprovalRecord[] };
+    return typeof manager.readDeniedApprovals === "function" ? manager.readDeniedApprovals(sessionId) : [];
   }
 
   private resumeSession(id?: string, protocolRequestId?: string, preloadedSession?: SessionData): { ok: boolean; message: string } {
@@ -1486,6 +1581,18 @@ export class SidecarServer {
     const text = (m: ChatMessage) => (typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("") : "");
     const replayableContent = (content: ChatMessage["content"]) => content == null || typeof content === "string" ||
       (Array.isArray(content) && content.every((part: any) => part && part.type === "text" && typeof part.text === "string"));
+    const deniedByCallId = new Map(
+      this.readDeniedApprovalsFor(sessionId).map((record) => [record.callId, record]),
+    );
+    const toolResultBodies = new Map<string, string>();
+    for (const m of messages) {
+      if (m.role === "tool" && typeof m.tool_call_id === "string" && m.tool_call_id.trim()) {
+        toolResultBodies.set(m.tool_call_id, text(m));
+      }
+    }
+    const isOperatorRejectionText = (body: string): boolean =>
+      body.includes("Error: Execution was rejected by the user.") ||
+      body.includes("Error: The operator did not approve retrying this interrupted call.");
     const entries: HistoryEntry[] = [];
     const historyToolIds = new Map<string, string>();
     let toolSequence = 0;
@@ -1509,20 +1616,36 @@ export class SidecarServer {
           } catch {}
           const toolCallId = `hist-${++toolSequence}`;
           historyToolIds.set(call.id, toolCallId);
+          const deniedRecord = deniedByCallId.get(call.id);
+          const wasDenied = Boolean(deniedRecord) || isOperatorRejectionText(toolResultBodies.get(call.id) ?? "");
           const entry: HistoryEntry = { role: "tool", tool: call.function.name, text: toolSubject(args, call.function.name) };
           if (call.function.name === "run_command") entry.display_title = shellTitle(args);
-          if (complete) Object.assign(entry, { toolCallId, status: "pending" as const });
+          if (deniedRecord?.approvalId) entry.approvalId = deniedRecord.approvalId;
+          if (complete) {
+            Object.assign(entry, { toolCallId, status: "pending" as const });
+          } else if (wasDenied) {
+            entry.status = "denied";
+          }
           entries.push(entry);
         }
       } else if (m.role === "tool" && complete) {
-        const toolCallId = typeof m.tool_call_id === "string" ? historyToolIds.get(m.tool_call_id) : undefined;
+        const rawCallId = typeof m.tool_call_id === "string" ? m.tool_call_id : undefined;
+        const toolCallId = rawCallId ? historyToolIds.get(rawCallId) : undefined;
         if (!toolCallId) {
           unpairedToolResult = true;
           continue;
         }
-        const failed = body.startsWith("Error executing ") || body.startsWith(RECOVERY_REFUSAL_PREFIX) || body.startsWith("Not executed:") ||
+        const deniedRecord = rawCallId ? deniedByCallId.get(rawCallId) : undefined;
+        const denied = Boolean(deniedRecord) || isOperatorRejectionText(body);
+        const failed = denied || body.startsWith("Error executing ") || body.startsWith(RECOVERY_REFUSAL_PREFIX) || body.startsWith("Not executed:") ||
           body.startsWith("Cancelled by operator before execution.") || body.startsWith("No result was recorded for this call:");
-        entries.push({ role: "tool_result", toolCallId, status: failed ? "failed" : "completed", text: body });
+        entries.push({
+          role: "tool_result",
+          toolCallId,
+          status: denied ? "denied" : failed ? "failed" : "completed",
+          ...(deniedRecord?.approvalId ? { approvalId: deniedRecord.approvalId } : {}),
+          text: body,
+        });
       }
     }
     const conversation = entries.filter((entry) => entry.role !== "tool" && entry.role !== "tool_result" && entry.role !== "outcome").length;
@@ -1737,6 +1860,7 @@ function limitEventFields(event: any): void {
   }
   if (event.type === "history") {
     for (const entry of event.messages as HistoryEntry[]) {
+      if (typeof entry.approvalId === "string") entry.approvalId = capText(entry.approvalId, 160);
       if (entry.role === "outcome") continue;
       if (entry.role === "tool") {
         if (typeof entry.tool === "string") entry.tool = capText(entry.tool, HISTORY_LIMITS.toolName);
