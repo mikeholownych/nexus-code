@@ -844,6 +844,19 @@ interface FallbackWorker {
   stopped: Promise<void>;
 }
 
+function fileVersionReply(output: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(output);
+    if (value && typeof value === "object" && !Array.isArray(value)) return value as Record<string, unknown>;
+  } catch {
+    // Legacy workers may return plain text. Never substitute the current disk version.
+  }
+}
+
+function workerDigest(value: Record<string, unknown>): string | undefined {
+  return typeof value.content_sha256 === "string" ? value.content_sha256 : undefined;
+}
+
 const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, cleanupByProcess: new Map() });
 
 function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
@@ -1125,6 +1138,9 @@ export class RustCoreBridge {
         this.workerBoxCache = { key, engine: launch.engine };
       }
 
+      // The RPC protocol uses stdout only. Drain diagnostics without retaining
+      // potentially sensitive bytes or blocking a worker on a full stderr pipe.
+      child.stderr?.resume();
       child.stdout?.setEncoding("utf8");
       child.stdout?.on("data", (chunk: string) => {
         this.handleRpcStdout(channel, chunk);
@@ -1252,11 +1268,22 @@ export class RustCoreBridge {
           clearTimeout(timeoutTimer);
           channel.pending.delete(reqId);
 
-          if (msg.error) {
+          // RpcResponse (core/src/main.rs) omits the unused field. A null
+          // result and an empty string are both valid payloads.
+          const hasResult = Object.hasOwn(msg, "result");
+          const hasError = Object.hasOwn(msg, "error");
+          if (hasResult === hasError || (hasError && typeof msg.error !== "string")) {
             resolve({
               success: false,
               output: "",
-              error: typeof msg.error === "string" ? msg.error : JSON.stringify(msg.error),
+              outcomeUnknown: true,
+              error: `Invalid RPC reply for '${toolName}': expected exactly one result or string error (result unknown)`,
+            });
+          } else if (hasError) {
+            resolve({
+              success: false,
+              output: "",
+              error: msg.error,
             });
           } else {
             const outStr = typeof msg.result === "string"
@@ -2276,17 +2303,21 @@ export class RustCoreBridge {
 
     const finalResult = applyNotice(rawResult);
 
-    // Update read/write optimistic baselines and classify concurrent failures
+    const requestedPath = typeof args.path === "string" ? args.path : "";
+    if (toolName === "read_file" && !finalResult.success && requestedPath) {
+      const missing = `FILE_NOT_FOUND: File does not exist: ${requestedPath}`;
+      if (finalResult.error === missing || finalResult.error === `Error executing read_file: ${missing}\n`) {
+        this.concurrency.recordWorkerVersion(requestedPath, "read", null);
+      }
+    }
     if (finalResult.success) {
-      if (toolName === "read_file" || toolName === "file_info") {
-        const p = String(args.path || "").trim();
-        if (p) this.concurrency.recordRead(p);
-      } else if (toolName === "batch_read" && Array.isArray(args.paths)) {
-        for (const p of args.paths) {
-          if (typeof p === "string" && p.trim()) this.concurrency.recordRead(p.trim());
-        }
+      if (toolName === "read_file" || toolName === "file_info" || toolName === "batch_read") {
+        this.recordReadVersions(toolName, args, finalResult.output);
       } else if (isFileMutation && mutationTarget) {
-        this.concurrency.recordWriteSuccess(mutationTarget);
+        const result = fileVersionReply(finalResult.output);
+        const deleted = toolName === "delete_file" && result?.status === "deleted";
+        this.concurrency.recordWorkerVersion(mutationTarget, "write",
+          result?.path === mutationTarget ? (deleted ? null : workerDigest(result)) : undefined);
         if (writePrecondition?.interveningExternalEdit || peerClaims.length > 0) {
           try {
             const parsed = JSON.parse(finalResult.output || "{}");
@@ -2318,6 +2349,22 @@ export class RustCoreBridge {
     }
 
     return finalResult;
+  }
+
+  private recordReadVersions(tool: string, args: Record<string, unknown>, output: string): void {
+    const result = fileVersionReply(output);
+    if (tool === "batch_read") {
+      if (!Array.isArray(result?.files) || !Array.isArray(args.paths)) return;
+      const requested = new Set(args.paths);
+      for (const entry of result.files) {
+        if (entry?.success === true && typeof entry.path === "string" && requested.has(entry.path)) {
+          this.concurrency.recordWorkerVersion(entry.path, "read", workerDigest(entry));
+        }
+      }
+    } else if (typeof args.path === "string" && result?.path === args.path) {
+      if (tool === "read_file") this.concurrency.recordWorkerVersion(args.path, "read", workerDigest(result));
+      else if (result.exists === false) this.concurrency.recordWorkerVersion(args.path, "read", null);
+    }
   }
 
   public async listServices(): Promise<Array<{ name: string; pgid: number; command: string }>> {

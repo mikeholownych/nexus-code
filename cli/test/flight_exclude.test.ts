@@ -6,6 +6,8 @@ import * as os from "node:os";
 import { execFileSync } from "node:child_process";
 import { FlightRecorder } from "../src/flight.js";
 import { WorktreeManager } from "../src/worktree.js";
+import { initializeMemoryIgnore } from "../src/core/memory_initialize.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { previewMemoryIgnore, verifyMemoryIgnore } from "../src/core/memory_ignore.js";
 import { ensureGitExclude, ensureSelfIgnore } from "../src/core/git_exclude.js";
 
@@ -193,6 +195,50 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
 
     assert.throws(() => new FlightRecorder(gitRepoDir));
     assert.equal(fs.existsSync(path.join(nexusDir, "flights")), false, "flight state must not be written when ignore verification fails");
+  });
+
+  test("DM1 initialization precedes flight writes, preserves modes and only previews root changes", {
+    skip: process.platform !== "linux",
+  }, (t) => {
+    const root = fs.realpathSync(gitRepoDir);
+    const home = process.env.HOME;
+    const trust = process.env.NEXUS_TRUST_WORKSPACE;
+    t.after(() => {
+      if (home === undefined) delete process.env.HOME;
+      else process.env.HOME = home;
+      if (trust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE;
+      else process.env.NEXUS_TRUST_WORKSPACE = trust;
+    });
+    process.env.HOME = tmpDir;
+    delete process.env.NEXUS_TRUST_WORKSPACE;
+    assert.equal(initializeMemoryIgnore(root, "writable").status, "MEMORY_IGNORE_UNSAFE");
+    setWorkspaceTrusted(root, true);
+    for (const mode of ["frozen", "read-only"] as const) {
+      assert.equal(initializeMemoryIgnore(root, mode).status, "MEMORY_IGNORE_UNSAFE");
+    }
+    assert.equal(fs.existsSync(path.join(root, ".nexus")), false);
+    const file = path.join(root, ".nexus/.gitignore");
+    const initial = "# keep\r\n*\r\n";
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, initial);
+    fs.chmodSync(file, 0o640);
+    const rootFile = path.join(root, ".gitignore");
+    fs.writeFileSync(rootFile, ".nexus/\n");
+    const result = initializeMemoryIgnore(root, "writable");
+    assert.equal(result.status, "MEMORY_IGNORE_UNSAFE");
+    assert.ok(result.status === "MEMORY_IGNORE_UNSAFE" && result.rootPreview);
+    assert.equal(result.rootPreview.before, ".nexus/\n");
+    assert.equal(fs.readFileSync(rootFile, "utf8"), result.rootPreview.before);
+    assert.equal(fs.readFileSync(file, "utf8"), initial);
+    fs.writeFileSync(rootFile, result.rootPreview.after);
+    assert.equal(initializeMemoryIgnore(root, "writable").status, "ready");
+    const first = fs.statSync(file);
+    assert.equal(first.mode & 0o777, 0o640);
+    assert.equal(fs.readFileSync(file, "utf8"), previewMemoryIgnore(initial));
+    new FlightRecorder(root);
+    assert.equal(initializeMemoryIgnore(root, "writable").status, "ready");
+    assert.equal(fs.statSync(file).ino, first.ino);
+    verifyMemoryIgnore(root);
   });
 
   test("flight and usage initialization preserve the two reviewable memory files", () => {

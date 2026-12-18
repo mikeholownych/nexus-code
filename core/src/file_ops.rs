@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 #[cfg(unix)]
@@ -27,6 +27,9 @@ pub struct ReadFileResult {
     pub start_line: usize,
     pub end_line: usize,
     pub content: String,
+    /// Digest of the complete source bytes, before numbering or lossy conversion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -549,8 +552,16 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         .canonicalize()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
-    if !target.exists() {
-        return Err(format!("File does not exist: {}", args.path));
+    // Only ENOENT is evidence of absence. Permission and traversal failures
+    // must never grant an absent-file precondition.
+    if !target
+        .try_exists()
+        .map_err(|error| format!("Failed to inspect file: {error}"))?
+    {
+        return Err(format!(
+            "FILE_NOT_FOUND: File does not exist: {}",
+            args.path
+        ));
     }
     if target.is_dir() {
         return Err(format!("Target is a directory, not a file: {}", args.path));
@@ -606,11 +617,12 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
             start_line: if total > 0 { 1 } else { 0 },
             end_line: total,
             content: numbered_content,
+            content_sha256: None,
         });
     }
 
-    let (total, start, end, numbered_content) = if file_size > 0 {
-        let bytes = read_bounded(&file, MAX_READ_BYTES)?;
+    let bytes = read_bounded(&file, MAX_READ_BYTES)?;
+    let (total, start, end, numbered_content) = if !bytes.is_empty() {
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
@@ -641,6 +653,7 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         start_line: start,
         end_line: end,
         content: numbered_content,
+        content_sha256: Some(sha256_hex(&bytes)),
     })
 }
 
@@ -1036,6 +1049,143 @@ fn replace_occurrences(
     Ok(Some((out, count)))
 }
 
+// This is a delimiter preflight, not a parser. Track the last significant
+// token across whitespace and comments so division cannot swallow syntax.
+#[derive(Default)]
+struct JsTokens {
+    value: bool,
+    member: bool,
+    control: bool,
+    control_depths: Vec<usize>,
+    candidates: Option<Vec<u8>>,
+}
+
+impl JsTokens {
+    fn advance(&mut self, input: &[char], depth: usize, ext: &str) -> usize {
+        let ch = input[0];
+        if ch.is_whitespace() {
+            return 1;
+        }
+        let control = std::mem::take(&mut self.control);
+        let member = std::mem::take(&mut self.member);
+        let word_char = |c: &char| c.is_alphanumeric() || matches!(c, '_' | '$');
+        if word_char(&ch) {
+            let len = input.iter().take_while(|c| word_char(c)).count();
+            self.value = true;
+            if !member && len <= 10 {
+                let word: String = input[..len].iter().collect();
+                self.control = matches!(
+                    word.as_str(),
+                    "if" | "while" | "for" | "with" | "switch" | "catch"
+                );
+                self.value = !matches!(
+                    word.as_str(),
+                    "return"
+                        | "throw"
+                        | "case"
+                        | "delete"
+                        | "void"
+                        | "typeof"
+                        | "instanceof"
+                        | "in"
+                        | "new"
+                        | "else"
+                        | "do"
+                        | "yield"
+                        | "await"
+                );
+            }
+            return len;
+        }
+        if ch == '(' && control {
+            self.control_depths.push(depth);
+        }
+        if ch == ')' && self.control_depths.last() == Some(&depth.saturating_sub(1)) {
+            self.control_depths.pop();
+            self.value = false;
+            return 1;
+        }
+        if matches!(ch, '+' | '-') && input.get(1) == Some(&ch) {
+            // Prefix and postfix ++/-- both preserve the prior context.
+            return 2;
+        }
+        if input.starts_with(&['.', '.', '.']) {
+            self.value = false;
+            return 3;
+        }
+        if ch == '/' && !self.value {
+            let i = input.len() - 1;
+            if let Some(bits) = &self.candidates {
+                if bits[i / 8] & (1 << (i % 8)) == 0 {
+                    return 1;
+                }
+            }
+            if let Some(len) = js_regex_len(input) {
+                self.value = true;
+                return len;
+            }
+            self.candidates
+                .get_or_insert_with(|| js_regex_candidates(input));
+        }
+        self.member = ch == '.';
+        self.value = matches!(ch, ')' | ']' | '}' | '\'' | '"' | '`' | '.')
+            || (ch == '!' && self.value && matches!(ext, "ts" | "tsx"))
+            || (ch == '<' && matches!(ext, "jsx" | "tsx") && input.get(1) == Some(&'/'));
+        1
+    }
+}
+
+// If a probe fails, classify remaining slash candidates once in reverse.
+// Otherwise repeated "/[" prefixes could each scan to the end of the line.
+// Index by remaining length so subsequent suffixes need no absolute offset.
+fn js_regex_candidates(input: &[char]) -> Vec<u8> {
+    let mut bits = vec![0; input.len().div_ceil(8)];
+    let (mut next, mut escaped) = ([false; 2], [false; 2]);
+    for (i, &ch) in input.iter().rev().enumerate() {
+        // Resolve both states: normal pattern text and inside a class.
+        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+            next = [false; 2];
+            escaped = next;
+            continue;
+        }
+        if ch == '/' && next[0] {
+            bits[i / 8] |= 1 << (i % 8);
+        }
+        let here = match ch {
+            '\\' => escaped,
+            '[' => [next[1]; 2],
+            ']' => [next[0]; 2],
+            '/' => [true, next[1]],
+            _ => next,
+        };
+        escaped = next;
+        next = here;
+    }
+    bits
+}
+
+fn js_regex_len(input: &[char]) -> Option<usize> {
+    let mut class = false;
+    let mut escaped = false;
+    for (i, &ch) in input.iter().enumerate().skip(1) {
+        if matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '[' => class = true,
+            ']' => class = false,
+            '/' if !class => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Pre-flight syntax delimiter validation for source files.
 /// Verifies that braces {}, brackets [], and parentheses () are balanced and properly closed,
 /// taking into account comments, quotes, template literals, and language nuances.
@@ -1047,6 +1197,7 @@ pub fn validate_syntax_delimiters(content: &str, ext: &str) -> Result<(), String
         return Ok(());
     }
 
+    let mut js = matches!(ext, "ts" | "tsx" | "js" | "jsx").then(JsTokens::default);
     let mut stack: Vec<(char, usize, usize)> = Vec::new();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
@@ -1140,6 +1291,15 @@ pub fn validate_syntax_delimiters(content: &str, ext: &str) -> Result<(), String
                 in_block_comment = true;
                 i += 2;
                 col += 1;
+                continue;
+            }
+        }
+
+        if let Some(tokens) = &mut js {
+            let width = tokens.advance(&chars[i..], stack.len(), ext);
+            if width > 1 {
+                col += width - 1;
+                i += width;
                 continue;
             }
         }
@@ -1651,7 +1811,10 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
         .canonicalize()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let target = resolve_safe_path(base_dir, &args.path)?;
-    if !target.exists() {
+    if !target
+        .try_exists()
+        .map_err(|error| format!("Failed to inspect file: {error}"))?
+    {
         return Ok(FileInfoResult {
             path: args.path,
             exists: false,
@@ -1744,6 +1907,9 @@ pub struct BatchReadFileEntry {
     pub total_lines: usize,
     pub content: String,
     pub error: Option<String>,
+    /// Digest of the complete source bytes, before numbering or lossy conversion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1752,22 +1918,19 @@ pub struct BatchReadResult {
     pub files: Vec<BatchReadFileEntry>,
 }
 
-fn read_all_lines<R: BufRead>(mut reader: R) -> io::Result<Vec<String>> {
-    let mut lines = Vec::new();
-    loop {
-        let mut bytes = Vec::new();
-        if reader.read_until(b'\n', &mut bytes)? == 0 {
-            break;
-        }
-        if bytes.last() == Some(&b'\n') {
-            bytes.pop();
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
-            }
-        }
-        lines.push(String::from_utf8_lossy(&bytes).into_owned());
+fn read_all_lines<R: Read>(reader: R) -> io::Result<(Vec<String>, String)> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_READ_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_READ_BYTES {
+        return Err(io::Error::other("File grew beyond the read limit"));
     }
-    Ok(lines)
+    let lines = String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    Ok((lines, sha256_hex(&bytes)))
 }
 
 pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResult, String> {
@@ -1782,6 +1945,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
             Ok(target) => {
                 if !target.exists() {
                     results.push(BatchReadFileEntry {
+                        content_sha256: None,
                         path: path_str.clone(),
                         success: false,
                         total_lines: 0,
@@ -1792,6 +1956,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                 }
                 if target.is_dir() {
                     results.push(BatchReadFileEntry {
+                        content_sha256: None,
                         path: path_str.clone(),
                         success: false,
                         total_lines: 0,
@@ -1805,6 +1970,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                     Ok(mut file) => {
                         if let Err(e) = verify_descriptor_confinement(&file, &base_canon) {
                             results.push(BatchReadFileEntry {
+                                content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
                                 total_lines: 0,
@@ -1817,6 +1983,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             Ok(m) => m.len() as usize,
                             Err(e) => {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -1832,6 +1999,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             && args.length.is_none()
                         {
                             results.push(BatchReadFileEntry {
+                                content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
                                 total_lines: 0,
@@ -1846,6 +2014,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
 
                         if is_binary_file_descriptor(&file).unwrap_or(false) {
                             results.push(BatchReadFileEntry {
+                                content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
                                 total_lines: 0,
@@ -1859,6 +2028,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             let offset = args.offset.unwrap_or(0);
                             if offset > file_size {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -1874,6 +2044,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             let actual_len = requested_len.min(file_size.saturating_sub(offset));
                             if let Err(e) = file.seek(SeekFrom::Start(offset as u64)) {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -1885,6 +2056,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             let mut buf = vec![0u8; actual_len];
                             if let Err(e) = file.read_exact(&mut buf) {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -1902,6 +2074,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                                 numbered.push_str(&format!("{:>5} | {}\n", idx + 1, line));
                             }
                             results.push(BatchReadFileEntry {
+                                content_sha256: None,
                                 path: path_str.clone(),
                                 success: true,
                                 total_lines: total,
@@ -1912,10 +2085,11 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                         }
 
                         let reader = BufReader::new(file);
-                        let all_lines = match read_all_lines(reader) {
+                        let (all_lines, digest) = match read_all_lines(reader) {
                             Ok(lines) => lines,
                             Err(e) => {
                                 results.push(BatchReadFileEntry {
+                                    content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
                                     total_lines: 0,
@@ -1932,6 +2106,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             numbered.push_str(&format!("{:>5} | {}\n", idx + 1, line));
                         }
                         results.push(BatchReadFileEntry {
+                            content_sha256: Some(digest),
                             path: path_str.clone(),
                             success: true,
                             total_lines: total,
@@ -1941,6 +2116,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                     }
                     Err(e) => {
                         results.push(BatchReadFileEntry {
+                            content_sha256: None,
                             path: path_str.clone(),
                             success: false,
                             total_lines: 0,
@@ -1952,6 +2128,7 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
             }
             Err(e) => {
                 results.push(BatchReadFileEntry {
+                    content_sha256: None,
                     path: path_str.clone(),
                     success: false,
                     total_lines: 0,
@@ -1996,13 +2173,20 @@ struct PatchHeader {
     new_count: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PatchEnding {
+    Original(usize),
+    Git { crlf: bool },
+}
+
 /// One parsed unified-diff hunk. A bare `@@` or a headerless body has no `header` and is
 /// located by its context instead.
 #[derive(Debug, Default)]
 struct PatchHunk {
     header: Option<PatchHeader>,
     old_lines: Vec<String>,
-    new_lines: Vec<String>,
+    new_lines: Vec<(String, PatchEnding)>,
+    ends_in_deletion: bool,
     old_no_eol: bool,
     new_no_eol: bool,
     /// The last body line was an empty context line (often stray trailing whitespace).
@@ -2051,9 +2235,53 @@ fn parse_hunk_header(line: &str) -> Result<Option<PatchHeader>, String> {
     }))
 }
 
+// A Git preamble must describe a single ordinary text file. Its paths
+// corroborate the RPC target and never select a file to write.
+fn git_patch_body<'a>(patch: &'a str, path: &Path) -> Result<&'a str, String> {
+    if !patch.starts_with("diff --git ") {
+        return Ok(patch);
+    }
+    let invalid = || "Unsupported Git patch metadata or mismatched file path".to_owned();
+    let (header, mut rest) = patch.split_once('\n').ok_or_else(invalid)?;
+    if let Some(index) = rest.strip_prefix("index ") {
+        let (index, tail) = index.split_once('\n').ok_or_else(invalid)?;
+        let mut fields = index.split_whitespace();
+        let (a, b) = fields
+            .next()
+            .and_then(|ids| ids.split_once(".."))
+            .ok_or_else(invalid)?;
+        if ![a, b]
+            .iter()
+            .all(|id| !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_hexdigit()))
+            || !matches!(fields.next(), None | Some("100644" | "100755"))
+            || fields.next().is_some()
+        {
+            return Err(invalid());
+        }
+        rest = tail;
+    }
+    if rest.starts_with("Binary files ") || rest.starts_with("GIT binary patch") {
+        return Err("Unsupported binary patch".into());
+    }
+    let (old, rest) = rest.split_once('\n').ok_or_else(invalid)?;
+    let (new, body) = rest.split_once('\n').ok_or_else(invalid)?;
+    let name = old
+        .trim_end_matches(['\r', '\t'])
+        .strip_prefix("--- a/")
+        .ok_or_else(invalid)?;
+    if Path::new(name) != path
+        || header.trim_end_matches('\r') != format!("diff --git a/{name} b/{name}")
+        || new.trim_end_matches(['\r', '\t']) != format!("+++ b/{name}")
+        || !body.starts_with("@@ -")
+    {
+        return Err(invalid());
+    }
+    Ok(body)
+}
+
 /// Parses a patch into hunks, validating header counts and `\ No newline at end of file`
 /// markers. Nothing here touches the file.
-fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
+fn parse_unified_patch(patch: &str, path: &Path) -> Result<Vec<PatchHunk>, String> {
     if patch.len() > MAX_PATCH_BYTES {
         return Err(format!(
             "Patch is too large: {} bytes exceeds the 8 MiB limit ({MAX_PATCH_BYTES} bytes).",
@@ -2101,7 +2329,30 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
     // Kind of the previous body line; a marker applies to it and only to it.
     let mut last: Option<PatchLineKind> = None;
 
-    for line in patch.lines() {
+    let mut replacement = None;
+    let git = patch.starts_with("diff --git ");
+    let mut lines = git_patch_body(patch, path)?
+        .split_terminator('\n')
+        .peekable();
+    while let Some(raw) = lines.next() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with("diff --git ") {
+            return Err("Unsupported multi-file patch".into());
+        }
+        if line == "GIT binary patch" || line.starts_with("Binary files ") {
+            return Err("Unsupported binary patch".into());
+        }
+        if line.starts_with("--- ") && lines.peek().is_some_and(|s| s.starts_with("+++ ")) {
+            if let Some(hunk) = &current {
+                // Within a counted body, these can also be real deleted and added text.
+                if hunk.header.is_none_or(|header| {
+                    hunk.old_lines.len() >= header.old_count
+                        || hunk.new_lines.len() >= header.new_count
+                }) {
+                    return Err("Unsupported multi-file patch".into());
+                }
+            }
+        }
         if line.starts_with("@@") {
             if let Some(done) = current.take() {
                 finish(&mut hunks, done)?;
@@ -2111,6 +2362,7 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
                 ..Default::default()
             });
             last = None;
+            replacement = None;
             continue;
         }
 
@@ -2162,12 +2414,37 @@ fn parse_unified_patch(patch: &str) -> Result<Vec<PatchHunk>, String> {
                 hunks.len() + 1
             ));
         }
+        let row = hunk.old_lines.len();
+        match kind {
+            PatchLineKind::Old => {
+                if !matches!(last, Some(PatchLineKind::Old)) {
+                    replacement = Some(row);
+                }
+            }
+            PatchLineKind::New => {
+                let source = replacement.unwrap_or(row);
+                // Git emits the actual bytes of added lines. Handwritten
+                // hunks use the destination file's local line endings.
+                let ending = if git {
+                    PatchEnding::Git {
+                        crlf: raw.len() != line.len(),
+                    }
+                } else {
+                    PatchEnding::Original(source)
+                };
+                hunk.new_lines.push((text.to_owned(), ending));
+                replacement = (source + 1 < row).then_some(source + 1);
+            }
+            PatchLineKind::Context => {
+                hunk.new_lines
+                    .push((text.to_owned(), PatchEnding::Original(row)));
+                replacement = None;
+            }
+        }
         if on_old {
             hunk.old_lines.push(text.to_string());
         }
-        if on_new {
-            hunk.new_lines.push(text.to_string());
-        }
+        hunk.ends_in_deletion = matches!(kind, PatchLineKind::Old);
         hunk.ends_with_blank_context = matches!(kind, PatchLineKind::Context) && text.is_empty();
         last = Some(kind);
     }
@@ -2314,26 +2591,51 @@ fn apply_unified_hunks(original: &str, hunks: &[PatchHunk], path: &str) -> Resul
     if let Some(tail) = placed.last().filter(|p| p.end == n) {
         if tail.hunk.new_no_eol {
             terminated = false;
-        } else if tail.hunk.old_no_eol {
+        } else if tail.hunk.old_no_eol || tail.hunk.ends_in_deletion {
             terminated = true;
         }
     }
 
-    let mut out: Vec<&str> = Vec::with_capacity(n);
+    // Context rows keep their original endings even when earlier
+    // insertions shift them. Replacements inherit deleted rows in order.
+    let mut crlf: Vec<bool> = original
+        .split_inclusive('\n')
+        .map(|line| line.ends_with("\r\n"))
+        .collect();
+    if original_unterminated && n > 1 {
+        crlf[n - 1] = crlf[n - 2];
+    }
+    let mut content = String::with_capacity(original.len());
     let mut cursor = 0;
+    let mut last_ending = 0;
+    let mut emit = |text: &str, use_crlf: bool| {
+        content.push_str(text);
+        let ending = if use_crlf { "\r\n" } else { "\n" };
+        content.push_str(ending);
+        last_ending = ending.len();
+    };
     for p in &placed {
-        out.extend_from_slice(&lines[cursor..p.start]);
-        out.extend(p.hunk.new_lines.iter().map(String::as_str));
+        for (i, line) in lines.iter().enumerate().take(p.start).skip(cursor) {
+            emit(line, crlf[i]);
+        }
+        for (text, ending) in &p.hunk.new_lines {
+            let use_crlf = match *ending {
+                PatchEnding::Git { crlf } => crlf,
+                PatchEnding::Original(row) => crlf
+                    .get(p.start + row)
+                    .or_else(|| crlf.last())
+                    .copied()
+                    .unwrap_or(false),
+            };
+            emit(text, use_crlf);
+        }
         cursor = p.end;
     }
-    out.extend_from_slice(&lines[cursor..]);
-
-    let mut content = out.join("\n");
-    if terminated && !out.is_empty() {
-        content.push('\n');
+    for (i, line) in lines.iter().enumerate().skip(cursor) {
+        emit(line, crlf[i]);
     }
-    if original.contains("\r\n") {
-        content = content.replace("\r\n", "\n").replace('\n', "\r\n");
+    if !terminated {
+        content.truncate(content.len() - last_ending);
     }
     Ok(content)
 }
@@ -2385,7 +2687,20 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
         }
     }
 
-    let hunks = parse_unified_patch(&args.patch)?;
+    // `target` keeps the caller's spelling. On macOS that is `/var/...` while
+    // `base_canon` is `/private/var/...`, so stripping the canonical base fails
+    // and a Git preamble for the right relative path is rejected. Compare the
+    // canonical workspace-relative name instead.
+    let target_canon = target
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve file: {e}"))?;
+    let relative = target_canon.strip_prefix(&base_canon).map_err(|_| {
+        format!(
+            "Security Violation: Path escapes workspace jail: {}",
+            args.path
+        )
+    })?;
+    let hunks = parse_unified_patch(&args.patch, relative)?;
     let total_hunks = hunks.len();
     let new_content = apply_unified_hunks(&original_content, &hunks, &args.path)?;
     let applied_hunks = total_hunks;
@@ -2426,6 +2741,82 @@ mod tests {
     use std::fs::OpenOptions;
     use std::io::Write;
 
+    #[test]
+    fn regex_contents_do_not_participate_in_delimiter_checks() {
+        for ext in ["js", "jsx", "ts", "tsx"] {
+            for source in [
+                r"const a = /[)]/;",
+                r"const a = /\)\/[\/\]]/gu;",
+                r"function f() { return /* ] */ /[/*)]/; }",
+                r"if (f(x)) /[)]/.test(x);",
+                r"let x = y / /[)]/.test(s);",
+                r"let x = y / (z + 1) / 2;",
+            ] {
+                assert_eq!(validate_syntax_delimiters(source, ext), Ok(()), "{source}");
+            }
+            for source in [
+                "let x = /[)]/; f(;",
+                "f(x) / (a / b;",
+                "a++ / (b / c;",
+                "a.return / (b / c;",
+                "a /* ok */ / (b / c;",
+            ] {
+                assert!(validate_syntax_delimiters(source, ext).is_err(), "{source}");
+            }
+        }
+        assert!(validate_syntax_delimiters("let a = /[)]/;", "rs").is_err());
+        assert!(validate_syntax_delimiters("x! / (y / z;", "ts").is_err());
+        assert!(validate_syntax_delimiters("<p>{/[)]/.test(s)}</p>", "jsx").is_ok());
+        assert!(validate_syntax_delimiters("<><p></p>{f(}</>", "tsx").is_err());
+    }
+
+    #[test]
+    fn unfinished_patterns_do_not_hide_later_regexes() {
+        let incomplete = "/[".repeat(50_000);
+        assert!(validate_syntax_delimiters(&incomplete, "ts").is_err());
+        let chars: Vec<_> = "/[\nlet x = /[)]/; let y = /a\\/b/;".chars().collect();
+        let bits = js_regex_candidates(&chars);
+        for (at, &ch) in chars.iter().enumerate() {
+            if ch == '/' {
+                let i = chars.len() - at - 1;
+                assert_eq!(
+                    bits[i / 8] & (1 << (i % 8)) != 0,
+                    js_regex_len(&chars[at..]).is_some()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn regex_edit_checks_real_delimiters_before_mutation() {
+        let dir = std::env::temp_dir().join(format!("dr58-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("entry.ts");
+        fs::write(&path, "const a = /[)]/;\nlet b=1;").unwrap();
+        let edit = |new: &str| {
+            edit_file(
+                EditFileArgs {
+                    path: "entry.ts".into(),
+                    old_content: "b=1".into(),
+                    new_content: new.into(),
+                    replace_all: None,
+                    expected_sha256: None,
+                },
+                &dir,
+            )
+        };
+        assert!(edit("b=(").is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "const a = /[)]/;\nlet b=1;"
+        );
+        edit("b=2").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "const a = /[)]/;\nlet b=2;"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
     struct FailsAfterFirstRead(bool);
 
     impl Read for FailsAfterFirstRead {
@@ -2442,6 +2833,61 @@ mod tests {
     }
 
     #[test]
+    fn read_versions_cover_original_bytes_and_exclude_failed_entries_and_slices() {
+        let root = std::env::temp_dir().join(format!("nexus-version-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let bytes = b"one\r\ntwo\n";
+        fs::write(root.join("data"), bytes).unwrap();
+        fs::write(root.join("binary"), b"\0").unwrap();
+        let read = |name: &str, length| {
+            read_file(
+                ReadFileArgs {
+                    path: name.into(),
+                    start_line: None,
+                    end_line: Some(1),
+                    offset: None,
+                    length,
+                },
+                &root,
+            )
+        };
+        let result = read("data", None).unwrap();
+        assert_eq!(result.content_sha256, Some(sha256_hex(bytes)));
+        assert!(!result.content.contains("two"));
+        assert_eq!(read("data", Some(3)).unwrap().content_sha256, None);
+        assert_eq!(
+            read("missing", None).unwrap_err(),
+            "FILE_NOT_FOUND: File does not exist: missing"
+        );
+        assert!(
+            !read("binary", None)
+                .unwrap_err()
+                .starts_with("FILE_NOT_FOUND:")
+        );
+        let batch = batch_read(
+            BatchReadArgs {
+                paths: vec!["data".into(), "binary".into(), "missing".into()],
+                max_lines_per_file: Some(1),
+                offset: None,
+                length: None,
+            },
+            &root,
+        )
+        .unwrap();
+        assert_eq!(batch.files[0].content_sha256, Some(sha256_hex(bytes)));
+        for failed in &batch.files[1..] {
+            assert!(!failed.success);
+            assert_eq!(failed.content_sha256, None);
+        }
+        fs::write(root.join("data"), b"").unwrap();
+        assert_eq!(
+            read("data", None).unwrap().content_sha256,
+            Some(sha256_hex(b""))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn test_batch_read_line_collection_fails_on_mid_stream_error() {
         let reader = BufReader::new(FailsAfterFirstRead(false));
         let err = read_all_lines(reader).unwrap_err();
@@ -2453,7 +2899,8 @@ mod tests {
     fn test_batch_read_line_collection_preserves_lossy_utf8() {
         let bytes = b"valid prefix\ninvalid: \xff\nlast line";
         let reader = BufReader::new(std::io::Cursor::new(bytes));
-        let lines = read_all_lines(reader).unwrap();
+        let (lines, digest) = read_all_lines(reader).unwrap();
+        assert_eq!(digest, sha256_hex(bytes));
         assert_eq!(lines, ["valid prefix", "invalid: \u{fffd}", "last line"]);
     }
 
@@ -4636,11 +5083,66 @@ mod tests {
     }
 
     #[test]
-    fn dr04_residual_mixed_endings_are_normalised_to_crlf() {
-        // KNOWN RESIDUAL RISK (pre-existing, outside the DR04 contract): when a file holds
-        // any CRLF, every line ending is rewritten as CRLF, including untouched LF lines.
-        // This test documents the current behaviour; fixing it needs its own defect row.
-        assert_patch(b"a\nb\r\nc\n", "@@ -1 +1 @@\n-a\n+A\n", b"A\r\nb\r\nc\r\n");
+    fn dr59_preserves_mixed_endings_and_unterminated_tail() {
+        assert_patch(b"a\nb\r\nc\n", "@@ -1 +1 @@\n-a\n+A\n", b"A\nb\r\nc\n");
+        let patch = "@@ -2 +2 @@\n-b\n+B\n@@ -4 +4 @@\n-d\n+D\n";
+        assert_patch(b"a\r\nb\nc\r\nd", patch, b"a\r\nB\nc\r\nD");
+        assert_patch(b"a\nb\r\nc\nd\r\n", patch, b"a\nB\r\nc\nD\r\n");
+        assert_patch(
+            b"a\nb\r\nc\n",
+            "@@ -1,3 +1,4 @@\n+x\n a\n-b\n+B\n c\n",
+            b"x\na\nB\r\nc\n",
+        );
+        assert_patch(b"a\r\nb", "@@ -2 +1,0 @@\n-b\n", b"a\r\n");
+    }
+
+    #[test]
+    fn dr59_accepts_single_text_diff_and_refuses_unsupported_metadata() {
+        let headers =
+            "diff --git a/f.txt b/f.txt\nindex 1234567..abcdef0 100644\n--- a/f.txt\n+++ b/f.txt\n";
+        let patch = format!("{headers}@@ -1 +1 @@\n-a\n+A\n");
+        assert_patch(b"a\n", &patch, b"A\n");
+        assert_patch_rejected(b"a\n", &patch.replace("f.txt", "g.txt"));
+        assert_patch_rejected(b"a\n", &patch.replace("1234567", "bad-hash"));
+        assert_patch_rejected(b"a\n", &format!("{patch}{patch}"));
+        assert_patch_error_contains(b"a\n", "GIT binary patch\nliteral 1\n", &["binary"]);
+        assert_patch_error_contains(
+            b"a\n",
+            "Binary files a/f.txt and b/f.txt differ\n",
+            &["binary"],
+        );
+        assert_patch(
+            b"-- a/foo\n",
+            "@@ -1 +1 @@\n--- a/foo\n+++ b/bar\n",
+            b"++ b/bar\n",
+        );
+    }
+
+    #[test]
+    fn dr59_git_preamble_matches_through_a_non_canonical_workspace() {
+        // macOS canonicalizes /var to /private/var. A workspace reached through a
+        // symlink must still match `a/f.txt` to the relative name, not the absolute path.
+        let real = std::env::temp_dir().join(format!("test_dr59_real_{}", std::process::id()));
+        let link = std::env::temp_dir().join(format!("test_dr59_link_{}", std::process::id()));
+        fs::create_dir_all(&real).unwrap();
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::write(link.join("f.txt"), b"a\n").unwrap();
+        let patch = "diff --git a/f.txt b/f.txt\nindex 1234567..abcdef0 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-a\n+A\n";
+        let result = patch_file(
+            PatchFileArgs {
+                path: "f.txt".into(),
+                patch: patch.into(),
+                ..Default::default()
+            },
+            &link,
+        );
+        let after = fs::read(real.join("f.txt")).unwrap_or_default();
+        let _ = fs::remove_dir_all(&real);
+        let _ = fs::remove_file(&link);
+        let result = result.unwrap_or_else(|e| panic!("patch should apply, got error: {e}"));
+        assert_eq!(after, b"A\n");
+        assert_eq!(result.applied_hunks, 1);
     }
 
     #[test]
