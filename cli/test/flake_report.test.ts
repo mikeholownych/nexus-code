@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -31,6 +32,54 @@ const run = (id: number, attempts: Array<[number, string, Array<[string, string[
   id,
   headSha: `sha${id}`,
   attempts: attempts.map(([attempt, conclusion, failures = []]) => ({ attempt, conclusion, failures: failures.map(([job, tests]) => ({ job, tests })) })),
+});
+
+test("DR23 records survive interleaved worker summaries, nested noise and reruns", () => {
+  const record = (worker: number, name: string) => "[nexus-test-failure-v1] " + JSON.stringify({ worker, name });
+  const a = record(1, "alpha");
+  const b = record(2, "beta");
+  const noise = "✖ failing tests:\n✖ nested noise (5ms)";
+  const logs = [
+    [a, noise, b, "✖ failing tests:", a, "✖ failing tests:", "✖ alpha (1ms)", "✖ beta (2ms)"],
+    ["2026-11-17T01:56:06.7967516Z " + b, "[nexus-test-failure-v1] {", noise, a, noise],
+  ];
+  const runs = logs.map((log, i) => {
+    const names = parseFailingTests(log.join("\r\n"));
+    assert.deepEqual(names.sort(), ["alpha", "beta"]);
+    return run(i + 1, [[1, "failure", [["worker", names]]], [2, "success"]]);
+  });
+  const report = analyze(runs, { limit: 2 });
+  assert.deepEqual(report.budget.exceeded, ["alpha", "beta"]);
+  assert.equal(report.events.length, 4);
+  assert.deepEqual(parseFailingTests("[nexus-test-failure-v1] {}\n" + noise), ["nested noise"]);
+});
+
+test("DR23 the real two-worker sharder retains both failing tests", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-flake-workers-"));
+  try {
+    const files = ["alpha", "beta"].map(name => {
+      const file = path.join(root, name + ".test.mjs");
+      fs.writeFileSync(file, `
+        import test from "node:test";
+        console.log("✖ failing tests:\\n✖ nested noise (1ms)");
+        test("${name}", () => { throw new Error("fixture"); });
+      `);
+      return file;
+    });
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    delete env.NEXUS_TEST_DRIVER_ACTIVE;
+    delete env.NEXUS_TEST_DURATIONS_OUT;
+    const result = spawnSync(process.execPath, ["scripts/test_shards.mjs", ...files], {
+      cwd: path.resolve(here, ".."), env, encoding: "utf8", timeout: 60_000,
+    });
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stderr);
+    assert.deepEqual(parseFailingTests(result.stdout).sort(), ["alpha", "beta"]);
+    assert.deepEqual([...result.stdout.matchAll(/\[nexus-test-failure-v1\] \{"worker":(\d+)/g)].map(m => m[1]).sort(), ["1", "2"]);
+  } finally {
+    fs.rmSync(root, { force: true, recursive: true });
+  }
 });
 
 test("a rerun event is a run that failed and then passed unchanged; fixes pushed as new runs and still-red runs are not counted", () => {

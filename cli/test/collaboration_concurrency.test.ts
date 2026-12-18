@@ -29,6 +29,96 @@ function commitAll(dir: string, message: string): string {
 }
 
 describe("V132-12: Collaborative Work and Concurrent Change Safety", () => {
+  for (const operation of ["read_file", "write_file"] as const) {
+    test(`a peer edit between ${operation} and bookkeeping is never adopted`, async () => {
+      const repo = makeTempDir("nexus-reply-version-");
+      const bridge = new RustCoreBridge(repo);
+      const target = path.join(repo, "target.txt");
+      const write = () => bridge.executeTool("write_file", { path: "target.txt", content: "ours", overwrite: true });
+      try {
+        if (operation === "read_file") fs.writeFileSync(target, "original");
+        const coordinator = bridge.getConcurrencyCoordinator();
+        const record = coordinator.recordWorkerVersion.bind(coordinator);
+        let changed = false;
+        coordinator.recordWorkerVersion = (...args) => {
+          if (!changed) {
+            changed = true;
+            fs.writeFileSync(target, "peer");
+          }
+          record(...args);
+        };
+        const first = operation === "read_file" ? await bridge.executeTool(operation, { path: "target.txt" }) : await write();
+        assert.ok(first.success, first.error);
+        assert.ok(changed);
+        const stale = await write();
+        assert.equal(stale.success, false);
+        assert.match(stale.error ?? "", /CONFLICT_STALE_READ/);
+        assert.equal(fs.readFileSync(target, "utf8"), "peer");
+        assert.ok((await bridge.executeTool("read_file", { path: "target.txt" })).success);
+        assert.ok((await write()).success);
+        assert.equal(fs.readFileSync(target, "utf8"), "ours");
+      } finally {
+        await bridge.shutdown();
+        fs.rmSync(repo, { recursive: true, force: true });
+      }
+    });
+  }
+
+  test("metadata, failed batch entries and legacy replies cannot refresh a stale digest", async () => {
+    const repo = makeTempDir("nexus-batch-version-");
+    const bridge = new RustCoreBridge(repo);
+    try {
+      const coordinator = bridge.getConcurrencyCoordinator();
+      const target = path.join(repo, "one.txt");
+      fs.writeFileSync(target, "base");
+      fs.writeFileSync(path.join(repo, "two.txt"), "other");
+      const write = () => bridge.executeTool("write_file", { path: "one.txt", content: "ours", overwrite: true });
+      assert.ok((await bridge.executeTool("read_file", { path: "one.txt" })).success);
+      const original = coordinator.getBaseline("one.txt");
+      fs.writeFileSync(target, "peer");
+      assert.ok((await bridge.executeTool("file_info", { path: "one.txt" })).success);
+      assert.equal((await write()).success, false);
+      assert.equal(fs.readFileSync(target, "utf8"), "peer");
+      coordinator.recordWorkerVersion("one.txt", "read", undefined);
+      assert.deepEqual(coordinator.getBaseline("one.txt"), original);
+      fs.writeFileSync(target, Buffer.from([0, 1, 2]));
+      for (const paths of [["one.txt"], ["one.txt", "two.txt"], ["two.txt"]]) {
+        await bridge.executeTool("batch_read", { paths });
+        assert.deepEqual(coordinator.getBaseline("one.txt"), original);
+      }
+      assert.ok(coordinator.getBaseline("two.txt")?.sha256);
+      assert.equal((await write()).success, false);
+      assert.deepEqual(fs.readFileSync(target), Buffer.from([0, 1, 2]));
+    } finally {
+      await bridge.shutdown();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("only a definitive missing read establishes absence before creation", async () => {
+    const repo = makeTempDir("nexus-missing-version-");
+    const bridge = new RustCoreBridge(repo);
+    try {
+      const coordinator = bridge.getConcurrencyCoordinator();
+      fs.mkdirSync(path.join(repo, "folder"));
+      assert.equal((await bridge.executeTool("read_file", { path: "folder" })).success, false);
+      assert.equal(coordinator.getBaseline("folder"), undefined);
+      for (const file of ["new.txt", "peer.txt"]) {
+        assert.equal((await bridge.executeTool("read_file", { path: file })).success, false);
+        assert.equal(coordinator.getBaseline(file)?.exists, false);
+        const peer = file === "peer.txt";
+        const target = path.join(repo, file);
+        if (peer) fs.writeFileSync(target, "peer");
+        const result = await bridge.executeTool("write_file", { path: file, content: "ours", overwrite: true });
+        assert.equal(result.success, !peer, result.error);
+        assert.equal(fs.readFileSync(target, "utf8"), peer ? "peer" : "ours");
+      }
+    } finally {
+      await bridge.shutdown();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   test("1 & 2. preserves unrelated user file edits AND non-overlapping same-file user hunks while marking mixed ownership", async () => {
     const repo = makeTempDir("nexus-collab-hunk-");
     const sessionsDir = makeTempDir("nexus-collab-sess-");
