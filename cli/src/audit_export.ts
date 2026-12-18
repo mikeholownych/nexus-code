@@ -486,7 +486,11 @@ function flightArtefact(stem: string, read: Buffer, selection: "explicit" | "tim
     // The current manifest records the source head and size, but the verifier
     // can only inspect the bundled bytes for recording gaps and broken links.
     const failure = hasFlightRecordingGap(source.records) ? "a recording gap" : verdict.status === "broken" ? "a broken chain" : undefined;
-    if (failure) throw new AuditExportError("error", `${artefactPath} contains ${failure}. A bounded excerpt cannot preserve the source failure. Nothing was exported.`);
+    if (failure) {
+      // A flight chosen by time window is not something the operator asked for: an agent-writable log must not be able to block every export of its window.
+      if (selection === "time_window") return left(`it contains ${failure}, and a bounded excerpt cannot preserve the source failure; name it with --flight to refuse the export instead`);
+      throw new AuditExportError("error", `${artefactPath} contains ${failure}. A bounded excerpt cannot preserve the source failure. Nothing was exported.`);
+    }
     const cut = whole.lastIndexOf(10, copyBytes - 1);
     if (cut === -1) return left(`its first record alone is larger than the ${copyBytes} bytes a bundle copies of a flight log`);
     bundled = whole.subarray(0, cut + 1);
