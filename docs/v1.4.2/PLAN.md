@@ -199,6 +199,8 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · Lingering command shutdown** after #1423 at `33f69ee77`. Scope `core/src/runner.rs`, `core/tests/lingering_shutdown.rs`, `docs/evidence/v1.4.2/C2/lingering/README.md` and `docs/v1.4.2/PLAN.md`. Keep a running end_background sweep alive across EOF and termination signals, without a second TERM or delaying the initial cancellation of unrelated active commands. At `a40171391` active sweeps hold a shared lock through escalation. Shutdown waits outside the registry after signalling the other groups. No service registration, deadline or interface changes.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · Service startup cancellation** after #1411 and #1431 at `f17836803`. Scope `core/src/runner.rs`, `core/tests/service_shutdown.rs`, `docs/v1.4.2/PLAN.md`. Serialize startup handoff with cancellation and shutdown and retain the leader until escalation ends.
+
 ### Effective Durable Memory
 
 **[DONE - codex] [owner: codex] DR119 D243** Follow DR118 at `ee334bf3d`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `docs/v1.4.2/PLAN.md`. Reconcile the snapshot and ref only when the record did not publish. Preserve published resources and surface uncertain durability. Implementation eba5e7154.
