@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,6 +14,10 @@ pub struct RunCommandArgs {
     pub shell: String,
     #[serde(default)]
     pub pty: bool,
+    /// Request raw stream metadata for a deterministic check. Ordinary tool
+    /// output must stay stable for normalized repeat detection.
+    #[serde(default)]
+    pub capture_streams: bool,
     #[serde(default)]
     pub argv: Option<Vec<String>>,
     #[serde(default)]
@@ -29,6 +34,7 @@ impl Default for RunCommandArgs {
             timeout_secs: default_timeout(),
             shell: default_shell(),
             pty: false,
+            capture_streams: false,
             argv: None,
             background: false,
             service_name: None,
@@ -41,6 +47,14 @@ pub fn max_tool_timeout_secs() -> u64 {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(1800)
+}
+
+fn tool_timeout(requested: u64) -> (u64, Option<String>) {
+    let limit = max_tool_timeout_secs();
+    let notice = (requested > limit).then(|| format!(
+        "[Notice: timeout_secs clamped from {requested} to {limit} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n"
+    ));
+    (requested.min(limit), notice)
 }
 
 fn default_timeout() -> u64 {
@@ -134,6 +148,9 @@ pub struct RunCommandResult {
     pub command: String,
     pub shell: String,
     pub exit_code: Option<i32>,
+    /// Observed Unix termination signal for opt-in foreground pipe evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u128,
@@ -141,6 +158,96 @@ pub struct RunCommandResult {
     /// The operator's cancel (or the engine's shutdown) ended the command.
     #[serde(default)]
     pub cancelled: bool,
+    /// Only available on request for foreground commands with separate pipes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<CommandStreams>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CommandStreams {
+    pub stdout: StreamCapture,
+    pub stderr: StreamCapture,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp_notice: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamEnd {
+    Eof,
+    ReadError,
+    DrainTimeout,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct StreamCapture {
+    /// For non-EOF endings, these describe only the observed prefix.
+    pub byte_count: u64,
+    pub sha256: String,
+    pub end: StreamEnd,
+    pub capture_truncated: bool,
+    /// Original bytes skipped for display, even when the digest is complete.
+    pub omitted_bytes: u64,
+    /// UTF-8 byte index of the synthetic separator in the rendered text.
+    pub marker_offset: Option<usize>,
+    pub decode_error: bool,
+}
+
+#[derive(Default)]
+struct PipeDigest {
+    hash: sha2::Sha256,
+    pending: Vec<u8>,
+    invalid: bool,
+}
+
+impl PipeDigest {
+    fn update(&mut self, bytes: &[u8]) {
+        self.hash.update(bytes);
+        if self.invalid {
+            return;
+        }
+        // Keep only the unfinished UTF-8 scalar between reads.
+        let input = if self.pending.is_empty() {
+            bytes
+        } else {
+            self.pending.extend_from_slice(bytes);
+            &self.pending
+        };
+        let mut carry = 0;
+        if let Err(e) = std::str::from_utf8(input) {
+            self.invalid = e.error_len().is_some();
+            if !self.invalid {
+                carry = input.len() - e.valid_up_to();
+            }
+        }
+        if self.pending.is_empty() {
+            self.pending
+                .extend_from_slice(&bytes[bytes.len() - carry..]);
+        } else {
+            self.pending.drain(..self.pending.len() - carry);
+        }
+    }
+}
+
+fn read_pipe(mut pipe: impl std::io::Read, sink: &std::sync::Mutex<BoundedCapture>) -> StreamEnd {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return StreamEnd::Eof,
+            Ok(n) => sink.lock().unwrap().push(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return StreamEnd::ReadError,
+        }
+    }
+}
+
+fn drain_end(done: std::sync::mpsc::Receiver<StreamEnd>, deadline: Instant) -> StreamEnd {
+    use std::sync::mpsc::RecvTimeoutError;
+    match done.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(end) => end,
+        Err(RecvTimeoutError::Timeout) => StreamEnd::DrainTimeout,
+        Err(RecvTimeoutError::Disconnected) => StreamEnd::ReadError,
+    }
 }
 
 const MAX_OUTPUT_CHARS: usize = 32_000;
@@ -151,6 +258,7 @@ struct BoundedCapture {
     head: Vec<u8>,
     tail: std::collections::VecDeque<u8>,
     total: u64,
+    digest: Option<PipeDigest>,
 }
 
 impl BoundedCapture {
@@ -161,43 +269,90 @@ impl BoundedCapture {
             head: Vec::new(),
             tail: std::collections::VecDeque::new(),
             total: 0,
+            digest: None,
         }
     }
 
+    // Snapshot text and evidence under the same lock, even if a descendant
+    // still owns the pipe. Stop hashing after the caller has returned.
+    fn finish(&mut self, end: StreamEnd) -> Result<(String, StreamCapture), String> {
+        let digest = self.digest.take().ok_or("foreground digest unavailable")?;
+        let (text, omitted_bytes, marker_offset) = self.display_parts();
+        let evidence = StreamCapture {
+            byte_count: self.total,
+            sha256: format!("{:x}", digest.hash.finalize()),
+            capture_truncated: end != StreamEnd::Eof,
+            omitted_bytes,
+            marker_offset,
+            decode_error: digest.invalid || (end == StreamEnd::Eof && !digest.pending.is_empty()),
+            end,
+        };
+        Ok((text, evidence))
+    }
+
     fn push(&mut self, bytes: &[u8]) {
+        if let Some(digest) = self.digest.as_mut() {
+            digest.update(bytes);
+        }
         self.total += bytes.len() as u64;
         let mut rest = bytes;
-        if self.head.len() < Self::HALF {
-            let take = rest.len().min(Self::HALF - self.head.len());
+        // A four-byte UTF-8 scalar may extend three bytes beyond either display cut.
+        const RETAIN: usize = BoundedCapture::HALF + 3;
+        if self.head.len() < RETAIN {
+            let take = rest.len().min(RETAIN - self.head.len());
             self.head.extend_from_slice(&rest[..take]);
             rest = &rest[take..];
         }
-        if rest.len() >= Self::HALF {
+        if rest.len() >= RETAIN {
             self.tail.clear();
-            self.tail.extend(&rest[rest.len() - Self::HALF..]);
+            self.tail.extend(&rest[rest.len() - RETAIN..]);
         } else {
-            let overflow = (self.tail.len() + rest.len()).saturating_sub(Self::HALF);
+            let overflow = (self.tail.len() + rest.len()).saturating_sub(RETAIN);
             self.tail.drain(..overflow);
             self.tail.extend(rest);
         }
     }
 
+    // Look only at the three bytes on each side. Never join bytes across the
+    // discarded middle or hide malformed input elsewhere in the captured text.
+    fn split_scalar(bytes: &[u8], cut: usize) -> std::ops::Range<usize> {
+        for start in cut - 3..cut {
+            let mut chunks = bytes[start..cut + 3].utf8_chunks();
+            if let Some(ch) = chunks.next().and_then(|chunk| chunk.valid().chars().next()) {
+                let end = start + ch.len_utf8();
+                if end > cut {
+                    return start..end;
+                }
+            }
+        }
+        cut..cut
+    }
+
     /// The captured text: whole when it fit, otherwise head and tail around a count of the bytes left out.
     fn render(&self) -> String {
-        let (tail, _) = self.tail.as_slices();
-        let mut tail_bytes = tail.to_vec();
-        tail_bytes.extend_from_slice(self.tail.as_slices().1);
-        let kept = (self.head.len() + tail_bytes.len()) as u64;
-        let head = String::from_utf8_lossy(&self.head);
-        let tail = String::from_utf8_lossy(&tail_bytes);
-        if kept >= self.total {
-            format!("{head}{tail}")
-        } else {
-            format!(
-                "{head}\n\n... [TRUNCATED {} BYTES] ...\n\n{tail}",
-                self.total - kept
-            )
+        self.display_parts().0
+    }
+
+    fn display_parts(&self) -> (String, u64, Option<usize>) {
+        let mut bytes = Vec::with_capacity(self.head.len() + self.tail.len());
+        bytes.extend_from_slice(&self.head);
+        let (first, second) = self.tail.as_slices();
+        bytes.extend_from_slice(first);
+        bytes.extend_from_slice(second);
+        if self.total <= MAX_OUTPUT_CHARS as u64 {
+            return (String::from_utf8_lossy(&bytes).into_owned(), 0, None);
         }
+
+        let head_end = Self::split_scalar(&bytes, Self::HALF).start;
+        let tail_start = Self::split_scalar(&bytes, bytes.len() - Self::HALF).end;
+        let omitted = self.total - (head_end + bytes.len() - tail_start) as u64;
+        let head = String::from_utf8_lossy(&bytes[..head_end]);
+        let tail = String::from_utf8_lossy(&bytes[tail_start..]);
+        (
+            format!("{head}\n\n... [TRUNCATED {omitted} BYTES] ...\n\n{tail}"),
+            omitted,
+            Some(head.len()),
+        )
     }
 }
 
@@ -970,32 +1125,18 @@ fn run_with_startup_wait(
         args.shell.trim().to_string()
     };
 
-    let max_timeout = max_tool_timeout_secs();
-    let (effective_timeout, clamped) = if args.timeout_secs > max_timeout {
-        (max_timeout, true)
-    } else {
-        (args.timeout_secs, false)
-    };
-    let clamp_notice = if clamped {
-        Some(format!(
-            "[Notice: timeout_secs clamped from {} to {} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n",
-            args.timeout_secs, effective_timeout
-        ))
-    } else {
-        None
-    };
-
     if args.pty {
         return run_command_pty(
             &args.command,
             &working_dir,
-            effective_timeout,
+            args.timeout_secs,
             &shell_name,
             args.argv.as_deref(),
             key,
         );
     }
 
+    let (effective_timeout, clamp_notice) = tool_timeout(args.timeout_secs);
     let start = Instant::now();
 
     // Cross-platform process execution: direct argv if provided, else via shell (REQ-SEC-108)
@@ -1053,19 +1194,13 @@ fn run_with_startup_wait(
 
     // Readers append to shared buffers, so output already read is kept even if a pipe stays open past the drain.
     let reader = |pipe: Box<dyn std::io::Read + Send>| {
-        let collected = std::sync::Arc::new(std::sync::Mutex::new(BoundedCapture::new()));
+        let mut buffer = BoundedCapture::new();
+        buffer.digest = (args.capture_streams && !args.background).then(PipeDigest::default);
+        let collected = std::sync::Arc::new(std::sync::Mutex::new(buffer));
         let sink = std::sync::Arc::clone(&collected);
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut pipe = pipe;
-            let mut chunk = [0u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => sink.lock().unwrap().push(&chunk[..n]),
-                }
-            }
-            let _ = done_tx.send(());
+            let _ = done_tx.send(read_pipe(pipe, &sink));
         });
         (collected, done_rx)
     };
@@ -1139,6 +1274,8 @@ fn run_with_startup_wait(
                 }
             }
             return Ok(RunCommandResult {
+                signal: None,
+                streams: None,
                 command: args.command,
                 shell: shell_name,
                 exit_code: code,
@@ -1167,6 +1304,8 @@ fn run_with_startup_wait(
             out = format!("{notice}{out}");
         }
         return Ok(RunCommandResult {
+            signal: None,
+            streams: None,
             command: args.command,
             shell: shell_name,
             exit_code: (!was_cancelled).then_some(0),
@@ -1210,13 +1349,30 @@ fn run_with_startup_wait(
         Duration::from_millis(500)
     };
     let drain_deadline = Instant::now() + drain;
-    let _ = stdout_done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
-    let _ = stderr_done.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()));
-    let mut stdout_text = stdout_buf.lock().unwrap().render();
-    if let Some(ref notice) = clamp_notice {
+    let out_end = drain_end(stdout_done, drain_deadline);
+    let err_end = drain_end(stderr_done, drain_deadline);
+    let (mut stdout_text, stderr_text, streams) = if args.capture_streams {
+        let (out, stdout) = stdout_buf.lock().unwrap().finish(out_end)?;
+        let (err, stderr) = stderr_buf.lock().unwrap().finish(err_end)?;
+        (
+            out,
+            err,
+            Some(CommandStreams {
+                stdout,
+                stderr,
+                clamp_notice: clamp_notice.clone(),
+            }),
+        )
+    } else {
+        (
+            stdout_buf.lock().unwrap().render(),
+            stderr_buf.lock().unwrap().render(),
+            None,
+        )
+    };
+    if let (None, Some(notice)) = (&streams, &clamp_notice) {
         stdout_text = format!("{notice}{stdout_text}");
     }
-    let stderr_text = stderr_buf.lock().unwrap().render();
     let duration_ms = start.elapsed().as_millis();
 
     let exit_status = if timed_out {
@@ -1241,7 +1397,17 @@ fn run_with_startup_wait(
     #[cfg(not(unix))]
     let was_cancelled = false;
 
+    #[cfg(unix)]
+    let signal = streams.as_ref().and_then(|_| {
+        use std::os::unix::process::ExitStatusExt;
+        exit_status.as_ref().and_then(ExitStatusExt::signal)
+    });
+    #[cfg(not(unix))]
+    let signal = None;
+
     Ok(RunCommandResult {
+        signal,
+        streams,
         command: args.command,
         shell: shell_name,
         exit_code: exit_status.and_then(|s| s.code()),
@@ -1307,23 +1473,18 @@ fn finish_untracked_startup(
         .inspect_err(|_| terminate_process_tree(child))
 }
 
-/// Best-effort process-group cleanup: SIGTERM first, then SIGKILL after a grace period. A numeric
-/// PGID does not identify the original group after it becomes empty. A reused ID may already refer
-/// to another group before a signal, or may be reused between signals, so cleanup can target a
-/// different group. This is best-effort cleanup, not an identity-preserving isolation boundary.
-/// Always reaps the shell.
+/// Called with an unreaped group leader. As in the TUI sidecar, keep the leader
+/// waitable until the last group signal. Reaping it early can release the PGID
+/// for reuse and cuts short the grace period of descendants still cleaning up.
+/// A numeric PGID cannot establish identity after a group becomes empty. A
+/// reused ID can refer to an unrelated group. Keep the unreaped leader here
+/// until both signals are sent. Descendants that leave the group escape cleanup.
 fn terminate_process_tree(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
         let pgid = child.id() as libc::pid_t;
         unsafe { libc::killpg(pgid, libc::SIGTERM) };
-        let grace = Instant::now();
-        while grace.elapsed() < Duration::from_millis(500) {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        std::thread::sleep(Duration::from_millis(500));
         unsafe { libc::killpg(pgid, libc::SIGKILL) };
     }
     #[cfg(not(unix))]
@@ -1467,13 +1628,7 @@ pub fn run_command_pty(
     #[cfg(unix)]
     drop(admission);
 
-    let max_timeout = max_tool_timeout_secs();
-    let (effective_timeout, clamped) = if timeout_secs > max_timeout {
-        (max_timeout, true)
-    } else {
-        (timeout_secs, false)
-    };
-
+    let (effective_timeout, clamp_notice) = tool_timeout(timeout_secs);
     let timeout = Duration::from_secs(effective_timeout);
     let poll_interval = Duration::from_millis(50);
     let mut timed_out = false;
@@ -1515,11 +1670,8 @@ pub fn run_command_pty(
 
     drop(pair.master);
     let mut text = output_handle.join().map(|c| c.render()).unwrap_or_default();
-    if clamped {
-        text = format!(
-            "[Notice: timeout_secs clamped from {} to {} (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n{}",
-            timeout_secs, effective_timeout, text
-        );
+    if let Some(notice) = clamp_notice {
+        text.insert_str(0, &notice);
     }
 
     #[cfg(unix)]
@@ -1534,9 +1686,13 @@ pub fn run_command_pty(
     let was_cancelled = false;
 
     Ok(RunCommandResult {
+        signal: None,
+        streams: None,
         command: command_str.to_string(),
         shell: shell_name.to_string(),
-        exit_code: exit_status.map(|s| if s.success() { 0 } else { 1 }),
+        exit_code: exit_status
+            .filter(|s| s.signal().is_none())
+            .map(|s| s.exit_code() as i32),
         stdout: text,
         stderr: String::new(),
         duration_ms: start.elapsed().as_millis(),
@@ -1549,6 +1705,166 @@ pub fn run_command_pty(
 mod tests {
     use super::*;
     static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn foreground_capture() -> BoundedCapture {
+        BoundedCapture {
+            digest: Some(PipeDigest::default()),
+            ..BoundedCapture::new()
+        }
+    }
+
+    #[test]
+    fn capture_boundaries_hash_the_original_bytes() {
+        for len in [
+            0,
+            MAX_OUTPUT_CHARS - 1,
+            MAX_OUTPUT_CHARS,
+            MAX_OUTPUT_CHARS + 1,
+        ] {
+            let data = vec![b'x'; len];
+            let mut cap = foreground_capture();
+            for chunk in data.chunks(113) {
+                cap.push(chunk);
+            }
+            let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
+            assert_eq!(meta.byte_count, len as u64);
+            assert_eq!(meta.sha256, crate::file_ops::sha256_hex(&data));
+            assert!(!meta.capture_truncated);
+            assert_eq!(
+                meta.omitted_bytes,
+                len.saturating_sub(MAX_OUTPUT_CHARS) as u64
+            );
+            assert_eq!(text.contains("TRUNCATED"), meta.marker_offset.is_some());
+            assert!(!meta.decode_error);
+        }
+    }
+
+    #[test]
+    fn display_cuts_omit_whole_utf8_scalars_and_count_their_bytes() {
+        for scalar in ["é", "雪", "🦀"] {
+            for split in 1..scalar.len() {
+                let left = "x".repeat(BoundedCapture::HALF - split);
+                let right = "y".repeat(BoundedCapture::HALF - (scalar.len() - split));
+                for gap in ["-", "a much longer discarded middle"] {
+                    let data = format!("{left}{scalar}{gap}{scalar}{right}");
+                    let mut cap = foreground_capture();
+                    for chunk in data.as_bytes().chunks(113) {
+                        cap.push(chunk);
+                    }
+                    let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
+                    let omitted = gap.len() + 2 * scalar.len();
+                    assert_eq!(
+                        text,
+                        format!("{left}\n\n... [TRUNCATED {omitted} BYTES] ...\n\n{right}")
+                    );
+                    assert_eq!(meta.sha256, crate::file_ops::sha256_hex(data.as_bytes()));
+                    assert!(!meta.decode_error);
+                    assert!(!meta.capture_truncated);
+                    assert_eq!(meta.omitted_bytes, omitted as u64);
+                    assert_eq!(meta.marker_offset, Some(left.len()));
+                }
+            }
+        }
+        // Both cuts can land inside the same scalar when just one byte exceeds the cap.
+        let mut cap = BoundedCapture::new();
+        let left = "x".repeat(BoundedCapture::HALF - 1);
+        let right = "y".repeat(BoundedCapture::HALF - 2);
+        cap.push(format!("{left}🦀{right}").as_bytes());
+        assert_eq!(
+            cap.render(),
+            format!("{left}\n\n... [TRUNCATED 4 BYTES] ...\n\n{right}")
+        );
+    }
+
+    #[test]
+    fn malformed_boundary_bytes_are_not_silently_discarded() {
+        let mut cap = foreground_capture();
+        cap.push(&[b'x'; BoundedCapture::HALF - 1]);
+        cap.push(&[0xf0, b'-', 0x80]);
+        cap.push(&[b'y'; BoundedCapture::HALF - 1]);
+        let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
+        assert!(meta.decode_error);
+        assert!(text.contains("�\n\n... [TRUNCATED 1 BYTES] ...\n\n�"));
+    }
+
+    #[test]
+    fn interrupted_scalars_and_literal_markers_are_not_synthetic_errors() {
+        for end in [StreamEnd::DrainTimeout, StreamEnd::ReadError] {
+            let mut cap = foreground_capture();
+            cap.push(b"[TRUNCATED 1 BYTES]\xf0\x9f");
+            let (_, meta) = cap.finish(end).unwrap();
+            assert!(meta.capture_truncated);
+            assert!(!meta.decode_error);
+            assert_eq!(meta.omitted_bytes, 0);
+            assert_eq!(meta.marker_offset, None);
+            assert!(cap.finish(StreamEnd::Eof).is_err());
+        }
+        assert!(BoundedCapture::new().finish(StreamEnd::Eof).is_err());
+    }
+
+    #[test]
+    fn validate_utf8_across_reads_and_inside_discarded_output() {
+        let mut cap = foreground_capture();
+        let prefix = "x".repeat(BoundedCapture::HALF - 1);
+        cap.push(prefix.as_bytes());
+        for byte in "🦀".bytes() {
+            cap.push(&[byte]);
+        }
+        let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
+        assert_eq!(text, format!("{prefix}🦀"));
+        assert!(!meta.decode_error);
+        for suffix in [&[0xff][..], &[0xf0, 0x9f], &[0xc2, b'x']] {
+            let mut cap = foreground_capture();
+            cap.push(suffix);
+            assert!(cap.finish(StreamEnd::Eof).unwrap().1.decode_error);
+        }
+        let mut cap = foreground_capture();
+        cap.push(&[b'a'; MAX_OUTPUT_CHARS]);
+        cap.push(&[0xff]);
+        cap.push(&[b'b'; MAX_OUTPUT_CHARS]);
+        let (text, meta) = cap.finish(StreamEnd::Eof).unwrap();
+        assert!(meta.decode_error);
+        assert!(!text.contains('�'));
+    }
+
+    #[test]
+    fn interrupted_read_retries_but_permanent_error_preserves_only_partial_evidence() {
+        struct Broken(u8);
+        impl std::io::Read for Broken {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(std::io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        buf[0] = b'a';
+                        Ok(1)
+                    }
+                    _ => Err(std::io::Error::other("broken")),
+                }
+            }
+        }
+        let sink = std::sync::Mutex::new(foreground_capture());
+        let end = read_pipe(Broken(0), &sink);
+        let (text, meta) = sink.into_inner().unwrap().finish(end).unwrap();
+        assert_eq!(text, "a");
+        assert_eq!(meta.sha256, crate::file_ops::sha256_hex(b"a"));
+        assert_eq!(meta.end, StreamEnd::ReadError);
+        assert!(meta.capture_truncated);
+    }
+
+    #[test]
+    fn legacy_result_does_not_invent_streams() {
+        let old = serde_json::json!({"command":"true","shell":"sh","exit_code":0,"stdout":"","stderr":"","duration_ms":1,"timed_out":false});
+        let result: RunCommandResult = serde_json::from_value(old).unwrap();
+        assert!(result.streams.is_none());
+        assert!(result.signal.is_none());
+        assert!(
+            serde_json::to_value(result)
+                .unwrap()
+                .get("streams")
+                .is_none()
+        );
+    }
 
     #[test]
     fn credential_names_match_the_typescript_rules() {
@@ -1686,12 +2002,43 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn foreground_streams_are_independent_before_display_truncation() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let result = run_command(
+            RunCommandArgs {
+                capture_streams: true,
+                command: r"head -c 100000 /dev/zero; printf abc >&2; exit 7".into(),
+                ..Default::default()
+            },
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, Some(7));
+        let wire = serde_json::to_value(result).unwrap();
+        let out = &wire["streams"]["stdout"];
+        let err = &wire["streams"]["stderr"];
+        assert_eq!(out["byte_count"], 100000);
+        assert_eq!(out["sha256"], crate::file_ops::sha256_hex(&[0; 100000]));
+        assert_eq!(out["end"], "eof");
+        assert_eq!(out["capture_truncated"], false);
+        assert_eq!(out["omitted_bytes"], 68000);
+        assert_eq!(err["byte_count"], 3);
+        assert_eq!(
+            err["sha256"],
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(err["capture_truncated"], false);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn output_is_kept_when_a_background_process_holds_the_pipe() {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir();
         let started = Instant::now();
         let result = run_command(
             RunCommandArgs {
+                capture_streams: true,
                 command: "echo before; sleep 3 & echo after".into(),
                 cwd: None,
                 timeout_secs: 30,
@@ -1713,6 +2060,9 @@ mod tests {
             result.stdout
         );
         assert_eq!(result.exit_code, Some(0));
+        let streams = result.streams.unwrap();
+        assert_eq!(streams.stdout.end, StreamEnd::DrainTimeout);
+        assert!(streams.stdout.capture_truncated);
         assert!(!result.timed_out);
     }
 
@@ -1759,6 +2109,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let res = run_command(
             RunCommandArgs {
+                capture_streams: true,
                 command: "echo 'PTY terminal test'".to_string(),
                 cwd: None,
                 timeout_secs: 5,
@@ -1770,9 +2121,35 @@ mod tests {
             &cwd,
         )
         .unwrap();
+        assert!(res.streams.is_none());
 
         assert_eq!(res.exit_code, Some(0));
         assert!(res.stdout.contains("PTY terminal test"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_preserves_exit_codes_and_distinguishes_signals() {
+        let cwd = std::env::current_dir().unwrap();
+        for pty in [false, true] {
+            for expected in [Some(0), Some(1), Some(37), Some(127), None] {
+                let command = expected
+                    .map_or_else(|| "kill -TERM $$".to_owned(), |code| format!("exit {code}"));
+                let result = run_command(
+                    RunCommandArgs {
+                        command,
+                        shell: "sh".into(),
+                        pty,
+                        timeout_secs: 3,
+                        ..Default::default()
+                    },
+                    &cwd,
+                )
+                .unwrap();
+                assert_eq!(result.exit_code, expected, "pty={pty}");
+                assert!(!result.timed_out && !result.cancelled);
+            }
+        }
     }
 
     #[test]
@@ -2041,6 +2418,61 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).lines().count()
     }
 
+    /// A shell can exit immediately on TERM while a descendant is still flushing state.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_allows_descendant_cleanup_after_shell_exit() {
+        let result = run_command(
+            RunCommandArgs {
+                command: "echo before; (trap 'sleep 0.15; echo saved; exit 0' TERM; echo ready; while :; do sleep 10; done) & wait".into(),
+                shell: "bash".into(),
+                timeout_secs: 1,
+                ..Default::default()
+            },
+            &std::env::current_dir().unwrap(),
+        )
+        .unwrap();
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, None);
+        assert_eq!(
+            result.stdout.lines().collect::<Vec<_>>(),
+            ["before", "ready", "saved"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn escalation_reaps_the_leader_and_closes_a_term_resistant_descendants_pipe() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let mut child = Command::new("bash")
+            .args(["-c", "trap '' TERM; (echo ready; exec sleep 10) & wait"])
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut pipe = BufReader::new(child.stdout.take().unwrap());
+        pipe.read_line(&mut line).unwrap();
+        terminate_process_tree(&mut child);
+        assert_eq!(line.trim(), "ready");
+        // A leader-only KILL leaves the descendant holding stdout for ten seconds.
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(pipe.read_line(&mut String::new()));
+        });
+        assert_eq!(
+            recv.recv_timeout(Duration::from_secs(3)).unwrap().unwrap(),
+            0,
+            "expected EOF after group escalation"
+        );
+        assert_eq!(
+            child.try_wait().unwrap().unwrap().signal(),
+            Some(libc::SIGKILL)
+        );
+    }
+
     /// D3: a timeout must end the whole process group, not only the shell; a descendant that inherited the
     /// output pipes must neither keep the call blocked nor survive it.
     #[cfg(unix)]
@@ -2110,26 +2542,30 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("NEXUS_MAX_TOOL_TIMEOUT_SECS", "5") };
         let cwd = std::env::current_dir().unwrap();
-        let res = run_command(
-            RunCommandArgs {
-                command: "echo clamped test".to_string(),
-                cwd: None,
-                timeout_secs: 3600,
-                ..Default::default()
-            },
-            &cwd,
-        )
-        .unwrap();
+        let results = [false, true].map(|pty| {
+            run_command(
+                RunCommandArgs {
+                    command: "echo clamped test".to_string(),
+                    timeout_secs: 3600,
+                    pty,
+                    ..Default::default()
+                },
+                &cwd,
+            )
+        });
         unsafe { std::env::remove_var("NEXUS_MAX_TOOL_TIMEOUT_SECS") };
-
-        assert!(
-            res.stdout.contains(
-                "[Notice: timeout_secs clamped from 3600 to 5 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]"
-            ),
-            "stdout was: {}",
-            res.stdout
-        );
-        assert!(res.stdout.contains("clamped test"));
+        for result in results {
+            let res = result.unwrap();
+            let notice =
+                "[Notice: timeout_secs clamped from 3600 to 5 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]";
+            assert_eq!(
+                res.stdout.matches(notice).count(),
+                1,
+                "stdout was: {}",
+                res.stdout
+            );
+            assert!(res.stdout.contains("clamped test"));
+        }
     }
 
     #[cfg(unix)]
@@ -2336,6 +2772,7 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let res = run_command_tracked(
             RunCommandArgs {
+                capture_streams: true,
                 command: "true".into(),
                 cwd: None,
                 background: true,
@@ -2346,6 +2783,7 @@ mod tests {
             Some("svc_req_gone"),
         )
         .unwrap();
+        assert!(res.streams.is_none());
 
         assert!(
             res.stdout.contains("exited during startup"),

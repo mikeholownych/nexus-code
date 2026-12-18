@@ -6,8 +6,10 @@ import * as path from "node:path";
 import * as os from "node:os";
 import * as http from "node:http";
 import * as crypto from "node:crypto";
-import { execSync } from "node:child_process";
+import { once } from "node:events";
+import { spawn, spawnSync, execSync } from "node:child_process";
 import {
+  rollbackBinary,
   parseSemver,
   compareSemver,
   normalizeTag,
@@ -21,6 +23,59 @@ import {
   PublishedRelease,
   InstalledProductInfo,
 } from "../src/upgrade.js";
+
+it("DR28 serializes local installer activation and releases the prefix on failure", async () => {
+  const prefix = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-install-lock-"));
+  const installer = path.resolve(import.meta.dirname, "../../install.sh");
+  const lib = path.join(prefix, "lib/nexus");
+  const lock = path.join(lib, ".upgrade.lock");
+  const binary = path.join(prefix, "payload");
+  const launcher = path.join(prefix, "bin/nexus");
+  const env = { ...process.env, HOME: prefix, NEXUS_PREFIX: prefix, NEXUS_MODIFY_PATH: "0" };
+  const install = (file: string) => spawnSync("sh", [installer, "--force", "--binary", file], { env, encoding: "utf8" });
+  try {
+    fs.mkdirSync(lib, { recursive: true });
+    fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n");
+    const foreign = JSON.stringify({ pid: process.pid, token: "other" });
+    fs.writeFileSync(lock, foreign);
+    for (const file of [binary, binary + ".tar.gz"]) {
+      const blocked = install(file);
+      assert.notEqual(blocked.status, 0);
+      assert.match(blocked.stderr, /upgrade lock/);
+      assert.equal(fs.readFileSync(lock, "utf8"), foreign);
+      assert.equal(fs.existsSync(launcher), false);
+    }
+    fs.unlinkSync(lock);
+    assert.notEqual(install(binary + ".missing").status, 0);
+    assert.equal(fs.existsSync(lock), false);
+
+    // Stop a real installer immediately after acquisition, before any journal lookup.
+    const paused = path.join(prefix, "pause.sh");
+    fs.writeFileSync(paused, fs.readFileSync(installer, "utf8").replace(
+      "\ndetect_install_conflicts\n", '\necho ready\nread -r proceed\ndetect_install_conflicts\n',
+    ));
+    const child = spawn("sh", [paused, "--binary", binary], { env });
+    const exited = once(child, "close");
+    try {
+      const ready = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
+      assert.match(String(ready[0]), /ready/);
+      const owner = fs.readFileSync(lock, "utf8");
+      assert.equal(JSON.parse(owner).pid, child.pid);
+      assert.match(rollbackBinary(prefix).error ?? "", /progress/);
+      assert.notEqual(install(binary).status, 0);
+      assert.equal(fs.readFileSync(lock, "utf8"), owner);
+      assert.equal(fs.existsSync(launcher), false);
+    } finally {
+      child.stdin.end("resume\n");
+      await exited;
+    }
+    assert.equal(child.exitCode, 0);
+    assert.equal(fs.existsSync(lock), false);
+    assert.deepEqual(fs.readFileSync(launcher), fs.readFileSync(binary));
+  } finally {
+    fs.rmSync(prefix, { recursive: true, force: true });
+  }
+});
 
 describe("SemVer 2.0.0 parser and comparator", () => {
   it("normalizes and validates release tags", () => {
