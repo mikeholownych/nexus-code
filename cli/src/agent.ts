@@ -1407,7 +1407,7 @@ export class AutonomousAgent {
     }
 
     const res = this.worktreeManager.discardWorktree(activeWorktree.taskId);
-    if (res.success) return res;
+    if (res.success || res.checkoutRemoved) return res;
 
     // The worktree remains live after a refused discard. Restore its binding in memory and on disk.
     this.activeWorktree = activeWorktree;

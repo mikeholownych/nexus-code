@@ -412,14 +412,18 @@ const TRANSIENT = /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|E
 /**
  * A tool that ran but reports a command's failure in its output (run_command answers `success` with a JSON body
  * carrying `exit_code` and `timed_out`): the command's own result decides success, not the tool's.
+ * Pipe and PTY both use `exit_code: null` for a signal. That is a failure unless the run timed out.
  */
 export function commandResult(success: boolean, text: string): { success: boolean; timedOut: boolean } {
   if (!success || !text.trimStart().startsWith("{")) return { success, timedOut: false };
   try {
     const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === "object" && typeof parsed.exit_code === "number") {
-      const timedOut = parsed.timed_out === true;
-      return { success: parsed.exit_code === 0 && !timedOut, timedOut };
+    if (parsed && typeof parsed === "object" && "exit_code" in parsed) {
+      const code = parsed.exit_code;
+      if (code === null || typeof code === "number") {
+        const timedOut = parsed.timed_out === true;
+        return { success: typeof code === "number" && code === 0 && !timedOut, timedOut };
+      }
     }
   } catch {}
   return { success, timedOut: false };

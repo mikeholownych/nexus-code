@@ -5,6 +5,9 @@
  */
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { syncBuiltinESMExports } from "node:module";
+import childProcess, { execFileSync } from "node:child_process";
+import { WorktreeManager } from "../src/worktree.js";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -133,6 +136,126 @@ describe("SessionManager.forkSession", () => {
     assert.throws(() => s.forkSession(source, { newId: "../evil" }), /safe/i);
     assert.throws(() => s.forkSession(source, { newId: source }), /already exists/);
     assert.deepEqual(listed(), before);
+  });
+});
+
+describe("bound session snapshots", () => {
+  function snapshotFixture(name: string) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(dir, name)));
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", ["--no-optional-locks", ...args], { cwd });
+    git(root, "init", "-q");
+    fs.writeFileSync(path.join(root, "file"), "original\n");
+    git(root, "add", "file");
+    git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base");
+    const manager = new WorktreeManager(root);
+    const source = manager.createWorktree("source");
+    return { manager, source, src: source.worktreePath, git };
+  }
+
+  test("staged bytes, overlapping edits and intent-to-add survive without changing the source", () => {
+    const { manager, source, src, git } = snapshotFixture("patch");
+    git(src, "config", "apply.whitespace", "fix");
+    git(src, "config", "diff.noprefix", "true");
+    fs.writeFileSync(path.join(src, "file"), Buffer.from([66, 255, 10]));
+    fs.writeFileSync(path.join(src, "added"), Buffer.from([67, 254, 10]));
+    git(src, "add", "file", "added");
+    fs.writeFileSync(path.join(src, "file"), Buffer.from([68, 253, 32, 10]));
+    fs.writeFileSync(path.join(src, "binary"), Buffer.from([0, 255, 10]));
+    fs.writeFileSync(path.join(src, "empty"), "");
+    git(src, "add", "-N", "binary", "empty");
+    fs.writeFileSync(path.join(src, "loose"), "π\n");
+    const capture = (cwd: string) => [
+      git(cwd, "status", "--porcelain=v1", "-z"),
+      git(cwd, "ls-files", "--stage", "-z"),
+      git(cwd, "diff", "--binary", "--cached"),
+      git(cwd, "diff", "--binary"),
+      ...["file", "added", "binary", "empty", "loose"].map(file => fs.readFileSync(path.join(cwd, file))),
+    ];
+    const before = capture(src);
+    const fork = manager.createSessionForkWorktree(source, "copy");
+    assert.deepEqual(capture(src), before);
+    assert.deepEqual(capture(fork.worktreePath), before);
+  });
+
+  test("DR90 fork keeps intent modes separate from later executable and symlink changes", { skip: process.platform === "win32" }, () => {
+    const { manager, source, src, git } = snapshotFixture("modes");
+    git(src, "config", "core.fileMode", "true");
+    git(src, "config", "core.symlinks", "true");
+    for (const name of ["executable", "link"]) fs.writeFileSync(path.join(src, name), "initial\n", { mode: 0o644 });
+    git(src, "add", "-N", "executable", "link");
+    fs.chmodSync(path.join(src, "executable"), 0o755);
+    fs.unlinkSync(path.join(src, "link"));
+    fs.symlinkSync("file", path.join(src, "link"));
+    const capture = (cwd: string) => [
+      git(cwd, "ls-files", "--stage", "-z"),
+      git(cwd, "diff", "--cached", "--binary"),
+      git(cwd, "diff", "--binary"),
+      git(cwd, "status", "--porcelain=v1", "-z"),
+      fs.statSync(path.join(cwd, "executable")).mode & 0o111,
+      fs.readlinkSync(path.join(cwd, "link")),
+    ];
+    const before = capture(src);
+    const fork = manager.createSessionForkWorktree(source, "copy");
+    assert.deepEqual(capture(src), before);
+    assert.deepEqual(capture(fork.worktreePath), before);
+  });
+
+  test("DR90 a tiny intent snapshot does not require the complete staged index listing", t => {
+    const { manager, source, src, git } = snapshotFixture("bounded");
+    fs.writeFileSync(path.join(src, "empty"), "");
+    git(src, "add", "-N", "empty");
+    const spawn = t.mock.method(childProcess, "spawnSync");
+    try {
+      syncBuiltinESMExports();
+      const fork = manager.createSessionForkWorktree(source, "copy");
+      assert.deepEqual(git(fork.worktreePath, "ls-files", "--stage", "-z"), git(src, "ls-files", "--stage", "-z"));
+      const commands = spawn.mock.calls.map(call => call.arguments[1]).filter(Array.isArray);
+      assert.ok(commands.some(args => args.includes("diff")));
+      assert.ok(!commands.some(args => args.includes("ls-files") && args.includes("--stage") && !args.includes("--")));
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  test("DR90 intent paths retain non-UTF-8 parent and basename bytes", { skip: process.platform !== "linux" }, () => {
+    const { manager, source, src, git } = snapshotFixture("bytes");
+    const parent = Buffer.concat([Buffer.from(src + "/"), Buffer.from([0xff])]);
+    fs.mkdirSync(parent);
+    const file = Buffer.concat([parent, Buffer.from([47, 102, 0xfe])]);
+    fs.writeFileSync(file, "intent\n", { mode: 0o644 });
+    git(src, "add", "-N", "--", ".");
+    fs.chmodSync(file, 0o755);
+    const capture = (cwd: string) => [
+      git(cwd, "ls-files", "--stage", "-z"), git(cwd, "diff", "--cached", "--binary"),
+      git(cwd, "diff", "--binary"), git(cwd, "status", "--porcelain=v1", "-z"),
+    ];
+    const before = capture(src);
+    const fork = manager.createSessionForkWorktree(source, "copy");
+    assert.deepEqual(capture(src), before);
+    assert.deepEqual(capture(fork.worktreePath), before);
+  });
+
+  test("untracked link targets are copied as bytes even when dangling", { skip: process.platform === "win32" }, () => {
+    const { manager, source, src } = snapshotFixture("links");
+    const targets = [Buffer.from("file"), Buffer.from("missing"), Buffer.from([97, 254, 98])];
+    targets.forEach((target, i) => fs.symlinkSync(target, path.join(src, String(i))));
+    const fork = manager.createSessionForkWorktree(source, "copy");
+    for (const cwd of [src, fork.worktreePath]) {
+      targets.forEach((target, i) => assert.deepEqual(fs.readlinkSync(path.join(cwd, String(i)), { encoding: "buffer" }), target));
+    }
+  });
+
+  test("an unsafe untracked name leaves no partial checkout or branch", () => {
+    const { manager, source, src, git } = snapshotFixture("rollback");
+    const file = path.join(src, "bad\uFFFDname");
+    fs.writeFileSync(file, "untouched");
+    const before = git(src, "worktree", "list", "--porcelain");
+    assert.throws(() => manager.createSessionForkWorktree(source, "copy"), /cannot be copied safely/);
+    assert.equal(fs.readFileSync(file, "utf8"), "untouched");
+    assert.deepEqual(git(src, "worktree", "list", "--porcelain"), before);
+    assert.equal(git(src, "branch", "--list", "nexus/copy").length, 0);
+    assert.ok(!fs.existsSync(path.join(manager.getWorktreesBaseDir(), "copy")));
   });
 });
 
