@@ -1085,3 +1085,50 @@ test("DR95: keep pending target operations distinct from target movement before 
     } finally { delete mergeSeams.preMerge; f.cleanup(); }
   }
 });
+
+test("DR95: a target that drifts after the backup is refused with the backup-ref recovery hint", async () => {
+  const { mergeSeams } = await import("../src/worktrunk/merge.js");
+  const f = fixture();
+  try {
+    const dir = feature(f, "topic");
+    fs.writeFileSync(path.join(dir, "t.txt"), "t\n");
+    git(dir, "add", "t.txt");
+    git(dir, "commit", "-q", "-m", "topic work");
+    const source = git(dir, "rev-parse", "HEAD");
+    mergeSeams.preFastForward = () => git(f.repo, "switch", "-c", "other");
+    const result = wt(f, dir, ["merge", ...W]);
+    assert.equal(result.success, false, result.output);
+    assert.match(result.output, /target checkout is no longer on/);
+    assert.match(result.output, /nothing was fast-forwarded/);
+    assert.ok(result.output.includes(`backed up at ${backupRef("topic")}`), result.output);
+    assert.equal(git(f.repo, "rev-parse", backupRef("topic")), source);
+    assert.notEqual(git(f.repo, "rev-parse", "main"), source);
+  } finally { delete mergeSeams.preFastForward; f.cleanup(); }
+});
+
+test("DR95: drift after the fast-forward still reports the merge, records the waiver and keeps the worktree", async () => {
+  const { mergeSeams } = await import("../src/worktrunk/merge.js");
+  for (const drift of ["detach", "advance"]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "topic");
+      fs.writeFileSync(path.join(dir, "t.txt"), "t\n");
+      git(dir, "add", "t.txt");
+      git(dir, "commit", "-q", "-m", "topic work");
+      const source = git(dir, "rev-parse", "HEAD");
+      mergeSeams.postFastForward = () => {
+        if (drift === "detach") git(dir, "switch", "--detach");
+        else git(f.repo, "commit", "--allow-empty", "-m", "advanced");
+      };
+      const result = wt(f, dir, ["merge", ...W]);
+      assert.equal(result.success, true, result.output);
+      assert.match(result.output, /Fast-forwarded/);
+      assert.match(result.output, /Warning:.*after the fast-forward.*The merge itself is done/);
+      git(f.repo, "merge-base", "--is-ancestor", source, "main");
+      assert.ok(fs.existsSync(dir), "the source worktree is kept");
+      const reg = readRegistry(path.join(f.repo, ".git")).registry;
+      assert.equal(reg.waivers?.length, 1);
+      assert.equal(reg.waivers?.[0].branch, "topic");
+    } finally { delete mergeSeams.postFastForward; f.cleanup(); }
+  }
+});

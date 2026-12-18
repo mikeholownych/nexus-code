@@ -38,7 +38,11 @@ const NON_INTERACTIVE = { GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true" };
  * target not checked out, operation in progress, dirty target, unresolved conflicts) and before anything is backed up,
  * committed, squashed or rebased. Exposed as an object so tests can observe it; not an extension point for callers.
  */
-export const mergeSeams: { preMerge?: (info: { branch: string; target: string }) => void } = {};
+export const mergeSeams: {
+  preMerge?: (info: { branch: string; target: string }) => void;
+  preFastForward?: (info: { branch: string; target: string }) => void;
+  postFastForward?: (info: { branch: string; target: string }) => void;
+} = {};
 
 /** The initialised submodules of the worktree (one `git submodule status --recursive` call). */
 function initializedSubmodules(dir: string): string[] {
@@ -314,10 +318,21 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
     notes.push(`Rebased onto ${shownBranch(targetName)}.`);
   }
 
+  let postMergeDrift: string | undefined;
   if (!cancelled && !nothingToMerge) {
-    checkTarget();
-    // Pin the prepared commit even if another writer moves the branch during fast-forward.
-    const prepared = checkedTip(source.path, "source", branch);
+    mergeSeams.preFastForward?.({ branch, target: targetName });
+    let prepared: string;
+    try {
+      checkTarget();
+      // Pin the prepared commit even if another writer moves the branch during fast-forward.
+      prepared = checkedTip(source.path, "source", branch);
+    } catch (err) {
+      // The backup exists by now (something to merge means something was backed up): say so and how to recover.
+      if (err instanceof WorktreeError) {
+        throw new WorktreeError(`${err.message}; nothing was fast-forwarded. The source branch is intact and backed up at ${backupRef(branch)}; fix the checkouts and run merge again`);
+      }
+      throw err;
+    }
     // `--no-overwrite-ignore` prevents fast-forwarding over an untracked ignored file in the target.
     const ff = git(targetEntry.path, ["merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", "--end-of-options", prepared], { allowFailure: true, env: NON_INTERACTIVE });
     if (ff.status !== 0) {
@@ -327,9 +342,18 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
       }
       throw new WorktreeError(`could not fast-forward ${shownBranch(targetName)} to ${shownBranch(branch)}: ${options.noRebase ? "the branch is not a descendant of the target (merge without --no-rebase)" : "the target moved while merging; run merge again"}`);
     }
-    checkedTip(targetEntry.path, "target", targetName, prepared);
-    checkedTip(source.path, "source", branch, prepared);
     notes.push(`Fast-forwarded ${shownBranch(targetName)}.`);
+    // The target has advanced: from here the merge is done and must be reported as done. A checkout that drifted since
+    // is a warning (and keeps the source worktree), never a refusal that would also skip the waiver record below.
+    try {
+      mergeSeams.postFastForward?.({ branch, target: targetName });
+      checkedTip(targetEntry.path, "target", targetName, prepared);
+      checkedTip(source.path, "source", branch, prepared);
+    } catch (err) {
+      if (!(err instanceof WorktreeError)) throw err;
+      postMergeDrift = err.message;
+      notes.push(`Warning: ${err.message} after the fast-forward; inspect both checkouts. The merge itself is done.`);
+    }
   }
 
   if (waiver !== undefined) {
@@ -344,7 +368,9 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
     }
   }
 
-  if (!options.noRemove) {
+  if (postMergeDrift !== undefined) {
+    notes.push(`Kept the worktree ${shownPath(ctx.home, source.path)}: nothing was deleted.`);
+  } else if (!options.noRemove) {
     // The merged work is on the target. Only ignored output (build caches) may still be in the worktree; it goes with
     // it. Anything else left (edits inside a submodule cannot be committed from here, for one) is never forced away.
     let left: ReturnType<typeof statusOf> | undefined; // undefined: the inspection itself failed
