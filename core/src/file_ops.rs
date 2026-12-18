@@ -23,7 +23,9 @@ pub struct ReadFileArgs {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReadFileResult {
     pub path: String,
-    pub total_lines: usize,
+    pub total_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_page: Option<BytePage>,
     pub start_line: usize,
     pub end_line: usize,
     pub content: String,
@@ -547,7 +549,110 @@ fn is_binary_file(path: &Path) -> io::Result<bool> {
     is_binary_file_descriptor(&file)
 }
 
+/// Zero-based byte coordinates for a numbered page. Line numbers on a page
+/// are relative to its first (possibly partial) line, never file positions.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BytePage {
+    pub offset: usize,
+    pub end_exclusive: usize,
+    pub next_offset: Option<usize>,
+    pub page_lines: usize,
+}
+
+// Only reject a split when the surrounding bytes form a valid scalar or
+// CRLF. Malformed source bytes retain the full-file lossy display policy.
+fn check_page_boundary(bytes: &[u8], at: usize, base: usize) -> Result<(), String> {
+    if at == 0 || at == bytes.len() {
+        return Ok(());
+    }
+    let split = if bytes[at - 1..=at] == *b"\r\n" {
+        Some((at - 1, at + 1))
+    } else {
+        (at.saturating_sub(3)..at).find_map(|start| {
+            let width = match bytes[start] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf4 => 4,
+                _ => return None,
+            };
+            let end = start + width;
+            (end > at && std::str::from_utf8(bytes.get(start..end)?).is_ok())
+                .then_some((start, end))
+        })
+    };
+    if let Some((start, end)) = split {
+        return Err(format!(
+            "Byte boundary {} splits a UTF-8 character or CRLF. Use byte boundary {} or {}.",
+            base + at,
+            base + start,
+            base + end
+        ));
+    }
+    Ok(())
+}
+
+fn read_byte_page(
+    file: &mut File,
+    size: usize,
+    offset: usize,
+    length: Option<usize>,
+    max_lines: usize,
+) -> Result<(BytePage, String), String> {
+    if offset > size {
+        return Err(format!("offset ({offset}) exceeds file size ({size})"));
+    }
+    if length == Some(0) || max_lines == 0 {
+        return Err("Byte paging requires positive length and max_lines_per_file".into());
+    }
+    let end = offset
+        + length
+            .unwrap_or(MAX_READ_BYTES)
+            .min(MAX_READ_BYTES)
+            .min(size - offset);
+    // Three context bytes on either side suffice even for a four-byte scalar.
+    let base = offset.saturating_sub(3);
+    let mut bytes = vec![0; end.saturating_add(3).min(size) - base];
+    file.seek(SeekFrom::Start(base as u64))
+        .and_then(|_| file.read_exact(&mut bytes))
+        .map_err(|e| format!("Failed to read file slice: {e}"))?;
+    check_page_boundary(&bytes, offset - base, base)?;
+    check_page_boundary(&bytes, end - base, base)?;
+    let page = &bytes[offset - base..end - base];
+    let mut content = String::new();
+    let mut end_exclusive = offset;
+    let mut page_lines = 0;
+    for line in page.split_inclusive(|&b| b == b'\n').take(max_lines) {
+        end_exclusive += line.len();
+        page_lines += 1;
+        let text = String::from_utf8_lossy(line);
+        let visible = text.lines().next().unwrap_or_default();
+        content.push_str(&format!("{page_lines:>5} | {visible}\n"));
+    }
+    Ok((
+        BytePage {
+            offset,
+            end_exclusive,
+            page_lines,
+            next_offset: (end_exclusive < size).then_some(end_exclusive),
+        },
+        content,
+    ))
+}
+
 pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, String> {
+    let paging = args.offset.is_some() || args.length.is_some();
+    if paging && (args.start_line.is_some() || args.end_line.is_some()) {
+        return Err("Choose either start_line/end_line or offset/length, not both".into());
+    }
+    if args.start_line == Some(0)
+        || args.end_line == Some(0)
+        || args
+            .start_line
+            .zip(args.end_line)
+            .is_some_and(|(start, end)| start > end)
+    {
+        return Err("Expected 1 <= start_line <= end_line".into());
+    }
     let base_canon = base_dir
         .canonicalize()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
@@ -575,7 +680,7 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         .map_err(|e| format!("Failed to get metadata: {e}"))?;
     let file_size = file_meta.len() as usize;
 
-    if file_size > MAX_READ_BYTES && args.offset.is_none() && args.length.is_none() {
+    if file_size > MAX_READ_BYTES && !paging {
         return Err(format!(
             "File size ({} bytes) exceeds 8 MB limit ({} bytes). Use 'offset' and 'length' arguments to page through the file.",
             file_size, MAX_READ_BYTES
@@ -589,34 +694,21 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         ));
     }
 
-    if args.offset.is_some() || args.length.is_some() {
-        let offset = args.offset.unwrap_or(0);
-        if offset > file_size {
-            return Err(format!("offset ({offset}) exceeds file size ({file_size})"));
-        }
-        let requested_len = args.length.unwrap_or(MAX_READ_BYTES).min(MAX_READ_BYTES);
-        let actual_len = requested_len.min(file_size.saturating_sub(offset));
-
-        file.seek(SeekFrom::Start(offset as u64))
-            .map_err(|e| format!("Failed to seek file: {e}"))?;
-        let mut buf = vec![0u8; actual_len];
-        file.read_exact(&mut buf)
-            .map_err(|e| format!("Failed to read file slice: {e}"))?;
-
-        let text = String::from_utf8_lossy(&buf);
-        let lines: Vec<&str> = text.lines().collect();
-        let total = lines.len();
-        let mut numbered_content = String::new();
-        for (idx, line) in lines.iter().enumerate() {
-            let line_num = idx + 1;
-            numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
-        }
+    if paging {
+        let (page, content) = read_byte_page(
+            &mut file,
+            file_size,
+            args.offset.unwrap_or(0),
+            args.length,
+            usize::MAX,
+        )?;
         return Ok(ReadFileResult {
             path: args.path,
-            total_lines: total,
-            start_line: if total > 0 { 1 } else { 0 },
-            end_line: total,
-            content: numbered_content,
+            total_lines: None,
+            start_line: usize::from(page.page_lines > 0),
+            end_line: page.page_lines,
+            byte_page: Some(page),
+            content,
             content_sha256: None,
         });
     }
@@ -626,7 +718,7 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
-        let start = args.start_line.unwrap_or(1).max(1);
+        let start = args.start_line.unwrap_or(1);
         let end = args.end_line.unwrap_or(total).min(total);
 
         if start > total && total > 0 {
@@ -644,12 +736,13 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         }
         (total, start, end, numbered_content)
     } else {
-        (0, 1, 0, String::new())
+        (0, 0, 0, String::new())
     };
 
     Ok(ReadFileResult {
         path: args.path,
-        total_lines: total,
+        total_lines: Some(total),
+        byte_page: None,
         start_line: start,
         end_line: end,
         content: numbered_content,
@@ -1904,7 +1997,9 @@ pub struct BatchReadArgs {
 pub struct BatchReadFileEntry {
     pub path: String,
     pub success: bool,
-    pub total_lines: usize,
+    pub total_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub byte_page: Option<BytePage>,
     pub content: String,
     pub error: Option<String>,
     /// Digest of the complete source bytes, before numbering or lossy conversion.
@@ -1948,7 +2043,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                         content_sha256: None,
                         path: path_str.clone(),
                         success: false,
-                        total_lines: 0,
+                        total_lines: Some(0),
+                        byte_page: None,
                         content: String::new(),
                         error: Some("File does not exist".into()),
                     });
@@ -1959,7 +2055,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                         content_sha256: None,
                         path: path_str.clone(),
                         success: false,
-                        total_lines: 0,
+                        total_lines: Some(0),
+                        byte_page: None,
                         content: String::new(),
                         error: Some("Target is a directory".into()),
                     });
@@ -1973,7 +2070,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                                 content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
-                                total_lines: 0,
+                                total_lines: Some(0),
+                                byte_page: None,
                                 content: String::new(),
                                 error: Some(e),
                             });
@@ -1986,7 +2084,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                                     content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
-                                    total_lines: 0,
+                                    total_lines: Some(0),
+                                    byte_page: None,
                                     content: String::new(),
                                     error: Some(format!("Failed to get metadata: {e}")),
                                 });
@@ -2002,7 +2101,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                                 content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
-                                total_lines: 0,
+                                total_lines: Some(0),
+                                byte_page: None,
                                 content: String::new(),
                                 error: Some(format!(
                                     "File size ({} bytes) exceeds 8 MB limit ({} bytes). Use 'offset' and 'length' arguments to page through the file.",
@@ -2017,7 +2117,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                                 content_sha256: None,
                                 path: path_str.clone(),
                                 success: false,
-                                total_lines: 0,
+                                total_lines: Some(0),
+                                byte_page: None,
                                 content: String::new(),
                                 error: Some("File is binary".into()),
                             });
@@ -2025,61 +2126,32 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                         }
 
                         if args.offset.is_some() || args.length.is_some() {
-                            let offset = args.offset.unwrap_or(0);
-                            if offset > file_size {
-                                results.push(BatchReadFileEntry {
+                            let result = read_byte_page(
+                                &mut file,
+                                file_size,
+                                args.offset.unwrap_or(0),
+                                args.length,
+                                max_lines,
+                            );
+                            results.push(match result {
+                                Ok((page, content)) => BatchReadFileEntry {
+                                    path: path_str.clone(),
+                                    success: true,
+                                    total_lines: None,
+                                    byte_page: Some(page),
+                                    content,
+                                    error: None,
                                     content_sha256: None,
+                                },
+                                Err(error) => BatchReadFileEntry {
                                     path: path_str.clone(),
                                     success: false,
-                                    total_lines: 0,
+                                    total_lines: Some(0),
+                                    byte_page: None,
                                     content: String::new(),
-                                    error: Some(format!(
-                                        "offset ({offset}) exceeds file size ({file_size})"
-                                    )),
-                                });
-                                continue;
-                            }
-                            let requested_len =
-                                args.length.unwrap_or(MAX_READ_BYTES).min(MAX_READ_BYTES);
-                            let actual_len = requested_len.min(file_size.saturating_sub(offset));
-                            if let Err(e) = file.seek(SeekFrom::Start(offset as u64)) {
-                                results.push(BatchReadFileEntry {
+                                    error: Some(error),
                                     content_sha256: None,
-                                    path: path_str.clone(),
-                                    success: false,
-                                    total_lines: 0,
-                                    content: String::new(),
-                                    error: Some(format!("Failed to seek file: {e}")),
-                                });
-                                continue;
-                            }
-                            let mut buf = vec![0u8; actual_len];
-                            if let Err(e) = file.read_exact(&mut buf) {
-                                results.push(BatchReadFileEntry {
-                                    content_sha256: None,
-                                    path: path_str.clone(),
-                                    success: false,
-                                    total_lines: 0,
-                                    content: String::new(),
-                                    error: Some(format!("Failed to read file slice: {e}")),
-                                });
-                                continue;
-                            }
-                            let text = String::from_utf8_lossy(&buf);
-                            let lines: Vec<&str> = text.lines().collect();
-                            let total = lines.len();
-                            let slice = &lines[..total.min(max_lines)];
-                            let mut numbered = String::new();
-                            for (idx, line) in slice.iter().enumerate() {
-                                numbered.push_str(&format!("{:>5} | {}\n", idx + 1, line));
-                            }
-                            results.push(BatchReadFileEntry {
-                                content_sha256: None,
-                                path: path_str.clone(),
-                                success: true,
-                                total_lines: total,
-                                content: numbered,
-                                error: None,
+                                },
                             });
                             continue;
                         }
@@ -2092,7 +2164,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                                     content_sha256: None,
                                     path: path_str.clone(),
                                     success: false,
-                                    total_lines: 0,
+                                    total_lines: Some(0),
+                                    byte_page: None,
                                     content: String::new(),
                                     error: Some(format!("Failed to read file: {e}")),
                                 });
@@ -2109,7 +2182,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             content_sha256: Some(digest),
                             path: path_str.clone(),
                             success: true,
-                            total_lines: total,
+                            total_lines: Some(total),
+                            byte_page: None,
                             content: numbered,
                             error: None,
                         });
@@ -2119,7 +2193,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                             content_sha256: None,
                             path: path_str.clone(),
                             success: false,
-                            total_lines: 0,
+                            total_lines: Some(0),
+                            byte_page: None,
                             content: String::new(),
                             error: Some(format!("Open error: {e}")),
                         });
@@ -2131,7 +2206,8 @@ pub fn batch_read(args: BatchReadArgs, base_dir: &Path) -> Result<BatchReadResul
                     content_sha256: None,
                     path: path_str.clone(),
                     success: false,
-                    total_lines: 0,
+                    total_lines: Some(0),
+                    byte_page: None,
                     content: String::new(),
                     error: Some(e),
                 });
@@ -2839,12 +2915,12 @@ mod tests {
         let bytes = b"one\r\ntwo\n";
         fs::write(root.join("data"), bytes).unwrap();
         fs::write(root.join("binary"), b"\0").unwrap();
-        let read = |name: &str, length| {
+        let read = |name: &str, length: Option<usize>| {
             read_file(
                 ReadFileArgs {
                     path: name.into(),
                     start_line: None,
-                    end_line: Some(1),
+                    end_line: length.is_none().then_some(1),
                     offset: None,
                     length,
                 },
@@ -4214,6 +4290,121 @@ mod tests {
         assert_eq!(patch_after, b"LINE1\r\nLINE2\r\nline3\r\n");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_boundaries_distinguish_valid_scalars_from_malformed_input() {
+        let dir = std::env::temp_dir().join(format!("nexus-page-splits-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let read = |offset, length| {
+            read_file(
+                ReadFileArgs {
+                    path: "data".into(),
+                    start_line: None,
+                    end_line: None,
+                    offset: Some(offset),
+                    length: Some(length),
+                },
+                &dir,
+            )
+        };
+        let batch = |offset, length| {
+            batch_read(
+                BatchReadArgs {
+                    paths: vec!["data".into()],
+                    offset: Some(offset),
+                    length: Some(length),
+                    max_lines_per_file: Some(1),
+                },
+                &dir,
+            )
+            .unwrap()
+            .files
+            .remove(0)
+        };
+        for scalar in ["é", "雪", "🦀", "\r\n"] {
+            fs::write(dir.join("data"), format!("a{scalar}z")).unwrap();
+            let end = 1 + scalar.len();
+            for split in 2..end {
+                for (offset, length) in [(1, split - 1), (split, end - split)] {
+                    let error = read(offset, length).unwrap_err();
+                    assert!(error.contains(&format!("boundary 1 or {end}")));
+                    assert_eq!(batch(offset, length).error.as_deref(), Some(error.as_str()));
+                }
+            }
+            let exact = read(1, scalar.len()).unwrap();
+            assert_eq!(exact.byte_page.unwrap().next_offset, Some(end));
+            assert_eq!(batch(1, scalar.len()).content, exact.content);
+            assert!(!exact.content.contains('�'));
+        }
+        fs::write(dir.join("data"), b"a\xffz").unwrap();
+        assert!(read(1, 1).unwrap().content.contains('�'));
+        assert!(batch(1, 1).content.contains('�'));
+        fs::write(dir.join("data"), "a\n雪\nlast\n").unwrap();
+        let page = read(6, 4).unwrap();
+        assert_eq!(page.total_lines, None);
+        assert_eq!(page.content, "    1 | last\n");
+        let span = page.byte_page.unwrap();
+        assert_eq!(
+            (span.offset, span.end_exclusive, span.next_offset),
+            (6, 10, Some(10))
+        );
+        let partial = read(7, 4).unwrap();
+        assert_eq!(partial.content, "    1 | ast\n");
+        assert_eq!(partial.byte_page.unwrap().next_offset, None);
+        let capped = batch(2, 9);
+        assert_eq!(capped.content, "    1 | 雪\n");
+        assert_eq!(capped.total_lines, None);
+        let span = capped.byte_page.unwrap();
+        assert_eq!(
+            (span.page_lines, span.end_exclusive, span.next_offset),
+            (1, 6, Some(6))
+        );
+        assert_eq!(batch(6, 5).byte_page.unwrap().next_offset, None);
+        assert!(read(0, 0).is_err());
+        assert!(!batch(0, 0).success);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn line_ranges_are_one_based_and_exclusive_of_byte_mode() {
+        let dir = std::env::temp_dir().join(format!("nexus-line-ranges-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let read = |start_line, end_line, offset, length| {
+            read_file(
+                ReadFileArgs {
+                    path: "data".into(),
+                    start_line,
+                    end_line,
+                    offset,
+                    length,
+                },
+                &dir,
+            )
+        };
+        fs::write(dir.join("data"), "a\n雪\nlast\n").unwrap();
+        for (start, end) in [(0, 1), (1, 0), (3, 1), (4, 4)] {
+            assert!(read(Some(start), Some(end), None, None).is_err());
+        }
+        for (offset, length) in [(Some(0), None), (None, Some(8))] {
+            assert!(read(Some(2), Some(2), offset, length).is_err());
+        }
+        assert_eq!(
+            read(Some(2), Some(2), None, None).unwrap().content,
+            "    2 | 雪\n"
+        );
+        let clamped = read(Some(2), Some(90), None, None).unwrap();
+        assert_eq!(
+            (clamped.start_line, clamped.end_line, clamped.total_lines),
+            (2, 3, Some(3))
+        );
+        fs::write(dir.join("data"), "").unwrap();
+        for offset in [None, Some(0)] {
+            let empty = read(None, None, offset, None).unwrap();
+            assert_eq!((empty.start_line, empty.end_line), (0, 0));
+            assert!(empty.content.is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
