@@ -78,6 +78,8 @@ Use lowercase CLI subcommands and aliases, including `merge` and `rm`. The inter
 
 When verification is missing, the CLI requires both stdin and stderr to be terminals for a waiver. Check the displayed branch, commit and target, then type exactly `waive`. Redirected input, EOF or any other answer stops the merge. A matching receipt takes precedence and skips the prompt. For unattended merges, record a passing verification through a Nexus session in the worktree. Plain Git outside Nexus records no Nexus waiver.
 
+A merge stops before backup when a staged path differs from both HEAD and the proposed working tree. Commit that staged version separately or reconcile the two versions first. A verification waiver does not override this check. Rebase replays apparent cherry-picks so that whitespace differences can produce a conflict. If the target already contains the exact change, Git can drop the empty commit.
+
 A terminal check cannot establish who typed the answer. A harness with a pseudo-terminal can supply input, and a process with the operator's rights can create a terminal.
 
 `merge [target]` (default: the default branch) commits uncommitted changes with a deterministic message (or `-m`), squashes
@@ -98,8 +100,10 @@ command and leaves the rebase open in the worktree. Ignored leftovers (build cac
 a successful merge, but never while tracked, staged, untracked or submodule changes remain: then the worktree is kept
 and the command says so. When `merge` removes the worktree an interactive session (`/worktree merge ^` in the REPL or the TUI) is standing in, the session moves to the worktree of the branch it was merged into and its checkpoints and session saves keep working.
 
+Patch-ID matches alone cannot authorize removal. Git ignores whitespace in those comparisons, including indentation and spaces inside strings. Automatic branch deletion verifies both the checked branch and the integration target in one Git transaction. If the target moves after checkout removal, inspect the retained branch before retrying.
+
 `prune` removes worktrees whose HEAD is already integrated into the default branch (same commit, ancestor, empty diff,
-same tree or patch-id equivalent), that have no changes or untracked files, and that were last touched longer ago than
+or identical tree), that have no changes or untracked files, and that were last touched longer ago than
 `--min-age` (default `1d`). It never touches the main checkout, the worktree you are in, locked worktrees or speculative
 task worktrees; worktrees holding ignored files are kept unless `--discard-ignored`; `--limit` bounds one run (default 100). `--discard-ignored` removes ignored files only: tracked, staged and untracked changes are checked again under the removal lock, so an edit made while prune waited keeps the worktree. Worktrees whose directory was deleted by hand are judged too: a detached one is cleared only if its HEAD is integrated and old enough (its administrative HEAD may be the only reference to its commits), a branch one always (the branch stays), and only the selected entries are cleared, never every stale one at once.
 

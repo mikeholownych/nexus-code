@@ -15,10 +15,15 @@ export function listCliTestFiles(root = cli) {
   return [
     ...fs.readdirSync(path.join(root, "test")).filter((file) => file.endsWith(".test.ts")).sort().map((file) => path.join("test", file)),
     path.join("test", "security_review_gate.test.mjs"),
+    // tool_grammar_matrix.test.mjs runs through its CLI wrapper.
+    path.resolve(root, "../eval/cleanup.test.mjs"),
     path.resolve(root, "../eval/dataset.test.mjs"),
+    path.resolve(root, "../eval/isolate.test.mjs"),
+    path.resolve(root, "../eval/model_proxy.test.mjs"),
     path.resolve(root, "../eval/package_runtime.test.mjs"),
     path.resolve(root, "../eval/resources.test.mjs"),
     path.resolve(root, "../eval/run_as_access.test.mjs"),
+    path.resolve(root, "../eval/run_matrix.test.mjs"),
     path.resolve(root, "../eval/t4_fixtures.test.mjs"),
   ];
 }

@@ -12,6 +12,7 @@
  * checked component by component, files are created exclusively, and a `--force` replacement is staged beside its
  * destination and renamed into place, so a failed copy never removes the file it was meant to replace.
  */
+import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -19,7 +20,7 @@ import { redactSecrets } from "../ui.js";
 import { mkdirVerified, SafePathError } from "../safe_fs.js";
 import { isPathWithin } from "../path_within.js";
 import { findEntry, shownPath, WorktreeError, type CommandResult, type WorktreeContext } from "./core.js";
-import { git } from "./git.js";
+import { gitBytes } from "./git.js";
 import { currentEntry, openRepo } from "./repo.js";
 
 export interface CopyLimits { maxFiles: number; maxBytes: number }
@@ -101,7 +102,7 @@ function copyIgnoredUnchecked(ctx: WorktreeContext, options: CopyOptions): Comma
     const stat = fs.lstatSync(abs);
     if (only && !(stat.isDirectory() ? only.dirs.has(rel) : only.files.has(rel))) return;
     if (stat.isSymbolicLink()) {
-      const target = fs.readlinkSync(abs);
+      const target = pathText(fs.readlinkSync(abs, { encoding: "buffer" }));
       // Resolve through the real file system, not lexically: `self -> .` followed by `self/../..` leaves the tree although
       // the normalised text stays inside. A target that cannot be resolved (dangling) is not copied either.
       let real: string | undefined;
@@ -114,7 +115,12 @@ function copyIgnoredUnchecked(ctx: WorktreeContext, options: CopyOptions): Comma
     if (stat.isDirectory()) {
       if (fs.existsSync(path.join(abs, "pyvenv.cfg"))) { skipped.push(virtualenv(rel)); return; }
       ops.push({ kind: "dir", rel });
-      for (const child of fs.readdirSync(abs)) walk(path.join(rel, child), root);
+      for (const child of fs.readdirSync(abs, { encoding: "buffer" })) {
+        // An exact include set already passed strict decoding. A non-UTF-8
+        // sibling outside that selection cannot match any of its entries.
+        if (only && !isUtf8(child)) continue;
+        walk(path.join(rel, pathText(child)), root);
+      }
       return;
     }
     if (!stat.isFile()) { skipped.push(`${rel}: not a regular file`); return; }
@@ -144,10 +150,10 @@ function copyIgnoredUnchecked(ctx: WorktreeContext, options: CopyOptions): Comma
   let plannedBytes = 0;
 
   // One plan for the preview and the real run, so the two cannot diverge. Nothing here writes.
-  const tracked = ops.some((op) => op.kind !== "dir") ? new Set(nul(git(destRoot, ["ls-files", "-z", "--cached"]).stdout)) : new Set<string>();
+  const tracked = ops.some((op) => op.kind !== "dir") ? new Set(nul(gitBytes(destRoot, ["ls-files", "-z", "--cached"]).stdout)) : new Set<string>();
   const unsafe = (rel: string, problem: string) => `${rel}: destination is not safe (${problem})`;
   // Submodules of the destination (gitlinks in its index): nothing is written at or below them.
-  const gitlinks = new Set(nul(git(destRoot, ["ls-files", "-s", "-z"]).stdout).filter((line) => line.startsWith("160000 ")).map((line) => line.slice(line.indexOf("\t") + 1)));
+  const gitlinks = new Set(nul(gitBytes(destRoot, ["ls-files", "-s", "-z"]).stdout).filter((line) => line.startsWith("160000 ")).map((line) => line.slice(line.indexOf("\t") + 1)));
   const insideGitlink = (rel: string): boolean => [...gitlinks].some((g) => rel === g || rel.startsWith(g + path.sep));
   /**
    * The first problem with the path to `rel` under the destination, if any: an ancestor (or, for a directory, the entry
@@ -320,23 +326,30 @@ interface Selection { roots: string[]; only?: { files: Set<string>; dirs: Set<st
 
 function listRoots(sourceRoot: string, all: boolean): Selection | "no-include" {
   const base = ["ls-files", "-z", "--others", "--ignored"];
-  if (all) return { roots: nul(git(sourceRoot, [...base, "--directory", "--exclude-standard"]).stdout) };
+  if (all) return { roots: nul(gitBytes(sourceRoot, [...base, "--directory", "--exclude-standard"]).stdout) };
   const file = path.join(sourceRoot, INCLUDE_FILE);
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat) return "no-include";
   if (!stat.isFile() || stat.size > 64 * 1024) throw new WorktreeError(`${INCLUDE_FILE} must be a regular file of at most 64 KiB`);
   // The intersection is taken file by file: a directory that the include file lists as a whole (`cache/`) is not
   // itself ignored when `.gitignore` only matches files inside it (`*.o`), so a collapsed entry would be dropped.
-  const included = nul(git(sourceRoot, [...base, `--exclude-from=${file}`]).stdout);
-  const files = new Set(included.length === 0 ? [] : nul(git(sourceRoot, ["check-ignore", "-z", "--stdin"], { input: included.join("\0") + "\0", allowFailure: true }).stdout));
+  const included = nul(gitBytes(sourceRoot, [...base, `--exclude-from=${file}`]).stdout);
+  const files = new Set(included.length === 0 ? [] : nul(gitBytes(sourceRoot, ["check-ignore", "-z", "--stdin"], { input: included.join("\0") + "\0", allowFailure: true }).stdout));
   const dirs = new Set<string>();
   for (const rel of files) for (const dir of ancestors(rel)) dirs.add(dir);
   if (files.size === 0) return { roots: [], only: { files, dirs } };
   // Collapsed entries group the report; keep those that are selected or have a selected file beneath them.
-  const collapsed = nul(git(sourceRoot, [...base, "--directory", `--exclude-from=${file}`]).stdout);
+  const collapsed = nul(gitBytes(sourceRoot, [...base, "--directory", `--exclude-from=${file}`]).stdout);
   return { roots: collapsed.filter((entry) => { const rel = entry.replace(/\/$/, ""); return files.has(rel) || dirs.has(rel); }), only: { files, dirs } };
 }
 
-function nul(text: string): string[] {
-  return text.split("\0").filter(Boolean);
+// A lossy decode can alias an unrelated literal U+FFFD path. Validate
+// before splitting, deduplicating or resolving any Git or filesystem names.
+function pathText(bytes: Buffer): string {
+  if (!isUtf8(bytes)) throw new WorktreeError("cannot copy ignored files: a path or link target is not valid UTF-8");
+  return bytes.toString("utf8");
+}
+
+function nul(bytes: Buffer): string[] {
+  return pathText(bytes).split("\0").filter(Boolean);
 }

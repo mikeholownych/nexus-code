@@ -92,7 +92,12 @@ async function recoverAfterProcessCrash(includeCompletedSibling: boolean): Promi
 
     await waitFor("the child task id", () => fs.existsSync(taskIdFile));
     await waitFor("the first provider request", () => gateway.requests.length >= 1);
-    await waitFor("the side effect and running command pid", () => fs.existsSync(counter) && fs.existsSync(commandPidFile));
+    // Redirection creates an empty PID file before printf writes it. The
+    // completed sibling can also have created the counter already.
+    await waitFor("the side effect and running command pid", () =>
+      fs.existsSync(commandPidFile) && /^\d+\n$/.test(fs.readFileSync(commandPidFile, "utf8")) &&
+      fs.existsSync(counter) && fs.readFileSync(counter, "utf8").endsWith(pendingLabel + "\n"),
+    );
     commandPid = Number(fs.readFileSync(commandPidFile, "utf8").trim());
     assert.ok(Number.isSafeInteger(commandPid) && commandPid > 1, "fixture recorded its own command pid");
     assert.equal(fs.readFileSync(counter, "utf8"), includeCompletedSibling ? "completed\npending\n" : "ran\n");
