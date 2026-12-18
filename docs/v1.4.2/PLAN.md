@@ -201,6 +201,10 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[DONE - codex] [owner: codex] DR117 D239, D240** Follow DR116 at `07837d9b8`. Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/STATE_COMPATIBILITY.md`, `docs/v1.4.2/PLAN.md`. Version the snapshot manifest to detect file or link substitution and bind the separate Git index and working trees. Preserve unversioned recovery with an explicit warning. Implementation 97af404ed.
+
+Nine regressions reproduced and the clean merge control passed before the fix. All six checkpoint files passed 131/131 per Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree e90d31bfc passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR116 D235–D238** Follow DR01 (#1397). Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/v1.4.2/PLAN.md`. Resolve exact checkpoint IDs first. Refuse ambiguous requests, protected Git collisions and incompatible restore modes before changing files or index. Implementation 093e4ee8f and 07837d9b8.
 
 Ten new cases reproduced failures. First run 120 passed and one message mismatch per Node. After restoring destination wording, all six checkpoint files passed 121/121 per Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree 335674f1e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -237,6 +241,20 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 - **M2 · P1 · RULES1–2, stages 1–2.** Extend `knowledge.ts`, `knowledge_suggestions.ts`, `knowledge_session_evidence.ts`, `core/persistence_protection.ts` and `core/context_inventory.ts`. Test private/global and project isolation, legacy shadowing, concurrent replacement, tombstones, stale sources, symlinks, secret removal and byte/token boundaries. Replaying an observation twice must yield one active entry and no automatic repository write.
 - **M3 · P1 · after M1 and Q1, stages 2–3.** Connect `core/spine_handlers.ts`, `core/operation_runner_execution.ts`, `core/findings.ts` and `knowledge_operation_evidence.ts`. Replay parallel research and review results in reversed order and after restart. Require identical bounded findings, no raw transcript, no duplicate suggestions, no lost dissent and zero knowledge promotion from a denied, malformed or stale child.
 
+**[DONE - codex] [owner: codex] DR155 D316** Follow DR31. Scope `install.sh`, `cli/test/install_policy.test.ts`, `docs/v1.4.2/PLAN.md`. Refuse unowned or mixed destinations even with force. Permit repair only for recognized package paths. Implementation 6fffad1ab.
+
+**[DONE - codex] [owner: codex] DR156 D317** Follow DR155 in batch 80. Scope `install.sh`, `scripts/installer-smoke.sh`, `cli/test/install_policy.test.ts`, `docs/v1.4.2/PLAN.md`. Stage beside the destination and retain the previous tree until launcher verification. Keep both commits together because two smoke assertions require deleting untracked files, which D316 forbids. Implementation e8fdaac2a.
+
+Both Node versions passed 18/18 installer tests including failures during moves, TERM, provenance writing and launcher activation. Build and Linux v1.4.0 compatibility smoke exit 0. An uncatchable interruption can leave the prior tree in the private staging directory. Automatic restart recovery is unverified. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[DONE - codex] [owner: codex] DR31 D47, D52** Managed archive manifest and verification reporting. Scope `install.sh`, `scripts/installer-smoke.sh`, `cli/test/install_policy.test.ts`, `docs/v1.4.2/PLAN.md`. Implementation 61482ca0d.
+
+Both Node versions passed 25/25 installer and uninstall tests, build and v1.4.0 Linux compatibility smoke exit 0. Combined Rust tree f3b34d34e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[DONE - codex] [owner: codex] DR30 D46, D48, D49** after DR28, stacked on DR29 at `49ba970a0`. Scope `install.sh`, `scripts/installer-smoke.sh`, `cli/test/install_policy.test.ts` and `docs/v1.4.2/PLAN.md`. Resolve the selected prefix once before using it. Quote profile paths per shell and verify archive launch before announcing success. Implementation 44a22350f.
+
+Node 22 and 24 each passed 9/9 install policy tests including Bash, Zsh and fish. CLI build and v1.4.0 installer compatibility smoke exited 0. Combined Rust tree f3b34d34e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR29 D51, D53** after DR28 at `d4ec4fd05`. Scope `cli/src/uninstall.ts`, `cli/test/uninstall.test.ts` and `docs/v1.4.2/PLAN.md`. Inspect operator configuration only on purge. Retain the validated permanent reclaim guard and its parent. Refuse contention before removing a package. Implementation ae6b25d22.
 
 On both Node 22 and 24, DR28 passed 112/112 upgrade checks and DR29 passed 13/13 uninstall checks. CLI builds and the installer smoke with the verified v1.4.0 Linux archive exited 0. Combined Rust tree f3b34d34e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -269,6 +287,8 @@ Combined 2262fd435 passed app and doctor 75/75 on Node 22 and 24 with a fresh lo
 - **Q2 · P0 · GOAL1/3 and RULES3, stages 2–4.** Extend `core/operation_verification.ts`, `core/verify.ts`, `verify_contract.ts`, `index.ts`, `worktrunk/verification.ts` and `worktrunk/gate_probe.ts`. Coordinate `core/src/runner.rs` stream completeness with `TUI/protocol.rs` and `TUI/inspector.rs`. Compare interactive and proposed `nexus verify --ci` results on one candidate. Require one authenticated composite proof, no premature child receipt and no subjective call after deterministic failure. Change tree, ignored rule, reviewer binding, stream completeness and MAC separately. Each must prevent a current pass.
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR92 · D184–185** from `da4ac8588`. Scope `cli/src/worktrunk/core.ts`, `cli/src/worktrunk/merge.ts`, `cli/test/worktrunk_review.test.ts`, `cli/test/worktrunk_merge.test.ts`, `docs/WORKTREES.md`, `docs/v1.4.2/PLAN.md`. Require exact integration evidence against a stable target for automatic deletion.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR96 · D193–194** after #1441 at `6c07aaa8e`. Scope `cli/src/worktrunk/core.ts`, `cli/test/worktrunk_core.test.ts`, `cli/test/worktrunk_review.test.ts`, `docs/v1.4.2/PLAN.md`. Retire deleted branch settings and verify existing worktrees before reuse.
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR93 · D186–188** after #1440 at `1bfe7027c`. Scope `cli/src/worktrunk/core.ts`, `cli/src/worktrunk/merge.ts`, `cli/test/worktrunk_merge.test.ts`, `cli/test/worktrunk_review.test.ts` and `docs/v1.4.2/PLAN.md`. Preserve offline task registrations, late ignored output and unfinished operations.
 
@@ -328,8 +348,11 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
 
-**[IN_PROGRESS - codex] [owner: codex] DR58 · D109** from `da4ac8588`. Integrate after DR56 (#1424) and DR57 (#1425). Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR58/` and this plan. Recognize JS and TS regular expression delimiters without hiding unmatched syntax in division or JSX. Check refusal before writes.
+**[DONE - codex] [owner: codex] DR32 D55** Exact upgrade version comparison after DR28 at `90e99cb3c`. Scope `cli/src/upgrade.ts`, `cli/test/upgrade.test.ts`, `docs/v1.4.2/PLAN.md`. Implementation 4e3bcf128.
 
+Both Node 22 and 24 passed 17/17 upgrade tests. CLI build exit 0. Reject unsafe core numbers and keep oversized numeric prerelease identifiers in the existing string union for lossless comparison. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[IN_PROGRESS - codex] [owner: codex] DR58 · D109** from `da4ac8588`. Integrate after DR56 (#1424) and DR57 (#1425). Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR58/` and this plan. Recognize JS and TS regular expression delimiters without hiding unmatched syntax in division or JSX. Check refusal before writes.
 ## Rollback and stop conditions
 
 **[IN_PROGRESS - codex] [owner: codex] DR60 · D112–114, D116** from `b8f23fc22`. Scope `core/src/git_ops.rs`, `docs/v1.4.2/PLAN.md` and DR60 evidence. Add `GitStatusResult.conflicted: Vec<String>` only on the wire when nonempty because neither staged nor modified identifies unresolved paths. Include these entries in total_changes. Use Git-style quoted octal bytes for non-UTF-8 paths and escape leading double quotes to keep string paths reversible without changing ordinary Unicode names.
