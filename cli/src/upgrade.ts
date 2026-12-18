@@ -165,14 +165,16 @@ export function parseSemver(input: string): SemVer | null {
   const regex = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
   const match = clean.match(regex);
   if (!match) return null;
-  const major = parseInt(match[1], 10);
-  const minor = parseInt(match[2], 10);
-  const patch = parseInt(match[3], 10);
+  const core = match.slice(1, 4);
+  if (core.some(part => /^0\d/.test(part) || !Number.isSafeInteger(Number(part)))) return null;
+  const [major, minor, patch] = core.map(Number);
+  if (match[5]?.split(".").includes("")) return null;
   const prerelease: Array<string | number> = [];
   if (match[4]) {
     for (const part of match[4].split(".")) {
-      if (/^\d+$/.test(part)) {
-        prerelease.push(parseInt(part, 10));
+      if (!part || /^0\d+$/.test(part)) return null;
+      if (/^\d+$/.test(part) && Number.isSafeInteger(Number(part))) {
+        prerelease.push(Number(part));
       } else {
         prerelease.push(part);
       }
@@ -203,12 +205,16 @@ export function compareSemver(a: SemVer, b: SemVer): number {
     const idA = a.prerelease[i];
     const idB = b.prerelease[i];
     if (idA === idB) continue;
-    const isNumA = typeof idA === "number";
-    const isNumB = typeof idB === "number";
-    if (isNumA && !isNumB) return -1;
-    if (!isNumA && isNumB) return 1;
-    if (isNumA && isNumB) return (idA as number) > (idB as number) ? 1 : -1;
-    return String(idA) > String(idB) ? 1 : -1;
+    // Oversized numeric identifiers stay decimal strings. With leading
+    // zeros excluded, length then digit order gives their exact precedence.
+    const left = String(idA);
+    const right = String(idB);
+    if (left === right) continue;
+    const isNumA = /^\d+$/.test(left);
+    const isNumB = /^\d+$/.test(right);
+    if (isNumA !== isNumB) return isNumA ? -1 : 1;
+    if (isNumA && left.length !== right.length) return left.length > right.length ? 1 : -1;
+    return left > right ? 1 : -1;
   }
   if (a.prerelease.length !== b.prerelease.length) {
     return a.prerelease.length > b.prerelease.length ? 1 : -1;
@@ -224,8 +230,12 @@ export function normalizeTag(tag: string): string {
   return `v${trimmed}`;
 }
 
+function parseReleaseTag(tag: string): SemVer | null {
+  return /^v[0-9]+\.[0-9]+\.[0-9]+(-[-0-9A-Za-z.]+)?$/.test(tag) ? parseSemver(tag) : null;
+}
+
 export function isValidTag(tag: string): boolean {
-  return /^v[0-9]+\.[0-9]+\.[0-9]+(-[-0-9A-Za-z.]+)?$/.test(tag);
+  return parseReleaseTag(tag) !== null;
 }
 
 // -----------------------------------------------------------------------------
@@ -569,7 +579,7 @@ export function compareInstallationWithRelease(
   options?: { force?: boolean }
 ): UpgradeComparison {
   const targetTag = normalizeTag(target.tag_name);
-  const targetSem = parseSemver(targetTag);
+  const targetSem = parseReleaseTag(targetTag);
   if (!targetSem) {
     throw new Error(`Target release tag ${target.tag_name} is not valid SemVer.`);
   }

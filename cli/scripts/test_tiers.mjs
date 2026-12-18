@@ -39,6 +39,7 @@ export const UNIT_FILES = [
   "test/checkpoint_identity.test.ts",
   "test/memory_schema.test.ts",
   "test/session_fork.test.ts",
+  "test/upgrade_semver.test.ts",
   "test/engine_handshake.test.ts",
   "test/upgrade_safety.test.ts",
   "test/uninstall.test.ts",

@@ -2085,7 +2085,7 @@ export class InteractiveRepl {
                 console.log(pc.red(`${parsed.error}\n`));
               } else {
                 const res = this.app.getCheckpointManager().pruneCheckpoints(parsed.keep);
-                console.log(pc.green(`✔ ${res.message}\n`));
+                console.log(res.failedIds.length ? pc.red(`✖ ${res.message}\n`) : pc.green(`✔ ${res.message}\n`));
               }
             } else {
               const cpName = arg ? arg : undefined;

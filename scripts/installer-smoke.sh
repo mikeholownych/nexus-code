@@ -141,6 +141,13 @@ assert.equal(record.archive, archive);
 assert.match(record.archiveSha256, /^[a-f0-9]{64}$/);
 assert.equal(record.archiveSha256, crypto.createHash("sha256").update(fs.readFileSync(archivePath)).digest("hex"));
 NODE
+# A subset of valid checksums must not authorize reuse of a managed install.
+manifest="$TMP/prefix/lib/nexus/$VERSION/MANIFEST.sha256"
+cp "$manifest" "$TMP/full-manifest"
+sed '1d' "$TMP/full-manifest" > "$manifest"
+run_installer
+cmp "$TMP/full-manifest" "$manifest" || { echo "incomplete manifest was reused" >&2; exit 1; }
+
 # A same-version install is reused only when its recorded package digest matches the downloaded archive.
 node - "$TMP/prefix/lib/nexus/$VERSION/.provenance.json" <<'NODE'
 const fs = require("node:fs");
@@ -149,12 +156,12 @@ const record = JSON.parse(fs.readFileSync(file, "utf8"));
 record.archiveSha256 = "0".repeat(64);
 fs.writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
 NODE
-printf 'stale-package-content\n' > "$TMP/prefix/lib/nexus/$VERSION/stale.txt"
 run_installer
-if [ -e "$TMP/prefix/lib/nexus/$VERSION/stale.txt" ]; then
-  echo "installer reused a version directory with a different archive digest" >&2
-  exit 1
-fi
+cmp "$TMP/full-manifest" "$manifest"
+node - "$TMP/prefix/lib/nexus/$VERSION/.provenance.json" <<'NODE'
+const record = JSON.parse(require("node:fs").readFileSync(process.argv[2], "utf8"));
+if (record.archiveSha256 === "0".repeat(64)) throw new Error("stale package was reused");
+NODE
 
 # ACC-PKG-05: bad tag v1.2.3/../x is rejected before network
 if NEXUS_VERSION="v1.2.3/../x" sh "$INSTALLER" > "$TMP/bad-tag.out" 2>&1; then
@@ -205,9 +212,18 @@ if [ -f "$DELETED" ]; then
 fi
 
 # ACC-PKG-05: NEXUS_FORCE=1 forces re-extraction even when intact
-printf 'extraneous-file\n' > "$TMP/prefix/lib/nexus/$VERSION/extra.txt"
+cp "$TMP/prefix/lib/nexus/$VERSION/.provenance.json" "$TMP/before-force"
 NEXUS_FORCE=1 run_installer
-[ ! -f "$TMP/prefix/lib/nexus/$VERSION/extra.txt" ] || { echo "NEXUS_FORCE=1 failed to clean reinstall" >&2; exit 1; }
+cmp "$TMP/before-force" "$TMP/prefix/lib/nexus/$VERSION/.provenance.json"
+extra="$TMP/prefix/lib/nexus/$VERSION/extra.txt"
+printf 'operator data\n' > "$extra"
+if NEXUS_FORCE=1 run_installer > "$TMP/mixed.out" 2>&1; then
+  echo "forced install replaced a mixed directory" >&2
+  exit 1
+fi
+grep -q 'ownership' "$TMP/mixed.out"
+grep -qx 'operator data' "$extra"
+rm "$extra"
 
 # ACC-PKG-05: no-version with only prereleases prints the latest-prerelease hint
 mkdir -p "$TMP/release/api"
