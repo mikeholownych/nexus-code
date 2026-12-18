@@ -333,11 +333,67 @@ try {
   fs.fsyncSync(fd);
   fs.linkSync(tmp, file);
 }
-catch (err) { if (err.code !== "EEXIST") throw err; process.exitCode = 1; }
-finally { fs.closeSync(fd); fs.unlinkSync(tmp); }
+catch (err) {
+  if (err.code !== "EEXIST") throw err;
+  // Recover from a stale lock held by a dead process (or from a previous boot),
+  // serialized through the shared kernel-owned .upgrade.lock.guard file.
+  let replaced = false;
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    const owner = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!Number.isSafeInteger(owner.pid) || owner.pid < 1) throw new Error("invalid lock pid");
+    let stale = false;
+    if (typeof owner.boot === "string" && boot && owner.boot !== boot) stale = true;
+    else {
+      try { process.kill(owner.pid, 0); }
+      catch (killErr) { if (killErr && killErr.code === "ESRCH") stale = true; else throw killErr; }
+    }
+    if (stale) {
+      const cp = require("node:child_process");
+      const guardPath = file + ".guard";
+      const nofollow = fs.constants.O_NOFOLLOW ?? 0;
+      const nonblock = fs.constants.O_NONBLOCK ?? 0;
+      let gfd, created = false;
+      try {
+        gfd = fs.openSync(guardPath, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | nonblock, 0o600);
+        created = true;
+      } catch (openErr) {
+        if (openErr.code !== "EEXIST") throw openErr;
+        gfd = fs.openSync(guardPath, fs.constants.O_RDWR | nonblock | nofollow);
+      }
+      try {
+        if (created) fs.fchmodSync(gfd, 0o600);
+        const checkGuard = () => {
+          const self = fs.fstatSync(gfd);
+          const cur = fs.lstatSync(guardPath);
+          if (!self.isFile() || !cur.isFile() || (typeof process.getuid === "function" && self.uid !== process.getuid()) ||
+              (self.mode & 0o077) !== 0 || self.nlink !== 1 || cur.ino !== self.ino || cur.dev !== self.dev) {
+            throw new Error("invalid reclaim guard");
+          }
+        };
+        checkGuard();
+        let locked = cp.spawnSync("python3", ["-c", "import fcntl; fcntl.flock(3, fcntl.LOCK_EX | fcntl.LOCK_NB)"], { stdio: ["ignore", "ignore", "ignore", gfd] });
+        if (locked.error) locked = cp.spawnSync("flock", ["-n", "3"], { stdio: ["ignore", "ignore", "ignore", gfd] });
+        if (locked.status === 0) {
+          checkGuard();
+          const curLock = fs.lstatSync(file);
+          if (curLock.isFile() && curLock.ino === stat.ino && JSON.parse(fs.readFileSync(file, "utf8")).pid === owner.pid) {
+            fs.unlinkSync(file);
+            fs.linkSync(tmp, file);
+            replaced = true;
+          }
+        }
+      } finally {
+        try { fs.closeSync(gfd); } catch {}
+      }
+    }
+  } catch {}
+  if (!replaced) process.exitCode = 1;
+}
+finally { fs.closeSync(fd); try { fs.unlinkSync(tmp); } catch {} }
 NODE
 then
-  trap - EXIT
   fail "cannot acquire upgrade lock at $UPGRADE_LOCK; another launcher update may be in progress."
 fi
 detect_install_conflicts
