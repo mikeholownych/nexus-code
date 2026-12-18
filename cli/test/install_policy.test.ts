@@ -40,8 +40,12 @@ test("installer uses shell-conventional exit codes for SIGINT and SIGTERM", () =
   assert.ok(lines.filter((line) => line.startsWith("arm_signal_exits")).length >= 5, "signal exits are re-armed after every trap reset");
   assert.ok(!has("trap cleanup EXIT HUP INT TERM"), "cleanup traps no longer overwrite the signal exit traps");
   assert.ok(!has("trap api_cleanup EXIT HUP INT TERM"));
-  const reset = indexOf("trap - EXIT HUP INT TERM");
-  assert.ok(lines.slice(reset, reset + 2).some((line) => line.includes("arm_signal_exits")));
+  const api = indexOf("trap 'api_cleanup; release_install_lock' EXIT");
+  const reset = lines.indexOf("trap release_install_lock EXIT", api + 1);
+  const archive = indexOf("trap 'cleanup; release_install_lock' EXIT");
+  assert.ok(api < reset && reset < archive, "finishing API lookup retains installer ownership");
+  for (const trap of [api, reset, archive]) assert.equal(lines[trap + 1], "arm_signal_exits");
+  assert.ok(has("trap 'exit 129' HUP"));
 });
 
 test("installer reads an upgrade journal without modifying it and refuses pending states", () => {
