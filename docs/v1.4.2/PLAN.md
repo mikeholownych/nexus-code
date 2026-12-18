@@ -111,6 +111,10 @@ Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep 
 
 Write failing controls with each phase. Record results under `docs/evidence/v1.4.2/RULES<n>/<attempt>/`. At intake review the proposed compatibility mode, config authority, budget ceilings and pre-receipt coverage. Serialize shared changes to Git helpers, config, agent, verification, sidecar and inspector modules.
 
+DR66 scope update — Also cover `cli/test/convergence_invariants.test.ts` after #1448 exposed an appended synthetic count that made the verifier a compound shell expression.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR66 D127–128** from `da4ac8588`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Require test selection and case execution evidence before crediting a declared product.
+
 ## Operator priorities
 
 **[IN_PROGRESS - codex] [owner: codex] DR75 · D148–149** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/composer.rs`, `core/src/bin/nexus_tui/live_view.rs` as needed, `docs/v1.4.2/PLAN.md` and DR75 evidence. Restore grapheme boundaries and stable explicit newline layout.
