@@ -123,22 +123,21 @@ describe("SessionManager.forkSession", () => {
     assert.equal(s.forkSession(source, { atMessage: 5 }).atMessage, 5, "with its result included the exchange is complete");
   });
 
-  test("the first incomplete exchange bounds the cut even when followed by user text", () => {
+  test("a partial cut stops at the first incomplete exchange, even when user text follows it", () => {
     const s = mk("exchanges");
     const a = call("a");
     const parallel = { ...a, tool_calls: [...a.tool_calls!, ...call("b").tool_calls!] };
     const answer = (id: string) => m("tool", "ok", { tool_call_id: id, name: "read_file" });
     const user = m("user", "question");
     const cases: [ChatMessage[], number, number][] = [
-      [[a, answer("a")], 1, 0],
-      [[a, user], 2, 0],
-      [[a, answer("a")], 2, 2],
-      [[user, a, user], 3, 1],
-      [[user, parallel, answer("a"), answer("b")], 3, 1],
-      [[parallel, answer("b"), answer("a"), user], 4, 4],
-      [[user, parallel, answer("a"), answer("a"), user], 5, 1],
-      [[user, a, answer("b")], 3, 1],
-      [[answer("a"), user], 2, 0],
+      [[a, answer("a"), user], 1, 0],
+      [[a, user, user], 2, 0],
+      [[a, answer("a"), user], 2, 2],
+      [[user, a, user, user], 3, 1],
+      [[user, parallel, answer("a"), answer("b"), user], 3, 1],
+      [[user, parallel, answer("a"), answer("a"), user, user], 5, 1],
+      [[user, a, answer("b"), user], 3, 1],
+      [[answer("a"), user, user], 2, 0],
     ];
     for (const [messages, atMessage, expected] of cases) {
       const id = s.generateSessionId();
@@ -150,13 +149,55 @@ describe("SessionManager.forkSession", () => {
         assert.throws(fork, /exchange/);
         assert.ok(files(s, newId).every(file => !fs.existsSync(file)));
       } else {
-        assert.equal(fork().atMessage, expected);
+        const forked = fork();
+        assert.equal(forked.atMessage, expected);
+        assert.equal(forked.requested, atMessage, "the result says what was asked, so a caller can tell the user about the move");
         const { saved, result } = audit(s, newId);
         assert.deepEqual(saved.messages, messages.slice(0, expected));
         assert.deepEqual(result.notes, []);
       }
       assert.deepEqual(files(s, id).map(digest), before);
     }
+  });
+
+  test("a whole fork keeps the source conversation and trims only an unanswered tail", () => {
+    const s = mk("whole");
+    const a = call("a");
+    const parallel = { ...a, tool_calls: [...a.tool_calls!, ...call("b").tool_calls!] };
+    const answer = (id: string) => m("tool", "ok", { tool_call_id: id, name: "read_file" });
+    const user = m("user", "question");
+    const cases: [ChatMessage[], number][] = [
+      [[a, answer("a")], 2],
+      [[parallel, answer("b"), answer("a"), user], 4],
+      // A call cancelled mid-history and followed by later turns: the later work is the user's to keep.
+      [[user, a, user], 3],
+      [[a, user], 2],
+      [[user, parallel, answer("a"), answer("a"), user], 5],
+      [[answer("a"), user], 2],
+      // Only an unanswered exchange at the very end is trimmed.
+      [[user, a], 1],
+      [[user, a, answer("b")], 1],
+      [[user, parallel, answer("a")], 1],
+    ];
+    for (const [messages, expected] of cases) {
+      const id = s.generateSessionId();
+      s.saveSession({ id, workspace: dir, messages });
+      const before = files(s, id).map(digest);
+      const forked = s.forkSession(id, {});
+      assert.equal(forked.atMessage, expected, JSON.stringify(messages.map(x => x.role)));
+      assert.equal(forked.requested, messages.length);
+      assert.deepEqual(s.loadSession(forked.id)!.messages, messages.slice(0, expected));
+      // Naming the full length asks for the same whole fork.
+      assert.equal(s.forkSession(id, { atMessage: messages.length }).atMessage, expected);
+      assert.deepEqual(files(s, id).map(digest), before);
+    }
+  });
+
+  test("a whole fork that is only an unanswered call is refused", () => {
+    const s = mk("whole-none");
+    const id = s.generateSessionId();
+    s.saveSession({ id, workspace: dir, messages: [call("a")] });
+    assert.throws(() => s.forkSession(id, {}), /exchange/);
   });
 
   test("ambiguous compaction cuts never publish history or a fork, and legacy whole forks still reload", () => {
@@ -364,5 +405,24 @@ describe("/fork", () => {
     assert.equal(s.loadSession(forks[0].id)!.messages.length, 5);
     const bad = (await routeSlash(host, "fork", "banana", new AbortController().signal)) as SlashReply;
     assert.equal(bad.success, false);
+  });
+
+  test("tells the user when the fork point was moved back to a complete tool exchange", async () => {
+    const s = mk("f-moved");
+    const source = s.generateSessionId();
+    s.saveSession({ id: source, workspace: dir, messages: [m("user", "q"), call("a"), m("user", "later"), m("user", "again")] });
+    const host = {
+      sessionId: () => source,
+      saveSession: () => {},
+      resumeSession: () => ({ ok: true, message: "" }),
+      app: { getSessionManager: () => s, getAgent: () => ({ getMessages: () => new Array(4).fill(m("user", "x")), getActiveWorktree: () => undefined }) },
+    } as unknown as SlashHost;
+    const moved = (await routeSlash(host, "fork", "3", new AbortController().signal)) as SlashReply;
+    assert.equal(moved.success, true, moved.output);
+    assert.match(moved.output, /at message 1\b/);
+    assert.match(moved.output, /moved back from message 3 to 1/);
+    const whole = (await routeSlash(host, "fork", "", new AbortController().signal)) as SlashReply;
+    assert.match(whole.output, /at message 4\b/);
+    assert.doesNotMatch(whole.output, /moved back/);
   });
 });

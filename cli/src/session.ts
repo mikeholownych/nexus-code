@@ -88,7 +88,11 @@ function randomBase36Suffix(length: number): string {
   return suffix;
 }
 
-/** The longest prefix of `messages` no longer than `n` that does not end inside a tool exchange (a call without all its results). */
+/**
+ * The longest prefix of the first `n` messages that is a run of complete tool exchanges, checked from the first
+ * message: the prefix stops before the first call left without all its results and before a result that answers
+ * no call. A partial fork cuts here, because it cannot tell which later messages build on the broken exchange.
+ */
 function completeExchangePrefix(messages: ChatMessage[], n: number): number {
   const pending = new Set<string>();
   let end = 0;
@@ -106,6 +110,24 @@ function completeExchangePrefix(messages: ChatMessage[], n: number): number {
       }
     }
     if (!pending.size) end = i + 1;
+  }
+  return end;
+}
+
+/**
+ * A whole fork keeps the source as it is, as before: it drops only an unanswered exchange at the very end, which a
+ * provider would reject. A call cancelled earlier and followed by later turns stays, as it does in the source.
+ */
+function trimUnansweredTail(messages: ChatMessage[]): number {
+  let end = messages.length;
+  while (end > 0) {
+    let owner = end - 1;
+    while (owner > 0 && messages[owner].role === "tool") owner--;
+    const head = messages[owner];
+    const calls = head.role === "assistant" ? head.tool_calls ?? [] : [];
+    const answered = new Set(messages.slice(owner + 1, end).filter((x) => x.role === "tool").map((x) => x.tool_call_id));
+    if (calls.every((c) => answered.has(c.id))) return end;
+    end = owner;
   }
   return end;
 }
@@ -421,7 +443,9 @@ export class SessionManager {
 
   /**
    * RD-6: forks a saved session into a new id holding its conversation up to `atMessage` (default: all of it). The
-   * source is only read. The cut backs up to the last complete tool exchange. Compactions whose summary is still in the
+   * source is only read. A fork of the whole conversation keeps all of it except an unanswered tool exchange at the
+   * end; a partial cut backs up to the last complete tool exchange before the first broken one. `requested` is the
+   * point asked for, so a caller can tell the operator when `atMessage` is earlier. Compactions whose summary is still in the
    * kept conversation keep their record and archive lines (copied verbatim, so resume's audit still verifies them);
    * a compaction whose summary the cut removed is left out, rather than letting resume "undo" it into history the
    * operator did not choose. A bound source gets a new isolated worktree at the same branch and workspace snapshot.
@@ -429,7 +453,7 @@ export class SessionManager {
    * which a truncated fork never reached.
    */
   public forkSession(sourceId: string, options: { atMessage?: number; newId?: string } = {}): {
-    id: string; sourceId: string; atMessage: number; compactions: number; worktreePath?: string; branch?: string;
+    id: string; sourceId: string; atMessage: number; requested: number; compactions: number; worktreePath?: string; branch?: string;
   } {
     return withStateStoreGuard(this.sessionsDir, () => {
       const source = this.loadSession(sourceId);
@@ -437,7 +461,7 @@ export class SessionManager {
       const total = source.messages.length;
       const asked = options.atMessage ?? total;
       if (!Number.isInteger(asked) || asked < 1 || asked > total) throw new Error(`The fork point must be a whole number between 1 and ${total}.`);
-      const atMessage = completeExchangePrefix(source.messages, asked);
+      const atMessage = asked === total ? trimUnansweredTail(source.messages) : completeExchangePrefix(source.messages, asked);
       if (!atMessage) throw new Error("Cannot fork before the first complete tool exchange.");
       const whole = atMessage === total;
       const messages = source.messages.slice(0, atMessage);
@@ -514,7 +538,7 @@ export class SessionManager {
         throw err;
       }
       return {
-        id, sourceId: source.id, atMessage, compactions,
+        id, sourceId: source.id, atMessage, requested: asked, compactions,
         ...(forkWorktree ? { worktreePath: forkWorktree.worktreePath, branch: forkWorktree.branch } : {}),
       };
     });
