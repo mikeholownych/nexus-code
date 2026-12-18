@@ -26,5 +26,5 @@ test("installer flushes the package move before and the launcher switch after re
   const move = indexOf('mv "$PACKAGE" "$VERSION_DIR"');
   const switchLauncher = indexOf('mv -f "$NEXT" "$LINK"');
   assert.ok(syncBetween(move, indexOf('ln -s "$VERSION_DIR/bin/nexus" "$NEXT"')));
-  assert.ok(syncBetween(switchLauncher, indexOf('"$LINK" --version')));
+  assert.ok(syncBetween(switchLauncher, indexOf('VERSION_OUTPUT=$("$LINK" --version) || fail "installed launcher failed its version check."')));
 });

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 INSTALLER=${1:?usage: installer-smoke.sh INSTALLER ARCHIVE}
+INSTALLER=$(cd "$(dirname "$INSTALLER")" && pwd)/$(basename "$INSTALLER")
 ARCHIVE=${2:?usage: installer-smoke.sh INSTALLER ARCHIVE}
 TMP=$(mktemp -d)
 SERVER_PID=
@@ -140,6 +141,13 @@ assert.equal(record.archive, archive);
 assert.match(record.archiveSha256, /^[a-f0-9]{64}$/);
 assert.equal(record.archiveSha256, crypto.createHash("sha256").update(fs.readFileSync(archivePath)).digest("hex"));
 NODE
+# A subset of valid checksums must not authorize reuse of a managed install.
+manifest="$TMP/prefix/lib/nexus/$VERSION/MANIFEST.sha256"
+cp "$manifest" "$TMP/full-manifest"
+sed '1d' "$TMP/full-manifest" > "$manifest"
+run_installer
+cmp "$TMP/full-manifest" "$manifest" || { echo "incomplete manifest was reused" >&2; exit 1; }
+
 # A same-version install is reused only when its recorded package digest matches the downloaded archive.
 node - "$TMP/prefix/lib/nexus/$VERSION/.provenance.json" <<'NODE'
 const fs = require("node:fs");
@@ -438,6 +446,28 @@ if ! HOME="$BINHOME" NEXUS_PREFIX="$TMP/bin-prefix" \
   echo "--binary archive install failed" >&2; cat "$TMP/bin1.out" >&2; exit 1
 fi
 "$TMP/bin-prefix/bin/nexus" --version | grep -F "${VERSION#v}" >/dev/null || { echo "--binary version mismatch" >&2; exit 1; }
+# Resolve a relative flag against the installer cwd exactly once. Reinstall,
+# then use a different cwd for launch and compare persisted absolute paths.
+(
+  cd "$TMP"
+  for attempt in 1 2; do
+    HOME="$BINHOME" NEXUS_PREFIX="$TMP/wrong" sh "$INSTALLER" --prefix "relative prefix" \
+      --binary "$TMP/release/download/$VERSION/$NAME" > "$TMP/relative-$attempt.out" 2>&1
+  done
+  cd "$BINHOME"
+  "$TMP/relative prefix/bin/nexus" --version | grep -F "${VERSION#v}" >/dev/null
+  node - "$TMP/relative prefix" "$VERSION" <<'NODE'
+const fs = require("node:fs");
+const assert = require("node:assert/strict");
+const [, , prefix, version] = process.argv;
+const root = prefix + "/lib/nexus/" + version;
+const record = JSON.parse(fs.readFileSync(root + "/.provenance.json", "utf8"));
+assert.equal(record.prefix, prefix);
+assert.equal(record.installedPath, root);
+assert.equal(record.binPath, prefix + "/bin/nexus");
+assert.equal(fs.readlinkSync(record.binPath), root + "/bin/nexus");
+NODE
+)
 mkdir -p "$TMP/badbin"
 cp "$TMP/release/download/$VERSION/$NAME" "$TMP/badbin/$NAME"
 printf 'bad  %s\n' "$NAME" > "$TMP/badbin/SHA256SUMS"
