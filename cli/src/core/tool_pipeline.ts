@@ -51,7 +51,9 @@ import { invalidateContextEvidence } from "./context_discovery.js";
 import { judgeWithoutCopy, trustedDeliverablesFromBaseline } from "./independent_check.js";
 import { recordTestEdit } from "./regression_obligations.js";
 import { toolGroupOf } from "./tool_groups.js";
-import { MAY_OUTLIVE_COMMAND, logAudit, observationKey, egressOriginOf, READ_ONLY_TOOLS } from "./agent_support.js";
+import { MAY_OUTLIVE_COMMAND, logAudit, observationKey, egressOriginOf, READ_ONLY_TOOLS, type ApprovalDecisionContext } from "./agent_support.js";
+import { appendDeniedApprovalRecord, extractApprovalTargetPath, type SessionApprovalSink } from "./denied_approvals.js";
+import { redactForPersistence } from "./persistence_protection.js";
 import { argsFingerprint } from "./operation_identity.js";
 import type { InvocationContext } from "./spine.js";
 import { isCapabilityPermittedInReadOnly } from "./capability_availability.js";
@@ -700,64 +702,177 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
   return askOperator && !preApproved ? { ask: state } : { run: state };
 }
 
+interface ToolConfirmationAgent {
+  operatorAnswers: Map<string, string>;
+  commandRules: { file?: string };
+  activeWorktree?: { taskId?: string; worktreePath?: string } | null;
+  currentTaskId: string;
+  capabilityRegistry: { getByToolName: (name: string) => { id: string } | undefined };
+  config: {
+    workspace: string;
+    dryRun?: boolean;
+    approval?: { retainDeniedDiffs?: boolean };
+  };
+  flightRecorder?: {
+    recordToolResult: (
+      step: number,
+      callId: string,
+      toolName: string,
+      success: boolean,
+      output: string,
+      durationMs: number,
+      note?: string,
+    ) => void;
+  } | null;
+  observer?: {
+    onToolEnd?: (event: {
+      dispatch: number;
+      callId: string;
+      tool: string;
+      success: boolean;
+      output: string;
+      error?: string;
+      denied?: boolean;
+    }) => void;
+  } | null;
+  turnDenials: number;
+  approvalSink?: SessionApprovalSink | null;
+  sessionTurnSeq?: number;
+  role?: string;
+}
+
+function buildHeadlessConfirmationRefusal(agent: ToolConfirmationAgent, state: ToolApprovalState): { receipt: ExecutionReceipt; shouldExit: boolean } {
+  const {
+    call, currentStep, actor, toolName, args, dispatch, effect,
+    human, managed, askedContext, reissuesInterrupted, toolQuestion, policyAsk, ruleAsks, ruleVerdict,
+  } = state;
+  const declined = toolQuestion && agent.operatorAnswers.get(toolQuestion.id) === "decline";
+  // GV-1: the tier that decided the call must ask is named beside the refusal.
+  const decidedBy = approvalDecisionSource(managed, askedContext);
+  const operatorRule = ruleAsks && !policyAsk ? ruleVerdict!.rule.index : undefined;
+  const approvalGuidance = human
+    ? human.message
+    : decidedBy.tier !== "default"
+      ? `Managed policy disables automatic approvals here. ${describeSource(decidedBy)}`
+      : `${effect === "egress"
+        ? "Run with --yes to explicitly allow egress without an operator prompt."
+        : "Run with --yes or --mode auto to explicitly select automatic approvals."} ${describeSource(operatorRule === undefined ? decidedBy : { tier: "operator-rules", ...(agent.commandRules.file ? { file: agent.commandRules.file } : {}), key: `rules[${operatorRule}]` })}`;
+  const cancelMsg = reissuesInterrupted
+    ? `Error: this '${toolName}' call matches one interrupted with an unknown outcome and may already have taken effect. It is not repeated without an explicit operator decision; inspect its effects first.${toolQuestion ? (declined ? " The operator declined this action." : ` needs_input ${toolQuestion.id}: the run ends BLOCKED so the operator can decide.`) : ""}`
+    : `Error: Tool '${toolName}' requires operator approval (${effect}), but no operator is present (headless execution). ${approvalGuidance}${toolQuestion ? (declined ? " The operator declined this action." : ` needs_input ${toolQuestion.id}: the run ends BLOCKED so the operator can decide.`) : ""}`;
+  const receipt: ExecutionReceipt = {
+    invocationId: call.id,
+    taskId: agent.activeWorktree?.taskId || agent.currentTaskId,
+    actor,
+    executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
+    capabilityId: agent.capabilityRegistry.getByToolName(toolName)?.id || "unknown",
+    toolName,
+    targetResources: extractTargetResources(toolName, args),
+    success: false,
+    output: "",
+    error: cancelMsg,
+    durationMs: 0,
+    candidateMutated: false,
+    status: "DENIED",
+    denialReason: "DECISION_REQUIRED_NO_OPERATOR",
+    timestamp: new Date().toISOString(),
+    simulated: Boolean(agent.config.dryRun),
+  };
+  if (agent.flightRecorder) {
+    agent.flightRecorder.recordToolResult(currentStep, call.id, toolName, false, cancelMsg, 0, "DECISION_REQUIRED_NO_OPERATOR");
+  }
+  agent.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: false, output: "", error: cancelMsg });
+  return { receipt, shouldExit: false };
+}
+
+function recordOperatorDenialOutcome(
+  agent: ToolConfirmationAgent,
+  state: ToolApprovalState,
+  approvalCtx: ApprovalDecisionContext | undefined,
+): { receipt: ExecutionReceipt; shouldExit: boolean } {
+  const { call, currentStep, actor, toolName, args, dispatch, reissuesInterrupted } = state;
+  agent.turnDenials++;
+  console.log(`⚠️ Tool execution cancelled by user.`);
+  const cancelMsg = reissuesInterrupted
+    ? "Error: The operator did not approve retrying this interrupted call. Its outcome remains unknown; inspect its effects before trying again."
+    : "Error: Execution was rejected by the user. Ask the user for clarification or proceed with an alternative approach.";
+  const isOperatorDenial = approvalCtx ? approvalCtx.isOperatorDenial() : true;
+  if (isOperatorDenial) {
+    const workspace = agent.activeWorktree?.worktreePath || agent.config.workspace;
+    let redactedTarget = "";
+    try {
+      redactedTarget = String(redactForPersistence(extractApprovalTargetPath(toolName, args ?? {})));
+    } catch {
+      redactedTarget = "";
+    }
+    logAudit({
+      workspace: agent.config.workspace,
+      tool: toolName,
+      args: { targetPath: redactedTarget },
+      success: false,
+      durationMs: 0,
+      error: cancelMsg,
+      status: "DENIED",
+      denialReason: "OPERATOR_DENIED",
+      targetPath: redactedTarget,
+    });
+    const sink = agent.approvalSink as SessionApprovalSink | undefined;
+    if (sink) {
+      const approvalId = approvalCtx?.approvalId ?? `approval-${++sink.seq}`;
+      const turnId = approvalCtx?.turnId ?? `turn-${agent.sessionTurnSeq || 1}`;
+      try {
+        appendDeniedApprovalRecord(sink.sessionsDir, sink.sessionId, {
+          approvalId,
+          turnId,
+          callId: call.id,
+          actor,
+          ...(actor === "subagent" && typeof agent.role === "string" ? { subagentProfile: agent.role } : {}),
+          tool: toolName,
+          args: args ?? {},
+          workspace,
+          retainDeniedDiffs: agent.config?.approval?.retainDeniedDiffs !== false,
+        });
+      } catch {
+        // Companion persistence is best-effort and must not bypass denial enforcement.
+      }
+    }
+  }
+  const receipt: ExecutionReceipt = {
+    invocationId: call.id,
+    taskId: agent.activeWorktree?.taskId || agent.currentTaskId,
+    actor,
+    executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
+    capabilityId: agent.capabilityRegistry.getByToolName(toolName)?.id || "unknown",
+    toolName,
+    targetResources: extractTargetResources(toolName, args),
+    success: false,
+    output: "",
+    error: cancelMsg,
+    durationMs: 0,
+    candidateMutated: false,
+    status: "DENIED",
+    ...(isOperatorDenial ? { denialReason: "OPERATOR_DENIED" } : {}),
+    timestamp: new Date().toISOString(),
+    simulated: Boolean(agent.config.dryRun),
+  };
+  if (agent.flightRecorder) {
+    agent.flightRecorder.recordToolResult(currentStep, call.id, toolName, false, cancelMsg, 0, "Rejected by user");
+  }
+  agent.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: false, output: "", error: cancelMsg, denied: true });
+  return { receipt, shouldExit: false };
+}
+
 export async function confirmToolCall(
   this: any,
   state: ToolApprovalState,
 ): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean } | { run: ToolApprovalState }> {
   const {
-    call, currentStep, actor, onConfirm, toolName, args, dispatch, subject, effect, egressOrigin,
-    human, managed, askedContext, verificationSecurity, verificationAuthority, verificationEdit,
-    reissuesInterrupted, injectionAsk, askOperator, preApproved, toolQuestion, policyAsk, ruleAsks, ruleVerdict,
+    onConfirm, toolName, args, subject, egressOrigin,
+    human, managed, verificationSecurity, verificationAuthority, verificationEdit,
+    reissuesInterrupted, injectionAsk, askOperator, preApproved,
   } = state;
   if (askOperator && !preApproved) {
-    if (!onConfirm) {
-      const declined = toolQuestion && this.operatorAnswers.get(toolQuestion.id) === "decline";
-      // GV-1: the tier that decided the call must ask is named beside the refusal.
-      const decidedBy = approvalDecisionSource(managed, askedContext);
-      const operatorRule = ruleAsks && !policyAsk ? ruleVerdict!.rule.index : undefined;
-      const approvalGuidance = human
-        ? human.message
-        : decidedBy.tier !== "default"
-          ? `Managed policy disables automatic approvals here. ${describeSource(decidedBy)}`
-          : `${effect === "egress"
-            ? "Run with --yes to explicitly allow egress without an operator prompt."
-            : "Run with --yes or --mode auto to explicitly select automatic approvals."} ${describeSource(operatorRule === undefined ? decidedBy : { tier: "operator-rules", ...(this.commandRules.file ? { file: this.commandRules.file } : {}), key: `rules[${operatorRule}]` })}`;
-      const cancelMsg = reissuesInterrupted
-        ? `Error: this '${toolName}' call matches one interrupted with an unknown outcome and may already have taken effect. It is not repeated without an explicit operator decision; inspect its effects first.${toolQuestion ? (declined ? " The operator declined this action." : ` needs_input ${toolQuestion.id}: the run ends BLOCKED so the operator can decide.`) : ""}`
-        : `Error: Tool '${toolName}' requires operator approval (${effect}), but no operator is present (headless execution). ${approvalGuidance}${toolQuestion ? (declined ? " The operator declined this action." : ` needs_input ${toolQuestion.id}: the run ends BLOCKED so the operator can decide.`) : ""}`;
-      const receipt: ExecutionReceipt = {
-        invocationId: call.id,
-        taskId: this.activeWorktree?.taskId || this.currentTaskId,
-        actor,
-        executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
-        capabilityId:
-          this.capabilityRegistry.getByToolName(toolName)?.id || "unknown",
-        toolName,
-        targetResources: extractTargetResources(toolName, args),
-        success: false,
-        output: "",
-        error: cancelMsg,
-        durationMs: 0,
-        candidateMutated: false,
-        status: "DENIED",
-        denialReason: "DECISION_REQUIRED_NO_OPERATOR",
-        timestamp: new Date().toISOString(),
-        simulated: Boolean(this.config.dryRun),
-      };
-      if (this.flightRecorder) {
-        this.flightRecorder.recordToolResult(
-          currentStep,
-          call.id,
-          toolName,
-          false,
-          cancelMsg,
-          0,
-          "DECISION_REQUIRED_NO_OPERATOR"
-        );
-      }
-      this.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: false, output: "", error: cancelMsg });
-      return { receipt, shouldExit: false };
-    }
+    if (!onConfirm) return buildHeadlessConfirmationRefusal(this, state);
 
     this.activity("approval", { tool: toolName, ...(subject ? { subject } : {}) });
     if (injectionAsk && this.suspectedInjection) console.log(`⚠️ ${toolName} follows a result from ${this.suspectedInjection.tool} that looks like prompt injection (${this.suspectedInjection.signals.join(", ")}). Approve only what you asked for.`);
@@ -771,7 +886,11 @@ export async function confirmToolCall(
     // Where managed policy requires a human or disables automatic approval, a front end's own "approve everything"
     // state must not answer: the operator decides this call.
     const operatorMustDecide = reissuesInterrupted || Boolean(human) || managed.approval.disable_auto.value;
-    const approved = await onConfirm(toolName, args, undefined, operatorMustDecide ? { requireOperatorDecision: true } : undefined);
+    let approvalCtx: ApprovalDecisionContext | undefined;
+    const approved = await onConfirm(toolName, args, undefined, {
+      ...(operatorMustDecide ? { requireOperatorDecision: true } : {}),
+      onApprovalContext: (ctx: ApprovalDecisionContext) => { approvalCtx = ctx; },
+    });
     if (verificationEdit?.action === "ask") {
       if (approved) verificationAuthority.approved = { path: verificationEdit.path };
       else {
@@ -781,44 +900,7 @@ export async function confirmToolCall(
     }
     if (approved && egressOrigin) this.approvedEgressOrigins.add(egressOrigin);
     if (approved) this.activity("tool", { tool: toolName, ...(subject ? { subject } : {}) });
-    if (!approved) {
-      this.turnDenials++;
-      console.log(`⚠️ Tool execution cancelled by user.`);
-      const cancelMsg = reissuesInterrupted
-        ? "Error: The operator did not approve retrying this interrupted call. Its outcome remains unknown; inspect its effects before trying again."
-        : "Error: Execution was rejected by the user. Ask the user for clarification or proceed with an alternative approach.";
-      const receipt: ExecutionReceipt = {
-        invocationId: call.id,
-        taskId: this.activeWorktree?.taskId || this.currentTaskId,
-        actor,
-        executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration",
-        capabilityId:
-          this.capabilityRegistry.getByToolName(toolName)?.id || "unknown",
-        toolName,
-        targetResources: extractTargetResources(toolName, args),
-        success: false,
-        output: "",
-        error: cancelMsg,
-        durationMs: 0,
-        candidateMutated: false,
-        status: "DENIED",
-        timestamp: new Date().toISOString(),
-        simulated: Boolean(this.config.dryRun),
-      };
-      if (this.flightRecorder) {
-        this.flightRecorder.recordToolResult(
-          currentStep,
-          call.id,
-          toolName,
-          false,
-          cancelMsg,
-          0,
-          "Rejected by user"
-        );
-      }
-      this.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: false, output: "", error: cancelMsg, denied: true });
-      return { receipt, shouldExit: false };
-    }
+    if (!approved) return recordOperatorDenialOutcome(this, state, approvalCtx);
   }
   return { run: state };
 }
@@ -884,34 +966,36 @@ function persistOperationStart(
       ?? agent.getCurrentOperation?.()
       ?? agent.unresolvedOperation
       ?? null;
-    const priorUnresolved = Boolean(prior && (
+    const unresolvedPrior = Boolean(prior && (
       prior.status === "in_flight"
       || prior.status === "outcome_unknown"
       || prior.status === "interrupted"
       || prior.outcomeUnknown === true
     ));
-    if (prior && priorUnresolved && !reissuesInterrupted) {
+    const currentArgsHash = argsFingerprint(toolName, args);
+    const exactAuthorizedRetry = Boolean(
+      unresolvedPrior
+      && reissuesInterrupted
+      && prior!.status !== "in_flight"
+      && prior!.toolName === toolName
+      && typeof prior!.argsHash === "string"
+      && prior!.argsHash === currentArgsHash,
+    );
+    if (unresolvedPrior) {
       const capability = agent.capabilityRegistry?.getByToolName?.(toolName);
       // Non-mutating orchestration tools (such as task_completed) do not perform workspace side effects
       // and must neither overwrite the unresolved operation slot nor poison persistenceFailure.
       if (capability?.mutating !== true) {
         return { persisted: false };
       }
-      // Block unrelated mutating side effects while an active or outcome-unknown operation awaits reconciliation.
-      // Distinct calls after a process-crash interruption (I-EFFECT-3) remain allowed while identical/legacy retries
-      // are guarded by `reissuesInterrupted`.
-      if (prior.status === "in_flight" || prior.status === "outcome_unknown" || prior.outcomeUnknown === true) {
+      // Block every mutating side effect while any unresolved operation exists, unless the operator explicitly
+      // authorized retrying that exact operation (same tool name and argument fingerprint).
+      if (!exactAuthorizedRetry) {
         throw new Error(
-          `a prior ${prior.status.replaceAll("_", " ")} operation (${prior.toolName}) may already have taken effect; inspect and reconcile it before starting another side effect`,
+          `a prior ${prior!.status.replaceAll("_", " ")} operation (${prior!.toolName}) may already have taken effect; inspect and reconcile it before starting another side effect`,
         );
       }
     }
-    const currentArgsHash = argsFingerprint(toolName, args);
-    const authorizedRetry = Boolean(
-      prior && priorUnresolved && reissuesInterrupted && prior.status !== "in_flight"
-      && (prior.toolName === toolName || prior.toolName === "*")
-      && (prior.argsHash === undefined || prior.argsHash === currentArgsHash),
-    );
     const targetResources = toolName === "browser_screenshot"
       ? [path.resolve(
         agent.config.workspace,
@@ -925,9 +1009,9 @@ function persistOperationStart(
       targetResources,
       argsSummary: JSON.stringify(args).slice(0, 200),
       argsHash: currentArgsHash,
-      ...(authorizedRetry
+      ...(exactAuthorizedRetry
         ? {
-            retryAuthorization: { actor: "operator", reason: "Operator explicitly approved retrying the unresolved operation." },
+            retryAuthorization: { actor: "operator", reason: "Operator explicitly authorized retrying the exact unresolved operation." },
             ...(prior ? { retryOfOperation: prior } : {}),
           }
         : {}),

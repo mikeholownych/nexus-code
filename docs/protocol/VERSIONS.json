@@ -113,5 +113,10 @@
     "protocol": 1,
     "schemaSha256": "8f5145ce9cb355ab92528c30fdea951fd9c3e83095131e77385bda5cdaf5537c",
     "note": "v1.4.2 permits absent steps.max on unbounded turns. The TUI already treats limits as optional and does not decode this nested maximum. External readers should allow omission."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "d52edc8c8e0980c37a007c60de4c7e4a6959ea5dea19d65f14d3b58255c5dddb",
+    "note": "Add optional history approvalId and the denied status on resumed tool calls, and the denied status of a tool.detail recovered from the session's denied-approval record; additive sidecar protocol v1 change."
   }
 ]

@@ -613,3 +613,36 @@ test("DR94: both merge admission paths protect staged content that the backup wo
     }
   }
 });
+
+test("DR95: branch or HEAD drift on the source refuses preparation for receipts and waivers", async () => {
+  const { mergeSeams } = await import("../src/worktrunk/merge.js");
+  for (const proof of ["receipt", "waiver"]) {
+    for (const move of ["switch", "detach", "advance"]) {
+      const f = fixture();
+      try {
+        fs.writeFileSync(path.join(f.dir, "c.txt"), "local");
+        git(f.dir, "add", "c.txt");
+        const index = path.join(git(f.dir, "rev-parse", "--absolute-git-dir"), "index");
+        if (proof === "receipt") assert.ok(recordVerification(f.dir, "fixture", undefined, f.home));
+        const main = git(f.repo, "rev-parse", "HEAD");
+        let expected = "";
+        let staged = "";
+        mergeSeams.preMerge = () => {
+          if (move === "switch") git(f.dir, "switch", "-c", "other");
+          if (move === "detach") git(f.dir, "switch", "--detach");
+          if (move === "advance") git(f.dir, "update-ref", "HEAD", git(f.dir, "commit-tree", "-p", "HEAD", "-m", "move", "HEAD^{tree}"));
+          expected = git(f.dir, "rev-parse", "HEAD");
+          staged = fs.readFileSync(index, "hex");
+        };
+        const res = f.wt(f.dir, ["merge", ...(proof === "receipt" ? [] : ["--no-verify-receipt", "--reason", "fixture"])]);
+        assert.equal(res.success, false, res.output);
+        assert.match(res.output, /source.*(no longer on|moved)/);
+        assert.equal(git(f.dir, "rev-parse", "HEAD"), expected);
+        assert.equal(git(f.repo, "rev-parse", "main"), main);
+        assert.equal(fs.readFileSync(index, "hex"), staged);
+        assert.equal(git(f.dir, "show", ":c.txt"), "local");
+        assert.equal(git(f.repo, "for-each-ref", "refs/nexus-backup"), "");
+      } finally { delete mergeSeams.preMerge; f.cleanup(); }
+    }
+  }
+});

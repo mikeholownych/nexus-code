@@ -1,4 +1,5 @@
 import { parsePruneKeepArgs } from "./checkpoint.js";
+import { forkCutNote } from "./core/fork_start.js";
 import { isLegacyWorktreeArgs, isReadOnlyWorktreeArgs, relocationAfter, runWorktreeCommandAsync, tokenizeWorktreeArgs } from "./worktrunk/command.js";
 import { providerCompleter } from "./worktrunk/provider.js";
 import * as readline from "node:readline/promises";
@@ -1411,7 +1412,7 @@ export class InteractiveRepl {
                 this.currentSessionId = sess.id;
                 const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
                 if (archiveNotice) console.log(pc.yellow(archiveNotice));
-                console.log(pc.green(`✔ Forked ${source} at message ${forked.atMessage} into ${pc.bold(forked.id)}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.\n`));
+                console.log(pc.green(`✔ Forked ${source} at message ${forked.atMessage} into ${pc.bold(forked.id)}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.${forkCutNote(forked)}\n`));
               }
             } catch (err: any) {
               console.log(pc.red(`Failed to fork session: ${formatDiagnosticForOutput(err)}\n`));
@@ -2148,11 +2149,12 @@ export class InteractiveRepl {
 
                 console.log(pc.bold(pc.cyan(`\n=== Recent Tool Execution Audit Log (last ${records.length}) ===\n`)));
                 for (const r of records) {
-                  const status = r.success ? pc.green("PASS") : pc.red("FAIL");
+                  const status = r.status === "DENIED" ? pc.red("DENIED") : r.success ? pc.green("PASS") : pc.red("FAIL");
                   const time = pc.gray(r.timestamp?.slice(11, 19) || "");
                   const dur = pc.yellow(`${r.duration_ms || 0}ms`.padStart(6));
-                  const tool = pc.bold(pc.cyan(r.tool.padEnd(16)));
-                  console.log(`[${time}] [${status}] ${tool} (${dur})`);
+                  const tool = pc.bold(pc.cyan(String(r.tool || "").padEnd(16)));
+                  const extra = [r.targetPath, r.denialReason ? `(${r.denialReason})` : ""].filter(Boolean).join(" ");
+                  console.log(`[${time}] [${status}] ${tool} (${dur})${extra ? ` ${extra}` : ""}`);
                   if (r.error) {
                     console.log(`  ${pc.red("Error:")} ${formatDiagnosticForOutput(r.error)}`);
                   }
