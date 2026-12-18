@@ -1,3 +1,5 @@
+import os from "node:os";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -77,3 +79,45 @@ test("existing package verification and unmanaged-path refusals remain in place"
   assert.ok(has("points outside the Nexus installation"));
   assert.ok(has("exists and is not a symlink"));
 });
+
+// Run each profile twice from outside the install directory. Keep the payload
+// deliberately small so these controls are offline even without a release build.
+for (const [shell, mode] of [["bash", "default"], ["bash", "env"], ["zsh", "split"], ["fish", "equals"]] as const) {
+  test(`DR30 resolves ${mode} prefix for ${shell} and GitHub PATH`, (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "prefix-"));
+    try {
+      const home = path.join(base, "home");
+      fs.mkdirSync(home);
+      const profile = path.join(home, shell === "fish" ? ".config/fish/config.fish" : shell === "bash" ? ".bashrc" : ".zshrc");
+      fs.mkdirSync(path.dirname(profile), { recursive: true });
+      fs.writeFileSync(profile, "# fixture\n");
+      const relative = "local one's $cash [literal] \\bin";
+      const prefix = mode === "default" ? path.join(home, ".local") : path.join(base, relative);
+      const binary = path.join(base, "payload");
+      fs.writeFileSync(binary, "#!/bin/sh\necho selected\n");
+      const githubPath = path.join(base, "github-path");
+      const env = { ...process.env, HOME: home, SHELL: shell, ZDOTDIR: home, XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_PREFIX: mode === "default" ? "" : mode === "env" ? relative : path.join(base, "wrong"),
+        GITHUB_ACTIONS: "true", GITHUB_PATH: githubPath };
+      const args = mode === "split" ? ["--prefix", relative] : mode === "equals" ? ["--prefix=" + relative] : [];
+      const installed = spawnSync("sh", [path.join(root, "install.sh"), "--modify-path", "--binary", binary, ...args],
+        { cwd: base, env, encoding: "utf8" });
+      assert.equal(installed.status, 0, installed.stderr);
+      assert.equal(fs.readFileSync(githubPath, "utf8"), path.join(prefix, "bin") + "\n");
+      const command = shell === "fish"
+        ? 'source "$PROFILE"; source "$PROFILE"; string join : $PATH; nexus --version'
+        : '. "$PROFILE"; . "$PROFILE"; printf "%s\\n" "$PATH"; nexus --version';
+      const flags = shell === "fish" ? ["--no-config"] : shell === "zsh" ? ["-f"] : ["--noprofile", "--norc"];
+      const result = spawnSync(shell, [...flags, "-c", command],
+        { cwd: home, env: { ...env, PROFILE: profile }, encoding: "utf8" });
+      if (result.error && (result.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(shell + " is unavailable for profile execution");
+        return;
+      }
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, path.join(prefix, "bin") + ":" + process.env.PATH + "\nselected\n");
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+}

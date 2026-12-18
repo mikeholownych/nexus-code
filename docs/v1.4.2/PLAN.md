@@ -166,6 +166,8 @@ Score each candidate from 0 (no direct benefit) through 1 (incidental), 2 (mater
 
 **[IN_PROGRESS - codex] [owner: codex] C2 · DR147 D298–299** after DR146 at `e284795fb`. Scope `cli/src/core/concurrency.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Bind uncertain edit retries to the operation and exact pre- and post-edit digests.
 
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR148 D300** after DR147 at `ead71b918`. Scope `cli/src/tools.ts`, `cli/test/engine_handshake.test.ts`, `cli/test/collaboration_concurrency.test.ts` and `docs/v1.4.2/PLAN.md`. Carry the prepared mutation evidence through typed disconnects and explicitly reconcile before replay.
+
 Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths use `TUI/` for `core/src/bin/nexus_tui/`. TypeScript owns state, prompt and policy. Rust owns native execution and terminal presentation. Each row includes a required test. Extend existing suites before adding new fixtures.
 
 **[IN_PROGRESS - codex] [owner: codex] DR80 · D158–159** from `b8f23fc22`. Integrate after #1410 and #1413. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_diff_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR80 evidence. Resolve the selected session row by path.
@@ -222,6 +224,10 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 - **M1 · P0 · GOAL2–3, stages 0–2.** Extend `core/state.ts`, `session.ts`, `core/durable_file.ts`, `core/operation_runner_persistence.ts`, `core/objective.ts` and `agent.ts`. Rebuild the same working set after two compactions, restart, `--resume` and `--continue`. Compare IDs, outstanding checks, edits, blockers and opt-in usage. Kill between archive, operation and session commits. Require a consistent revision or an explicit recovery stop, zero duplicate effects and no charge for downtime.
 - **M2 · P1 · RULES1–2, stages 1–2.** Extend `knowledge.ts`, `knowledge_suggestions.ts`, `knowledge_session_evidence.ts`, `core/persistence_protection.ts` and `core/context_inventory.ts`. Test private/global and project isolation, legacy shadowing, concurrent replacement, tombstones, stale sources, symlinks, secret removal and byte/token boundaries. Replaying an observation twice must yield one active entry and no automatic repository write.
 - **M3 · P1 · after M1 and Q1, stages 2–3.** Connect `core/spine_handlers.ts`, `core/operation_runner_execution.ts`, `core/findings.ts` and `knowledge_operation_evidence.ts`. Replay parallel research and review results in reversed order and after restart. Require identical bounded findings, no raw transcript, no duplicate suggestions, no lost dissent and zero knowledge promotion from a denied, malformed or stale child.
+
+**[DONE - codex] [owner: codex] DR30 D46, D48, D49** after DR28, stacked on DR29 at `49ba970a0`. Scope `install.sh`, `scripts/installer-smoke.sh`, `cli/test/install_policy.test.ts` and `docs/v1.4.2/PLAN.md`. Resolve the selected prefix once before using it. Quote profile paths per shell and verify archive launch before announcing success. Implementation 44a22350f.
+
+Node 22 and 24 each passed 9/9 install policy tests including Bash, Zsh and fish. CLI build and v1.4.0 installer compatibility smoke exited 0. Combined Rust tree f3b34d34e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[DONE - codex] [owner: codex] DR29 D51, D53** after DR28 at `d4ec4fd05`. Scope `cli/src/uninstall.ts`, `cli/test/uninstall.test.ts` and `docs/v1.4.2/PLAN.md`. Inspect operator configuration only on purge. Retain the validated permanent reclaim guard and its parent. Refuse contention before removing a package. Implementation ae6b25d22.
 
