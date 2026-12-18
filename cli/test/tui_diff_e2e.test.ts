@@ -287,8 +287,9 @@ tui, fixture, node, mode = sys.argv[1:]
 s = DiffSession([tui, "--live", "--sidecar", fixture, "--node", node, "--", "-w", os.environ["HOME"]],
                 pty_env({"TERM": "xterm-256color", "FIX_MODE": mode}), 140, 35, [])
 try:
-    s.wait_screen(lambda rows: has(rows, "wanted.ts") and has(rows, "enter send"), 8, "files")
+    s.wait_screen(lambda rows: has(rows, "[Inspector ^B]") and has(rows, "Enter send"), 8, "ready")
     s.send("\x02")
+    s.wait_screen(lambda rows: has(rows, "wanted.ts"), 5, "files")
     s.send("\r")
     expected = "no longer listed" if mode == "gone" else "net-wanted.ts"
     s.wait_screen(lambda rows: has(rows, expected), 5, expected)

@@ -261,7 +261,7 @@ function assertSurface(r: any, events: any[], commands: any[], shows: (screen: s
   for (const [name, width] of [["19-narrow", 60], ["21-resize-during-stream", 64], ["20-short", 80]] as const) {
     assert.ok(screens[name].every((l) => [...l].length <= width), `${name} fits ${width} columns`);
     assert.ok(
-      screens[name].some((l) => l.trimStart().startsWith(">") || l.trimStart().startsWith("›")) &&
+      screens[name].slice(-5, -1).some((l) => l.trimStart().startsWith(">") || l.trimStart().startsWith("›")) &&
       screens[name].at(-1)!.toLowerCase().includes("enter"),
       `${name} keeps the composer`,
     );
