@@ -184,6 +184,8 @@ export class SidecarServer {
   private readonly fullHistoryReplay: boolean;
   private readonly history: string[];
   private sessionId: string;
+  /** When this session record was first created: fixed for the life of the id, so `updatedAt` alone advances on later saves. */
+  private sessionCreatedAt?: string = new Date().toISOString();
   /** The running slash command; undefined for prompt turns and for commands that became turns. */
   private activeSpec?: SlashSpec;
   private readonly evidence = new EvidenceLedger();
@@ -1241,6 +1243,8 @@ export class SidecarServer {
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
         this.sessionId = sessionId;
+        // A new id is a new record: it is stamped when it is first saved.
+        this.sessionCreatedAt = undefined;
         this.app.getAgent().bindSessionDiff(sessionId, this.app.getSessionManager().getSessionsDir());
       },
       checkpoints: () => this.app.getCheckpointManager(),
@@ -1345,6 +1349,15 @@ export class SidecarServer {
     const config = this.app.getConfig();
     const now = new Date().toISOString();
     const manager = this.app.getSessionManager();
+    if (!this.sessionCreatedAt) {
+      try {
+        const existing = manager.loadSession(this.sessionId);
+        if (existing?.id === this.sessionId && typeof existing.createdAt === "string" && !Number.isNaN(Date.parse(existing.createdAt))) {
+          this.sessionCreatedAt = existing.createdAt;
+        }
+      } catch {}
+    }
+    this.sessionCreatedAt ??= now;
     // Originals compaction replaced are archived beside the session by the agent's archive sink before this record
     // (which names the committed compactions in `history`) is written.
     const receipt = this.app.getActiveValidationReceipt();
@@ -1355,7 +1368,7 @@ export class SidecarServer {
       {
         id: this.sessionId,
         title: title ? title.slice(0, 60).replace(/\n/g, " ") : "Active Session",
-        createdAt: now,
+        createdAt: this.sessionCreatedAt,
         updatedAt: now,
         workspace: config.workspace,
         model: config.model,
@@ -1398,6 +1411,7 @@ export class SidecarServer {
     if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
     this.sessionId = session.id;
+    this.sessionCreatedAt = typeof session.createdAt === "string" && !Number.isNaN(Date.parse(session.createdAt)) ? session.createdAt : undefined;
     this.app.getAgent().bindSessionDiff(session.id, manager.getSessionsDir());
     // What compaction replaced stays searchable after a resume (read_archive): only compactions this record committed.
     const sessionHistory = session.history as (typeof session.history & { committedCompactions?: unknown[] }) | undefined;

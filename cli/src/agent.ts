@@ -83,7 +83,7 @@ import { TurnEvidence, TurnReason } from "./core/turn.js";
 import { isReadOnlyRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
 import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
-import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
+import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
 import { setupSpineHandlersImpl } from "./core/spine_handlers.js";
 import { NO_COMMAND_RULES, decideCommand, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
 import { clampRuntimeApprovalMode, decideManagedCommand } from "./core/managed_policy.js";
@@ -3486,6 +3486,8 @@ export class AutonomousAgent {
     // Call order of each path's latest write and each observation's latest call: a source changed after it was observed.
     const lastWrite = new Map<string, number>();
     const lastCall = new Map<string, number>();
+    // A write counts as made only once its own result shows it succeeded: a denied, refused, failed or unanswered call changed nothing.
+    const pendingWrites = new Map<string, { path: string; order: number }>();
     let callOrder = 0;
     const toolCallCounts = new Map<string, number>();
     const toolResultCounts = new Map<string, number>();
@@ -3614,9 +3616,8 @@ export class AutonomousAgent {
           }
           if (["read_file", "file_info"].includes(name) && args.path) filesRead.add(String(args.path));
           if (name === "batch_read" && Array.isArray(args.paths)) args.paths.forEach((value: string) => filesRead.add(String(value)));
-          if (["write_file", "edit_file", "patch_file"].includes(name) && args.path) {
-            filesModified.add(String(args.path));
-            lastWrite.set(String(args.path), callOrder);
+          if (id && toolCallCounts.get(id) === 1 && ["write_file", "edit_file", "patch_file"].includes(name) && args.path) {
+            pendingWrites.set(id, { path: String(args.path), order: callOrder });
           }
           if (name === "run_command" && args.command) commandsExecuted.push(String(args.command));
         }
@@ -3629,6 +3630,17 @@ export class AutonomousAgent {
         const key = id ? callKeys.get(id) : undefined;
         // A step's notices were for that step: a durable note keeps only what the tool returned.
         const outputText = withoutStepNotices(contentText);
+        const pendingWrite = id ? pendingWrites.get(id) : undefined;
+        if (id && pendingWrite) {
+          pendingWrites.delete(id);
+          const failed = outputText.startsWith("Error executing ") || outputText.startsWith(RECOVERY_REFUSAL_PREFIX) || outputText.startsWith("Not executed:") ||
+            outputText.startsWith("Cancelled by operator before execution.") || outputText.startsWith("No result was recorded for this call:") ||
+            outputText.startsWith("Operator reconciliation:");
+          if (!failed) {
+            filesModified.add(pendingWrite.path);
+            lastWrite.set(pendingWrite.path, pendingWrite.order);
+          }
+        }
         if (key) (unseen.has(message) ? unseenKeys : seenKeys).add(key);
         if (key && isTruncatedObservation(message)) {
           partialObservations.add(key);
