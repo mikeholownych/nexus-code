@@ -729,9 +729,10 @@ export class ConvergenceScheduler {
   }
 
   /** The process ended while these units were RUNNING: their in-flight outcome is unknown. */
-  reconcileInterruptedRuns(taskHasUnresolved?: (unit: WorkUnit) => boolean): void {
+  reconcileInterruptedRuns(taskHasUnresolved?: (unit: WorkUnit) => boolean | { toolName?: string; completedAt?: string }): void {
     for (const u of this.state.units.filter((x) => x.status === "RUNNING")) {
       u.unknownResumes++;
+      const unresolved = taskHasUnresolved?.(u);
       if (u.unknownResumes > this.state.policy.unknownResumeBudget) {
         this.block(u, {
           cause: "INTERRUPTED",
@@ -739,12 +740,17 @@ export class ConvergenceScheduler {
           question: `${u.title} was interrupted mid-run ${u.unknownResumes} times. Resume it again, or stop?`,
           options: [{ label: "resume again", action: { kind: "retry" } }],
         });
-      } else if (taskHasUnresolved?.(u)) {
+      } else if (unresolved) {
         // Never schedule a unit whose persisted task still holds an unresolved operation ahead of operator authorization.
+        const detail = typeof unresolved === "object" ? unresolved : {};
+        const toolName = detail.toolName || "?";
+        const what = detail.completedAt
+          ? "finished, but its result was not saved before the process stopped"
+          : "was in flight when the process stopped";
         this.block(u, {
           cause: "INTERRUPTED",
-          reason: "interrupted run has an unresolved operation in its durable task state",
-          question: `${u.title}: its task has an unresolved operation that may have taken effect. Inspect the effects and continue, or stop?`,
+          reason: `tool ${toolName} ${what}`,
+          question: `${u.title}: tool '${toolName}' may have partially run before Nexus stopped. Inspect and continue, or stop?`,
           options: [
             { label: "continue after inspection", action: { kind: "retry" } },
             { label: "stop the operation", action: { kind: "cancel_operation" } },

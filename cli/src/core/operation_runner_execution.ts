@@ -46,7 +46,7 @@ function operatorDecisionCoversUnresolved(
 ): boolean {
   const decision = ctx.operatorDecision;
   if (decision?.restart) return true;
-  if (decision && (/continue after inspection/i.test(decision.label) || /^continue\b/i.test(decision.label))) return true;
+  if (decision && /^continue after inspection$/i.test(decision.label)) return true;
   if (state?.decisionHistory?.some((entry) =>
     entry.invocationId === op.invocationId
     && (op.seq === undefined || entry.seq === op.seq)
@@ -290,18 +290,27 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
     };
   }
 
-  /** Whether the persisted durable task still holds an unresolved side-effect operation. */
-  taskHasUnresolvedOperation(taskId: string): boolean {
+  private taskStateForUnresolvedGate(taskId: string): DurableTaskState | undefined {
     try {
       const workspace = this.opts.baseConfig.workspace ?? process.cwd();
       const identity = WorkspacePath.fromSelectedWorkspace(path.resolve(workspace));
       const manager = new DurableStateManager({ workspacePaths: [identity] });
-      if (!manager.hasTaskState(taskId)) return false;
-      const state = manager.loadTaskState(taskId);
-      return isUnresolvedOperation(state.currentOperation);
+      if (!manager.hasTaskState(taskId)) return undefined;
+      return manager.loadTaskState(taskId);
     } catch {
-      return false;
+      return undefined;
     }
+  }
+
+  /** Whether the persisted durable task still holds an unresolved side-effect operation. */
+  taskHasUnresolvedOperation(taskId: string): boolean {
+    return isUnresolvedOperation(this.taskStateForUnresolvedGate(taskId)?.currentOperation);
+  }
+
+  taskUnresolvedOperationDetails(taskId: string): { toolName?: string; completedAt?: string } | undefined {
+    const op = this.taskStateForUnresolvedGate(taskId)?.currentOperation;
+    if (!isUnresolvedOperation(op)) return undefined;
+    return { ...(op.toolName ? { toolName: op.toolName } : {}), ...(op.completedAt ? { completedAt: op.completedAt } : {}) };
   }
 
   configFor(resource: ResourceDescriptor, unit?: WorkUnit, workspace?: string): HarnessConfig {
