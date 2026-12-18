@@ -619,6 +619,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const tdd = Boolean(options.tdd);
   const verifierTimeoutRaw = Number(effectiveSetting("NEXUS_VERIFIER_TIMEOUT_SECS"));
   const verifierTimeoutSecs = Number.isFinite(verifierTimeoutRaw) && verifierTimeoutRaw > 0 ? verifierTimeoutRaw : undefined;
+  const retainDeniedDiffs = configuredRetainDeniedDiffs(options);
   const taskClass = effectiveSetting("NEXUS_TASK_CLASS") || effectiveSetting("LOCAL_LLM_TASK_CLASS") || undefined;
   const plannerTaskClass = effectiveSetting("PLANNER_TASK_CLASS") || undefined;
   return {
@@ -666,6 +667,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(anthropicThinkingBudget ? { anthropicThinkingBudget } : {}),
     ...(Object.keys(operationPolicy).length ? { operationPolicy } : {}),
+    ...(retainDeniedDiffs !== undefined ? { approval: { retainDeniedDiffs } } : {}),
     ...(options.step ? { step: true } : {}),
   };
 }
@@ -933,6 +935,57 @@ function executionSettings(): Record<string, number> {
     result[key] = value;
   }
   return result;
+}
+
+function approvalSettingsFromToml(): { retain_denied_diffs?: boolean } {
+  const file = path.join(operatorConfigHome(), ".config", "nexus", "nexus.toml");
+  let link: fs.Stats;
+  try {
+    link = fs.lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(`Cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  let stat: fs.Stats = link;
+  if (link.isSymbolicLink()) {
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      throw new Error(`${file} is a link to a file that does not exist`);
+    }
+  }
+  if (!stat.isFile() || stat.size > 256 * 1024) throw new Error(`Expected ${file} to be a regular nexus.toml of at most 256 KiB`);
+  let settings: unknown;
+  try {
+    settings = parseToml(fs.readFileSync(file, "utf8")).approval;
+  } catch (error) {
+    throw new Error(`Cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (settings === undefined) return {};
+  if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error(`Invalid [approval] table in ${file}`);
+  const result: { retain_denied_diffs?: boolean } = {};
+  for (const [key, value] of Object.entries(settings)) {
+    if (key !== "retain_denied_diffs" || typeof value !== "boolean") {
+      throw new Error(`Invalid approval setting '${key}' in ${file}`);
+    }
+    result.retain_denied_diffs = value;
+  }
+  return result;
+}
+
+function configuredRetainDeniedDiffs(options: Record<string, unknown>): boolean | undefined {
+  const optApproval = options.approval && typeof options.approval === "object" && !Array.isArray(options.approval)
+    ? (options.approval as { retainDeniedDiffs?: unknown }).retainDeniedDiffs
+    : undefined;
+  const direct = optApproval !== undefined ? optApproval : options.retainDeniedDiffs;
+  if (typeof direct === "boolean") return direct;
+  const envRaw = operatorSetting("NEXUS_APPROVAL_RETAIN_DENIED_DIFFS")?.trim().toLowerCase();
+  if (envRaw !== undefined && envRaw !== "") {
+    if (["1", "true", "yes", "on"].includes(envRaw)) return true;
+    if (["0", "false", "no", "off"].includes(envRaw)) return false;
+    throw new Error(`Invalid NEXUS_APPROVAL_RETAIN_DENIED_DIFFS '${envRaw}': expected true or false.`);
+  }
+  return approvalSettingsFromToml().retain_denied_diffs;
 }
 
 export function continuationBudget(options: any): ContinuationBudget | undefined {

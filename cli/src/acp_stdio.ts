@@ -376,9 +376,11 @@ export class AcpStdioServer {
             if (["user", "steering", "assistant"].includes(String(value.role))) return true;
             if (value.role === "tool") return (value.tool === undefined || typeof value.tool === "string") &&
               (value.toolCallId === undefined || typeof value.toolCallId === "string") &&
-              (value.status === undefined || ["pending", "completed", "failed"].includes(String(value.status)));
+              (value.approvalId === undefined || typeof value.approvalId === "string") &&
+              (value.status === undefined || ["pending", "completed", "failed", "denied"].includes(String(value.status)));
             if (value.role === "tool_result") return typeof value.toolCallId === "string" &&
-              (value.status === undefined || ["completed", "failed"].includes(String(value.status)));
+              (value.approvalId === undefined || typeof value.approvalId === "string") &&
+              (value.status === undefined || ["completed", "failed", "denied"].includes(String(value.status)));
             return value.role === "outcome" && (value.heading === undefined || typeof value.heading === "string") &&
               (value.text === undefined || typeof value.text === "string");
           })));

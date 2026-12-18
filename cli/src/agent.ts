@@ -65,6 +65,8 @@ import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
+import type { SessionApprovalSink } from "./core/denied_approvals.js";
+import { defaultSessionsDir } from "./session.js";
 import {
   EngineeringReviewStore,
   runIndependentEngineeringReview,
@@ -326,6 +328,7 @@ export class AutonomousAgent {
   private worktreeDelegatedTurnInProgress: boolean = false;
   private managedWorktreeWorkspaceSwitch: boolean = false;
   private flightRecorder?: FlightRecorder;
+  private approvalSink?: SessionApprovalSink;
   private traceRecorder?: LocalTraceRecorder;
   private traceSessionId?: string;
   private traceContextSessionId?: string;
@@ -2412,6 +2415,12 @@ export class AutonomousAgent {
   /** Bind the durable session diff ledger to the active session ID and sessions directory. */
   public bindSessionDiff(sessionId: string, sessionsDir?: string): void {
     if (sessionsDir) this.sessionsDirOverride = sessionsDir;
+    const resolvedDir = sessionsDir ?? this.sessionsDirOverride ?? defaultSessionsDir();
+    this.approvalSink = {
+      sessionId,
+      sessionsDir: resolvedDir,
+      seq: this.approvalSink?.sessionId === sessionId ? this.approvalSink.seq : 0,
+    };
     this.sessionDiff.rebind(sessionId, sessionsDir);
     this.engineeringReviewStore?.rebind(sessionId, sessionsDir);
     this.bridge.getConcurrencyCoordinator().setSessionId(sessionId, sessionsDir);
@@ -5824,6 +5833,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.traceSessionId = this.traceContextSessionId;
     this.traceDisabled = parent.traceDisabled;
     this.activeTraceSpanId = parent.activeTraceSpanId;
+    this.approvalSink = parent.approvalSink;
   }
 
   private safeEndTraceSpan(span: SpanHandle | undefined, status: TraceStatus, attributes?: TraceAttributes): void {

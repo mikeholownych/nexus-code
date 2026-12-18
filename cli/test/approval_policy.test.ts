@@ -16,6 +16,17 @@ import { ApprovalPolicy } from "../src/core/approval_policy.js";
 import { runDoctor, renderDoctorText } from "../src/doctor.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer } from "../src/sidecar.js";
+import { SessionManager } from "../src/session.js";
+import { buildSessionExport } from "../src/session_export.js";
+import { scanSessions } from "../src/core/retention.js";
+import {
+  MAX_DENIED_APPROVAL_RECORD_BYTES,
+  appendDeniedApprovalRecord,
+  buildDeniedApprovalRecord,
+  computeConfinedBeforeSha256,
+  isValidSessionPersistenceId,
+  readDeniedApprovalRecords,
+} from "../src/core/denied_approvals.js";
 import { startGateway } from "./helpers/provider_fixture.js";
 
 const EXPECTED: Record<string, EffectClass> = {
@@ -354,6 +365,116 @@ describe("posture reporting in doctor and sidecar", () => {
       assert.equal(stateEvt.posture.sandbox, "off");
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("denied approval companion persistence and export unit invariants", () => {
+  test("validates session IDs, bounds records to 64 KiB, redacts secrets, and exports denied diffs", () => {
+    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-denied-unit-ws-"));
+    const sessionsDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-denied-unit-sessions-"));
+    try {
+      assert.equal(isValidSessionPersistenceId("session_20261218_120000_unit01"), true);
+      assert.equal(isValidSessionPersistenceId("../escape"), false);
+      assert.equal(isValidSessionPersistenceId("index.json"), false);
+
+      fs.writeFileSync(path.join(ws, "tariff.ts"), "export const rate = 10;\n");
+      const sha = computeConfinedBeforeSha256(ws, "tariff.ts");
+      assert.match(sha ?? "", /^[a-f0-9]{64}$/);
+      assert.equal(computeConfinedBeforeSha256(ws, "../outside.ts"), undefined);
+
+      const secret = ["sk", "proj", "A9b8C7d6E5f4G3h2I1j0K9l8M7n6O5p4Q3r2"].join("-");
+      const sid = "session_20261218_120000_unit01";
+      const appended = appendDeniedApprovalRecord(sessionsDir, sid, {
+        approvalId: "approval-1",
+        turnId: "turn-u1",
+        callId: "call_u1",
+        actor: "subagent",
+        subagentProfile: "implementer",
+        tool: "edit_file",
+        args: {
+          path: "tariff.ts",
+          old_content: "export const rate = 10;\n",
+          new_content: `export const rate = 25;\nexport const token = "${secret}";\n`,
+        },
+        workspace: ws,
+        retainDeniedDiffs: true,
+      });
+      assert.ok(appended);
+      assert.equal(appended.beforeSha256, sha);
+      assert.equal(appended.proposedDiffPreview?.includes(secret), false);
+
+      const huge = buildDeniedApprovalRecord({
+        approvalId: "approval-2",
+        turnId: "turn-u2",
+        callId: "call_u2",
+        actor: "agent",
+        tool: "write_file",
+        args: { path: "big.ts", content: "export const row = 1;\n".repeat(4000) },
+        workspace: ws,
+      });
+      assert.ok(Buffer.byteLength(huge.serializedLine, "utf8") <= MAX_DENIED_APPROVAL_RECORD_BYTES);
+      assert.equal(huge.record.truncated, true);
+
+      const omitted = buildDeniedApprovalRecord({
+        approvalId: "approval-3",
+        turnId: "turn-u3",
+        callId: "call_u3",
+        actor: "agent",
+        tool: "run_command",
+        args: { command: "rm -rf build" },
+        workspace: ws,
+        retainDeniedDiffs: false,
+      });
+      assert.equal("proposedDiffPreview" in omitted.record, false);
+
+      const loaded = readDeniedApprovalRecords(sessionsDir, sid);
+      assert.equal(loaded.length, 1);
+      assert.equal(loaded[0].approvalId, "approval-1");
+
+      const sm = new SessionManager(sessionsDir);
+      sm.saveSession({
+        id: sid,
+        title: "Unit export check",
+        workspace: ws,
+        model: "m",
+        messages: [
+          { role: "user", content: "Update tariff" },
+          {
+            role: "assistant",
+            content: "",
+            tool_calls: [{
+              id: "call_u1",
+              type: "function",
+              function: { name: "edit_file", arguments: JSON.stringify({ path: "tariff.ts" }) },
+            }],
+          },
+          { role: "tool", tool_call_id: "call_u1", name: "edit_file", content: "Error executing edit_file: User cancelled execution." },
+        ],
+      });
+      const saved = sm.loadSession(sid)!;
+      assert.ok(saved);
+      fs.writeFileSync(path.join(sessionsDir, `${sid}.diff-ledger.json`), '{"turns":[]}\n');
+      fs.mkdirSync(path.join(sessionsDir, `${sid}.diffs`), { recursive: true });
+      fs.writeFileSync(path.join(sessionsDir, `${sid}.diffs`, "e1.diff"), "--- a/tariff.ts\n+++ b/tariff.ts\n");
+
+      const exp = buildSessionExport(sm, saved);
+      assert.match(exp.markdown, /tariff\.ts/);
+      assert.match(exp.markdown, /\+export const rate = 25;/);
+      assert.equal(exp.markdown.includes(secret), false);
+
+      const scanned = scanSessions(sessionsDir);
+      assert.equal(scanned.items.length, 1, "companion .diff-ledger.json must not be scanned as a primary session");
+      assert.equal(scanned.items[0].associatedFiles.length >= 3, true);
+
+      assert.throws(() => sm.deleteSession("../escape"), /not a safe persistence name/);
+      assert.equal(sm.deleteSession(sid), true);
+      assert.equal(fs.existsSync(path.join(sessionsDir, `${sid}.approvals.jsonl`)), false);
+      assert.equal(fs.existsSync(path.join(sessionsDir, `${sid}.diff-ledger.json`)), false);
+      assert.equal(fs.existsSync(path.join(sessionsDir, `${sid}.diffs`)), false);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(sessionsDir, { recursive: true, force: true });
     }
   });
 });

@@ -2131,11 +2131,12 @@ export class InteractiveRepl {
 
                 console.log(pc.bold(pc.cyan(`\n=== Recent Tool Execution Audit Log (last ${records.length}) ===\n`)));
                 for (const r of records) {
-                  const status = r.success ? pc.green("PASS") : pc.red("FAIL");
+                  const status = r.status === "DENIED" ? pc.red("DENIED") : r.success ? pc.green("PASS") : pc.red("FAIL");
                   const time = pc.gray(r.timestamp?.slice(11, 19) || "");
                   const dur = pc.yellow(`${r.duration_ms || 0}ms`.padStart(6));
-                  const tool = pc.bold(pc.cyan(r.tool.padEnd(16)));
-                  console.log(`[${time}] [${status}] ${tool} (${dur})`);
+                  const tool = pc.bold(pc.cyan(String(r.tool || "").padEnd(16)));
+                  const extra = [r.targetPath, r.denialReason ? `(${r.denialReason})` : ""].filter(Boolean).join(" ");
+                  console.log(`[${time}] [${status}] ${tool} (${dur})${extra ? ` ${extra}` : ""}`);
                   if (r.error) {
                     console.log(`  ${pc.red("Error:")} ${formatDiagnosticForOutput(r.error)}`);
                   }

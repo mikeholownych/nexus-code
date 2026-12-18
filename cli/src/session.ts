@@ -15,6 +15,7 @@ import {
   UnsupportedSchemaVersionError,
 } from "./core/state.js";
 import { withStateStoreGuard } from "./core/state_store_guard.js";
+import { isValidSessionPersistenceId, readDeniedApprovalRecords, type DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { isManagedWorktreePath, isNamedWorktreePath, protectArchivedMessages } from "./core/persistence_protection.js";
 import { insertedBlockPresent, isCompactionRecord } from "./core/compaction_record.js";
@@ -559,6 +560,37 @@ export class SessionManager {
 
   public getSessionsDir(): string {
     return this.sessionsDir;
+  }
+
+  /** Denied-approval records (`<id>.approvals.jsonl`): bounded, redacted, empty when none or unreadable. */
+  public readDeniedApprovals(sessionId: string): DeniedApprovalRecord[] {
+    return readDeniedApprovalRecords(this.sessionsDir, sessionId);
+  }
+
+  /**
+   * Removes one session: its record and every companion (messages, history archive, approvals, diff ledger, review
+   * files, `.diffs/`), then its index entry. The id must be a safe persistence name; nothing outside the store is touched.
+   * Returns false when nothing of that session existed.
+   */
+  public deleteSession(sessionId: string): boolean {
+    if (!isValidSessionPersistenceId(sessionId)) throw new Error("Session identity is not a safe persistence name");
+    return withStateStoreGuard(this.sessionsDir, () => {
+      const deleted = this.stateManager.deleteTaskState(sessionId);
+      try {
+        const indexPath = this.getIndexPath();
+        if (fs.existsSync(indexPath)) {
+          const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
+          if (raw && raw.version === 1 && raw.sessions && typeof raw.sessions === "object" && sessionId in raw.sessions) {
+            delete raw.sessions[sessionId];
+            raw.updatedAt = new Date().toISOString();
+            writePrivateFile(indexPath, JSON.stringify(raw, null, 2));
+          }
+        }
+      } catch {
+        // A stale index entry is rebuilt from the files on the next listing.
+      }
+      return deleted;
+    });
   }
 
   public getIndexPath(): string {
