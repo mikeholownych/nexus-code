@@ -186,6 +186,10 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[DONE - codex] [owner: codex] DR116 D235–D238** Follow DR01 (#1397). Scope `cli/src/checkpoint.ts`, `cli/test/checkpoint_restore.test.ts`, `docs/v1.4.2/PLAN.md`. Resolve exact checkpoint IDs first. Refuse ambiguous requests, protected Git collisions and incompatible restore modes before changing files or index. Implementation 093e4ee8f and 07837d9b8.
+
+Ten new cases reproduced failures. First run 120 passed and one message mismatch per Node. After restoring destination wording, all six checkpoint files passed 121/121 per Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree 335674f1e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[IN_PROGRESS - codex] [owner: codex] DM1 · Preserve newer worktree bindings** from `da4ac8588`. Scope `cli/src/core/state.ts`, `cli/test/task_state_v2.test.ts`, `docs/v1.4.2/PLAN.md`. Refuse incompatible binding versions before migration, journal changes, quarantine or replacement. Keep schema definitions unchanged. Direct probes at `0a1446a26` passed 36/36 version checks and 15/15 compatibility controls on both Node 22 and 24. Workspace execution pending.
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 Rust codec** from `b8f23fc22`. Scope `core/Cargo.toml`, `core/src/memory.rs`, `core/src/lib.rs`, `core/tests/memory_codec.rs`, `docs/v1.4.2/PLAN.md`. Only the four memory_v1 wire types and bounded validation belong here. The TypeScript owner retains filesystem access, trust, provenance, admission and atomic writes. Enable serde_json raw_value for exact JS confidence parsing and canonical decimal output, including 1 and 1e-6, without changing field types.
