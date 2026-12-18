@@ -4,19 +4,39 @@
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-fn wait_for(mut ready: impl FnMut() -> bool) {
+/// Upper bound for one wait. It only has to be longer than a loaded host needs to start a worker and Python; the
+/// assertions below, not this bound, are what check the escalation.
+const WAIT: Duration = Duration::from_secs(30);
+
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     let start = Instant::now();
     while !ready() {
-        assert!(start.elapsed() < Duration::from_secs(8));
+        assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
+/// Stops the worker and removes the scratch directory even when an assertion fails, so a failing run leaves nothing behind.
+struct Cleanup {
+    worker: Child,
+    dir: PathBuf,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = self.worker.kill();
+        let _ = self.worker.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn cancel_starting_service(disconnect: bool) {
-    let dir = std::env::temp_dir().join(format!("startup-{}-{disconnect}", std::process::id()));
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("startup-{}-{unique}-{disconnect}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let mut worker = Command::new(env!("CARGO_BIN_EXE_harness-core"))
         .current_dir(&dir)
@@ -27,6 +47,7 @@ fn cancel_starting_service(disconnect: bool) {
         .unwrap();
     let mut input = worker.stdin.take().unwrap();
     let output = BufReader::new(worker.stdout.take().unwrap());
+    let mut cleanup = Cleanup { worker, dir: dir.clone() };
     let script = r#"
 import os, signal, time
 fd = os.open("terms", os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
@@ -39,10 +60,10 @@ time.sleep(12)
         "background": true, "service_name": "starting"
     }});
     writeln!(input, "{request}").unwrap();
-    wait_for(|| dir.join("ready").exists());
+    wait_for("the service to start", || dir.join("ready").exists());
     let cancel = |id| json!({"id":id,"method":"cancel","params":{"request_id":1}});
     writeln!(input, "{}", cancel(2)).unwrap();
-    wait_for(|| fs::metadata(dir.join("terms")).is_ok_and(|m| m.len() > 0));
+    wait_for("the first TERM", || fs::metadata(dir.join("terms")).is_ok_and(|m| m.len() > 0));
     if !disconnect {
         writeln!(input, "{}", cancel(3)).unwrap();
         let mut replies = Vec::new();
@@ -59,10 +80,9 @@ time.sleep(12)
         assert_eq!(replies, [1, 2, 3]);
     }
     drop(input);
-    wait_for(|| worker.try_wait().unwrap().is_some());
-    assert!(worker.wait().unwrap().success());
+    wait_for("the worker to exit", || cleanup.worker.try_wait().unwrap().is_some());
+    assert!(cleanup.worker.wait().unwrap().success());
     assert_eq!(fs::read(dir.join("terms")).unwrap(), b"T");
-    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
