@@ -111,6 +111,16 @@ Record per-phase evidence under `docs/evidence/v1.4.2/GOAL<n>/<attempt>/`. Keep 
 
 Write failing controls with each phase. Record results under `docs/evidence/v1.4.2/RULES<n>/<attempt>/`. At intake review the proposed compatibility mode, config authority, budget ceilings and pre-receipt coverage. Serialize shared changes to Git helpers, config, agent, verification, sidecar and inspector modules.
 
+DR66 scope update — Also cover `cli/test/convergence_invariants.test.ts` after #1448 exposed an appended synthetic count that made the verifier a compound shell expression.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR66 D127–128** from `da4ac8588`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Require test selection and case execution evidence before crediting a declared product.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR67 D129–131** after #1447 at `d8fc55508`. Scope `cli/src/tester.ts`, `cli/test/verification_binding.test.ts` and `docs/v1.4.2/PLAN.md`. Count each unittest and TAP report independently and recognize quiet pytest summaries.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR68 D132–133** after DR67 at `2850aff38`. Scope `cli/src/tester.ts`, `cli/test/tester_discovery.test.ts` and `docs/v1.4.2/PLAN.md`. Honor pytest configuration and pass only supported npm test filters.
+
+**[IN_PROGRESS - codex] [owner: codex] C2 · DR69 D134–136** after DR68 at `79645e3e6`. Scope `cli/src/tester.ts`, `cli/test/cs4_shell_audit.test.ts`, `cli/test/verifier_timeout.test.ts` and `docs/v1.4.2/PLAN.md`. Keep verifier group ownership through cleanup and report the supervisor timeout decision separately. Preserve the per-operation default under `docs/EXECUTION_LIMITS_V1_4_2.md:28`.
+
 ## Operator priorities
 
 **[IN_PROGRESS - codex] [owner: codex] DR75 · D148–149** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/composer.rs`, `core/src/bin/nexus_tui/live_view.rs` as needed, `docs/v1.4.2/PLAN.md` and DR75 evidence. Restore grapheme boundaries and stable explicit newline layout.
@@ -205,6 +215,8 @@ Run [combined qualification](ACCEPTANCE.md#continuity-and-quality-qualification)
 - **M1 · P0 · GOAL2–3, stages 0–2.** Extend `core/state.ts`, `session.ts`, `core/durable_file.ts`, `core/operation_runner_persistence.ts`, `core/objective.ts` and `agent.ts`. Rebuild the same working set after two compactions, restart, `--resume` and `--continue`. Compare IDs, outstanding checks, edits, blockers and opt-in usage. Kill between archive, operation and session commits. Require a consistent revision or an explicit recovery stop, zero duplicate effects and no charge for downtime.
 - **M2 · P1 · RULES1–2, stages 1–2.** Extend `knowledge.ts`, `knowledge_suggestions.ts`, `knowledge_session_evidence.ts`, `core/persistence_protection.ts` and `core/context_inventory.ts`. Test private/global and project isolation, legacy shadowing, concurrent replacement, tombstones, stale sources, symlinks, secret removal and byte/token boundaries. Replaying an observation twice must yield one active entry and no automatic repository write.
 - **M3 · P1 · after M1 and Q1, stages 2–3.** Connect `core/spine_handlers.ts`, `core/operation_runner_execution.ts`, `core/findings.ts` and `knowledge_operation_evidence.ts`. Replay parallel research and review results in reversed order and after restart. Require identical bounded findings, no raw transcript, no duplicate suggestions, no lost dissent and zero knowledge promotion from a denied, malformed or stale child.
+
+**[IN_PROGRESS - codex] [owner: codex] DR28 D50, D54** from `da4ac8588`. Scope `install.sh`, `cli/src/upgrade.ts`, `cli/src/upgrade_journal.ts`, `scripts/installer-smoke.sh`, `cli/test/upgrade.test.ts`, `cli/test/upgrade_transaction_recovery.test.ts` and `docs/v1.4.2/PLAN.md`. All launcher writers use exclusive `lib/nexus/.upgrade.lock` ownership with PID and token before inspecting mutable state. Only the matching owner releases the lock. Keep stale recovery under the existing reclaim guard.
 
 ### DX
 

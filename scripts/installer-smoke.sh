@@ -15,6 +15,19 @@ export NEXUS_VERIFY_ATTESTATION=0
 mkdir -p "$TMP/release/download/$VERSION" "$TMP/prefix/bin"
 cp "$ARCHIVE" "$TMP/release/download/$VERSION/$NAME"
 (cd "$TMP/release/download/$VERSION" && sha256sum "$NAME" > SHA256SUMS)
+# A live upgrade can own the prefix before publishing its journal.
+mkdir -p "$TMP/prefix/lib/nexus"
+lock="$TMP/prefix/lib/nexus/.upgrade.lock"
+printf '{"pid":%s,"token":"fixture"}' "$$" > "$lock"
+cp "$lock" "$TMP/expected-lock"
+if NEXUS_PREFIX="$TMP/prefix" sh "$INSTALLER" --force --binary "$ARCHIVE" > "$TMP/locked.out" 2>&1; then
+  echo "installer ignored a live upgrade lock" >&2
+  exit 1
+fi
+grep -q 'upgrade lock' "$TMP/locked.out"
+cmp "$TMP/expected-lock" "$lock"
+[ ! -e "$TMP/prefix/lib/nexus/$VERSION" ] && [ ! -L "$TMP/prefix/bin/nexus" ] || exit 1
+rm "$lock"
 # Create the log before starting the server: the backgrounded redirect may not have created it by the
 # first poll, and under `set -e` a failed sed on a missing file aborts the script (exit 2).
 : > "$TMP/http.log"
