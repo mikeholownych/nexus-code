@@ -352,7 +352,9 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
     } catch (err) {
       if (!(err instanceof WorktreeError)) throw err;
       postMergeDrift = err.message;
-      notes.push(`Warning: ${err.message} after the fast-forward; inspect both checkouts. The merge itself is done.`);
+      // The check's own wording advises retrying; after a fast-forward a retry would be wrong.
+      const drift = err.message.replace(/; inspect both checkouts before retrying$/, "");
+      notes.push(`Warning: ${drift} after the fast-forward; inspect both checkouts. The merge itself is done.`);
     }
   }
 

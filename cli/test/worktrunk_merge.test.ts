@@ -1124,6 +1124,7 @@ test("DR95: drift after the fast-forward still reports the merge, records the wa
       assert.equal(result.success, true, result.output);
       assert.match(result.output, /Fast-forwarded/);
       assert.match(result.output, /Warning:.*after the fast-forward.*The merge itself is done/);
+      assert.doesNotMatch(result.output, /before retrying/, "a finished merge must not tell the user to retry");
       git(f.repo, "merge-base", "--is-ancestor", source, "main");
       assert.ok(fs.existsSync(dir), "the source worktree is kept");
       const reg = readRegistry(path.join(f.repo, ".git")).registry;
