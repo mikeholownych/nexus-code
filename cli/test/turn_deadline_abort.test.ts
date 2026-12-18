@@ -41,14 +41,15 @@ test("the active turn deadline aborts pending inference and reports budget exhau
 test("the active turn deadline cancels a running shell tool without a later side effect", { timeout: 20_000 }, async () => {
   const gateway = await startGateway(() => ({
     kind: "tools",
-    calls: [{ name: "run_command", args: { command: "sleep 5; printf late > deadline-side-effect.txt", timeout_secs: 30 } }],
+    calls: [{ name: "run_command", args: { command: "trap 'printf terminated > deadline-stopped.txt; exit 143' TERM; sleep 5; printf late > deadline-side-effect.txt", timeout_secs: 30 } }],
   }));
   const workspace = makeRepo();
   const config: HarnessConfig = {
     endpoint: gateway.url,
     model: "m",
     maxSteps: 2,
-    continuation: { ...DEFAULT_CONTINUATION, maxTurnMinutes: 1 / 60 },
+    // Allow the command worker to finish its handshake and enter the shell.
+    continuation: { ...DEFAULT_CONTINUATION, maxTurnMinutes: 2 / 60 },
     temperature: 0,
     workspace,
     shell: "bash",
@@ -62,7 +63,13 @@ test("the active turn deadline cancels a running shell tool without a later side
     const result = await agent.runTurn("Run the slow shell command.");
     assert.equal(result.execution, "LIMIT_REACHED");
     assert.equal(result.reason, "TIME_BUDGET_EXHAUSTED");
-    assert.ok(Date.now() - started < 3_000, "the deadline must terminate the in-flight command promptly");
+    // The shell exits on TERM. The worker keeps its group identity through the
+    // two-second escalation window so descendants cannot outlive cancellation.
+    const stopped = `${workspace}/deadline-stopped.txt`;
+    assert.equal(fs.readFileSync(stopped, "utf8"), "terminated");
+    const terminationMs = fs.statSync(stopped).mtimeMs - started;
+    assert.ok(terminationMs >= 0 && terminationMs < 3_000, `late shell termination: ${terminationMs} ms`);
+    assert.ok(Date.now() - started < 5_000, "cleanup exceeded the cancellation grace and scheduling margin");
     await new Promise((resolve) => setTimeout(resolve, Math.max(0, 5_500 - (Date.now() - started))));
     assert.equal(fs.existsSync(`${workspace}/deadline-side-effect.txt`), false, "the cancelled command must not write after the turn ended");
   } finally {
