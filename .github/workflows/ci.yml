@@ -23,9 +23,20 @@ concurrency:
 # The required checks are `test-matrix (22)`, `test-matrix (24)` and `linux-x86_64`. `test-matrix` aggregates the
 # gates that are not the CLI suite (`test-gates`), four CLI shard legs per Node version, source-complete changed-line
 # coverage (`diff-coverage`), and the macOS arm64 Rust plus CLI unit tier. cli/test/release_workflow_parity.test.ts pins this structure.
+# Runner placement. The jobs run on self-hosted runners, selected by their full label set (a bare `self-hosted` would match
+# any of them): Linux x86_64 for the Linux jobs and macOS ARM64 for macos-arm64. A pull request from a fork runs on a
+# GitHub-hosted runner instead, so a contributor's code never reaches a self-hosted host. This is a public repository, and
+# the first_time_contributors approval policy lets anyone with a merged change run workflows without approval. The Linux
+# jobs install packages with sudo, replace /usr/bin/node and mount a tmpfs, so they need a dedicated runner host that
+# tolerates that, and one runner at a time: two runners on one host would overwrite each other's Node version and mount.
+# macos-arm64 needs rustup on the runner. The release workflow stays on GitHub-hosted runners.
+# test-shard stays on a GitHub-hosted ubuntu-22.04 runner for now: the CLI suite is not clean on Ubuntu 24.04, which the
+# self-hosted runners run (https://github.com/mikeholownych/nexus-code/issues/1502). Move it back when that issue is closed.
+# The cargo-tools caches include runner.environment in their key: actions/cache stores a path outside the workspace relative
+# to it, so a cache saved on a hosted runner restores into the wrong directory on a self-hosted one, whose workspace is deeper.
 jobs:
   test-gates:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ fromJSON(github.event.pull_request.head.repo.fork && '["ubuntu-22.04"]' || '["self-hosted","Linux","X64"]') }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -49,6 +60,9 @@ jobs:
         run: |
           root=/mnt/nexus-eval-ci
           sudo install -d -o "$USER" -g "$USER" -m 0711 "$root"
+          # A persistent self-hosted runner keeps the previous job's mount: unmount it, or the mounts stack and the
+          # evaluator refuses an ambiguous storage boundary. On a fresh hosted runner nothing is mounted.
+          while findmnt -rn "$root" >/dev/null; do sudo umount "$root" || sudo umount -l "$root"; done
           sudo mount -t tmpfs -o size=128m,mode=0711,uid="$(id -u)",gid="$(id -g)" nexus-eval-ci "$root"
           echo "NEXUS_EVAL_TEST_WORKSPACE_ROOT=$root" >> "$GITHUB_ENV"
           runtime_root=/opt/nexus-eval-ci-runtime
@@ -67,6 +81,9 @@ jobs:
           case "$npm_root" in */lib/node_modules/npm) ;; *) echo "Unexpected setup-node npm package path" >&2; exit 1 ;; esac
           test -f "$npm_root/package.json"
           sudo install -o root -g root -m 0755 "$node_runtime" /usr/bin/node
+          # Start from an empty directory: a persistent runner keeps the previous job's npm, and copying over it
+          # overlays two npm versions (a stale nested minipass shadows the new one and npm exits 1 silently).
+          sudo rm -rf /usr/lib/nexus-ci/npm
           sudo install -d -o root -g root -m 0755 /usr/lib/nexus-ci/npm
           sudo cp -a "$npm_root/." /usr/lib/nexus-ci/npm/
           sudo chown -hR root:root /usr/lib/nexus-ci/npm
@@ -146,6 +163,9 @@ jobs:
         run: |
           root=/mnt/nexus-eval-ci
           sudo install -d -o "$USER" -g "$USER" -m 0711 "$root"
+          # A persistent self-hosted runner keeps the previous job's mount: unmount it, or the mounts stack and the
+          # evaluator refuses an ambiguous storage boundary. On a fresh hosted runner nothing is mounted.
+          while findmnt -rn "$root" >/dev/null; do sudo umount "$root" || sudo umount -l "$root"; done
           sudo mount -t tmpfs -o size=128m,mode=0711,uid="$(id -u)",gid="$(id -g)" nexus-eval-ci "$root"
           echo "NEXUS_EVAL_TEST_WORKSPACE_ROOT=$root" >> "$GITHUB_ENV"
           runtime_root=/opt/nexus-eval-ci-runtime
@@ -164,6 +184,9 @@ jobs:
           case "$npm_root" in */lib/node_modules/npm) ;; *) echo "Unexpected setup-node npm package path" >&2; exit 1 ;; esac
           test -f "$npm_root/package.json"
           sudo install -o root -g root -m 0755 "$node_runtime" /usr/bin/node
+          # Start from an empty directory: a persistent runner keeps the previous job's npm, and copying over it
+          # overlays two npm versions (a stale nested minipass shadows the new one and npm exits 1 silently).
+          sudo rm -rf /usr/lib/nexus-ci/npm
           sudo install -d -o root -g root -m 0755 /usr/lib/nexus-ci/npm
           sudo cp -a "$npm_root/." /usr/lib/nexus-ci/npm/
           sudo chown -hR root:root /usr/lib/nexus-ci/npm
@@ -201,7 +224,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin
-          key: cargo-tools-ci-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-audit-0.22.2-deny-0.20.2-cyclonedx-rust-0.5.9-cyclonedx-cli-0.33.1
+          key: cargo-tools-ci-${{ runner.os }}-${{ runner.environment }}-${{ hashFiles('rust-toolchain.toml') }}-audit-0.22.2-deny-0.20.2-cyclonedx-rust-0.5.9-cyclonedx-cli-0.33.1
       - name: Add Cargo tools to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install pinned security and SBOM test tools
@@ -240,7 +263,7 @@ jobs:
           overwrite: true
 
   macos-arm64:
-    runs-on: macos-15
+    runs-on: ${{ fromJSON(github.event.pull_request.head.repo.fork && '["macos-15"]' || '["self-hosted","macOS","ARM64"]') }}
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: 2
@@ -272,7 +295,7 @@ jobs:
   test-matrix:
     needs: [test-gates, test-shard, diff-coverage, macos-arm64]
     if: ${{ always() }}
-    runs-on: ubuntu-22.04
+    runs-on: ${{ fromJSON(github.event.pull_request.head.repo.fork && '["ubuntu-22.04"]' || '["self-hosted","Linux","X64"]') }}
     timeout-minutes: 5
     strategy:
       fail-fast: false
@@ -296,7 +319,7 @@ jobs:
           test "$MACOS_RESULT" = success
 
   linux-x86_64:
-    runs-on: ubuntu-22.04
+    runs-on: ${{ fromJSON(github.event.pull_request.head.repo.fork && '["ubuntu-22.04"]' || '["self-hosted","Linux","X64"]') }}
     timeout-minutes: 120
     env:
       NEXUS_BUILD_CONTAINER_IMAGE: rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb
@@ -318,6 +341,9 @@ jobs:
         run: |
           root=/mnt/nexus-eval-ci
           sudo install -d -o "$USER" -g "$USER" -m 0711 "$root"
+          # A persistent self-hosted runner keeps the previous job's mount: unmount it, or the mounts stack and the
+          # evaluator refuses an ambiguous storage boundary. On a fresh hosted runner nothing is mounted.
+          while findmnt -rn "$root" >/dev/null; do sudo umount "$root" || sudo umount -l "$root"; done
           sudo mount -t tmpfs -o size=128m,mode=0711,uid="$(id -u)",gid="$(id -g)" nexus-eval-ci "$root"
           echo "NEXUS_EVAL_TEST_WORKSPACE_ROOT=$root" >> "$GITHUB_ENV"
           runtime_root=/opt/nexus-eval-ci-runtime
@@ -336,6 +362,9 @@ jobs:
           case "$npm_root" in */lib/node_modules/npm) ;; *) echo "Unexpected setup-node npm package path" >&2; exit 1 ;; esac
           test -f "$npm_root/package.json"
           sudo install -o root -g root -m 0755 "$node_runtime" /usr/bin/node
+          # Start from an empty directory: a persistent runner keeps the previous job's npm, and copying over it
+          # overlays two npm versions (a stale nested minipass shadows the new one and npm exits 1 silently).
+          sudo rm -rf /usr/lib/nexus-ci/npm
           sudo install -d -o root -g root -m 0755 /usr/lib/nexus-ci/npm
           sudo cp -a "$npm_root/." /usr/lib/nexus-ci/npm/
           sudo chown -hR root:root /usr/lib/nexus-ci/npm
@@ -349,7 +378,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin
-          key: cargo-tools-linux-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-audit-0.22.2-deny-0.20.2-about-0.9.2-cyclonedx-rust-0.5.9-cyclonedx-cli-0.33.1
+          key: cargo-tools-linux-${{ runner.os }}-${{ runner.environment }}-${{ hashFiles('rust-toolchain.toml') }}-audit-0.22.2-deny-0.20.2-about-0.9.2-cyclonedx-rust-0.5.9-cyclonedx-cli-0.33.1
       - name: Add Cargo tools to PATH
         run: echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Install cargo tools (audit, deny, about, cyclonedx)
@@ -409,7 +438,7 @@ jobs:
   # for the cumulative v1.4.0 source diff against v1.3.2; see docs/evidence/Q1_STATIC_QUALITY_BASELINE.md.
   diff-coverage:
     name: diff coverage
-    runs-on: ubuntu-22.04
+    runs-on: ${{ fromJSON(github.event.pull_request.head.repo.fork && '["ubuntu-22.04"]' || '["self-hosted","Linux","X64"]') }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
