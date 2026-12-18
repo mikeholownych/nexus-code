@@ -47,6 +47,17 @@ describe("identities", () => {
     assert.equal(t.observe(4, obs("run_command", { command: "make" }, out(-1, 50, true), "S")).record.outcomeClass, "transient_failure");
   });
 
+  test("a signaled command is a failure for both transports, and a null exit with a timeout stays transient", () => {
+    const body = (exit: number | null, timedOut = false) => JSON.stringify({ command: "sh", exit_code: exit, timed_out: timedOut, stdout: "", stderr: "" });
+    const signaled = ExecutionTracker.fresh();
+    const verdict = signaled.observe(1, obs("run_command", { command: "kill -TERM $$" }, body(null), "S"));
+    assert.equal(verdict.record.outcomeClass, "deterministic_failure");
+    assert.equal(signaled.data.failedApproaches.length, 1);
+    const timed = ExecutionTracker.fresh().observe(1, obs("run_command", { command: "sleep 30" }, body(null, true), "S"));
+    assert.equal(timed.record.outcomeClass, "transient_failure");
+    assert.equal(ExecutionTracker.fresh().observe(1, obs("run_command", { command: "true" }, body(0), "S")).record.outcomeClass, "success");
+  });
+
   test("transient and deterministic failures are told apart", () => {
     assert.equal(classifyOutcome(false, "connect ECONNREFUSED 127.0.0.1:5432"), "transient_failure");
     assert.equal(classifyOutcome(false, "HTTP/1.1 503 Service Unavailable"), "transient_failure");
