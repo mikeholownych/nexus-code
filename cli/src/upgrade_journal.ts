@@ -202,7 +202,7 @@ export function createPreMigrationBackup(
   // 2. State backup
   const stateDir = path.join(stateRoot(homeDir),);
   if (fs.existsSync(stateDir)) {
-    const stateAnchor = anchorFor(stateDir, homeDir);
+    const stateAnchor = stateAnchorFor(stateDir, homeDir);
     if (fs.lstatSync(stateDir).isSymbolicLink() || !isSameRealPath(stateDir, stateAnchor)) throw new Error("State root is redirected");
     const stateBackupsDir = path.join(stateDir, "backups");
     const stateBackupsDirExisted = fs.existsSync(stateBackupsDir);
@@ -256,7 +256,7 @@ export function restoreConfigBackup(backupPath: string, homeDir: string = proces
   try {
     const resolved = path.resolve(backupPath);
     const stateDir = stateRoot(homeDir);
-    const stateAnchor = anchorFor(stateDir, homeDir);
+    const stateAnchor = stateAnchorFor(stateDir, homeDir);
     const backupAnchor = !path.relative(path.resolve(homeDir), resolved).startsWith("..") ? homeDir : stateAnchor;
     if (fs.lstatSync(resolved).isSymbolicLink() || !isSameRealPath(resolved, backupAnchor)) return false;
     const canonicalBackup = fs.realpathSync(resolved);
@@ -287,7 +287,7 @@ export function restoreConfigBackup(backupPath: string, homeDir: string = proces
 /** New clients serialize task/session multi-file snapshots in a fixed lock order. */
 function withDurableStoreGuards<T>(homeDir: string, callback: () => T): T {
   const stateDir = stateRoot(homeDir);
-  const stateAnchor = anchorFor(stateDir, homeDir);
+  const stateAnchor = stateAnchorFor(stateDir, homeDir);
   const tasks = path.join(stateDir, "tasks");
   const sessions = path.join(stateDir, "sessions");
   for (const directory of [tasks, sessions]) {
@@ -635,6 +635,19 @@ export function syncDirectory(directory: string): void {
 function anchorFor(target: string, root: string): string {
   const rel = path.relative(path.resolve(root), path.resolve(target));
   return rel.startsWith("..") || path.isAbsolute(rel) ? target : root;
+}
+
+/** External state roots must be canonical because restore rejects a redirected configured root. */
+function stateAnchorFor(stateDir: string, homeDir: string): string {
+  const anchor = anchorFor(stateDir, homeDir);
+  if (anchor === stateDir) {
+    try {
+      if (fs.realpathSync(stateDir) !== path.resolve(stateDir)) throw new Error("State root is redirected");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return anchor;
 }
 
 export function isSameRealPath(target: string, anchor: string): boolean {
