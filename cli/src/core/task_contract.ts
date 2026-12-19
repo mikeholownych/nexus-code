@@ -1226,7 +1226,7 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
   const blockers: string[] = [];
   const risks: string[] = [];
 
-  if (input.currentOperation && ["in_flight", "outcome_unknown", "interrupted"].includes(input.currentOperation.status)) {
+  if (input.currentOperation && (["in_flight", "outcome_unknown", "interrupted"].includes(input.currentOperation.status) || input.currentOperation.outcomeUnknown === true)) {
     blockers.push(
       `Unresolved operation '${input.currentOperation.toolName}' (${input.currentOperation.invocationId}) is ${input.currentOperation.status}; inspect or reconcile before retrying.`,
     );

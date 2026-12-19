@@ -214,3 +214,41 @@ test("checkpoint pruning preserves its record and reports unsupported Git 2.54 h
     env.restore();
   }
 });
+
+test("DR120 a ref moving during conditional deletion survives and the record retries", () => {
+  const env = setup();
+  const oldPath = process.env.PATH;
+  try {
+    const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const git = (...args: string[]) => execFileSync(real, ["-c", "core.hooksPath=/dev/null", ...args], {
+      cwd: env.workspace, encoding: "utf8",
+    }).trim();
+    fs.writeFileSync(path.join(env.workspace, "file.txt"), "changed");
+    const manager = new CheckpointManager(env.workspace);
+    const cp = manager.createCheckpoint("race");
+    const ref = "refs/nexus/checkpoints/" + cp.id;
+    const bin = path.join(env.root, "bin");
+    fs.mkdirSync(bin);
+    fs.writeFileSync(path.join(bin, "git"), `#!/bin/sh
+case " $* " in
+  *" update-ref"*" -d ${ref} "*) "${real}" -c core.hooksPath=/dev/null update-ref "${ref}" HEAD || exit 2 ;;
+esac
+exec "${real}" "$@"
+`, { mode: 0o755 });
+    process.env.PATH = bin + path.delimiter + oldPath;
+    const result = manager.pruneCheckpoints(0);
+    assert.equal(git("rev-parse", ref), git("rev-parse", "HEAD"));
+    assert.deepEqual(result.failedIds, [cp.id]);
+    assert.match(result.message, /changed|conflict/i);
+    assert.ok(manager.getCheckpoint(cp.id));
+    process.env.PATH = oldPath;
+    git("update-ref", ref, cp.gitRef!);
+    assert.equal(manager.pruneCheckpoints(0).prunedCount, 1);
+    assert.equal(git("for-each-ref", "refs/nexus/checkpoints"), "");
+    assert.equal(manager.pruneCheckpoints(0).prunedCount, 0);
+    assert.equal(fs.existsSync(env.marker), false);
+  } finally {
+    process.env.PATH = oldPath;
+    env.restore();
+  }
+});
