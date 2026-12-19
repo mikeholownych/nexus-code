@@ -203,6 +203,10 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[DONE - codex] [owner: codex] DR33 D59, D60** Scope `scripts/package-linux.sh`, `cli/test/multiplatform_packaging.test.ts`, `docs/v1.4.2/PLAN.md`. Select both executables reported by the host Cargo build and require native Linux architecture agreement before staging. Preserve the pinned container path. Implementation 98691644c.
+
+The stale target hash reproduced D59. Both selected hashes matched in the synthetic stage, with and without stale defaults. Distribution tests passed 24/24 each on Node 22.24.0 and 24.11.1. CLI build and bash syntax exit 0. Host archive, container and macOS qualification pending. Combined Rust tree 335674f1e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR120 D244–D247** Follow DR119 at `eba5e7154`. Scope `cli/src/checkpoint.ts`, `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/test/checkpoint_git_hook.test.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `cli/test/checkpoint_prune.test.ts`, `docs/v1.4.2/PLAN.md`. Keep metadata through cleanup. Compare and conditionally remove refs, retain failed records, and surface failed IDs, actual retained counts and unsuccessful status. Implementation 4d887251e.
 
 Five new cases reproduced before the fix. Six checkpoint suites and slash router passed 188/188 on each Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree d214c558d passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
