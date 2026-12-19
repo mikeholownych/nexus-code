@@ -330,7 +330,9 @@ test("DR241 CLI reports published output and uncertain durability in text and JS
     assert.equal(run.code, 1, run.stderr);
     const message = json ? consume(run).error : run.stderr;
     assert.match(message, /published.*durability.*EIO/);
-    assert.ok(message.includes(out), message);
+    // The error text passes the secret redactor, which can mask the random temp-directory part of the path
+    // (a high-entropy string), so the stable final path segment is what proves the published output is named.
+    assert.ok(message.includes(path.basename(out)), message);
     assert.doesNotMatch(message, /not written/);
     assertManifestValid(readManifest(out));
   }
