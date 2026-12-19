@@ -92,6 +92,21 @@ export function oracleToolchainPathProblem(stat) {
   return null;
 }
 
+/**
+ * The compiler-inventory helper is part of the checkout, so it is owned by the evaluating user
+ * and carries that user's umask. Ubuntu's default umask (002) makes every checked-out file
+ * group-writable in the user's private group, which is no wider than the owner. Refuse a
+ * helper anyone else could have changed: world-writable, owned by a stranger, or
+ * group-writable by a group other than the evaluator's own.
+ */
+export function inventoryHelperProblem(stat, uid = process.getuid?.(), gid = process.getgid?.()) {
+  if (!stat?.isFile?.() || stat.isSymbolicLink?.()) return "not a regular file";
+  if (stat.uid !== 0 && stat.uid !== uid) return "owned by another user";
+  if ((stat.mode & 0o002) !== 0) return "writable by other users";
+  if ((stat.mode & 0o020) !== 0 && stat.gid !== gid) return "writable by a group other than the evaluator's own";
+  return null;
+}
+
 export function candidateToolchainRootProblem(stat, resolvedPath, expectedPath) {
   if (!stat || !stat.isDirectory() || stat.isSymbolicLink() || oracleToolchainPathProblem(stat) || resolvedPath !== expectedPath) {
     return "pinned candidate toolchain root is not a safe real directory";
@@ -369,8 +384,7 @@ export function scanOracleCompilerExposure(systemDirectories = SYSTEM_BINARIES, 
       // retaining per-process output buffers so NUL-delimited paths cannot interleave.
       const inventory = path.join(path.dirname(fileURLToPath(import.meta.url)), "scan-compiler-exposure.mjs");
       const inventoryStat = fs.lstatSync(inventory);
-      if (!inventoryStat.isFile() || inventoryStat.isSymbolicLink() || (inventoryStat.mode & 0o022) !== 0
-        || fs.realpathSync(inventory) !== inventory) {
+      if (inventoryHelperProblem(inventoryStat) || fs.realpathSync(inventory) !== inventory) {
         throw new Error("trusted compiler inventory helper is unavailable");
       }
       const result = spawnSync(process.execPath, [inventory, ...[...directoryRoots].sort()], {
