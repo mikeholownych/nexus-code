@@ -3406,7 +3406,20 @@ export class AutonomousAgent {
 
   /** The window of the worker that rejected this turn's request for capacity, for the rest of the turn (cleared at the next turn). */
   private rejectedWindow?: number;
-  public noteRejectedWindow(window: number | undefined): void { this.rejectedWindow = window; }
+  /** Safe target prompt budget (~80% of fallback ceiling) when compacting for a smaller fallback worker in a heterogeneous pool. */
+  private rejectedFallbackTargetTokens?: number;
+  public noteRejectedWindow(window: number | undefined, opts?: { availableFallbackContext?: number }): void {
+    this.rejectedWindow = window;
+    if (window === undefined || opts?.availableFallbackContext === undefined) {
+      this.rejectedFallbackTargetTokens = undefined;
+      return;
+    }
+    const reserves = this.getContextReserves();
+    this.rejectedFallbackTargetTokens = Math.min(
+      Math.floor(window * 0.80),
+      Math.max(0, window - reserves.completion - reserves.toolResponse),
+    );
+  }
   public rejectedContextWindow(): number | undefined { return this.rejectedWindow; }
 
   /**
@@ -4441,10 +4454,14 @@ export class AutonomousAgent {
   private admitContext(step: number, requestId: string): string[] {
     const contextLimit = this.contextLimit();
     const reserves = this.getContextReserves();
+    const targetPromptCeiling = this.rejectedFallbackTargetTokens;
+    const fitsTarget = (promptTokens: number): boolean =>
+      isContextAdmissible(promptTokens, contextLimit, reserves.completion, reserves.toolResponse)
+      && (targetPromptCeiling === undefined || promptTokens <= targetPromptCeiling);
     const original = this.messages;
     let budget = this.scaledBudget(original, contextLimit);
     const initialTokens = budget.totalActiveTokens;
-    const initiallyAdmissible = isContextAdmissible(initialTokens, contextLimit, reserves.completion, reserves.toolResponse);
+    const initiallyAdmissible = fitsTarget(initialTokens);
     let compacted = false;
     let compactionAttempts = 0;
     const maxCompactionAttempts = 5;
@@ -4463,9 +4480,9 @@ export class AutonomousAgent {
     // an operator `/compact`.
     while (lastPassShrank && compactionAttempts < maxCompactionAttempts &&
            (compactionAttempts === 0
-             ? (!isContextAdmissible(budget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse) ||
+             ? (!fitsTarget(budget.totalActiveTokens) ||
                 (pressureCompactionAllowed && isContextPressureHigh(this.requestMessages(original), this.getEffectiveTools(), contextLimit, 80, reserves.completion, reserves.toolResponse, 1000)))
-             : !isContextAdmissible(budget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse))) {
+             : !fitsTarget(budget.totalActiveTokens))) {
       compacted = true;
       if (compactionAttempts === 0) this.activity("compacting");
       compactionAttempts++;
@@ -4475,9 +4492,13 @@ export class AutonomousAgent {
       // detail budget, so each re-compaction is strictly stronger than the last.
       const recentTurnsList = compactionAttempts >= 2 ? [1, 0] : [2, 1, 0];
       const detailBudgetList = compactionAttempts >= 2 ? [3000, 1200, 400, 0] : [6000, 3000, 1200, 400, 0];
-      const accept = (candidate: { messages: ChatMessage[]; removedObservations: string[] }, truncatedUnseen = false): boolean => {
+      const accept = (candidate: { messages: ChatMessage[]; removedObservations: string[] }, truncatedUnseen = false, allowFallbackUpperBand = false): boolean => {
         const candidateBudget = this.scaledBudget(candidate.messages, contextLimit);
-        if (!isContextAdmissible(candidateBudget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse)) return false;
+        const admissible = allowFallbackUpperBand && targetPromptCeiling !== undefined
+          ? isContextAdmissible(candidateBudget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse)
+            && candidateBudget.totalActiveTokens <= Math.floor(contextLimit * 0.855)
+          : fitsTarget(candidateBudget.totalActiveTokens);
+        if (!admissible) return false;
         this.messages = candidate.messages;
         for (const key of candidate.removedObservations) this.turnRemovedObservations.add(key);
         removedNow.push(...candidate.removedObservations);
@@ -4488,6 +4509,9 @@ export class AutonomousAgent {
         return true;
       };
       const unseen = this.unseenToolResults(original);
+      const effectivePromptCap = targetPromptCeiling !== undefined
+        ? Math.min(contextLimit - reserves.completion - reserves.toolResponse, targetPromptCeiling)
+        : contextLimit - reserves.completion - reserves.toolResponse;
       for (const recentTurns of recentTurnsList) {
         // Summarizing away results the model has not seen yet makes it repeat the same calls; keep them, truncated, first.
         if (recentTurns === 0 && unseen.length) {
@@ -4495,7 +4519,7 @@ export class AutonomousAgent {
           const tokensPerChar = unseenText.length ? Math.max(countTokens(unseenText) / unseenText.length, 0.05) : 1;
           for (const detailBudgetChars of detailBudgetList) {
             const floor = this.compactionCandidate(original, 1, detailBudgetChars, 0);
-            const room = contextLimit - reserves.completion - reserves.toolResponse - this.scaledBudget(floor.messages, contextLimit).totalActiveTokens;
+            const room = effectivePromptCap - this.scaledBudget(floor.messages, contextLimit).totalActiveTokens;
             if (room <= 0) continue;
             for (let chars = Math.floor(room / tokensPerChar), tries = 0; tries < 4 && !accepted; chars = Math.floor(chars * 0.75), tries++) {
               accepted = accept(this.compactionCandidate(original, 1, detailBudgetChars, chars), true);
@@ -4512,6 +4536,9 @@ export class AutonomousAgent {
         }
         if (accepted) break;
       }
+      if (!accepted && targetPromptCeiling !== undefined) {
+        accepted = accept(this.compactionCandidate(original, 0, 0), false, true);
+      }
       if (!accepted) {
         budget = this.scaledBudget(this.messages, contextLimit);
         if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=compaction_insufficient attempts=${compactionAttempts} estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit}`);
@@ -4526,7 +4553,9 @@ export class AutonomousAgent {
       this.pendingCompaction = { original, beforeTokens: initialTokens, afterTokens: budget.totalActiveTokens, pressureOnly: initiallyAdmissible };
     }
 
-    if (!isContextAdmissible(budget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse)) {
+    const fallbackCeilingExceeded =
+      targetPromptCeiling !== undefined && budget.totalActiveTokens > Math.max(targetPromptCeiling, Math.floor(contextLimit * 0.855));
+    if (!isContextAdmissible(budget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse) || fallbackCeilingExceeded) {
       if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=blocked estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
       throw new ContextBudgetError(budget.totalActiveTokens, reserves.completion, reserves.toolResponse, contextLimit);
     }
@@ -5523,7 +5552,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         });
       }
       // A worker's window caps one turn only; the receipt of that turn has already recorded it.
-      if (!delegatedWorktreeCall) this.rejectedWindow = undefined;
+      if (!delegatedWorktreeCall) this.noteRejectedWindow(undefined);
       this.activeTraceSpanId = previousParent;
       if (!delegatedWorktreeCall) this.duplicateReads = undefined;
       if (ownsWorktreeDelegation) this.worktreeDelegatedTurnInProgress = false;

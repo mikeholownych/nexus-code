@@ -376,16 +376,40 @@ test("the default wait between probes is capped at 15 s, so recovery resumes soo
   for (let n = 1; n <= 40; n++) assert.ok(backoffDelayMs(n, DEFAULT_RECOVERY_POLICY, () => 1) <= 15_000);
 });
 
-import { rejectedContextWindow } from "../src/core/provider_recovery.js";
+import { classifyHttpFailure as classifyFailure, parseContextCeilingRejection, providerHints as parseHints, rejectedContextWindow } from "../src/core/provider_recovery.js";
 test("the context window a capacity rejection names is read from the common server wordings", () => {
   for (const [text, window] of [
     ['{"error":{"n_ctx":16384,"n_prompt_tokens":18000}}', 16384],
+    ['{"error":{"code":"context_window_exceeded","message":"fallback worker ceiling","available_fallback_context":65536}}', 65536],
+    ['{"available_fallback_context":65536,"error":"prompt exceeds fallback context"}', 65536],
     ["n_ctx = 8192", 8192],
     ["This model's maximum context length is 32768 tokens. However, you requested 40000 tokens", 32768],
+    ["prompt has 74200 tokens, but the configured context size is 65536 tokens", 65536],
+    ["input is too large for model with 65536 maximum context length", 65536],
     ["the request exceeds the available context size (4096 tokens)", 4096],
     ["Context size has been exceeded: context size (12288)", 12288],
     ["context window of 131072 tokens exceeded", 131072],
     ["prompt too long", undefined],
     ["maximum context length is 12 tokens", undefined],
   ] as const) assert.equal(rejectedContextWindow(text), window, text);
+
+  const fallbackMeta = parseContextCeilingRejection(
+    JSON.stringify({
+      error: {
+        code: "context_window_exceeded",
+        message: "Primary 128k worker busy; prompt exceeds fallback context ceiling",
+        available_fallback_context: 65536,
+        prompt_tokens: 78400,
+      },
+    }),
+  );
+  assert.equal(fallbackMeta.availableFallbackContext, 65536);
+  assert.equal(fallbackMeta.contextWindow, 65536);
+  assert.equal(fallbackMeta.rejectedPromptTokens, 78400);
+
+  const body400 = JSON.stringify({ error: { code: "context_window_exceeded", message: "Prompt exceeds context", available_fallback_context: 65536 } });
+  assert.deepEqual(classifyFailure(400, parseHints(undefined, body400), body400), { condition: "CAPACITY_REJECTED", execution: "NOT_EXECUTED" });
+  // Output max_tokens parameter validation and Bedrock throttling wording must not misclassify as context overflow
+  assert.deepEqual(classifyFailure(400, {}, "max_tokens must be less than 8192 (too many tokens)"), { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" });
+  assert.deepEqual(classifyFailure(400, {}, "Too many tokens per day, please wait before retrying"), { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" });
 });

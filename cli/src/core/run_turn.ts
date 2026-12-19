@@ -20,7 +20,14 @@ import { snapshotTests } from "./independent_check.js";
 import { InferenceError } from "../client.js";
 import { TurnResult, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn } from "./turn.js";
 import { withDurableSync } from "./durable_file.js";
-import { ProviderRecoveryController, RecoveryCancelled, rejectedContextWindow, SubmissionAdmissionDenied, recoveryPolicyFromEnv } from "./provider_recovery.js";
+import {
+  MAX_OVERFLOW_COMPACTION_RETRIES,
+  parseContextCeilingRejection,
+  ProviderRecoveryController,
+  RecoveryCancelled,
+  SubmissionAdmissionDenied,
+  recoveryPolicyFromEnv,
+} from "./provider_recovery.js";
 import { activateInferenceSubmissionAdmissionScope, OperationInferenceAdmissionError, withInferenceSubmissionAdmissionScope, type InferenceSubmissionAdmissionScope } from "./inference_admission.js";
 import { amendObjective, blockedRequirements, carryUnresolvedConflicts, createLedger, gatingRequirements, isNewObjective, openRequirements, supersededBy, trackingOf } from "./objective.js";
 import { snapshot } from "../file_diff.js";
@@ -93,6 +100,35 @@ function queuedCompactionBudgetReason(budget: any, tracker: ExecutionTracker): s
 
 function shouldOverrideStopAfterDeadline(timeBudgetExpired: boolean, modelStop: ModelStop): boolean {
   return timeBudgetExpired && modelStop === "NONE";
+}
+
+function formatContextWindowLabel(tokens: number): string {
+  return tokens % 1024 === 0 ? `${tokens / 1024}k` : `${tokens}-token`;
+}
+
+function formatOverflowCompactionNotice(window: number | undefined, availableFallbackContext: number | undefined): string {
+  if (availableFallbackContext !== undefined) {
+    return `Context compacted to fit ${formatContextWindowLabel(window ?? availableFallbackContext)} fallback worker; retrying turn.`;
+  }
+  if (window !== undefined) {
+    return `Context compacted to fit ${formatContextWindowLabel(window)} worker window; retrying turn.`;
+  }
+  return "Context compacted after capacity rejection; retrying turn.";
+}
+
+function canAutoRetryCapacityOverflow(opts: {
+  retriesUsed: number;
+  stepsUsed: number;
+  streamedTokens: boolean;
+  err: unknown;
+  execution: InferenceFailure["execution"];
+}): boolean {
+  if (opts.retriesUsed >= MAX_OVERFLOW_COMPACTION_RETRIES) return false;
+  if (opts.stepsUsed > 0) return false;
+  if (opts.streamedTokens) return false;
+  if (opts.err instanceof InferenceError && opts.err.partialText.length > 0) return false;
+  if (opts.execution !== undefined && opts.execution !== "NOT_EXECUTED") return false;
+  return true;
 }
 
 export async function runTurnImpl(this: any, taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
@@ -330,7 +366,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     let previousReplyEmpty = false;
     // The previous step's reply was cut off at the output limit; a second one in a row ends the turn.
     let previousReplyTruncated = false;
-    let capacityRetryAttempted = false;
+    let overflowCompactionRetries = 0;
     this.noteRejectedWindow(undefined);
     let inferenceFailure: InferenceFailure | null = null;
     let interruption: InterruptionRecord | null = null;
@@ -953,27 +989,49 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           endStep();
           continue;
         }
-        this.ui.stopSpinner(false, `Inference error: ${err.message}`);
-        console.error(`\nFatal error communicating with LLM server: ${err.message}`);
         inferenceFailure = err instanceof InferenceError
           ? err.toFailure()
           : { kind: "protocol_error", origin: "client", message: err?.message || String(err), requestId };
         if (inferenceFailure?.condition === "CAPACITY_REJECTED") {
           this.capabilitiesStale = "the provider rejected a request for capacity";
-          if (!capacityRetryAttempted) {
-            capacityRetryAttempted = true;
-            // The rejecting worker named its window: run the ordinary
-            // admission compaction against that window. A request that cannot be brought under it ends the turn here,
-            // since sending it again would only be rejected again.
-            // Only a window this rejection named: the last admission report describes an earlier, successful request.
-            const window = (err instanceof InferenceError ? err.contextWindow : undefined) ?? rejectedContextWindow(err.message);
+          if (canAutoRetryCapacityOverflow({
+            retriesUsed: overflowCompactionRetries,
+            stepsUsed,
+            streamedTokens,
+            err,
+            execution: inferenceFailure.execution,
+          })) {
+            overflowCompactionRetries += 1;
+            // The rejecting worker or fallback routing pool named its ceiling: run the ordinary
+            // admission compaction against that ceiling (targeting ~80% when available_fallback_context
+            // is reported). A single-turn request that cannot be brought under it fails immediately
+            // without a futile retry.
+            const parsedCeiling = parseContextCeilingRejection(err instanceof Error ? err.message : String(err));
+            const availableFallbackContext =
+              (err instanceof InferenceError ? err.availableFallbackContext : undefined)
+              ?? parsedCeiling.availableFallbackContext;
+            const window =
+              (err instanceof InferenceError ? err.contextWindow : undefined)
+              ?? availableFallbackContext
+              ?? parsedCeiling.contextWindow;
             let windowFit: "fitted" | "unfittable" | undefined;
-            if (window !== undefined && window < this.contextLimit()) {
-              this.noteRejectedWindow(window);
+            if (window !== undefined && (window < this.contextLimit() || availableFallbackContext !== undefined)) {
+              this.noteRejectedWindow(window, { availableFallbackContext });
               const before = this.messages;
+              const beforeTokens = this.scaledBudget(before, window).totalActiveTokens;
               try {
                 await this.admitWithFindings(activeClient, currentStep, requestId, signal);
-                windowFit = this.messages !== before ? "fitted" : undefined;
+                const afterTokens = this.scaledBudget(this.messages, window).totalActiveTokens;
+                const shrank = afterTokens < beforeTokens || this.messages.length < before.length;
+                if (shrank) {
+                  windowFit = "fitted";
+                } else if (availableFallbackContext !== undefined) {
+                  const strongest = this.compactionCandidate(before, 0, 0);
+                  const strongestTokens = this.scaledBudget(strongest.messages, window).totalActiveTokens;
+                  if (strongestTokens >= beforeTokens && strongest.messages.length >= before.length) {
+                    windowFit = "unfittable";
+                  }
+                }
               } catch (error) {
                 if (error instanceof CompactionCommitError) {
                   // The same refusal as ordinary admission: nothing more is sent after a compaction that is not durable.
@@ -985,6 +1043,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                 }
               }
               if (persistenceFailure) {
+                this.ui.stopSpinner(false, `Inference error: ${err.message}`);
                 inferenceFailure = null;
                 stepsUsed = currentStep;
                 endStep();
@@ -992,8 +1051,10 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
               }
             }
             if (windowFit === "fitted") {
-              this.ui.stopSpinner(false, `Provider rejected request for capacity (window ${window}); compacted context to fit and retrying once...`);
-              tracker.intervention(cumulativeStep, "capacity_rejected_retry", `provider rejected request for capacity; compacted to its ${window}-token window and retrying`);
+              const notice = formatOverflowCompactionNotice(window, availableFallbackContext);
+              this.ui.stopSpinner(true, notice);
+              this.observer?.onNotice?.(notice);
+              tracker.intervention(cumulativeStep, "capacity_rejected_retry", notice);
               inferenceFailure = null;
               stepsUsed = currentStep;
               endStep();
@@ -1018,6 +1079,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                 if (error instanceof HookLifecycleDeniedError) throw error;
                 if (error instanceof CompactionCommitError) {
                   // Not durable: nothing more is sent, as for the admission compaction.
+                  this.ui.stopSpinner(false, `Inference error: ${err.message}`);
                   persistenceFailure = error.outcome.message;
                   inferenceFailure = null;
                   stepsUsed = currentStep;
@@ -1026,14 +1088,18 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                 }
                 this.messages = accepted.messages;
               }
-              this.ui.stopSpinner(false, "Provider rejected request for capacity; compacted context and retrying once at reduced budget...");
-              tracker.intervention(cumulativeStep, "capacity_rejected_retry", "provider rejected request for capacity; retrying after compaction");
+              const notice = formatOverflowCompactionNotice(window, availableFallbackContext);
+              this.ui.stopSpinner(true, notice);
+              this.observer?.onNotice?.(notice);
+              tracker.intervention(cumulativeStep, "capacity_rejected_retry", notice);
               inferenceFailure = null;
               stepsUsed = currentStep;
               endStep();
               continue;
             }
           }
+          this.ui.stopSpinner(false, `Inference error: ${err.message}`);
+          console.error(`\nFatal error communicating with LLM server: ${err.message}`);
           const named = this.rejectedContextWindow();
           const discovered = named ?? this.getProviderCapabilities()?.advertised?.contextLength ?? this.contextLimit();
           const actionableMsg = `The inference server rejected the request for context capacity (CAPACITY_REJECTED).${named !== undefined ? ` Its window is ${named} tokens and the conversation could not be compacted to fit it.` : ""} Set --context-limit ${discovered} (or NEXUS_CONTEXT_LIMIT) to match the server's window.`;
@@ -1042,6 +1108,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
             ...inferenceFailure,
             message: actionableMsg,
           };
+        } else {
+          this.ui.stopSpinner(false, `Inference error: ${err.message}`);
+          console.error(`\nFatal error communicating with LLM server: ${err.message}`);
         }
         break;
       } finally {
